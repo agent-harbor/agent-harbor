@@ -7,9 +7,10 @@ use crate::operations::{
     handle_btrfs_clone, handle_btrfs_delete, handle_btrfs_qgroup_show, handle_btrfs_snapshot,
     handle_mount_agentfs_fuse, handle_recover_agentfs_wedge, handle_reset_fskit,
     handle_status_agentfs_fuse, handle_status_agentfs_interpose, handle_unmount_agentfs_fuse,
-    handle_unmount_agentfs_interpose, handle_zfs_clone_owned, handle_zfs_create_owned,
-    handle_zfs_delete_owned, handle_zfs_list_snapshot, handle_zfs_list_snapshots,
-    handle_zfs_snapshot_owned, handle_zfs_unmount_owned,
+    handle_unmount_agentfs_interpose, handle_zfs_clone_owned, handle_zfs_confirm_absent_exact,
+    handle_zfs_create_owned, handle_zfs_delete_exact, handle_zfs_delete_owned,
+    handle_zfs_list_snapshot, handle_zfs_list_snapshots, handle_zfs_renew_lease,
+    handle_zfs_snapshot_owned, handle_zfs_unmount_exact, handle_zfs_unmount_owned,
 };
 use crate::types::{
     AgentfsFuseMountRequest, AgentfsInterposeMountHints, AgentfsInterposeMountRequest, Request,
@@ -31,6 +32,10 @@ use tokio::time::{Duration, Instant, timeout};
 use tokio_stream::{StreamExt, wrappers::UnixListenerStream};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
+
+fn decode_zfs_wire_target(bytes: Vec<u8>, field: &str) -> std::result::Result<String, String> {
+    String::from_utf8(bytes).map_err(|_| format!("invalid UTF-8 {field}"))
+}
 
 #[cfg(target_os = "macos")]
 use ah_sandbox_macos::{SbplBuilder, apply_builder};
@@ -1246,6 +1251,10 @@ pub struct DaemonState {
     unrestricted: bool,
     /// Sudo-Broker M7 single-use elevation capability table (decision tokens).
     decision_tokens: DecisionTokenTable,
+    /// Serialize owned ZFS allocation, renewal, and teardown. In particular a
+    /// renewal that validated a target cannot race deletion between validation
+    /// and `zfs set`, and deletion cannot race an in-flight replay adoption.
+    zfs_mutations: Mutex<()>,
 }
 
 impl DaemonState {
@@ -1321,6 +1330,7 @@ impl DaemonState {
             allowed_btrfs_paths,
             unrestricted,
             decision_tokens: DecisionTokenTable::default(),
+            zfs_mutations: Mutex::new(()),
         }
     }
 
@@ -1594,47 +1604,130 @@ impl DaemonState {
                     .to_string(),
             ),
             Request::SnapshotZfsOwned((source, snapshot, identity)) => {
-                let source_str = String::from_utf8_lossy(&source).to_string();
-                let snapshot_str = String::from_utf8_lossy(&snapshot).to_string();
+                let source_str = match decode_zfs_wire_target(source, "owned ZFS source") {
+                    Ok(source) => source,
+                    Err(message) => return Response::error(message),
+                };
+                let snapshot_str = match decode_zfs_wire_target(snapshot, "owned ZFS snapshot") {
+                    Ok(snapshot) => snapshot,
+                    Err(message) => return Response::error(message),
+                };
                 if let Err(msg) = self.validate_zfs_dataset(&source_str) {
                     return Response::error(msg);
                 }
                 if let Err(msg) = self.validate_zfs_dataset(&snapshot_str) {
                     return Response::error(msg);
                 }
+                let _guard = self.zfs_mutations.lock().await;
                 handle_zfs_snapshot_owned(source_str, snapshot_str, identity).await
             }
             Request::CreateZfsOwned((dataset, identity)) => {
-                let dataset_str = String::from_utf8_lossy(&dataset).to_string();
+                let dataset_str = match decode_zfs_wire_target(dataset, "owned ZFS dataset") {
+                    Ok(dataset) => dataset,
+                    Err(message) => return Response::error(message),
+                };
                 if let Err(msg) = self.validate_zfs_child_dataset(&dataset_str) {
                     return Response::error(msg);
                 }
+                let _guard = self.zfs_mutations.lock().await;
                 handle_zfs_create_owned(dataset_str, identity, peer_cred).await
             }
             Request::CloneZfsOwned((snapshot, clone, identity)) => {
-                let snapshot_str = String::from_utf8_lossy(&snapshot).to_string();
-                let clone_str = String::from_utf8_lossy(&clone).to_string();
+                let snapshot_str = match decode_zfs_wire_target(snapshot, "owned ZFS snapshot") {
+                    Ok(snapshot) => snapshot,
+                    Err(message) => return Response::error(message),
+                };
+                let clone_str = match decode_zfs_wire_target(clone, "owned ZFS clone") {
+                    Ok(clone) => clone,
+                    Err(message) => return Response::error(message),
+                };
                 if let Err(msg) = self.validate_zfs_dataset(&snapshot_str) {
                     return Response::error(msg);
                 }
                 if let Err(msg) = self.validate_zfs_dataset(&clone_str) {
                     return Response::error(msg);
                 }
+                let _guard = self.zfs_mutations.lock().await;
                 handle_zfs_clone_owned(snapshot_str, clone_str, identity).await
             }
             Request::DeleteZfsOwned((target, policy)) => {
-                let target_str = String::from_utf8_lossy(&target).to_string();
+                let target_str = match decode_zfs_wire_target(target, "owned ZFS delete target") {
+                    Ok(target) => target,
+                    Err(message) => return Response::error(message),
+                };
                 if let Err(msg) = self.validate_zfs_dataset(&target_str) {
                     return Response::error(msg);
                 }
+                let _guard = self.zfs_mutations.lock().await;
                 handle_zfs_delete_owned(target_str, policy).await
             }
             Request::UnmountZfsOwned((dataset, policy)) => {
-                let dataset_str = String::from_utf8_lossy(&dataset).to_string();
+                let dataset_str = match decode_zfs_wire_target(dataset, "owned ZFS unmount target")
+                {
+                    Ok(dataset) => dataset,
+                    Err(message) => return Response::error(message),
+                };
                 if let Err(msg) = self.validate_zfs_dataset(&dataset_str) {
                     return Response::error(msg);
                 }
+                let _guard = self.zfs_mutations.lock().await;
                 handle_zfs_unmount_owned(dataset_str, policy).await
+            }
+            Request::RenewZfsLease(request) => {
+                for target in &request.targets {
+                    let target = match std::str::from_utf8(target) {
+                        Ok(target) => target,
+                        Err(_) => {
+                            return Response::error("invalid UTF-8 ZFS lease target".to_string());
+                        }
+                    };
+                    if let Err(msg) = self.validate_zfs_dataset(target) {
+                        return Response::error(msg);
+                    }
+                }
+                let _guard = self.zfs_mutations.lock().await;
+                handle_zfs_renew_lease(request).await
+            }
+            Request::DeleteZfsExact((target, policy)) => {
+                let target = match String::from_utf8(target) {
+                    Ok(target) => target,
+                    Err(_) => {
+                        return Response::error(
+                            "invalid UTF-8 exact ZFS delete target".to_string(),
+                        );
+                    }
+                };
+                if let Err(msg) = self.validate_zfs_dataset(&target) {
+                    return Response::error(msg);
+                }
+                let _guard = self.zfs_mutations.lock().await;
+                handle_zfs_delete_exact(target, policy).await
+            }
+            Request::UnmountZfsExact((target, policy)) => {
+                let target = match String::from_utf8(target) {
+                    Ok(target) => target,
+                    Err(_) => {
+                        return Response::error(
+                            "invalid UTF-8 exact ZFS unmount target".to_string(),
+                        );
+                    }
+                };
+                if let Err(msg) = self.validate_zfs_dataset(&target) {
+                    return Response::error(msg);
+                }
+                let _guard = self.zfs_mutations.lock().await;
+                handle_zfs_unmount_exact(target, policy).await
+            }
+            Request::ConfirmZfsAbsentExact((target, policy)) => {
+                let target = match decode_zfs_wire_target(target, "exact ZFS absence target") {
+                    Ok(target) => target,
+                    Err(message) => return Response::error(message),
+                };
+                if let Err(msg) = self.validate_zfs_dataset(&target) {
+                    return Response::error(msg);
+                }
+                let _guard = self.zfs_mutations.lock().await;
+                handle_zfs_confirm_absent_exact(target, policy).await
             }
             Request::CloneBtrfs((source, destination)) => {
                 let source_str = String::from_utf8_lossy(&source).to_string();
@@ -4055,6 +4148,23 @@ mod security_regression_tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use tempfile::tempdir;
 
+    struct FailureLog(std::path::PathBuf);
+
+    impl Drop for FailureLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write as _;
+
+                let size = std::fs::metadata(&self.0).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.0.display()
+                );
+            }
+        }
+    }
+
     /// Attack scenario captured as a test:
     ///
     /// A local user (peer_uid != 0) connects to the snapshots daemon
@@ -4316,6 +4426,7 @@ mod security_regression_tests {
             "legacy-zfs-mutation-selectors-fail-closed",
             "Legacy selectors remain decodable but must never reach privileged ZFS mutation.\n",
         );
+        let _failure_log = FailureLog(log_path.clone());
         let state = state_with_allowlist(vec![], vec![], true);
         let requests = [
             Request::clone_zfs("pool/work@snap".to_string(), "pool/work-clone".to_string()),
@@ -4351,6 +4462,342 @@ mod security_regression_tests {
                 log_path.display()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn exact_zfs_dispatch_rejects_malformed_authority_before_substrate_access() {
+        use crate::types::{
+            ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, ZfsExactResourcePolicy, ZfsLeaseRenewalRequest,
+            ZfsResourceIdentity,
+        };
+
+        let log_path = write_zfs_security_test_log(
+            "exact-zfs-dispatch-rejects-malformed-authority-before-substrate-access",
+            "dispatcher must route exact selectors and reject malformed authority without invoking zfs\n",
+        );
+        let _failure_log = FailureLog(log_path.clone());
+        let state = state_with_allowlist(vec!["pool/work".to_string()], vec![], false);
+        let malformed = ZfsExactResourcePolicy {
+            owner: b"ah-local".to_vec(),
+            branch: Vec::new(),
+            lease_id: b"zfs-workspace:branch-a".to_vec(),
+            lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+        };
+        let requests = vec![
+            Request::delete_zfs_exact("pool/work-clone".to_string(), malformed.clone()),
+            Request::unmount_zfs_exact("pool/work-clone".to_string(), malformed.clone()),
+            Request::confirm_zfs_absent_exact("pool/work-clone".to_string(), malformed),
+            Request::RenewZfsLease(ZfsLeaseRenewalRequest {
+                targets: vec![b"pool/work-clone".to_vec()],
+                identity: ZfsResourceIdentity {
+                    owner: b"ah-local".to_vec(),
+                    branch: Vec::new(),
+                    lease_id: b"zfs-workspace:branch-a".to_vec(),
+                    lease_expires_epoch: 4_000_000_000,
+                    lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+                },
+            }),
+        ];
+
+        for (index, request) in requests.into_iter().enumerate() {
+            let response = state
+                .process_request(
+                    request,
+                    format!("exact-zfs-malformed-{index}"),
+                    Vec::new(),
+                    ActiveSessions::new(),
+                    None,
+                )
+                .await;
+            let Response::Error(message) = response else {
+                panic!(
+                    "malformed exact selector {index} was accepted; log={}",
+                    log_path.display()
+                );
+            };
+            let message = String::from_utf8_lossy(&message);
+            assert!(
+                message.contains("invalid ZFS AH branch"),
+                "unexpected exact-selector rejection {index}: {message}; log={}",
+                log_path.display()
+            );
+            use std::io::Write as _;
+            writeln!(
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&log_path)
+                    .expect("open dispatcher test log"),
+                "selector={index} response={message}"
+            )
+            .expect("append dispatcher result");
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_zfs_dispatch_rejects_non_utf8_targets_before_substrate_access() {
+        use crate::types::{
+            ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, ZfsExactResourcePolicy, ZfsLeaseRenewalRequest,
+            ZfsResourceIdentity,
+        };
+
+        let log_path = write_zfs_security_test_log(
+            "exact-zfs-dispatch-rejects-non-utf8-targets",
+            "new privileged selectors reject malformed target bytes before path or substrate access\n",
+        );
+        let _failure_log = FailureLog(log_path.clone());
+        let state = state_with_allowlist(vec!["pool/work".to_string()], vec![], false);
+        let policy = ZfsExactResourcePolicy {
+            owner: b"ah-local".to_vec(),
+            branch: b"branch-a".to_vec(),
+            lease_id: b"zfs-workspace:branch-a".to_vec(),
+            lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+        };
+        let identity = ZfsResourceIdentity {
+            owner: b"ah-local".to_vec(),
+            branch: b"branch-a".to_vec(),
+            lease_id: b"zfs-workspace:branch-a".to_vec(),
+            lease_expires_epoch: 4_000_000_000,
+            lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+        };
+        let requests = vec![
+            Request::DeleteZfsExact((vec![0xff], policy.clone())),
+            Request::UnmountZfsExact((vec![0xff], policy.clone())),
+            Request::ConfirmZfsAbsentExact((vec![0xff], policy)),
+            Request::RenewZfsLease(ZfsLeaseRenewalRequest {
+                targets: vec![vec![0xff]],
+                identity: identity.clone(),
+            }),
+            Request::SnapshotZfsOwned((
+                vec![0xff],
+                b"pool/work@snapshot".to_vec(),
+                identity.clone(),
+            )),
+            Request::SnapshotZfsOwned((b"pool/work".to_vec(), vec![0xff], identity.clone())),
+            Request::CreateZfsOwned((vec![0xff], identity.clone())),
+            Request::CloneZfsOwned((vec![0xff], b"pool/work-clone".to_vec(), identity.clone())),
+            Request::CloneZfsOwned((b"pool/work@snapshot".to_vec(), vec![0xff], identity.clone())),
+            Request::DeleteZfsOwned((
+                vec![0xff],
+                crate::types::ZfsResourcePolicy {
+                    owner: identity.owner.clone(),
+                    lifecycle: identity.lifecycle.clone(),
+                },
+            )),
+            Request::UnmountZfsOwned((
+                vec![0xff],
+                crate::types::ZfsResourcePolicy {
+                    owner: identity.owner,
+                    lifecycle: identity.lifecycle,
+                },
+            )),
+        ];
+        for (index, request) in requests.into_iter().enumerate() {
+            let response = state
+                .process_request(
+                    request,
+                    format!("exact-zfs-non-utf8-{index}"),
+                    Vec::new(),
+                    ActiveSessions::new(),
+                    None,
+                )
+                .await;
+            let Response::Error(message) = response else {
+                panic!(
+                    "non-UTF-8 selector {index} was accepted; log={}",
+                    log_path.display()
+                );
+            };
+            assert!(
+                String::from_utf8_lossy(&message).contains("UTF-8"),
+                "unexpected non-UTF-8 rejection; log={}",
+                log_path.display()
+            );
+            use std::io::Write as _;
+            writeln!(
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&log_path)
+                    .expect("open dispatcher test log"),
+                "selector={index} response={}",
+                String::from_utf8_lossy(&message)
+            )
+            .expect("append dispatcher result");
+        }
+    }
+
+    #[tokio::test]
+    async fn zfs_dispatch_serializes_renewal_against_exact_delete() {
+        use crate::types::{
+            ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, ZfsExactResourcePolicy, ZfsResourceIdentity,
+        };
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct EnvGuard {
+            key: &'static str,
+            previous: Option<std::ffi::OsString>,
+        }
+
+        impl EnvGuard {
+            fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+                let previous = std::env::var_os(key);
+                unsafe { std::env::set_var(key, value) };
+                Self { key, previous }
+            }
+        }
+
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.previous.take() {
+                    Some(value) => unsafe { std::env::set_var(self.key, value) },
+                    None => unsafe { std::env::remove_var(self.key) },
+                }
+            }
+        }
+
+        let _env_guard = crate::operations::ZFS_TEST_ENV_LOCK.lock().await;
+        let temp = tempfile::tempdir().expect("create fake ZFS directory");
+        let fake_bin = temp.path().join("bin");
+        std::fs::create_dir_all(&fake_bin).expect("create fake ZFS bin directory");
+        let fake_zfs = fake_bin.join("zfs");
+        let marker = temp.path().join("renewal-started");
+        let log_path = write_zfs_security_test_log(
+            "zfs-dispatch-serializes-renewal-against-exact-delete",
+            "production dispatcher must not enter exact deletion while substrate renewal is active\n",
+        );
+        let _failure_log = FailureLog(log_path.clone());
+        std::fs::write(
+            &fake_zfs,
+            r#"#!/bin/sh
+printf 'zfs' >> "$AH_FAKE_ZFS_LOG"
+for arg in "$@"; do printf '\t%s' "$arg" >> "$AH_FAKE_ZFS_LOG"; done
+printf '\n' >> "$AH_FAKE_ZFS_LOG"
+if [ "$1" = "get" ]; then
+  printf 'ah:owner\tah-local\tlocal\n'
+  printf 'ah:branch\tbranch-race\tlocal\n'
+  printf 'ah:lease-id\tzfs-workspace:branch-race\tlocal\n'
+  printf 'ah:lease-expires\t4000000000\tlocal\n'
+  printf 'ah:lifecycle\tephemeral-workspace\tlocal\n'
+  exit 0
+fi
+if [ "$1" = "set" ]; then
+  printf 'renewal-start\n' >> "$AH_FAKE_ZFS_LOG"
+  : > "$AH_FAKE_ZFS_RENEWAL_MARKER"
+  sleep 1
+  printf 'renewal-end\n' >> "$AH_FAKE_ZFS_LOG"
+  exit 0
+fi
+if [ "$1" = "list" ]; then
+  printf '%s\n' "${6:-${5:-${2:-pool/work-ah_branch_branch-race}}}"
+  exit 0
+fi
+if [ "$1" = "destroy" ]; then exit 0; fi
+exit 99
+"#,
+        )
+        .expect("write fake ZFS executable");
+        let mut permissions =
+            std::fs::metadata(&fake_zfs).expect("fake ZFS metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_zfs, permissions).expect("make fake ZFS executable");
+
+        let previous_path = std::env::var_os("PATH");
+        let mut path = std::ffi::OsString::from(fake_bin.as_os_str());
+        path.push(":");
+        path.push(previous_path.unwrap_or_default());
+        let _path_guard = EnvGuard::set("PATH", path);
+        let _log_guard = EnvGuard::set("AH_FAKE_ZFS_LOG", &log_path);
+        let _marker_guard = EnvGuard::set("AH_FAKE_ZFS_RENEWAL_MARKER", &marker);
+
+        let state = Arc::new(state_with_allowlist(
+            vec!["pool/work".to_string()],
+            vec![],
+            false,
+        ));
+        let target = "pool/work-ah_branch_branch-race".to_string();
+        let identity = ZfsResourceIdentity {
+            owner: b"ah-local".to_vec(),
+            branch: b"branch-race".to_vec(),
+            lease_id: b"zfs-workspace:branch-race".to_vec(),
+            lease_expires_epoch: 4_000_000_000,
+            lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+        };
+        let renewal_state = Arc::clone(&state);
+        let renewal_target = target.clone();
+        let renewal = tokio::spawn(async move {
+            renewal_state
+                .process_request(
+                    Request::renew_zfs_lease(vec![renewal_target], identity.clone()),
+                    "zfs-renewal-race".to_string(),
+                    Vec::new(),
+                    ActiveSessions::new(),
+                    None,
+                )
+                .await
+        });
+
+        for _ in 0..200 {
+            if marker.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            marker.exists(),
+            "renewal never reached its substrate mutation; log={}",
+            log_path.display()
+        );
+
+        let delete_state = Arc::clone(&state);
+        let delete_target = target.clone();
+        let policy = ZfsExactResourcePolicy {
+            owner: b"ah-local".to_vec(),
+            branch: b"branch-race".to_vec(),
+            lease_id: b"zfs-workspace:branch-race".to_vec(),
+            lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+        };
+        let delete = tokio::spawn(async move {
+            delete_state
+                .process_request(
+                    Request::delete_zfs_exact(delete_target, policy),
+                    "zfs-delete-race".to_string(),
+                    Vec::new(),
+                    ActiveSessions::new(),
+                    None,
+                )
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !delete.is_finished(),
+            "exact deletion bypassed the in-flight renewal fence; log={}",
+            log_path.display()
+        );
+        assert!(
+            !std::fs::read_to_string(&log_path)
+                .expect("read in-flight ZFS log")
+                .contains("zfs\tdestroy\t"),
+            "exact deletion mutated ZFS before renewal completed; log={}",
+            log_path.display()
+        );
+
+        assert!(
+            matches!(renewal.await.expect("join renewal"), Response::Success(_)),
+            "renewal failed; log={}",
+            log_path.display()
+        );
+        assert!(
+            matches!(delete.await.expect("join deletion"), Response::Success(_)),
+            "exact deletion failed after renewal; log={}",
+            log_path.display()
+        );
+        let log = std::fs::read_to_string(&log_path).expect("read final ZFS log");
+        let renewal_end = log.find("renewal-end").expect("renewal end in log");
+        let destroy = log.find("zfs\tdestroy\t").expect("exact destroy in log");
+        assert!(
+            renewal_end < destroy,
+            "exact deletion entered before renewal completed:\n{log}\nlog={}",
+            log_path.display()
+        );
     }
 
     /// `..` traversal that previously slipped through the lexical

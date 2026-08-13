@@ -5,20 +5,154 @@
 
 use ah_fs_snapshots_daemon::client::{DaemonClient, DaemonError};
 use ah_fs_snapshots_daemon::types::{
-    ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, ZFS_LIFECYCLE_RETAINED_SNAPSHOT, ZfsResourceIdentity,
-    ZfsResourcePolicy,
+    ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, ZFS_LIFECYCLE_RETAINED_SNAPSHOT, ZfsExactResourcePolicy,
+    ZfsResourceIdentity, ZfsResourcePolicy,
 };
 use ah_fs_snapshots_traits::{
     FsSnapshotProvider, PreparedWorkspace, ProviderCapabilities, Result, SnapshotProviderKind,
     SnapshotRef, WorkingCopyMode,
 };
+use ah_local_db::{
+    ResourceIntent, ResourceIntentPlan, ResourceIntentStore, ResourceProvider as LedgerProvider,
+};
 use std::collections::HashMap;
 use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+
+use crate::run_zfs_cleanup_state_machine;
 /// ZFS snapshot provider implementation.
+#[derive(Clone)]
 pub struct ZfsProvider {
     daemon_client: DaemonClient,
+}
+
+/// A complete, stable production allocation plan. It is constructed before
+/// the M1 intent is committed and then passed unchanged to both privileged ZFS
+/// allocation commands, closing the write-ahead and create/tag crash gaps.
+#[derive(Debug, Clone)]
+pub struct ZfsWorkspaceAllocationPlan {
+    source_dataset: String,
+    origin_snapshot: String,
+    private_snapshot: Option<String>,
+    clone: String,
+    workspace_relpath: PathBuf,
+    identity: ZfsResourceIdentity,
+}
+
+/// A complete retained-snapshot allocation plan. The dataset-relative path,
+/// substrate name, and exact ZFS authority are all fixed before the M1 intent
+/// is committed, so neither an uncertain daemon response nor a process restart
+/// can invent a second identity.
+#[derive(Debug, Clone)]
+pub struct ZfsRetainedSnapshotPlan {
+    source_dataset: String,
+    snapshot_name: String,
+    label: Option<String>,
+    metadata: HashMap<String, String>,
+    identity: ZfsResourceIdentity,
+}
+
+impl ZfsRetainedSnapshotPlan {
+    /// Durable ownership root committed before snapshot allocation.
+    pub fn branch_id(&self) -> &str {
+        std::str::from_utf8(&self.identity.branch).expect("planned retained ZFS branch id is UTF-8")
+    }
+
+    /// Durable per-allocation idempotency token.
+    pub fn idempotency_token(&self) -> &str {
+        std::str::from_utf8(&self.identity.lease_id)
+            .expect("planned retained ZFS lease id is UTF-8")
+    }
+
+    /// Exact substrate identity selected before allocation.
+    pub fn planned_name(&self) -> &str {
+        &self.snapshot_name
+    }
+
+    fn intent_plan(&self) -> ResourceIntentPlan {
+        ResourceIntentPlan {
+            branch_id: self.branch_id().to_string(),
+            provider: LedgerProvider::Zfs,
+            resource_kind: "persistent-retained-snapshot".to_string(),
+            planned_name: self.snapshot_name.clone(),
+            idempotency_token: self.idempotency_token().to_string(),
+        }
+    }
+}
+
+impl ZfsWorkspaceAllocationPlan {
+    /// The durable name stored in the resource intent before allocation.
+    pub fn planned_name(&self) -> &str {
+        &self.clone
+    }
+
+    /// Stable idempotency/lease token shared by every closure member.
+    pub fn idempotency_token(&self) -> &str {
+        std::str::from_utf8(&self.identity.lease_id).expect("planned ZFS lease id is UTF-8")
+    }
+
+    /// Ledger resource kind. A restored starting point has one ephemeral clone;
+    /// an ordinary workspace owns a private snapshot/clone closure.
+    pub fn resource_kind(&self) -> &'static str {
+        if self.private_snapshot.is_some() {
+            "workspace-closure"
+        } else {
+            "workspace-clone"
+        }
+    }
+
+    /// Exact child-before-parent resource list used for renewal/confirmation.
+    pub fn targets(&self) -> Vec<String> {
+        let mut targets = vec![self.clone.clone()];
+        if let Some(snapshot) = &self.private_snapshot {
+            targets.push(snapshot.clone());
+        }
+        targets
+    }
+
+    pub fn cleanup_token(&self) -> String {
+        match &self.private_snapshot {
+            Some(snapshot) => format!("zfs:cow-v2:{}:{snapshot}{}", snapshot.len(), self.clone),
+            None => format!("zfs:branch:{}", self.clone),
+        }
+    }
+}
+
+/// Reconstruct the exact ephemeral workspace closure authorized by a durable
+/// resource intent. The transport token is derived from the immutable R1 plan,
+/// so a truncated or substituted cleanup token cannot omit an origin snapshot.
+pub fn zfs_workspace_cleanup_token_from_intent(
+    intent: &ResourceIntent,
+) -> anyhow::Result<String> {
+    if intent.resource_kind.ends_with("workspace-clone") || intent.resource_kind == "clone" {
+        return Ok(format!("zfs:branch:{}", intent.planned_name));
+    }
+    if intent.resource_kind.ends_with("workspace-closure") || intent.resource_kind == "closure" {
+        let suffix = format!(
+            "{}{}",
+            crate::resource_provider::zfs_identity::ZFS_BRANCH_MARKER,
+            intent.branch_id
+        );
+        let dataset = intent.planned_name.strip_suffix(&suffix).ok_or_else(|| {
+            anyhow::anyhow!(
+                "ZFS closure intent {} has a planned clone outside its durable branch identity",
+                intent.id
+            )
+        })?;
+        let snapshot =
+            crate::resource_provider::zfs_identity::plan_snapshot_name(dataset, &intent.branch_id);
+        return Ok(format!(
+            "zfs:cow-v2:{}:{snapshot}{}",
+            snapshot.len(),
+            intent.planned_name
+        ));
+    }
+    anyhow::bail!(
+        "ZFS intent {} has unsupported resource kind {:?}",
+        intent.id,
+        intent.resource_kind
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +170,485 @@ impl ZfsProvider {
         Self {
             daemon_client: DaemonClient::new(),
         }
+    }
+
+    fn planned_identity_with_lifecycle(
+        branch_id: &str,
+        token: &str,
+        owner: &str,
+        lifecycle: &str,
+    ) -> ZfsResourceIdentity {
+        let ttl = std::env::var("AH_ZFS_LEASE_TTL_SECS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|ttl| *ttl > 0)
+            .unwrap_or(Self::DEFAULT_LEASE_TTL_SECS);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        ZfsResourceIdentity {
+            owner: owner.as_bytes().to_vec(),
+            branch: branch_id.as_bytes().to_vec(),
+            lease_id: token.as_bytes().to_vec(),
+            lease_expires_epoch: now.saturating_add(ttl),
+            lifecycle: lifecycle.as_bytes().to_vec(),
+        }
+    }
+
+    fn planned_identity(branch_id: &str, token: &str, owner: &str) -> ZfsResourceIdentity {
+        Self::planned_identity_with_lifecycle(
+            branch_id,
+            token,
+            owner,
+            ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+        )
+    }
+
+    /// Plan a user-visible retained snapshot without allocating it. The
+    /// operation id is embedded in both the ownership root and substrate name,
+    /// and is validated against the canonical R3 name alphabet.
+    pub fn plan_retained_snapshot(
+        &self,
+        workspace: &PreparedWorkspace,
+        label: Option<&str>,
+        operation_id: &str,
+    ) -> Result<ZfsRetainedSnapshotPlan> {
+        crate::resource_provider::validate_embeddable_branch_id(operation_id)?;
+        let branch_id = format!("retained-snapshot-{operation_id}");
+        let token = format!("zfs-retained-snapshot-{operation_id}");
+        let (dataset, dataset_mountpoint) =
+            self.get_dataset_and_mountpoint_for_path(&workspace.exec_path)?;
+        self.daemon_client.validate_zfs_dataset(&dataset).map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "ZFS daemon cannot manage dataset '{dataset}': {error}"
+            ))
+        })?;
+        let workspace_relpath = Self::normalize_dataset_relpath(
+            workspace.exec_path.strip_prefix(&dataset_mountpoint).map_err(|error| {
+                ah_fs_snapshots_traits::Error::provider(format!(
+                    "Failed to compute dataset-relative workspace path: {error}"
+                ))
+            })?,
+        )?;
+        let snapshot_name =
+            crate::resource_provider::zfs_identity::plan_snapshot_name(&dataset, &branch_id);
+        let mut metadata = HashMap::new();
+        metadata.insert("dataset".to_string(), dataset.clone());
+        metadata.insert(
+            "mountpoint".to_string(),
+            dataset_mountpoint.to_string_lossy().to_string(),
+        );
+        metadata.insert(
+            "workspace_path".to_string(),
+            workspace.exec_path.to_string_lossy().to_string(),
+        );
+        metadata.insert("timestamp".to_string(), chrono::Utc::now().to_rfc3339());
+        metadata.insert(
+            "zfs_lifecycle".to_string(),
+            ZFS_LIFECYCLE_RETAINED_SNAPSHOT.to_string(),
+        );
+        metadata.insert("resource_branch_id".to_string(), branch_id.clone());
+        metadata.insert("resource_intent_token".to_string(), token.clone());
+        if !workspace_relpath.as_os_str().is_empty() {
+            metadata.insert(
+                "workspace_relpath".to_string(),
+                workspace_relpath.to_string_lossy().to_string(),
+            );
+        }
+        Ok(ZfsRetainedSnapshotPlan {
+            source_dataset: dataset,
+            snapshot_name,
+            label: label.map(str::to_string),
+            metadata,
+            identity: Self::planned_identity_with_lifecycle(
+                &branch_id,
+                &token,
+                &Self::resource_owner(),
+                ZFS_LIFECYCLE_RETAINED_SNAPSHOT,
+            ),
+        })
+    }
+
+    fn allocate_retained_snapshot_plan(
+        &self,
+        plan: &ZfsRetainedSnapshotPlan,
+    ) -> Result<SnapshotRef> {
+        self.daemon_client
+            .snapshot_zfs_owned(
+                &plan.source_dataset,
+                &plan.snapshot_name,
+                plan.identity.clone(),
+            )
+            .map_err(|error| {
+                ah_fs_snapshots_traits::Error::provider(format!(
+                    "Failed to create or adopt retained ZFS snapshot: {error}"
+                ))
+            })?;
+        Ok(SnapshotRef {
+            id: plan.snapshot_name.clone(),
+            label: plan.label.clone(),
+            provider: SnapshotProviderKind::Zfs,
+            meta: plan.metadata.clone(),
+        })
+    }
+
+    /// Allocate a retained snapshot only after its exact plan is durable. Raw
+    /// trait allocation is disabled below, making this the production ZFS
+    /// SnapshotRef creation boundary.
+    pub async fn allocate_retained_snapshot_after_intent(
+        &self,
+        store: &ResourceIntentStore,
+        plan: &ZfsRetainedSnapshotPlan,
+    ) -> anyhow::Result<(SnapshotRef, ResourceIntent)> {
+        let provider = self.clone();
+        let allocation_plan = plan.clone();
+        self.allocate_retained_snapshot_after_intent_with(store, plan, move |_intent| async move {
+            tokio::task::spawn_blocking(move || {
+                provider.allocate_retained_snapshot_plan(&allocation_plan)
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("retained ZFS allocation worker failed: {error}"))?
+            .map_err(anyhow::Error::from)
+        })
+        .await
+    }
+
+    async fn allocate_retained_snapshot_after_intent_with<F, Fut>(
+        &self,
+        store: &ResourceIntentStore,
+        plan: &ZfsRetainedSnapshotPlan,
+        allocate: F,
+    ) -> anyhow::Result<(SnapshotRef, ResourceIntent)>
+    where
+        F: FnOnce(ResourceIntent) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<SnapshotRef>>,
+    {
+        let intent_plan = plan.intent_plan();
+        let expected_identity = plan.snapshot_name.clone();
+        store.ensure_branch(&intent_plan.branch_id).await?;
+        store
+            .provision_fenced(&intent_plan, move |intent| async move {
+                let snapshot = allocate(intent)
+                    .await
+                    .map_err(|error| ah_local_db::Error::generic(format!("{error:#}")))?;
+                if snapshot.id != expected_identity {
+                    return Err(ah_local_db::Error::generic(format!(
+                        "retained ZFS allocation returned '{}' instead of planned identity '{}'",
+                        snapshot.id, expected_identity
+                    )));
+                }
+                Ok((snapshot, expected_identity))
+            })
+            .await
+            .map_err(anyhow::Error::from)
+    }
+
+    /// Explicitly delete a retained snapshot through its durable intent. This
+    /// path is never called by stale-owner reconciliation or lease expiry; only
+    /// a caller holding the returned `SnapshotRef` can request it.
+    pub async fn delete_retained_snapshot_after_intent(
+        &self,
+        store: &ResourceIntentStore,
+        snapshot: &SnapshotRef,
+    ) -> anyhow::Result<ResourceIntent> {
+        let delete_provider = self.clone();
+        let delete_target = snapshot.id.clone();
+        let confirm_provider = self.clone();
+        let confirm_target = snapshot.id.clone();
+        self.delete_retained_snapshot_after_intent_with(
+            store,
+            snapshot,
+            move |intent| async move {
+                tokio::task::spawn_blocking(move || {
+                    delete_provider.cleanup_retained_snapshot_exact(
+                        &delete_target,
+                        &intent.branch_id,
+                        &intent.idempotency_token,
+                    )
+                })
+                .await
+                .map_err(|error| anyhow::anyhow!("retained ZFS delete worker failed: {error}"))?
+                .map_err(anyhow::Error::from)
+            },
+            move |intent| async move {
+                tokio::task::spawn_blocking(move || {
+                    confirm_provider.confirm_retained_snapshot_absent_exact(
+                        &confirm_target,
+                        &intent.branch_id,
+                        &intent.idempotency_token,
+                    )
+                })
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!("retained ZFS confirmation worker failed: {error}")
+                })?
+                .map_err(anyhow::Error::from)
+            },
+        )
+        .await
+    }
+
+    async fn delete_retained_snapshot_after_intent_with<C, CF, O, OF>(
+        &self,
+        store: &ResourceIntentStore,
+        snapshot: &SnapshotRef,
+        cleanup: C,
+        confirm_absent: O,
+    ) -> anyhow::Result<ResourceIntent>
+    where
+        C: FnOnce(ResourceIntent) -> CF,
+        CF: std::future::Future<Output = anyhow::Result<()>>,
+        O: FnOnce(ResourceIntent) -> OF,
+        OF: std::future::Future<Output = anyhow::Result<bool>>,
+    {
+        let intent = self.resolve_retained_snapshot_intent(store, snapshot).await?;
+        let cleanup_intent = intent.clone();
+        let confirm_intent = intent.clone();
+        run_zfs_cleanup_state_machine(
+            store,
+            &intent,
+            || cleanup(cleanup_intent),
+            || confirm_absent(confirm_intent),
+        )
+        .await?;
+        store
+            .get(&intent.id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("retained ZFS intent vanished after cleanup"))
+    }
+
+    async fn resolve_retained_snapshot_intent(
+        &self,
+        store: &ResourceIntentStore,
+        snapshot: &SnapshotRef,
+    ) -> anyhow::Result<ResourceIntent> {
+        if snapshot.provider != SnapshotProviderKind::Zfs {
+            anyhow::bail!("retained ZFS cleanup received a non-ZFS SnapshotRef");
+        }
+        validate_zfs_snapshot_client_lifecycle(snapshot).map_err(anyhow::Error::from)?;
+        let branch_id = snapshot
+            .meta
+            .get("resource_branch_id")
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+            anyhow::anyhow!("retained ZFS snapshot is missing durable branch id")
+        })?;
+        let token = snapshot
+            .meta
+            .get("resource_intent_token")
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("retained ZFS snapshot is missing intent token"))?;
+        let intent = store.get_by_token(token).await?.ok_or_else(|| {
+            anyhow::anyhow!("refusing retained ZFS cleanup without a matching resource intent")
+        })?;
+        if intent.provider != LedgerProvider::Zfs
+            || intent.resource_kind != "persistent-retained-snapshot"
+            || intent.branch_id != branch_id.as_str()
+            || intent.idempotency_token != token.as_str()
+            || intent.planned_name != snapshot.id.as_str()
+            || intent
+                .resource_identity
+                .as_deref()
+                .is_some_and(|identity| identity != snapshot.id)
+        {
+            anyhow::bail!("retained ZFS SnapshotRef does not match its durable resource intent");
+        }
+        Ok(intent)
+    }
+
+    /// Plan an ordinary private snapshot/clone workspace without allocating it.
+    pub fn plan_writable_workspace(
+        &self,
+        repo: &Path,
+        branch_id: &str,
+        token: &str,
+        owner: &str,
+    ) -> Result<ZfsWorkspaceAllocationPlan> {
+        let (dataset, dataset_mountpoint) = self.get_dataset_and_mountpoint_for_path(repo)?;
+        self.daemon_client.validate_zfs_dataset(&dataset).map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "ZFS daemon cannot manage dataset '{dataset}': {error}"
+            ))
+        })?;
+        let workspace_relpath = Self::normalize_dataset_relpath(
+            repo.strip_prefix(&dataset_mountpoint).map_err(|error| {
+                ah_fs_snapshots_traits::Error::provider(format!(
+                    "Failed to compute dataset-relative workspace path: {error}"
+                ))
+            })?,
+        )?;
+        let snapshot =
+            crate::resource_provider::zfs_identity::plan_snapshot_name(&dataset, branch_id);
+        let clone = crate::resource_provider::zfs_identity::plan_clone_name(&dataset, branch_id);
+        Ok(ZfsWorkspaceAllocationPlan {
+            source_dataset: dataset,
+            origin_snapshot: snapshot.clone(),
+            private_snapshot: Some(snapshot),
+            clone,
+            workspace_relpath,
+            identity: Self::planned_identity(branch_id, token, owner),
+        })
+    }
+
+    /// Plan a writable clone of a retained starting-point snapshot.
+    pub fn plan_branch_from_snapshot(
+        &self,
+        snap: &SnapshotRef,
+        branch_id: &str,
+        token: &str,
+        owner: &str,
+    ) -> Result<ZfsWorkspaceAllocationPlan> {
+        let dataset = snap
+            .meta
+            .get("dataset")
+            .cloned()
+            .or_else(|| snap.id.split('@').next().map(str::to_string))
+            .filter(|dataset| !dataset.is_empty())
+            .ok_or_else(|| {
+                ah_fs_snapshots_traits::Error::provider("ZFS snapshot has no dataset")
+            })?;
+        self.daemon_client.validate_zfs_dataset(&dataset).map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "ZFS daemon cannot manage dataset '{dataset}': {error}"
+            ))
+        })?;
+        Ok(ZfsWorkspaceAllocationPlan {
+            source_dataset: dataset.clone(),
+            origin_snapshot: snap.id.clone(),
+            private_snapshot: None,
+            clone: crate::resource_provider::zfs_identity::plan_clone_name(&dataset, branch_id),
+            workspace_relpath: Self::parse_workspace_relpath(&snap.meta)?.unwrap_or_default(),
+            identity: Self::planned_identity(branch_id, token, owner),
+        })
+    }
+
+    /// Execute a previously persisted plan. Reissuing the same plan adopts only
+    /// matching resources, making both allocation crash boundaries replay-safe.
+    fn allocate_workspace_plan(
+        &self,
+        plan: &ZfsWorkspaceAllocationPlan,
+        mode: WorkingCopyMode,
+    ) -> Result<PreparedWorkspace> {
+        let branch = std::str::from_utf8(&plan.identity.branch).map_err(|_| {
+            ah_fs_snapshots_traits::Error::provider("planned ZFS branch identity is not UTF-8")
+        })?;
+        let lease_id = std::str::from_utf8(&plan.identity.lease_id).map_err(|_| {
+            ah_fs_snapshots_traits::Error::provider("planned ZFS lease identity is not UTF-8")
+        })?;
+        let mut partial_cleanup =
+            PartialZfsCleanup::new_exact(&self.daemon_client, branch, lease_id);
+        if let Some(snapshot) = &plan.private_snapshot {
+            self.daemon_client
+                .snapshot_zfs_owned(&plan.source_dataset, snapshot, plan.identity.clone())
+                .map_err(|error| {
+                    ah_fs_snapshots_traits::Error::provider(format!(
+                        "Failed to create or adopt ZFS snapshot: {error}"
+                    ))
+                })?;
+            partial_cleanup.track_snapshot(snapshot.clone());
+        }
+        let mountpoint = self
+            .daemon_client
+            .clone_zfs_owned(&plan.origin_snapshot, &plan.clone, plan.identity.clone())
+            .map_err(|error| {
+                ah_fs_snapshots_traits::Error::provider(format!(
+                    "Failed to create or adopt ZFS clone: {error}"
+                ))
+            })?;
+        partial_cleanup.track_clone(plan.clone.clone());
+        let clone_mountpoint = match mountpoint {
+            Some(path) if !matches!(path.as_str(), "none" | "legacy") => PathBuf::from(path),
+            _ => Self::mount_clone_dataset(&plan.clone)?,
+        };
+        let exec_path = clone_mountpoint.join(&plan.workspace_relpath);
+        if !exec_path.is_dir() {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "ZFS clone mounted at '{}' but workspace path '{}' was not found",
+                clone_mountpoint.display(),
+                exec_path.display()
+            )));
+        }
+        let workspace = PreparedWorkspace {
+            exec_path,
+            working_copy: mode,
+            provider: SnapshotProviderKind::Zfs,
+            cleanup_token: plan.cleanup_token(),
+        };
+        partial_cleanup.disarm();
+        Ok(workspace)
+    }
+
+    /// Execute a production allocation only after its stable plan has been
+    /// committed to the M1 ledger. The callback boundary is intentionally
+    /// public so every higher-level session/branch path shares identical replay
+    /// validation and R2 identity writeback.
+    pub async fn allocate_plan_after_intent(
+        &self,
+        store: &ResourceIntentStore,
+        plan: &ZfsWorkspaceAllocationPlan,
+        mode: WorkingCopyMode,
+    ) -> anyhow::Result<(PreparedWorkspace, ResourceIntent)> {
+        self.allocate_plan_after_intent_with_kind(store, plan, mode, plan.resource_kind())
+            .await
+    }
+
+    /// Execute a persisted production plan with an explicit durable lifecycle
+    /// kind. Session workspaces use the plan's ephemeral kind; user-created
+    /// branches prefix it with `persistent-` so owner-process loss can never
+    /// become implicit deletion authority for durable branch data.
+    pub async fn allocate_plan_after_intent_with_kind(
+        &self,
+        store: &ResourceIntentStore,
+        plan: &ZfsWorkspaceAllocationPlan,
+        mode: WorkingCopyMode,
+        resource_kind: &str,
+    ) -> anyhow::Result<(PreparedWorkspace, ResourceIntent)> {
+        if resource_kind.trim().is_empty() {
+            anyhow::bail!("ZFS resource intent kind must not be empty");
+        }
+        let branch_id = std::str::from_utf8(&plan.identity.branch)
+            .map_err(|_| anyhow::anyhow!("planned ZFS branch identity is not UTF-8"))?;
+        let intent_plan = ResourceIntentPlan {
+            branch_id: branch_id.to_string(),
+            provider: LedgerProvider::Zfs,
+            resource_kind: resource_kind.to_string(),
+            planned_name: plan.planned_name().to_string(),
+            idempotency_token: plan.idempotency_token().to_string(),
+        };
+        let provider = self.clone();
+        let allocation_plan = plan.clone();
+        let identity = plan.planned_name().to_string();
+        allocate_zfs_after_intent(store, &intent_plan, || async move {
+            let workspace = tokio::task::spawn_blocking(move || {
+                provider.allocate_workspace_plan(&allocation_plan, mode)
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("ZFS allocation worker failed: {error}"))?
+            .map_err(anyhow::Error::from)?;
+            Ok((workspace, identity))
+        })
+        .await
+    }
+
+    /// Renew a production workspace lease through the privileged daemon.
+    pub fn renew_workspace_lease(
+        &self,
+        targets: Vec<String>,
+        branch_id: &str,
+        token: &str,
+        owner: &str,
+        ttl: std::time::Duration,
+    ) -> Result<()> {
+        let mut identity = Self::planned_identity(branch_id, token, owner);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        identity.lease_expires_epoch = now.saturating_add(ttl.as_secs().max(1));
+        self.daemon_client
+            .renew_zfs_lease(targets, identity)
+            .map_err(|error| ah_fs_snapshots_traits::Error::provider(error.to_string()))
     }
 
     /// Check if ZFS is available on this system.
@@ -534,63 +1147,12 @@ impl ZfsProvider {
         }
     }
 
-    /// Check if daemon is available and responsive.
-    fn daemon_available(&self) -> bool {
-        self.daemon_client.ping().is_ok()
-    }
-
     fn daemon_dataset_access(&self, dataset: &str) -> ZfsDaemonDatasetAccess {
         match self.daemon_client.validate_zfs_dataset(dataset) {
             Ok(()) => ZfsDaemonDatasetAccess::Allowed,
             Err(DaemonError::DaemonError(reason)) => ZfsDaemonDatasetAccess::Denied(reason),
             Err(error) => ZfsDaemonDatasetAccess::Unavailable(error.to_string()),
         }
-    }
-
-    /// Get the mountpoint for a specific ZFS dataset.
-    fn get_dataset_mountpoint(&self, dataset: &str) -> Result<PathBuf> {
-        // Try `zfs mount` first to get active mounts
-        let mount_output = std::process::Command::new("zfs")
-            .args(["mount"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .output()?;
-
-        if mount_output.status.success() {
-            for line in String::from_utf8_lossy(&mount_output.stdout).lines() {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 2 && parts[0] == dataset {
-                    return Ok(PathBuf::from(parts[1]));
-                }
-            }
-        }
-
-        // Fallback to `zfs get` for the specific dataset
-        let output = std::process::Command::new("zfs")
-            .args(["get", "-H", "-o", "value", "mountpoint", dataset])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .output()?;
-
-        if output.status.success() {
-            let mountpoint = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if mountpoint != "none" && mountpoint != "-" {
-                // Handle legacy mountpoints by checking actual mount table
-                if mountpoint == "legacy" {
-                    let actual_mounts = Self::get_actual_zfs_mounts()?;
-                    if let Some(actual_mount) = actual_mounts.get(dataset) {
-                        return Ok(PathBuf::from(actual_mount));
-                    }
-                } else {
-                    return Ok(PathBuf::from(mountpoint));
-                }
-            }
-        }
-
-        Err(ah_fs_snapshots_traits::Error::provider(format!(
-            "Could not determine mountpoint for ZFS dataset: {}",
-            dataset
-        )))
     }
 
     /// Get actual ZFS mount points from the mount table.
@@ -610,33 +1172,6 @@ impl ZfsProvider {
         }
     }
 
-    /// Generate a unique identifier for ZFS resources.
-    fn generate_unique_id(&self) -> String {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        format!("ah_{}_{}", std::process::id(), timestamp)
-    }
-
-    fn resource_identity(resource_id: &str, lifecycle: &str) -> ZfsResourceIdentity {
-        let owner = Self::resource_owner();
-        let ttl = std::env::var("AH_ZFS_LEASE_TTL_SECS")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|ttl| *ttl > 0)
-            .unwrap_or(Self::DEFAULT_LEASE_TTL_SECS);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        ZfsResourceIdentity {
-            owner: owner.into_bytes(),
-            branch: resource_id.as_bytes().to_vec(),
-            lease_id: resource_id.as_bytes().to_vec(),
-            lease_expires_epoch: now.saturating_add(ttl),
-            lifecycle: lifecycle.as_bytes().to_vec(),
-        }
-    }
-
     fn resource_owner() -> String {
         std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".to_string())
     }
@@ -646,6 +1181,142 @@ impl ZfsProvider {
             owner: Self::resource_owner().into_bytes(),
             lifecycle: lifecycle.as_bytes().to_vec(),
         }
+    }
+
+    fn exact_resource_policy(
+        lifecycle: &str,
+        branch: &str,
+        lease_id: &str,
+    ) -> ZfsExactResourcePolicy {
+        ZfsExactResourcePolicy {
+            owner: Self::resource_owner().into_bytes(),
+            branch: branch.as_bytes().to_vec(),
+            lease_id: lease_id.as_bytes().to_vec(),
+            lifecycle: lifecycle.as_bytes().to_vec(),
+        }
+    }
+
+    /// Tear down an ephemeral workspace using the stable identity committed in
+    /// the resource-intent ledger. The privileged daemon compares this exact
+    /// branch/token pair while holding the same mutation lock as lease renewal.
+    pub fn cleanup_workspace_exact(
+        &self,
+        token: &str,
+        branch_id: &str,
+        lease_id: &str,
+    ) -> Result<()> {
+        let targets = zfs_cleanup_targets(token)?;
+        let plan = if targets.len() == 2 {
+            zfs_cow_cleanup_plan(&targets[1], &targets[0])?
+        } else {
+            zfs_branch_cleanup_plan(&targets[0])?
+        };
+        execute_zfs_cleanup_plan(
+            &self.daemon_client,
+            &plan,
+            ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+            Some((branch_id, lease_id)),
+        )
+    }
+
+    /// Resolve and close an ephemeral workspace through its durable intent.
+    ///
+    /// The caller-supplied token identifies a candidate closure but is never
+    /// deletion authority by itself. This method reconstructs the expected
+    /// closure from the committed plan, requires an exact match, transitions
+    /// the intent to `terminating`, deletes child before origin, and confirms
+    /// every target absent before recording terminal state.
+    pub async fn cleanup_workspace_after_intent(
+        &self,
+        store: &ResourceIntentStore,
+        cleanup_token: &str,
+    ) -> anyhow::Result<ResourceIntent> {
+        let intent = resolve_zfs_workspace_cleanup_intent(store, cleanup_token).await?;
+        let delete_provider = self.clone();
+        let delete_token = cleanup_token.to_string();
+        let delete_branch = intent.branch_id.clone();
+        let delete_lease = intent.idempotency_token.clone();
+        let confirm_provider = self.clone();
+        let confirm_token = cleanup_token.to_string();
+        let confirm_branch = intent.branch_id.clone();
+        let confirm_lease = intent.idempotency_token.clone();
+        run_zfs_cleanup_state_machine(
+            store,
+            &intent,
+            move || async move {
+                tokio::task::spawn_blocking(move || {
+                    delete_provider
+                        .cleanup_workspace_exact(&delete_token, &delete_branch, &delete_lease)
+                        .map_err(anyhow::Error::from)
+                })
+                .await
+                .map_err(|error| anyhow::anyhow!("ZFS cleanup worker failed: {error}"))?
+            },
+            move || async move {
+                tokio::task::spawn_blocking(move || {
+                    confirm_provider
+                        .confirm_workspace_absent_exact(
+                            &confirm_token,
+                            &confirm_branch,
+                            &confirm_lease,
+                        )
+                        .map_err(anyhow::Error::from)
+                })
+                .await
+                .map_err(|error| anyhow::anyhow!("ZFS confirmation worker failed: {error}"))?
+            },
+        )
+        .await?;
+        store
+            .get(&intent.id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("ZFS workspace intent vanished after cleanup"))
+    }
+
+    /// Confirm every member of an ephemeral workspace closure absent through
+    /// the privileged daemon. This is deliberately separate from deletion so a
+    /// terminal replay can list-back without issuing another mutation.
+    pub fn confirm_workspace_absent_exact(
+        &self,
+        token: &str,
+        branch_id: &str,
+        lease_id: &str,
+    ) -> Result<bool> {
+        let policy =
+            Self::exact_resource_policy(ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, branch_id, lease_id);
+        for target in zfs_cleanup_targets(token)? {
+            self.daemon_client
+                .confirm_zfs_absent_exact(&target, policy.clone())
+                .map_err(|error| ah_fs_snapshots_traits::Error::provider(error.to_string()))?;
+        }
+        Ok(true)
+    }
+
+    fn cleanup_retained_snapshot_exact(
+        &self,
+        target: &str,
+        branch_id: &str,
+        lease_id: &str,
+    ) -> Result<()> {
+        let policy =
+            Self::exact_resource_policy(ZFS_LIFECYCLE_RETAINED_SNAPSHOT, branch_id, lease_id);
+        self.daemon_client
+            .delete_zfs_exact(target, policy)
+            .map_err(|error| ah_fs_snapshots_traits::Error::provider(error.to_string()))
+    }
+
+    fn confirm_retained_snapshot_absent_exact(
+        &self,
+        target: &str,
+        branch_id: &str,
+        lease_id: &str,
+    ) -> Result<bool> {
+        let policy =
+            Self::exact_resource_policy(ZFS_LIFECYCLE_RETAINED_SNAPSHOT, branch_id, lease_id);
+        self.daemon_client
+            .confirm_zfs_absent_exact(target, policy)
+            .map_err(|error| ah_fs_snapshots_traits::Error::provider(error.to_string()))?;
+        Ok(true)
     }
 
     /// Find the dataset that contains the given path.
@@ -723,6 +1394,61 @@ impl ZfsProvider {
     }
 }
 
+/// Persist a stable ZFS allocation plan before entering its uncertain external
+/// command boundary, then bind the exact returned cleanup identity at R2.
+pub async fn allocate_zfs_after_intent<T, F, Fut>(
+    store: &ResourceIntentStore,
+    plan: &ResourceIntentPlan,
+    allocate: F,
+) -> anyhow::Result<(T, ResourceIntent)>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<(T, String)>>,
+{
+    store.ensure_branch(&plan.branch_id).await?;
+    if plan.provider != LedgerProvider::Zfs {
+        anyhow::bail!("production ZFS allocation requires a ZFS resource intent");
+    }
+    store
+        .provision_fenced(plan, |_intent| async move {
+            allocate()
+                .await
+                .map_err(|error| ah_local_db::Error::generic(format!("{error:#}")))
+        })
+        .await
+        .map_err(anyhow::Error::from)
+}
+
+async fn resolve_zfs_workspace_cleanup_intent(
+    store: &ResourceIntentStore,
+    cleanup_token: &str,
+) -> anyhow::Result<ResourceIntent> {
+    let targets = zfs_cleanup_targets(cleanup_token).map_err(anyhow::Error::from)?;
+    let planned_clone = targets
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("ZFS cleanup token has no clone target"))?;
+    let (_, branch_id) = planned_clone
+        .rsplit_once(crate::resource_provider::zfs_identity::ZFS_BRANCH_MARKER)
+        .ok_or_else(|| {
+            anyhow::anyhow!("ZFS cleanup target does not contain a durable branch identity")
+        })?;
+    let token = format!("zfs-workspace:{branch_id}");
+    let intent = store.get_by_token(&token).await?.ok_or_else(|| {
+        anyhow::anyhow!("refusing ZFS cleanup without a matching resource intent")
+    })?;
+    let expected = zfs_workspace_cleanup_token_from_intent(&intent)?;
+    if expected != cleanup_token
+        || intent.planned_name != *planned_clone
+        || intent
+            .resource_identity
+            .as_deref()
+            .is_some_and(|identity| identity != planned_clone)
+    {
+        anyhow::bail!("ZFS cleanup token does not match its exact durable resource intent");
+    }
+    Ok(intent)
+}
+
 /// Parse the output of the `mount` command to extract ZFS mount points.
 ///
 /// This function parses the standard mount command output format:
@@ -767,19 +1493,42 @@ enum ZfsCleanupAction {
 }
 
 trait ZfsCleanupExecutor {
-    fn execute_zfs_cleanup_action(&self, action: &ZfsCleanupAction, lifecycle: &str) -> Result<()>;
+    fn execute_zfs_cleanup_action(
+        &self,
+        action: &ZfsCleanupAction,
+        lifecycle: &str,
+        exact_identity: Option<(&str, &str)>,
+    ) -> Result<()>;
 }
 
 impl ZfsCleanupExecutor for DaemonClient {
-    fn execute_zfs_cleanup_action(&self, action: &ZfsCleanupAction, lifecycle: &str) -> Result<()> {
+    fn execute_zfs_cleanup_action(
+        &self,
+        action: &ZfsCleanupAction,
+        lifecycle: &str,
+        exact_identity: Option<(&str, &str)>,
+    ) -> Result<()> {
         match action {
             ZfsCleanupAction::Unmount(dataset) => {
-                self.unmount_zfs_owned(dataset, ZfsProvider::resource_policy(lifecycle))
-                    .map_err(|err| {
-                        ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
-                            "failed to unmount ZFS dataset {dataset}: {err}"
-                        ))
-                    })?;
+                let result = match exact_identity {
+                    Some((branch, lease_id)) => self.unmount_zfs_exact(
+                        dataset,
+                        ZfsProvider::exact_resource_policy(lifecycle, branch, lease_id),
+                    ),
+                    None => {
+                        self.unmount_zfs_owned(dataset, ZfsProvider::resource_policy(lifecycle))
+                    }
+                };
+                if let Err(err) = result {
+                    if exact_identity.is_none()
+                        && crate::resource_provider::is_absent_error(&err.to_string())
+                    {
+                        return Ok(());
+                    }
+                    return Err(ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
+                        "failed to unmount ZFS dataset {dataset}: {err}"
+                    )));
+                }
             }
             ZfsCleanupAction::RemoveDirectory(path) => match std::fs::remove_dir_all(path) {
                 Ok(()) => {}
@@ -792,13 +1541,23 @@ impl ZfsCleanupExecutor for DaemonClient {
                 }
             },
             ZfsCleanupAction::Delete(target) => {
-                self.delete_zfs_owned(target, ZfsProvider::resource_policy(lifecycle)).map_err(
-                    |err| {
-                        ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
-                            "failed to delete ZFS target {target}: {err}"
-                        ))
-                    },
-                )?;
+                let result = match exact_identity {
+                    Some((branch, lease_id)) => self.delete_zfs_exact(
+                        target,
+                        ZfsProvider::exact_resource_policy(lifecycle, branch, lease_id),
+                    ),
+                    None => self.delete_zfs_owned(target, ZfsProvider::resource_policy(lifecycle)),
+                };
+                if let Err(err) = result {
+                    if exact_identity.is_none()
+                        && crate::resource_provider::is_absent_error(&err.to_string())
+                    {
+                        return Ok(());
+                    }
+                    return Err(ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
+                        "failed to delete ZFS target {target}: {err}"
+                    )));
+                }
             }
         }
         Ok(())
@@ -848,6 +1607,51 @@ fn zfs_branch_cleanup_plan(clone: &str) -> Result<Vec<ZfsCleanupAction>> {
     zfs_partial_cleanup_plan(None, Some(clone))
 }
 
+/// Parse an ephemeral cleanup token into exact child-before-parent targets.
+pub fn zfs_cleanup_targets(token: &str) -> Result<Vec<String>> {
+    if let Some(rest) = token.strip_prefix("zfs:cow-v2:") {
+        let (snapshot_len, targets) = rest.split_once(':').ok_or_else(|| {
+            ah_fs_snapshots_traits::Error::provider("invalid ZFS CoW v2 cleanup token")
+        })?;
+        let snapshot_len = snapshot_len.parse::<usize>().map_err(|_| {
+            ah_fs_snapshots_traits::Error::provider("invalid ZFS CoW v2 snapshot length")
+        })?;
+        let snapshot = targets.get(..snapshot_len).ok_or_else(|| {
+            ah_fs_snapshots_traits::Error::provider("invalid ZFS CoW v2 snapshot boundary")
+        })?;
+        let clone = targets.get(snapshot_len..).ok_or_else(|| {
+            ah_fs_snapshots_traits::Error::provider("invalid ZFS CoW v2 clone boundary")
+        })?;
+        if snapshot.is_empty() || clone.is_empty() {
+            return Err(ah_fs_snapshots_traits::Error::provider(
+                "invalid empty ZFS CoW v2 cleanup target",
+            ));
+        }
+        Ok(vec![clone.to_string(), snapshot.to_string()])
+    } else if let Some(rest) = token.strip_prefix("zfs:cow:") {
+        let (snapshot, clone) = rest.split_once(':').ok_or_else(|| {
+            ah_fs_snapshots_traits::Error::provider("invalid ZFS CoW cleanup token")
+        })?;
+        if snapshot.is_empty() || clone.is_empty() {
+            return Err(ah_fs_snapshots_traits::Error::provider(
+                "invalid empty ZFS CoW cleanup target",
+            ));
+        }
+        Ok(vec![clone.to_string(), snapshot.to_string()])
+    } else if let Some(clone) = token.strip_prefix("zfs:branch:") {
+        if clone.is_empty() {
+            return Err(ah_fs_snapshots_traits::Error::provider(
+                "invalid empty ZFS branch cleanup target",
+            ));
+        }
+        Ok(vec![clone.to_string()])
+    } else {
+        Err(ah_fs_snapshots_traits::Error::provider(
+            "cleanup token does not identify an ephemeral ZFS workspace",
+        ))
+    }
+}
+
 fn zfs_snapshot_cleanup_plan(snapshot: &str) -> Result<Vec<ZfsCleanupAction>> {
     if snapshot.trim().is_empty() {
         return Err(ah_fs_snapshots_traits::Error::provider(
@@ -874,10 +1678,11 @@ fn execute_zfs_cleanup_plan<E: ZfsCleanupExecutor + ?Sized>(
     executor: &E,
     actions: &[ZfsCleanupAction],
     lifecycle: &str,
+    exact_identity: Option<(&str, &str)>,
 ) -> Result<()> {
     let mut failures = Vec::new();
     for action in actions {
-        if let Err(error) = executor.execute_zfs_cleanup_action(action, lifecycle) {
+        if let Err(error) = executor.execute_zfs_cleanup_action(action, lifecycle, exact_identity) {
             failures.push(format!("{action:?}: {error}"));
             // The origin snapshot is authorized as part of the closure, but it
             // must never be attempted while its exact clone still exists.
@@ -899,14 +1704,26 @@ struct PartialZfsCleanup<'a, E: ZfsCleanupExecutor + ?Sized> {
     executor: &'a E,
     snapshot_to_delete: Option<String>,
     clone_to_delete: Option<String>,
+    exact_identity: Option<(String, String)>,
 }
 
 impl<'a, E: ZfsCleanupExecutor + ?Sized> PartialZfsCleanup<'a, E> {
+    #[cfg(test)]
     fn new(executor: &'a E) -> Self {
         Self {
             executor,
             snapshot_to_delete: None,
             clone_to_delete: None,
+            exact_identity: None,
+        }
+    }
+
+    fn new_exact(executor: &'a E, branch: &str, lease_id: &str) -> Self {
+        Self {
+            executor,
+            snapshot_to_delete: None,
+            clone_to_delete: None,
+            exact_identity: Some((branch.to_string(), lease_id.to_string())),
         }
     }
 
@@ -946,9 +1763,14 @@ impl<E: ZfsCleanupExecutor + ?Sized> Drop for PartialZfsCleanup<'_, E> {
                 actions = ?plan,
                 "rolling back partially prepared ZFS resources"
             );
-            if let Err(error) =
-                execute_zfs_cleanup_plan(self.executor, &plan, ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE)
-            {
+            if let Err(error) = execute_zfs_cleanup_plan(
+                self.executor,
+                &plan,
+                ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+                self.exact_identity
+                    .as_ref()
+                    .map(|(branch, lease)| (branch.as_str(), lease.as_str())),
+            ) {
                 tracing::warn!(
                     error = %error,
                     actions = ?plan,
@@ -973,77 +1795,12 @@ impl FsSnapshotProvider for ZfsProvider {
     fn prepare_writable_workspace_with_branch(
         &self,
         _repo: &Path,
-        mode: WorkingCopyMode,
+        _mode: WorkingCopyMode,
         branch_id: &str,
     ) -> Result<PreparedWorkspace> {
-        match mode {
-            WorkingCopyMode::CowOverlay => {
-                // For ZFS, the branch_id can be:
-                // 1. A dataset/clone name (e.g., "pool/dataset-ah_clone_xxx")
-                // 2. A mount path of an existing clone
-                //
-                // First, try to interpret branch_id as a path directly
-                let path = PathBuf::from(branch_id);
-                if path.is_absolute() && path.exists() && path.is_dir() {
-                    tracing::info!(
-                        branch_id = %branch_id,
-                        "Reusing existing ZFS clone by path"
-                    );
-                    return Ok(PreparedWorkspace {
-                        exec_path: path,
-                        working_copy: mode,
-                        provider: self.kind(),
-                        cleanup_token: format!("zfs:reuse:{}", branch_id),
-                    });
-                }
-
-                // Try to interpret branch_id as a dataset name and get its mountpoint
-                let output = std::process::Command::new("zfs")
-                    .args(["get", "-H", "-o", "value", "mountpoint", branch_id])
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .output()?;
-
-                if !output.status.success() {
-                    return Err(ah_fs_snapshots_traits::Error::provider(format!(
-                        "ZFS clone '{}' not found",
-                        branch_id
-                    )));
-                }
-
-                let mountpoint = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if mountpoint.is_empty() || mountpoint == "none" || mountpoint == "legacy" {
-                    return Err(ah_fs_snapshots_traits::Error::provider(format!(
-                        "ZFS clone '{}' is not mounted",
-                        branch_id
-                    )));
-                }
-
-                let exec_path = PathBuf::from(&mountpoint);
-                if !exec_path.exists() {
-                    return Err(ah_fs_snapshots_traits::Error::provider(format!(
-                        "ZFS clone mountpoint '{}' does not exist",
-                        mountpoint
-                    )));
-                }
-
-                tracing::info!(
-                    branch_id = %branch_id,
-                    exec_path = %exec_path.display(),
-                    "Reusing existing ZFS clone"
-                );
-
-                Ok(PreparedWorkspace {
-                    exec_path,
-                    working_copy: mode,
-                    provider: self.kind(),
-                    cleanup_token: format!("zfs:reuse:{}", branch_id),
-                })
-            }
-            _ => Err(ah_fs_snapshots_traits::Error::provider(
-                "ZFS branch reuse only supports CowOverlay mode",
-            )),
-        }
+        Err(ah_fs_snapshots_traits::Error::provider(format!(
+            "raw ZFS branch reuse for '{branch_id}' is disabled; enter the exact durable branch through its ledger-backed launch path"
+        )))
     }
 
     fn detect_capabilities(&self, repo: &Path) -> ProviderCapabilities {
@@ -1093,194 +1850,25 @@ impl FsSnapshotProvider for ZfsProvider {
         repo: &Path,
         mode: WorkingCopyMode,
     ) -> Result<PreparedWorkspace> {
-        match mode {
-            WorkingCopyMode::InPlace => {
-                // For in-place mode, just return the repo path directly
-                Ok(PreparedWorkspace {
-                    exec_path: repo.to_path_buf(),
-                    working_copy: mode,
-                    provider: self.kind(),
-                    cleanup_token: format!("zfs:inplace:{}", repo.display()),
-                })
-            }
-            WorkingCopyMode::CowOverlay => {
-                // Check if daemon is available before proceeding
-                if !self.daemon_available() {
-                    return Err(ah_fs_snapshots_traits::Error::provider(
-                        "ZFS daemon not available - required for privileged operations",
-                    ));
-                }
-
-                // ZFS CoW overlay mode: create snapshot + clone
-                let (dataset, dataset_mountpoint) =
-                    self.get_dataset_and_mountpoint_for_path(repo)?;
-                self.daemon_client.validate_zfs_dataset(&dataset).map_err(|e| {
-                    ah_fs_snapshots_traits::Error::provider(format!(
-                        "ZFS daemon cannot manage dataset '{}': {}",
-                        dataset, e
-                    ))
-                })?;
-                let workspace_relpath = repo.strip_prefix(&dataset_mountpoint).map_err(|e| {
-                    ah_fs_snapshots_traits::Error::provider(format!(
-                        "Failed to compute dataset-relative workspace path for {} (mountpoint={}): {}",
-                        repo.display(),
-                        dataset_mountpoint.display(),
-                        e
-                    ))
-                })?;
-                let workspace_relpath = Self::normalize_dataset_relpath(workspace_relpath)?;
-
-                let unique_id = ah_fs_snapshots_traits::generate_unique_id();
-                let snapshot_name = format!("{}@ah_snapshot_{}", dataset, unique_id);
-                let clone_name = format!("{}-ah_clone_{}", dataset, unique_id);
-                let resource_identity =
-                    Self::resource_identity(&unique_id, ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE);
-                // Crash-leak root cause: this guard only runs during Rust unwinding/Drop.
-                // SIGKILL or host loss between either ZFS create and cleanup-token handoff
-                // bypasses it, so both resources also need durable substrate identity that
-                // the startup/periodic reconciler can discover without this process.
-                let mut partial_cleanup = PartialZfsCleanup::new(&self.daemon_client);
-
-                // Create snapshot via daemon
-                tracing::debug!("Requesting ZFS snapshot {} -> {}", dataset, snapshot_name);
-                self.daemon_client
-                    .snapshot_zfs_owned(&dataset, &snapshot_name, resource_identity.clone())
-                    .map_err(|e| {
-                        ah_fs_snapshots_traits::Error::provider(format!(
-                            "Failed to create ZFS snapshot: {}",
-                            e
-                        ))
-                    })?;
-                partial_cleanup.track_snapshot(snapshot_name.clone());
-
-                // Create clone via daemon
-                tracing::debug!("Requesting ZFS clone {} -> {}", snapshot_name, clone_name);
-                let mountpoint = match self.daemon_client.clone_zfs_owned(
-                    &snapshot_name,
-                    &clone_name,
-                    resource_identity,
-                ) {
-                    Ok(mountpoint) => {
-                        partial_cleanup.track_clone(clone_name.clone());
-                        mountpoint
-                    }
-                    Err(err) => {
-                        let message = err.to_string();
-                        if message.to_ascii_lowercase().contains("already mounted")
-                            || message.contains("could not be mounted")
-                        {
-                            partial_cleanup.track_clone(clone_name.clone());
-                            tracing::warn!(
-                                clone = %clone_name,
-                                error = %message,
-                                "ZFS clone reported mount error; attempting provider-side recovery"
-                            );
-                            None
-                        } else {
-                            return Err(ah_fs_snapshots_traits::Error::provider(format!(
-                                "Failed to create ZFS clone: {}",
-                                err
-                            )));
-                        }
-                    }
-                };
-                tracing::debug!("Clone mountpoint result: {:?}", mountpoint);
-
-                let clone_mountpoint = match mountpoint {
-                    Some(path) if path != "none" && path != "legacy" => PathBuf::from(path),
-                    _ => Self::mount_clone_dataset(&clone_name)?,
-                };
-
-                let exec_path = clone_mountpoint.join(&workspace_relpath);
-                if !exec_path.is_dir() {
-                    return Err(ah_fs_snapshots_traits::Error::provider(format!(
-                        "ZFS clone mounted at '{}' but workspace path '{}' was not found inside it",
-                        clone_mountpoint.display(),
-                        exec_path.display()
-                    )));
-                }
-
-                let workspace = PreparedWorkspace {
-                    exec_path,
-                    working_copy: mode,
-                    provider: self.kind(),
-                    cleanup_token: format!("zfs:cow:{}:{}", snapshot_name, clone_name),
-                };
-                partial_cleanup.disarm();
-                Ok(workspace)
-            }
-            WorkingCopyMode::Isolated => {
-                // Isolated maps to CowOverlay for ZFS (CoW clone).
-                self.prepare_writable_workspace(repo, WorkingCopyMode::CowOverlay)
-            }
-            WorkingCopyMode::Worktree => Err(ah_fs_snapshots_traits::Error::provider(
-                "ZFS worktree mode not implemented - use CowOverlay or Isolated",
-            )),
+        if mode == WorkingCopyMode::InPlace {
+            Ok(PreparedWorkspace {
+                exec_path: repo.to_path_buf(),
+                working_copy: mode,
+                provider: self.kind(),
+                cleanup_token: format!("zfs:inplace:{}", repo.display()),
+            })
+        } else {
+            Err(ah_fs_snapshots_traits::Error::provider(
+                "raw ZFS workspace allocation is disabled; use the ledger-backed plan/allocate API",
+            ))
         }
     }
 
     fn snapshot_now(&self, ws: &PreparedWorkspace, label: Option<&str>) -> Result<SnapshotRef> {
-        let (dataset, dataset_mountpoint) =
-            self.get_dataset_and_mountpoint_for_path(&ws.exec_path)?;
-        let workspace_relpath = ws.exec_path.strip_prefix(&dataset_mountpoint).map_err(|e| {
-            ah_fs_snapshots_traits::Error::provider(format!(
-                "Failed to compute dataset-relative workspace path for {} (mountpoint={}): {}",
-                ws.exec_path.display(),
-                dataset_mountpoint.display(),
-                e
-            ))
-        })?;
-        let workspace_relpath = Self::normalize_dataset_relpath(workspace_relpath)?;
-
-        let unique_id = ah_fs_snapshots_traits::generate_unique_id();
-        let snapshot_name = format!("{}@ah_session_{}", dataset, unique_id);
-
-        // Create snapshot via daemon
-        self.daemon_client
-            .snapshot_zfs_owned(
-                &dataset,
-                &snapshot_name,
-                Self::resource_identity(&unique_id, ZFS_LIFECYCLE_RETAINED_SNAPSHOT),
-            )
-            .map_err(|e| {
-                ah_fs_snapshots_traits::Error::provider(format!(
-                    "Failed to create ZFS snapshot: {}",
-                    e
-                ))
-            })?;
-
-        // Find the dataset mountpoint to calculate workspace_path relative to it.
-        // This is needed because ZFS snapshots are dataset-level, not workspace-level.
-        let mountpoint = self.get_dataset_mountpoint(&dataset)?;
-
-        let mut meta = HashMap::new();
-        meta.insert("dataset".to_string(), dataset.clone());
-        meta.insert(
-            "mountpoint".to_string(),
-            mountpoint.to_string_lossy().to_string(),
-        );
-        meta.insert(
-            "workspace_path".to_string(),
-            ws.exec_path.to_string_lossy().to_string(),
-        );
-        meta.insert("timestamp".to_string(), chrono::Utc::now().to_rfc3339());
-        meta.insert(
-            "zfs_lifecycle".to_string(),
-            ZFS_LIFECYCLE_RETAINED_SNAPSHOT.to_string(),
-        );
-        if !workspace_relpath.as_os_str().is_empty() {
-            meta.insert(
-                "workspace_relpath".to_string(),
-                workspace_relpath.to_string_lossy().to_string(),
-            );
-        }
-
-        Ok(SnapshotRef {
-            id: snapshot_name,
-            label: label.map(|s| s.to_string()),
-            provider: self.kind(),
-            meta,
-        })
+        let _ = (ws, label);
+        Err(ah_fs_snapshots_traits::Error::provider(
+            "raw retained ZFS snapshot allocation is disabled; use the ledger-backed retained-snapshot plan/allocate API",
+        ))
     }
 
     fn mount_readonly(&self, snap: &SnapshotRef) -> Result<PathBuf> {
@@ -1344,84 +1932,12 @@ impl FsSnapshotProvider for ZfsProvider {
     fn branch_from_snapshot(
         &self,
         snap: &SnapshotRef,
-        mode: WorkingCopyMode,
+        _mode: WorkingCopyMode,
     ) -> Result<PreparedWorkspace> {
-        match mode {
-            WorkingCopyMode::CowOverlay => {
-                let unique_id = self.generate_unique_id();
-                let dataset = snap
-                    .meta
-                    .get("dataset")
-                    .cloned()
-                    .or_else(|| snap.id.split('@').next().map(|s| s.to_string()))
-                    .unwrap_or_default();
-                let clone_name = format!("{}-ah_branch_{}", dataset, unique_id);
-                let resource_identity =
-                    Self::resource_identity(&unique_id, ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE);
-                let mut partial_cleanup = PartialZfsCleanup::new(&self.daemon_client);
-
-                // Create clone from the snapshot via daemon
-                let mountpoint = match self.daemon_client.clone_zfs_owned(
-                    &snap.id,
-                    &clone_name,
-                    resource_identity,
-                ) {
-                    Ok(mountpoint) => {
-                        partial_cleanup.track_clone(clone_name.clone());
-                        mountpoint
-                    }
-                    Err(err) => {
-                        let message = err.to_string();
-                        if message.to_ascii_lowercase().contains("already mounted")
-                            || message.contains("could not be mounted")
-                        {
-                            partial_cleanup.track_clone(clone_name.clone());
-                            tracing::warn!(
-                                clone = %clone_name,
-                                error = %message,
-                                "ZFS clone reported mount error; attempting provider-side recovery"
-                            );
-                            None
-                        } else {
-                            return Err(ah_fs_snapshots_traits::Error::provider(format!(
-                                "Failed to create ZFS clone: {}",
-                                err
-                            )));
-                        }
-                    }
-                };
-
-                let clone_mountpoint = match mountpoint {
-                    Some(path) if path != "none" && path != "legacy" => PathBuf::from(path),
-                    _ => Self::mount_clone_dataset(&clone_name)?,
-                };
-
-                let exec_path = match Self::parse_workspace_relpath(&snap.meta)? {
-                    Some(relpath) => clone_mountpoint.join(relpath),
-                    None => clone_mountpoint.clone(),
-                };
-
-                if !exec_path.is_dir() {
-                    return Err(ah_fs_snapshots_traits::Error::provider(format!(
-                        "ZFS clone mounted at '{}' but workspace path '{}' was not found inside it",
-                        clone_mountpoint.display(),
-                        exec_path.display()
-                    )));
-                }
-
-                let workspace = PreparedWorkspace {
-                    exec_path,
-                    working_copy: mode,
-                    provider: self.kind(),
-                    cleanup_token: format!("zfs:branch:{}", clone_name),
-                };
-                partial_cleanup.disarm();
-                Ok(workspace)
-            }
-            _ => Err(ah_fs_snapshots_traits::Error::provider(
-                "ZFS branching only supports CowOverlay mode",
-            )),
-        }
+        Err(ah_fs_snapshots_traits::Error::provider(format!(
+            "raw ZFS branch allocation from '{}' is disabled; use the ledger-backed plan/allocate API",
+            snap.id
+        )))
     }
 
     fn list_snapshots(
@@ -1542,41 +2058,49 @@ impl FsSnapshotProvider for ZfsProvider {
     }
 
     fn delete_snapshot(&self, snap: &SnapshotRef) -> Result<()> {
+        if snap.meta.contains_key("resource_intent_token")
+            || snap.meta.contains_key("resource_branch_id")
+        {
+            return Err(ah_fs_snapshots_traits::Error::provider(
+                "durable retained ZFS snapshot deletion requires the ledger-backed async API",
+            ));
+        }
         // Route the reclaim through the privileged daemon's `zfs destroy`
         // (Session-Analytics M2). The snapshot id is the fully-qualified
         // ZFS snapshot name (`dataset@snap`), the same identifier
         // `snapshot_usage` queries via `zfs list`.
         validate_zfs_snapshot_client_lifecycle(snap)?;
         let plan = zfs_snapshot_cleanup_plan(&snap.id)?;
-        execute_zfs_cleanup_plan(&self.daemon_client, &plan, ZFS_LIFECYCLE_RETAINED_SNAPSHOT)
+        execute_zfs_cleanup_plan(
+            &self.daemon_client,
+            &plan,
+            ZFS_LIFECYCLE_RETAINED_SNAPSHOT,
+            None,
+        )
     }
 
     fn cleanup(&self, token: &str) -> Result<()> {
         if token.starts_with("zfs:inplace:") {
             // Nothing to cleanup for in-place mode
             Ok(())
-        } else if token.starts_with("zfs:cow:") {
-            // Format: zfs:cow:snapshot_name:clone_name
-            let parts: Vec<&str> = token.split(':').collect();
-            if parts.len() >= 4 {
-                let snapshot = parts[2];
-                let clone = parts[3];
-                let plan = zfs_cow_cleanup_plan(snapshot, clone)?;
-                execute_zfs_cleanup_plan(
-                    &self.daemon_client,
-                    &plan,
-                    ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
-                )?;
-            }
-            Ok(())
-        } else if token.starts_with("zfs:branch:") {
-            // Format: zfs:branch:clone_name
-            let clone = token.strip_prefix("zfs:branch:").unwrap_or(token);
-            let plan = zfs_branch_cleanup_plan(clone)?;
+        } else if token.starts_with("zfs:cow:") || token.starts_with("zfs:cow-v2:") {
+            let targets = zfs_cleanup_targets(token)?;
+            let plan = zfs_cow_cleanup_plan(&targets[1], &targets[0])?;
             execute_zfs_cleanup_plan(
                 &self.daemon_client,
                 &plan,
                 ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+                None,
+            )?;
+            Ok(())
+        } else if token.starts_with("zfs:branch:") {
+            let targets = zfs_cleanup_targets(token)?;
+            let plan = zfs_branch_cleanup_plan(&targets[0])?;
+            execute_zfs_cleanup_plan(
+                &self.daemon_client,
+                &plan,
+                ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+                None,
             )?;
             Ok(())
         } else if token.starts_with("zfs:reuse:") {
@@ -1599,6 +2123,7 @@ impl FsSnapshotProvider for ZfsProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_local_db::ResourceIntentState;
     use std::path::Path;
     use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1619,6 +2144,7 @@ mod tests {
             &self,
             action: &ZfsCleanupAction,
             _lifecycle: &str,
+            _exact_identity: Option<(&str, &str)>,
         ) -> Result<()> {
             self.actions.lock().expect("cleanup actions mutex").push(action.clone());
             Ok(())
@@ -1650,6 +2176,7 @@ mod tests {
             &self,
             action: &ZfsCleanupAction,
             _lifecycle: &str,
+            _exact_identity: Option<(&str, &str)>,
         ) -> Result<()> {
             self.actions.lock().expect("cleanup actions mutex").push(action.clone());
             match action {
@@ -1677,6 +2204,20 @@ mod tests {
         path
     }
 
+    struct FailureLog<'a>(&'a Path);
+
+    impl Drop for FailureLog<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write as _;
+
+                let size = std::fs::metadata(self.0).map(|meta| meta.len()).unwrap_or(0);
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(stderr, "test log: {} ({size} bytes)", self.0.display());
+            }
+        }
+    }
+
     /// Verifies that ZfsProvider is created with correct kind.
     #[test]
     fn test_zfs_provider_creation() {
@@ -1685,17 +2226,87 @@ mod tests {
     }
 
     #[test]
+    fn raw_zfs_workspace_allocators_require_durable_plan_api() {
+        let log = write_test_log(
+            "raw-workspace-allocators-require-ledger",
+            "exercises both generic allocation entry points without requiring a live ZFS host\n",
+        );
+        let _failure_log = FailureLog(&log);
+        let provider = ZfsProvider::new();
+        let prepare = provider
+            .prepare_writable_workspace(Path::new("/unused"), WorkingCopyMode::CowOverlay)
+            .expect_err("raw CoW prepare must fail before substrate discovery");
+        let snapshot = SnapshotRef {
+            id: "pool/work@retained".to_string(),
+            label: None,
+            provider: SnapshotProviderKind::Zfs,
+            meta: HashMap::new(),
+        };
+        let branch = provider
+            .branch_from_snapshot(&snapshot, WorkingCopyMode::CowOverlay)
+            .expect_err("raw snapshot branch must fail before substrate discovery");
+        let prepared = PreparedWorkspace {
+            exec_path: PathBuf::from("/unused"),
+            working_copy: WorkingCopyMode::InPlace,
+            provider: SnapshotProviderKind::Zfs,
+            cleanup_token: "zfs:inplace:/unused".to_string(),
+        };
+        let retained = provider
+            .snapshot_now(&prepared, Some("retained"))
+            .expect_err("raw retained snapshot must fail before substrate discovery");
+        let durable_snapshot = SnapshotRef {
+            id: "pool/work@ah_snapshot_durable".to_string(),
+            label: None,
+            provider: SnapshotProviderKind::Zfs,
+            meta: HashMap::from([
+                ("resource_branch_id".to_string(), "durable".to_string()),
+                (
+                    "resource_intent_token".to_string(),
+                    "zfs-retained-snapshot-durable".to_string(),
+                ),
+            ]),
+        };
+        let delete = provider
+            .delete_snapshot(&durable_snapshot)
+            .expect_err("raw durable retained delete must fail before substrate access");
+        let prepare = prepare.to_string();
+        let branch = branch.to_string();
+        let retained = retained.to_string();
+        let delete = delete.to_string();
+        std::fs::write(
+            &log,
+            format!("prepare={prepare}\nbranch={branch}\nretained={retained}\ndelete={delete}\n"),
+        )
+        .expect("write test log");
+        assert!(prepare.contains("ledger-backed plan/allocate API"));
+        assert!(branch.contains("ledger-backed plan/allocate API"));
+        assert!(retained.contains("ledger-backed retained-snapshot plan/allocate API"));
+        assert!(delete.contains("ledger-backed async API"));
+    }
+
+    #[test]
     fn zfs_workspace_and_snapshotref_identities_have_distinct_lifecycles() {
-        let _log_path = write_test_log(
+        let log = write_test_log(
             "workspace-and-snapshotref-lifecycles",
             "verifies ephemeral workspace and branch-clone identities remain distinct from retained SnapshotRef identities\n",
         );
-        let workspace =
-            ZfsProvider::resource_identity("workspace-closure", ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE);
-        let retained =
-            ZfsProvider::resource_identity("snapshotref", ZFS_LIFECYCLE_RETAINED_SNAPSHOT);
-        let branch_clone = ZfsProvider::resource_identity(
+        let _failure_log = FailureLog(&log);
+        let workspace = ZfsProvider::planned_identity_with_lifecycle(
+            "workspace-closure",
+            "workspace-closure",
+            "test-owner",
+            ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+        );
+        let retained = ZfsProvider::planned_identity_with_lifecycle(
+            "snapshotref",
+            "snapshotref",
+            "test-owner",
+            ZFS_LIFECYCLE_RETAINED_SNAPSHOT,
+        );
+        let branch_clone = ZfsProvider::planned_identity_with_lifecycle(
             "branch-from-snapshot",
+            "branch-from-snapshot",
+            "test-owner",
             ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
         );
 
@@ -1714,6 +2325,293 @@ mod tests {
             ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes(),
             "branch clone from a retained SnapshotRef must be ephemeral"
         );
+    }
+
+    #[tokio::test]
+    async fn production_retained_zfs_snapshot_intent_precedes_allocation_and_replays_exactly() {
+        use ah_local_db::{Database, ResourceIntentState};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let log = write_test_log(
+            "production-retained-snapshot-write-ahead-replay",
+            "retained SnapshotRef allocation must observe one exact creating intent before each idempotent substrate attempt\n",
+        );
+        let _failure_log = FailureLog(&log);
+        let db = Database::open_in_memory()
+            .await
+            .unwrap_or_else(|error| panic!("open intent database: {error}; log={}", log.display()));
+        let store = ResourceIntentStore::new(db.pool());
+        let branch_id = "retained-snapshot-replay-test";
+        let token = "zfs-retained-snapshot-replay-test";
+        let snapshot_name = "pool/work@ah_snapshot_retained-snapshot-replay-test";
+        let plan = ZfsRetainedSnapshotPlan {
+            source_dataset: "pool/work".to_string(),
+            snapshot_name: snapshot_name.to_string(),
+            label: Some("checkpoint".to_string()),
+            metadata: HashMap::from([
+                ("dataset".to_string(), "pool/work".to_string()),
+                (
+                    "zfs_lifecycle".to_string(),
+                    ZFS_LIFECYCLE_RETAINED_SNAPSHOT.to_string(),
+                ),
+            ]),
+            identity: ZfsProvider::planned_identity_with_lifecycle(
+                branch_id,
+                token,
+                "test-owner",
+                ZFS_LIFECYCLE_RETAINED_SNAPSHOT,
+            ),
+        };
+        let attempts = Arc::new(AtomicUsize::new(0));
+
+        for expected_attempt in 1..=2 {
+            let observed_attempts = attempts.clone();
+            let expected_snapshot = snapshot_name.to_string();
+            let (snapshot, intent) = ZfsProvider::new()
+                .allocate_retained_snapshot_after_intent_with(
+                    &store,
+                    &plan,
+                    move |committed| async move {
+                    if committed.state != ResourceIntentState::Creating
+                        && committed.state != ResourceIntentState::Running
+                    {
+                        anyhow::bail!("allocation observed invalid intent state {:?}", committed.state);
+                    }
+                    if expected_attempt == 1
+                        && (committed.state != ResourceIntentState::Creating
+                            || committed.resource_identity.is_some())
+                    {
+                        anyhow::bail!(
+                            "first allocation did not observe exact pre-R2 creating intent: {committed:?}"
+                        );
+                    }
+                    observed_attempts.fetch_add(1, Ordering::SeqCst);
+                    Ok(SnapshotRef {
+                        id: expected_snapshot,
+                        label: Some("checkpoint".to_string()),
+                        provider: SnapshotProviderKind::Zfs,
+                        meta: HashMap::new(),
+                    })
+                    },
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "durable retained allocation attempt {expected_attempt}: {error:#}; log={}",
+                        log.display()
+                    )
+                });
+            assert_eq!(snapshot.id, snapshot_name, "log={}", log.display());
+            assert_eq!(intent.branch_id, branch_id, "log={}", log.display());
+            assert_eq!(intent.idempotency_token, token, "log={}", log.display());
+            assert_eq!(
+                intent.resource_identity.as_deref(),
+                Some(snapshot_name),
+                "log={}",
+                log.display()
+            );
+        }
+
+        let intents = store.list_for_branch(branch_id).await.unwrap_or_else(|error| {
+            panic!("list retained intents: {error}; log={}", log.display())
+        });
+        std::fs::write(
+            &log,
+            format!(
+                "attempts={}\nintents={intents:#?}\nplan={plan:#?}\n",
+                attempts.load(Ordering::SeqCst)
+            ),
+        )
+        .expect("write retained replay test log");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2, "log={}", log.display());
+        assert_eq!(intents.len(), 1, "log={}", log.display());
+        assert_eq!(
+            intents[0].resource_kind,
+            "persistent-retained-snapshot",
+            "log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn retained_zfs_explicit_delete_is_exact_confirmed_and_retryable() {
+        use ah_local_db::Database;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let log = write_test_log(
+            "retained-zfs-explicit-delete-exact-confirmed-retryable",
+            "explicit retained deletion must use its durable identity and remain nonterminal until confirmed absent\n",
+        );
+        let _failure_log = FailureLog(&log);
+        let db = Database::open_in_memory()
+            .await
+            .unwrap_or_else(|error| panic!("open intent database: {error}; log={}", log.display()));
+        let store = ResourceIntentStore::new(db.pool());
+        let provider = ZfsProvider::new();
+        let branch_id = "retained-snapshot-delete-test";
+        let token = "zfs-retained-snapshot-delete-test";
+        let snapshot_name = "pool/work@ah_snapshot_retained-snapshot-delete-test";
+        let plan = ZfsRetainedSnapshotPlan {
+            source_dataset: "pool/work".to_string(),
+            snapshot_name: snapshot_name.to_string(),
+            label: Some("checkpoint".to_string()),
+            metadata: HashMap::from([
+                ("dataset".to_string(), "pool/work".to_string()),
+                (
+                    "zfs_lifecycle".to_string(),
+                    ZFS_LIFECYCLE_RETAINED_SNAPSHOT.to_string(),
+                ),
+                ("resource_branch_id".to_string(), branch_id.to_string()),
+                ("resource_intent_token".to_string(), token.to_string()),
+            ]),
+            identity: ZfsProvider::planned_identity_with_lifecycle(
+                branch_id,
+                token,
+                "test-owner",
+                ZFS_LIFECYCLE_RETAINED_SNAPSHOT,
+            ),
+        };
+        let snapshot = plan.metadata.clone();
+        provider
+            .allocate_retained_snapshot_after_intent_with(&store, &plan, |_| async {
+                Ok(SnapshotRef {
+                    id: snapshot_name.to_string(),
+                    label: Some("checkpoint".to_string()),
+                    provider: SnapshotProviderKind::Zfs,
+                    meta: HashMap::new(),
+                })
+            })
+            .await
+            .unwrap_or_else(|error| {
+                panic!("seed retained intent: {error:#}; log={}", log.display())
+            });
+        let snapshot = SnapshotRef {
+            id: snapshot_name.to_string(),
+            label: Some("checkpoint".to_string()),
+            provider: SnapshotProviderKind::Zfs,
+            meta: snapshot,
+        };
+        let cleanup_attempts = Arc::new(AtomicUsize::new(0));
+
+        let failed_attempts = cleanup_attempts.clone();
+        let failed = provider
+            .delete_retained_snapshot_after_intent_with(
+                &store,
+                &snapshot,
+                move |intent| async move {
+                    assert_eq!(intent.branch_id, branch_id);
+                    assert_eq!(intent.idempotency_token, token);
+                    failed_attempts.fetch_add(1, Ordering::SeqCst);
+                    anyhow::bail!("injected exact deletion failure")
+                },
+                |_| async { panic!("confirmation must not run after deletion failure") },
+            )
+            .await;
+        assert!(
+            failed.is_err(),
+            "deletion failure was swallowed; log={}",
+            log.display()
+        );
+        assert_eq!(
+            store.get_by_token(token).await.expect("read intent").expect("intent").state,
+            ResourceIntentState::Terminating,
+            "deletion failure became terminal; log={}",
+            log.display()
+        );
+
+        let unconfirmed_attempts = cleanup_attempts.clone();
+        let unconfirmed = provider
+            .delete_retained_snapshot_after_intent_with(
+                &store,
+                &snapshot,
+                move |_| async move {
+                    unconfirmed_attempts.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                |_| async { Ok(false) },
+            )
+            .await;
+        assert!(
+            unconfirmed.is_err(),
+            "missing list-back confirmation was accepted; log={}",
+            log.display()
+        );
+        assert_eq!(
+            store.get_by_token(token).await.expect("read intent").expect("intent").state,
+            ResourceIntentState::Terminating,
+            "unconfirmed deletion became terminal; log={}",
+            log.display()
+        );
+
+        let confirmed_attempts = cleanup_attempts.clone();
+        let terminated = provider
+            .delete_retained_snapshot_after_intent_with(
+                &store,
+                &snapshot,
+                move |_| async move {
+                    confirmed_attempts.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                |_| async { Ok(true) },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("confirmed delete: {error:#}; log={}", log.display()));
+        assert_eq!(
+            terminated.state,
+            ResourceIntentState::Terminated,
+            "log={}",
+            log.display()
+        );
+
+        provider
+            .delete_retained_snapshot_after_intent_with(
+                &store,
+                &snapshot,
+                |_| async { panic!("terminal replay must not reissue retained deletion") },
+                |_| async { Ok(true) },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("terminal replay: {error:#}; log={}", log.display()));
+        assert_eq!(
+            cleanup_attempts.load(Ordering::SeqCst),
+            3,
+            "log={}",
+            log.display()
+        );
+
+        let mut mismatched = snapshot.clone();
+        mismatched.meta.insert(
+            "resource_intent_token".to_string(),
+            "zfs-retained-snapshot-foreign".to_string(),
+        );
+        let mismatch = provider
+            .delete_retained_snapshot_after_intent_with(
+                &store,
+                &mismatched,
+                |_| async { panic!("mismatched SnapshotRef reached deletion") },
+                |_| async { panic!("mismatched SnapshotRef reached confirmation") },
+            )
+            .await;
+        assert!(
+            mismatch.is_err(),
+            "mismatched authority was accepted; log={}",
+            log.display()
+        );
+        std::fs::write(
+            &log,
+            format!(
+                "cleanup_attempts={}\nterminal_state={:?}\nmismatch={mismatch:#?}\n",
+                cleanup_attempts.load(Ordering::SeqCst),
+                terminated.state,
+            ),
+        )
+        .expect("write retained deletion log");
     }
 
     /// Verifies that non-ZFS paths report zero capability score.
@@ -1906,16 +2804,18 @@ mod tests {
     /// behind.
     #[test]
     fn zfs_cleanup_plan_reports_failures_after_attempting_all_actions() {
-        let _log_path = write_test_log(
+        let log = write_test_log(
             "cleanup-plan-reports-failures",
             "verifies failed cleanup actions are surfaced after the full plan is attempted\n",
         );
+        let _failure_log = FailureLog(&log);
         let clone = "pool/work-ah_clone_cleanup_failure";
         let plan = zfs_branch_cleanup_plan(clone).expect("AH-owned clone is cleanable");
         let executor = FailingZfsCleanupExecutor::new(true, true);
 
-        let error = execute_zfs_cleanup_plan(&executor, &plan, ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE)
-            .expect_err("failed unmount/delete actions must make cleanup fail");
+        let error =
+            execute_zfs_cleanup_plan(&executor, &plan, ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, None)
+                .expect_err("failed unmount/delete actions must make cleanup fail");
 
         assert_eq!(executor.actions(), plan);
         let message = error.to_string();
@@ -1935,12 +2835,13 @@ mod tests {
             "cow-clone-failure-preserves-origin",
             "failed exact clone deletion must suppress the origin delete action\n",
         );
+        let _failure_log = FailureLog(&log);
         let clone = "pool/work-ah_clone_failure";
         let snapshot = "pool/work@origin";
         let plan = zfs_cow_cleanup_plan(snapshot, clone).expect("valid closure plan");
         let executor = FailingZfsCleanupExecutor::new(false, true);
 
-        execute_zfs_cleanup_plan(&executor, &plan, ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE)
+        execute_zfs_cleanup_plan(&executor, &plan, ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, None)
             .expect_err("clone deletion failure must fail cleanup");
 
         assert_eq!(
@@ -2095,6 +2996,25 @@ mod tests {
         );
         assert!(
             matches!(actions.first(), Some(ZfsCleanupAction::Unmount(target)) if target == "pool/important_dataset")
+        );
+    }
+
+    #[test]
+    fn zfs_cow_v2_cleanup_token_preserves_colons_in_exact_names() {
+        let snapshot = "pool:zone/work@snap:1";
+        let clone = "pool:zone/work-ah:branch";
+        let token = format!("zfs:cow-v2:{}:{snapshot}{clone}", snapshot.len());
+        let log = write_test_log(
+            "cow-v2-colon-boundaries",
+            &format!("token={token}\nsnapshot={snapshot}\nclone={clone}\n"),
+        );
+        let _failure_log = FailureLog(&log);
+
+        assert_eq!(
+            zfs_cleanup_targets(&token).expect("parse v2 cleanup token"),
+            vec![clone.to_string(), snapshot.to_string()],
+            "log={}",
+            log.display()
         );
     }
 

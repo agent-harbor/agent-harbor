@@ -10,8 +10,13 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+zfs = ["ah-fs-snapshots/zfs"]
+
 [dependencies]
 ah-fs-snapshots = { workspace = true }
+ah-local-db = { workspace = true }
 ah-recorder = { workspace = true }
 anyhow = { workspace = true }
 tokio = { workspace = true }

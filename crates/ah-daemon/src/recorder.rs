@@ -987,19 +987,10 @@ pub fn default_recordings_dir() -> PathBuf {
 /// Returned as a plain path (no `sqlite:` prefix).  The REST server's
 /// connection layer adds the URL scheme.
 pub fn default_daemon_db_path() -> PathBuf {
-    if let Ok(p) = std::env::var("AH_DAEMON_DB_PATH") {
-        return PathBuf::from(p);
-    }
-    if let Ok(ah_home) = std::env::var("AH_HOME") {
-        return PathBuf::from(ah_home).join("daemon.sqlite");
-    }
-    let base = dirs::data_dir().unwrap_or_else(|| {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".local")
-            .join("share")
-    });
-    crate::paths::with_worktree_isolation(base.join("agent-harbor")).join("daemon.sqlite")
+    ah_local_db::Database::default_daemon_path().unwrap_or_else(|error| {
+        tracing::warn!(%error, "failed to resolve daemon database path; using local fallback");
+        PathBuf::from("daemon.sqlite")
+    })
 }
 
 // ---------------------------------------------------------------------------

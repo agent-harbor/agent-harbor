@@ -263,7 +263,7 @@ pub(crate) fn display_name_from_stamp(name: &str) -> Option<String> {
 /// allocation (R1), so a failure to reach the ledger is fatal rather than
 /// silently skipped.
 pub(crate) async fn open_branch_intent_db() -> Result<Database> {
-    Database::open_default()
+    Database::open_daemon_default()
         .await
         .map_err(|e| anyhow::anyhow!("failed to open resource-intent ledger: {e}"))
 }

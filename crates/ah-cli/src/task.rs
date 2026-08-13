@@ -851,6 +851,13 @@ impl TaskCommands {
     }
 }
 
+fn launched_workspace_path(planned_path: &Path, launched_working_dirs: &[PathBuf]) -> PathBuf {
+    launched_working_dirs
+        .first()
+        .cloned()
+        .unwrap_or_else(|| planned_path.to_path_buf())
+}
+
 impl TaskCreateArgs {
     const BROWSER_AUTOMATION_DISABLED_ERROR: &'static str =
         "Browser automation is disabled for this release; this path is intentionally blocked";
@@ -1527,16 +1534,24 @@ impl TaskCreateArgs {
                 manager.launch_task(launch_params.clone()).await
             };
 
-            let session_ids = match launch_result {
-                TaskLaunchResult::Success { ref session_ids, .. } if !session_ids.is_empty() => {
-                    session_ids.clone()
-                }
-                TaskLaunchResult::Success { .. } => vec![session_id.clone()],
+            let (session_ids, launched_working_dirs) = match launch_result {
+                TaskLaunchResult::Success {
+                    ref session_ids,
+                    ref working_dirs,
+                } if !session_ids.is_empty() => (session_ids.clone(), working_dirs.clone()),
+                TaskLaunchResult::Success {
+                    ref working_dirs, ..
+                } => (vec![session_id.clone()], working_dirs.clone()),
                 TaskLaunchResult::Failure { ref error } => {
                     anyhow::bail!("Failed to launch task via task manager: {}", error);
                 }
             };
-            let effective_session_id = session_ids.first().cloned().unwrap_or_else(|| session_id.clone());
+            let effective_session_id =
+                session_ids.first().cloned().unwrap_or_else(|| session_id.clone());
+            let effective_workspace_path = launched_workspace_path(
+                &prepared_workspace.exec_path,
+                &launched_working_dirs,
+            );
 
             // Create session record
             let workspace_meta = serde_json::json!({
@@ -1574,7 +1589,7 @@ impl TaskCreateArgs {
                 pid_agent: None,
                 status: "running".to_string(),
                 log_path: None,
-                workspace_path: Some(prepared_workspace.exec_path.to_string_lossy().to_string()),
+                workspace_path: Some(effective_workspace_path.to_string_lossy().to_string()),
                 started_at: chrono::Utc::now().to_rfc3339(),
                 ended_at: None,
                 agent_config: Some(agent_meta.to_string()),
@@ -1599,7 +1614,7 @@ impl TaskCreateArgs {
                 .create(&ah_local_db::CreateTaskParams {
                     id: Some(task_id.clone()),
                     prompt: processed_prompt.clone(),
-                    workspace_path: Some(prepared_workspace.exec_path.to_string_lossy().to_string()),
+                    workspace_path: Some(effective_workspace_path.to_string_lossy().to_string()),
                     created_by_user_id: None,
                 })
                 .await
@@ -2214,6 +2229,26 @@ impl TaskCreateArgs {
             );
 
             return Ok(prepared_workspace);
+        }
+
+        // The local task manager is the production owner of isolated task
+        // workspaces and invokes `ah branch create` during prepare_session.
+        // Do not allocate a preliminary ZFS closure here merely for telemetry:
+        // that would create a second session resource outside the manager's
+        // lifecycle. Preserve the selected provider/mode as a plan marker; the
+        // manager performs the sole durable allocation before agent launch.
+        let plans_zfs = fs_snapshots == crate::tui::FsSnapshotsType::Zfs
+            || (fs_snapshots == crate::tui::FsSnapshotsType::Auto
+                && ah_fs_snapshots::provider_for(repo_root).ok().is_some_and(|provider| {
+                    provider.kind() == ah_fs_snapshots::SnapshotProviderKind::Zfs
+                }));
+        if plans_zfs {
+            return Ok(PreparedWorkspace {
+                exec_path: repo_root.to_path_buf(),
+                working_copy: ah_fs_snapshots::WorkingCopyMode::Isolated,
+                provider: ah_fs_snapshots::SnapshotProviderKind::Zfs,
+                cleanup_token: String::new(),
+            });
         }
 
         let prepared_workspace =
@@ -3517,6 +3552,46 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("create task test log dir");
         dir
+    }
+
+    struct M19FailureLog(PathBuf);
+
+    impl Drop for M19FailureLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = fs::metadata(&self.0).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.0.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn task_persists_the_workspace_returned_by_production_launch() {
+        let dir = unique_task_test_log_dir("task-persists-production-workspace");
+        let log = dir.join("full-output.log");
+        let _failure_log = M19FailureLog(log.clone());
+        let planned = PathBuf::from("/source/repository");
+        let allocated = PathBuf::from("/zfs/work-ah_branch_session-1");
+        let selected = launched_workspace_path(&planned, std::slice::from_ref(&allocated));
+        let fallback = launched_workspace_path(&planned, &[]);
+        fs::write(
+            &log,
+            format!("planned={planned:?}\nallocated={allocated:?}\nselected={selected:?}\nfallback={fallback:?}\n"),
+        )
+        .expect("write task workspace log");
+
+        assert_eq!(
+            selected, allocated,
+            "durable records must use the task manager's allocated clone"
+        );
+        assert_eq!(
+            fallback, planned,
+            "legacy launchers without paths retain the plan path"
+        );
     }
 
     fn zfs_snapshot_ids_for(path: &Path) -> Result<HashSet<String>> {

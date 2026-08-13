@@ -2191,7 +2191,10 @@ impl AgentStartArgs {
         let ah_path =
             ah_full_path().map_err(|e| anyhow::anyhow!("Failed to get ah binary path: {}", e))?;
         let mut cmd = Command::new(ah_path);
-        cmd.arg("branch").arg("create").arg("--json");
+        cmd.arg("branch")
+            .arg("create")
+            .arg("--json")
+            .env("AH_BRANCH_EPHEMERAL_OWNER", "1");
 
         // Add working copy mode if not auto
         if self.working_copy != WorkingCopyMode::Isolated {
@@ -3794,62 +3797,13 @@ impl AgentStartArgs {
             }
 
             // Clean up the prepared workspace after the ACP session completes
-            if let Some(workspace) = prepared_workspace {
-                if workspace.provider != ah_fs_snapshots::SnapshotProviderKind::Disable {
-                    tracing::info!(
-                        "Cleaning up workspace: {} (token: {})",
-                        workspace.exec_path.display(),
-                        workspace.cleanup_token
-                    );
-                    // Use the provider that matches the cleanup token, not the auto-detected one.
-                    // The cleanup token prefix indicates which provider created the workspace.
-                    // This is necessary because provider_for() auto-detects based on filesystem
-                    // type (e.g., ZFS), but the cleanup token is provider-specific.
-                    let provider: Box<dyn ah_fs_snapshots_traits::FsSnapshotProvider> =
-                        if workspace.cleanup_token.starts_with("git:") {
-                            Box::new(ah_fs_snapshots::GitProvider::new())
-                        } else if workspace.cleanup_token.starts_with("zfs:") {
-                            Box::new(ah_fs_snapshots::ZfsProvider::new())
-                        } else if workspace.cleanup_token.starts_with("btrfs:") {
-                            Box::new(ah_fs_snapshots::BtrfsProvider::new())
-                        } else if workspace.cleanup_token.starts_with("agentfs:") {
-                            Box::new(ah_fs_snapshots::AgentFsProvider::new())
-                        } else {
-                            // Fallback to auto-detection for unknown tokens
-                            match ah_fs_snapshots::provider_for(&workspace.exec_path) {
-                                Ok(p) => p,
-                                Err(err) => {
-                                    tracing::warn!(
-                                        exec_path = %workspace.exec_path.display(),
-                                        error = %err,
-                                        "Failed to get provider for workspace cleanup"
-                                    );
-                                    return result;
-                                }
-                            }
-                        };
-
-                    if let Err(err) = provider.cleanup(&workspace.cleanup_token) {
-                        tracing::warn!(
-                            cleanup_token = %workspace.cleanup_token,
-                            error = %err,
-                            "Failed to cleanup workspace"
-                        );
-                    } else {
-                        tracing::info!(
-                            "Successfully cleaned up workspace: {}",
-                            workspace.exec_path.display()
-                        );
-                    }
-                } else {
-                    tracing::debug!(
-                        "Skipping cleanup for disabled provider workspace: {}",
-                        workspace.exec_path.display()
-                    );
-                }
+            let cleanup_result = if let Some(workspace) = prepared_workspace {
+                cleanup_prepared_workspace(&workspace).await
             } else {
                 tracing::debug!("No prepared workspace to clean up (in-place mode)");
-            }
+                Ok(())
+            };
+            let result = combine_agent_execution_and_workspace_cleanup(result, cleanup_result);
 
             if let Some(home_dir) = agent_home_cleanup {
                 self.prune_agent_home_session_artifacts_after_supervised_run(
@@ -3898,9 +3852,11 @@ impl AgentStartArgs {
                 )
                 .await;
             // Clean up the prepared workspace after devcontainer execution completes
-            if let Some(workspace) = prepared_workspace {
-                cleanup_prepared_workspace(&workspace);
-            }
+            let cleanup_result = match prepared_workspace {
+                Some(workspace) => cleanup_prepared_workspace(&workspace).await,
+                None => Ok(()),
+            };
+            let result = combine_agent_execution_and_workspace_cleanup(result, cleanup_result);
             if let Some(home_dir) = agent_home_cleanup {
                 self.prune_agent_home_session_artifacts_after_supervised_run(
                     agent_software,
@@ -3927,9 +3883,11 @@ impl AgentStartArgs {
                 )
                 .await;
             // Clean up the prepared workspace after VM execution completes
-            if let Some(workspace) = prepared_workspace {
-                cleanup_prepared_workspace(&workspace);
-            }
+            let cleanup_result = match prepared_workspace {
+                Some(workspace) => cleanup_prepared_workspace(&workspace).await,
+                None => Ok(()),
+            };
+            let result = combine_agent_execution_and_workspace_cleanup(result, cleanup_result);
             if let Some(home_dir) = agent_home_cleanup {
                 self.prune_agent_home_session_artifacts_after_supervised_run(
                     agent_software,
@@ -4312,24 +4270,10 @@ impl AgentStartArgs {
                 }
 
                 // Clean up the prepared workspace after sandbox execution completes
-                if let Some(workspace) = prepared_workspace {
-                    if workspace.provider != ah_fs_snapshots::SnapshotProviderKind::Disable {
-                        tracing::info!(
-                            "Cleaning up workspace: {} (token: {})",
-                            workspace.exec_path.display(),
-                            workspace.cleanup_token
-                        );
-                        if let Ok(provider) = ah_fs_snapshots::provider_for(&workspace.exec_path) {
-                            if let Err(err) = provider.cleanup(&workspace.cleanup_token) {
-                                tracing::warn!(
-                                    cleanup_token = %workspace.cleanup_token,
-                                    error = %err,
-                                    "Failed to cleanup workspace"
-                                );
-                            }
-                        }
-                    }
-                }
+                let workspace_cleanup = match prepared_workspace {
+                    Some(workspace) => cleanup_prepared_workspace(&workspace).await,
+                    None => Ok(()),
+                };
 
                 self.prune_agent_home_session_artifacts_after_supervised_run(
                     agent_software,
@@ -4337,11 +4281,9 @@ impl AgentStartArgs {
                 )
                 .await;
 
-                if let Err(err) = exec_result {
-                    return Err(err).context(sandbox_agent_execution_context(allow_network));
-                }
-
-                Ok(())
+                let exec_result =
+                    exec_result.with_context(|| sandbox_agent_execution_context(allow_network));
+                combine_agent_execution_and_workspace_cleanup(exec_result, workspace_cleanup)
             }
 
             #[cfg(target_os = "windows")]
@@ -4418,24 +4360,10 @@ impl AgentStartArgs {
                 .map_err(|e| anyhow::anyhow!("Windows sandbox failed: {e}"))?;
 
                 // Clean up the prepared workspace after sandbox execution completes
-                if let Some(workspace) = prepared_workspace {
-                    if workspace.provider != ah_fs_snapshots::SnapshotProviderKind::Disable {
-                        tracing::info!(
-                            "Cleaning up workspace: {} (token: {})",
-                            workspace.exec_path.display(),
-                            workspace.cleanup_token
-                        );
-                        if let Ok(provider) = ah_fs_snapshots::provider_for(&workspace.exec_path) {
-                            if let Err(err) = provider.cleanup(&workspace.cleanup_token) {
-                                tracing::warn!(
-                                    cleanup_token = %workspace.cleanup_token,
-                                    error = %err,
-                                    "Failed to cleanup workspace"
-                                );
-                            }
-                        }
-                    }
-                }
+                let workspace_cleanup = match prepared_workspace {
+                    Some(workspace) => cleanup_prepared_workspace(&workspace).await,
+                    None => Ok(()),
+                };
 
                 self.prune_agent_home_session_artifacts_after_supervised_run(
                     agent_software,
@@ -4443,12 +4371,15 @@ impl AgentStartArgs {
                 )
                 .await;
 
-                if exit_code != 0 {
-                    anyhow::bail!("Sandboxed agent exited with code {}", exit_code);
-                }
-
-                tracing::info!("Windows sandbox: agent completed successfully");
-                Ok(())
+                let execution = if exit_code == 0 {
+                    tracing::info!("Windows sandbox: agent completed successfully");
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!(
+                        "Sandboxed agent exited with code {exit_code}"
+                    ))
+                };
+                combine_agent_execution_and_workspace_cleanup(execution, workspace_cleanup)
             }
 
             #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -4480,9 +4411,10 @@ impl AgentStartArgs {
                 // desktop_lifecycle drops here, killing sway
                 drop(_desktop_lifecycle);
                 // Clean up workspace if needed
-                if let Some(workspace) = prepared_workspace {
-                    cleanup_prepared_workspace(&workspace);
-                }
+                let workspace_cleanup = match prepared_workspace {
+                    Some(workspace) => cleanup_prepared_workspace(&workspace).await,
+                    None => Ok(()),
+                };
                 if let Some(home_dir) = agent_home_cleanup {
                     self.prune_agent_home_session_artifacts_after_supervised_run(
                         agent_software,
@@ -4497,7 +4429,14 @@ impl AgentStartArgs {
                 if let Some(guard) = extras_teardown_guard.as_mut() {
                     guard.teardown_now();
                 }
-                std::process::exit(status.code().unwrap_or(1));
+                let exit_code = match workspace_cleanup {
+                    Ok(()) => status.code().unwrap_or(1),
+                    Err(error) => {
+                        tracing::error!(%error, "workspace cleanup remains retryable");
+                        1
+                    }
+                };
+                std::process::exit(exit_code);
             }
 
             // When running inside a recorder (socket inherited via env var),
@@ -10093,16 +10032,15 @@ fn host_for_url(host: &str) -> String {
 /// Clean up a prepared workspace after execution completes.
 ///
 /// Looks up the appropriate filesystem snapshot provider based on the
-/// cleanup token prefix and invokes cleanup. Non-fatal errors are logged
-/// as warnings rather than propagated, since the agent execution has
-/// already completed.
-fn cleanup_prepared_workspace(workspace: &PreparedWorkspace) {
+/// cleanup token prefix and invokes cleanup. Cleanup failures are returned so
+/// a successful agent run cannot hide a still-live durable resource.
+async fn cleanup_prepared_workspace(workspace: &PreparedWorkspace) -> anyhow::Result<()> {
     if workspace.provider == ah_fs_snapshots::SnapshotProviderKind::Disable {
         tracing::debug!(
             "skipping cleanup for disabled provider workspace: {}",
             workspace.exec_path.display()
         );
-        return;
+        return Ok(());
     }
 
     tracing::info!(
@@ -10111,40 +10049,37 @@ fn cleanup_prepared_workspace(workspace: &PreparedWorkspace) {
         workspace.cleanup_token
     );
 
-    let provider: Box<dyn ah_fs_snapshots_traits::FsSnapshotProvider> =
-        if workspace.cleanup_token.starts_with("git:") {
-            Box::new(ah_fs_snapshots::GitProvider::new())
-        } else if workspace.cleanup_token.starts_with("zfs:") {
-            Box::new(ah_fs_snapshots::ZfsProvider::new())
-        } else if workspace.cleanup_token.starts_with("btrfs:") {
-            Box::new(ah_fs_snapshots::BtrfsProvider::new())
-        } else if workspace.cleanup_token.starts_with("agentfs:") {
-            Box::new(ah_fs_snapshots::AgentFsProvider::new())
-        } else {
-            match ah_fs_snapshots::provider_for(&workspace.exec_path) {
-                Ok(p) => p,
-                Err(err) => {
-                    tracing::warn!(
-                        exec_path = %workspace.exec_path.display(),
-                        error = %err,
-                        "failed to get provider for workspace cleanup"
-                    );
-                    return;
-                }
-            }
-        };
+    (super::workspace::WorkspaceCleanupArgs {
+        cleanup_token: workspace.cleanup_token.clone(),
+        exec_path: workspace.exec_path.clone(),
+    })
+    .run(None)
+    .await
+    .with_context(|| {
+        format!(
+            "failed to clean up workspace {} with token {}",
+            workspace.exec_path.display(),
+            workspace.cleanup_token
+        )
+    })?;
+    tracing::info!(
+        "successfully cleaned up workspace: {}",
+        workspace.exec_path.display()
+    );
+    Ok(())
+}
 
-    if let Err(err) = provider.cleanup(&workspace.cleanup_token) {
-        tracing::warn!(
-            cleanup_token = %workspace.cleanup_token,
-            error = %err,
-            "failed to cleanup workspace"
-        );
-    } else {
-        tracing::info!(
-            "successfully cleaned up workspace: {}",
-            workspace.exec_path.display()
-        );
+fn combine_agent_execution_and_workspace_cleanup<T>(
+    execution: anyhow::Result<T>,
+    cleanup: anyhow::Result<()>,
+) -> anyhow::Result<T> {
+    match (execution, cleanup) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(cleanup_error)) => Err(cleanup_error),
+        (Err(error), Err(cleanup_error)) => Err(error.context(format!(
+            "agent execution failed and workspace cleanup remains retryable: {cleanup_error:#}"
+        ))),
     }
 }
 
@@ -11577,6 +11512,50 @@ mod tests {
         std::fs::write(&path, format!("starting {test_name}\n"))
             .expect("test log should be created");
         path
+    }
+
+    struct M19FailureLog(PathBuf);
+
+    impl Drop for M19FailureLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write as _;
+
+                let size = std::fs::metadata(&self.0).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.0.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn agent_completion_reports_retryable_workspace_cleanup_failure() {
+        let log = create_test_log("agent-completion-reports-workspace-cleanup-failure");
+        let _failure_log = M19FailureLog(log.clone());
+        let error = combine_agent_execution_and_workspace_cleanup::<()>(
+            Err(anyhow::anyhow!("agent exited unsuccessfully")),
+            Err(anyhow::anyhow!("exact ZFS absence was not confirmed")),
+        )
+        .expect_err("both failures must remain visible");
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains("agent exited unsuccessfully"));
+        assert!(rendered.contains("workspace cleanup remains retryable"));
+        assert!(rendered.contains("exact ZFS absence was not confirmed"));
+
+        let cleanup_only = combine_agent_execution_and_workspace_cleanup(
+            Ok(()),
+            Err(anyhow::anyhow!("cleanup failed")),
+        )
+        .expect_err("successful execution must not hide cleanup failure");
+        assert!(cleanup_only.to_string().contains("cleanup failed"));
+        std::fs::write(
+            &log,
+            format!("combined_error={rendered}\ncleanup_only={cleanup_only:#}\n"),
+        )
+        .expect("write test log");
     }
 
     #[cfg(target_os = "linux")]

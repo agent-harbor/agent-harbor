@@ -38,6 +38,7 @@ pub struct StubFsSnapshotProvider {
     next_snap_id: AtomicU64,
     /// The provider kind to report. Defaults to `Git`.
     provider_kind: SnapshotProviderKind,
+    cleanup_error: Option<String>,
 }
 
 impl StubFsSnapshotProvider {
@@ -46,6 +47,7 @@ impl StubFsSnapshotProvider {
         Self {
             next_snap_id: AtomicU64::new(1),
             provider_kind: SnapshotProviderKind::Git,
+            cleanup_error: None,
         }
     }
 
@@ -54,6 +56,16 @@ impl StubFsSnapshotProvider {
         Self {
             next_snap_id: AtomicU64::new(1),
             provider_kind: kind,
+            cleanup_error: None,
+        }
+    }
+
+    /// Configure deterministic cleanup failure for lifecycle regression tests.
+    pub fn with_cleanup_error(error: impl Into<String>) -> Self {
+        Self {
+            next_snap_id: AtomicU64::new(1),
+            provider_kind: SnapshotProviderKind::Git,
+            cleanup_error: Some(error.into()),
         }
     }
 }
@@ -135,6 +147,9 @@ impl FsSnapshotProvider for StubFsSnapshotProvider {
     }
 
     fn cleanup(&self, _token: &str) -> ah_fs_snapshots_traits::Result<()> {
-        Ok(())
+        match &self.cleanup_error {
+            Some(error) => Err(ah_fs_snapshots_traits::Error::snapshot_cleanup(error)),
+            None => Ok(()),
+        }
     }
 }

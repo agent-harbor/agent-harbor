@@ -124,6 +124,22 @@ pub enum Request {
     /// callers reject daemons that support the earlier owned snapshot/clone
     /// protocol but predate owned child-filesystem creation.
     ValidateZfsOwnedCreateProtocol(Vec<u8>),
+    /// Renew the lease on an exact owned ZFS closure. The daemon validates
+    /// every target before changing any property and serializes renewal with
+    /// owned deletion, so teardown cannot race an expiry-only renewal.
+    /// Appended to preserve all existing union selectors.
+    RenewZfsLease(ZfsLeaseRenewalRequest),
+    /// Delete a production workspace resource only when its complete stable
+    /// identity matches. Appended so the older owned-delete payload remains
+    /// wire compatible.
+    DeleteZfsExact((Vec<u8>, ZfsExactResourcePolicy)),
+    /// Unmount under the same exact production authority as
+    /// [`Request::DeleteZfsExact`].
+    UnmountZfsExact((Vec<u8>, ZfsExactResourcePolicy)),
+    /// Confirm that an exact production ZFS target is absent without issuing a
+    /// mutation. Cleanup uses this list-back before committing terminal state;
+    /// the selector is appended to preserve every existing discriminant.
+    ConfirmZfsAbsentExact((Vec<u8>, ZfsExactResourcePolicy)),
 }
 
 /// Durable AH identity stamped atomically onto a ZFS filesystem, snapshot, or
@@ -156,6 +172,27 @@ pub struct ZfsResourcePolicy {
     pub owner: Vec<u8>,
     /// Expected explicit lifecycle (`ah:lifecycle`).
     pub lifecycle: Vec<u8>,
+}
+
+/// Exact stable authority for production workspace teardown. Lease expiry is
+/// deliberately omitted because concurrent renewal may extend it; the daemon
+/// serializes renewal and deletion while comparing all stable identity fields.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+pub struct ZfsExactResourcePolicy {
+    pub owner: Vec<u8>,
+    pub branch: Vec<u8>,
+    pub lease_id: Vec<u8>,
+    pub lifecycle: Vec<u8>,
+}
+
+/// Exact authority for renewing an ephemeral ZFS workspace lease.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+pub struct ZfsLeaseRenewalRequest {
+    /// One clone, or a clone plus its private origin snapshot.
+    pub targets: Vec<Vec<u8>>,
+    /// Expected complete stable identity. `lease_expires_epoch` is the new
+    /// deadline; all other fields must already match every target locally.
+    pub identity: ZfsResourceIdentity,
 }
 
 /// ZFS user property that classifies an AH resource's deletion lifecycle.
@@ -544,6 +581,25 @@ impl Request {
         Self::UnmountZfsOwned((target.into_bytes(), policy))
     }
 
+    pub fn renew_zfs_lease(targets: Vec<String>, identity: ZfsResourceIdentity) -> Self {
+        Self::RenewZfsLease(ZfsLeaseRenewalRequest {
+            targets: targets.into_iter().map(String::into_bytes).collect(),
+            identity,
+        })
+    }
+
+    pub fn delete_zfs_exact(target: String, policy: ZfsExactResourcePolicy) -> Self {
+        Self::DeleteZfsExact((target.into_bytes(), policy))
+    }
+
+    pub fn unmount_zfs_exact(target: String, policy: ZfsExactResourcePolicy) -> Self {
+        Self::UnmountZfsExact((target.into_bytes(), policy))
+    }
+
+    pub fn confirm_zfs_absent_exact(target: String, policy: ZfsExactResourcePolicy) -> Self {
+        Self::ConfirmZfsAbsentExact((target.into_bytes(), policy))
+    }
+
     pub fn clone_btrfs(source: String, destination: String) -> Self {
         Self::CloneBtrfs((source.into_bytes(), destination.into_bytes()))
     }
@@ -694,12 +750,27 @@ mod tests {
         path
     }
 
+    struct FailureLog<'a>(&'a std::path::Path);
+
+    impl Drop for FailureLog<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write as _;
+
+                let size = std::fs::metadata(self.0).map(|meta| meta.len()).unwrap_or(0);
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(stderr, "test log: {} ({size} bytes)", self.0.display());
+            }
+        }
+    }
+
     /// Request variants up through RecoverAgentfsWedge predate the owned ZFS
     /// requests on the current development line. Their union selectors must
     /// remain byte-stable forever.
     #[test]
     fn request_ssz_legacy_selectors_and_lifecycle_roundtrip() {
         let log = test_log();
+        let _failure_log = FailureLog(&log);
         let fuse = AgentfsFuseMountRequest {
             mount_point: vec![],
             uid: 0,
@@ -895,6 +966,78 @@ mod tests {
         assert_eq!(
             Request::from_ssz_bytes(&encoded).expect("decode owned create request"),
             create
+        );
+
+        let renew = Request::renew_zfs_lease(
+            vec!["pool/work-clone".to_string()],
+            ZfsResourceIdentity {
+                owner: b"ah-local".to_vec(),
+                branch: b"branch".to_vec(),
+                lease_id: b"lease".to_vec(),
+                lease_expires_epoch: 2,
+                lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+            },
+        );
+        let encoded = renew.as_ssz_bytes();
+        assert_eq!(
+            encoded.first().copied(),
+            Some(32),
+            "lease-renewal selector changed; log={}",
+            log.display()
+        );
+        assert_eq!(
+            Request::from_ssz_bytes(&encoded).expect("decode lease renewal request"),
+            renew
+        );
+
+        let exact = ZfsExactResourcePolicy {
+            owner: b"ah-local".to_vec(),
+            branch: b"branch".to_vec(),
+            lease_id: b"lease".to_vec(),
+            lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+        };
+        for (request, selector) in [
+            (
+                Request::delete_zfs_exact("pool/work-clone".to_string(), exact.clone()),
+                33,
+            ),
+            (
+                Request::unmount_zfs_exact("pool/work-clone".to_string(), exact),
+                34,
+            ),
+        ] {
+            let encoded = request.as_ssz_bytes();
+            assert_eq!(
+                encoded.first().copied(),
+                Some(selector),
+                "exact-cleanup selector changed; log={}",
+                log.display()
+            );
+            assert_eq!(
+                Request::from_ssz_bytes(&encoded).expect("decode exact cleanup request"),
+                request
+            );
+        }
+
+        let confirm = Request::confirm_zfs_absent_exact(
+            "pool/work-clone".to_string(),
+            ZfsExactResourcePolicy {
+                owner: b"ah-local".to_vec(),
+                branch: b"branch".to_vec(),
+                lease_id: b"lease".to_vec(),
+                lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+            },
+        );
+        let encoded = confirm.as_ssz_bytes();
+        assert_eq!(
+            encoded.first().copied(),
+            Some(35),
+            "exact-absence selector changed; log={}",
+            log.display()
+        );
+        assert_eq!(
+            Request::from_ssz_bytes(&encoded).expect("decode exact absence request"),
+            confirm
         );
     }
 }

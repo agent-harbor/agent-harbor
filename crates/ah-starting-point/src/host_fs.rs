@@ -175,6 +175,25 @@ fn commit_distance_if_ancestor(
     )
 }
 
+fn finish_workspace_operation<T>(
+    operation: Result<T>,
+    cleanup: Result<()>,
+    operation_name: &str,
+) -> Result<T> {
+    match (operation, cleanup) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) => Err(error.context(format!(
+            "{operation_name} failed; temporary workspace cleaned up"
+        ))),
+        (Ok(_), Err(cleanup_error)) => Err(cleanup_error.context(format!(
+            "{operation_name} succeeded but temporary workspace cleanup remains retryable"
+        ))),
+        (Err(error), Err(cleanup_error)) => Err(error.context(format!(
+            "{operation_name} failed and temporary workspace cleanup remains retryable: {cleanup_error:#}"
+        ))),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Internal state
 // ---------------------------------------------------------------------------
@@ -237,6 +256,144 @@ impl HostFsStartingPointProvider {
             SnapshotProviderKind::Git => WorkingCopyMode::Worktree,
             _ => WorkingCopyMode::CowOverlay,
         }
+    }
+
+    #[cfg(all(feature = "zfs", unix))]
+    fn zfs_owner() -> String {
+        std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".to_string())
+    }
+
+    #[cfg(all(feature = "zfs", unix))]
+    async fn open_zfs_intent_db(&self) -> Result<ah_local_db::Database> {
+        ah_local_db::Database::open_daemon_default()
+            .await
+            .context("open starting-point ZFS resource-intent ledger")
+    }
+
+    #[cfg(all(feature = "zfs", unix))]
+    fn next_zfs_workspace_identity(&self, role: &str) -> (String, String) {
+        let operation_id = ah_fs_snapshots::generate_unique_id();
+        let branch_id = format!("starting-point-{role}-{operation_id}");
+        let token = format!("zfs-workspace:{branch_id}");
+        (branch_id, token)
+    }
+
+    async fn prepare_provider_workspace(
+        &self,
+        repo: &Path,
+        mode: WorkingCopyMode,
+    ) -> Result<PreparedWorkspace> {
+        #[cfg(all(feature = "zfs", unix))]
+        if self.fs_provider.kind() == SnapshotProviderKind::Zfs {
+            let provider = ah_fs_snapshots::ZfsProvider::new();
+            let (branch_id, token) = self.next_zfs_workspace_identity("create");
+            let plan = provider
+                .plan_writable_workspace(repo, &branch_id, &token, &Self::zfs_owner())
+                .context("plan starting-point ZFS workspace")?;
+            let db = self.open_zfs_intent_db().await?;
+            let store = ah_local_db::ResourceIntentStore::new(db.pool());
+            return provider
+                .allocate_plan_after_intent(&store, &plan, mode)
+                .await
+                .map(|(workspace, _intent)| workspace)
+                .context("allocate starting-point ZFS workspace after durable intent");
+        }
+
+        self.fs_provider
+            .prepare_writable_workspace(repo, mode)
+            .map_err(anyhow::Error::from)
+    }
+
+    async fn branch_provider_snapshot(
+        &self,
+        snapshot: &SnapshotRef,
+        mode: WorkingCopyMode,
+    ) -> Result<PreparedWorkspace> {
+        #[cfg(all(feature = "zfs", unix))]
+        if self.fs_provider.kind() == SnapshotProviderKind::Zfs {
+            let provider = ah_fs_snapshots::ZfsProvider::new();
+            let (branch_id, token) = self.next_zfs_workspace_identity("restore");
+            let plan = provider
+                .plan_branch_from_snapshot(
+                    snapshot,
+                    &branch_id,
+                    &token,
+                    &Self::zfs_owner(),
+                )
+                .context("plan starting-point ZFS restore workspace")?;
+            let db = self.open_zfs_intent_db().await?;
+            let store = ah_local_db::ResourceIntentStore::new(db.pool());
+            return provider
+                .allocate_plan_after_intent(&store, &plan, mode)
+                .await
+                .map(|(workspace, _intent)| workspace)
+                .context("allocate starting-point ZFS restore after durable intent");
+        }
+
+        self.fs_provider
+            .branch_from_snapshot(snapshot, mode)
+            .map_err(anyhow::Error::from)
+    }
+
+    async fn snapshot_provider_workspace(
+        &self,
+        workspace: &PreparedWorkspace,
+        label: &str,
+        options: SnapshotOptions,
+    ) -> Result<SnapshotRef> {
+        #[cfg(all(feature = "zfs", unix))]
+        if self.fs_provider.kind() == SnapshotProviderKind::Zfs {
+            let provider = ah_fs_snapshots::ZfsProvider::new();
+            let operation_id = ah_fs_snapshots::generate_unique_id();
+            let plan = provider
+                .plan_retained_snapshot(workspace, Some(label), &operation_id)
+                .context("plan retained starting-point ZFS snapshot")?;
+            let db = self.open_zfs_intent_db().await?;
+            let store = ah_local_db::ResourceIntentStore::new(db.pool());
+            return provider
+                .allocate_retained_snapshot_after_intent(&store, &plan)
+                .await
+                .map(|(snapshot, _intent)| snapshot)
+                .context("allocate retained starting-point ZFS snapshot after durable intent");
+        }
+
+        self.fs_provider
+            .snapshot_now_with_options(workspace, Some(label), options)
+            .map_err(anyhow::Error::from)
+    }
+
+    async fn cleanup_provider_workspace(&self, workspace: &PreparedWorkspace) -> Result<()> {
+        #[cfg(all(feature = "zfs", unix))]
+        if workspace.provider == SnapshotProviderKind::Zfs {
+            let db = self.open_zfs_intent_db().await?;
+            let store = ah_local_db::ResourceIntentStore::new(db.pool());
+            ah_fs_snapshots::ZfsProvider::new()
+                .cleanup_workspace_after_intent(&store, &workspace.cleanup_token)
+                .await
+                .context("close starting-point ZFS workspace intent")?;
+            return Ok(());
+        }
+
+        self.fs_provider
+            .cleanup(&workspace.cleanup_token)
+            .map_err(anyhow::Error::from)
+    }
+
+    async fn delete_provider_snapshot(&self, snapshot: &SnapshotRef) -> Result<()> {
+        #[cfg(all(feature = "zfs", unix))]
+        if snapshot.provider == SnapshotProviderKind::Zfs {
+            let db = self.open_zfs_intent_db().await?;
+            let store = ah_local_db::ResourceIntentStore::new(db.pool());
+            ah_fs_snapshots::ZfsProvider::new()
+                .delete_retained_snapshot_after_intent(&store, snapshot)
+                .await
+                .context("delete retained starting-point ZFS snapshot")?;
+            return Ok(());
+        }
+
+        self.fs_provider
+            .cleanup(&snapshot.id)
+            .map_err(anyhow::Error::from)
     }
 
     /// Generate the next unique starting point ID.
@@ -517,36 +674,27 @@ impl StartingPointProvider for HostFsStartingPointProvider {
 
         // Step 1: Create a writable workspace from the repository.
         let workspace = self
-            .fs_provider
-            .prepare_writable_workspace(repo_path, WorkingCopyMode::Isolated)
-            .map_err(|e| anyhow::anyhow!("failed to create workspace from {repo_url}: {e}"))?;
+            .prepare_provider_workspace(repo_path, WorkingCopyMode::Isolated)
+            .await
+            .with_context(|| format!("failed to create workspace from {repo_url}"))?;
 
-        // Step 2: Checkout the specified commit in the workspace. AgentFS and
-        // other CoW providers often prepare a branch that is already at the
-        // requested HEAD; skip the no-op checkout in that common case to avoid
-        // expensive metadata churn through FUSE/FSKit.
-        if let Err(error) = checkout_workspace_commit(&workspace.exec_path, commit) {
-            let _ = self.fs_provider.cleanup(&workspace.cleanup_token);
-            return Err(error.context(format!("git checkout failed for commit {commit}")));
+        let operation = async {
+            // AgentFS and other CoW providers often prepare a branch that is
+            // already at the requested HEAD. Avoid no-op checkout churn.
+            checkout_workspace_commit(&workspace.exec_path, commit)
+                .with_context(|| format!("git checkout failed for commit {commit}"))?;
+            clean_workspace(&workspace.exec_path).context("git clean failed")?;
+            self.snapshot_provider_workspace(
+                &workspace,
+                &format!("clean-clone-{}", id.as_str()),
+                SnapshotOptions::default(),
+            )
+            .await
+            .context("failed to snapshot clean clone")
         }
-
-        // Step 3: Remove all untracked files and build artifacts.
-        if let Err(error) = clean_workspace(&workspace.exec_path) {
-            let _ = self.fs_provider.cleanup(&workspace.cleanup_token);
-            return Err(error.context("git clean failed"));
-        }
-
-        // Step 4: Snapshot the clean workspace state.
-        let snap = self
-            .fs_provider
-            .snapshot_now(&workspace, Some(&format!("clean-clone-{}", id.as_str())))
-            .map_err(|e| {
-                let _ = self.fs_provider.cleanup(&workspace.cleanup_token);
-                anyhow::anyhow!("failed to snapshot clean clone: {e}")
-            })?;
-
-        // Step 5: Clean up the temporary workspace (the snapshot persists independently).
-        let _ = self.fs_provider.cleanup(&workspace.cleanup_token);
+        .await;
+        let cleanup = self.cleanup_provider_workspace(&workspace).await;
+        let snap = finish_workspace_operation(operation, cleanup, "create clean clone")?;
 
         let creation_duration = start.elapsed();
         let created_at = chrono::Utc::now();
@@ -608,58 +756,48 @@ impl StartingPointProvider for HostFsStartingPointProvider {
 
         let base_snapshot = reconstruct_snapshot_ref(&base);
         let workspace = self
-            .fs_provider
-            .branch_from_snapshot(&base_snapshot, self.internal_branch_mode())
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "failed to branch clean build workspace from starting point {}: {e}",
+            .branch_provider_snapshot(&base_snapshot, self.internal_branch_mode())
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to branch clean build workspace from starting point {}",
                     base.id
                 )
             })?;
 
-        // Checkout the specified commit.
-        if let Err(error) = checkout_workspace_commit(&workspace.exec_path, commit) {
-            let _ = self.fs_provider.cleanup(&workspace.cleanup_token);
-            return Err(error.context(format!("git checkout failed for commit {commit}")));
-        }
+        let operation = async {
+            checkout_workspace_commit(&workspace.exec_path, commit)
+                .with_context(|| format!("git checkout failed for commit {commit}"))?;
 
-        // Run the build command (if non-empty).
-        if !build_config.build_command.is_empty() {
-            let mut cmd = std::process::Command::new("sh");
-            cmd.args(["-c", &build_config.build_command])
-                .current_dir(&workspace.exec_path)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
-
-            // Apply build environment variables.
-            for (key, value) in &build_config.env {
-                cmd.env(key, value);
+            if !build_config.build_command.is_empty() {
+                let mut cmd = std::process::Command::new("sh");
+                cmd.args(["-c", &build_config.build_command])
+                    .current_dir(&workspace.exec_path)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                for (key, value) in &build_config.env {
+                    cmd.env(key, value);
+                }
+                let build_output = cmd.output().context("failed to run build command")?;
+                if !build_output.status.success() {
+                    bail!(
+                        "build command failed: {}",
+                        String::from_utf8_lossy(&build_output.stderr)
+                    );
+                }
             }
 
-            let build_output = cmd.output().context("failed to run build command")?;
-
-            if !build_output.status.success() {
-                let stderr = String::from_utf8_lossy(&build_output.stderr);
-                let _ = self.fs_provider.cleanup(&workspace.cleanup_token);
-                bail!("build command failed: {stderr}");
-            }
-        }
-
-        // Snapshot the post-build workspace state.
-        let snap = self
-            .fs_provider
-            .snapshot_now_with_options(
+            self.snapshot_provider_workspace(
                 &workspace,
-                Some(&format!("clean-build-{}", id.as_str())),
+                &format!("clean-build-{}", id.as_str()),
                 SnapshotOptions::all_files(),
             )
-            .map_err(|e| {
-                let _ = self.fs_provider.cleanup(&workspace.cleanup_token);
-                anyhow::anyhow!("failed to snapshot clean build: {e}")
-            })?;
-
-        // Clean up the temporary workspace.
-        let _ = self.fs_provider.cleanup(&workspace.cleanup_token);
+            .await
+            .context("failed to snapshot clean build")
+        }
+        .await;
+        let cleanup = self.cleanup_provider_workspace(&workspace).await;
+        let snap = finish_workspace_operation(operation, cleanup, "create clean build")?;
 
         let creation_duration = start.elapsed();
         let created_at = chrono::Utc::now();
@@ -704,9 +842,13 @@ impl StartingPointProvider for HostFsStartingPointProvider {
 
         // Delegate to Layer 1 to take a real snapshot of the workspace.
         let snap = self
-            .fs_provider
-            .snapshot_now(workspace, Some(&format!("dirty-{}", id.as_str())))
-            .map_err(|e| anyhow::anyhow!("failed to snapshot workspace: {e}"))?;
+            .snapshot_provider_workspace(
+                workspace,
+                &format!("dirty-{}", id.as_str()),
+                SnapshotOptions::default(),
+            )
+            .await
+            .context("failed to snapshot workspace")?;
 
         // Derive repo_url from the workspace path (best effort in M4).
         let repo_url = workspace.exec_path.display().to_string();
@@ -739,17 +881,17 @@ impl StartingPointProvider for HostFsStartingPointProvider {
 
         // Delegate to Layer 1.
         let workspace = self
-            .fs_provider
-            .branch_from_snapshot(&snap, working_copy_mode)
-            .map_err(|e| anyhow::anyhow!("failed to branch from snapshot: {e}"))?;
+            .branch_provider_snapshot(&snap, working_copy_mode)
+            .await
+            .context("failed to branch from snapshot")?;
 
         Ok(workspace)
     }
 
     async fn cleanup_workspace(&self, workspace: &PreparedWorkspace) -> Result<()> {
-        self.fs_provider.cleanup(&workspace.cleanup_token).map_err(|error| {
-            anyhow::anyhow!(
-                "failed to clean prepared workspace {} with provider {:?}: {error}",
+        self.cleanup_provider_workspace(workspace).await.with_context(|| {
+            format!(
+                "failed to clean prepared workspace {} with provider {:?}",
                 workspace.exec_path.display(),
                 workspace.provider
             )
@@ -758,41 +900,30 @@ impl StartingPointProvider for HostFsStartingPointProvider {
 
     /// Delete a starting point and reclaim storage.
     ///
-    /// Removes the starting point from the in-memory metadata store and
-    /// performs best-effort Layer 1 cleanup to reclaim the backing
-    /// snapshot's resources.
+    /// Reclaims the backing snapshot before removing metadata. A failed
+    /// provider cleanup remains visible and retryable through the same ID.
     async fn delete(&self, id: &StartingPointId) -> Result<()> {
-        let sp_to_delete;
-        {
-            let mut state = self.state.lock().map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
+        let starting_point = self
+            .state
+            .lock()
+            .map_err(|error| anyhow::anyhow!("lock poisoned: {error}"))?
+            .starting_points
+            .iter()
+            .find(|starting_point| starting_point.id == *id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("starting point not found: {id}"))?;
+        let snapshot = reconstruct_snapshot_ref(&starting_point);
+        debug_assert_eq!(snapshot.id, starting_point_snapshot_id(&starting_point));
+        self.delete_provider_snapshot(&snapshot)
+            .await
+            .with_context(|| format!("failed to reclaim starting point {id}"))?;
 
-            let original_len = state.starting_points.len();
-
-            // Find the starting point before removing it so we can clean up Layer 1.
-            sp_to_delete = state.starting_points.iter().find(|sp| sp.id == *id).cloned();
-
-            state.starting_points.retain(|sp| sp.id != *id);
-
-            if state.starting_points.len() == original_len {
-                bail!("starting point not found: {id}");
-            }
-            // Drop the lock before Layer 1 cleanup (which may be slow).
+        let mut state = self.state.lock().map_err(|error| anyhow::anyhow!("lock poisoned: {error}"))?;
+        let original_len = state.starting_points.len();
+        state.starting_points.retain(|candidate| candidate.id != *id);
+        if state.starting_points.len() == original_len {
+            bail!("starting point metadata changed during delete: {id}");
         }
-
-        // Best-effort Layer 1 cleanup. The snapshot_id serves as the
-        // cleanup token for most providers.
-        if let Some(sp) = sp_to_delete {
-            let snap_id = starting_point_snapshot_id(&sp);
-            if let Err(e) = self.fs_provider.cleanup(snap_id) {
-                tracing::warn!(
-                    starting_point_id = %id,
-                    snapshot_id = %snap_id,
-                    error = %e,
-                    "failed to clean up Layer 1 snapshot (best-effort)"
-                );
-            }
-        }
-
         Ok(())
     }
 }
@@ -806,8 +937,83 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::io::Write;
+    use std::path::PathBuf;
 
     use ah_domain_types::fs_snapshots::SnapshotProviderKind;
+
+    fn lifecycle_test_log(name: &str) -> PathBuf {
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-starting-point-host-fs");
+        std::fs::create_dir_all(&directory).expect("create starting-point lifecycle log directory");
+        let path = directory.join(format!(
+            "{name}-{}-{}.log",
+            std::process::id(),
+            ah_fs_snapshots_traits::generate_unique_id()
+        ));
+        std::fs::write(&path, format!("test={name}\n")).expect("create lifecycle test log");
+        path
+    }
+
+    fn append_lifecycle_test_log(path: &Path, line: impl AsRef<str>) {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .expect("open lifecycle test log");
+        writeln!(file, "{}", line.as_ref()).expect("append lifecycle test log");
+    }
+
+    struct FailureLog<'a>(&'a Path);
+
+    impl Drop for FailureLog<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = std::fs::metadata(self.0).map(|metadata| metadata.len()).unwrap_or(0);
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(stderr, "test log: {} ({size} bytes)", self.0.display());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn starting_point_delete_preserves_metadata_when_cleanup_fails() {
+        let log = lifecycle_test_log("starting-point-delete-preserves-metadata-on-cleanup-failure");
+        let _failure_log = FailureLog(&log);
+        let provider = HostFsStartingPointProvider::new(Box::new(
+            crate::StubFsSnapshotProvider::with_cleanup_error("injected provider cleanup failure"),
+        ));
+        let workspace = PreparedWorkspace {
+            exec_path: PathBuf::from("/synthetic/dirty-workspace"),
+            working_copy: WorkingCopyMode::Worktree,
+            provider: SnapshotProviderKind::Git,
+            cleanup_token: "synthetic-workspace".to_string(),
+        };
+        let starting_point = provider
+            .capture_dirty(&workspace)
+            .await
+            .expect("capture synthetic starting point");
+        let error = provider
+            .delete(&starting_point.id)
+            .await
+            .expect_err("cleanup failure must fail delete");
+        append_lifecycle_test_log(&log, format!("delete_error={error:#}"));
+
+        assert!(
+            format!("{error:#}").contains("injected provider cleanup failure"),
+            "cleanup failure must propagate; log={}",
+            log.display()
+        );
+        assert_eq!(
+            provider
+                .get(&starting_point.id)
+                .await
+                .expect("failed delete must preserve metadata")
+                .id,
+            starting_point.id,
+            "failed cleanup must remain retryable by starting-point ID; log={}",
+            log.display()
+        );
+        append_lifecycle_test_log(&log, "metadata=preserved");
+    }
 
     #[cfg(unix)]
     struct EnvVarGuard {

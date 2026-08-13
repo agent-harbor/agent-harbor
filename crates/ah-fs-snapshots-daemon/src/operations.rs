@@ -8,6 +8,7 @@ use crate::interpose_manager::AgentfsInterposeManager;
 use crate::server::{PeerCred, authorize_zfs_mountpoint};
 use crate::types::{
     AgentfsFuseMountRequest, AgentfsInterposeMountHints, AgentfsInterposeMountRequest, Response,
+    ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, ZfsExactResourcePolicy, ZfsLeaseRenewalRequest,
     ZfsResourceIdentity, ZfsResourcePolicy,
 };
 use libc::geteuid;
@@ -168,7 +169,7 @@ async fn handle_zfs_clone_inner(
 
     // Validate all metadata before probing or allocating through ZFS. An
     // unsafe lifecycle must not cause even an existence-check shell-out.
-    let properties = match identity.as_ref().map(zfs_dataset_identity_properties).transpose() {
+    let mut properties = match identity.as_ref().map(zfs_dataset_identity_properties).transpose() {
         Ok(properties) => properties,
         Err(error) => return Response::error(error),
     };
@@ -179,10 +180,69 @@ async fn handle_zfs_clone_inner(
         return Response::error(format!("ZFS snapshot {} does not exist", snapshot));
     }
 
-    // Validate that the clone dataset doesn't already exist
+    // A matching existing clone is an uncertain-outcome replay, not a name
+    // collision. Adopt it only after validating its stable identity and exact
+    // origin; the lease expiry may differ because a retry can mint a new one.
     if zfs_dataset_exists(&clone).await {
-        debug!(operation = "zfs_clone", clone = %clone, "Clone dataset already exists; returning error");
-        return Response::error(format!("ZFS dataset {} already exists", clone));
+        let Some(identity) = identity.as_ref() else {
+            return Response::error(format!("ZFS dataset {clone} already exists"));
+        };
+        match zfs_resource_matches_stable_identity(&clone, identity).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Response::error(format!(
+                    "refusing to adopt existing ZFS clone {clone}: AH identity does not match"
+                ));
+            }
+            Err(error) => return Response::error(error),
+        }
+        match read_zfs_origin(&clone).await {
+            Ok(origin) if origin == snapshot => {}
+            Ok(origin) => {
+                return Response::error(format!(
+                    "refusing to adopt existing ZFS clone {clone}: origin {origin} does not match {snapshot}"
+                ));
+            }
+            Err(error) => return Response::error(error),
+        }
+        return usable_clone_response(&clone).await;
+    }
+
+    // A process can die after creating the private origin snapshot but before
+    // creating its clone. A later replay reconstructs the same stable plan but
+    // can compute a newer expiry. Inherit the origin's locally-set positive
+    // expiry so both members remain one exact identity closure. Retained
+    // starting-point origins do not share this stable identity and are ignored.
+    if let Some(requested) = identity.as_ref() {
+        match zfs_resource_matches_stable_identity(&snapshot, requested).await {
+            Ok(true) => {
+                let actual = match read_zfs_identity(&snapshot).await {
+                    Ok(actual) => actual,
+                    Err(error) => return Response::error(error),
+                };
+                let Some((expiry, "local")) = actual
+                    .get("ah:lease-expires")
+                    .map(|(value, source)| (value.as_str(), source.as_str()))
+                else {
+                    return Response::error(format!(
+                        "refusing ZFS clone replay from {snapshot}: origin lease expiry is not locally set"
+                    ));
+                };
+                let Some(expiry) = expiry.parse::<u64>().ok().filter(|value| *value > 0) else {
+                    return Response::error(format!(
+                        "refusing ZFS clone replay from {snapshot}: origin lease expiry is invalid"
+                    ));
+                };
+                let mut inherited = requested.clone();
+                inherited.lease_expires_epoch = expiry;
+                properties = match zfs_dataset_identity_properties(&inherited) {
+                    Ok(properties) => Some(properties),
+                    Err(error) => return Response::error(error),
+                };
+            }
+            Ok(false) => {}
+            Err(error) => return Response::error(error),
+        }
     }
 
     let args = zfs_clone_create_args(&snapshot, &clone, properties.as_ref());
@@ -272,7 +332,31 @@ pub async fn handle_zfs_create_owned(
         Err(error) => return Response::error(error),
     };
     if zfs_dataset_exists(&dataset).await {
-        return Response::error(format!("ZFS dataset {dataset} already exists"));
+        match zfs_resource_matches_stable_identity(&dataset, &identity).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Response::error(format!(
+                    "refusing to adopt existing ZFS dataset {dataset}: AH identity does not match"
+                ));
+            }
+            Err(error) => return Response::error(error),
+        }
+        let mountpoint = match mounted_zfs_path(&dataset).await {
+            Ok(mountpoint) => mountpoint,
+            Err(error) => {
+                return Response::error(format!(
+                    "matching ZFS dataset replay is not usable: {error}"
+                ));
+            }
+        };
+        if let Some(peer) = peer_cred {
+            if let Err(error) = chown_mounted_directory(&mountpoint, peer.uid, peer.gid) {
+                return Response::error(format!(
+                    "matching ZFS dataset replay could not assign ownership: {error}"
+                ));
+            }
+        }
+        return Response::success_with_mountpoint(mountpoint);
     }
 
     let args = zfs_dataset_create_args(&dataset, &properties);
@@ -473,9 +557,18 @@ async fn handle_zfs_snapshot_inner(
         return Response::error(format!("ZFS dataset {} does not exist", source));
     }
 
-    // Validate that the snapshot doesn't already exist
+    // Replay a matching uncertain allocation; reject foreign same-name state.
     if zfs_snapshot_exists(&snapshot).await {
-        return Response::error(format!("ZFS snapshot {} already exists", snapshot));
+        let Some(identity) = identity.as_ref() else {
+            return Response::error(format!("ZFS snapshot {snapshot} already exists"));
+        };
+        return match zfs_resource_matches_stable_identity(&snapshot, identity).await {
+            Ok(true) => Response::success(),
+            Ok(false) => Response::error(format!(
+                "refusing to adopt existing ZFS snapshot {snapshot}: AH identity does not match"
+            )),
+            Err(error) => Response::error(error),
+        };
     }
 
     // Flush dirty pages on the source dataset before snapshotting.
@@ -591,16 +684,41 @@ async fn authorize_zfs_owned_resource(
 ) -> Result<(), String> {
     let owner = zfs_identity_field("ZFS AH owner", &policy.owner)?;
     let lifecycle = zfs_lifecycle(&policy.lifecycle)?;
+    authorize_zfs_resource_identity(target, &owner, &lifecycle, None).await
+}
+
+async fn authorize_zfs_exact_resource(
+    target: &str,
+    policy: &ZfsExactResourcePolicy,
+) -> Result<(), String> {
+    let (owner, branch, lease_id, lifecycle) = validate_zfs_exact_policy(policy)?;
+    authorize_zfs_resource_identity(target, &owner, &lifecycle, Some((&branch, &lease_id))).await
+}
+
+fn validate_zfs_exact_policy(
+    policy: &ZfsExactResourcePolicy,
+) -> Result<(String, String, String, String), String> {
+    Ok((
+        zfs_identity_field("ZFS AH owner", &policy.owner)?,
+        zfs_identity_field("ZFS AH branch", &policy.branch)?,
+        zfs_identity_field("ZFS AH lease id", &policy.lease_id)?,
+        zfs_lifecycle(&policy.lifecycle)?,
+    ))
+}
+
+async fn authorize_zfs_resource_identity(
+    target: &str,
+    owner: &str,
+    lifecycle: &str,
+    exact_stable_identity: Option<(&str, &str)>,
+) -> Result<(), String> {
     if lifecycle == crate::types::ZFS_LIFECYCLE_RETAINED_SNAPSHOT && !target.contains('@') {
         return Err("retained-snapshot lifecycle is valid only for ZFS snapshots".to_string());
     }
 
     let values = read_zfs_identity(target).await?;
 
-    let required = [
-        ("ah:owner", owner.as_str()),
-        ("ah:lifecycle", lifecycle.as_str()),
-    ];
+    let required = [("ah:owner", owner), ("ah:lifecycle", lifecycle)];
     for (property, expected) in required {
         match values.get(property) {
             Some((value, source)) if source == "local" && value == expected => {}
@@ -628,6 +746,18 @@ async fn authorize_zfs_owned_resource(
             ));
         }
         zfs_identity_field(property, value.as_bytes())?;
+    }
+    if let Some((branch, lease_id)) = exact_stable_identity {
+        for (property, expected) in [("ah:branch", branch), ("ah:lease-id", lease_id)] {
+            match values.get(property) {
+                Some((value, source)) if source == "local" && value == expected => {}
+                _ => {
+                    return Err(format!(
+                        "refusing ZFS operation on {target}: {property} does not match exact policy"
+                    ));
+                }
+            }
+        }
     }
     let Some((lease_expires, source)) = values.get("ah:lease-expires") else {
         return Err(format!(
@@ -705,6 +835,147 @@ async fn zfs_resource_matches_identity(
         }
     }
     Ok(true)
+}
+
+async fn zfs_resource_matches_stable_identity(
+    target: &str,
+    identity: &ZfsResourceIdentity,
+) -> Result<bool, String> {
+    let owner = zfs_identity_field("ZFS AH owner", &identity.owner)?;
+    let branch = zfs_identity_field("ZFS AH branch", &identity.branch)?;
+    let lease_id = zfs_identity_field("ZFS AH lease id", &identity.lease_id)?;
+    let lifecycle = zfs_lifecycle(&identity.lifecycle)?;
+    let actual = read_zfs_identity(target).await?;
+    for (property, expected) in [
+        ("ah:owner", owner.as_str()),
+        ("ah:branch", branch.as_str()),
+        ("ah:lease-id", lease_id.as_str()),
+        ("ah:lifecycle", lifecycle.as_str()),
+    ] {
+        match actual.get(property) {
+            Some((value, source)) if source == "local" && value == expected => {}
+            _ => return Ok(false),
+        }
+    }
+    match actual.get("ah:lease-expires") {
+        Some((value, source))
+            if source == "local"
+                && value.parse::<i64>().ok().filter(|expiry| *expiry > 0).is_some() => {}
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+async fn read_zfs_origin(clone: &str) -> Result<String, String> {
+    let output =
+        run_privileged_command("zfs", &["get", "-H", "-p", "-o", "value", "origin", clone])
+            .await
+            .map_err(|error| format!("failed to read origin for ZFS clone {clone}: {error}"))?;
+    let origin = String::from_utf8(output.stdout)
+        .map_err(|_| format!("invalid non-UTF-8 origin for ZFS clone {clone}"))?;
+    let mut lines = origin.lines();
+    let value = lines.next().unwrap_or_default().trim();
+    if value.is_empty() || value == "-" || lines.next().is_some() {
+        return Err(format!("invalid origin returned for ZFS clone {clone}"));
+    }
+    Ok(value.to_string())
+}
+
+async fn usable_clone_response(clone: &str) -> Response {
+    match get_zfs_mountpoint(clone).await {
+        Ok(mountpoint) if !matches!(mountpoint.trim(), "" | "none" | "legacy") => {
+            Response::success_with_mountpoint(mountpoint.trim().to_string())
+        }
+        _ => match mount_zfs_dataset_at_temporary_mountpoint(clone).await {
+            Ok(mountpoint) => Response::success_with_mountpoint(mountpoint),
+            // This resource pre-existed the replay. A mount/control-plane
+            // failure is not authority to destroy it; leave it discoverable
+            // under the durable intent for a later retry/reconciler pass.
+            Err(error) => Response::error(format!(
+                "matching ZFS clone replay could not be mounted: {error}"
+            )),
+        },
+    }
+}
+
+/// Renew an exact ephemeral workspace closure after validating every member.
+/// Validation finishes before the first property mutation. A command failure
+/// leaves a retryable lease state and never supplies deletion authority.
+pub async fn handle_zfs_renew_lease(request: ZfsLeaseRenewalRequest) -> Response {
+    if request.targets.is_empty() || request.targets.len() > 2 {
+        return Response::error("ZFS lease renewal requires one or two exact targets".to_string());
+    }
+    let properties = match zfs_identity_properties(&request.identity) {
+        Ok(properties) => properties,
+        Err(error) => return Response::error(error),
+    };
+    if request.identity.lifecycle != ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes() {
+        return Response::error("only ephemeral ZFS workspace leases may be renewed".to_string());
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if request.identity.lease_expires_epoch <= now {
+        return Response::error("new ZFS lease expiry must be in the future".to_string());
+    }
+
+    let mut targets = Vec::with_capacity(request.targets.len());
+    let mut seen = std::collections::HashSet::new();
+    for raw in &request.targets {
+        let target = match std::str::from_utf8(raw) {
+            Ok(value) if !value.is_empty() => value.to_string(),
+            _ => return Response::error("invalid ZFS lease target".to_string()),
+        };
+        if !seen.insert(target.clone()) {
+            return Response::error("duplicate ZFS lease target".to_string());
+        }
+        match zfs_resource_matches_stable_identity(&target, &request.identity).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Response::error(format!(
+                    "refusing to renew ZFS target {target}: stable identity does not match"
+                ));
+            }
+            Err(error) => return Response::error(error),
+        }
+        let actual = match read_zfs_identity(&target).await {
+            Ok(actual) => actual,
+            Err(error) => return Response::error(error),
+        };
+        let current = actual
+            .get("ah:lease-expires")
+            .and_then(|(value, source)| (source == "local").then_some(value))
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        if current == 0 || request.identity.lease_expires_epoch < current {
+            return Response::error(format!(
+                "refusing to shorten or replace invalid ZFS lease on {target}"
+            ));
+        }
+        targets.push(target);
+    }
+
+    if targets.len() == 2 {
+        let snapshot = targets.iter().find(|target| target.contains('@'));
+        let clone = targets.iter().find(|target| !target.contains('@'));
+        match (snapshot, clone) {
+            (Some(snapshot), Some(clone)) => match read_zfs_origin(clone).await {
+                Ok(origin) if origin == **snapshot => {}
+                Ok(_) => return Response::error("ZFS renewal closure origin mismatch".to_string()),
+                Err(error) => return Response::error(error),
+            },
+            _ => return Response::error("ZFS renewal pair must be clone plus origin".to_string()),
+        }
+    }
+
+    let expiry = properties[3].as_str();
+    for target in targets {
+        if let Err(error) = run_privileged_command("zfs", &["set", expiry, &target]).await {
+            return Response::error(format!("failed to renew ZFS lease for {target}: {error}"));
+        }
+    }
+    Response::success()
 }
 
 /// Construct an allocating ZFS snapshot command. Keeping the lifecycle
@@ -825,7 +1096,7 @@ async fn sync_source_before_snapshot(source: &str) {
 }
 
 pub async fn handle_zfs_delete(target: String) -> Response {
-    handle_zfs_delete_inner(target).await
+    handle_zfs_delete_inner(target, false).await
 }
 
 /// Delete only a completely and locally identified AH ZFS resource.
@@ -833,28 +1104,70 @@ pub async fn handle_zfs_delete_owned(target: String, policy: ZfsResourcePolicy) 
     if let Err(error) = authorize_zfs_owned_resource(&target, &policy).await {
         return Response::error(error);
     }
-    handle_zfs_delete_inner(target).await
+    handle_zfs_delete_inner(target, false).await
 }
 
-async fn handle_zfs_delete_inner(target: String) -> Response {
+/// Delete only when the full stable identity committed by the production
+/// resource intent still matches the target.
+pub async fn handle_zfs_delete_exact(target: String, policy: ZfsExactResourcePolicy) -> Response {
+    if let Err(error) = validate_zfs_exact_policy(&policy) {
+        return Response::error(error);
+    }
+    match zfs_resource_presence(&target).await {
+        Ok(false) => return Response::success(),
+        Ok(true) => {}
+        Err(error) => return Response::error(error),
+    }
+    if let Err(error) = authorize_zfs_exact_resource(&target, &policy).await {
+        return Response::error(error);
+    }
+    handle_zfs_delete_inner(target, true).await
+}
+
+/// Confirm exact-target absence without mutating ZFS. A present matching target
+/// is reported as an incomplete cleanup; a same-name replacement and every
+/// observation error fail closed as well.
+pub async fn handle_zfs_confirm_absent_exact(
+    target: String,
+    policy: ZfsExactResourcePolicy,
+) -> Response {
+    if let Err(error) = validate_zfs_exact_policy(&policy) {
+        return Response::error(error);
+    }
+    match zfs_resource_presence(&target).await {
+        Ok(false) => Response::success(),
+        Ok(true) => match authorize_zfs_exact_resource(&target, &policy).await {
+            Ok(()) => Response::error(format!(
+                "ZFS target {target} remains present after exact cleanup"
+            )),
+            Err(error) => Response::error(error),
+        },
+        Err(error) => Response::error(error),
+    }
+}
+
+async fn handle_zfs_delete_inner(target: String, absent_is_success: bool) -> Response {
     debug!(operation = "zfs_delete", target = %target, "Deleting ZFS dataset");
 
     // `zfs destroy` handles both filesystems and snapshots. Use the matching
     // existence probe so cleanup of stored snapshot IDs does not fail before it
     // reaches the destroy operation.
-    let target_exists = if target.contains('@') {
-        zfs_snapshot_exists(&target).await
-    } else {
-        zfs_dataset_exists(&target).await
-    };
-    if !target_exists {
-        return Response::error(format!("ZFS target {} does not exist", target));
+    if !absent_is_success {
+        let target_exists = if target.contains('@') {
+            zfs_snapshot_exists(&target).await
+        } else {
+            zfs_dataset_exists(&target).await
+        };
+        if !target_exists {
+            return Response::error(format!("ZFS target {} does not exist", target));
+        }
     }
 
     // Delete exactly the object whose identity and policy were validated by the
     // owned handler. Recursive destroy could remove unvalidated descendants.
     match run_privileged_command("zfs", &["destroy", &target]).await {
         Ok(_) => Response::success(),
+        Err(e) if absent_is_success && is_absent_zfs_error(&e) => Response::success(),
         Err(e) => {
             error!(operation = "zfs_delete", target = %target, error = %e, "Failed to delete ZFS dataset");
             Response::error(format!("Failed to delete ZFS dataset {}: {}", target, e))
@@ -968,7 +1281,7 @@ pub async fn handle_zfs_set_mountpoint(dataset: String, mountpoint: String) -> R
 /// Handle unmounting a ZFS dataset.
 /// This is used during cleanup to unmount clones before destroying them.
 pub async fn handle_zfs_unmount(dataset: String) -> Response {
-    handle_zfs_unmount_inner(dataset).await
+    handle_zfs_unmount_inner(dataset, false).await
 }
 
 /// Unmount only a completely and locally identified AH ZFS resource.
@@ -976,10 +1289,26 @@ pub async fn handle_zfs_unmount_owned(dataset: String, policy: ZfsResourcePolicy
     if let Err(error) = authorize_zfs_owned_resource(&dataset, &policy).await {
         return Response::error(error);
     }
-    handle_zfs_unmount_inner(dataset).await
+    handle_zfs_unmount_inner(dataset, false).await
 }
 
-async fn handle_zfs_unmount_inner(dataset: String) -> Response {
+/// Unmount only when the production intent's full stable identity matches.
+pub async fn handle_zfs_unmount_exact(dataset: String, policy: ZfsExactResourcePolicy) -> Response {
+    if let Err(error) = validate_zfs_exact_policy(&policy) {
+        return Response::error(error);
+    }
+    match zfs_resource_presence(&dataset).await {
+        Ok(false) => return Response::success(),
+        Ok(true) => {}
+        Err(error) => return Response::error(error),
+    }
+    if let Err(error) = authorize_zfs_exact_resource(&dataset, &policy).await {
+        return Response::error(error);
+    }
+    handle_zfs_unmount_inner(dataset, true).await
+}
+
+async fn handle_zfs_unmount_inner(dataset: String, absent_is_success: bool) -> Response {
     debug!(operation = "zfs_unmount", dataset = %dataset, "Unmounting ZFS dataset");
 
     // Check if the dataset is mounted
@@ -993,6 +1322,7 @@ async fn handle_zfs_unmount_inner(dataset: String) -> Response {
             let mounted_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
             mounted_str == "yes"
         }
+        Err(e) if absent_is_success && is_absent_zfs_error(&e) => return Response::success(),
         Err(e) => {
             error!(operation = "zfs_unmount", dataset = %dataset, error = %e, "Could not determine whether ZFS dataset is mounted");
             return Response::error(format!(
@@ -1012,6 +1342,7 @@ async fn handle_zfs_unmount_inner(dataset: String) -> Response {
             debug!(operation = "zfs_unmount", dataset = %dataset, "Dataset unmounted successfully");
             Response::success()
         }
+        Err(e) if absent_is_success && is_absent_zfs_error(&e) => Response::success(),
         Err(e) => {
             error!(operation = "zfs_unmount", dataset = %dataset, error = %e, "Failed to unmount ZFS dataset");
             Response::error(format!("Failed to unmount ZFS dataset {}: {}", dataset, e))
@@ -1343,11 +1674,39 @@ async fn zfs_resource_exists(target: &str) -> bool {
     }
 }
 
+async fn zfs_resource_presence(target: &str) -> Result<bool, String> {
+    let args: &[&str] = if target.contains('@') {
+        &["list", "-t", "snapshot", "-H", "-o", "name", target]
+    } else {
+        &["list", "-H", "-o", "name", target]
+    };
+    match run_privileged_command("zfs", args).await {
+        Ok(_) => Ok(true),
+        Err(error) if is_absent_zfs_error(&error) => Ok(false),
+        Err(error) => Err(format!(
+            "failed to determine whether exact ZFS target {target} exists: {error}"
+        )),
+    }
+}
+
+fn is_absent_zfs_error(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    [
+        "dataset does not exist",
+        "snapshot does not exist",
+        "no such pool",
+        "no such dataset",
+    ]
+    .iter()
+    .any(|needle| error.contains(needle))
+}
+
+#[cfg(test)]
+pub(crate) static ZFS_TEST_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod security_regression_tests {
     use super::*;
-
-    static ZFS_TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     struct EnvVarGuard {
         key: &'static str,
@@ -1388,6 +1747,20 @@ mod security_regression_tests {
         let path = dir.join(format!("{test_name}-{}-{nanos}.log", std::process::id()));
         std::fs::write(&path, details).expect("write test log");
         path
+    }
+
+    struct FailureLog<'a>(&'a std::path::Path);
+
+    impl Drop for FailureLog<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write as _;
+
+                let size = std::fs::metadata(self.0).map(|meta| meta.len()).unwrap_or(0);
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(stderr, "test log: {} ({size} bytes)", self.0.display());
+            }
+        }
     }
 
     #[test]
@@ -1520,7 +1893,7 @@ mod security_regression_tests {
     fn zfs_owned_creation_rejects_invalid_lifecycle_before_any_command() {
         use std::os::unix::fs::PermissionsExt;
 
-        let _guard = ZFS_TEST_ENV_LOCK.lock().expect("environment lock");
+        let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
         let temp = tempfile::tempdir().expect("tempdir");
         let fake_bin = temp.path().join("bin");
         std::fs::create_dir_all(&fake_bin).expect("create fake bin");
@@ -1645,7 +2018,7 @@ mod security_regression_tests {
     fn failed_owned_create_cleans_only_an_exact_identity_match() {
         use std::os::unix::fs::PermissionsExt;
 
-        let _guard = ZFS_TEST_ENV_LOCK.lock().expect("environment lock");
+        let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
         let temp = tempfile::tempdir().expect("tempdir");
         let fake_bin = temp.path().join("bin");
         std::fs::create_dir_all(&fake_bin).expect("create fake bin");
@@ -1814,7 +2187,7 @@ exit 1
     fn zfs_owned_creation_passes_complete_exact_argv_to_allocating_commands() {
         use std::os::unix::fs::PermissionsExt;
 
-        let _guard = ZFS_TEST_ENV_LOCK.lock().expect("environment lock");
+        let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
         let temp = tempfile::tempdir().expect("tempdir");
         let fake_bin = temp.path().join("bin");
         std::fs::create_dir_all(&fake_bin).expect("create fake bin");
@@ -1898,10 +2271,739 @@ exit 1
     }
 
     #[test]
+    fn owned_zfs_uncertain_allocation_replay_adopts_exact_matching_resources() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_bin = temp.path().join("bin");
+        std::fs::create_dir_all(&fake_bin).expect("create fake bin");
+        let fake_zfs = fake_bin.join("zfs");
+        let log = write_zfs_operation_test_log(
+            "owned-zfs-uncertain-allocation-replay",
+            "matching snapshot and clone already exist after uncertain allocation outcomes\n",
+        );
+        let _failure_log = FailureLog(&log);
+        std::fs::write(
+            &fake_zfs,
+            r#"#!/bin/sh
+printf 'zfs' >> "$AH_FAKE_ZFS_ARGV_LOG"
+for arg in "$@"; do printf '\t%s' "$arg" >> "$AH_FAKE_ZFS_ARGV_LOG"; done
+printf '\n' >> "$AH_FAKE_ZFS_ARGV_LOG"
+if [ "$1" = "list" ]; then exit 0; fi
+case " $* " in
+  *" origin "*) printf 'pool/work@planned\n'; exit 0 ;;
+  *" mountpoint "*) printf '/mnt/replayed\n'; exit 0 ;;
+esac
+if [ "$1" = "get" ]; then
+  printf 'ah:owner\tah-local\tlocal\n'
+  printf 'ah:branch\tbranch-replay\tlocal\n'
+  printf 'ah:lease-id\tzfs-workspace:branch-replay\tlocal\n'
+  printf 'ah:lease-expires\t1700000000\tlocal\n'
+  printf 'ah:lifecycle\tephemeral-workspace\tlocal\n'
+  exit 0
+fi
+exit 1
+"#,
+        )
+        .expect("write fake zfs");
+        let mut permissions = std::fs::metadata(&fake_zfs).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_zfs, permissions).expect("chmod fake zfs");
+        let mut path = std::ffi::OsString::from(fake_bin.as_os_str());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let _path_guard = EnvVarGuard::set_os("PATH", path);
+        let _log_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_ARGV_LOG", &log);
+        let identity = ZfsResourceIdentity {
+            owner: b"ah-local".to_vec(),
+            branch: b"branch-replay".to_vec(),
+            lease_id: b"zfs-workspace:branch-replay".to_vec(),
+            lease_expires_epoch: 1_800_000_000,
+            lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+        };
+
+        assert!(matches!(
+            tokio_test::block_on(handle_zfs_snapshot_owned(
+                "pool/work".to_string(),
+                "pool/work@planned".to_string(),
+                identity.clone(),
+            )),
+            Response::Success(_)
+        ));
+        assert!(matches!(
+            tokio_test::block_on(handle_zfs_clone_owned(
+                "pool/work@planned".to_string(),
+                "pool/work-ah_branch_branch-replay".to_string(),
+                identity,
+            )),
+            Response::SuccessWithMountpoint(_)
+        ));
+        let argv = std::fs::read_to_string(&log).expect("read argv log");
+        assert!(
+            argv.lines()
+                .all(|line| !line.starts_with("zfs\tsnapshot\t")
+                    && !line.starts_with("zfs\tclone\t")),
+            "replay must adopt without a second allocation; argv:\n{argv}\nlog={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn owned_zfs_child_creation_replays_without_a_second_allocation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_bin = temp.path().join("bin");
+        let mountpoint = temp.path().join("mounted-child");
+        std::fs::create_dir_all(&fake_bin).expect("create fake bin");
+        std::fs::create_dir(&mountpoint).expect("create replay mountpoint");
+        let fake_zfs = fake_bin.join("zfs");
+        let log = write_zfs_operation_test_log(
+            "owned-zfs-child-creation-replay",
+            "an uncertain successful zfs create must be adopted under its durable identity\n",
+        );
+        let _failure_log = FailureLog(&log);
+        std::fs::write(
+            &fake_zfs,
+            format!(
+                r#"#!/bin/sh
+printf 'zfs' >> "$AH_FAKE_ZFS_ARGV_LOG"
+for arg in "$@"; do printf '\t%s' "$arg" >> "$AH_FAKE_ZFS_ARGV_LOG"; done
+printf '\n' >> "$AH_FAKE_ZFS_ARGV_LOG"
+if [ "$1" = "list" ]; then exit 0; fi
+case " $* " in
+  *" ah:owner,ah:branch,ah:lease-id,ah:lease-expires,ah:lifecycle "*)
+    printf 'ah:owner\tah-local\tlocal\n'
+    printf 'ah:branch\tbranch-child-replay\tlocal\n'
+    printf 'ah:lease-id\tzfs-workspace:branch-child-replay\tlocal\n'
+    printf 'ah:lease-expires\t4000000000\tlocal\n'
+    printf 'ah:lifecycle\tephemeral-workspace\tlocal\n'
+    exit 0 ;;
+  *" mountpoint "*) printf '{}\n'; exit 0 ;;
+  *" mounted "*) printf 'yes\n'; exit 0 ;;
+esac
+exit 99
+"#,
+                mountpoint.display()
+            ),
+        )
+        .expect("write fake zfs");
+        let mut permissions = std::fs::metadata(&fake_zfs).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_zfs, permissions).expect("chmod fake zfs");
+        let mut path = std::ffi::OsString::from(fake_bin.as_os_str());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let _path_guard = EnvVarGuard::set_os("PATH", path);
+        let _log_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_ARGV_LOG", &log);
+
+        let response = tokio_test::block_on(handle_zfs_create_owned(
+            "pool/work/ah_branch_branch-child-replay".to_string(),
+            ZfsResourceIdentity {
+                owner: b"ah-local".to_vec(),
+                branch: b"branch-child-replay".to_vec(),
+                lease_id: b"zfs-workspace:branch-child-replay".to_vec(),
+                lease_expires_epoch: 4_100_000_000,
+                lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+            },
+            None,
+        ));
+        assert!(
+            matches!(response, Response::SuccessWithMountpoint(_)),
+            "matching owned child was not adopted: {response:?}; log={}",
+            log.display()
+        );
+        let argv = std::fs::read_to_string(&log).expect("read replay argv");
+        assert!(
+            argv.lines().all(|line| !line.starts_with("zfs\tcreate\t")),
+            "uncertain replay allocated the child a second time: {argv}; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn owned_zfs_partial_replay_inherits_origin_lease_for_clone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_bin = temp.path().join("bin");
+        std::fs::create_dir_all(&fake_bin).expect("create fake bin");
+        let fake_zfs = fake_bin.join("zfs");
+        let log = write_zfs_operation_test_log(
+            "owned-zfs-partial-replay-inherits-origin-lease",
+            "replay after snapshot allocation must stamp its original lease on the clone\n",
+        );
+        let _failure_log = FailureLog(&log);
+        std::fs::write(
+            &fake_zfs,
+            r#"#!/bin/sh
+printf 'zfs' >> "$AH_FAKE_ZFS_ARGV_LOG"
+for arg in "$@"; do printf '\t%s' "$arg" >> "$AH_FAKE_ZFS_ARGV_LOG"; done
+printf '\n' >> "$AH_FAKE_ZFS_ARGV_LOG"
+if [ "$1" = "list" ] && [ "$2" = "-t" ]; then exit 0; fi
+if [ "$1" = "list" ]; then exit 1; fi
+case " $* " in
+  *" ah:owner,ah:branch,ah:lease-id,ah:lease-expires,ah:lifecycle "*)
+    printf 'ah:owner\tah-local\tlocal\n'
+    printf 'ah:branch\tbranch-partial\tlocal\n'
+    printf 'ah:lease-id\tzfs-workspace:branch-partial\tlocal\n'
+    printf 'ah:lease-expires\t3000000000\tlocal\n'
+    printf 'ah:lifecycle\tephemeral-workspace\tlocal\n'
+    exit 0 ;;
+  *" mountpoint "*) printf '/mnt/partial-replay\n'; exit 0 ;;
+esac
+if [ "$1" = "clone" ]; then exit 0; fi
+exit 1
+"#,
+        )
+        .expect("write fake zfs");
+        let mut permissions = std::fs::metadata(&fake_zfs).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_zfs, permissions).expect("chmod fake zfs");
+        let mut path = std::ffi::OsString::from(fake_bin.as_os_str());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let _path_guard = EnvVarGuard::set_os("PATH", path);
+        let _log_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_ARGV_LOG", &log);
+
+        let response = tokio_test::block_on(handle_zfs_clone_owned(
+            "pool/work@ah_snapshot_branch-partial".to_string(),
+            "pool/work-ah_branch_branch-partial".to_string(),
+            ZfsResourceIdentity {
+                owner: b"ah-local".to_vec(),
+                branch: b"branch-partial".to_vec(),
+                lease_id: b"zfs-workspace:branch-partial".to_vec(),
+                lease_expires_epoch: 4_000_000_000,
+                lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+            },
+        ));
+        assert!(
+            matches!(response, Response::SuccessWithMountpoint(_)),
+            "partial replay failed; log={}",
+            log.display()
+        );
+        let argv = std::fs::read_to_string(&log).expect("read argv log");
+        let clone = argv
+            .lines()
+            .find(|line| line.starts_with("zfs\tclone\t"))
+            .expect("clone command");
+        assert!(
+            clone.contains("\tah:lease-expires=3000000000\t"),
+            "clone did not inherit origin expiry: {clone}; log={}",
+            log.display()
+        );
+        assert!(
+            !clone.contains("ah:lease-expires=4000000000"),
+            "clone used replay-process expiry: {clone}; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn exact_zfs_cleanup_rejects_replaced_stable_identity() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_bin = temp.path().join("bin");
+        std::fs::create_dir_all(&fake_bin).expect("create fake bin");
+        let fake_zfs = fake_bin.join("zfs");
+        let log = write_zfs_operation_test_log(
+            "exact-zfs-cleanup-rejects-replaced-stable-identity",
+            "exact cleanup must reject a same-name resource owned by another branch\n",
+        );
+        let _failure_log = FailureLog(&log);
+        std::fs::write(
+            &fake_zfs,
+            r#"#!/bin/sh
+printf 'zfs' >> "$AH_FAKE_ZFS_ARGV_LOG"
+for arg in "$@"; do printf '\t%s' "$arg" >> "$AH_FAKE_ZFS_ARGV_LOG"; done
+printf '\n' >> "$AH_FAKE_ZFS_ARGV_LOG"
+if [ "$1" = "get" ]; then
+  printf 'ah:owner\tah-local\tlocal\n'
+  printf 'ah:branch\tactual-branch\tlocal\n'
+  printf 'ah:lease-id\tzfs-workspace:actual-branch\tlocal\n'
+  printf 'ah:lease-expires\t3000000000\tlocal\n'
+  printf 'ah:lifecycle\tephemeral-workspace\tlocal\n'
+  exit 0
+fi
+if [ "$1" = "list" ] || [ "$1" = "destroy" ]; then exit 0; fi
+exit 1
+"#,
+        )
+        .expect("write fake zfs");
+        let mut permissions = std::fs::metadata(&fake_zfs).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_zfs, permissions).expect("chmod fake zfs");
+        let mut path = std::ffi::OsString::from(fake_bin.as_os_str());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let _path_guard = EnvVarGuard::set_os("PATH", path);
+        let _log_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_ARGV_LOG", &log);
+        let policy = |branch: &str| ZfsExactResourcePolicy {
+            owner: b"ah-local".to_vec(),
+            branch: branch.as_bytes().to_vec(),
+            lease_id: format!("zfs-workspace:{branch}").into_bytes(),
+            lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+        };
+
+        let denied = tokio_test::block_on(handle_zfs_delete_exact(
+            "pool/work-ah_branch_actual-branch".to_string(),
+            policy("replaced-branch"),
+        ));
+        assert!(
+            matches!(denied, Response::Error(_)),
+            "log={}",
+            log.display()
+        );
+        let before = std::fs::read_to_string(&log).expect("read denied argv");
+        assert!(
+            before.lines().all(|line| !line.starts_with("zfs\tdestroy\t")),
+            "identity mismatch reached destroy: {before}; log={}",
+            log.display()
+        );
+
+        let allowed = tokio_test::block_on(handle_zfs_delete_exact(
+            "pool/work-ah_branch_actual-branch".to_string(),
+            policy("actual-branch"),
+        ));
+        assert!(
+            matches!(allowed, Response::Success(_)),
+            "log={}",
+            log.display()
+        );
+        let after = std::fs::read_to_string(&log).expect("read allowed argv");
+        assert!(
+            after
+                .lines()
+                .any(|line| { line == "zfs\tdestroy\tpool/work-ah_branch_actual-branch" }),
+            "matching exact policy did not destroy one target: {after}; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn exact_zfs_delete_does_not_collapse_a_second_probe_failure_into_absence() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_bin = temp.path().join("bin");
+        std::fs::create_dir_all(&fake_bin).expect("create fake bin");
+        let fake_zfs = fake_bin.join("zfs");
+        let list_count = temp.path().join("list-count");
+        std::fs::write(&list_count, "0\n").expect("initialize list counter");
+        let log = write_zfs_operation_test_log(
+            "exact-zfs-delete-single-authoritative-probe",
+            "exact deletion must mutate after one authoritative presence and identity check\n",
+        );
+        let _failure_log = FailureLog(&log);
+        std::fs::write(
+            &fake_zfs,
+            r#"#!/bin/sh
+printf 'zfs' >> "$AH_FAKE_ZFS_ARGV_LOG"
+for arg in "$@"; do printf '\t%s' "$arg" >> "$AH_FAKE_ZFS_ARGV_LOG"; done
+printf '\n' >> "$AH_FAKE_ZFS_ARGV_LOG"
+if [ "$1" = "list" ]; then
+  count=$(cat "$AH_FAKE_ZFS_LIST_COUNT")
+  next=$((count + 1))
+  printf '%s\n' "$next" > "$AH_FAKE_ZFS_LIST_COUNT"
+  if [ "$count" -eq 0 ]; then exit 0; fi
+  printf 'permission denied during duplicate list probe\n' >&2
+  exit 1
+fi
+if [ "$1" = "get" ]; then
+  printf 'ah:owner\tah-local\tlocal\n'
+  printf 'ah:branch\tbranch-delete\tlocal\n'
+  printf 'ah:lease-id\tzfs-workspace:branch-delete\tlocal\n'
+  printf 'ah:lease-expires\t4000000000\tlocal\n'
+  printf 'ah:lifecycle\tephemeral-workspace\tlocal\n'
+  exit 0
+fi
+if [ "$1" = "destroy" ]; then exit 0; fi
+exit 99
+"#,
+        )
+        .expect("write fake zfs");
+        let mut permissions = std::fs::metadata(&fake_zfs).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_zfs, permissions).expect("chmod fake zfs");
+        let mut path = std::ffi::OsString::from(fake_bin.as_os_str());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let _path_guard = EnvVarGuard::set_os("PATH", path);
+        let _log_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_ARGV_LOG", &log);
+        let _count_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_LIST_COUNT", &list_count);
+
+        let response = tokio_test::block_on(handle_zfs_delete_exact(
+            "pool/work-ah_branch_branch-delete".to_string(),
+            ZfsExactResourcePolicy {
+                owner: b"ah-local".to_vec(),
+                branch: b"branch-delete".to_vec(),
+                lease_id: b"zfs-workspace:branch-delete".to_vec(),
+                lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+            },
+        ));
+        assert!(
+            matches!(response, Response::Success(_)),
+            "exact delete failed after authoritative validation: {response:?}; log={}",
+            log.display()
+        );
+        let argv = std::fs::read_to_string(&log).expect("read exact delete argv");
+        assert_eq!(
+            argv.lines().filter(|line| line.starts_with("zfs\tlist\t")).count(),
+            1,
+            "exact deletion issued a lossy duplicate presence probe: {argv}; log={}",
+            log.display()
+        );
+        assert!(
+            argv.lines()
+                .any(|line| line == "zfs\tdestroy\tpool/work-ah_branch_branch-delete"),
+            "exact deletion reported success without mutation: {argv}; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn exact_zfs_cleanup_replay_accepts_only_confirmed_absence() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_bin = temp.path().join("bin");
+        std::fs::create_dir_all(&fake_bin).expect("create fake bin");
+        let fake_zfs = fake_bin.join("zfs");
+        let log = write_zfs_operation_test_log(
+            "exact-zfs-cleanup-replay-confirmed-absence",
+            "exact cleanup replay is idempotent only after an authoritative absence response\n",
+        );
+        let _failure_log = FailureLog(&log);
+        std::fs::write(
+            &fake_zfs,
+            r#"#!/bin/sh
+printf 'zfs' >> "$AH_FAKE_ZFS_ARGV_LOG"
+for arg in "$@"; do printf '\t%s' "$arg" >> "$AH_FAKE_ZFS_ARGV_LOG"; done
+printf '\n' >> "$AH_FAKE_ZFS_ARGV_LOG"
+case "$AH_FAKE_ZFS_PRESENCE" in
+  absent) printf "cannot open '%s': dataset does not exist\n" "$6" >&2; exit 1 ;;
+  denied) printf "cannot open '%s': permission denied\n" "$6" >&2; exit 1 ;;
+  present)
+    if [ "$1" = "list" ]; then exit 0; fi
+    if [ "$1" = "get" ]; then
+      printf 'ah:owner\tah-local\tlocal\n'
+      printf 'ah:branch\tbranch-replay\tlocal\n'
+      printf 'ah:lease-id\tzfs-workspace:branch-replay\tlocal\n'
+      printf 'ah:lease-expires\t4000000000\tlocal\n'
+      printf 'ah:lifecycle\tephemeral-workspace\tlocal\n'
+      exit 0
+    fi
+    ;;
+esac
+exit 99
+"#,
+        )
+        .expect("write fake zfs");
+        let mut permissions = std::fs::metadata(&fake_zfs).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_zfs, permissions).expect("chmod fake zfs");
+        let mut path = std::ffi::OsString::from(fake_bin.as_os_str());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let _path_guard = EnvVarGuard::set_os("PATH", path);
+        let _log_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_ARGV_LOG", &log);
+        let _presence_guard = EnvVarGuard::set_os("AH_FAKE_ZFS_PRESENCE", "absent".into());
+        let policy = ZfsExactResourcePolicy {
+            owner: b"ah-local".to_vec(),
+            branch: b"branch-replay".to_vec(),
+            lease_id: b"zfs-workspace:branch-replay".to_vec(),
+            lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+        };
+
+        let absent_delete = tokio_test::block_on(handle_zfs_delete_exact(
+            "pool/work-ah_branch_branch-replay".to_string(),
+            policy.clone(),
+        ));
+        let absent_unmount = tokio_test::block_on(handle_zfs_unmount_exact(
+            "pool/work-ah_branch_branch-replay".to_string(),
+            policy.clone(),
+        ));
+        let absent_confirmation = tokio_test::block_on(handle_zfs_confirm_absent_exact(
+            "pool/work-ah_branch_branch-replay".to_string(),
+            policy.clone(),
+        ));
+        std::env::set_var("AH_FAKE_ZFS_PRESENCE", "denied");
+        let denied_delete = tokio_test::block_on(handle_zfs_delete_exact(
+            "pool/work-ah_branch_branch-replay".to_string(),
+            policy.clone(),
+        ));
+        let denied_confirmation = tokio_test::block_on(handle_zfs_confirm_absent_exact(
+            "pool/work-ah_branch_branch-replay".to_string(),
+            policy.clone(),
+        ));
+        std::env::set_var("AH_FAKE_ZFS_PRESENCE", "present");
+        let present_confirmation = tokio_test::block_on(handle_zfs_confirm_absent_exact(
+            "pool/work-ah_branch_branch-replay".to_string(),
+            policy,
+        ));
+        let mut output = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .expect("open full-output log");
+        writeln!(
+            output,
+            "absent_delete={absent_delete:?}\nabsent_unmount={absent_unmount:?}\nabsent_confirmation={absent_confirmation:?}\ndenied_delete={denied_delete:?}\ndenied_confirmation={denied_confirmation:?}\npresent_confirmation={present_confirmation:?}"
+        )
+        .expect("append outcomes");
+
+        assert!(
+            matches!(absent_delete, Response::Success(_)),
+            "already-deleted target was not idempotent; log={}",
+            log.display()
+        );
+        assert!(
+            matches!(absent_unmount, Response::Success(_)),
+            "already-absent target was not idempotent for unmount; log={}",
+            log.display()
+        );
+        assert!(
+            matches!(absent_confirmation, Response::Success(_)),
+            "authoritative absence confirmation failed; log={}",
+            log.display()
+        );
+        assert!(
+            matches!(denied_delete, Response::Error(_)),
+            "failed observation was treated as absence; log={}",
+            log.display()
+        );
+        assert!(
+            matches!(denied_confirmation, Response::Error(_)),
+            "failed confirmation observation was treated as absence; log={}",
+            log.display()
+        );
+        assert!(
+            matches!(present_confirmation, Response::Error(_)),
+            "present target was confirmed absent; log={}",
+            log.display()
+        );
+        let argv = std::fs::read_to_string(&log).expect("read full-output log");
+        assert!(
+            argv.lines().all(|line| {
+                !line.starts_with("zfs\tdestroy\t") && !line.starts_with("zfs\tunmount\t")
+            }),
+            "absence/observation probe reached mutation: {argv}; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn owned_zfs_lease_renewal_validates_identity_before_exact_set() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_bin = temp.path().join("bin");
+        std::fs::create_dir_all(&fake_bin).expect("create fake bin");
+        let fake_zfs = fake_bin.join("zfs");
+        let log = write_zfs_operation_test_log(
+            "owned-zfs-lease-renewal-exact-set",
+            "renewal validates locally-set identity before changing one exact property\n",
+        );
+        let _failure_log = FailureLog(&log);
+        std::fs::write(
+            &fake_zfs,
+            r#"#!/bin/sh
+printf 'zfs' >> "$AH_FAKE_ZFS_ARGV_LOG"
+for arg in "$@"; do printf '\t%s' "$arg" >> "$AH_FAKE_ZFS_ARGV_LOG"; done
+printf '\n' >> "$AH_FAKE_ZFS_ARGV_LOG"
+if [ "$1" = "get" ]; then
+  printf 'ah:owner\tah-local\tlocal\n'
+  printf 'ah:branch\tbranch-renew\tlocal\n'
+  printf 'ah:lease-id\tzfs-workspace:branch-renew\tlocal\n'
+  printf 'ah:lease-expires\t1700000000\tlocal\n'
+  printf 'ah:lifecycle\tephemeral-workspace\tlocal\n'
+  exit 0
+fi
+if [ "$1" = "set" ]; then exit 0; fi
+exit 1
+"#,
+        )
+        .expect("write fake zfs");
+        let mut permissions = std::fs::metadata(&fake_zfs).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_zfs, permissions).expect("chmod fake zfs");
+        let mut path = std::ffi::OsString::from(fake_bin.as_os_str());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let _path_guard = EnvVarGuard::set_os("PATH", path);
+        let _log_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_ARGV_LOG", &log);
+        let expiry = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("epoch")
+            .as_secs()
+            + 600;
+        let response = tokio_test::block_on(handle_zfs_renew_lease(ZfsLeaseRenewalRequest {
+            targets: vec![b"pool/work-ah_branch_branch-renew".to_vec()],
+            identity: ZfsResourceIdentity {
+                owner: b"ah-local".to_vec(),
+                branch: b"branch-renew".to_vec(),
+                lease_id: b"zfs-workspace:branch-renew".to_vec(),
+                lease_expires_epoch: expiry,
+                lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+            },
+        }));
+        assert!(
+            matches!(response, Response::Success(_)),
+            "log={}",
+            log.display()
+        );
+        let argv = std::fs::read_to_string(&log).expect("read argv log");
+        assert!(
+            argv.lines().any(|line| line
+                == format!(
+                    "zfs\tset\tah:lease-expires={expiry}\tpool/work-ah_branch_branch-renew"
+                )),
+            "renewal did not issue one exact set after validation; argv:\n{argv}\nlog={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn owned_zfs_lease_renewal_partial_failure_remains_retryable_with_expiry_skew() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_bin = temp.path().join("bin");
+        std::fs::create_dir_all(&fake_bin).expect("create fake bin");
+        let fake_zfs = fake_bin.join("zfs");
+        let clone_renewed = temp.path().join("clone-renewed");
+        let failed_once = temp.path().join("snapshot-failed-once");
+        let log = write_zfs_operation_test_log(
+            "owned-zfs-renewal-partial-failure-retry",
+            "a partial property-update failure must remain retryable under one stable authority\n",
+        );
+        let _failure_log = FailureLog(&log);
+        std::fs::write(
+            &fake_zfs,
+            r#"#!/bin/sh
+printf 'zfs' >> "$AH_FAKE_ZFS_ARGV_LOG"
+for arg in "$@"; do printf '\t%s' "$arg" >> "$AH_FAKE_ZFS_ARGV_LOG"; done
+printf '\n' >> "$AH_FAKE_ZFS_ARGV_LOG"
+if [ "$1" = "get" ] && [ "$6" = "origin" ]; then
+  printf '%s\n' 'pool/work@ah_snapshot_branch-skew'
+  exit 0
+fi
+if [ "$1" = "get" ]; then
+  target=
+  for arg in "$@"; do target=$arg; done
+  expiry=1700000000
+  if [ "$target" = "pool/work-ah_branch_branch-skew" ] && [ -e "$AH_FAKE_ZFS_CLONE_RENEWED" ]; then
+    expiry="$AH_FAKE_ZFS_NEW_EXPIRY"
+  fi
+  if [ "$target" = "pool/work@ah_snapshot_branch-skew" ] && [ -e "$AH_FAKE_ZFS_SNAPSHOT_FAILED_ONCE.ok" ]; then
+    expiry="$AH_FAKE_ZFS_NEW_EXPIRY"
+  fi
+  printf 'ah:owner\tah-local\tlocal\n'
+  printf 'ah:branch\tbranch-skew\tlocal\n'
+  printf 'ah:lease-id\tzfs-workspace:branch-skew\tlocal\n'
+  printf 'ah:lease-expires\t%s\tlocal\n' "$expiry"
+  printf 'ah:lifecycle\tephemeral-workspace\tlocal\n'
+  exit 0
+fi
+if [ "$1" = "set" ]; then
+  if [ "$3" = "pool/work-ah_branch_branch-skew" ]; then
+    : > "$AH_FAKE_ZFS_CLONE_RENEWED"
+    exit 0
+  fi
+  if [ ! -e "$AH_FAKE_ZFS_SNAPSHOT_FAILED_ONCE" ]; then
+    : > "$AH_FAKE_ZFS_SNAPSHOT_FAILED_ONCE"
+    printf 'injected snapshot lease update failure\n' >&2
+    exit 1
+  fi
+  : > "$AH_FAKE_ZFS_SNAPSHOT_FAILED_ONCE.ok"
+  exit 0
+fi
+exit 99
+"#,
+        )
+        .expect("write fake zfs");
+        let mut permissions = std::fs::metadata(&fake_zfs).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_zfs, permissions).expect("chmod fake zfs");
+        let mut path = std::ffi::OsString::from(fake_bin.as_os_str());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let _path_guard = EnvVarGuard::set_os("PATH", path);
+        let _log_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_ARGV_LOG", &log);
+        let _clone_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_CLONE_RENEWED", &clone_renewed);
+        let _failure_guard =
+            EnvVarGuard::set_path("AH_FAKE_ZFS_SNAPSHOT_FAILED_ONCE", &failed_once);
+        let expiry = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("epoch")
+            .as_secs()
+            + 600;
+        let _expiry_guard =
+            EnvVarGuard::set_os("AH_FAKE_ZFS_NEW_EXPIRY", expiry.to_string().into());
+        let request = ZfsLeaseRenewalRequest {
+            targets: vec![
+                b"pool/work-ah_branch_branch-skew".to_vec(),
+                b"pool/work@ah_snapshot_branch-skew".to_vec(),
+            ],
+            identity: ZfsResourceIdentity {
+                owner: b"ah-local".to_vec(),
+                branch: b"branch-skew".to_vec(),
+                lease_id: b"zfs-workspace:branch-skew".to_vec(),
+                lease_expires_epoch: expiry,
+                lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+            },
+        };
+
+        let first = tokio_test::block_on(handle_zfs_renew_lease(request.clone()));
+        let second = tokio_test::block_on(handle_zfs_renew_lease(request));
+        writeln!(
+            std::fs::OpenOptions::new().append(true).open(&log).expect("open renewal log"),
+            "first={first:?}\nsecond={second:?}"
+        )
+        .expect("append renewal outcomes");
+        assert!(
+            matches!(first, Response::Error(_)),
+            "injected partial renewal did not fail; log={}",
+            log.display()
+        );
+        assert!(
+            matches!(second, Response::Success(_)),
+            "exact retry did not converge the partially renewed closure; log={}",
+            log.display()
+        );
+        let argv = std::fs::read_to_string(&log).expect("read renewal log");
+        let sets: Vec<_> = argv
+            .lines()
+            .filter(|line| line.starts_with("zfs\tset\tah:lease-expires="))
+            .collect();
+        assert_eq!(
+            sets.len(),
+            4,
+            "retry must revisit both exact targets after partial skew: {argv}; log={}",
+            log.display()
+        );
+        assert!(
+            sets.iter().all(|line| line.contains(&format!("ah:lease-expires={expiry}"))),
+            "retry changed the requested lease identity: {argv}; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
     fn zfs_owned_delete_uses_exact_non_recursive_argv() {
         use std::os::unix::fs::PermissionsExt;
 
-        let _guard = ZFS_TEST_ENV_LOCK.lock().expect("environment lock");
+        let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
         let temp = tempfile::tempdir().expect("tempdir");
         let fake_bin = temp.path().join("bin");
         std::fs::create_dir_all(&fake_bin).expect("create fake bin");
@@ -1991,7 +3093,7 @@ exit 1
     fn zfs_owned_unmount_probe_failure_is_not_reported_as_success() {
         use std::os::unix::fs::PermissionsExt;
 
-        let _guard = ZFS_TEST_ENV_LOCK.lock().expect("environment lock");
+        let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
         let temp = tempfile::tempdir().expect("tempdir");
         let fake_bin = temp.path().join("bin");
         std::fs::create_dir_all(&fake_bin).expect("create fake bin");

@@ -19,9 +19,10 @@
 //!    helper then flushes the captures to the session's durable recorded
 //!    history via [`SessionStore::add_session_event`]. This is what guarantees a
 //!    message survives process death even on the live path.
-//! 3. [`RestSessionResumer`] — the resume hook. It moves the session to
-//!    `Running`, drains the durable inbox into canonical history, and returns a
-//!    live handle the `Session` adopts. When a [`ProductionResumeMachinery`] is
+//! 3. [`RestSessionResumer`] — the resume hook. It materializes and resumes the
+//!    runtime, then moves the session to `Running`, drains the durable inbox
+//!    into canonical history, and returns a live handle the `Session` adopts.
+//!    When a [`ProductionResumeMachinery`] is
 //!    attached (Session-Lifecycle **M2**) it *first* runs the production
 //!    continuation recipe (`SessionForker` + `AgentExecutor::import_session` +
 //!    per-agent `--resume`/`--session` flags + snapshot restore) to materialize
@@ -36,7 +37,8 @@
 //! `AgentExecutor::import_session` + the per-agent resume flags and reconstructs
 //! the canonical history so the resumed turn is continuous with the pre-dormant
 //! one. If no machinery is attached (bare-deps deployments) the M1 minimal
-//! behavior is retained as a fallback.
+//! behavior remains available; production machinery failures are never hidden
+//! by that bridge.
 
 use std::sync::{Arc, Mutex};
 
@@ -56,9 +58,56 @@ use ah_running_agent::{
 use async_trait::async_trait;
 use tokio::sync::broadcast;
 
-use crate::dependencies::TaskController;
+use crate::dependencies::{ResumeMaterialization, TaskController};
 use crate::error::{ServerError, ServerResult};
 use crate::models::SessionStore;
+
+const RESUME_ATTEMPT_STARTED: &str = "zfs_resume_attempt_started";
+const RESUME_ATTEMPT_LAUNCHED: &str = "zfs_resume_attempt_launched";
+
+fn resume_attempt_marker(kind: &str, generation: &str) -> SessionEvent {
+    SessionEvent::orchestration(
+        kind.to_string(),
+        None,
+        Some(generation.to_string()),
+        None,
+        chrono::Utc::now().timestamp_millis() as u64,
+    )
+}
+
+fn open_resume_generation(events: &[SessionEvent]) -> RunningAgentResult<Option<String>> {
+    let mut open = None;
+    for event in events {
+        let SessionEvent::Orchestration(event) = event else {
+            continue;
+        };
+        let kind = std::str::from_utf8(&event.kind).map_err(|error| {
+            RunningAgentError::Transport(format!("invalid durable resume marker kind: {error}"))
+        })?;
+        if !matches!(kind, RESUME_ATTEMPT_STARTED | RESUME_ATTEMPT_LAUNCHED) {
+            continue;
+        }
+        let generation = event.description.as_deref().ok_or_else(|| {
+            RunningAgentError::Transport(format!("durable {kind} marker has no generation"))
+        })?;
+        let generation = std::str::from_utf8(generation)
+            .map_err(|error| {
+                RunningAgentError::Transport(format!("invalid durable resume generation: {error}"))
+            })?
+            .to_string();
+        match kind {
+            RESUME_ATTEMPT_STARTED => open = Some(generation),
+            RESUME_ATTEMPT_LAUNCHED if open.as_deref() == Some(generation.as_str()) => open = None,
+            RESUME_ATTEMPT_LAUNCHED => {
+                return Err(RunningAgentError::Transport(format!(
+                    "durable launched marker for generation {generation} has no matching open attempt"
+                )));
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(open)
+}
 
 /// A [`RunningAgent`] that bridges `Session::deliver`'s live-push path to the
 /// REST server's existing live-delivery mechanism
@@ -159,13 +208,13 @@ impl RunningAgent for LiveAgentBridge {
 }
 
 /// The production [`ResumeLauncher`](crate::resume_machinery::ResumeLauncher):
-/// materialize the resumed handle as a [`LiveAgentBridge`] over a
-/// [`TaskController`], the recorder-socket live-delivery path.
+/// materialize a fresh resumed process through [`TaskController`] and expose it
+/// as a [`LiveAgentBridge`] over the recorder-socket live-delivery path.
 ///
 /// This is the single mocked/bridged boundary of the M2 resume machinery (the
 /// process-spawn / LLM boundary): the forker + `import_session` + resume-flag
-/// recipe runs for real; the resulting [`AgentLaunchConfig`] is bridged to the
-/// live-delivery controller rather than exec'ing an agent binary in-process.
+/// recipe runs for real; the production controller owns the resulting child so
+/// dropping this transient REST bridge cannot terminate or orphan it.
 pub struct BridgeLauncher {
     controller: Arc<dyn TaskController>,
 }
@@ -179,11 +228,25 @@ impl BridgeLauncher {
 
 #[async_trait]
 impl crate::resume_machinery::ResumeLauncher for BridgeLauncher {
+    async fn reserve(
+        &self,
+        session_id: &str,
+    ) -> RunningAgentResult<crate::dependencies::ResumeTaskReservation> {
+        self.controller
+            .reserve_resumed_task(session_id)
+            .await
+            .map_err(|error| RunningAgentError::Transport(error.to_string()))
+    }
+
     async fn launch(
         &self,
         session_id: &str,
-        _launch_config: &ah_core::AgentLaunchConfig,
+        launch_config: &ah_core::AgentLaunchConfig,
     ) -> RunningAgentResult<SharedRunningAgent> {
+        self.controller
+            .launch_resumed_task(session_id, launch_config)
+            .await
+            .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
         Ok(Arc::new(LiveAgentBridge::new(
             session_id,
             self.controller.clone(),
@@ -280,6 +343,10 @@ impl RestSessionResumer {
         queued: &[String],
     ) -> RunningAgentResult<SharedRunningAgent> {
         let Some(machinery) = self.machinery.as_ref() else {
+            self.controller
+                .resume_task(session_id)
+                .await
+                .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
             return Ok(Arc::new(LiveAgentBridge::new(
                 session_id,
                 self.controller.clone(),
@@ -288,7 +355,7 @@ impl RestSessionResumer {
         };
 
         // Resolve the durable state the production recipe reconstructs from.
-        let internal = self
+        let mut internal = self
             .session_store
             .get_session(session_id)
             .await
@@ -302,28 +369,102 @@ impl RestSessionResumer {
             .await
             .map_err(|e| RunningAgentError::Transport(e.to_string()))?;
 
-        let ctx = ResumeContext::from_internal(session_id, &internal, history, queued.to_vec());
-        match machinery.resume(ctx).await {
-            Ok(handle) => Ok(handle),
-            Err(err) => {
-                // The production continuation could not run for this session
-                // (e.g. no snapshot provider for its workspace, or no session
-                // writer for its agent type). Fall back to the minimal live
-                // bridge so the session still leaves Dormant and drains its
-                // durable inbox — the resume is best-effort continuous, never a
-                // hard failure of delivery. The reason is surfaced for
-                // diagnostics.
-                tracing::warn!(
-                    session_id,
-                    error = %err,
-                    "production resume machinery unavailable; falling back to minimal resume"
-                );
-                Ok(Arc::new(LiveAgentBridge::new(
-                    session_id,
-                    self.controller.clone(),
-                    true,
-                )) as SharedRunningAgent)
+        // Reserve before publishing a generation or mutating session status.
+        // The production reservation spans the complete recipe and prevents a
+        // duplicate request from creating a competing durable attempt marker.
+        let reservation = machinery.reserve(session_id).await?;
+        let resume_generation = match open_resume_generation(&history)? {
+            Some(generation) => generation,
+            None => {
+                let generation = uuid::Uuid::new_v4().to_string();
+                self.session_store
+                    .add_session_event(
+                        session_id,
+                        resume_attempt_marker(RESUME_ATTEMPT_STARTED, &generation),
+                    )
+                    .await
+                    .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
+                generation
             }
+        };
+        let ctx = ResumeContext::from_internal(
+            session_id,
+            resume_generation.clone(),
+            &internal,
+            history,
+            queued.to_vec(),
+        );
+        // Persist an activation state before launch. The ZFS lifetime monitor
+        // treats Resuming as live, so an arbitrarily slow post-launch status
+        // update cannot mistake a newly started runtime for a dead dormant
+        // owner and delete its workspace.
+        let previous_status = internal.session.status.clone();
+        internal.session.status = SessionStatus::Resuming;
+        self.session_store
+            .update_session(session_id, &internal)
+            .await
+            .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
+
+        match machinery.resume_reserved(ctx, reservation).await {
+            Ok(handle) => {
+                if let Err(marker_error) = self
+                    .session_store
+                    .add_session_event(
+                        session_id,
+                        resume_attempt_marker(RESUME_ATTEMPT_LAUNCHED, &resume_generation),
+                    )
+                    .await
+                {
+                    let stop_error = handle.stop().await.err();
+                    return Err(RunningAgentError::Transport(match stop_error {
+                        Some(stop_error) => format!(
+                            "failed to persist launched resume generation: {marker_error}; \
+                             runtime/ZFS cleanup failed: {stop_error}"
+                        ),
+                        None => format!(
+                            "failed to persist launched resume generation: {marker_error}; runtime stopped"
+                        ),
+                    }));
+                }
+                Ok(handle)
+            }
+            Err(error) => {
+                let restore = async {
+                    let Some(mut current) = self.session_store.get_session(session_id).await?
+                    else {
+                        anyhow::bail!(
+                            "session {session_id} disappeared while restoring failed resume"
+                        );
+                    };
+                    if current.session.status == SessionStatus::Resuming {
+                        current.session.status = previous_status;
+                        self.session_store.update_session(session_id, &current).await?;
+                    }
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await;
+                match restore {
+                    Ok(()) => Err(error),
+                    Err(restore_error) => Err(RunningAgentError::Transport(format!(
+                        "{error}; failed to restore session status after resume failure: {restore_error}"
+                    ))),
+                }
+            }
+        }
+    }
+}
+
+fn rest_session_resumer(
+    session_store: Arc<dyn SessionStore>,
+    controller: Arc<dyn TaskController>,
+    inbox: RestSessionInbox,
+) -> RestSessionResumer {
+    let resumer = RestSessionResumer::new(session_store.clone(), controller.clone(), inbox);
+    match controller.resume_materialization() {
+        ResumeMaterialization::ControllerOwned => resumer,
+        ResumeMaterialization::LocalFilesystemFork => {
+            let machinery = ProductionResumeMachinery::for_controller(controller, session_store);
+            resumer.with_machinery(Arc::new(machinery))
         }
     }
 }
@@ -338,40 +479,45 @@ impl SessionResumer for RestSessionResumer {
         // so the resumed process is continuous with the pre-dormant history.
         let handle = self.materialize_handle(session_id, &queued).await?;
 
-        // Move the persisted status to Running so the executor/dispatcher will
-        // pick the session back up; the canonical history below is what a
-        // resumed/forked process replays.
-        if let Some(mut internal) = self
-            .session_store
-            .get_session(session_id)
-            .await
-            .map_err(|e| RunningAgentError::Transport(e.to_string()))?
-        {
-            internal.session.status = SessionStatus::Running;
-            self.session_store
-                .update_session(session_id, &internal)
+        let activation = async {
+            if let Some(mut internal) = self
+                .session_store
+                .get_session(session_id)
                 .await
-                .map_err(|e| RunningAgentError::Transport(e.to_string()))?;
+                .map_err(|e| RunningAgentError::Transport(e.to_string()))?
+            {
+                internal.session.status = SessionStatus::Running;
+                self.session_store
+                    .update_session(session_id, &internal)
+                    .await
+                    .map_err(|e| RunningAgentError::Transport(e.to_string()))?;
+            }
+
+            for message in queued {
+                self.session_store
+                    .add_session_event(
+                        session_id,
+                        SessionEvent::log(
+                            SessionLogLevel::Info,
+                            format!("user: {message}"),
+                            None,
+                            chrono::Utc::now().timestamp_millis() as u64,
+                        ),
+                    )
+                    .await
+                    .map_err(|e| RunningAgentError::Transport(e.to_string()))?;
+            }
+            Ok::<(), RunningAgentError>(())
         }
-
-        // Best-effort: ask the controller to resume the underlying runtime.
-        let _ = self.controller.resume_task(session_id).await;
-
-        // Drain the durable inbox into the canonical recorded history so the
-        // resumed process consumes the queued messages on startup.
-        for message in queued {
-            self.session_store
-                .add_session_event(
-                    session_id,
-                    SessionEvent::log(
-                        SessionLogLevel::Info,
-                        format!("user: {message}"),
-                        None,
-                        chrono::Utc::now().timestamp_millis() as u64,
-                    ),
-                )
-                .await
-                .map_err(|e| RunningAgentError::Transport(e.to_string()))?;
+        .await;
+        if let Err(error) = activation {
+            let cleanup = handle.stop().await;
+            return match cleanup {
+                Ok(()) => Err(error),
+                Err(cleanup_error) => Err(RunningAgentError::Transport(format!(
+                    "resume activation failed: {error}; runtime/ZFS cleanup failed: {cleanup_error}"
+                ))),
+            };
         }
 
         Ok(handle)
@@ -427,12 +573,6 @@ pub async fn deliver_to_session_as(
 ) -> ServerResult<SessionDeliveryOutcome> {
     let controller = controller
         .ok_or_else(|| ServerError::NotImplemented("session delivery unavailable".into()))?;
-    // Session-Lifecycle M2: attach the production resume machinery so a delivery
-    // to a Dormant session runs the full SessionForker + import_session +
-    // resume-flag continuation. `machinery_for` derives the snapshot provider
-    // from the session's workspace on the dormant path.
-    let machinery = ProductionResumeMachinery::for_controller(controller.clone());
-
     let inbox = RestSessionInbox::new();
     let liveness = liveness_status.liveness();
 
@@ -451,10 +591,11 @@ pub async fn deliver_to_session_as(
     }
 
     session.set_inbox(Arc::new(inbox.clone()));
-    session.set_resumer(Arc::new(
-        RestSessionResumer::new(session_store.clone(), controller.clone(), inbox.clone())
-            .with_machinery(Arc::new(machinery)),
-    ));
+    session.set_resumer(Arc::new(rest_session_resumer(
+        session_store.clone(),
+        controller.clone(),
+        inbox.clone(),
+    )));
     // For an attributed delivery, capture the emitted lifecycle events
     // (participant roster transitions + `SessionResumed{participant_id}`) so
     // they can be flushed to the durable recorded history — that is what makes
@@ -551,9 +692,7 @@ pub async fn resume_session_continuation(
         .ok_or_else(|| ServerError::NotImplemented("session resume unavailable".into()))?;
 
     let inbox = RestSessionInbox::new();
-    let resumer = RestSessionResumer::new(session_store, controller.clone(), inbox).with_machinery(
-        Arc::new(ProductionResumeMachinery::for_controller(controller)),
-    );
+    let resumer = rest_session_resumer(session_store, controller, inbox);
 
     // Drive the resume seam directly (no queued message): reconstruct history,
     // fork, import_session, launch, and adopt under the same session id.
@@ -710,8 +849,6 @@ pub async fn deliver_manager_decision(
 ) -> ServerResult<DeliveredDecision> {
     let controller = controller
         .ok_or_else(|| ServerError::NotImplemented("manager delivery unavailable".into()))?;
-    let machinery = ProductionResumeMachinery::for_controller(controller.clone());
-
     let inbox = RestSessionInbox::new();
     let lifecycle = RecordingLifecycleSink::new();
     let liveness = liveness_status.liveness();
@@ -729,10 +866,11 @@ pub async fn deliver_manager_decision(
     }
 
     session.set_inbox(Arc::new(inbox.clone()));
-    session.set_resumer(Arc::new(
-        RestSessionResumer::new(session_store.clone(), controller.clone(), inbox.clone())
-            .with_machinery(Arc::new(machinery)),
-    ));
+    session.set_resumer(Arc::new(rest_session_resumer(
+        session_store.clone(),
+        controller.clone(),
+        inbox.clone(),
+    )));
     session.set_lifecycle_sink(Arc::new(lifecycle.clone()));
 
     let delivery = ManagerDelivery::new(Arc::new(RestFeedbackAnswerSink::new(db, tenant)));
@@ -790,5 +928,257 @@ fn map_delivery_error(err: DeliveryError) -> ServerError {
             ServerError::BadRequest("manager decision was deferred to the human".into())
         }
         other => ServerError::Internal(format!("failed to deliver manager decision: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::DatabaseSessionStore;
+    use crate::resume_machinery::ResumeLauncher;
+    use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+    use ah_local_db::{Database, PoolConfig};
+    use ah_rest_api_contract::{
+        CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+    };
+    use std::io::Write as _;
+
+    struct FailureLog(std::path::PathBuf);
+
+    impl Drop for FailureLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = std::fs::metadata(&self.0).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.0.display()
+                );
+            }
+        }
+    }
+
+    fn resume_test_request() -> CreateTaskRequest {
+        CreateTaskRequest {
+            org_id: None,
+            project_id: None,
+            prompt: "durable resume identity".to_string(),
+            repo: RepoConfig {
+                mode: RepoMode::None,
+                url: None,
+                branch: None,
+                commit: None,
+            },
+            runtime: RuntimeConfig {
+                runtime_type: RuntimeType::Local,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: None,
+            workspace_path: None,
+            working_copy_mode: None,
+            sandbox: None,
+            secret_shielding: None,
+            sudo: None,
+            agents: vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".to_string(),
+                },
+                model: "sonnet".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }],
+            llm_provider: None,
+            statistics: None,
+            delivery: None,
+            output: OutputConfig::default(),
+            task_executor: None,
+            extras: None,
+            manager: None,
+            labels: std::collections::HashMap::new(),
+            webhooks: Vec::new(),
+            fleet: None,
+            from_snapshot: None,
+            context_files: None,
+            task_context_files: None,
+            with_desktop: None,
+            allow_desktop_sharing: false,
+            parent_session_id: None,
+        }
+    }
+
+    #[derive(Default)]
+    struct LaunchRecordingController {
+        launches: Mutex<Vec<(String, ah_core::AgentLaunchConfig)>>,
+    }
+
+    #[async_trait]
+    impl TaskController for LaunchRecordingController {
+        async fn stop_task(&self, _session_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn launch_resumed_task(
+            &self,
+            session_id: &str,
+            launch_config: &ah_core::AgentLaunchConfig,
+        ) -> anyhow::Result<()> {
+            self.launches
+                .lock()
+                .expect("launch records")
+                .push((session_id.to_string(), launch_config.clone()));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn production_resume_launcher_hands_exact_config_to_runtime_controller() {
+        let path = std::path::PathBuf::from("target/test-logs/ah-rest-server").join(format!(
+            "production-resume-launcher-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(path.parent().expect("log parent")).expect("create log directory");
+        let _failure_log = FailureLog(path.clone());
+        let controller = Arc::new(LaunchRecordingController::default());
+        let launcher = BridgeLauncher::new(controller.clone());
+        let config = ah_core::AgentLaunchConfig::new_for_fork(
+            ah_core::AgentType::Codex,
+            "/workspace/resumed".into(),
+            "/workspace/resumed/.codex/session.jsonl".into(),
+        )
+        .with_env_var("EXACT_RESUME_GENERATION", "generation-7");
+
+        let handle = launcher
+            .launch("session-production-resume", &config)
+            .await
+            .expect("launch through production controller boundary");
+        let launches = controller.launches.lock().expect("launch records").clone();
+        std::fs::write(
+            &path,
+            format!("handle={} launches={launches:?}\n", handle.session_id()),
+        )
+        .expect("write test log");
+        assert_eq!(handle.session_id(), "session-production-resume");
+        assert_eq!(
+            launches,
+            vec![("session-production-resume".to_string(), config)],
+            "the bridge must not discard or regenerate the durable launch identity"
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_resume_identity_survives_failed_retry_and_store_restart() {
+        let path = std::path::PathBuf::from("target/test-logs/ah-rest-server").join(format!(
+            "durable-resume-generation-restart-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(path.parent().expect("log parent")).expect("create log directory");
+        let _failure_log = FailureLog(path.clone());
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = temp.path().join("resume.sqlite");
+        let url = format!("sqlite:{}", db_path.display());
+        let generation = uuid::Uuid::new_v4().to_string();
+        let before_update;
+        let after_update;
+        let session_id;
+
+        {
+            let db = Arc::new(
+                Database::open(&url, &PoolConfig::default())
+                    .await
+                    .expect("open first durable store"),
+            );
+            let store = DatabaseSessionStore::new(db.clone());
+            session_id = store
+                .create_session(&resume_test_request())
+                .await
+                .expect("create durable session")
+                .pop()
+                .expect("created session id");
+            store
+                .add_session_event(
+                    &session_id,
+                    resume_attempt_marker(RESUME_ATTEMPT_STARTED, &generation),
+                )
+                .await
+                .expect("persist write-ahead resume generation");
+            let mut session = store
+                .get_session(&session_id)
+                .await
+                .expect("read durable session")
+                .expect("durable session");
+            before_update = session.session.updated_at;
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            session.session.status = SessionStatus::Paused;
+            store
+                .update_session(&session_id, &session)
+                .await
+                .expect("persist unrelated session mutation");
+            after_update = store
+                .get_session(&session_id)
+                .await
+                .expect("read mutated session")
+                .expect("mutated session")
+                .session
+                .updated_at;
+            store
+                .add_session_event(
+                    &session_id,
+                    SessionEvent::log(
+                        SessionLogLevel::Info,
+                        "injected failed resume diagnostic".to_string(),
+                        None,
+                        1,
+                    ),
+                )
+                .await
+                .expect("persist unrelated failed-attempt mutation");
+            let before = open_resume_generation(
+                &store.get_session_events(&session_id).await.expect("read first store"),
+            )
+            .expect("valid first-store marker")
+            .expect("attempt remains open after failure");
+            assert_eq!(before, generation);
+            assert_ne!(
+                before_update, after_update,
+                "the regression must actually rotate mutable updated_at"
+            );
+            db.pool().close().await;
+        }
+
+        let db = Arc::new(
+            Database::open(&url, &PoolConfig::default())
+                .await
+                .expect("reopen durable store"),
+        );
+        let restarted = DatabaseSessionStore::new(db);
+        let after = open_resume_generation(
+            &restarted.get_session_events(&session_id).await.expect("read restarted store"),
+        )
+        .expect("valid restarted marker")
+        .expect("failed attempt remains open across restart");
+        let first_identity =
+            crate::resume_machinery::zfs_resume_branch_id(&session_id, &generation);
+        let replay_identity = crate::resume_machinery::zfs_resume_branch_id(&session_id, &after);
+        std::fs::write(
+            &path,
+            format!(
+                "session={session_id}\nupdated_before={before_update:?}\nupdated_after={after_update:?}\ngeneration={generation}\nafter_restart={after}\nfirst={first_identity}\nreplay={replay_identity}\n"
+            ),
+        )
+        .expect("write test log");
+        assert_eq!(
+            after, generation,
+            "mutable session activity must not rotate identity"
+        );
+        assert_eq!(
+            replay_identity, first_identity,
+            "a failed retry after server restart must reuse the exact ZFS branch/token identity"
+        );
     }
 }

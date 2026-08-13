@@ -36,7 +36,7 @@
 
 use sqlx::{AnyPool, Row};
 
-use crate::db_time::db_now;
+use crate::db_time::{db_now, db_now_conn};
 use crate::dialect::portable;
 use crate::{Error, Result};
 
@@ -227,6 +227,143 @@ impl ResourceIntentStore {
         Ok(())
     }
 
+    /// Refresh an owning branch only while one exact intent remains active.
+    ///
+    /// This and [`mark_terminating_if_owner_unchanged`](Self::mark_terminating_if_owner_unchanged)
+    /// serialize on the branch row in one transaction. Therefore heartbeat and
+    /// teardown have a total order: a winning heartbeat changes the observed
+    /// version and fences teardown, while a winning teardown makes heartbeat
+    /// return `false` without refreshing ownership.
+    pub async fn heartbeat_branch_if_intent_active(
+        &self,
+        intent_id: &str,
+        branch_id: &str,
+    ) -> Result<bool> {
+        let lock_sql = portable(
+            &self.pool,
+            "UPDATE resource_branches SET last_seen = last_seen WHERE id = ?",
+        )
+        .await?;
+        let active_sql = portable(
+            &self.pool,
+            r#"
+            SELECT 1 FROM resource_intents
+            WHERE id = ? AND branch_id = ? AND state IN ('creating', 'running')
+            LIMIT 1
+            "#,
+        )
+        .await?;
+        let read_sql = portable(
+            &self.pool,
+            "SELECT last_seen FROM resource_branches WHERE id = ?",
+        )
+        .await?;
+        let update_sql = portable(
+            &self.pool,
+            "UPDATE resource_branches SET last_seen = ? WHERE id = ?",
+        )
+        .await?;
+
+        let mut tx = self.pool.begin().await?;
+        if sqlx::query(&lock_sql).bind(branch_id).execute(&mut *tx).await?.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        if sqlx::query(&active_sql)
+            .bind(intent_id)
+            .bind(branch_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_none()
+        {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let current = sqlx::query(&read_sql)
+            .bind(branch_id)
+            .fetch_one(&mut *tx)
+            .await?
+            .try_get::<String, _>("last_seen")?;
+        let now = db_now_conn(&mut tx).await?;
+        let next = monotonic_heartbeat_timestamp(&current, &now)?;
+        sqlx::query(&update_sql).bind(next).bind(branch_id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Run an idempotent substrate renewal only while an exact intent remains
+    /// running under an owner heartbeat no older than the version the caller
+    /// observed.
+    ///
+    /// The branch-row lock is shared with heartbeat and both termination
+    /// transitions. Holding it across `renew` gives renewal and teardown a
+    /// total order: a termination that commits first prevents the external
+    /// operation from starting, while a renewal that starts first completes
+    /// before termination can authorize deletion.
+    pub async fn renew_if_intent_active_fenced<T, F, Fut>(
+        &self,
+        intent_id: &str,
+        branch_id: &str,
+        observed_branch_last_seen: &str,
+        renew: F,
+    ) -> Result<Option<T>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let lock_sql = portable(
+            &self.pool,
+            "UPDATE resource_branches SET last_seen = last_seen WHERE id = ?",
+        )
+        .await?;
+        let branch_sql = portable(
+            &self.pool,
+            "SELECT last_seen FROM resource_branches WHERE id = ?",
+        )
+        .await?;
+        let active_sql = portable(
+            &self.pool,
+            r#"
+            SELECT 1 FROM resource_intents
+            WHERE id = ? AND branch_id = ? AND state = 'running'
+            LIMIT 1
+            "#,
+        )
+        .await?;
+
+        let mut tx = self.pool.begin().await?;
+        if sqlx::query(&lock_sql).bind(branch_id).execute(&mut *tx).await?.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let current = sqlx::query(&branch_sql)
+            .bind(branch_id)
+            .fetch_one(&mut *tx)
+            .await?
+            .try_get::<String, _>("last_seen")?;
+        if heartbeat_timestamp_is_older(&current, observed_branch_last_seen)?
+            || sqlx::query(&active_sql)
+                .bind(intent_id)
+                .bind(branch_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .is_none()
+        {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+
+        let renewed = match renew().await {
+            Ok(renewed) => renewed,
+            Err(error) => {
+                tx.rollback().await?;
+                return Err(error);
+            }
+        };
+        tx.commit().await?;
+        Ok(Some(renewed))
+    }
+
     /// Whether the branch (ownership root) has been committed.
     pub async fn branch_exists(&self, branch_id: &str) -> Result<bool> {
         let sql = portable(
@@ -287,9 +424,21 @@ impl ResourceIntentStore {
 
         // Return whichever row now owns the token (freshly inserted, or the
         // pre-existing one on an idempotent re-issue).
-        self.get_by_token(&plan.idempotency_token)
+        let intent = self
+            .get_by_token(&plan.idempotency_token)
             .await?
-            .ok_or_else(|| Error::generic("resource intent vanished after commit"))
+            .ok_or_else(|| Error::generic("resource intent vanished after commit"))?;
+        if intent.branch_id != plan.branch_id
+            || intent.provider != plan.provider
+            || intent.resource_kind != plan.resource_kind
+            || intent.planned_name != plan.planned_name
+        {
+            return Err(Error::generic(format!(
+                "idempotency token '{}' is already bound to a different resource plan",
+                plan.idempotency_token
+            )));
+        }
+        Ok(intent)
     }
 
     /// **R2: record the association as soon as it is known.** Write the resolved
@@ -302,6 +451,8 @@ impl ResourceIntentStore {
             UPDATE resource_intents
             SET resource_identity = ?, state = 'running', last_seen = ?
             WHERE id = ?
+              AND state IN ('creating', 'running', 'failed')
+              AND (resource_identity IS NULL OR resource_identity = ?)
             "#,
         )
         .await?;
@@ -309,11 +460,12 @@ impl ResourceIntentStore {
             .bind(identity)
             .bind(&now)
             .bind(intent_id)
+            .bind(identity)
             .execute(&self.pool)
             .await?;
         if result.rows_affected() == 0 {
             return Err(Error::generic(format!(
-                "cannot record identity: no resource intent '{intent_id}'"
+                "cannot record identity for '{intent_id}': intent is missing, terminating, terminal, or bound to another identity"
             )));
         }
         self.get(intent_id)
@@ -346,10 +498,30 @@ impl ResourceIntentStore {
         // R1: persist-before-allocate.
         let intent = self.commit_intent(plan).await?;
 
-        // Idempotency: a prior provision already recorded the identity, so the
-        // resource exists; do not create a second one.
-        if intent.has_identity() {
-            return Ok(intent);
+        // Idempotency is state-aware. Teardown is monotonic: a retry must never
+        // enter allocation after cleanup has begun, even if a crash prevented
+        // the earlier attempt from writing R2.
+        match intent.state {
+            ResourceIntentState::Terminating | ResourceIntentState::Terminated => {
+                return Err(Error::generic(format!(
+                    "refusing allocation for resource intent '{}' in '{}' state",
+                    intent.id,
+                    intent.state.as_db_str()
+                )));
+            }
+            ResourceIntentState::Running if !intent.has_identity() => {
+                return Err(Error::generic(format!(
+                    "resource intent '{}' is running without a recorded identity",
+                    intent.id
+                )));
+            }
+            ResourceIntentState::Running => return Ok(intent),
+            ResourceIntentState::Failed if intent.has_identity() => {
+                let identity =
+                    intent.resource_identity.as_deref().expect("has_identity checked above");
+                return self.record_identity(&intent.id, identity).await;
+            }
+            ResourceIntentState::Creating | ResourceIntentState::Failed => {}
         }
 
         // Allocation side effect runs strictly AFTER the durable intent commit.
@@ -359,11 +531,238 @@ impl ResourceIntentStore {
         self.record_identity(&intent.id, &identity).await
     }
 
+    /// Run an idempotent allocation while fencing teardown on the owning branch.
+    ///
+    /// The intent is committed before this transaction begins, preserving R1
+    /// across a process crash. The branch-row write lock then serializes the
+    /// final active-state check, external allocation, and R2 writeback with both
+    /// explicit and stale-owner termination. This deliberately holds a local
+    /// ledger transaction across the substrate call: without that fence cleanup
+    /// could confirm absence and commit `terminated` immediately before a
+    /// delayed allocator creates the resource.
+    pub async fn provision_fenced<T, F, Fut>(
+        &self,
+        plan: &ResourceIntentPlan,
+        create: F,
+    ) -> Result<(T, ResourceIntent)>
+    where
+        F: FnOnce(ResourceIntent) -> Fut,
+        Fut: std::future::Future<Output = Result<(T, String)>>,
+    {
+        let committed = self.commit_intent(plan).await?;
+        let lock_sql = portable(
+            &self.pool,
+            "UPDATE resource_branches SET last_seen = last_seen WHERE id = ?",
+        )
+        .await?;
+        let select_sql = portable(&self.pool, &format!("{SELECT_INTENT} WHERE id = ?")).await?;
+        let update_sql = portable(
+            &self.pool,
+            r#"
+            UPDATE resource_intents
+            SET resource_identity = ?, state = 'running', last_seen = ?
+            WHERE id = ?
+              AND state IN ('creating', 'running', 'failed')
+              AND (resource_identity IS NULL OR resource_identity = ?)
+            "#,
+        )
+        .await?;
+
+        let mut tx = self.pool.begin().await?;
+        if sqlx::query(&lock_sql)
+            .bind(&committed.branch_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            == 0
+        {
+            tx.rollback().await?;
+            return Err(Error::generic(format!(
+                "cannot allocate resource intent '{}': owning branch '{}' is missing",
+                committed.id, committed.branch_id
+            )));
+        }
+        let row = sqlx::query(&select_sql).bind(&committed.id).fetch_one(&mut *tx).await?;
+        let intent = map_intent_row(&row)?;
+        if intent.branch_id != plan.branch_id
+            || intent.provider != plan.provider
+            || intent.resource_kind != plan.resource_kind
+            || intent.planned_name != plan.planned_name
+            || intent.idempotency_token != plan.idempotency_token
+        {
+            tx.rollback().await?;
+            return Err(Error::generic(
+                "resource allocation plan changed while acquiring its teardown fence",
+            ));
+        }
+        if matches!(
+            intent.state,
+            ResourceIntentState::Terminating | ResourceIntentState::Terminated
+        ) {
+            tx.rollback().await?;
+            return Err(Error::generic(format!(
+                "refusing allocation for resource intent '{}' in '{}' state",
+                intent.id,
+                intent.state.as_db_str()
+            )));
+        }
+
+        let (allocated, identity) = match create(intent.clone()).await {
+            Ok(result) => result,
+            Err(error) => {
+                tx.rollback().await?;
+                return Err(error);
+            }
+        };
+        if intent.resource_identity.as_deref().is_some_and(|existing| existing != identity) {
+            tx.rollback().await?;
+            return Err(Error::generic(
+                "idempotent allocation returned an identity different from the durable intent",
+            ));
+        }
+        let now = db_now_conn(&mut tx).await?;
+        if sqlx::query(&update_sql)
+            .bind(&identity)
+            .bind(&now)
+            .bind(&intent.id)
+            .bind(&identity)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            == 0
+        {
+            tx.rollback().await?;
+            return Err(Error::generic(format!(
+                "resource intent '{}' lost allocation authority before R2",
+                intent.id
+            )));
+        }
+        tx.commit().await?;
+        let intent = self
+            .get(&intent.id)
+            .await?
+            .ok_or_else(|| Error::generic("resource intent vanished after fenced R2 writeback"))?;
+        Ok((allocated, intent))
+    }
+
     /// Request deletion: advance the intent to `terminating`. The resource is
     /// not yet confirmed gone; the terminal write happens in
     /// [`mark_terminated`](Self::mark_terminated).
     pub async fn mark_terminating(&self, intent_id: &str) -> Result<ResourceIntent> {
-        self.set_state(intent_id, ResourceIntentState::Terminating).await
+        let branch_sql = portable(
+            &self.pool,
+            "SELECT branch_id FROM resource_intents WHERE id = ?",
+        )
+        .await?;
+        let lock_sql = portable(
+            &self.pool,
+            "UPDATE resource_branches SET last_seen = last_seen WHERE id = ?",
+        )
+        .await?;
+        let update_sql = portable(
+            &self.pool,
+            r#"
+            UPDATE resource_intents
+            SET state = 'terminating', last_seen = ?
+            WHERE id = ? AND state IN ('creating', 'running', 'terminating')
+            "#,
+        )
+        .await?;
+
+        let mut tx = self.pool.begin().await?;
+        let Some(row) = sqlx::query(&branch_sql).bind(intent_id).fetch_optional(&mut *tx).await?
+        else {
+            tx.rollback().await?;
+            return Err(Error::generic(format!(
+                "cannot transition missing resource intent '{intent_id}' to 'terminating'"
+            )));
+        };
+        let branch_id = row.try_get::<String, _>("branch_id")?;
+        if sqlx::query(&lock_sql).bind(&branch_id).execute(&mut *tx).await?.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Err(Error::generic(format!(
+                "cannot terminate resource intent '{intent_id}': owning branch '{branch_id}' is missing"
+            )));
+        }
+        let now = db_now_conn(&mut tx).await?;
+        if sqlx::query(&update_sql)
+            .bind(&now)
+            .bind(intent_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            == 0
+        {
+            tx.rollback().await?;
+            return Err(Error::generic(format!(
+                "cannot transition resource intent '{intent_id}' to 'terminating': transition is not allowed"
+            )));
+        }
+        tx.commit().await?;
+        self.get(intent_id)
+            .await?
+            .ok_or_else(|| Error::generic("resource intent vanished after terminating transition"))
+    }
+
+    /// Atomically request stale-owner teardown only if the owning branch's
+    /// heartbeat has not changed since the reconciler observed it. A concurrent
+    /// healthy-owner heartbeat therefore fences deletion instead of losing a
+    /// check-then-delete race.
+    pub async fn mark_terminating_if_owner_unchanged(
+        &self,
+        intent_id: &str,
+        branch_id: &str,
+        observed_branch_last_seen: &str,
+    ) -> Result<Option<ResourceIntent>> {
+        let lock_sql = portable(
+            &self.pool,
+            "UPDATE resource_branches SET last_seen = last_seen WHERE id = ?",
+        )
+        .await?;
+        let read_sql = portable(
+            &self.pool,
+            "SELECT last_seen FROM resource_branches WHERE id = ?",
+        )
+        .await?;
+        let update_sql = portable(
+            &self.pool,
+            r#"
+            UPDATE resource_intents
+            SET state = 'terminating', last_seen = ?
+            WHERE id = ?
+              AND state IN ('creating', 'running')
+              AND branch_id = ?
+            "#,
+        )
+        .await?;
+
+        let mut tx = self.pool.begin().await?;
+        if sqlx::query(&lock_sql).bind(branch_id).execute(&mut *tx).await?.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let current = sqlx::query(&read_sql)
+            .bind(branch_id)
+            .fetch_one(&mut *tx)
+            .await?
+            .try_get::<String, _>("last_seen")?;
+        if current != observed_branch_last_seen {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let now = db_now_conn(&mut tx).await?;
+        let result = sqlx::query(&update_sql)
+            .bind(&now)
+            .bind(intent_id)
+            .bind(branch_id)
+            .execute(&mut *tx)
+            .await?;
+        if result.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        tx.commit().await?;
+        self.get(intent_id).await
     }
 
     /// Mark a creation attempt as failed (releasing the intent for retry).
@@ -396,9 +795,23 @@ impl ResourceIntentStore {
         state: ResourceIntentState,
     ) -> Result<ResourceIntent> {
         let now = db_now(&self.pool).await?;
+        let allowed_states = match state {
+            ResourceIntentState::Terminating => "'creating', 'running', 'terminating'",
+            ResourceIntentState::Terminated => "'terminating', 'terminated'",
+            ResourceIntentState::Failed => "'creating', 'running', 'failed'",
+            ResourceIntentState::Creating | ResourceIntentState::Running => {
+                return Err(Error::generic(format!(
+                    "direct transition to '{}' is not supported",
+                    state.as_db_str()
+                )));
+            }
+        };
         let sql = portable(
             &self.pool,
-            "UPDATE resource_intents SET state = ?, last_seen = ? WHERE id = ?",
+            &format!(
+                "UPDATE resource_intents SET state = ?, last_seen = ? \
+                 WHERE id = ? AND state IN ({allowed_states})"
+            ),
         )
         .await?;
         let result = sqlx::query(&sql)
@@ -409,7 +822,8 @@ impl ResourceIntentStore {
             .await?;
         if result.rows_affected() == 0 {
             return Err(Error::generic(format!(
-                "cannot update state: no resource intent '{intent_id}'"
+                "cannot transition resource intent '{intent_id}' to '{}': intent is missing or transition is not allowed",
+                state.as_db_str()
             )));
         }
         self.get(intent_id)
@@ -521,6 +935,26 @@ impl ResourceIntentStore {
     }
 }
 
+fn monotonic_heartbeat_timestamp(current: &str, now: &str) -> Result<String> {
+    let current = chrono::DateTime::parse_from_rfc3339(current)
+        .map_err(|error| Error::generic(format!("invalid branch heartbeat timestamp: {error}")))?;
+    let now = chrono::DateTime::parse_from_rfc3339(now)
+        .map_err(|error| Error::generic(format!("invalid database timestamp: {error}")))?;
+    let after_current = current
+        .checked_add_signed(chrono::Duration::milliseconds(1))
+        .ok_or_else(|| Error::generic("branch heartbeat timestamp overflow"))?;
+    Ok(std::cmp::max(now, after_current).to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
+fn heartbeat_timestamp_is_older(current: &str, observed: &str) -> Result<bool> {
+    let current = chrono::DateTime::parse_from_rfc3339(current)
+        .map_err(|error| Error::generic(format!("invalid branch heartbeat timestamp: {error}")))?;
+    let observed = chrono::DateTime::parse_from_rfc3339(observed).map_err(|error| {
+        Error::generic(format!("invalid observed heartbeat timestamp: {error}"))
+    })?;
+    Ok(current < observed)
+}
+
 /// A branch (ownership root) row: its id and RFC-3339 `created_at` /
 /// `last_seen` timestamps. Returned by [`ResourceIntentStore::list_branches`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -563,6 +997,20 @@ mod tests {
     use crate::connection::PoolConfig;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FailureLog(std::path::PathBuf);
+
+    impl Drop for FailureLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write as _;
+
+                let size = std::fs::metadata(&self.0).map(|meta| meta.len()).unwrap_or(0);
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(stderr, "test log: {} ({size} bytes)", self.0.display());
+            }
+        }
+    }
 
     fn plan(branch: &str, token: &str) -> ResourceIntentPlan {
         ResourceIntentPlan {
@@ -773,5 +1221,594 @@ mod tests {
             assert!(!b.created_at.is_empty());
             assert!(!b.last_seen.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn owner_heartbeat_fences_termination_and_late_identity_writeback() {
+        let log_dir = std::path::PathBuf::from("target/test-logs/ah-local-db");
+        std::fs::create_dir_all(&log_dir).expect("create log directory");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time after epoch")
+            .as_nanos();
+        let log = log_dir.join(format!(
+            "owner-heartbeat-fences-termination-{}-{nanos}.log",
+            std::process::id()
+        ));
+        std::fs::write(&log, "heartbeat CAS and late R2 writeback fencing\n")
+            .expect("write test log");
+        let _failure_log = FailureLog(log.clone());
+
+        let db = Database::open_in_memory().await.expect("open db");
+        let store = ResourceIntentStore::new(db.pool());
+        store.ensure_branch("branch-race").await.expect("ensure branch");
+        let intent = store
+            .provision(&plan("branch-race", "tok-race"), |_i| async {
+                Ok("zfs-clone-race".to_string())
+            })
+            .await
+            .expect("provision");
+        let observed = store
+            .branch_last_seen("branch-race")
+            .await
+            .expect("read heartbeat")
+            .expect("heartbeat root");
+        assert!(
+            store
+                .heartbeat_branch_if_intent_active(&intent.id, "branch-race")
+                .await
+                .expect("refresh active heartbeat")
+        );
+
+        let fenced = store
+            .mark_terminating_if_owner_unchanged(&intent.id, "branch-race", &observed)
+            .await
+            .expect("conditional termination");
+        assert!(
+            fenced.is_none(),
+            "a changed heartbeat must fence teardown; log={} size={} bytes",
+            log.display(),
+            std::fs::metadata(&log).expect("log metadata").len()
+        );
+        let current = store.get(&intent.id).await.expect("read intent").expect("intent");
+        assert_eq!(current.state, ResourceIntentState::Running);
+
+        let current_heartbeat = store
+            .branch_last_seen("branch-race")
+            .await
+            .expect("read current heartbeat")
+            .expect("current heartbeat root");
+        let terminating = store
+            .mark_terminating_if_owner_unchanged(&intent.id, "branch-race", &current_heartbeat)
+            .await
+            .expect("matching conditional termination")
+            .expect("termination authorized");
+        assert_eq!(terminating.state, ResourceIntentState::Terminating);
+        assert!(
+            !store
+                .heartbeat_branch_if_intent_active(&intent.id, "branch-race")
+                .await
+                .expect("heartbeat after termination"),
+            "teardown must fence a late heartbeat; log={} size={} bytes",
+            log.display(),
+            std::fs::metadata(&log).expect("log metadata").len()
+        );
+        assert!(
+            store.record_identity(&intent.id, "replacement").await.is_err(),
+            "late allocation completion must not revive teardown; log={} size={} bytes",
+            log.display(),
+            std::fs::metadata(&log).expect("log metadata").len()
+        );
+        let terminal = store
+            .mark_terminated(&intent.id, true)
+            .await
+            .expect("confirmed terminal transition");
+        assert_eq!(terminal.state, ResourceIntentState::Terminated);
+        assert!(
+            store.mark_terminating(&intent.id).await.is_err(),
+            "stale cleanup must not revive terminal intent; log={}",
+            log.display()
+        );
+        assert!(
+            store.mark_failed(&intent.id).await.is_err(),
+            "failure writeback must not replace terminal state; log={}",
+            log.display()
+        );
+        assert_eq!(
+            store.get(&intent.id).await.expect("read terminal").expect("intent").state,
+            ResourceIntentState::Terminated,
+            "terminal state must be monotonic; log={}",
+            log.display()
+        );
+        use std::io::Write as _;
+        let mut output = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .expect("open full-output log");
+        writeln!(
+            output,
+            "heartbeat_before_delete=fenced-delete heartbeat_after_delete=rejected state={:?} late_identity=rejected terminal_revival=rejected",
+            terminal.state
+        )
+        .expect("append outcomes");
+    }
+
+    #[tokio::test]
+    async fn failed_intent_retry_can_complete_r2_without_reviving_teardown() {
+        let log_dir = std::path::PathBuf::from("target/test-logs/ah-local-db");
+        std::fs::create_dir_all(&log_dir).expect("create log directory");
+        let log = log_dir.join(format!(
+            "failed-intent-r2-retry-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&log, "failed intent retry R2 transition\n").expect("write test log");
+        let _failure_log = FailureLog(log.clone());
+
+        let db = Database::open_in_memory().await.expect("open db");
+        let store = ResourceIntentStore::new(db.pool());
+        store.ensure_branch("branch-retry").await.expect("ensure branch");
+        let intent = store
+            .commit_intent(&plan("branch-retry", "tok-retry"))
+            .await
+            .expect("commit intent");
+        store.mark_failed(&intent.id).await.expect("release failed attempt");
+
+        let retried = store
+            .provision(&plan("branch-retry", "tok-retry"), |_intent| async {
+                Ok("zfs-clone-retry".to_string())
+            })
+            .await
+            .expect("retry failed intent");
+        assert_eq!(
+            retried.state,
+            ResourceIntentState::Running,
+            "retry must complete R2; log={}",
+            log.display()
+        );
+        assert_eq!(
+            retried.resource_identity.as_deref(),
+            Some("zfs-clone-retry"),
+            "retry must preserve exact identity; log={}",
+            log.display()
+        );
+
+        let terminating = store.mark_terminating(&retried.id).await.expect("terminate retry");
+        assert_eq!(terminating.state, ResourceIntentState::Terminating);
+        assert!(
+            store.record_identity(&retried.id, "zfs-clone-retry").await.is_err(),
+            "late R2 must not revive teardown; log={}",
+            log.display()
+        );
+        use std::io::Write as _;
+        let mut output = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .expect("open full-output log");
+        writeln!(
+            output,
+            "retry_state={:?} identity={:?} late_r2=rejected",
+            retried.state, retried.resource_identity
+        )
+        .expect("append outcomes");
+    }
+
+    #[tokio::test]
+    async fn terminating_intent_retry_never_reenters_allocation() {
+        let log_dir = std::path::PathBuf::from("target/test-logs/ah-local-db");
+        std::fs::create_dir_all(&log_dir).expect("create log directory");
+        let log = log_dir.join(format!(
+            "terminating-intent-allocation-fence-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&log, "terminating and terminal retry allocation fence\n")
+            .expect("write test log");
+        let _failure_log = FailureLog(log.clone());
+
+        let db = Database::open_in_memory().await.expect("open db");
+        let store = ResourceIntentStore::new(db.pool());
+        let plan = plan("branch-teardown", "tok-teardown");
+        store.ensure_branch(&plan.branch_id).await.expect("ensure branch");
+        let intent = store.commit_intent(&plan).await.expect("commit creating intent");
+        store.mark_terminating(&intent.id).await.expect("begin teardown");
+        let allocations = Arc::new(AtomicUsize::new(0));
+
+        let first_count = Arc::clone(&allocations);
+        let terminating_retry = store
+            .provision(&plan, move |_intent| async move {
+                first_count.fetch_add(1, Ordering::SeqCst);
+                Ok("must-not-allocate".to_string())
+            })
+            .await;
+        assert!(
+            terminating_retry.is_err(),
+            "terminating retry must fail closed; log={}",
+            log.display()
+        );
+        assert_eq!(
+            allocations.load(Ordering::SeqCst),
+            0,
+            "log={}",
+            log.display()
+        );
+        assert!(
+            !store
+                .heartbeat_branch_if_intent_active(&intent.id, &plan.branch_id)
+                .await
+                .expect("heartbeat after explicit termination"),
+            "explicit termination must fence late owner heartbeat; log={}",
+            log.display()
+        );
+
+        store.mark_terminated(&intent.id, true).await.expect("confirm terminal");
+        let terminal_count = Arc::clone(&allocations);
+        let terminal_retry = store
+            .provision(&plan, move |_intent| async move {
+                terminal_count.fetch_add(1, Ordering::SeqCst);
+                Ok("must-not-allocate".to_string())
+            })
+            .await;
+        assert!(terminal_retry.is_err(), "terminal retry must fail closed");
+        assert_eq!(
+            allocations.load(Ordering::SeqCst),
+            0,
+            "log={}",
+            log.display()
+        );
+
+        use std::io::Write as _;
+        writeln!(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log)
+                .expect("open allocation-fence log"),
+            "terminating_retry=rejected terminal_retry=rejected allocations=0 heartbeat_after_termination=rejected"
+        )
+        .expect("append allocation-fence evidence");
+    }
+
+    #[tokio::test]
+    async fn zfs_allocation_fence_serializes_cleanup_before_terminal() {
+        let log_dir = std::path::PathBuf::from("target/test-logs/ah-local-db");
+        std::fs::create_dir_all(&log_dir).expect("create log directory");
+        let log = log_dir.join(format!(
+            "zfs-allocation-cleanup-serialization-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&log, "fenced allocation versus concurrent cleanup\n")
+            .expect("write test log");
+        let _failure_log = FailureLog(log.clone());
+
+        let db = Database::open_in_memory().await.expect("open db");
+        let store = ResourceIntentStore::new(db.pool());
+        let plan = plan("branch-fenced-allocation", "tok-fenced-allocation");
+        store.ensure_branch(&plan.branch_id).await.expect("ensure branch");
+        let committed = store.commit_intent(&plan).await.expect("commit R1 intent");
+
+        let (allocation_entered_tx, allocation_entered_rx) = tokio::sync::oneshot::channel();
+        let (release_allocation_tx, release_allocation_rx) = tokio::sync::oneshot::channel();
+        let allocation_store = store.clone();
+        let allocation_plan = plan.clone();
+        let allocation = tokio::spawn(async move {
+            allocation_store
+                .provision_fenced(&allocation_plan, move |_intent| async move {
+                    allocation_entered_tx
+                        .send(())
+                        .map_err(|_| Error::generic("allocation-entry observer dropped"))?;
+                    release_allocation_rx
+                        .await
+                        .map_err(|_| Error::generic("allocation release sender dropped"))?;
+                    Ok(((), "tank/ah-fenced-allocation".to_string()))
+                })
+                .await
+        });
+        allocation_entered_rx.await.expect("allocator entered external boundary");
+
+        let termination_store = store.clone();
+        let intent_id = committed.id.clone();
+        let mut termination =
+            tokio::spawn(async move { termination_store.mark_terminating(&intent_id).await });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut termination)
+                .await
+                .is_err(),
+            "cleanup must remain fenced while allocation and R2 are incomplete; log={}",
+            log.display()
+        );
+
+        release_allocation_tx.send(()).expect("release allocator");
+        let (_, running) = allocation.await.expect("allocation task join").expect("fenced R2");
+        assert_eq!(
+            running.state,
+            ResourceIntentState::Running,
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            running.resource_identity.as_deref(),
+            Some("tank/ah-fenced-allocation"),
+            "log={}",
+            log.display()
+        );
+
+        let terminating = termination.await.expect("termination task join").expect("terminate");
+        assert_eq!(
+            terminating.state,
+            ResourceIntentState::Terminating,
+            "cleanup may proceed only after fenced R2; log={}",
+            log.display()
+        );
+
+        use std::io::Write as _;
+        writeln!(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log)
+                .expect("open serialization log"),
+            "allocation_while_locked=running exact_identity=tank/ah-fenced-allocation cleanup_after_r2=terminating"
+        )
+        .expect("append serialization evidence");
+    }
+
+    #[tokio::test]
+    async fn zfs_renewal_fence_orders_renewal_before_termination() {
+        let log_dir = std::path::PathBuf::from("target/test-logs/ah-local-db");
+        std::fs::create_dir_all(&log_dir).expect("create log directory");
+        let log = log_dir.join(format!(
+            "zfs-renewal-termination-order-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&log, "fenced lease renewal versus termination\n").expect("write test log");
+        let _failure_log = FailureLog(log.clone());
+
+        let db = Database::open_in_memory().await.expect("open db");
+        let store = ResourceIntentStore::new(db.pool());
+        let plan = plan("branch-fenced-renewal", "tok-fenced-renewal");
+        store.ensure_branch(&plan.branch_id).await.expect("ensure branch");
+        let intent = store
+            .provision(&plan, |_intent| async {
+                Ok("tank/ah-fenced-renewal".to_string())
+            })
+            .await
+            .expect("seed running intent");
+        let observed = store
+            .branch_last_seen(&plan.branch_id)
+            .await
+            .expect("read branch heartbeat")
+            .expect("branch heartbeat");
+
+        let (renewal_entered_tx, renewal_entered_rx) = tokio::sync::oneshot::channel();
+        let (release_renewal_tx, release_renewal_rx) = tokio::sync::oneshot::channel();
+        let renewal_store = store.clone();
+        let renewal_intent_id = intent.id.clone();
+        let renewal_branch_id = plan.branch_id.clone();
+        let renewal_observed = observed.clone();
+        let renewal = tokio::spawn(async move {
+            renewal_store
+                .renew_if_intent_active_fenced(
+                    &renewal_intent_id,
+                    &renewal_branch_id,
+                    &renewal_observed,
+                    move || async move {
+                        renewal_entered_tx
+                            .send(())
+                            .map_err(|_| Error::generic("renewal-entry observer dropped"))?;
+                        release_renewal_rx
+                            .await
+                            .map_err(|_| Error::generic("renewal release sender dropped"))?;
+                        Ok("renewed")
+                    },
+                )
+                .await
+        });
+        renewal_entered_rx.await.expect("renewal entered external boundary");
+
+        let termination_store = store.clone();
+        let termination_intent_id = intent.id.clone();
+        let mut termination = tokio::spawn(async move {
+            termination_store.mark_terminating(&termination_intent_id).await
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut termination)
+                .await
+                .is_err(),
+            "termination must wait for an already-authorized renewal; log={}",
+            log.display()
+        );
+
+        release_renewal_tx.send(()).expect("release renewal");
+        assert_eq!(
+            renewal.await.expect("renewal task join").expect("renewal result"),
+            Some("renewed"),
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            termination.await.expect("termination task join").expect("terminate").state,
+            ResourceIntentState::Terminating,
+            "log={}",
+            log.display()
+        );
+
+        let late_calls = Arc::new(AtomicUsize::new(0));
+        let late_calls_out = Arc::clone(&late_calls);
+        let late = store
+            .renew_if_intent_active_fenced(
+                &intent.id,
+                &plan.branch_id,
+                &observed,
+                move || async move {
+                    late_calls_out.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await
+            .expect("late renewal fence");
+        assert!(
+            late.is_none(),
+            "termination winner must reject late renewal; log={}",
+            log.display()
+        );
+        assert_eq!(
+            late_calls.load(Ordering::SeqCst),
+            0,
+            "log={}",
+            log.display()
+        );
+
+        use std::io::Write as _;
+        writeln!(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log)
+                .expect("open renewal-order log"),
+            "renewal_first=completed termination_second=terminating late_renewal=rejected"
+        )
+        .expect("append renewal-order evidence");
+    }
+
+    #[tokio::test]
+    async fn zfs_renewal_fence_accepts_a_newer_healthy_owner_heartbeat() {
+        let log_dir = std::path::PathBuf::from("target/test-logs/ah-local-db");
+        std::fs::create_dir_all(&log_dir).expect("create log directory");
+        let log = log_dir.join(format!(
+            "zfs-renewal-newer-heartbeat-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &log,
+            "new owner heartbeat while renewal is being prepared\n",
+        )
+        .expect("write test log");
+        let _failure_log = FailureLog(log.clone());
+
+        let db = Database::open_in_memory().await.expect("open db");
+        let store = ResourceIntentStore::new(db.pool());
+        let plan = plan("branch-renewal-progress", "tok-renewal-progress");
+        store.ensure_branch(&plan.branch_id).await.expect("ensure branch");
+        let intent = store
+            .provision(&plan, |_intent| async {
+                Ok("tank/ah-renewal-progress".to_string())
+            })
+            .await
+            .expect("seed running intent");
+        let observed = store
+            .branch_last_seen(&plan.branch_id)
+            .await
+            .expect("read branch heartbeat")
+            .expect("branch heartbeat");
+        assert!(
+            store
+                .heartbeat_branch_if_intent_active(&intent.id, &plan.branch_id)
+                .await
+                .expect("advance owner heartbeat")
+        );
+        let current = store
+            .branch_last_seen(&plan.branch_id)
+            .await
+            .expect("read advanced heartbeat")
+            .expect("advanced heartbeat");
+        assert_ne!(observed, current, "fixture must advance the heartbeat");
+
+        let renewal_calls = Arc::new(AtomicUsize::new(0));
+        let renewal_calls_out = Arc::clone(&renewal_calls);
+        let renewed = store
+            .renew_if_intent_active_fenced(
+                &intent.id,
+                &plan.branch_id,
+                &observed,
+                move || async move {
+                    renewal_calls_out.fetch_add(1, Ordering::SeqCst);
+                    Ok("renewed-after-progress")
+                },
+            )
+            .await
+            .expect("renewal fence");
+        use std::io::Write as _;
+        writeln!(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log)
+                .expect("open renewal-progress log"),
+            "observed={observed}\ncurrent={current}\nrenewed={renewed:?}\ncalls={}",
+            renewal_calls.load(Ordering::SeqCst)
+        )
+        .expect("append renewal-progress evidence");
+        assert_eq!(
+            renewed,
+            Some("renewed-after-progress"),
+            "a newer heartbeat is positive owner-liveness evidence; log={}",
+            log.display()
+        );
+        assert_eq!(
+            renewal_calls.load(Ordering::SeqCst),
+            1,
+            "newer healthy heartbeats must not starve substrate renewal; log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn idempotent_retry_rejects_any_resource_plan_drift_before_allocation() {
+        let log_dir = std::path::PathBuf::from("target/test-logs/ah-local-db");
+        std::fs::create_dir_all(&log_dir).expect("create log directory");
+        let log = log_dir.join(format!(
+            "resource-plan-drift-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&log, "idempotent resource plan drift rejection\n").expect("write test log");
+        let _failure_log = FailureLog(log.clone());
+
+        let db = Database::open_in_memory().await.expect("open db");
+        let store = ResourceIntentStore::new(db.pool());
+        store.ensure_branch("branch-stable").await.expect("stable branch");
+        store.ensure_branch("branch-other").await.expect("other branch");
+        let original = plan("branch-stable", "tok-stable");
+        store.commit_intent(&original).await.expect("commit original plan");
+
+        let variants = [
+            ResourceIntentPlan {
+                branch_id: "branch-other".to_string(),
+                ..original.clone()
+            },
+            ResourceIntentPlan {
+                provider: ResourceProvider::Devcontainer,
+                ..original.clone()
+            },
+            ResourceIntentPlan {
+                resource_kind: "other-kind".to_string(),
+                ..original.clone()
+            },
+            ResourceIntentPlan {
+                planned_name: "different-clone".to_string(),
+                ..original.clone()
+            },
+        ];
+        for variant in variants {
+            let error =
+                store.commit_intent(&variant).await.expect_err("plan drift must fail closed");
+            assert!(
+                error.to_string().contains("bound to a different resource plan"),
+                "unexpected plan-drift error: {error}; log={}",
+                log.display()
+            );
+        }
+        assert_eq!(
+            store.list_for_branch("branch-stable").await.expect("list intents").len(),
+            1,
+            "plan drift must not create another intent; log={}",
+            log.display()
+        );
+        use std::io::Write as _;
+        let mut output = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .expect("open full-output log");
+        writeln!(output, "rejected_drift_variants=4 durable_intents=1").expect("append outcomes");
     }
 }

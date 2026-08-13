@@ -53,6 +53,39 @@ use ah_workspace_delta::{DeltaConfig, WorkspaceDelta, compute_workspace_delta};
 use async_trait::async_trait;
 use mock_agent::MockAgentSessionWriter;
 
+struct FailureLog(PathBuf);
+
+impl Drop for FailureLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            use std::io::Write as _;
+
+            let size = std::fs::metadata(&self.0).map(|meta| meta.len()).unwrap_or(0);
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test log: {} ({size} bytes)",
+                self.0.display()
+            );
+        }
+    }
+}
+
+fn test_log(name: &str) -> PathBuf {
+    let directory = Path::new("target/test-logs/ah-rest-server-switch-os");
+    std::fs::create_dir_all(directory).expect("create switch-OS test log directory");
+    let path = directory.join(format!(
+        "{name}-{}-{}.log",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after Unix epoch")
+            .as_nanos()
+    ));
+    std::fs::write(&path, format!("switch-OS regression: {name}\n"))
+        .expect("write switch-OS test log");
+    path
+}
+
 /// In-memory cross-host blob transport (the mocked boundary). Serves blobs from a
 /// source CAS map and records every fetch so the test can assert what was — and
 /// crucially was NOT — transferred.
@@ -419,6 +452,8 @@ fn resume_machinery(root: PathBuf, launcher: Arc<RecordingLauncher>) -> Producti
 async fn e2e_switch_os_session_continues_on_target() {
     use ah_running_agent::{AgentInput, Session, SessionDeliverer};
 
+    let log = test_log("e2e-switch-os-session-continues-on-target");
+    let _failure_log = FailureLog(log.clone());
     let tmp = tempfile::tempdir().expect("tempdir");
 
     // --- The target working tree is materialized first (the M2 pre-step). ------
@@ -471,6 +506,7 @@ async fn e2e_switch_os_session_continues_on_target() {
 
     let ctx = ResumeContext {
         session_id: session_id.to_string(),
+        resume_generation: "switch-os-generation-1".to_string(),
         agent_type: AgentType::MockAgent,
         agent_name: None,
         workspace_path: target_root.clone(),
@@ -480,6 +516,14 @@ async fn e2e_switch_os_session_continues_on_target() {
     };
 
     let resumed = machinery.resume(ctx).await.expect("resume on target");
+    std::fs::write(
+        &log,
+        format!(
+            "session_id={session_id}\nworkspace={}\nresume_generation=switch-os-generation-1\n",
+            target_root.display()
+        ),
+    )
+    .expect("write switch-OS resume evidence");
 
     // The new agent process becomes the session's live handle under the SAME id.
     assert_eq!(

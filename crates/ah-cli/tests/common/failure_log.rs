@@ -1,0 +1,49 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::Output;
+
+/// Persistent full-output log that stays quiet unless its test fails.
+pub struct FailureLog {
+    file: std::fs::File,
+    path: PathBuf,
+}
+
+impl FailureLog {
+    pub fn new(suite: &str, name: &str) -> Self {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-logs").join(suite);
+        std::fs::create_dir_all(&dir).expect("create integration-test log directory");
+        let named = tempfile::Builder::new()
+            .prefix(&format!("{name}-"))
+            .suffix(".log")
+            .tempfile_in(&dir)
+            .expect("create unique integration-test log");
+        let (file, path) = named.keep().expect("persist integration-test log");
+        Self { file, path }
+    }
+
+    pub fn output(&mut self, label: &str, output: &Output) {
+        writeln!(
+            self.file,
+            "[{label}] status={:?}\n--- stdout ---\n{}\n--- stderr ---\n{}\n",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .expect("write integration-test log");
+        self.file.flush().expect("flush integration-test log");
+    }
+}
+
+impl Drop for FailureLog {
+    fn drop(&mut self) {
+        let _ = self.file.flush();
+        if std::thread::panicking() {
+            let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "test log: {} ({} bytes)", self.path.display(), size);
+        }
+    }
+}

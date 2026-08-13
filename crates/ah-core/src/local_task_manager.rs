@@ -1375,9 +1375,8 @@ pub struct GenericLocalTaskManager {
     /// Optional snapshot provider for COW workspace isolation (arena mode).
     /// When present, each arena agent gets its own copy-on-write filesystem branch
     /// so they can't interfere with each other's file changes.
-    snapshot_provider: Option<Arc<dyn ah_fs_snapshots_traits::FsSnapshotProvider>>,
     /// Active COW workspaces keyed by session ID, for cleanup on keep/cancel.
-    arena_workspaces: Arc<Mutex<HashMap<String, ah_fs_snapshots_traits::PreparedWorkspace>>>,
+    arena_workspaces: Arc<Mutex<HashMap<String, WorkspacePrepareOutput>>>,
     /// Sessions registered via [`register_external_session`] (M13c headless mode).
     /// The TUI calls this after spawning the agent in its own multiplexer pane;
     /// the daemon's task manager records the metadata here so the session
@@ -1397,6 +1396,91 @@ pub struct ExternalSessionRecord {
     pub pane_ref: String,
     pub agent_choice: AgentChoice,
     pub registered_at: chrono::DateTime<chrono::Utc>,
+}
+
+fn zfs_owned_agent_argv(
+    ah_path: &std::path::Path,
+    workspace: &WorkspacePrepareOutput,
+    agent_argv: Vec<std::ffi::OsString>,
+) -> Result<Vec<std::ffi::OsString>, String> {
+    if workspace.provider != "zfs" {
+        return Ok(agent_argv);
+    }
+    let branch_id = workspace
+        .branch_id
+        .as_deref()
+        .ok_or_else(|| "ZFS workspace is missing its durable branch id".to_string())?;
+    let cleanup_token = workspace
+        .cleanup_token
+        .as_deref()
+        .ok_or_else(|| "ZFS workspace is missing its cleanup token".to_string())?;
+    if agent_argv.is_empty() {
+        return Err("ZFS workspace agent command is empty".to_string());
+    }
+
+    let mut owned_argv = vec![
+        ah_path.as_os_str().to_owned(),
+        "agent".into(),
+        "workspace".into(),
+        "run-owned".into(),
+        "--branch-id".into(),
+        branch_id.into(),
+        "--cleanup-token".into(),
+        cleanup_token.into(),
+        "--exec-path".into(),
+        workspace.exec_path.as_os_str().to_owned(),
+        "--".into(),
+    ];
+    owned_argv.extend(agent_argv);
+    Ok(owned_argv)
+}
+
+async fn cleanup_workspace_with_ah(
+    ah_path: &std::path::Path,
+    workspace: &WorkspacePrepareOutput,
+) -> Result<(), String> {
+    let Some(cleanup_token) = workspace.cleanup_token.as_deref() else {
+        return Ok(());
+    };
+    if cleanup_token.is_empty() {
+        return Ok(());
+    }
+    let output = tokio::process::Command::new(ah_path)
+        .args([
+            "agent",
+            "workspace",
+            "cleanup",
+            "--cleanup-token",
+            cleanup_token,
+            "--exec-path",
+            &workspace.exec_path.to_string_lossy(),
+        ])
+        .output()
+        .await
+        .map_err(|error| format!("Failed to execute workspace cleanup: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Workspace cleanup failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+async fn rollback_prepared_workspace(
+    ah_path: &std::path::Path,
+    workspace: Option<&WorkspacePrepareOutput>,
+    error: String,
+) -> String {
+    let Some(workspace) = workspace else {
+        return error;
+    };
+    match cleanup_workspace_with_ah(ah_path, workspace).await {
+        Ok(()) => format!("{error}; prepared workspace was cleaned up"),
+        Err(cleanup_error) => format!(
+            "{error}; workspace cleanup remains retryable after rollback failure: {cleanup_error}"
+        ),
+    }
 }
 
 impl GenericLocalTaskManager {
@@ -1528,8 +1612,8 @@ impl GenericLocalTaskManager {
 
     /// Create a new headless local task manager.
     ///
-    /// `snapshot_provider`, if `Some`, is retained for `cleanup_arena_workspace`
-    /// and any future arena-aware code paths driven by the headless flow.
+    /// Workspace lifecycle ownership is carried by the branch-create output;
+    /// the compatibility constructor still accepts an optional provider below.
     pub async fn new(
         config: crate::AgentExecutionConfig,
         tui_user_shell: Option<String>,
@@ -1608,7 +1692,7 @@ impl GenericLocalTaskManager {
     async fn new_with_snapshot_provider_and_db_path(
         config: crate::AgentExecutionConfig,
         tui_user_shell: Option<String>,
-        snapshot_provider: Option<Arc<dyn ah_fs_snapshots_traits::FsSnapshotProvider>>,
+        _snapshot_provider: Option<Arc<dyn ah_fs_snapshots_traits::FsSnapshotProvider>>,
         db_url: Option<&str>,
         db_pool_config: Option<&ah_local_db::PoolConfig>,
     ) -> anyhow::Result<Self> {
@@ -1646,7 +1730,6 @@ impl GenericLocalTaskManager {
             stop_requested_sessions,
             accept_loop_running,
             accept_loop_handle,
-            snapshot_provider,
             arena_workspaces,
             external_sessions,
         })
@@ -1753,6 +1836,10 @@ impl GenericLocalTaskManager {
 
         let output = std::process::Command::new(&cmd_args[0])
             .args(&cmd_args[1..])
+            // The branch-create parent is this long-lived daemon, not the
+            // eventual agent. Registration starts an exact PID-bound worker.
+            .env("AH_BRANCH_DISABLE_AUTO_HEARTBEAT", "1")
+            .env("AH_BRANCH_EPHEMERAL_OWNER", "1")
             .output()
             .map_err(|e| format!("Failed to execute `ah branch create` command: {}", e))?;
 
@@ -1905,6 +1992,15 @@ impl GenericLocalTaskManager {
             if key.starts_with("AH_") || key.starts_with("CLAUDE_") || key.starts_with("CODEX_") {
                 push_env(&key, value);
             }
+        }
+
+        // A ZFS-owned wrapper starts with cwd inside the clone. In development
+        // mode, recomputing the daemon DB default there would derive a different
+        // worktree suffix and disconnect heartbeat/cleanup from the allocating
+        // ledger. Resolve the server's path while still in its original cwd and
+        // make that identity explicit for every prepared child.
+        if let Ok(path) = ah_local_db::Database::default_daemon_path() {
+            push_env("AH_DAEMON_DB_PATH", path.to_string_lossy().into_owned());
         }
 
         env_vars
@@ -2897,6 +2993,22 @@ impl TaskManager for GenericLocalTaskManager {
             .first()
             .ok_or_else(|| "TaskLaunchParams.models is empty".to_string())?;
 
+        let session_id = params.task_id().to_string();
+        if params.record() {
+            self.ensure_session_channels(&session_id).await.map_err(|e| {
+                format!(
+                    "Failed to set up recording channels for prepared session {}: {}",
+                    session_id, e
+                )
+            })?;
+        }
+
+        // Resolve the cleanup executable before allocation. Once branch create
+        // returns, every fallible handoff must be able to run exact teardown.
+        let ah_path = crate::agent_executor::ah_full_path()
+            .map_err(|error| format!("Failed to get ah path: {error}"))?;
+        let ah_path = std::path::PathBuf::from(ah_path);
+
         let starting_dir = Self::resolve_starting_dir(&params);
         tracing::info!(
             session_id = params.task_id(),
@@ -2914,43 +3026,74 @@ impl TaskManager for GenericLocalTaskManager {
             _ => None,
         };
 
-        let session_id = params.task_id().to_string();
-
         let task_manager_socket_path = if params.record() {
             Some(self.task_manager_socket_path.to_string_lossy().to_string())
         } else {
             None
         };
 
-        let agent_cmd_args = self
-            .agent_executor
-            .get_agent_command_with_options(
-                &params,
-                model,
-                crate::agent_executor::AgentCommandContext {
-                    session_id: &session_id,
-                    cwd: Some(&working_dir),
-                    snapshot_id: snapshot_id.clone(),
-                    task_manager_socket_path: task_manager_socket_path.as_deref(),
-                    session_socket_path: None,
-                },
-            )
-            .map_err(|e| format!("Failed to generate agent command: {}", e))?;
+        let agent_cmd_args = match self.agent_executor.get_agent_command_with_options(
+            &params,
+            model,
+            crate::agent_executor::AgentCommandContext {
+                session_id: &session_id,
+                cwd: Some(&working_dir),
+                snapshot_id: snapshot_id.clone(),
+                task_manager_socket_path: task_manager_socket_path.as_deref(),
+                session_socket_path: None,
+            },
+        ) {
+            Ok(command) => command,
+            Err(error) => {
+                return Err(rollback_prepared_workspace(
+                    &ah_path,
+                    workspace_prepare_output.as_ref(),
+                    format!("Failed to generate agent command: {error}"),
+                )
+                .await);
+            }
+        };
 
-        let agent_argv: Vec<std::ffi::OsString> =
+        let mut agent_argv: Vec<std::ffi::OsString> =
             agent_cmd_args.into_iter().map(std::ffi::OsString::from).collect();
+
+        if let Some(workspace) = workspace_prepare_output
+            .as_ref()
+            .filter(|workspace| workspace.provider == "zfs")
+        {
+            agent_argv = match zfs_owned_agent_argv(&ah_path, workspace, agent_argv) {
+                Ok(argv) => argv,
+                Err(error) => {
+                    return Err(rollback_prepared_workspace(
+                        &ah_path,
+                        workspace_prepare_output.as_ref(),
+                        error,
+                    )
+                    .await);
+                }
+            };
+        }
 
         let env = Self::build_pane_env_vars();
 
         let workspace_path = workspace_prepare_output.as_ref().map(|w| w.exec_path.clone());
 
-        if params.record() {
-            self.ensure_session_channels(&session_id).await.map_err(|e| {
-                format!(
-                    "Failed to set up recording channels for prepared session {}: {}",
-                    session_id, e
+        if let Some(workspace) = workspace_prepare_output {
+            let inserted = match self.arena_workspaces.lock() {
+                Ok(mut workspaces) => {
+                    workspaces.insert(session_id.clone(), workspace.clone());
+                    true
+                }
+                Err(_) => false,
+            };
+            if !inserted {
+                return Err(rollback_prepared_workspace(
+                    &ah_path,
+                    Some(&workspace),
+                    "workspace lifecycle map poisoned".to_string(),
                 )
-            })?;
+                .await);
+            }
         }
 
         Ok(PreparedSession {
@@ -3369,23 +3512,23 @@ impl TaskManager for GenericLocalTaskManager {
 
     async fn cleanup_arena_workspace(&self, session_id: &str) -> Result<(), String> {
         let workspace = {
-            let mut workspaces = self.arena_workspaces.lock().unwrap();
-            workspaces.remove(session_id)
+            let workspaces = self.arena_workspaces.lock().unwrap();
+            workspaces.get(session_id).cloned()
         };
         if let Some(workspace) = workspace {
-            if let Some(provider) = &self.snapshot_provider {
-                provider.cleanup(&workspace.cleanup_token).map_err(|e| {
-                    format!(
-                        "Failed to cleanup arena workspace for {}: {}",
-                        session_id, e
-                    )
+            let ah_path = crate::agent_executor::ah_full_path()
+                .map_err(|error| format!("Failed to get ah path: {error}"))?;
+            cleanup_workspace_with_ah(std::path::Path::new(&ah_path), &workspace)
+                .await
+                .map_err(|error| {
+                    format!("Failed to cleanup arena workspace for {session_id}: {error}")
                 })?;
-                tracing::info!(
-                    session_id = %session_id,
-                    cleanup_token = %workspace.cleanup_token,
-                    "Cleaned up arena COW workspace"
-                );
-            }
+            self.arena_workspaces.lock().unwrap().remove(session_id);
+            tracing::info!(
+                session_id = %session_id,
+                cleanup_token = workspace.cleanup_token.as_deref().unwrap_or(""),
+                "Cleaned up arena workspace through durable lifecycle"
+            );
         }
         Ok(())
     }
@@ -3741,16 +3884,17 @@ pub type LocalTaskManager = GenericLocalTaskManager;
 #[cfg(test)]
 mod tests {
     use super::{
-        PtyLineExtractor, PtyStatusClassifier, expand_user_shell_template,
-        log_is_claude_code_completion_summary, log_is_claude_code_status_bar,
-        log_is_user_prompt_line, partial_running_is_stale_artifact, resolve_user_shell,
+        PtyLineExtractor, PtyStatusClassifier, cleanup_workspace_with_ah,
+        expand_user_shell_template, log_is_claude_code_completion_summary,
+        log_is_claude_code_status_bar, log_is_user_prompt_line, partial_running_is_stale_artifact,
+        resolve_user_shell, zfs_owned_agent_argv,
     };
     use crate::SessionEvent;
     use crate::agent_executor::AgentExecutor;
     use crate::task_manager::TaskManager;
     use crate::task_manager_wire::TaskManagerMessage;
     use ah_domain_types::TaskState;
-    use ah_domain_types::{AgentChoice, AgentSoftware};
+    use ah_domain_types::{AgentChoice, AgentSoftware, WorkspacePrepareOutput};
     use std::io::Write;
     use std::path::PathBuf;
     use std::time::SystemTime;
@@ -3795,6 +3939,121 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn zfs_session_command_exec_wrapper_owns_full_agent_lifetime() {
+        let mut log = TestLog::new("zfs_session_command_exec_wrapper_owns_full_agent_lifetime");
+        let workspace = WorkspacePrepareOutput {
+            exec_path: PathBuf::from("/workspaces/zfs task"),
+            working_copy: "isolated".to_string(),
+            provider: "zfs".to_string(),
+            cleanup_token: Some("zfs:cow-v2:4:snapclone".to_string()),
+            task_branch: None,
+            branch_id: Some("branch-owner".to_string()),
+        };
+        let original = vec!["agent-bin".into(), "--model".into(), "test-model".into()];
+        let wrapped =
+            zfs_owned_agent_argv(PathBuf::from("/bin/ah").as_path(), &workspace, original)
+                .expect("wrap ZFS command");
+        let rendered: Vec<_> = wrapped.iter().map(|arg| arg.to_string_lossy()).collect();
+        let _ = writeln!(log.file, "argv={rendered:?}");
+
+        assert_eq!(
+            rendered,
+            vec![
+                "/bin/ah",
+                "agent",
+                "workspace",
+                "run-owned",
+                "--branch-id",
+                "branch-owner",
+                "--cleanup-token",
+                "zfs:cow-v2:4:snapclone",
+                "--exec-path",
+                "/workspaces/zfs task",
+                "--",
+                "agent-bin",
+                "--model",
+                "test-model",
+            ],
+            "log={}",
+            log.path.display()
+        );
+    }
+
+    #[test]
+    fn prepared_session_pins_daemon_ledger_path_before_workspace_cwd_switch() {
+        let mut log =
+            TestLog::new("prepared_session_pins_daemon_ledger_path_before_workspace_cwd_switch");
+        let expected = ah_local_db::Database::default_daemon_path()
+            .expect("resolve daemon ledger from server cwd")
+            .to_string_lossy()
+            .into_owned();
+        let env = super::GenericLocalTaskManager::build_pane_env_vars();
+        let actual = env
+            .iter()
+            .find_map(|(key, value)| (key == "AH_DAEMON_DB_PATH").then_some(value))
+            .expect("prepared child environment must pin the daemon ledger");
+        writeln!(log.file, "expected={expected:?} actual={actual:?}")
+            .expect("write ledger path regression log");
+        assert_eq!(
+            actual,
+            &expected,
+            "child must not rediscover the ledger after entering a clone; log={}",
+            log.path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn task_workspace_rollback_executes_exact_production_cleanup_command() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mut log =
+            TestLog::new("task_workspace_rollback_executes_exact_production_cleanup_command");
+        let temp = tempfile::tempdir().expect("create cleanup command tempdir");
+        let fake_ah = temp.path().join("ah");
+        std::fs::write(
+            &fake_ah,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$AH_CLEANUP_CAPTURE\"\n",
+        )
+        .expect("write fake ah");
+        std::fs::set_permissions(&fake_ah, std::fs::Permissions::from_mode(0o755))
+            .expect("make fake ah executable");
+        let capture = temp.path().join("cleanup-argv.log");
+        let _capture_guard = EnvVarGuard::new(
+            "AH_CLEANUP_CAPTURE",
+            Some(capture.to_str().expect("UTF-8 capture path")),
+        );
+        let workspace = WorkspacePrepareOutput {
+            exec_path: temp.path().join("workspace with spaces"),
+            working_copy: "isolated".to_string(),
+            provider: "zfs".to_string(),
+            cleanup_token: Some("zfs:cow-v2:4:snapclone".to_string()),
+            task_branch: None,
+            branch_id: Some("branch-rollback".to_string()),
+        };
+
+        cleanup_workspace_with_ah(&fake_ah, &workspace)
+            .await
+            .expect("production cleanup subprocess must succeed");
+        let argv = std::fs::read_to_string(&capture).expect("read captured cleanup argv");
+        writeln!(log.file, "cleanup_argv={argv:?}").expect("write cleanup regression log");
+        assert_eq!(
+            argv.lines().collect::<Vec<_>>(),
+            vec![
+                "agent",
+                "workspace",
+                "cleanup",
+                "--cleanup-token",
+                "zfs:cow-v2:4:snapclone",
+                "--exec-path",
+                workspace.exec_path.to_str().expect("UTF-8 workspace path"),
+            ],
+            "post-allocation task failures must invoke exact durable cleanup; log={}",
+            log.path.display()
+        );
     }
 
     struct EnvVarGuard {

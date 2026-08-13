@@ -10,6 +10,8 @@
 pub use ah_fs_snapshots_traits::*;
 use std::path::Path;
 
+use ah_local_db::{ResourceIntent, ResourceIntentState, ResourceIntentStore};
+
 pub mod fs_snapshots_config;
 
 /// Pure path-allocation + discovery for the reusable test/dev FSKit mount points
@@ -76,7 +78,10 @@ mod git;
 pub use agentfs::{AgentFsMode, AgentFsProvider};
 
 #[cfg(all(feature = "zfs", unix))]
-pub use zfs::ZfsProvider;
+pub use zfs::{
+    ZfsProvider, ZfsRetainedSnapshotPlan, ZfsWorkspaceAllocationPlan, allocate_zfs_after_intent,
+    zfs_cleanup_targets, zfs_workspace_cleanup_token_from_intent,
+};
 #[cfg(all(feature = "zfs", not(unix)))]
 pub use zfs_stub::ZfsProvider;
 
@@ -86,6 +91,43 @@ pub use btrfs::BtrfsProvider;
 pub use btrfs_stub::BtrfsProvider;
 
 pub use git::GitProvider;
+
+/// Advance a ZFS intent through exact cleanup and authoritative list-back.
+///
+/// This lifecycle policy is substrate-independent and remains available when
+/// the concrete ZFS provider feature is disabled. Keeping it here lets callers
+/// test and enforce confirm-before-terminal behavior without making every
+/// consumer compile the privileged ZFS implementation.
+pub async fn run_zfs_cleanup_state_machine<C, CF, O, OF>(
+    store: &ResourceIntentStore,
+    intent: &ResourceIntent,
+    cleanup: C,
+    confirm_absent: O,
+) -> anyhow::Result<()>
+where
+    C: FnOnce() -> CF,
+    CF: std::future::Future<Output = anyhow::Result<()>>,
+    O: FnOnce() -> OF,
+    OF: std::future::Future<Output = anyhow::Result<bool>>,
+{
+    if intent.state == ResourceIntentState::Terminated {
+        if !confirm_absent().await? {
+            anyhow::bail!(
+                "terminal ZFS cleanup replay found its exact target present; refusing to reissue deletion"
+            );
+        }
+        return Ok(());
+    }
+    store.mark_terminating(&intent.id).await?;
+    cleanup().await?;
+    if !confirm_absent().await? {
+        anyhow::bail!(
+            "ZFS cleanup completed but exact absence was not confirmed; intent remains terminating"
+        );
+    }
+    store.mark_terminated(&intent.id, true).await?;
+    Ok(())
+}
 
 /// Auto-detect and return the appropriate provider for a given path.
 pub fn provider_for(path: &Path) -> Result<Box<dyn FsSnapshotProvider>> {

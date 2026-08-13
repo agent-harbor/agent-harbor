@@ -40,8 +40,9 @@
 //! machinery is identical on both paths, so the tests genuinely exercise the
 //! production continuation recipe.
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use ah_agents::AgentExecutor;
 use ah_agents::session::export_directory;
@@ -50,11 +51,16 @@ use ah_core::{
     ObservedEventTimeline, SessionForker, SessionMetadata,
 };
 use ah_fs_snapshots::{FsSnapshotProvider, SnapshotProviderKind, SnapshotRef};
+use ah_local_db::{Database, ResourceIntent, ResourceIntentStore};
 use ah_rest_api_contract::SessionEvent as RestSessionEvent;
-use ah_running_agent::{RunningAgentError, RunningAgentResult, SharedRunningAgent};
+use ah_running_agent::{
+    AgentCapabilities, AgentInput, CommandRedirect, RunningAgent, RunningAgentError,
+    RunningAgentResult, SharedRunningAgent,
+};
 use async_trait::async_trait;
+use tokio::sync::broadcast;
 
-use crate::models::InternalSession;
+use crate::models::{InternalSession, SessionStore};
 
 /// The per-session inputs the resume machinery needs, resolved from durable
 /// state by the caller (the REST resumer) so this module stays free of the
@@ -62,6 +68,10 @@ use crate::models::InternalSession;
 pub struct ResumeContext {
     /// Stable session id; the materialized handle is adopted under this id.
     pub session_id: String,
+    /// Durable generation of this resume attempt. It is captured from the
+    /// persisted dormant session before allocation, so uncertain replay reuses
+    /// one substrate identity while a later dormancy receives a new identity.
+    pub resume_generation: String,
     /// The session's agent type, resolved from its persisted agent software.
     pub agent_type: AgentType,
     /// The agent name (`AgentExecutor::name`) used to resolve the executor for
@@ -88,6 +98,7 @@ impl ResumeContext {
     /// software and the workspace path from its persisted workspace info.
     pub fn from_internal(
         session_id: &str,
+        resume_generation: String,
         internal: &InternalSession,
         history: Vec<RestSessionEvent>,
         queued_messages: Vec<String>,
@@ -98,6 +109,7 @@ impl ResumeContext {
         let workspace_path = PathBuf::from(&internal.session.workspace.mount_path);
         Self {
             session_id: session_id.to_string(),
+            resume_generation,
             agent_type,
             agent_name: Some(agent_name),
             workspace_path,
@@ -130,6 +142,16 @@ pub fn agent_type_for_name(name: &str) -> AgentType {
 /// can adopt it under the same id.
 #[async_trait]
 pub trait ResumeLauncher: Send + Sync {
+    /// Reserve the entire resume recipe before filesystem allocation. Test
+    /// launchers and remote boundaries may use the no-op default; production
+    /// rejects duplicate session ids and releases on cancellation via RAII.
+    async fn reserve(
+        &self,
+        _session_id: &str,
+    ) -> RunningAgentResult<crate::dependencies::ResumeTaskReservation> {
+        Ok(crate::dependencies::ResumeTaskReservation::noop())
+    }
+
     /// Launch the resumed agent process and return the adopted handle.
     async fn launch(
         &self,
@@ -149,6 +171,341 @@ pub type ProviderFactory =
 /// specific executor (or a no-op that skips the archive round-trip).
 pub type ExecutorFactory = Arc<dyn Fn(&str) -> Option<Box<dyn AgentExecutor>> + Send + Sync>;
 
+#[async_trait]
+trait ZfsResumeAllocator: Send + Sync {
+    async fn allocate(
+        &self,
+        workspace: &Path,
+        store: &ResourceIntentStore,
+        branch_id: &str,
+        token: &str,
+        owner: &str,
+        mode: ah_fs_snapshots::WorkingCopyMode,
+    ) -> anyhow::Result<(ah_fs_snapshots::PreparedWorkspace, ResourceIntent)>;
+}
+
+struct ProductionZfsResumeAllocator;
+
+#[cfg(all(feature = "zfs", unix))]
+#[async_trait]
+impl ZfsResumeAllocator for ProductionZfsResumeAllocator {
+    async fn allocate(
+        &self,
+        workspace: &Path,
+        store: &ResourceIntentStore,
+        branch_id: &str,
+        token: &str,
+        owner: &str,
+        mode: ah_fs_snapshots::WorkingCopyMode,
+    ) -> anyhow::Result<(ah_fs_snapshots::PreparedWorkspace, ResourceIntent)> {
+        let workspace = workspace.to_path_buf();
+        let branch_id = branch_id.to_string();
+        let token = token.to_string();
+        let owner = owner.to_string();
+        let (zfs, plan) = tokio::task::spawn_blocking(move || {
+            let zfs = ah_fs_snapshots::ZfsProvider::new();
+            let plan = zfs.plan_writable_workspace(&workspace, &branch_id, &token, &owner)?;
+            Ok::<_, ah_fs_snapshots::Error>((zfs, plan))
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("ZFS resume planning worker failed: {error}"))??;
+        zfs.allocate_plan_after_intent(store, &plan, mode).await
+    }
+}
+
+#[cfg(not(all(feature = "zfs", unix)))]
+#[async_trait]
+impl ZfsResumeAllocator for ProductionZfsResumeAllocator {
+    async fn allocate(
+        &self,
+        _workspace: &Path,
+        _store: &ResourceIntentStore,
+        _branch_id: &str,
+        _token: &str,
+        _owner: &str,
+        _mode: ah_fs_snapshots::WorkingCopyMode,
+    ) -> anyhow::Result<(ah_fs_snapshots::PreparedWorkspace, ResourceIntent)> {
+        anyhow::bail!("ZFS resume support is not compiled into this REST server")
+    }
+}
+
+trait ZfsResumeSubstrate: Send + Sync {
+    fn cleanup_workspace_exact(
+        &self,
+        cleanup_token: &str,
+        branch_id: &str,
+        lease_id: &str,
+    ) -> anyhow::Result<()>;
+
+    fn confirm_workspace_absent_exact(
+        &self,
+        cleanup_token: &str,
+        branch_id: &str,
+        lease_id: &str,
+    ) -> anyhow::Result<bool>;
+}
+
+struct ProductionZfsResumeSubstrate;
+
+#[cfg(all(feature = "zfs", unix))]
+impl ZfsResumeSubstrate for ProductionZfsResumeSubstrate {
+    fn cleanup_workspace_exact(
+        &self,
+        cleanup_token: &str,
+        branch_id: &str,
+        lease_id: &str,
+    ) -> anyhow::Result<()> {
+        ah_fs_snapshots::ZfsProvider::new()
+            .cleanup_workspace_exact(cleanup_token, branch_id, lease_id)
+            .map_err(anyhow::Error::from)
+    }
+
+    fn confirm_workspace_absent_exact(
+        &self,
+        cleanup_token: &str,
+        branch_id: &str,
+        lease_id: &str,
+    ) -> anyhow::Result<bool> {
+        ah_fs_snapshots::ZfsProvider::new()
+            .confirm_workspace_absent_exact(cleanup_token, branch_id, lease_id)
+            .map_err(anyhow::Error::from)
+    }
+}
+
+#[cfg(not(all(feature = "zfs", unix)))]
+impl ZfsResumeSubstrate for ProductionZfsResumeSubstrate {
+    fn cleanup_workspace_exact(
+        &self,
+        _cleanup_token: &str,
+        _branch_id: &str,
+        _lease_id: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("ZFS resume support is not compiled into this REST server")
+    }
+
+    fn confirm_workspace_absent_exact(
+        &self,
+        _cleanup_token: &str,
+        _branch_id: &str,
+        _lease_id: &str,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("ZFS resume support is not compiled into this REST server")
+    }
+}
+
+#[async_trait]
+trait ResumeOwnerLiveness: Send + Sync {
+    async fn remains_active(&self, session_id: &str) -> anyhow::Result<bool>;
+}
+
+struct PersistedSessionLiveness {
+    store: Arc<dyn SessionStore>,
+}
+
+#[async_trait]
+impl ResumeOwnerLiveness for PersistedSessionLiveness {
+    async fn remains_active(&self, session_id: &str) -> anyhow::Result<bool> {
+        let Some(session) = self.store.get_session(session_id).await? else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            session.session.status,
+            ah_rest_api_contract::SessionStatus::Queued
+                | ah_rest_api_contract::SessionStatus::Provisioning
+                | ah_rest_api_contract::SessionStatus::Running
+                | ah_rest_api_contract::SessionStatus::Pausing
+                | ah_rest_api_contract::SessionStatus::Paused
+                | ah_rest_api_contract::SessionStatus::Resuming
+        ))
+    }
+}
+
+#[derive(Clone)]
+struct ZfsResumeOwnership {
+    store: ResourceIntentStore,
+    intent_id: String,
+    branch_id: String,
+    token: String,
+    cleanup_token: String,
+    cleanup_lock: Arc<tokio::sync::Mutex<()>>,
+    substrate: Arc<dyn ZfsResumeSubstrate>,
+    liveness: Arc<dyn ResumeOwnerLiveness>,
+    session_id: String,
+    heartbeat_interval: Duration,
+}
+
+impl ZfsResumeOwnership {
+    async fn heartbeat(&self) -> anyhow::Result<bool> {
+        self.store
+            .heartbeat_branch_if_intent_active(&self.intent_id, &self.branch_id)
+            .await
+            .map_err(anyhow::Error::from)
+    }
+
+    async fn cleanup(&self) -> anyhow::Result<()> {
+        let _guard = self.cleanup_lock.lock().await;
+        let Some(intent) = self.store.get(&self.intent_id).await? else {
+            anyhow::bail!("ZFS resume intent disappeared before cleanup");
+        };
+        let delete_substrate = Arc::clone(&self.substrate);
+        let delete_cleanup_token = self.cleanup_token.clone();
+        let delete_branch_id = self.branch_id.clone();
+        let delete_token = self.token.clone();
+        let confirm_substrate = Arc::clone(&self.substrate);
+        let confirm_cleanup_token = self.cleanup_token.clone();
+        let confirm_branch_id = self.branch_id.clone();
+        let confirm_token = self.token.clone();
+        ah_fs_snapshots::run_zfs_cleanup_state_machine(
+            &self.store,
+            &intent,
+            || async move {
+                tokio::task::spawn_blocking(move || {
+                    delete_substrate.cleanup_workspace_exact(
+                        &delete_cleanup_token,
+                        &delete_branch_id,
+                        &delete_token,
+                    )
+                })
+                .await
+                .map_err(|error| anyhow::anyhow!("ZFS resume cleanup worker failed: {error}"))?
+            },
+            || async move {
+                tokio::task::spawn_blocking(move || {
+                    confirm_substrate.confirm_workspace_absent_exact(
+                        &confirm_cleanup_token,
+                        &confirm_branch_id,
+                        &confirm_token,
+                    )
+                })
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!("ZFS resume confirmation worker failed: {error}")
+                })?
+            },
+        )
+        .await
+    }
+
+    fn spawn_lifetime_monitor(&self) {
+        let lifecycle = self.clone();
+        tokio::spawn(async move {
+            // The resume caller persists Running only after the fork and launch
+            // return. Waiting one cadence is the activation barrier that keeps
+            // the transient REST request object from being mistaken for the
+            // durable session owner.
+            tokio::time::sleep(lifecycle.heartbeat_interval).await;
+            loop {
+                match lifecycle.liveness.remains_active(&lifecycle.session_id).await {
+                    Ok(true) => match lifecycle.heartbeat().await {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(error) => tracing::warn!(
+                            branch_id = %lifecycle.branch_id,
+                            error = %error,
+                            "ZFS resume owner heartbeat failed; withholding renewal and retrying"
+                        ),
+                    },
+                    Ok(false) => {
+                        if let Err(error) = lifecycle.cleanup().await {
+                            tracing::warn!(
+                                error = %error,
+                                "stopped ZFS resume cleanup remains retryable"
+                            );
+                        }
+                        break;
+                    }
+                    Err(error) => tracing::warn!(
+                        session_id = %lifecycle.session_id,
+                        error = %error,
+                        "cannot prove ZFS resume owner liveness; withholding heartbeat"
+                    ),
+                }
+                tokio::time::sleep(lifecycle.heartbeat_interval).await;
+            }
+        });
+    }
+}
+
+struct ZfsOwnedRunningAgent {
+    inner: SharedRunningAgent,
+    ownership: ZfsResumeOwnership,
+}
+
+impl ZfsOwnedRunningAgent {
+    fn wrap(inner: SharedRunningAgent, ownership: ZfsResumeOwnership) -> SharedRunningAgent {
+        ownership.spawn_lifetime_monitor();
+        Arc::new(Self { inner, ownership })
+    }
+}
+
+#[async_trait]
+impl RunningAgent for ZfsOwnedRunningAgent {
+    fn session_id(&self) -> &str {
+        self.inner.session_id()
+    }
+
+    fn capabilities(&self) -> AgentCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn send_input(&self, input: AgentInput) -> RunningAgentResult<()> {
+        self.inner.send_input(input).await
+    }
+
+    fn subscribe_events(&self) -> broadcast::Receiver<ah_core::task_manager::SessionEvent> {
+        self.inner.subscribe_events()
+    }
+
+    async fn set_model(&self, model_id: &str) -> RunningAgentResult<()> {
+        self.inner.set_model(model_id).await
+    }
+
+    async fn respond_to_permission(&self, req_id: &str, allow: bool) -> RunningAgentResult<()> {
+        self.inner.respond_to_permission(req_id, allow).await
+    }
+
+    async fn stop(&self) -> RunningAgentResult<()> {
+        let stop_result = self.inner.stop().await;
+        let cleanup_result = self.ownership.cleanup().await;
+        match (stop_result, cleanup_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(stop_error), Ok(())) => Err(stop_error),
+            (Ok(()), Err(cleanup_error)) => {
+                Err(RunningAgentError::Transport(cleanup_error.to_string()))
+            }
+            (Err(stop_error), Err(cleanup_error)) => Err(RunningAgentError::Transport(format!(
+                "runtime stop failed: {stop_error}; ZFS cleanup remains retryable: {cleanup_error}"
+            ))),
+        }
+    }
+
+    async fn wait_for_exit(&self) -> RunningAgentResult<i32> {
+        let wait_result = self.inner.wait_for_exit().await;
+        if self.inner.is_running().await {
+            return wait_result;
+        }
+        let cleanup_result = self.ownership.cleanup().await;
+        match (wait_result, cleanup_result) {
+            (Ok(code), Ok(())) => Ok(code),
+            (Err(wait_error), Ok(())) => Err(wait_error),
+            (Ok(_), Err(cleanup_error)) => {
+                Err(RunningAgentError::Transport(cleanup_error.to_string()))
+            }
+            (Err(wait_error), Err(cleanup_error)) => Err(RunningAgentError::Transport(format!(
+                "runtime wait failed: {wait_error}; ZFS cleanup remains retryable: {cleanup_error}"
+            ))),
+        }
+    }
+
+    async fn is_running(&self) -> bool {
+        self.inner.is_running().await
+    }
+
+    async fn set_command_redirect(&self, redirect: CommandRedirect) -> RunningAgentResult<()> {
+        self.inner.set_command_redirect(redirect).await
+    }
+}
+
 /// The production resume-from-dormant continuation machinery.
 ///
 /// Owns a snapshot-provider factory, the per-agent session writers the forker
@@ -158,6 +515,11 @@ pub type ExecutorFactory = Arc<dyn Fn(&str) -> Option<Box<dyn AgentExecutor>> + 
 pub struct ProductionResumeMachinery {
     provider_factory: ProviderFactory,
     launcher: Arc<dyn ResumeLauncher>,
+    zfs_allocator: Arc<dyn ZfsResumeAllocator>,
+    zfs_substrate: Arc<dyn ZfsResumeSubstrate>,
+    owner_liveness: Option<Arc<dyn ResumeOwnerLiveness>>,
+    zfs_heartbeat_interval: Duration,
+    zfs_store_override: Option<ResourceIntentStore>,
     /// Extra writers to register on the forker beyond the built-in defaults.
     extra_writers: Vec<(
         AgentType,
@@ -175,6 +537,11 @@ impl ProductionResumeMachinery {
         Self {
             provider_factory,
             launcher,
+            zfs_allocator: Arc::new(ProductionZfsResumeAllocator),
+            zfs_substrate: Arc::new(ProductionZfsResumeSubstrate),
+            owner_liveness: None,
+            zfs_heartbeat_interval: Duration::from_secs(5),
+            zfs_store_override: None,
             extra_writers: Vec::new(),
             executor_for: Arc::new(ah_agents::agent_by_name),
         }
@@ -185,7 +552,10 @@ impl ProductionResumeMachinery {
     /// [`LiveAgentBridge`] over `controller` (the recorder-socket live-delivery
     /// path). The forker / import_session / resume-flag recipe runs for real;
     /// only the process spawn is bridged.
-    pub fn for_controller(controller: Arc<dyn crate::dependencies::TaskController>) -> Self {
+    pub fn for_controller(
+        controller: Arc<dyn crate::dependencies::TaskController>,
+        session_store: Arc<dyn SessionStore>,
+    ) -> Self {
         let provider_factory: ProviderFactory = Arc::new(|workspace: &std::path::Path| {
             ah_fs_snapshots::provider_for(workspace).map(Arc::from).map_err(|e| {
                 RunningAgentError::Transport(format!(
@@ -194,10 +564,14 @@ impl ProductionResumeMachinery {
                 ))
             })
         });
-        Self::new(
+        let mut machinery = Self::new(
             provider_factory,
             Arc::new(crate::session_delivery::BridgeLauncher::new(controller)),
-        )
+        );
+        machinery.owner_liveness = Some(Arc::new(PersistedSessionLiveness {
+            store: session_store,
+        }));
+        machinery
     }
 
     /// Override the executor factory used for the `import_session` step. Tests
@@ -219,14 +593,88 @@ impl ProductionResumeMachinery {
 
     /// Build a forker for a resume against `workspace`, with all writers
     /// registered.
-    fn build_forker(&self, workspace: &std::path::Path) -> RunningAgentResult<SessionForker> {
+    fn build_forker(
+        &self,
+        workspace: &std::path::Path,
+        session_id: &str,
+        resume_generation: &str,
+    ) -> RunningAgentResult<(SessionForker, Arc<Mutex<Option<ZfsResumeOwnership>>>)> {
         let provider = (self.provider_factory)(workspace)?;
-        let mut forker = SessionForker::new(provider);
+        let ownership = Arc::new(Mutex::new(None));
+        let mut forker = SessionForker::new(provider.clone());
+        if provider.kind() == SnapshotProviderKind::Zfs {
+            let branch_id = zfs_resume_branch_id(session_id, resume_generation);
+            let token = format!("zfs-workspace:{branch_id}");
+            let owner =
+                std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".to_string());
+            let owner_liveness = self.owner_liveness.clone().ok_or_else(|| {
+                RunningAgentError::Transport(
+                    "ZFS resume requires authoritative persisted session liveness".to_string(),
+                )
+            })?;
+            let allocator = Arc::clone(&self.zfs_allocator);
+            let substrate = Arc::clone(&self.zfs_substrate);
+            let heartbeat_interval = self.zfs_heartbeat_interval;
+            let store_override = self.zfs_store_override.clone();
+            let workspace_path = workspace.to_path_buf();
+            let resumed_session_id = session_id.to_string();
+            let ownership_out = ownership.clone();
+            let brancher: ah_core::session_forker::SessionWorkspaceBrancher =
+                Arc::new(move |_snapshot, mode| {
+                    let branch_id = branch_id.clone();
+                    let token = token.clone();
+                    let owner = owner.clone();
+                    let owner_liveness = Arc::clone(&owner_liveness);
+                    let allocator = Arc::clone(&allocator);
+                    let substrate = Arc::clone(&substrate);
+                    let store_override = store_override.clone();
+                    let workspace_path = workspace_path.clone();
+                    let session_id = resumed_session_id.clone();
+                    let ownership_out = ownership_out.clone();
+                    Box::pin(async move {
+                        let store = match store_override {
+                            Some(store) => store,
+                            None => {
+                                let db =
+                                    Database::open_daemon_default().await.map_err(|error| {
+                                        ah_fs_snapshots::Error::provider(format!(
+                                            "failed to open ZFS resume intent ledger: {error}"
+                                        ))
+                                    })?;
+                                ResourceIntentStore::new(db.pool())
+                            }
+                        };
+                        let (workspace, intent) = allocator
+                            .allocate(&workspace_path, &store, &branch_id, &token, &owner, mode)
+                            .await
+                            .map_err(|error| {
+                                ah_fs_snapshots::Error::provider(format!(
+                                    "durable ZFS resume allocation failed: {error}"
+                                ))
+                            })?;
+                        let lifecycle = ZfsResumeOwnership {
+                            store,
+                            intent_id: intent.id,
+                            branch_id,
+                            token,
+                            cleanup_token: workspace.cleanup_token.clone(),
+                            cleanup_lock: Arc::new(tokio::sync::Mutex::new(())),
+                            substrate,
+                            liveness: owner_liveness,
+                            session_id,
+                            heartbeat_interval,
+                        };
+                        *ownership_out.lock().expect("ZFS resume ownership slot") = Some(lifecycle);
+                        Ok(workspace)
+                    })
+                });
+            forker = forker.with_workspace_brancher(brancher);
+        }
         register_default_writers(&mut forker);
         for (ty, writer) in &self.extra_writers {
             forker.register_writer(ty.clone(), writer.clone());
         }
-        Ok(forker)
+        Ok((forker, ownership))
     }
 
     /// Run the full production resume recipe and return the adopted handle.
@@ -236,7 +684,28 @@ impl ProductionResumeMachinery {
     /// per-agent resume flags) → `import_session` the regenerated native
     /// session into the fork HOME → launch + adopt under the same session id.
     pub async fn resume(&self, ctx: ResumeContext) -> RunningAgentResult<SharedRunningAgent> {
-        let forker = self.build_forker(&ctx.workspace_path)?;
+        let reservation = self.reserve(&ctx.session_id).await?;
+        self.resume_reserved(ctx, reservation).await
+    }
+
+    /// Reserve the complete production recipe before any durable attempt
+    /// marker, status transition, or filesystem allocation is performed.
+    pub async fn reserve(
+        &self,
+        session_id: &str,
+    ) -> RunningAgentResult<crate::dependencies::ResumeTaskReservation> {
+        self.launcher.reserve(session_id).await
+    }
+
+    /// Resume under a caller-held reservation. Keeping the guard in this frame
+    /// covers reconstruction, allocation, import, and process handoff.
+    pub async fn resume_reserved(
+        &self,
+        ctx: ResumeContext,
+        _reservation: crate::dependencies::ResumeTaskReservation,
+    ) -> RunningAgentResult<SharedRunningAgent> {
+        let (forker, zfs_ownership) =
+            self.build_forker(&ctx.workspace_path, &ctx.session_id, &ctx.resume_generation)?;
 
         // 1. Reconstruct the canonical history the resumed process continues from.
         let timeline = reconstruct_timeline(&ctx);
@@ -256,7 +725,7 @@ impl ProductionResumeMachinery {
         //    inject queued messages, producing the per-agent launch config with
         //    the correct `--resume`/`--session` flag.
         let snapshot_ref = starting_snapshot_ref(&ctx);
-        let forked = forker
+        let forked = match forker
             .fork_session(
                 &snapshot_ref,
                 &timeline,
@@ -265,7 +734,14 @@ impl ProductionResumeMachinery {
                 ctx.agent_type.clone(),
             )
             .await
-            .map_err(|e| RunningAgentError::Transport(format!("session fork failed: {e}")))?;
+        {
+            Ok(forked) => forked,
+            Err(error) => {
+                return Err(RunningAgentError::Transport(format!(
+                    "session fork failed; durable workspace retained for exact retry: {error}"
+                )));
+            }
+        };
 
         // 3. AgentExecutor::import_session — export the regenerated native
         //    session file into a session archive and import it into the fork
@@ -274,20 +750,44 @@ impl ProductionResumeMachinery {
         //    import_session path (archive round-trip; no agent binary required).
         if let Some(name) = ctx.agent_name.as_deref() {
             if let Some(executor) = (self.executor_for)(name) {
-                import_native_session(executor.as_ref(), &forked).await?;
+                if let Err(error) = import_native_session(executor.as_ref(), &forked).await {
+                    return Err(RunningAgentError::Transport(format!(
+                        "{error}; durable workspace retained for exact retry"
+                    )));
+                }
             }
         }
 
         // 4. Launch a fresh process from the prepared config and adopt it under
         //    the same session id (the continuity guarantee is enforced by the
         //    launcher contract: the handle must report `ctx.session_id`).
-        let handle = self.launcher.launch(&ctx.session_id, &forked.launch_config).await?;
-        debug_assert_eq!(
-            handle.session_id(),
-            ctx.session_id,
-            "resumed handle must share the session id (continuity guarantee)"
-        );
-        Ok(handle)
+        let handle = match self.launcher.launch(&ctx.session_id, &forked.launch_config).await {
+            Ok(handle) => handle,
+            Err(error) => {
+                return Err(RunningAgentError::Transport(format!(
+                    "{error}; durable workspace retained for exact retry"
+                )));
+            }
+        };
+        if handle.session_id() != ctx.session_id {
+            let actual = handle.session_id().to_string();
+            let stop_failure = handle
+                .stop()
+                .await
+                .err()
+                .map(|error| format!("; mismatched runtime stop failed: {error}"))
+                .unwrap_or_default();
+            return Err(RunningAgentError::Transport(format!(
+                "resumed handle identity mismatch: expected {}, got {actual}{stop_failure}; \
+                 durable workspace retained for exact retry",
+                ctx.session_id
+            )));
+        }
+        let ownership = zfs_ownership.lock().expect("ZFS resume ownership slot").take();
+        Ok(match ownership {
+            Some(ownership) => ZfsOwnedRunningAgent::wrap(handle, ownership),
+            None => handle,
+        })
     }
 }
 
@@ -397,5 +897,473 @@ fn starting_snapshot_ref(ctx: &ResumeContext) -> SnapshotRef {
         label: Some(format!("resume snapshot for {}", ctx.session_id)),
         provider: SnapshotProviderKind::AgentFs,
         meta: std::collections::HashMap::new(),
+    }
+}
+
+pub(crate) fn zfs_resume_branch_id(session_id: &str, resume_generation: &str) -> String {
+    let stable_attempt = format!("{session_id}\0{resume_generation}");
+    format!(
+        "branch-resume-{}",
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, stable_attempt.as_bytes()).simple()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_local_db::{
+        ResourceIntentPlan, ResourceIntentState, ResourceProvider as LedgerProvider,
+    };
+    use std::fs::File;
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct TestLog {
+        path: PathBuf,
+        file: File,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "ah-rest-server-{name}-{}-{}.log",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            let file = File::create(&path).expect("create M19 REST test log");
+            Self { path, file }
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = self.file.metadata().map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "M19 REST test log: {} ({} bytes)",
+                    self.path.display(),
+                    size
+                );
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeResumeSubstrate {
+        absent: AtomicBool,
+        actions: Mutex<Vec<String>>,
+    }
+
+    impl ZfsResumeSubstrate for FakeResumeSubstrate {
+        fn cleanup_workspace_exact(
+            &self,
+            cleanup_token: &str,
+            branch_id: &str,
+            lease_id: &str,
+        ) -> anyhow::Result<()> {
+            self.actions
+                .lock()
+                .expect("substrate actions")
+                .push(format!("delete:{cleanup_token}:{branch_id}:{lease_id}"));
+            Ok(())
+        }
+
+        fn confirm_workspace_absent_exact(
+            &self,
+            cleanup_token: &str,
+            branch_id: &str,
+            lease_id: &str,
+        ) -> anyhow::Result<bool> {
+            self.actions
+                .lock()
+                .expect("substrate actions")
+                .push(format!("confirm:{cleanup_token}:{branch_id}:{lease_id}"));
+            Ok(self.absent.load(Ordering::SeqCst))
+        }
+    }
+
+    struct FakeResumeLiveness {
+        active: AtomicBool,
+    }
+
+    #[async_trait]
+    impl ResumeOwnerLiveness for FakeResumeLiveness {
+        async fn remains_active(&self, _session_id: &str) -> anyhow::Result<bool> {
+            Ok(self.active.load(Ordering::SeqCst))
+        }
+    }
+
+    struct ImmediateWaitAgent {
+        session_id: String,
+        running: AtomicBool,
+        wait_fails: bool,
+        events: broadcast::Sender<ah_core::task_manager::SessionEvent>,
+    }
+
+    impl ImmediateWaitAgent {
+        fn new(session_id: &str) -> Self {
+            let (events, _) = broadcast::channel(4);
+            Self {
+                session_id: session_id.to_string(),
+                running: AtomicBool::new(true),
+                wait_fails: false,
+                events,
+            }
+        }
+
+        fn stopped_with_wait_failure(session_id: &str) -> Self {
+            let mut agent = Self::new(session_id);
+            agent.running.store(false, Ordering::SeqCst);
+            agent.wait_fails = true;
+            agent
+        }
+    }
+
+    #[async_trait]
+    impl RunningAgent for ImmediateWaitAgent {
+        fn session_id(&self) -> &str {
+            &self.session_id
+        }
+
+        fn capabilities(&self) -> AgentCapabilities {
+            AgentCapabilities::default()
+        }
+
+        async fn send_input(&self, _input: AgentInput) -> RunningAgentResult<()> {
+            Ok(())
+        }
+
+        fn subscribe_events(&self) -> broadcast::Receiver<ah_core::task_manager::SessionEvent> {
+            self.events.subscribe()
+        }
+
+        async fn set_model(&self, _model_id: &str) -> RunningAgentResult<()> {
+            Ok(())
+        }
+
+        async fn respond_to_permission(
+            &self,
+            _req_id: &str,
+            _allow: bool,
+        ) -> RunningAgentResult<()> {
+            Ok(())
+        }
+
+        async fn stop(&self) -> RunningAgentResult<()> {
+            self.running.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn wait_for_exit(&self) -> RunningAgentResult<i32> {
+            if self.wait_fails {
+                Err(RunningAgentError::Transport(
+                    "injected stopped-runtime wait failure".to_string(),
+                ))
+            } else {
+                Ok(0)
+            }
+        }
+
+        async fn is_running(&self) -> bool {
+            self.running.load(Ordering::SeqCst)
+        }
+
+        async fn set_command_redirect(&self, _redirect: CommandRedirect) -> RunningAgentResult<()> {
+            Ok(())
+        }
+    }
+
+    async fn test_ownership(
+        substrate: Arc<FakeResumeSubstrate>,
+        liveness: Arc<FakeResumeLiveness>,
+    ) -> (ResourceIntentStore, ZfsResumeOwnership) {
+        let db = Database::open_in_memory().await.expect("open resource ledger");
+        let store = ResourceIntentStore::new(db.pool());
+        let branch_id = "branch-resume-lifetime";
+        let token = "zfs-workspace:branch-resume-lifetime";
+        store.ensure_branch(branch_id).await.expect("commit branch root");
+        let intent = store
+            .commit_intent(&ResourceIntentPlan {
+                branch_id: branch_id.to_string(),
+                provider: LedgerProvider::Zfs,
+                resource_kind: "workspace-closure".to_string(),
+                planned_name: "tank/work-ah_branch_branch-resume-lifetime".to_string(),
+                idempotency_token: token.to_string(),
+            })
+            .await
+            .expect("commit intent");
+        let intent = store
+            .record_identity(&intent.id, "tank/work-ah_branch_branch-resume-lifetime")
+            .await
+            .expect("bind allocation identity");
+        let ownership = ZfsResumeOwnership {
+            store: store.clone(),
+            intent_id: intent.id,
+            branch_id: branch_id.to_string(),
+            token: token.to_string(),
+            cleanup_token: "zfs:cow-v2:4:snapclone".to_string(),
+            cleanup_lock: Arc::new(tokio::sync::Mutex::new(())),
+            substrate,
+            liveness,
+            session_id: "resume-session".to_string(),
+            heartbeat_interval: Duration::from_millis(10),
+        };
+        (store, ownership)
+    }
+
+    async fn wait_for_intent_state(
+        store: &ResourceIntentStore,
+        intent_id: &str,
+        expected: ResourceIntentState,
+    ) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let state =
+                store.get(intent_id).await.expect("read intent").expect("intent exists").state;
+            if state == expected {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "intent did not reach {expected:?}; current={state:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn rest_zfs_resume_lifetime_survives_transient_handle_until_session_stops() {
+        let mut log =
+            TestLog::new("rest-zfs-resume-lifetime-survives-transient-handle-until-session-stops");
+        let substrate = Arc::new(FakeResumeSubstrate::default());
+        substrate.absent.store(true, Ordering::SeqCst);
+        let liveness = Arc::new(FakeResumeLiveness {
+            active: AtomicBool::new(true),
+        });
+        let (store, ownership) = test_ownership(substrate.clone(), liveness.clone()).await;
+        let intent_id = ownership.intent_id.clone();
+        let before = store
+            .branch_last_seen(&ownership.branch_id)
+            .await
+            .expect("read initial heartbeat")
+            .expect("branch exists");
+        let agent = ZfsOwnedRunningAgent::wrap(
+            Arc::new(ImmediateWaitAgent::new("resume-session")),
+            ownership,
+        );
+
+        assert_eq!(agent.wait_for_exit().await.expect("bridge wait"), 0);
+        assert!(
+            agent.is_running().await,
+            "bridge still represents a live runtime"
+        );
+        drop(agent);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let after = store
+            .branch_last_seen("branch-resume-lifetime")
+            .await
+            .expect("read renewed heartbeat")
+            .expect("branch exists");
+        assert!(
+            after > before,
+            "transient handle drop must not stop durable ownership"
+        );
+        assert_eq!(
+            store.get(&intent_id).await.expect("read intent").expect("intent").state,
+            ResourceIntentState::Running,
+            "healthy persisted session must remain protected"
+        );
+        assert!(
+            substrate.actions.lock().expect("actions").is_empty(),
+            "healthy session must not start cleanup"
+        );
+
+        liveness.active.store(false, Ordering::SeqCst);
+        wait_for_intent_state(&store, &intent_id, ResourceIntentState::Terminated).await;
+        let actions = substrate.actions.lock().expect("actions").clone();
+        writeln!(
+            log.file,
+            "heartbeat_before={before} heartbeat_after={after} actions={actions:?}"
+        )
+        .expect("write test log");
+        assert_eq!(actions.len(), 2, "cleanup and list-back must both execute");
+        assert!(actions[0].starts_with("delete:zfs:cow-v2:4:snapclone:"));
+        assert_eq!(
+            actions[1],
+            "confirm:zfs:cow-v2:4:snapclone:branch-resume-lifetime:zfs-workspace:branch-resume-lifetime"
+        );
+    }
+
+    #[tokio::test]
+    async fn rest_zfs_resume_cleanup_remains_retryable_without_absence_confirmation() {
+        let mut log =
+            TestLog::new("rest-zfs-resume-cleanup-remains-retryable-without-absence-confirmation");
+        let substrate = Arc::new(FakeResumeSubstrate::default());
+        let liveness = Arc::new(FakeResumeLiveness {
+            active: AtomicBool::new(false),
+        });
+        let (store, ownership) = test_ownership(substrate.clone(), liveness).await;
+        let error = ownership.cleanup().await.expect_err("false list-back must fail closed");
+        let state = store
+            .get(&ownership.intent_id)
+            .await
+            .expect("read intent")
+            .expect("intent")
+            .state;
+        let actions = substrate.actions.lock().expect("actions").clone();
+        writeln!(
+            log.file,
+            "error={error:#} state={state:?} actions={actions:?}"
+        )
+        .expect("write test log");
+        assert_eq!(state, ResourceIntentState::Terminating);
+        assert_eq!(
+            actions.len(),
+            2,
+            "delete and confirmation must both execute"
+        );
+    }
+
+    #[tokio::test]
+    async fn rest_zfs_resume_terminal_replay_requires_confirmed_absence_without_redelete() {
+        let mut log = TestLog::new("rest-zfs-resume-terminal-replay-confirms-absence");
+        let substrate = Arc::new(FakeResumeSubstrate::default());
+        let liveness = Arc::new(FakeResumeLiveness {
+            active: AtomicBool::new(false),
+        });
+        let (store, ownership) = test_ownership(substrate.clone(), liveness).await;
+        store
+            .mark_terminating(&ownership.intent_id)
+            .await
+            .expect("mark test intent terminating");
+        store
+            .mark_terminated(&ownership.intent_id, true)
+            .await
+            .expect("mark test intent terminal with prior confirmation");
+
+        let present = ownership
+            .cleanup()
+            .await
+            .expect_err("terminal replay must fail closed when the target is present");
+        let first_actions = substrate.actions.lock().expect("actions").clone();
+        assert_eq!(
+            first_actions,
+            vec![
+                "confirm:zfs:cow-v2:4:snapclone:branch-resume-lifetime:zfs-workspace:branch-resume-lifetime"
+                    .to_string()
+            ],
+            "terminal replay must confirm but never reissue deletion; log={}",
+            log.path.display()
+        );
+
+        substrate.absent.store(true, Ordering::SeqCst);
+        ownership.cleanup().await.expect("confirmed terminal replay");
+        let final_actions = substrate.actions.lock().expect("actions").clone();
+        let state = store
+            .get(&ownership.intent_id)
+            .await
+            .expect("read intent")
+            .expect("intent")
+            .state;
+        writeln!(
+            log.file,
+            "present_error={present:#} first_actions={first_actions:?} final_actions={final_actions:?} state={state:?}"
+        )
+        .expect("write test log");
+        assert_eq!(
+            final_actions,
+            vec![
+                "confirm:zfs:cow-v2:4:snapclone:branch-resume-lifetime:zfs-workspace:branch-resume-lifetime"
+                    .to_string(),
+                "confirm:zfs:cow-v2:4:snapclone:branch-resume-lifetime:zfs-workspace:branch-resume-lifetime"
+                    .to_string(),
+            ],
+            "successful replay must only repeat exact absence confirmation; log={}",
+            log.path.display()
+        );
+        assert_eq!(state, ResourceIntentState::Terminated);
+    }
+
+    #[tokio::test]
+    async fn rest_zfs_resume_wait_failure_still_cleans_confirmed_stopped_runtime() {
+        let mut log = TestLog::new("rest-zfs-resume-wait-failure-cleans-stopped-runtime");
+        let substrate = Arc::new(FakeResumeSubstrate::default());
+        substrate.absent.store(true, Ordering::SeqCst);
+        let liveness = Arc::new(FakeResumeLiveness {
+            active: AtomicBool::new(true),
+        });
+        let (store, ownership) = test_ownership(substrate.clone(), liveness).await;
+        let intent_id = ownership.intent_id.clone();
+        let agent = ZfsOwnedRunningAgent::wrap(
+            Arc::new(ImmediateWaitAgent::stopped_with_wait_failure(
+                "resume-session",
+            )),
+            ownership,
+        );
+
+        let error = agent
+            .wait_for_exit()
+            .await
+            .expect_err("stopped runtime wait failure must remain visible");
+        let intent = store.get(&intent_id).await.expect("read intent").expect("intent exists");
+        let actions = substrate.actions.lock().expect("actions").clone();
+        writeln!(
+            log.file,
+            "error={error} state={:?} actions={actions:?}",
+            intent.state
+        )
+        .expect("write test log");
+
+        assert!(error.to_string().contains("injected stopped-runtime wait failure"));
+        assert_eq!(intent.state, ResourceIntentState::Terminated);
+        assert_eq!(
+            actions,
+            vec![
+                "delete:zfs:cow-v2:4:snapclone:branch-resume-lifetime:zfs-workspace:branch-resume-lifetime"
+                    .to_string(),
+                "confirm:zfs:cow-v2:4:snapclone:branch-resume-lifetime:zfs-workspace:branch-resume-lifetime"
+                    .to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn prelaunch_resume_failure_retains_exact_zfs_identity_for_retry() {
+        let mut log = TestLog::new("prelaunch-resume-failure-retains-exact-zfs-identity");
+        let substrate = Arc::new(FakeResumeSubstrate::default());
+        let liveness = Arc::new(FakeResumeLiveness {
+            active: AtomicBool::new(false),
+        });
+        let (store, ownership) = test_ownership(substrate.clone(), liveness).await;
+        let intent_id = ownership.intent_id.clone();
+        let state = store.get(&intent_id).await.expect("read intent").expect("intent").state;
+        let actions = substrate.actions.lock().expect("actions").clone();
+        writeln!(log.file, "state={state:?} actions={actions:?}").expect("write test log");
+        assert_eq!(
+            state,
+            ResourceIntentState::Running,
+            "a prelaunch failure must retain the exact allocation for an idempotent retry"
+        );
+        assert!(
+            actions.is_empty(),
+            "prelaunch failure must not begin teardown"
+        );
+        drop(ownership);
+    }
+
+    #[test]
+    fn rest_zfs_resume_identity_is_stable_per_durable_generation() {
+        let mut log = TestLog::new("rest-zfs-resume-identity-is-stable-per-durable-generation");
+        let first = zfs_resume_branch_id("session-1", "generation-1");
+        let replay = zfs_resume_branch_id("session-1", "generation-1");
+        let later = zfs_resume_branch_id("session-1", "generation-2");
+        writeln!(log.file, "first={first} replay={replay} later={later}").expect("write test log");
+        assert_eq!(first, replay, "uncertain replay must reuse exact identity");
+        assert_ne!(
+            first, later,
+            "a later dormancy must receive a fresh identity"
+        );
     }
 }

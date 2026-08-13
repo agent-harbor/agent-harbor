@@ -21,14 +21,17 @@ use ah_core::starting_point_selector::{
 use ah_domain_types::WorkspacePrepareOutput;
 use ah_domain_types::starting_point::StorageBackend;
 use ah_fs_snapshots::{FsSnapshotProvider, WorkingCopyMode};
+#[cfg(test)]
+use ah_local_db::ResourceIntentPlan;
 use ah_local_db::{
-    Database, StartingPointFilter, StartingPointRecord, StartingPointStore, TenantContext,
+    Database, ResourceIntent, ResourceIntentStore, ResourceProvider as LedgerProvider,
+    StartingPointFilter, StartingPointRecord, StartingPointStore, TenantContext,
 };
 use anyhow::Context;
 use clap::{Args, Subcommand};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Workspace management commands
 #[derive(Args, Clone)]
@@ -43,6 +46,43 @@ pub enum WorkspaceCommands {
     /// cleanup token. Used by the daemon's `CleanupWorkspace` RPC and by
     /// any caller that retains a token from `ah branch create --json`.
     Cleanup(WorkspaceCleanupArgs),
+    /// Internal owner-liveness worker spawned by production launch paths.
+    #[command(hide = true)]
+    Heartbeat(WorkspaceHeartbeatArgs),
+    /// Internal ZFS session wrapper. It binds liveness to its own process and
+    /// then replaces itself with the agent, preserving that process identity.
+    #[command(hide = true)]
+    RunOwned(WorkspaceRunOwnedArgs),
+}
+
+#[derive(Args, Clone)]
+pub struct WorkspaceHeartbeatArgs {
+    #[arg(long)]
+    pub branch_id: String,
+    #[arg(long)]
+    pub owner_pid: u32,
+    #[arg(long)]
+    pub owner_start_time: u64,
+    #[arg(long, default_value_t = 5)]
+    pub interval_secs: u64,
+    /// Optional cleanup obligation for externally spawned sessions. When the
+    /// exact owner process exits, the worker executes normal ledger teardown.
+    #[arg(long, requires = "exec_path")]
+    pub cleanup_token: Option<String>,
+    #[arg(long, requires = "cleanup_token")]
+    pub exec_path: Option<PathBuf>,
+}
+
+#[derive(Args, Clone)]
+pub struct WorkspaceRunOwnedArgs {
+    #[arg(long)]
+    pub branch_id: String,
+    #[arg(long)]
+    pub cleanup_token: String,
+    #[arg(long)]
+    pub exec_path: PathBuf,
+    #[arg(last = true, required = true)]
+    pub command: Vec<std::ffi::OsString>,
 }
 
 /// Arguments for workspace cleanup command.
@@ -105,12 +145,225 @@ pub struct WorkspacePrepareArgs {
     pub base_branch: Option<String>,
 }
 
+/// Result from the production prepare path. ZFS returns its durable intent so
+/// the caller can start lifetime heartbeat only after the full handoff succeeds.
+pub struct WorkspacePrepareResult {
+    pub output: WorkspacePrepareOutput,
+    pub zfs_intent: Option<ResourceIntent>,
+}
+
 impl WorkspaceArgs {
     pub async fn run(self, fs_snapshots: Option<FsSnapshotsType>) -> anyhow::Result<()> {
         match self.command {
             WorkspaceCommands::Cleanup(args) => args.run(fs_snapshots).await,
+            WorkspaceCommands::Heartbeat(args) => args.run().await,
+            WorkspaceCommands::RunOwned(args) => args.run().await,
         }
     }
+}
+
+impl WorkspaceRunOwnedArgs {
+    async fn run(self) -> anyhow::Result<()> {
+        let heartbeat = spawn_workspace_owner_heartbeat(
+            &self.branch_id,
+            std::process::id(),
+            Some((&self.cleanup_token, &self.exec_path)),
+        )
+        .await;
+        if let Err(error) = heartbeat {
+            WorkspaceCleanupArgs {
+                cleanup_token: self.cleanup_token,
+                exec_path: self.exec_path,
+            }
+            .run(None)
+            .await
+            .context("workspace heartbeat handoff failed and cleanup did not complete")?;
+            return Err(error.context("workspace heartbeat handoff failed; workspace cleaned up"));
+        }
+
+        let executable = self
+            .command
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("owned workspace command must contain an executable"))?;
+        let mut command = Command::new(executable);
+        command.args(&self.command[1..]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+
+            let error = command.exec();
+            WorkspaceCleanupArgs {
+                cleanup_token: self.cleanup_token,
+                exec_path: self.exec_path,
+            }
+            .run(None)
+            .await
+            .context("owned workspace exec failed and cleanup did not complete")?;
+            Err(error).context("failed to exec owned workspace agent")
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = command;
+            WorkspaceCleanupArgs {
+                cleanup_token: self.cleanup_token,
+                exec_path: self.exec_path,
+            }
+            .run(None)
+            .await
+            .context("unsupported owned ZFS workspace launch cleanup failed")?;
+            anyhow::bail!("owned ZFS workspace launch requires Unix process exec support")
+        }
+    }
+}
+
+impl WorkspaceHeartbeatArgs {
+    pub async fn run(self) -> anyhow::Result<()> {
+        use ah_local_db::ResourceIntentState;
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+        let pid = Pid::from_u32(self.owner_pid);
+        let mut system = System::new();
+        let interval = std::time::Duration::from_secs(self.interval_secs.max(1));
+        loop {
+            system.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&[pid]),
+                true,
+                ProcessRefreshKind::everything(),
+            );
+            let owner_alive = system
+                .process(pid)
+                .is_some_and(|process| process.start_time() == self.owner_start_time);
+            if !owner_alive {
+                if let (Some(cleanup_token), Some(exec_path)) =
+                    (self.cleanup_token.clone(), self.exec_path.clone())
+                {
+                    WorkspaceCleanupArgs {
+                        cleanup_token,
+                        exec_path,
+                    }
+                    .run(None)
+                    .await?;
+                }
+                return Ok(());
+            }
+            match crate::agent::branch::open_branch_intent_db().await {
+                Ok(db) => {
+                    let store = ResourceIntentStore::new(db.pool());
+                    match store.list_active(LedgerProvider::Zfs).await {
+                        Ok(active) => {
+                            let running: Vec<_> = active
+                                .iter()
+                                .filter(|intent| {
+                                    intent.branch_id == self.branch_id
+                                        && intent.state == ResourceIntentState::Running
+                                })
+                                .collect();
+                            let [intent] = running.as_slice() else {
+                                if running.len() > 1 {
+                                    tracing::warn!(
+                                        branch_id = %self.branch_id,
+                                        count = running.len(),
+                                        "workspace owner heartbeat found ambiguous active ZFS intents"
+                                    );
+                                }
+                                return Ok(());
+                            };
+                            match store
+                                .heartbeat_branch_if_intent_active(&intent.id, &self.branch_id)
+                                .await
+                            {
+                                Ok(true) => {}
+                                Ok(false) => return Ok(()),
+                                Err(error) => {
+                                    tracing::warn!(
+                                        branch_id = %self.branch_id,
+                                        error = %error,
+                                        "workspace owner heartbeat write failed; retrying while owner lives"
+                                    );
+                                }
+                            }
+                        }
+                        Err(error) => tracing::warn!(
+                            branch_id = %self.branch_id,
+                            error = %error,
+                            "workspace owner heartbeat read failed; retrying while owner lives"
+                        ),
+                    }
+                }
+                Err(error) => tracing::warn!(
+                    branch_id = %self.branch_id,
+                    error = %error,
+                    "workspace owner heartbeat ledger unavailable; retrying while owner lives"
+                ),
+            }
+            tokio::time::sleep(interval).await;
+        }
+    }
+}
+
+/// Spawn the production heartbeat worker for an exact owner process. Supplying
+/// cleanup data makes owner death accelerate the normal durable teardown; the
+/// reconciler remains the crash fallback if the worker itself is lost.
+pub(crate) async fn spawn_workspace_owner_heartbeat(
+    branch_id: &str,
+    owner_pid: u32,
+    cleanup: Option<(&str, &Path)>,
+) -> anyhow::Result<u32> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+    let pid = Pid::from_u32(owner_pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::everything(),
+    );
+    let start_time = system
+        .process(pid)
+        .map(|process| process.start_time())
+        .ok_or_else(|| anyhow::anyhow!("workspace owner exited before heartbeat handoff"))?;
+    let executable = std::env::current_exe().context("cannot locate ah heartbeat executable")?;
+    let mut command = Command::new(executable);
+    command.args([
+        "agent",
+        "workspace",
+        "heartbeat",
+        "--branch-id",
+        branch_id,
+        "--owner-pid",
+        &owner_pid.to_string(),
+        "--owner-start-time",
+        &start_time.to_string(),
+    ]);
+    if let Some((cleanup_token, exec_path)) = cleanup {
+        command.args([
+            "--cleanup-token",
+            cleanup_token,
+            "--exec-path",
+            &exec_path.to_string_lossy(),
+        ]);
+    }
+    let mut child = tokio::process::Command::from(command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("failed to start workspace heartbeat")?;
+    let child_id = child
+        .id()
+        .ok_or_else(|| anyhow::anyhow!("workspace heartbeat has no process id"))?;
+    tokio::spawn(async move {
+        if let Err(error) = child.wait().await {
+            tracing::warn!(
+                child_pid = child_id,
+                error = %error,
+                "failed to reap workspace heartbeat worker"
+            );
+        }
+    });
+    Ok(child_id)
 }
 
 impl WorkspaceCleanupArgs {
@@ -156,11 +409,80 @@ impl WorkspaceCleanupArgs {
                     .context("Failed to auto-detect provider for cleanup")?
             };
 
-        provider
-            .cleanup(&self.cleanup_token)
-            .with_context(|| format!("Cleanup failed for token {}", self.cleanup_token))?;
+        if self.cleanup_token.starts_with("zfs:") {
+            let db = crate::agent::branch::open_branch_intent_db().await?;
+            let store = ResourceIntentStore::new(db.pool());
+            ah_fs_snapshots::ZfsProvider::new()
+                .cleanup_workspace_after_intent(&store, &self.cleanup_token)
+                .await
+                .with_context(|| format!("Cleanup failed for token {}", self.cleanup_token))?;
+        } else {
+            provider
+                .cleanup(&self.cleanup_token)
+                .with_context(|| format!("Cleanup failed for token {}", self.cleanup_token))?;
+        }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+async fn resolve_zfs_cleanup_intent(
+    store: &ResourceIntentStore,
+    cleanup_token: &str,
+) -> anyhow::Result<ResourceIntent> {
+    let targets =
+        ah_fs_snapshots::zfs_cleanup_targets(cleanup_token).map_err(anyhow::Error::from)?;
+    let planned_clone = targets
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("ZFS cleanup token has no clone target"))?;
+    let (_, branch_id) = planned_clone
+        .rsplit_once(ah_fs_snapshots::resource_provider::zfs_identity::ZFS_BRANCH_MARKER)
+        .ok_or_else(|| {
+            anyhow::anyhow!("ZFS cleanup target does not contain a durable branch identity")
+        })?;
+    let token = format!("zfs-workspace:{branch_id}");
+    let intent = store.get_by_token(&token).await?.ok_or_else(|| {
+        anyhow::anyhow!("refusing ZFS cleanup without a matching resource intent")
+    })?;
+    authorized_zfs_cleanup_intent(std::slice::from_ref(&intent), cleanup_token)?;
+    Ok(intent)
+}
+
+/// Reconstruct the only cleanup closure authorized by a durable ZFS intent.
+///
+/// The caller-provided transport token is never deletion authority by itself:
+/// a closure intent must include its exact private origin, while a clone of a
+/// retained starting-point snapshot must include only the clone. Deriving the
+/// token from the immutable R1 plan prevents a truncated token from marking an
+/// intent terminal while leaving its origin snapshot behind.
+pub(crate) fn durable_zfs_cleanup_token(intent: &ResourceIntent) -> anyhow::Result<String> {
+    ah_fs_snapshots::zfs_workspace_cleanup_token_from_intent(intent)
+}
+
+#[cfg(test)]
+fn authorized_zfs_cleanup_intent<'a>(
+    intents: &'a [ResourceIntent],
+    cleanup_token: &str,
+) -> anyhow::Result<&'a ResourceIntent> {
+    let targets =
+        ah_fs_snapshots::zfs_cleanup_targets(cleanup_token).map_err(anyhow::Error::from)?;
+    let planned_clone = targets
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("ZFS cleanup token has no clone target"))?;
+    let matches: Vec<_> = intents
+        .iter()
+        .filter(|intent| {
+            intent.planned_name == *planned_clone
+                && durable_zfs_cleanup_token(intent).is_ok_and(|expected| expected == cleanup_token)
+                && (intent.resource_identity.is_none()
+                    || intent.resource_identity.as_deref() == Some(planned_clone.as_str()))
+        })
+        .collect();
+    match matches.as_slice() {
+        [intent] => Ok(intent),
+        [] => anyhow::bail!("refusing ZFS cleanup without a matching active resource intent"),
+        _ => anyhow::bail!("refusing ambiguous ZFS cleanup authorization"),
     }
 }
 
@@ -220,6 +542,35 @@ impl WorkspacePrepareArgs {
     /// `task_branch`) are produced identically to the removed command, keeping
     /// the contract byte-compatible.
     pub async fn prepare(self) -> anyhow::Result<WorkspacePrepareOutput> {
+        Ok(self.prepare_inner(None).await?.output)
+    }
+
+    /// Production branch preparation with M19 ZFS write-ahead. Every ZFS
+    /// allocation commits the ownership root and exact plan before invoking a
+    /// snapshot or clone command. Non-ZFS providers retain their existing path.
+    pub async fn prepare_with_zfs_intent(
+        self,
+        branch_id: &str,
+        store: &ResourceIntentStore,
+    ) -> anyhow::Result<WorkspacePrepareResult> {
+        self.prepare_inner(Some((branch_id, store, false))).await
+    }
+
+    /// Prepare a user-owned durable branch. Unlike a session workspace, this
+    /// lifecycle is not tied to an invoking process and may only be removed by
+    /// an explicit branch cleanup request.
+    pub async fn prepare_with_persistent_zfs_intent(
+        self,
+        branch_id: &str,
+        store: &ResourceIntentStore,
+    ) -> anyhow::Result<WorkspacePrepareResult> {
+        self.prepare_inner(Some((branch_id, store, true))).await
+    }
+
+    async fn prepare_inner(
+        self,
+        zfs_ledger: Option<(&str, &ResourceIntentStore, bool)>,
+    ) -> anyhow::Result<WorkspacePrepareResult> {
         tracing::info!(
             "Starting workspace preparation (mode: {:?}, provider: {:?})",
             self.working_copy,
@@ -266,13 +617,16 @@ impl WorkspacePrepareArgs {
                 None
             };
 
-            return Ok(WorkspacePrepareOutput {
-                exec_path: cwd.clone(),
-                working_copy: "in_place".to_string(),
-                provider: "none".to_string(),
-                cleanup_token: None,
-                task_branch,
-                branch_id: None,
+            return Ok(WorkspacePrepareResult {
+                zfs_intent: None,
+                output: WorkspacePrepareOutput {
+                    exec_path: cwd.clone(),
+                    working_copy: "in_place".to_string(),
+                    provider: "none".to_string(),
+                    cleanup_token: None,
+                    task_branch,
+                    branch_id: None,
+                },
             });
         }
 
@@ -308,54 +662,82 @@ impl WorkspacePrepareArgs {
                     }
                 }
 
-                let workspace =
-                    provider.branch_from_snapshot(&snapshot, branch_mode).map_err(|e| {
-                        anyhow::anyhow!("Failed to restore starting point '{}': {}", record.id, e)
+                let (workspace, pending_zfs_intent) = if matches!(
+                    snapshot.provider,
+                    ah_fs_snapshots::SnapshotProviderKind::Zfs
+                ) {
+                    let (branch_id, store, persistent) = zfs_ledger.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "production ZFS restore requires a durable branch intent; use `ah branch create`"
+                        )
                     })?;
-
-                let task_branch = if let Some(ref task_id) = self.task_id {
-                    tracing::info!(
-                        task_id = %task_id,
-                        workspace_path = %workspace.exec_path.display(),
-                        base_branch = ?self.base_branch,
-                        "Creating task branch in restored starting-point workspace"
-                    );
-                    if !matches!(
-                        workspace.provider,
-                        ah_fs_snapshots::SnapshotProviderKind::Git
-                    ) {
-                        normalize_cloned_linked_worktree_gitdir(&workspace.exec_path)?;
-                    }
-                    match ensure_task_branch(
-                        &workspace.exec_path,
-                        task_id,
-                        self.base_branch.as_deref(),
-                    ) {
-                        Ok(()) => Some(task_id.clone()),
-                        Err(e) => {
-                            tracing::error!(
-                                error = %e,
-                                task_id = %task_id,
-                                "Failed to create task branch"
-                            );
-                            return Err(e);
-                        }
-                    }
+                    let zfs = ah_fs_snapshots::ZfsProvider::new();
+                    let token = format!("zfs-workspace:{branch_id}");
+                    let owner = zfs_deployment_id();
+                    let plan = zfs
+                        .plan_branch_from_snapshot(&snapshot, branch_id, &token, &owner)
+                        .context("Failed to plan restored ZFS workspace")?;
+                    let resource_kind = if persistent {
+                        format!("persistent-{}", plan.resource_kind())
+                    } else {
+                        plan.resource_kind().to_string()
+                    };
+                    let (workspace, intent) = zfs
+                        .allocate_plan_after_intent_with_kind(
+                            store,
+                            &plan,
+                            branch_mode,
+                            &resource_kind,
+                        )
+                        .await
+                        .with_context(|| {
+                            format!("Failed to restore starting point '{}'", record.id)
+                        })?;
+                    (workspace, Some(intent))
                 } else {
-                    None
+                    let workspace =
+                        provider.branch_from_snapshot(&snapshot, branch_mode).map_err(|e| {
+                            anyhow::anyhow!(
+                                "Failed to restore starting point '{}': {}",
+                                record.id,
+                                e
+                            )
+                        })?;
+                    (workspace, None)
                 };
 
-                provider
-                    .release_cleanup_ownership(&workspace.cleanup_token)
-                    .context("Failed to transfer restored workspace cleanup ownership")?;
+                let task_branch = match prepare_task_branch_in_workspace(
+                    &workspace,
+                    self.task_id.as_deref(),
+                    self.base_branch.as_deref(),
+                ) {
+                    Ok(task_branch) => task_branch,
+                    Err(error) => {
+                        return Err(rollback_failed_zfs_prepare(
+                            zfs_ledger,
+                            pending_zfs_intent.as_ref(),
+                            &workspace,
+                            error,
+                        )
+                        .await);
+                    }
+                };
 
-                return Ok(WorkspacePrepareOutput {
-                    exec_path: workspace.exec_path.clone(),
-                    working_copy: branch_mode.as_str().to_string(),
-                    provider: format!("{:?}", workspace.provider).to_lowercase(),
-                    cleanup_token: Some(workspace.cleanup_token.clone()),
-                    task_branch,
-                    branch_id: None,
+                if pending_zfs_intent.is_none() {
+                    provider
+                        .release_cleanup_ownership(&workspace.cleanup_token)
+                        .context("Failed to transfer restored workspace cleanup ownership")?;
+                }
+                return Ok(WorkspacePrepareResult {
+                    zfs_intent: pending_zfs_intent,
+                    output: WorkspacePrepareOutput {
+                        exec_path: workspace.exec_path.clone(),
+                        working_copy: branch_mode.as_str().to_string(),
+                        provider: format!("{:?}", workspace.provider).to_lowercase(),
+                        cleanup_token: Some(workspace.cleanup_token.clone()),
+                        task_branch,
+                        branch_id: None,
+                    },
                 });
             }
         }
@@ -553,59 +935,79 @@ impl WorkspacePrepareArgs {
             "Preparing writable workspace with working copy mode: {:?}",
             self.working_copy
         );
-        let workspace = match provider.prepare_writable_workspace(&repo_path, self.working_copy) {
-            Ok(workspace) => {
-                tracing::info!(
-                    "Successfully prepared isolated workspace at: {} (mode: {:?}, provider: {:?})",
-                    workspace.exec_path.display(),
-                    workspace.working_copy,
-                    workspace.provider
-                );
-                workspace
-            }
-            Err(e) => {
-                tracing::error!("Failed to prepare isolated workspace: {}", e);
-                return Err(workspace_prepare_provider_error(
-                    &effective_fs_snapshots,
+        let (workspace, pending_zfs_intent) = if effective_fs_snapshots == FsSnapshotsType::Zfs {
+            let (branch_id, store, persistent) = zfs_ledger.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "production ZFS workspace preparation requires a durable branch intent; use `ah branch create`"
+                )
+            })?;
+            let zfs = ah_fs_snapshots::ZfsProvider::new();
+            let token = format!("zfs-workspace:{branch_id}");
+            let owner = zfs_deployment_id();
+            let plan = zfs
+                .plan_writable_workspace(&repo_path, branch_id, &token, &owner)
+                .context("Failed to plan ZFS workspace")?;
+            let resource_kind = if persistent {
+                format!("persistent-{}", plan.resource_kind())
+            } else {
+                plan.resource_kind().to_string()
+            };
+            let (workspace, intent) = zfs
+                .allocate_plan_after_intent_with_kind(
+                    store,
+                    &plan,
                     self.working_copy,
-                    &e,
-                ));
-            }
+                    &resource_kind,
+                )
+                .await
+                .map_err(|error| {
+                    workspace_prepare_provider_error(
+                        &effective_fs_snapshots,
+                        self.working_copy,
+                        &ah_fs_snapshots::Error::provider(error.to_string()),
+                    )
+                })?;
+            (workspace, Some(intent))
+        } else {
+            let workspace = match provider.prepare_writable_workspace(&repo_path, self.working_copy)
+            {
+                Ok(workspace) => {
+                    tracing::info!(
+                        "Successfully prepared isolated workspace at: {} (mode: {:?}, provider: {:?})",
+                        workspace.exec_path.display(),
+                        workspace.working_copy,
+                        workspace.provider
+                    );
+                    workspace
+                }
+                Err(e) => {
+                    tracing::error!("Failed to prepare isolated workspace: {}", e);
+                    return Err(workspace_prepare_provider_error(
+                        &effective_fs_snapshots,
+                        self.working_copy,
+                        &e,
+                    ));
+                }
+            };
+            (workspace, None)
         };
 
         // Create task branch if task_id is provided
-        let task_branch = if let Some(ref task_id) = self.task_id {
-            tracing::info!(
-                task_id = %task_id,
-                workspace_path = %workspace.exec_path.display(),
-                base_branch = ?self.base_branch,
-                "Creating task branch in prepared workspace"
-            );
-            if !matches!(
-                workspace.provider,
-                ah_fs_snapshots::SnapshotProviderKind::Git
-            ) {
-                normalize_cloned_linked_worktree_gitdir(&workspace.exec_path)?;
+        let task_branch = match prepare_task_branch_in_workspace(
+            &workspace,
+            self.task_id.as_deref(),
+            self.base_branch.as_deref(),
+        ) {
+            Ok(task_branch) => task_branch,
+            Err(error) => {
+                return Err(rollback_failed_zfs_prepare(
+                    zfs_ledger,
+                    pending_zfs_intent.as_ref(),
+                    &workspace,
+                    error,
+                )
+                .await);
             }
-            match ensure_task_branch(&workspace.exec_path, task_id, self.base_branch.as_deref()) {
-                Ok(()) => {
-                    tracing::info!(
-                        task_id = %task_id,
-                        "Successfully created/checked out task branch"
-                    );
-                    Some(task_id.clone())
-                }
-                Err(e) => {
-                    tracing::error!(
-                        error = %e,
-                        task_id = %task_id,
-                        "Failed to create task branch"
-                    );
-                    return Err(e);
-                }
-            }
-        } else {
-            None
         };
 
         // `WorkspacePrepareArgs::prepare` is the script-first handoff used by
@@ -614,19 +1016,117 @@ impl WorkspacePrepareArgs {
         // process. Explicitly transfer cleanup ownership to the returned token
         // after every fallible setup step has succeeded. Providers without a
         // drop-time cleanup safety net implement this as a no-op.
-        provider
-            .release_cleanup_ownership(&workspace.cleanup_token)
-            .context("Failed to transfer prepared workspace cleanup ownership")?;
-
-        Ok(WorkspacePrepareOutput {
-            exec_path: workspace.exec_path.clone(),
-            working_copy: workspace.working_copy.as_str().to_string(),
-            provider: format!("{:?}", workspace.provider).to_lowercase(),
-            cleanup_token: Some(workspace.cleanup_token.clone()),
-            task_branch,
-            branch_id: None,
+        if pending_zfs_intent.is_none() {
+            provider
+                .release_cleanup_ownership(&workspace.cleanup_token)
+                .context("Failed to transfer prepared workspace cleanup ownership")?;
+        }
+        Ok(WorkspacePrepareResult {
+            zfs_intent: pending_zfs_intent,
+            output: WorkspacePrepareOutput {
+                exec_path: workspace.exec_path.clone(),
+                working_copy: workspace.working_copy.as_str().to_string(),
+                provider: format!("{:?}", workspace.provider).to_lowercase(),
+                cleanup_token: Some(workspace.cleanup_token.clone()),
+                task_branch,
+                branch_id: None,
+            },
         })
     }
+}
+
+fn prepare_task_branch_in_workspace(
+    workspace: &ah_fs_snapshots::PreparedWorkspace,
+    task_id: Option<&str>,
+    base_branch: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    let Some(task_id) = task_id else {
+        return Ok(None);
+    };
+    tracing::info!(
+        task_id,
+        workspace_path = %workspace.exec_path.display(),
+        base_branch,
+        "Creating task branch in prepared workspace"
+    );
+    if !matches!(
+        workspace.provider,
+        ah_fs_snapshots::SnapshotProviderKind::Git
+    ) {
+        normalize_cloned_linked_worktree_gitdir(&workspace.exec_path)?;
+    }
+    ensure_task_branch(&workspace.exec_path, task_id, base_branch)?;
+    Ok(Some(task_id.to_string()))
+}
+
+async fn rollback_failed_zfs_prepare(
+    zfs_ledger: Option<(&str, &ResourceIntentStore, bool)>,
+    intent: Option<&ResourceIntent>,
+    workspace: &ah_fs_snapshots::PreparedWorkspace,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    let (Some((_branch_id, store, _persistent)), Some(intent)) = (zfs_ledger, intent) else {
+        return error;
+    };
+    let cleanup_token = workspace.cleanup_token.clone();
+    let branch_id = intent.branch_id.clone();
+    let lease_id = intent.idempotency_token.clone();
+    let confirm_branch_id = branch_id.clone();
+    let confirm_lease_id = lease_id.clone();
+    let delete_token = cleanup_token.clone();
+    let confirm_token = cleanup_token;
+    let cleanup = ah_fs_snapshots::run_zfs_cleanup_state_machine(
+        store,
+        intent,
+        || async move {
+            tokio::task::spawn_blocking(move || {
+                ah_fs_snapshots::ZfsProvider::new()
+                    .cleanup_workspace_exact(&delete_token, &branch_id, &lease_id)
+                    .map_err(anyhow::Error::from)
+            })
+            .await
+            .map_err(|worker_error| anyhow::anyhow!("ZFS rollback worker failed: {worker_error}"))?
+        },
+        || async move {
+            tokio::task::spawn_blocking(move || {
+                ah_fs_snapshots::ZfsProvider::new()
+                    .confirm_workspace_absent_exact(
+                        &confirm_token,
+                        &confirm_branch_id,
+                        &confirm_lease_id,
+                    )
+                    .map_err(anyhow::Error::from)
+            })
+            .await
+            .map_err(|worker_error| {
+                anyhow::anyhow!("ZFS rollback confirmation worker failed: {worker_error}")
+            })?
+        },
+    )
+    .await;
+    match cleanup {
+        Ok(()) => error.context("post-allocation workspace setup failed; ZFS workspace cleaned up"),
+        Err(cleanup_error) => error.context(format!(
+            "post-allocation workspace setup failed and ZFS cleanup remains retryable: {cleanup_error}"
+        )),
+    }
+}
+
+fn zfs_deployment_id() -> String {
+    std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".to_string())
+}
+
+#[cfg(test)]
+pub(crate) async fn production_zfs_allocate_after_intent<T, F, Fut>(
+    store: &ResourceIntentStore,
+    plan: &ResourceIntentPlan,
+    allocate: F,
+) -> anyhow::Result<(T, ResourceIntent)>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<(T, String)>>,
+{
+    ah_fs_snapshots::allocate_zfs_after_intent(store, plan, allocate).await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1711,7 +2211,8 @@ mod tests {
     }
 
     fn create_test_log(test_name: &str) -> PathBuf {
-        let log_dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-cli-workspace");
+        let log_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-logs/ah-cli-workspace");
         fs::create_dir_all(&log_dir).expect("create workspace test log directory");
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1723,6 +2224,160 @@ mod tests {
         ));
         fs::write(&path, format!("test={test_name}\n")).expect("write workspace test log");
         path
+    }
+
+    fn append_test_log(path: &Path, line: impl AsRef<str>) {
+        use std::io::Write as _;
+
+        let mut log =
+            fs::OpenOptions::new().append(true).open(path).expect("open workspace test log");
+        writeln!(log, "{}", line.as_ref()).expect("append workspace test log");
+    }
+
+    struct FailureLog<'a>(&'a Path);
+
+    impl Drop for FailureLog<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write as _;
+
+                let size = fs::metadata(self.0).map(|meta| meta.len()).unwrap_or(0);
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(stderr, "test log: {} ({size} bytes)", self.0.display());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn production_zfs_cleanup_confirms_absence_before_terminal() {
+        use ah_local_db::{PoolConfig, ResourceIntentState};
+
+        let log = create_test_log("production-zfs-cleanup-confirms-absence-before-terminal");
+        let _failure_log = FailureLog(&log);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(
+            &format!("sqlite:{}", temp.path().join("cleanup.sqlite").display()),
+            &PoolConfig::default(),
+        )
+        .await
+        .expect("open ledger");
+        let store = ResourceIntentStore::new(db.pool());
+        store.ensure_branch("cleanup-owner").await.expect("branch");
+        let intent = store
+            .commit_intent(&ResourceIntentPlan {
+                branch_id: "cleanup-owner".to_string(),
+                provider: LedgerProvider::Zfs,
+                resource_kind: "workspace-closure".to_string(),
+                planned_name: "tank/work-ah_branch_cleanup-owner".to_string(),
+                idempotency_token: "zfs-workspace:cleanup-owner".to_string(),
+            })
+            .await
+            .expect("intent");
+        let intent = store
+            .record_identity(&intent.id, "tank/work-ah_branch_cleanup-owner")
+            .await
+            .expect("running identity");
+
+        let exact_token = durable_zfs_cleanup_token(&intent).expect("derive exact closure token");
+        assert_eq!(
+            authorized_zfs_cleanup_intent(std::slice::from_ref(&intent), &exact_token)
+                .expect("exact durable closure must authorize")
+                .id,
+            intent.id,
+            "log={}",
+            log.display()
+        );
+        let truncated = format!("zfs:branch:{}", intent.planned_name);
+        assert!(
+            authorized_zfs_cleanup_intent(std::slice::from_ref(&intent), &truncated).is_err(),
+            "clone-only token must not authorize terminal cleanup of a closure; log={}",
+            log.display()
+        );
+        append_test_log(
+            &log,
+            format!("exact_token={exact_token} truncated_token=rejected"),
+        );
+        let mut transport_identity = intent.clone();
+        transport_identity.resource_identity = Some(exact_token.clone());
+        assert!(
+            authorized_zfs_cleanup_intent(std::slice::from_ref(&transport_identity), &exact_token)
+                .is_err(),
+            "a transport token must never substitute for exact R2 identity; log={}",
+            log.display()
+        );
+        append_test_log(&log, "transport_token_as_r2_identity=rejected");
+
+        let partial = ah_fs_snapshots::run_zfs_cleanup_state_machine(
+            &store,
+            &intent,
+            || async { anyhow::bail!("injected clone deletion failure") },
+            || async { panic!("absence must not be observed after deletion failure") },
+        )
+        .await;
+        assert!(
+            partial.is_err(),
+            "partial cleanup must fail; log={}",
+            log.display()
+        );
+        assert_eq!(
+            store.get(&intent.id).await.expect("read intent").expect("intent").state,
+            ResourceIntentState::Terminating,
+            "partial cleanup must remain retryable; log={}",
+            log.display()
+        );
+        append_test_log(&log, "delete_failure state=Terminating observation=not-run");
+
+        let unconfirmed = ah_fs_snapshots::run_zfs_cleanup_state_machine(
+            &store,
+            &intent,
+            || async { Ok(()) },
+            || async { Ok(false) },
+        )
+        .await;
+        assert!(
+            unconfirmed.is_err(),
+            "failed observation must fail; log={}",
+            log.display()
+        );
+        assert_eq!(
+            store.get(&intent.id).await.expect("read intent").expect("intent").state,
+            ResourceIntentState::Terminating,
+            "unconfirmed absence must remain nonterminal; log={}",
+            log.display()
+        );
+        append_test_log(&log, "delete_success state=Terminating absence=false");
+
+        ah_fs_snapshots::run_zfs_cleanup_state_machine(
+            &store,
+            &intent,
+            || async { Ok(()) },
+            || async { Ok(true) },
+        )
+        .await
+        .expect("confirmed cleanup");
+        assert_eq!(
+            store.get(&intent.id).await.expect("read intent").expect("intent").state,
+            ResourceIntentState::Terminated,
+            "only exact confirmed absence may terminate; log={}",
+            log.display()
+        );
+        append_test_log(&log, "delete_success state=Terminated absence=true");
+
+        let replay = resolve_zfs_cleanup_intent(&store, &exact_token)
+            .await
+            .expect("terminal intent remains resolvable by its exact identity");
+        ah_fs_snapshots::run_zfs_cleanup_state_machine(
+            &store,
+            &replay,
+            || async { panic!("terminal replay must not reissue deletion") },
+            || async { Ok(true) },
+        )
+        .await
+        .expect("confirmed terminal replay is idempotent");
+        append_test_log(
+            &log,
+            "terminal_replay delete=not-run absence=true state=Terminated",
+        );
     }
 
     #[test]

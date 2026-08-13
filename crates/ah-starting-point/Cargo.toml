@@ -11,14 +11,18 @@ authors.workspace = true
 repository.workspace = true
 
 [features]
+default = ["zfs"]
 test-support = ["dep:agentfs-core", "dep:tempfile"]
+zfs = ["dep:ah-fs-snapshots", "ah-fs-snapshots/zfs"]
 
 [dependencies]
 agentfs-core = { workspace = true, optional = true }
 ah-cloud-vm = { workspace = true }
 ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }
+ah-fs-snapshots = { workspace = true, optional = true }
 ah-fs-snapshots-traits = { workspace = true }
+ah-local-db = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
@@ -31,7 +35,6 @@ tracing = { workspace = true }
 wait-timeout = { workspace = true }
 
 [dev-dependencies]
-ah-local-db = { workspace = true }
 ci-skip-tracker = { workspace = true }
 serial_test = { workspace = true }
 sqlx = { version = "0.8", default-features = false, features = [

@@ -113,7 +113,8 @@ async fn provision_workspace(
 
     // Build the branch-create command (M17: supersedes `agent workspace prepare`)
     let mut cmd = tokio::process::Command::new(&ah_path);
-    cmd.arg("branch")
+    cmd.env("AH_BRANCH_EPHEMERAL_OWNER", "1")
+        .arg("branch")
         .arg("create")
         .arg("--json")
         .arg("--working-copy")

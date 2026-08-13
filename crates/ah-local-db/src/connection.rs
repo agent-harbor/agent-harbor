@@ -1783,9 +1783,39 @@ impl Database {
         Ok(Self::default_base_dir()?.join("state.db"))
     }
 
+    /// Get the unified daemon/server database path.
+    ///
+    /// Resource lifecycles that are reconciled by the daemon must use this
+    /// database rather than [`Self::default_path`]. Otherwise a CLI process can
+    /// durably record an allocation in `state.db` while the daemon scans
+    /// `daemon.sqlite`, making the write-ahead record invisible to recovery.
+    pub fn default_daemon_path() -> crate::Result<PathBuf> {
+        if let Ok(path) = std::env::var("AH_DAEMON_DB_PATH") {
+            return Ok(PathBuf::from(path));
+        }
+        if let Ok(ah_home) = std::env::var("AH_HOME") {
+            return Ok(PathBuf::from(ah_home).join("daemon.sqlite"));
+        }
+
+        let base = daemon_data_dir();
+        let app_dir = base.join("agent-harbor");
+        let app_dir = match ah_domain_types::get_worktree_suffix() {
+            Some(suffix) => app_dir.join(suffix),
+            None => app_dir,
+        };
+        Ok(app_dir.join("daemon.sqlite"))
+    }
+
     /// Open the database at the default path with default pool configuration.
     pub async fn open_default() -> crate::Result<Self> {
         let path = Self::default_path()?;
+        let url = format!("sqlite:{}", path.display());
+        Self::open(&url, &PoolConfig::default()).await
+    }
+
+    /// Open the unified daemon/server database with default pool settings.
+    pub async fn open_daemon_default() -> crate::Result<Self> {
+        let path = Self::default_daemon_path()?;
         let url = format!("sqlite:{}", path.display());
         Self::open(&url, &PoolConfig::default()).await
     }
@@ -2466,6 +2496,38 @@ impl Database {
             backend: self.backend,
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+fn daemon_data_dir() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+#[cfg(target_os = "macos")]
+fn daemon_data_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Library")
+        .join("Application Support")
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn daemon_data_dir() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .map(|home| home.join(".local").join("share"))
+        })
+        .unwrap_or_else(|| PathBuf::from(".").join(".local").join("share"))
 }
 
 /// Result of a database health check.

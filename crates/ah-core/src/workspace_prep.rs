@@ -181,6 +181,7 @@ pub async fn prepare_workspace_local(
 
     let output = tokio::process::Command::new(&ah_path)
         .args(&args)
+        .env("AH_BRANCH_EPHEMERAL_OWNER", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()

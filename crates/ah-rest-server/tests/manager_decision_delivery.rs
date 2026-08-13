@@ -44,12 +44,17 @@ use ah_rest_server::{
     session_delivery::deliver_manager_decision,
 };
 
+#[path = "common/failure_log.rs"]
+mod failure_log;
+use failure_log::FailureLog;
+
 /// A `TaskController` double that records injected (live-push) messages and
 /// succeeds on resume. The mocked boundary here is the *runtime backend*, not
 /// the Manager's decision-making.
 #[derive(Default)]
 struct RecordingController {
     injected: tokio::sync::Mutex<Vec<(String, String)>>,
+    resumed: tokio::sync::Mutex<Vec<String>>,
 }
 
 #[async_trait::async_trait]
@@ -57,7 +62,8 @@ impl TaskController for RecordingController {
     async fn stop_task(&self, _session_id: &str) -> anyhow::Result<()> {
         Ok(())
     }
-    async fn resume_task(&self, _session_id: &str) -> anyhow::Result<()> {
+    async fn resume_task(&self, session_id: &str) -> anyhow::Result<()> {
+        self.resumed.lock().await.push(session_id.to_string());
         Ok(())
     }
     async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
@@ -221,9 +227,10 @@ async fn decide_answer(
 /// feedback request to `Answered` and records `SessionResumed{deliverer=Manager}`.
 #[tokio::test]
 async fn test_manager_answer_marks_feedback_answered() {
+    let mut log = FailureLog::new("manager-decision-delivery", "answer-marks-feedback");
     let (_dir, db) = open_db().await;
     let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
-    let controller: Arc<dyn TaskController> = Arc::new(RecordingController::default());
+    let controller = Arc::new(RecordingController::default());
 
     let session_id = seed_session(&db, &store).await;
     let fid = create_pending_feedback(&db, &session_id, &session_id, "Which database?").await;
@@ -233,6 +240,11 @@ async fn test_manager_answer_marks_feedback_answered() {
 
     let dp = DecisionPoint::parked(fid.to_string(), "Which database?", vec![]);
     let outcome = decide_answer(&dp, "Use SQLite.").await;
+    log.record(format_args!(
+        "chosen_action={:?} may_act={}",
+        outcome.chosen.kind(),
+        outcome.may_act()
+    ));
     assert_eq!(
         outcome.chosen.kind(),
         ManagerActionKind::AnswerBlockingQuestion
@@ -251,6 +263,11 @@ async fn test_manager_answer_marks_feedback_answered() {
     )
     .await
     .expect("deliver manager decision");
+    log.record(format_args!(
+        "resumed_dormant={} answered_request_id={:?}",
+        delivered.resumed_dormant(),
+        delivered.answered_request_id
+    ));
 
     // The delivery resumed the dormant session (a prevented halt).
     assert!(delivered.resumed_dormant(), "dormant delivery resumes");
@@ -260,14 +277,19 @@ async fn test_manager_answer_marks_feedback_answered() {
     );
 
     // (1) The originating feedback request reached Answered.
+    let persisted_feedback_status = feedback_status(&db, fid).await;
+    log.record(format_args!(
+        "feedback_status={persisted_feedback_status:?}"
+    ));
     assert_eq!(
-        feedback_status(&db, fid).await,
+        persisted_feedback_status,
         FeedbackStatus::Answered,
         "the blocking question is resolved"
     );
 
     // (2) A SessionResumed event with deliverer = Manager was recorded.
     let events = store.get_session_events(&session_id).await.unwrap();
+    log.record(format_args!("events={events:?}"));
     let deliverer = events
         .iter()
         .find_map(|e| match e {
@@ -276,6 +298,9 @@ async fn test_manager_answer_marks_feedback_answered() {
         })
         .expect("a SessionResumed event was recorded");
     assert_eq!(deliverer, SessionDeliverer::Manager);
+    let resumed = controller.resumed.lock().await.clone();
+    log.record(format_args!("controller_resumed={resumed:?}"));
+    assert_eq!(resumed, vec![session_id]);
 }
 
 /// A Manager decision is *pushed* to a Live session (no resume, no feedback
