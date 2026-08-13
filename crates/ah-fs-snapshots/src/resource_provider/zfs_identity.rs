@@ -1058,6 +1058,11 @@ impl ResourceProvider for ZfsResourceProvider {
         }
         let clone = clone.expect("checked above");
         let snapshot = snapshot.expect("checked above");
+        let snapshot_is_direct_child = snapshot
+            .identity
+            .strip_prefix(&clone.identity)
+            .and_then(|suffix| suffix.strip_prefix('@'))
+            .is_some_and(|component| !component.is_empty() && !component.contains('@'));
         let expected = |resource: &DiscoveredResource| -> Result<LocalZfsIdentity> {
             let lease_expires_epoch = resource
                 .lease_expires_at
@@ -1127,11 +1132,17 @@ impl ResourceProvider for ZfsResourceProvider {
                 let snapshot_creation = expected_creation(snapshot)?;
                 if self.local_creation_epoch(&clone.identity)? != Some(clone_creation)
                     || self.local_creation_epoch(&snapshot.identity)? != Some(snapshot_creation)
-                    || self.local_origin(&clone.identity)?.as_deref()
+                {
+                    return Err(Error::snapshot_cleanup(
+                        "refusing to destroy ZFS closure after creation mismatch",
+                    ));
+                }
+                if !snapshot_is_direct_child
+                    && self.local_origin(&clone.identity)?.as_deref()
                         != Some(snapshot.identity.as_str())
                 {
                     return Err(Error::snapshot_cleanup(
-                        "refusing to destroy ZFS closure after creation or origin mismatch",
+                        "refusing to destroy ZFS closure after origin mismatch",
                     ));
                 }
             }
@@ -1142,12 +1153,21 @@ impl ResourceProvider for ZfsResourceProvider {
             }
         }
 
-        let clone_outcome = self.destroy(clone).await?;
-        let snapshot_outcome = self.destroy(snapshot).await?;
-        Ok(vec![
-            (clone.identity.clone(), clone_outcome),
-            (snapshot.identity.clone(), snapshot_outcome),
-        ])
+        if snapshot_is_direct_child {
+            let snapshot_outcome = self.destroy(snapshot).await?;
+            let dataset_outcome = self.destroy(clone).await?;
+            Ok(vec![
+                (snapshot.identity.clone(), snapshot_outcome),
+                (clone.identity.clone(), dataset_outcome),
+            ])
+        } else {
+            let clone_outcome = self.destroy(clone).await?;
+            let snapshot_outcome = self.destroy(snapshot).await?;
+            Ok(vec![
+                (clone.identity.clone(), clone_outcome),
+                (snapshot.identity.clone(), snapshot_outcome),
+            ])
+        }
     }
 
     async fn renew_lease(
@@ -1204,6 +1224,37 @@ impl ResourceProvider for ZfsResourceProvider {
     }
 
     async fn durable_data_present(&self, target: &ReestablishTarget) -> Result<bool> {
+        if matches!(
+            target.resource_kind.as_str(),
+            ah_local_db::ZFS_STARTING_POINT_CANDIDATE_KIND
+                | ah_local_db::ZFS_STARTING_POINT_CLOSURE_KIND
+        ) {
+            let planned = ah_local_db::ZfsStartingPointClosureIdentity::from_resource_identity(
+                &target.planned_name,
+            )
+            .map_err(|error| {
+                Error::provider(format!(
+                    "invalid durable ZFS starting-point closure plan: {error}"
+                ))
+            })?;
+            if let Some(identity) = target.identity.as_deref() {
+                let published =
+                    ah_local_db::ZfsStartingPointClosureIdentity::from_resource_identity(identity)
+                        .map_err(|error| {
+                            Error::provider(format!(
+                                "invalid published ZFS starting-point closure identity: {error}"
+                            ))
+                        })?;
+                if published != planned {
+                    return Err(Error::provider(
+                        "published ZFS starting-point closure differs from its write-ahead plan",
+                    ));
+                }
+            }
+            return Ok(self.exact_resource_exists(&planned.snapshot)?
+                || self.exact_resource_exists(&planned.dataset)?);
+        }
+
         let mut candidates = Vec::new();
         if let Some(identity) = target.identity.as_deref().filter(|value| !value.trim().is_empty())
         {
@@ -1284,7 +1335,10 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock after UNIX_EPOCH")
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
+        let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-fs-snapshots-zfs-identity");
+        std::fs::create_dir_all(&directory).expect("create persistent ZFS identity log directory");
+        let path = directory.join(format!(
             "ah-test-zfs-identity-{name}-{}-{nanos}.log",
             std::process::id()
         ));
@@ -2229,6 +2283,121 @@ mod tests {
                 vec!["zfs", "destroy", snapshot_name],
             ],
             "valid teardown must be exact, clone-first, and non-recursive; log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_all_uses_exact_snapshot_then_dataset_for_starting_point_closure() {
+        let log = test_log("destroy-all-starting-point-exact-order");
+        let _failure_log = FailureLog(log.clone());
+        let dataset = "tank/work/ah_starting_point_branch-1";
+        let snapshot = "tank/work/ah_starting_point_branch-1@ah_snapshot_branch-1";
+        let mut fake = FakeZfs::new();
+        fake.get_stdout = local_identity_fixture("1700000200");
+        let runner = Arc::new(fake);
+        let provider = ZfsResourceProvider::with_runner("tank/work", runner.clone());
+
+        let outcomes = provider
+            .destroy_all(&[
+                closure_member("clone", dataset),
+                closure_member("snapshot", snapshot),
+            ])
+            .await
+            .expect("valid direct-snapshot starting-point closure deletion");
+        assert_eq!(
+            outcomes,
+            vec![
+                (snapshot.to_string(), DestroyOutcome::Destroyed),
+                (dataset.to_string(), DestroyOutcome::Destroyed),
+            ],
+            "log={}",
+            log.display()
+        );
+        let calls = runner.recorded();
+        let mutations: Vec<Vec<String>> = calls
+            .iter()
+            .filter(|call| matches!(call.get(1).map(String::as_str), Some("unmount" | "destroy")))
+            .cloned()
+            .collect();
+        assert_eq!(
+            mutations,
+            vec![
+                vec!["zfs", "destroy", snapshot],
+                vec!["zfs", "unmount", dataset],
+                vec!["zfs", "destroy", dataset],
+            ],
+            "starting-point teardown must be exact, child-first, and non-recursive; log={}",
+            log.display()
+        );
+        assert!(
+            !calls.iter().any(|call| call.iter().any(|arg| arg == "-r" || arg == "-R")),
+            "starting-point recovery must never issue recursive ZFS mutation; log={}",
+            log.display()
+        );
+        assert!(
+            !calls.iter().any(|call| call.contains(&"origin".to_string())),
+            "a direct child snapshot is not a clone origin; log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn starting_point_durable_probe_checks_typed_members_not_json_as_a_zfs_name() {
+        let log = test_log("starting-point-durable-probe-typed-members");
+        let _failure_log = FailureLog(log.clone());
+        let dataset = "tank/work/ah_starting_point_probe";
+        let snapshot = "tank/work/ah_starting_point_probe@ah_snapshot_probe";
+        let closure = ah_local_db::ZfsStartingPointClosureIdentity::new(dataset, snapshot)
+            .expect("valid starting-point closure")
+            .to_resource_identity()
+            .expect("canonical closure identity");
+        let mut fake = FakeZfs::new();
+        fake.existing_names = Some(HashSet::from([dataset.to_string()]));
+        let runner = Arc::new(fake);
+        let provider = ZfsResourceProvider::with_runner("tank/work", runner.clone());
+        let target = ReestablishTarget {
+            branch_id: "starting-point-probe".to_string(),
+            deployment_id: "ah-local".to_string(),
+            identity: None,
+            planned_name: closure.clone(),
+            resource_kind: ah_local_db::ZFS_STARTING_POINT_CANDIDATE_KIND.to_string(),
+        };
+
+        assert!(
+            provider
+                .durable_data_present(&target)
+                .await
+                .expect("probe canonical starting-point closure"),
+            "the surviving dataset must keep its candidate non-terminal; log={}",
+            log.display()
+        );
+        let probes: Vec<String> = runner
+            .recorded()
+            .into_iter()
+            .filter(|call| call.get(1).map(String::as_str) == Some("list"))
+            .filter_map(|call| call.last().cloned())
+            .collect();
+        assert_eq!(probes, vec![snapshot, dataset], "log={}", log.display());
+        assert!(
+            !probes.contains(&closure),
+            "canonical JSON authority must never be passed to zfs(8) as a resource name; log={}",
+            log.display()
+        );
+
+        let malformed = ReestablishTarget {
+            planned_name: "{\"dataset\":\"tank/work/foreign\"}".to_string(),
+            ..target
+        };
+        let before = runner.recorded().len();
+        provider
+            .durable_data_present(&malformed)
+            .await
+            .expect_err("malformed closure authority must fail closed");
+        assert_eq!(
+            runner.recorded().len(),
+            before,
+            "malformed authority must issue no ZFS command; log={}",
             log.display()
         );
     }

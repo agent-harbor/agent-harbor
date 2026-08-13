@@ -7909,6 +7909,22 @@ pub struct PublishZfsStartingPointClosure {
     pub closure: ZfsStartingPointClosureIdentity,
 }
 
+/// Exact authority returned after atomically claiming a published ZFS starting
+/// point and transitioning its closure intent to `terminating`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteZfsStartingPointClosureClaim {
+    /// Exact metadata tombstone token. It fences restore and finalization.
+    pub claim_token: String,
+    /// Exact tenant-owned closure intent.
+    pub intent_id: String,
+    /// Stable ownership root attached to both ZFS members.
+    pub branch_id: String,
+    /// Stable exact-delete lease token attached to both ZFS members.
+    pub idempotency_token: String,
+    /// Canonical child-before-parent closure identity.
+    pub closure: ZfsStartingPointClosureIdentity,
+}
+
 fn is_blank_or_padded(value: &str) -> bool {
     value.is_empty() || value.trim() != value
 }
@@ -7967,6 +7983,16 @@ impl StartingPointStore {
         } else {
             Ok(self.pool.begin().await?)
         }
+    }
+
+    /// Return a resource-intent store over this exact durable pool.
+    ///
+    /// Higher-level starting-point orchestration must use this accessor instead
+    /// of reopening the daemon database. Sharing the configured pool preserves
+    /// SQLite busy/WAL behavior and keeps one logical lifecycle on one database
+    /// ownership boundary.
+    pub fn resource_intent_store(&self) -> crate::ResourceIntentStore {
+        crate::ResourceIntentStore::new(&self.pool)
     }
 
     /// Record a successful Layer-3 project image build in the unified
@@ -8576,6 +8602,306 @@ impl StartingPointStore {
         })?;
         tx.commit().await?;
         Ok(record)
+    }
+
+    /// Atomically claim a published ZFS starting point and authorize teardown
+    /// of its exact closure.
+    ///
+    /// The metadata tombstone and the intent's `terminating` transition commit
+    /// together. A session that references the starting point fences the claim,
+    /// as does a foreign tenant, mismatched closure, or non-published intent.
+    /// Retrying after a restored metadata claim is allowed while the exact
+    /// intent remains `terminating`, or after a concurrent reconciler has
+    /// confirmed the substrate absent and moved it to `terminated`. Terminal
+    /// intent authority is never revived.
+    pub async fn claim_zfs_closure_for_delete(
+        &self,
+        id: &str,
+        closure: &ZfsStartingPointClosureIdentity,
+    ) -> crate::Result<Option<DeleteZfsStartingPointClosureClaim>> {
+        if is_blank_or_padded(id) {
+            return Err(crate::Error::generic(
+                "ZFS starting-point deletion requires a non-empty metadata id",
+            ));
+        }
+        let closure_identity = closure.to_resource_identity()?;
+        let mut tx = self.begin_operation().await?;
+
+        let metadata_sql = portable_conn(
+            tx.as_mut(),
+            r#"
+            SELECT storage_json
+            FROM starting_points
+            WHERE id = ? AND CAST(org_id AS TEXT) = ? AND status = 'active'
+            LIMIT 1
+            "#,
+        );
+        let Some(metadata) = sqlx::query(&metadata_sql)
+            .bind(id)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_optional(tx.as_mut())
+            .await?
+        else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let storage_json = metadata.try_get::<String, _>("storage_json")?;
+        let storage: ah_domain_types::starting_point::StorageBackend =
+            serde_json::from_str(&storage_json).map_err(|error| {
+                crate::Error::generic(format!(
+                    "published ZFS starting point has invalid storage metadata: {error}"
+                ))
+            })?;
+        let ah_domain_types::starting_point::StorageBackend::FsSnapshot {
+            snapshot_id,
+            provider_kind,
+            ..
+        } = storage;
+        if provider_kind != ah_domain_types::fs_snapshots::SnapshotProviderKind::Zfs
+            || snapshot_id != closure.snapshot
+        {
+            tx.rollback().await?;
+            return Err(crate::Error::generic(
+                "published ZFS starting-point metadata does not match the requested closure",
+            ));
+        }
+
+        let owner_org_predicate = if crate::db_time::conn_is_postgres(tx.as_mut()) {
+            "owner_org_id = CAST(? AS UUID)"
+        } else {
+            "owner_org_id = ?"
+        };
+        let intent_template = format!(
+            r#"
+            SELECT id, branch_id, idempotency_token
+            FROM resource_intents
+            WHERE {owner_org_predicate}
+              AND provider = 'zfs'
+              AND resource_kind = ?
+              AND planned_name = ?
+              AND resource_identity = ?
+              AND state IN ('running', 'terminating', 'terminated')
+            LIMIT 1
+            "#,
+        );
+        let intent_sql = portable_conn(tx.as_mut(), &intent_template);
+        let Some(intent) = sqlx::query(&intent_sql)
+            .bind(self.tenant.org_id().as_str())
+            .bind(ZFS_STARTING_POINT_CLOSURE_KIND)
+            .bind(&closure_identity)
+            .bind(&closure_identity)
+            .fetch_optional(tx.as_mut())
+            .await?
+        else {
+            tx.rollback().await?;
+            return Err(crate::Error::generic(
+                "refusing ZFS starting-point deletion without exact tenant-owned closure authority",
+            ));
+        };
+        let intent_id = intent.try_get::<String, _>("id")?;
+        let branch_id = intent.try_get::<String, _>("branch_id")?;
+        let idempotency_token = intent.try_get::<String, _>("idempotency_token")?;
+
+        let branch_lock_sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE resource_branches SET last_seen = last_seen WHERE id = ?",
+        );
+        if sqlx::query(&branch_lock_sql)
+            .bind(&branch_id)
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected()
+            != 1
+        {
+            tx.rollback().await?;
+            return Err(crate::Error::generic(format!(
+                "published ZFS starting-point closure owns missing branch '{branch_id}'"
+            )));
+        }
+
+        let claim_token = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.9fZ").to_string();
+        let claim_sql = portable_conn(
+            tx.as_mut(),
+            r#"
+            UPDATE starting_points
+            SET status = 'tombstone', tombstoned_at = ?, updated_at = ?
+            WHERE id = ?
+              AND CAST(org_id AS TEXT) = ?
+              AND status = 'active'
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM sessions
+                  WHERE CAST(sessions.org_id AS TEXT) = ?
+                    AND sessions.status IN (
+                        'queued', 'provisioning', 'running', 'pausing',
+                        'paused', 'resuming', 'stopping'
+                    )
+                    AND (
+                        sessions.base_snapshot_id = starting_points.id
+                        OR (
+                            starting_points.artifact_identity IS NOT NULL
+                            AND sessions.starting_point_artifact_identity =
+                                starting_points.artifact_identity
+                        )
+                    )
+              )
+            "#,
+        );
+        if sqlx::query(&claim_sql)
+            .bind(&claim_token)
+            .bind(&claim_token)
+            .bind(id)
+            .bind(self.tenant.org_id().as_str())
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected()
+            != 1
+        {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+
+        let terminate_template = format!(
+            r#"
+            UPDATE resource_intents
+            SET state = CASE
+                    WHEN state = 'terminated' THEN state
+                    ELSE 'terminating'
+                END,
+                last_seen = CASE
+                    WHEN state = 'terminated' THEN last_seen
+                    ELSE ?
+                END
+            WHERE id = ?
+              AND {owner_org_predicate}
+              AND branch_id = ?
+              AND idempotency_token = ?
+              AND provider = 'zfs'
+              AND resource_kind = ?
+              AND planned_name = ?
+              AND resource_identity = ?
+              AND state IN ('running', 'terminating', 'terminated')
+            "#,
+        );
+        let terminate_sql = portable_conn(tx.as_mut(), &terminate_template);
+        if sqlx::query(&terminate_sql)
+            .bind(&claim_token)
+            .bind(&intent_id)
+            .bind(self.tenant.org_id().as_str())
+            .bind(&branch_id)
+            .bind(&idempotency_token)
+            .bind(ZFS_STARTING_POINT_CLOSURE_KIND)
+            .bind(&closure_identity)
+            .bind(&closure_identity)
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected()
+            != 1
+        {
+            tx.rollback().await?;
+            return Err(crate::Error::generic(
+                "ZFS starting-point closure changed during atomic deletion claim",
+            ));
+        }
+
+        tx.commit().await?;
+        Ok(Some(DeleteZfsStartingPointClosureClaim {
+            claim_token,
+            intent_id,
+            branch_id,
+            idempotency_token,
+            closure: closure.clone(),
+        }))
+    }
+
+    /// Finalize an exact ZFS starting-point deletion after authoritative
+    /// confirmation that both closure members are absent.
+    pub async fn finalize_zfs_closure_delete(
+        &self,
+        id: &str,
+        claim: &DeleteZfsStartingPointClosureClaim,
+        confirmed_absent: bool,
+    ) -> crate::Result<()> {
+        if !confirmed_absent {
+            return Err(crate::Error::generic(
+                "refusing to finalize ZFS starting-point deletion without exact absence confirmation",
+            ));
+        }
+        let closure_identity = claim.closure.to_resource_identity()?;
+        let mut tx = self.begin_operation().await?;
+        let owner_org_predicate = if crate::db_time::conn_is_postgres(tx.as_mut()) {
+            "owner_org_id = CAST(? AS UUID)"
+        } else {
+            "owner_org_id = ?"
+        };
+        let now = crate::db_time::db_now_conn(&mut tx).await?;
+        let intent_template = format!(
+            r#"
+            UPDATE resource_intents
+            SET state = 'terminated',
+                last_seen = CASE
+                    WHEN state = 'terminated' THEN last_seen
+                    ELSE ?
+                END
+            WHERE id = ?
+              AND {owner_org_predicate}
+              AND branch_id = ?
+              AND idempotency_token = ?
+              AND provider = 'zfs'
+              AND resource_kind = ?
+              AND planned_name = ?
+              AND resource_identity = ?
+              AND state IN ('terminating', 'terminated')
+            "#,
+        );
+        let intent_sql = portable_conn(tx.as_mut(), &intent_template);
+        if sqlx::query(&intent_sql)
+            .bind(&now)
+            .bind(&claim.intent_id)
+            .bind(self.tenant.org_id().as_str())
+            .bind(&claim.branch_id)
+            .bind(&claim.idempotency_token)
+            .bind(ZFS_STARTING_POINT_CLOSURE_KIND)
+            .bind(&closure_identity)
+            .bind(&closure_identity)
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected()
+            != 1
+        {
+            tx.rollback().await?;
+            return Err(crate::Error::generic(
+                "ZFS starting-point closure lost exact terminating authority before finalization",
+            ));
+        }
+
+        let metadata_sql = portable_conn(
+            tx.as_mut(),
+            r#"
+            DELETE FROM starting_points
+            WHERE id = ?
+              AND CAST(org_id AS TEXT) = ?
+              AND status = 'tombstone'
+              AND tombstoned_at = ?
+            "#,
+        );
+        if sqlx::query(&metadata_sql)
+            .bind(id)
+            .bind(self.tenant.org_id().as_str())
+            .bind(&claim.claim_token)
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected()
+            != 1
+        {
+            tx.rollback().await?;
+            return Err(crate::Error::generic(
+                "ZFS starting-point metadata claim changed before finalization",
+            ));
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn insert_on(
@@ -10155,7 +10481,7 @@ mod starting_point_store_tests {
     }
 
     #[tokio::test]
-    async fn zfs_starting_point_candidate_publication_round_trips_on_postgres() {
+    async fn zfs_starting_point_publication_and_delete_round_trip_on_postgres() {
         let log = zfs_publication_log("postgres-round-trip");
         let url = std::env::var("DATABASE_URL")
             .expect("just test-rust-package must provide an ephemeral PostgreSQL DATABASE_URL");
@@ -10215,6 +10541,306 @@ mod starting_point_store_tests {
             log.display()
         );
         assert_eq!(promoted.5, "running", "log={}", log.display());
+
+        let claim = store
+            .claim_zfs_closure_for_delete(&id, &closure)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("claim PostgreSQL closure: {error}; log={}", log.display())
+            })
+            .unwrap_or_else(|| {
+                panic!("PostgreSQL closure claim was fenced; log={}", log.display())
+            });
+        store
+            .resource_intent_store()
+            .mark_terminated(&intent.id, true)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "confirm PostgreSQL closure absent concurrently: {error}; log={}",
+                    log.display()
+                )
+            });
+        store
+            .finalize_zfs_closure_delete(&id, &claim, true)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "finalize PostgreSQL closure: {error}; log={}",
+                    log.display()
+                )
+            });
+        assert!(
+            store.get_including_tombstoned(&id).await.unwrap().is_none(),
+            "PostgreSQL metadata and closure finalization must be atomic; log={}",
+            log.display()
+        );
+        assert_eq!(
+            zfs_intent_state(&db, &intent.id).await.5,
+            "terminated",
+            "log={}",
+            log.display()
+        );
+    }
+
+    async fn publish_test_zfs_closure(
+        db: &Database,
+        store: &StartingPointStore,
+        label: &str,
+    ) -> (
+        String,
+        ZfsStartingPointClosureIdentity,
+        crate::ResourceIntent,
+    ) {
+        let id = format!("sp-zfs-delete-{label}");
+        let branch = format!("starting-point-delete-{label}");
+        let token = format!("zfs-starting-point:delete-{label}");
+        let closure = zfs_closure(&format!("delete-{label}"));
+        let intent = commit_zfs_candidate(db, store, &branch, &token, &closure).await;
+        store
+            .publish_zfs_closure(
+                &zfs_starting_point_params(&id, &closure),
+                chrono::Utc::now(),
+                &zfs_candidate(&intent.id, &branch, &token, &closure),
+            )
+            .await
+            .expect("publish deletion fixture");
+        (id, closure, intent)
+    }
+
+    #[tokio::test]
+    async fn zfs_closure_delete_claim_and_finalize_are_atomic_and_confirmed() {
+        let log = zfs_publication_log("closure-delete-atomic");
+        let db = Database::open_in_memory().await.expect("open test database");
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let (id, closure, intent) = publish_test_zfs_closure(&db, &store, "atomic").await;
+
+        let claim = store
+            .claim_zfs_closure_for_delete(&id, &closure)
+            .await
+            .unwrap_or_else(|error| panic!("claim closure: {error}; log={}", log.display()))
+            .unwrap_or_else(|| panic!("closure claim was fenced; log={}", log.display()));
+        assert_eq!(claim.intent_id, intent.id, "log={}", log.display());
+        assert_eq!(claim.closure, closure, "log={}", log.display());
+        assert!(
+            store.get(&id).await.unwrap().is_none(),
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            zfs_intent_state(&db, &intent.id).await.5,
+            "terminating",
+            "metadata claim and intent transition must commit together; log={}",
+            log.display()
+        );
+
+        store
+            .finalize_zfs_closure_delete(&id, &claim, false)
+            .await
+            .expect_err("confirmation is mandatory");
+        assert_eq!(
+            zfs_intent_state(&db, &intent.id).await.5,
+            "terminating",
+            "unconfirmed finalization must preserve retry authority; log={}",
+            log.display()
+        );
+        store
+            .finalize_zfs_closure_delete(&id, &claim, true)
+            .await
+            .unwrap_or_else(|error| panic!("finalize closure: {error}; log={}", log.display()));
+        assert!(
+            store.get_including_tombstoned(&id).await.unwrap().is_none(),
+            "metadata must be removed only with terminal intent; log={}",
+            log.display()
+        );
+        assert_eq!(
+            zfs_intent_state(&db, &intent.id).await.5,
+            "terminated",
+            "log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn zfs_closure_delete_failure_restores_retryable_exact_authority() {
+        let log = zfs_publication_log("closure-delete-retry");
+        let db = Database::open_in_memory().await.expect("open test database");
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let (id, closure, intent) = publish_test_zfs_closure(&db, &store, "retry").await;
+
+        let first = store
+            .claim_zfs_closure_for_delete(&id, &closure)
+            .await
+            .expect("first claim")
+            .expect("first claim authority");
+        assert!(
+            store.restore_gc_claim(&id, &first.claim_token).await.unwrap(),
+            "exact failed-cleanup claim must restore metadata; log={}",
+            log.display()
+        );
+        assert!(
+            store.get(&id).await.unwrap().is_some(),
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            zfs_intent_state(&db, &intent.id).await.5,
+            "terminating",
+            "restoring metadata must not revoke substrate teardown state; log={}",
+            log.display()
+        );
+
+        let retry = store
+            .claim_zfs_closure_for_delete(&id, &closure)
+            .await
+            .expect("retry claim")
+            .expect("retry authority");
+        assert_ne!(
+            retry.claim_token,
+            first.claim_token,
+            "each attempt needs independently fenced metadata authority; log={}",
+            log.display()
+        );
+        assert!(
+            !store.restore_gc_claim(&id, &first.claim_token).await.unwrap(),
+            "stale cleanup must not restore a newer claim; log={}",
+            log.display()
+        );
+        store
+            .finalize_zfs_closure_delete(&id, &retry, true)
+            .await
+            .expect("finalize retry");
+        assert_eq!(zfs_intent_state(&db, &intent.id).await.5, "terminated");
+    }
+
+    #[tokio::test]
+    async fn zfs_closure_delete_accepts_concurrent_confirmed_reconciliation() {
+        let log = zfs_publication_log("closure-delete-reconciler-race");
+        let db = Database::open_in_memory().await.expect("open test database");
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let resources = store.resource_intent_store();
+
+        let (direct_id, direct_closure, direct_intent) =
+            publish_test_zfs_closure(&db, &store, "reconciler-direct").await;
+        let direct_claim = store
+            .claim_zfs_closure_for_delete(&direct_id, &direct_closure)
+            .await
+            .expect("claim direct-race closure")
+            .expect("direct-race claim authority");
+        resources
+            .mark_terminated(&direct_intent.id, true)
+            .await
+            .expect("reconciler confirms direct-race closure absent");
+        store
+            .finalize_zfs_closure_delete(&direct_id, &direct_claim, true)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "finalize after concurrent reconciliation: {error}; log={}",
+                    log.display()
+                )
+            });
+        assert!(
+            store.get_including_tombstoned(&direct_id).await.unwrap().is_none(),
+            "confirmed concurrent cleanup must not strand metadata; log={}",
+            log.display()
+        );
+
+        let (retry_id, retry_closure, retry_intent) =
+            publish_test_zfs_closure(&db, &store, "reconciler-retry").await;
+        let first_claim = store
+            .claim_zfs_closure_for_delete(&retry_id, &retry_closure)
+            .await
+            .expect("claim retry-race closure")
+            .expect("retry-race claim authority");
+        resources
+            .mark_terminated(&retry_intent.id, true)
+            .await
+            .expect("reconciler confirms retry-race closure absent");
+        assert!(
+            store
+                .restore_gc_claim(&retry_id, &first_claim.claim_token)
+                .await
+                .expect("restore failed finalization claim"),
+            "failed finalization must restore retryable metadata; log={}",
+            log.display()
+        );
+        let retry_claim = store
+            .claim_zfs_closure_for_delete(&retry_id, &retry_closure)
+            .await
+            .expect("retry claim after reconciler completion")
+            .expect("terminated exact intent remains retry authority");
+        assert_eq!(
+            retry_claim.intent_id,
+            retry_intent.id,
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            zfs_intent_state(&db, &retry_intent.id).await.5,
+            "terminated",
+            "retry claim must not revive terminal intent authority; log={}",
+            log.display()
+        );
+        store
+            .finalize_zfs_closure_delete(&retry_id, &retry_claim, true)
+            .await
+            .expect("finalize restored claim over terminated authority");
+        assert!(
+            store.get_including_tombstoned(&retry_id).await.unwrap().is_none(),
+            "retry must finalize metadata after confirmed reconciliation; log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn zfs_closure_delete_is_tenant_scoped_and_exact() {
+        let log = zfs_publication_log("closure-delete-tenant-exact");
+        let db = Database::open_in_memory().await.expect("open test database");
+        let owner = TenantContext::default();
+        let foreign = TenantContext::new(
+            crate::TenantId::new("cccccccc-cccc-cccc-cccc-cccccccccccc")
+                .expect("valid foreign tenant"),
+        );
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status) VALUES (?, 'Foreign Delete', 'foreign-zfs-delete', 'active')",
+        )
+        .bind(foreign.org_id().as_str())
+        .execute(db.pool())
+        .await
+        .expect("insert foreign organization");
+        let owner_store = StartingPointStore::new(db.pool(), &owner);
+        let (id, closure, intent) =
+            publish_test_zfs_closure(&db, &owner_store, "tenant-exact").await;
+
+        assert!(
+            StartingPointStore::new(db.pool(), &foreign)
+                .claim_zfs_closure_for_delete(&id, &closure)
+                .await
+                .expect("foreign claim")
+                .is_none(),
+            "foreign tenant must not observe deletion authority; log={}",
+            log.display()
+        );
+        let mismatch = zfs_closure("delete-tenant-exact-mismatch");
+        owner_store
+            .claim_zfs_closure_for_delete(&id, &mismatch)
+            .await
+            .expect_err("mismatched closure must fail closed");
+        assert!(
+            owner_store.get(&id).await.unwrap().is_some(),
+            "rejected claims must leave metadata active; log={}",
+            log.display()
+        );
+        assert_eq!(
+            zfs_intent_state(&db, &intent.id).await.5,
+            "running",
+            "rejected claims must leave the closure protected; log={}",
+            log.display()
+        );
     }
 
     #[tokio::test]

@@ -200,6 +200,7 @@ fn zfs_intent_is_persistent(resource_kind: &str) -> bool {
         "persistent-workspace-closure"
             | "persistent-workspace-clone"
             | "persistent-retained-snapshot"
+            | ah_local_db::ZFS_STARTING_POINT_CLOSURE_KIND
     )
 }
 
@@ -1493,6 +1494,22 @@ mod tests {
         }
     }
 
+    fn zfs_starting_point_resources(
+        dataset: &str,
+        snapshot: &str,
+        branch: &str,
+        token: &str,
+        lease_expires_at: SystemTime,
+    ) -> Vec<DiscoveredResource> {
+        let mut snapshot_resource =
+            zfs_pair_resource(snapshot, "snapshot", 0, Some(lease_expires_at), Some(token));
+        snapshot_resource.owning_branch_id = Some(branch.to_string());
+        let mut dataset_resource =
+            zfs_pair_resource(dataset, "dataset", 1, Some(lease_expires_at), Some(token));
+        dataset_resource.owning_branch_id = Some(branch.to_string());
+        vec![dataset_resource, snapshot_resource]
+    }
+
     fn assert_zfs_collision_match_matrix(
         intent: &IntentView,
         identity: &str,
@@ -1727,6 +1744,27 @@ mod tests {
             .id
     }
 
+    async fn seed_creating_zfs_intent_kind(
+        store: &ResourceIntentStore,
+        branch: &str,
+        token: &str,
+        planned_name: &str,
+        resource_kind: &str,
+    ) -> String {
+        store.ensure_branch(branch).await.expect("ensure branch");
+        store
+            .commit_intent(&ResourceIntentPlan {
+                branch_id: branch.to_string(),
+                provider: LedgerProvider::Zfs,
+                resource_kind: resource_kind.to_string(),
+                planned_name: planned_name.to_string(),
+                idempotency_token: token.to_string(),
+            })
+            .await
+            .expect("commit creating ZFS intent")
+            .id
+    }
+
     #[tokio::test]
     async fn persistent_zfs_branch_survives_owner_and_lease_expiry_until_explicit_termination() {
         let log = write_zfs_recovery_test_log(
@@ -1812,6 +1850,182 @@ mod tests {
             store.get(&intent_id).await.expect("read intent").expect("intent").state,
             ResourceIntentState::Terminated,
             "confirmed absence is required for terminal state; log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn published_zfs_starting_point_closure_requires_explicit_termination() {
+        let log = write_zfs_recovery_test_log(
+            "published-starting-point-requires-explicit-termination",
+            "published starting-point closure survives stale ownership and deletes child before parent only after an explicit request\n",
+        );
+        let _failure_log = FailureLog(log.clone());
+        let db = Database::open_in_memory().await.expect("open durable ZFS DB");
+        let store = ResourceIntentStore::new(db.pool());
+        let branch = "published-starting-point-branch";
+        let token = "zfs-starting-point-published";
+        let dataset = "rpool/work/ah_starting_point_published";
+        let snapshot = "rpool/work/ah_starting_point_published@ready";
+        let identity = ah_local_db::ZfsStartingPointClosureIdentity::new(dataset, snapshot)
+            .expect("valid closure")
+            .to_resource_identity()
+            .expect("canonical closure identity");
+        let intent_id = seed_running_zfs_intent_kind(
+            &store,
+            branch,
+            token,
+            &identity,
+            ah_local_db::ZFS_STARTING_POINT_CLOSURE_KIND,
+        )
+        .await;
+        let now = SystemTime::now();
+        let stale =
+            chrono::DateTime::<chrono::Utc>::from(now - Duration::from_secs(172_800)).to_rfc3339();
+        sqlx::query("UPDATE resource_branches SET last_seen = ? WHERE id = ?")
+            .bind(&stale)
+            .bind(branch)
+            .execute(db.pool())
+            .await
+            .expect("backdate published starting-point owner");
+        let handle = FakeHandle::new(zfs_starting_point_resources(
+            dataset,
+            snapshot,
+            branch,
+            token,
+            now - Duration::from_secs(86_400),
+        ));
+        let providers: [Box<dyn ResourceProvider>; 1] = [Box::new(FakeProvider::new(
+            ResourceProviderKind::Zfs,
+            handle.clone(),
+        ))];
+        let mut config = cfg();
+        config.salvage_window = Duration::from_secs(60);
+
+        Reconciler::new(config.clone())
+            .reconcile_once(db.pool(), &providers, now)
+            .await
+            .expect("reconcile published closure past owner deadlines");
+        assert_eq!(
+            handle.renew_count(),
+            1,
+            "published closure lease must renew; log={}",
+            log.display()
+        );
+        assert!(
+            handle.destroyed().is_empty(),
+            "generic stale-owner reaping must not delete published metadata resources; log={}",
+            log.display()
+        );
+        assert_eq!(
+            store.get(&intent_id).await.expect("read intent").expect("intent").state,
+            ResourceIntentState::Running,
+            "log={}",
+            log.display()
+        );
+
+        store.mark_terminating(&intent_id).await.expect("request explicit delete");
+        Reconciler::new(config)
+            .reconcile_once(db.pool(), &providers, now + Duration::from_secs(1))
+            .await
+            .expect("reconcile explicit published closure deletion");
+        assert_eq!(
+            handle.destroyed(),
+            vec![snapshot.to_string(), dataset.to_string()],
+            "exact closure teardown must be snapshot-before-dataset; log={}",
+            log.display()
+        );
+        assert_eq!(
+            store.get(&intent_id).await.expect("read intent").expect("intent").state,
+            ResourceIntentState::Terminated,
+            "terminal state requires confirmed absence; log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_zfs_starting_point_candidate_is_reclaimed_without_publication() {
+        let log = write_zfs_recovery_test_log(
+            "stale-starting-point-candidate-reclaimed",
+            "an incomplete candidate remains creating while live and is reclaimed exactly after its owner becomes stale\n",
+        );
+        let _failure_log = FailureLog(log.clone());
+        let db = Database::open_in_memory().await.expect("open durable ZFS DB");
+        let store = ResourceIntentStore::new(db.pool());
+        let branch = "candidate-starting-point-branch";
+        let token = "zfs-starting-point-candidate";
+        let dataset = "rpool/work/ah_starting_point_candidate";
+        let snapshot = "rpool/work/ah_starting_point_candidate@ready";
+        let identity = ah_local_db::ZfsStartingPointClosureIdentity::new(dataset, snapshot)
+            .expect("valid closure")
+            .to_resource_identity()
+            .expect("canonical closure identity");
+        let intent_id = seed_creating_zfs_intent_kind(
+            &store,
+            branch,
+            token,
+            &identity,
+            ah_local_db::ZFS_STARTING_POINT_CANDIDATE_KIND,
+        )
+        .await;
+        let now = SystemTime::now();
+        let handle = FakeHandle::new(zfs_starting_point_resources(
+            dataset,
+            snapshot,
+            branch,
+            token,
+            now - Duration::from_secs(1),
+        ));
+        let providers: [Box<dyn ResourceProvider>; 1] = [Box::new(FakeProvider::new(
+            ResourceProviderKind::Zfs,
+            handle.clone(),
+        ))];
+        let mut config = cfg();
+        config.salvage_window = Duration::from_secs(60);
+
+        let live_report = Reconciler::new(config.clone())
+            .reconcile_once(db.pool(), &providers, now)
+            .await
+            .expect("hold live incomplete candidate");
+        assert!(
+            live_report.providers[0].adopted_intents.is_empty(),
+            "an incomplete closure must not be promoted to running; log={}",
+            log.display()
+        );
+        assert_eq!(
+            store.get(&intent_id).await.expect("read intent").expect("intent").state,
+            ResourceIntentState::Creating,
+            "candidate must remain unpublished; log={}",
+            log.display()
+        );
+        assert!(
+            handle.destroyed().is_empty(),
+            "live candidate must remain intact; log={}",
+            log.display()
+        );
+
+        let stale =
+            chrono::DateTime::<chrono::Utc>::from(now - Duration::from_secs(172_800)).to_rfc3339();
+        sqlx::query("UPDATE resource_branches SET last_seen = ? WHERE id = ?")
+            .bind(&stale)
+            .bind(branch)
+            .execute(db.pool())
+            .await
+            .expect("backdate candidate owner");
+        Reconciler::new(config)
+            .reconcile_once(db.pool(), &providers, now + Duration::from_secs(1))
+            .await
+            .expect("reclaim abandoned candidate");
+        assert_eq!(
+            handle.destroyed(),
+            vec![snapshot.to_string(), dataset.to_string()],
+            "candidate cleanup must be exact child-before-parent; log={}",
+            log.display()
+        );
+        assert_eq!(
+            store.get(&intent_id).await.expect("read intent").expect("intent").state,
+            ResourceIntentState::Terminated,
+            "confirmed absence must finalize candidate authority; log={}",
             log.display()
         );
     }

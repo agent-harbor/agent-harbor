@@ -292,14 +292,15 @@ impl ResourceIntentStore {
     }
 
     /// Run an idempotent substrate renewal only while an exact intent remains
-    /// running under an owner heartbeat no older than the version the caller
-    /// observed.
+    /// allocating or running under an owner heartbeat no older than the version
+    /// the caller observed.
     ///
-    /// The branch-row lock is shared with heartbeat and both termination
-    /// transitions. Holding it across `renew` gives renewal and teardown a
-    /// total order: a termination that commits first prevents the external
-    /// operation from starting, while a renewal that starts first completes
-    /// before termination can authorize deletion.
+    /// The durable state is checked both before and after `renew`. No database
+    /// transaction or row lock is held across the external operation: a
+    /// concurrent termination may proceed, and the post-operation check then
+    /// reports that renewal authority was lost. Exact provider branch/token
+    /// authority makes such a late renewal harmless and prevents it from
+    /// touching a replacement resource.
     pub async fn renew_if_intent_active_fenced<T, F, Fut>(
         &self,
         intent_id: &str,
@@ -311,56 +312,49 @@ impl ResourceIntentStore {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
-        let lock_sql = portable(
-            &self.pool,
-            "UPDATE resource_branches SET last_seen = last_seen WHERE id = ?",
-        )
-        .await?;
-        let branch_sql = portable(
-            &self.pool,
-            "SELECT last_seen FROM resource_branches WHERE id = ?",
-        )
-        .await?;
-        let active_sql = portable(
+        let authority_sql = portable(
             &self.pool,
             r#"
-            SELECT 1 FROM resource_intents
-            WHERE id = ? AND branch_id = ? AND state = 'running'
+            SELECT resource_branches.last_seen
+            FROM resource_intents
+            JOIN resource_branches ON resource_branches.id = resource_intents.branch_id
+            WHERE resource_intents.id = ?
+              AND resource_intents.branch_id = ?
+              AND resource_intents.state IN ('creating', 'running')
             LIMIT 1
             "#,
         )
         .await?;
-
-        let mut tx = self.pool.begin().await?;
-        if sqlx::query(&lock_sql).bind(branch_id).execute(&mut *tx).await?.rows_affected() == 0 {
-            tx.rollback().await?;
-            return Ok(None);
-        }
-        let current = sqlx::query(&branch_sql)
-            .bind(branch_id)
-            .fetch_one(&mut *tx)
-            .await?
-            .try_get::<String, _>("last_seen")?;
-        if heartbeat_timestamp_is_older(&current, observed_branch_last_seen)?
-            || sqlx::query(&active_sql)
-                .bind(intent_id)
-                .bind(branch_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .is_none()
-        {
-            tx.rollback().await?;
-            return Ok(None);
-        }
-
-        let renewed = match renew().await {
-            Ok(renewed) => renewed,
-            Err(error) => {
-                tx.rollback().await?;
-                return Err(error);
-            }
+        let authority_is_active = |row: Option<sqlx::any::AnyRow>| -> Result<bool> {
+            let Some(row) = row else {
+                return Ok(false);
+            };
+            let current = row.try_get::<String, _>("last_seen")?;
+            Ok(!heartbeat_timestamp_is_older(
+                &current,
+                observed_branch_last_seen,
+            )?)
         };
-        tx.commit().await?;
+
+        let before = sqlx::query(&authority_sql)
+            .bind(intent_id)
+            .bind(branch_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        if !authority_is_active(before)? {
+            return Ok(None);
+        }
+
+        let renewed = renew().await?;
+
+        let after = sqlx::query(&authority_sql)
+            .bind(intent_id)
+            .bind(branch_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        if !authority_is_active(after)? {
+            return Ok(None);
+        }
         Ok(Some(renewed))
     }
 
@@ -1553,7 +1547,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn zfs_renewal_fence_orders_renewal_before_termination() {
+    async fn zfs_renewal_fence_holds_no_database_lock_across_provider_operation() {
         let log_dir = std::path::PathBuf::from("target/test-logs/ah-local-db");
         std::fs::create_dir_all(&log_dir).expect("create log directory");
         let log = log_dir.join(format!(
@@ -1608,28 +1602,31 @@ mod tests {
 
         let termination_store = store.clone();
         let termination_intent_id = intent.id.clone();
-        let mut termination = tokio::spawn(async move {
+        let termination = tokio::spawn(async move {
             termination_store.mark_terminating(&termination_intent_id).await
         });
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(50), &mut termination)
-                .await
-                .is_err(),
-            "termination must wait for an already-authorized renewal; log={}",
+        let terminating = tokio::time::timeout(std::time::Duration::from_secs(1), termination)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "termination was blocked by an external renewal operation; log={}",
+                    log.display()
+                )
+            })
+            .expect("termination task join")
+            .expect("terminate during renewal");
+        assert_eq!(
+            terminating.state,
+            ResourceIntentState::Terminating,
+            "log={}",
             log.display()
         );
 
         release_renewal_tx.send(()).expect("release renewal");
         assert_eq!(
             renewal.await.expect("renewal task join").expect("renewal result"),
-            Some("renewed"),
-            "log={}",
-            log.display()
-        );
-        assert_eq!(
-            termination.await.expect("termination task join").expect("terminate").state,
-            ResourceIntentState::Terminating,
-            "log={}",
+            None,
+            "the post-operation fence must report concurrently lost authority; log={}",
             log.display()
         );
 
@@ -1665,7 +1662,7 @@ mod tests {
                 .append(true)
                 .open(&log)
                 .expect("open renewal-order log"),
-            "renewal_first=completed termination_second=terminating late_renewal=rejected"
+            "provider_renewal_blocked=true termination_unblocked=true post_fence=lost late_renewal=rejected"
         )
         .expect("append renewal-order evidence");
     }
@@ -1750,6 +1747,115 @@ mod tests {
             "newer healthy heartbeats must not starve substrate renewal; log={}",
             log.display()
         );
+    }
+
+    #[tokio::test]
+    async fn zfs_renewal_fence_keeps_creating_candidate_alive_until_termination() {
+        let log_dir = std::path::PathBuf::from("target/test-logs/ah-local-db");
+        std::fs::create_dir_all(&log_dir).expect("create log directory");
+        let log = log_dir.join(format!(
+            "zfs-creating-candidate-renewal-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &log,
+            "creating candidate renewal remains fenced by exact intent authority\n",
+        )
+        .expect("write test log");
+        let _failure_log = FailureLog(log.clone());
+
+        let db = Database::open_in_memory().await.expect("open db");
+        let store = ResourceIntentStore::new(db.pool());
+        let plan = plan("branch-creating-renewal", "tok-creating-renewal");
+        store.ensure_branch(&plan.branch_id).await.expect("ensure branch");
+        let intent = store.commit_intent(&plan).await.expect("commit creating candidate");
+        assert_eq!(
+            intent.state,
+            ResourceIntentState::Creating,
+            "log={}",
+            log.display()
+        );
+        let observed = store
+            .branch_last_seen(&plan.branch_id)
+            .await
+            .expect("read branch heartbeat")
+            .expect("branch heartbeat");
+
+        let renewal_calls = Arc::new(AtomicUsize::new(0));
+        let renewal_calls_out = Arc::clone(&renewal_calls);
+        let renewed = store
+            .renew_if_intent_active_fenced(
+                &intent.id,
+                &plan.branch_id,
+                &observed,
+                move || async move {
+                    renewal_calls_out.fetch_add(1, Ordering::SeqCst);
+                    Ok("creating-renewed")
+                },
+            )
+            .await
+            .expect("renew creating candidate");
+        assert_eq!(renewed, Some("creating-renewed"), "log={}", log.display());
+        assert_eq!(
+            renewal_calls.load(Ordering::SeqCst),
+            1,
+            "log={}",
+            log.display()
+        );
+        assert!(
+            store
+                .heartbeat_branch_if_intent_active(&intent.id, &plan.branch_id)
+                .await
+                .expect("heartbeat creating candidate"),
+            "creating candidate must retain live-builder authority; log={}",
+            log.display()
+        );
+
+        store.mark_terminating(&intent.id).await.expect("terminate candidate");
+        let late_calls = Arc::new(AtomicUsize::new(0));
+        let late_calls_out = Arc::clone(&late_calls);
+        let late = store
+            .renew_if_intent_active_fenced(
+                &intent.id,
+                &plan.branch_id,
+                &observed,
+                move || async move {
+                    late_calls_out.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await
+            .expect("fence late candidate renewal");
+        assert!(
+            late.is_none(),
+            "terminating candidate must reject renewal; log={}",
+            log.display()
+        );
+        assert_eq!(
+            late_calls.load(Ordering::SeqCst),
+            0,
+            "log={}",
+            log.display()
+        );
+        assert!(
+            !store
+                .heartbeat_branch_if_intent_active(&intent.id, &plan.branch_id)
+                .await
+                .expect("fence late candidate heartbeat"),
+            "terminating candidate must reject heartbeat; log={}",
+            log.display()
+        );
+
+        use std::io::Write as _;
+        writeln!(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log)
+                .expect("open candidate-renewal log"),
+            "creating_renewal=accepted terminating_renewal=rejected terminating_heartbeat=rejected"
+        )
+        .expect("append candidate-renewal evidence");
     }
 
     #[tokio::test]

@@ -35,7 +35,8 @@ use ah_domain_types::starting_point::{
 };
 use ah_fs_snapshots_traits::{FsSnapshotProvider, PreparedWorkspace, SnapshotOptions, SnapshotRef};
 use ah_local_db::{
-    CreateStartingPointArtifactParams, CreateStartingPointParams, Database, StartingPointRecord,
+    CreateStartingPointArtifactParams, CreateStartingPointParams, Database,
+    PublishZfsStartingPointClosure, ResourceIntent, ResourceIntentStore, StartingPointRecord,
     StartingPointStore, TenantContext,
 };
 use anyhow::{Context, Result, bail};
@@ -202,6 +203,201 @@ fn finish_workspace_operation<T>(
     }
 }
 
+#[cfg(all(feature = "zfs", unix))]
+fn zfs_configured_builder_heartbeat_interval() -> Duration {
+    std::env::var("AH_STARTING_POINT_ZFS_HEARTBEAT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+        .unwrap_or_else(|| Duration::from_secs(30))
+}
+
+#[cfg(all(feature = "zfs", unix))]
+fn zfs_builder_lease_ttl() -> Duration {
+    std::env::var("AH_ZFS_LEASE_TTL_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+        .unwrap_or_else(|| Duration::from_secs(24 * 60 * 60))
+}
+
+#[cfg(all(feature = "zfs", unix))]
+fn bounded_zfs_builder_heartbeat_interval(configured: Duration, lease_ttl: Duration) -> Duration {
+    configured.min((lease_ttl / 3).max(Duration::from_millis(100)))
+}
+
+#[cfg(all(feature = "zfs", unix))]
+struct ZfsIntentHeartbeat {
+    shutdown: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Result<()>>,
+}
+
+#[cfg(all(feature = "zfs", unix))]
+impl ZfsIntentHeartbeat {
+    fn start(
+        store: ResourceIntentStore,
+        provider: ah_fs_snapshots::ZfsProvider,
+        intent: ResourceIntent,
+        targets: Vec<String>,
+    ) -> Self {
+        let (shutdown, mut shutdown_rx) = tokio::sync::oneshot::channel();
+        let lease_ttl = zfs_builder_lease_ttl();
+        let heartbeat_interval = bounded_zfs_builder_heartbeat_interval(
+            zfs_configured_builder_heartbeat_interval(),
+            lease_ttl,
+        );
+        let task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(heartbeat_interval);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => return Ok(()),
+                    _ = interval.tick() => {
+                        let observed = store
+                            .branch_last_seen(&intent.branch_id)
+                            .await?
+                            .ok_or_else(|| anyhow::anyhow!(
+                                "ZFS starting-point operation branch '{}' vanished",
+                                intent.branch_id
+                            ))?;
+                        let renewal_provider = provider.clone();
+                        let renewal_targets = targets.clone();
+                        let renewal_branch = intent.branch_id.clone();
+                        let renewal_token = intent.idempotency_token.clone();
+                        let renewed = store
+                            .renew_if_intent_active_fenced(
+                                &intent.id,
+                                &intent.branch_id,
+                                &observed,
+                                move || async move {
+                                    tokio::task::spawn_blocking(move || {
+                                        renewal_provider
+                                            .renew_workspace_lease(
+                                                renewal_targets,
+                                                &renewal_branch,
+                                                &renewal_token,
+                                                &HostFsStartingPointProvider::zfs_owner(),
+                                                lease_ttl,
+                                            )
+                                            .map_err(|error| {
+                                                ah_local_db::Error::generic(error.to_string())
+                                            })
+                                    })
+                                    .await
+                                    .map_err(|error| {
+                                        ah_local_db::Error::generic(format!(
+                                            "ZFS starting-point lease worker failed: {error}"
+                                        ))
+                                    })?
+                                },
+                            )
+                            .await?;
+                        if renewed.is_none()
+                            || !store
+                                .heartbeat_branch_if_intent_active(
+                                    &intent.id,
+                                    &intent.branch_id,
+                                )
+                                .await?
+                        {
+                            bail!(
+                                "ZFS starting-point operation '{}' lost active ownership",
+                                intent.id
+                            );
+                        }
+                    }
+                }
+            }
+        });
+        Self { shutdown, task }
+    }
+
+    async fn stop(self) -> Result<()> {
+        let _ = self.shutdown.send(());
+        self.task
+            .await
+            .map_err(|error| anyhow::anyhow!("ZFS builder heartbeat task failed: {error}"))?
+    }
+}
+
+#[cfg(all(feature = "zfs", unix))]
+fn copy_workspace_contents(source: &Path, destination: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let source = source
+        .canonicalize()
+        .with_context(|| format!("canonicalize source workspace {}", source.display()))?;
+    let destination = destination.canonicalize().with_context(|| {
+        format!(
+            "canonicalize starting-point destination {}",
+            destination.display()
+        )
+    })?;
+    if !destination.is_dir() {
+        bail!(
+            "starting-point destination is not a directory: {}",
+            destination.display()
+        );
+    }
+    if std::fs::read_dir(&destination)
+        .with_context(|| {
+            format!(
+                "inspect starting-point destination {}",
+                destination.display()
+            )
+        })?
+        .next()
+        .is_some()
+    {
+        bail!(
+            "refusing to populate non-empty starting-point dataset {}",
+            destination.display()
+        );
+    }
+
+    let source_device = std::fs::metadata(&source)
+        .with_context(|| format!("inspect source workspace {}", source.display()))?
+        .dev();
+    for entry in std::fs::read_dir(&source)
+        .with_context(|| format!("read source workspace {}", source.display()))?
+    {
+        let entry = entry.context("read source workspace entry")?;
+        let entry_path = entry.path();
+        if entry_path.canonicalize().is_ok_and(|canonical| canonical == destination) {
+            continue;
+        }
+        let metadata = std::fs::symlink_metadata(&entry_path)
+            .with_context(|| format!("inspect source entry {}", entry_path.display()))?;
+        if metadata.is_dir() && metadata.dev() != source_device {
+            continue;
+        }
+        let output = std::process::Command::new("cp")
+            .args(["-a", "-x"])
+            .arg(&entry_path)
+            .arg(&destination)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .with_context(|| {
+                format!(
+                    "copy source entry {} into starting-point dataset {}",
+                    entry_path.display(),
+                    destination.display()
+                )
+            })?;
+        if !output.status.success() {
+            bail!(
+                "copy source entry {} into starting-point dataset failed: {}",
+                entry_path.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Internal state
 // ---------------------------------------------------------------------------
@@ -294,10 +490,18 @@ impl HostFsStartingPointProvider {
     }
 
     #[cfg(all(feature = "zfs", unix))]
-    async fn open_zfs_intent_db(&self) -> Result<ah_local_db::Database> {
-        ah_local_db::Database::open_daemon_default()
-            .await
-            .context("open starting-point ZFS resource-intent ledger")
+    fn persistent_store(&self) -> Result<&StartingPointStore> {
+        match &self.metadata {
+            HostFsMetadata::Persistent(store) => Ok(store),
+            HostFsMetadata::InMemory(_) => bail!(
+                "production ZFS starting-point operations require durable tenant-scoped metadata"
+            ),
+        }
+    }
+
+    #[cfg(all(feature = "zfs", unix))]
+    fn zfs_resource_store(&self) -> Result<ResourceIntentStore> {
+        Ok(self.persistent_store()?.resource_intent_store())
     }
 
     #[cfg(all(feature = "zfs", unix))]
@@ -306,6 +510,168 @@ impl HostFsStartingPointProvider {
         let branch_id = format!("starting-point-{role}-{operation_id}");
         let token = format!("zfs-workspace:{branch_id}");
         (branch_id, token)
+    }
+
+    #[cfg(all(feature = "zfs", unix))]
+    async fn allocate_zfs_starting_point_candidate(
+        &self,
+        storage_root: &Path,
+        id: &StartingPointId,
+        label: &str,
+    ) -> Result<(
+        ah_fs_snapshots::ZfsProvider,
+        ah_fs_snapshots::ZfsStartingPointPlan,
+        ResourceIntent,
+        PreparedWorkspace,
+        ZfsIntentHeartbeat,
+    )> {
+        let provider = ah_fs_snapshots::ZfsProvider::new();
+        let operation_id = ah_fs_snapshots::generate_unique_id();
+        let plan = provider
+            .plan_starting_point(storage_root, Some(label), &operation_id)
+            .context("plan independent ZFS starting-point closure")?;
+        let intent_plan = plan.intent_plan()?;
+        let metadata = self.persistent_store()?;
+        let resources = metadata.resource_intent_store();
+
+        resources.ensure_branch(plan.branch_id()).await.with_context(|| {
+            format!(
+                "commit durable branch '{}' before ZFS starting-point allocation",
+                plan.branch_id()
+            )
+        })?;
+        let candidate = metadata
+            .commit_zfs_candidate(&intent_plan)
+            .await
+            .with_context(|| format!("commit write-ahead ZFS candidate for {id}"))?;
+        let workspace = provider
+            .allocate_starting_point_after_candidate(&plan, &candidate, WorkingCopyMode::CowOverlay)
+            .await
+            .with_context(|| format!("allocate ZFS candidate dataset for {id}"))?;
+        let heartbeat = ZfsIntentHeartbeat::start(
+            resources,
+            provider.clone(),
+            candidate.clone(),
+            vec![plan.dataset().to_string()],
+        );
+        Ok((provider, plan, candidate, workspace, heartbeat))
+    }
+
+    #[cfg(all(feature = "zfs", unix))]
+    async fn publish_zfs_starting_point(
+        &self,
+        starting_point: &StartingPoint,
+        plan: &ah_fs_snapshots::ZfsStartingPointPlan,
+        candidate: &ResourceIntent,
+    ) -> Result<StartingPoint> {
+        let params = starting_point_create_params(starting_point)?;
+        let authority = PublishZfsStartingPointClosure {
+            intent_id: candidate.id.clone(),
+            branch_id: plan.branch_id().to_string(),
+            idempotency_token: plan.idempotency_token().to_string(),
+            closure: plan.closure().clone(),
+        };
+        self.persistent_store()?
+            .publish_zfs_closure(&params, starting_point.created_at, &authority)
+            .await
+            .with_context(|| {
+                format!(
+                    "atomically publish ZFS starting point {} and its exact closure",
+                    starting_point.id
+                )
+            })?;
+        Ok(starting_point.clone())
+    }
+
+    #[cfg(all(feature = "zfs", unix))]
+    fn zfs_starting_point_closure(
+        starting_point: &StartingPoint,
+    ) -> Result<Option<ah_local_db::ZfsStartingPointClosureIdentity>> {
+        let snapshot = reconstruct_snapshot_ref(starting_point);
+        if snapshot.provider != SnapshotProviderKind::Zfs
+            || snapshot.meta.get("zfs_starting_point_closure").map(String::as_str) != Some("v1")
+        {
+            return Ok(None);
+        }
+        let dataset =
+            snapshot.meta.get("dataset").filter(|dataset| !dataset.is_empty()).ok_or_else(
+                || anyhow::anyhow!("ZFS starting-point closure metadata has no dataset"),
+            )?;
+        Ok(Some(
+            ah_local_db::ZfsStartingPointClosureIdentity::new(dataset, &snapshot.id)
+                .context("validate persisted ZFS starting-point closure")?,
+        ))
+    }
+
+    #[cfg(all(feature = "zfs", unix))]
+    async fn delete_zfs_starting_point_closure(
+        &self,
+        id: &StartingPointId,
+        closure: ah_local_db::ZfsStartingPointClosureIdentity,
+    ) -> Result<()> {
+        let store = self.persistent_store()?;
+        let claim = store
+            .claim_zfs_closure_for_delete(id.as_str(), &closure)
+            .await
+            .with_context(|| format!("claim exact ZFS closure for starting point {id}"))?
+            .ok_or_else(|| anyhow::anyhow!("starting point is in use or already deleting: {id}"))?;
+        let provider = ah_fs_snapshots::ZfsProvider::new();
+        let deletion = tokio::task::spawn_blocking({
+            let provider = provider.clone();
+            let claim = claim.clone();
+            move || {
+                provider
+                    .delete_starting_point_closure_exact(
+                        &claim.closure,
+                        &claim.branch_id,
+                        &claim.idempotency_token,
+                    )
+                    .map_err(anyhow::Error::from)?;
+                provider
+                    .confirm_starting_point_closure_absent_exact(
+                        &claim.closure,
+                        &claim.branch_id,
+                        &claim.idempotency_token,
+                    )
+                    .map_err(anyhow::Error::from)
+            }
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("ZFS starting-point cleanup worker failed: {error}"))?;
+
+        let confirmed_absent = match deletion {
+            Ok(confirmed_absent) => confirmed_absent,
+            Err(error) => {
+                let restored =
+                    store.restore_gc_claim(id.as_str(), &claim.claim_token).await.with_context(
+                        || format!("restore ZFS starting-point deletion claim for {id}"),
+                    )?;
+                if !restored {
+                    bail!(
+                        "failed to restore exact deletion authority for ZFS starting point {id}: {error:#}"
+                    );
+                }
+                return Err(error)
+                    .with_context(|| format!("delete exact ZFS closure for starting point {id}"));
+            }
+        };
+
+        if let Err(error) =
+            store.finalize_zfs_closure_delete(id.as_str(), &claim, confirmed_absent).await
+        {
+            let restored =
+                store.restore_gc_claim(id.as_str(), &claim.claim_token).await.with_context(
+                    || format!("restore ZFS deletion claim after finalization failure for {id}"),
+                )?;
+            if !restored {
+                bail!(
+                    "ZFS closure for {id} is absent but exact metadata deletion authority could not be restored after finalization failed: {error}"
+                );
+            }
+            return Err(anyhow::Error::from(error))
+                .with_context(|| format!("finalize exact ZFS closure deletion for {id}"));
+        }
+        Ok(())
     }
 
     async fn prepare_provider_workspace(
@@ -320,8 +686,7 @@ impl HostFsStartingPointProvider {
             let plan = provider
                 .plan_writable_workspace(repo, &branch_id, &token, &Self::zfs_owner())
                 .context("plan starting-point ZFS workspace")?;
-            let db = self.open_zfs_intent_db().await?;
-            let store = ah_local_db::ResourceIntentStore::new(db.pool());
+            let store = self.zfs_resource_store()?;
             return provider
                 .allocate_plan_after_intent(&store, &plan, mode)
                 .await
@@ -341,23 +706,38 @@ impl HostFsStartingPointProvider {
     ) -> Result<PreparedWorkspace> {
         #[cfg(all(feature = "zfs", unix))]
         if self.fs_provider.kind() == SnapshotProviderKind::Zfs {
-            let provider = ah_fs_snapshots::ZfsProvider::new();
-            let (branch_id, token) = self.next_zfs_workspace_identity("restore");
-            let plan = provider
-                .plan_branch_from_snapshot(snapshot, &branch_id, &token, &Self::zfs_owner())
-                .context("plan starting-point ZFS restore workspace")?;
-            let db = self.open_zfs_intent_db().await?;
-            let store = ah_local_db::ResourceIntentStore::new(db.pool());
-            return provider
-                .allocate_plan_after_intent(&store, &plan, mode)
+            return self
+                .branch_zfs_snapshot_with_intent(snapshot, mode)
                 .await
-                .map(|(workspace, _intent)| workspace)
-                .context("allocate starting-point ZFS restore after durable intent");
+                .map(|(workspace, _, _)| workspace);
         }
 
         self.fs_provider
             .branch_from_snapshot(snapshot, mode)
             .map_err(anyhow::Error::from)
+    }
+
+    #[cfg(all(feature = "zfs", unix))]
+    async fn branch_zfs_snapshot_with_intent(
+        &self,
+        snapshot: &SnapshotRef,
+        mode: WorkingCopyMode,
+    ) -> Result<(
+        PreparedWorkspace,
+        ah_fs_snapshots::ZfsWorkspaceAllocationPlan,
+        ResourceIntent,
+    )> {
+        let provider = ah_fs_snapshots::ZfsProvider::new();
+        let (branch_id, token) = self.next_zfs_workspace_identity("restore");
+        let plan = provider
+            .plan_branch_from_snapshot(snapshot, &branch_id, &token, &Self::zfs_owner())
+            .context("plan starting-point ZFS restore workspace")?;
+        let store = self.zfs_resource_store()?;
+        let (workspace, intent) = provider
+            .allocate_plan_after_intent(&store, &plan, mode)
+            .await
+            .context("allocate starting-point ZFS restore after durable intent")?;
+        Ok((workspace, plan, intent))
     }
 
     async fn snapshot_provider_workspace(
@@ -373,8 +753,7 @@ impl HostFsStartingPointProvider {
             let plan = provider
                 .plan_retained_snapshot(workspace, Some(label), &operation_id)
                 .context("plan retained starting-point ZFS snapshot")?;
-            let db = self.open_zfs_intent_db().await?;
-            let store = ah_local_db::ResourceIntentStore::new(db.pool());
+            let store = self.zfs_resource_store()?;
             return provider
                 .allocate_retained_snapshot_after_intent(&store, &plan)
                 .await
@@ -390,8 +769,7 @@ impl HostFsStartingPointProvider {
     async fn cleanup_provider_workspace(&self, workspace: &PreparedWorkspace) -> Result<()> {
         #[cfg(all(feature = "zfs", unix))]
         if workspace.provider == SnapshotProviderKind::Zfs {
-            let db = self.open_zfs_intent_db().await?;
-            let store = ah_local_db::ResourceIntentStore::new(db.pool());
+            let store = self.zfs_resource_store()?;
             ah_fs_snapshots::ZfsProvider::new()
                 .cleanup_workspace_after_intent(&store, &workspace.cleanup_token)
                 .await
@@ -405,8 +783,7 @@ impl HostFsStartingPointProvider {
     async fn delete_provider_snapshot(&self, snapshot: &SnapshotRef) -> Result<()> {
         #[cfg(all(feature = "zfs", unix))]
         if snapshot.provider == SnapshotProviderKind::Zfs {
-            let db = self.open_zfs_intent_db().await?;
-            let store = ah_local_db::ResourceIntentStore::new(db.pool());
+            let store = self.zfs_resource_store()?;
             ah_fs_snapshots::ZfsProvider::new()
                 .delete_retained_snapshot_after_intent(&store, snapshot)
                 .await
@@ -482,6 +859,198 @@ impl HostFsStartingPointProvider {
                 .map(starting_point_from_record)
                 .collect(),
         }
+    }
+
+    #[cfg(all(feature = "zfs", unix))]
+    async fn create_clean_clone_zfs(&self, repo_url: &str, commit: &str) -> Result<StartingPoint> {
+        let start = std::time::Instant::now();
+        let id = self.next_id();
+        let repo_path = Path::new(repo_url);
+        let (provider, plan, candidate, workspace, heartbeat) = self
+            .allocate_zfs_starting_point_candidate(
+                repo_path,
+                &id,
+                &format!("clean-clone-{}", id.as_str()),
+            )
+            .await?;
+
+        let operation = async {
+            let source = repo_path.to_path_buf();
+            let destination = workspace.exec_path.clone();
+            let commit = commit.to_string();
+            tokio::task::spawn_blocking(move || {
+                copy_workspace_contents(&source, &destination)?;
+                checkout_workspace_commit(&destination, &commit)
+                    .with_context(|| format!("git checkout failed for commit {commit}"))?;
+                clean_workspace(&destination).context("git clean failed")
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("clean-clone population worker failed: {error}"))??;
+            provider
+                .snapshot_starting_point_candidate(&plan, &candidate, &workspace)
+                .await
+                .context("snapshot independent clean-clone ZFS closure")
+        }
+        .await;
+        let heartbeat_result = heartbeat.stop().await;
+        let snap = match (operation, heartbeat_result) {
+            (Ok(snapshot), Ok(())) => snapshot,
+            (Err(error), Ok(())) => {
+                return Err(error).context(
+                    "clean-clone candidate remains discoverable for exact crash recovery",
+                );
+            }
+            (Ok(_), Err(error)) => {
+                return Err(error)
+                    .context("clean-clone builder heartbeat failed before atomic publication");
+            }
+            (Err(error), Err(heartbeat_error)) => {
+                return Err(error).context(format!(
+                    "clean-clone candidate remains recoverable; builder heartbeat also failed: {heartbeat_error:#}"
+                ));
+            }
+        };
+
+        let starting_point = completed_starting_point_from_snapshot(
+            id,
+            &snap,
+            repo_url,
+            commit,
+            StartingPointKind::CleanClone,
+            start.elapsed(),
+        );
+        self.publish_zfs_starting_point(&starting_point, &plan, &candidate).await
+    }
+
+    #[cfg(all(feature = "zfs", unix))]
+    async fn create_clean_build_zfs(
+        &self,
+        repo_url: &str,
+        commit: &str,
+        build_config: &BuildConfig,
+    ) -> Result<StartingPoint> {
+        let start = std::time::Instant::now();
+        let id = self.next_id();
+        let repo_path = Path::new(repo_url);
+        let base = if let Some(clean_clone) = self.clean_clone_for_commit(repo_url, commit).await? {
+            clean_clone
+        } else if let Some(clean_build) =
+            self.best_incremental_clean_build(repo_url, commit, repo_path).await?
+        {
+            clean_build
+        } else {
+            self.create_clean_clone_zfs(repo_url, commit).await?
+        };
+
+        let (provider, plan, candidate, workspace, heartbeat) = self
+            .allocate_zfs_starting_point_candidate(
+                repo_path,
+                &id,
+                &format!("clean-build-{}", id.as_str()),
+            )
+            .await?;
+        let base_snapshot = reconstruct_snapshot_ref(&base);
+        let (source_workspace, source_plan, source_intent) = match self
+            .branch_zfs_snapshot_with_intent(&base_snapshot, self.internal_branch_mode())
+            .await
+        {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                let heartbeat_error = heartbeat.stop().await.err();
+                return match heartbeat_error {
+                    Some(heartbeat_error) => Err(error).context(format!(
+                        "failed to restore clean-build base; candidate remains recoverable and heartbeat failed: {heartbeat_error:#}"
+                    )),
+                    None => Err(error).context(
+                        "failed to restore clean-build base; candidate remains recoverable",
+                    ),
+                };
+            }
+        };
+        let source_heartbeat = ZfsIntentHeartbeat::start(
+            self.zfs_resource_store()?,
+            ah_fs_snapshots::ZfsProvider::new(),
+            source_intent,
+            source_plan.targets(),
+        );
+
+        let operation = async {
+            let source = source_workspace.exec_path.clone();
+            let destination = workspace.exec_path.clone();
+            let commit = commit.to_string();
+            let build_config = build_config.clone();
+            tokio::task::spawn_blocking(move || {
+                copy_workspace_contents(&source, &destination)?;
+                checkout_workspace_commit(&destination, &commit)
+                    .with_context(|| format!("git checkout failed for commit {commit}"))?;
+                if !build_config.build_command.is_empty() {
+                    let mut command = std::process::Command::new("sh");
+                    command
+                        .args(["-c", &build_config.build_command])
+                        .current_dir(&destination)
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped());
+                    for (key, value) in &build_config.env {
+                        command.env(key, value);
+                    }
+                    let output = command.output().context("failed to run build command")?;
+                    if !output.status.success() {
+                        bail!(
+                            "build command failed: {}",
+                            String::from_utf8_lossy(&output.stderr)
+                        );
+                    }
+                }
+                Ok::<(), anyhow::Error>(())
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("clean-build population worker failed: {error}"))??;
+            provider
+                .snapshot_starting_point_candidate(&plan, &candidate, &workspace)
+                .await
+                .context("snapshot independent clean-build ZFS closure")
+        }
+        .await;
+        let heartbeat_result = heartbeat.stop().await;
+        let source_heartbeat_result = source_heartbeat.stop().await;
+        let source_cleanup = self.cleanup_provider_workspace(&source_workspace).await;
+        let snap = match (
+            operation,
+            heartbeat_result,
+            source_heartbeat_result,
+            source_cleanup,
+        ) {
+            (Ok(snapshot), Ok(()), Ok(()), Ok(())) => snapshot,
+            (operation, heartbeat, source_heartbeat, cleanup) => {
+                let mut failures = Vec::new();
+                if let Err(error) = operation {
+                    failures.push(format!("build/snapshot failed: {error:#}"));
+                }
+                if let Err(error) = heartbeat {
+                    failures.push(format!("builder heartbeat failed: {error:#}"));
+                }
+                if let Err(error) = source_heartbeat {
+                    failures.push(format!("restored base heartbeat failed: {error:#}"));
+                }
+                if let Err(error) = cleanup {
+                    failures.push(format!("restored base cleanup failed: {error:#}"));
+                }
+                bail!(
+                    "clean-build candidate remains discoverable and unpublished: {}",
+                    failures.join("; ")
+                );
+            }
+        };
+
+        let starting_point = completed_starting_point_from_snapshot(
+            id,
+            &snap,
+            repo_url,
+            commit,
+            StartingPointKind::CleanBuild,
+            start.elapsed(),
+        );
+        self.publish_zfs_starting_point(&starting_point, &plan, &candidate).await
     }
 
     async fn clean_clone_for_commit(
@@ -584,6 +1153,43 @@ fn snapshot_ref_to_starting_point(
         // by Layer 1 queries in a future milestone.
         disk_usage_bytes: 0,
         creation_duration: Duration::ZERO,
+        last_used_at: None,
+        use_count: 0,
+    }
+}
+
+fn completed_starting_point_from_snapshot(
+    id: StartingPointId,
+    snap: &SnapshotRef,
+    repo_url: &str,
+    commit: &str,
+    kind: StartingPointKind,
+    creation_duration: Duration,
+) -> StartingPoint {
+    let created_at = chrono::Utc::now();
+    StartingPoint {
+        id,
+        kind,
+        repo_url: repo_url.to_owned(),
+        base_commit: commit.to_owned(),
+        working_copy_patch: None,
+        storage: StorageBackend::FsSnapshot {
+            snapshot_id: snap.id.clone(),
+            provider_kind: snap.provider.clone(),
+            snapshot_meta: snap.meta.clone(),
+        },
+        artifact: Some(StartingPointArtifact::filesystem_snapshot(
+            snap.id.clone(),
+            snap.provider.clone(),
+            &snap.meta,
+            commit.to_owned(),
+            0,
+            creation_duration,
+            created_at,
+        )),
+        created_at,
+        disk_usage_bytes: 0,
+        creation_duration,
         last_used_at: None,
         use_count: 0,
     }
@@ -878,6 +1484,11 @@ impl StartingPointProvider for HostFsStartingPointProvider {
     /// removes all untracked files and build artifacts, snapshots the
     /// clean state, and cleans up the temporary workspace.
     async fn create_clean_clone(&self, repo_url: &str, commit: &str) -> Result<StartingPoint> {
+        #[cfg(all(feature = "zfs", unix))]
+        if self.fs_provider.kind() == SnapshotProviderKind::Zfs {
+            return self.create_clean_clone_zfs(repo_url, commit).await;
+        }
+
         let start = std::time::Instant::now();
         let id = self.next_id();
         let repo_path = std::path::Path::new(repo_url);
@@ -950,6 +1561,11 @@ impl StartingPointProvider for HostFsStartingPointProvider {
         commit: &str,
         build_config: &BuildConfig,
     ) -> Result<StartingPoint> {
+        #[cfg(all(feature = "zfs", unix))]
+        if self.fs_provider.kind() == SnapshotProviderKind::Zfs {
+            return self.create_clean_build_zfs(repo_url, commit, build_config).await;
+        }
+
         let start = std::time::Instant::now();
         let id = self.next_id();
         let repo_path = std::path::Path::new(repo_url);
@@ -1114,6 +1730,11 @@ impl StartingPointProvider for HostFsStartingPointProvider {
     /// provider cleanup remains visible and retryable through the same ID.
     async fn delete(&self, id: &StartingPointId) -> Result<()> {
         let starting_point = self.get(id).await?;
+        #[cfg(all(feature = "zfs", unix))]
+        if let Some(closure) = Self::zfs_starting_point_closure(&starting_point)? {
+            return self.delete_zfs_starting_point_closure(id, closure).await;
+        }
+
         let claim = match &self.metadata {
             HostFsMetadata::InMemory(_) => None,
             HostFsMetadata::Persistent(store) => Some(
@@ -1208,6 +1829,83 @@ mod tests {
                 let _ = writeln!(stderr, "test log: {} ({size} bytes)", self.0.display());
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zfs_builder_heartbeat_is_bounded_by_lease_ttl() {
+        let log = lifecycle_test_log("zfs-builder-heartbeat-bounded-by-lease");
+        let _failure_log = FailureLog(&log);
+        let configured = Duration::from_secs(30);
+        let short_ttl = Duration::from_secs(1);
+        let bounded = bounded_zfs_builder_heartbeat_interval(configured, short_ttl);
+        append_lifecycle_test_log(
+            &log,
+            format!(
+                "configured_ms={} short_ttl_ms={} bounded_ms={}",
+                configured.as_millis(),
+                short_ttl.as_millis(),
+                bounded.as_millis()
+            ),
+        );
+        assert_eq!(bounded, short_ttl / 3, "log={}", log.display());
+        assert!(bounded < short_ttl, "log={}", log.display());
+        assert_eq!(
+            bounded_zfs_builder_heartbeat_interval(Duration::from_secs(2), Duration::from_secs(60)),
+            Duration::from_secs(2),
+            "a healthy configured cadence must remain unchanged; log={}",
+            log.display()
+        );
+        assert_eq!(
+            bounded_zfs_builder_heartbeat_interval(
+                Duration::from_secs(1),
+                Duration::from_millis(150)
+            ),
+            Duration::from_millis(100),
+            "the cadence must remain non-zero for a sub-second test lease; log={}",
+            log.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_workspace_contents_skips_destination_nested_below_source() {
+        let log = lifecycle_test_log("copy-workspace-skips-nested-destination");
+        let _failure_log = FailureLog(&log);
+        let source = tempfile::tempdir().expect("create source workspace");
+        let destination = source.path().join("starting-point-dataset");
+        std::fs::create_dir(&destination).expect("create nested destination");
+        std::fs::write(source.path().join("README.md"), "tracked source\n")
+            .expect("write source file");
+        std::fs::create_dir(source.path().join("src")).expect("create source directory");
+        std::fs::write(source.path().join("src/lib.rs"), "pub fn source() {}\n")
+            .expect("write nested source file");
+
+        copy_workspace_contents(source.path(), &destination)
+            .expect("populate destination nested below source without recursion");
+        let copied_readme =
+            std::fs::read_to_string(destination.join("README.md")).expect("read copied README");
+        let copied_source =
+            std::fs::read_to_string(destination.join("src/lib.rs")).expect("read copied source");
+        append_lifecycle_test_log(
+            &log,
+            format!(
+                "destination={}\nreadme={copied_readme:?}\nsource={copied_source:?}",
+                destination.display()
+            ),
+        );
+        assert_eq!(copied_readme, "tracked source\n", "log={}", log.display());
+        assert_eq!(
+            copied_source,
+            "pub fn source() {}\n",
+            "log={}",
+            log.display()
+        );
+        assert!(
+            !destination.join("starting-point-dataset").exists(),
+            "the destination must never be copied into itself; log={}",
+            log.display()
+        );
     }
 
     #[tokio::test]

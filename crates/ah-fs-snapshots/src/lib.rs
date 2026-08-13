@@ -79,8 +79,8 @@ pub use agentfs::{AgentFsMode, AgentFsProvider};
 
 #[cfg(all(feature = "zfs", unix))]
 pub use zfs::{
-    ZfsProvider, ZfsRetainedSnapshotPlan, ZfsWorkspaceAllocationPlan, allocate_zfs_after_intent,
-    zfs_cleanup_targets, zfs_workspace_cleanup_token_from_intent,
+    ZfsProvider, ZfsRetainedSnapshotPlan, ZfsStartingPointPlan, ZfsWorkspaceAllocationPlan,
+    allocate_zfs_after_intent, zfs_cleanup_targets, zfs_workspace_cleanup_token_from_intent,
 };
 #[cfg(all(feature = "zfs", not(unix)))]
 pub use zfs_stub::ZfsProvider;

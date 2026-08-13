@@ -13,7 +13,9 @@ use ah_fs_snapshots_traits::{
     SnapshotRef, WorkingCopyMode,
 };
 use ah_local_db::{
-    ResourceIntent, ResourceIntentPlan, ResourceIntentStore, ResourceProvider as LedgerProvider,
+    ResourceIntent, ResourceIntentPlan, ResourceIntentState, ResourceIntentStore,
+    ResourceProvider as LedgerProvider, ZFS_STARTING_POINT_CANDIDATE_KIND,
+    ZfsStartingPointClosureIdentity,
 };
 use std::collections::HashMap;
 use std::path::Component;
@@ -51,6 +53,59 @@ pub struct ZfsRetainedSnapshotPlan {
     label: Option<String>,
     metadata: HashMap<String, String>,
     identity: ZfsResourceIdentity,
+}
+
+/// Exact write-ahead plan for one durable starting-point filesystem.
+///
+/// Starting points use an independent owned child dataset rather than retaining
+/// a snapshot below an ephemeral clone. This keeps the persistent closure
+/// complete and independently reclaimable: the direct snapshot is deleted
+/// first, followed by its dataset, with no hidden clone-origin dependency.
+#[derive(Debug, Clone)]
+pub struct ZfsStartingPointPlan {
+    closure: ZfsStartingPointClosureIdentity,
+    label: Option<String>,
+    identity: ZfsResourceIdentity,
+}
+
+impl ZfsStartingPointPlan {
+    /// Canonical two-member closure committed before either member is allocated.
+    pub fn closure(&self) -> &ZfsStartingPointClosureIdentity {
+        &self.closure
+    }
+
+    /// Durable ownership root shared by the dataset and its snapshot.
+    pub fn branch_id(&self) -> &str {
+        std::str::from_utf8(&self.identity.branch)
+            .expect("planned starting-point ZFS branch id is UTF-8")
+    }
+
+    /// Stable allocation and lease token shared by the complete closure.
+    pub fn idempotency_token(&self) -> &str {
+        std::str::from_utf8(&self.identity.lease_id)
+            .expect("planned starting-point ZFS lease id is UTF-8")
+    }
+
+    /// Tenant-scoped candidate intent that must precede substrate allocation.
+    pub fn intent_plan(&self) -> anyhow::Result<ResourceIntentPlan> {
+        Ok(ResourceIntentPlan {
+            branch_id: self.branch_id().to_string(),
+            provider: LedgerProvider::Zfs,
+            resource_kind: ZFS_STARTING_POINT_CANDIDATE_KIND.to_string(),
+            planned_name: self.closure.to_resource_identity()?,
+            idempotency_token: self.idempotency_token().to_string(),
+        })
+    }
+
+    /// Dataset member of the persistent closure.
+    pub fn dataset(&self) -> &str {
+        &self.closure.dataset
+    }
+
+    /// Snapshot member of the persistent closure.
+    pub fn snapshot(&self) -> &str {
+        &self.closure.snapshot
+    }
 }
 
 impl ZfsRetainedSnapshotPlan {
@@ -266,6 +321,220 @@ impl ZfsProvider {
                 ZFS_LIFECYCLE_RETAINED_SNAPSHOT,
             ),
         })
+    }
+
+    /// Plan an independent durable starting-point dataset and its direct
+    /// snapshot without allocating either member.
+    ///
+    /// `storage_root` identifies the stable ZFS filesystem below which the
+    /// owned child is created. Callers must pass the original project storage
+    /// root, not a temporary restored clone, so the published closure has no
+    /// unrecorded origin dependency.
+    pub fn plan_starting_point(
+        &self,
+        storage_root: &Path,
+        label: Option<&str>,
+        operation_id: &str,
+    ) -> Result<ZfsStartingPointPlan> {
+        crate::resource_provider::validate_embeddable_branch_id(operation_id)?;
+        let (source_dataset, _) = self.get_dataset_and_mountpoint_for_path(storage_root)?;
+        self.daemon_client
+            .validate_zfs_owned_create_protocol(&source_dataset)
+            .map_err(|error| {
+                ah_fs_snapshots_traits::Error::provider(format!(
+                    "ZFS daemon cannot allocate a starting-point child below '{source_dataset}': {error}"
+                ))
+            })?;
+
+        let branch_id = format!("starting-point-{operation_id}");
+        let token = format!("zfs-starting-point-{operation_id}");
+        let dataset = format!("{source_dataset}/ah_starting_point_{operation_id}");
+        let snapshot =
+            crate::resource_provider::zfs_identity::plan_snapshot_name(&dataset, &branch_id);
+        let closure = ZfsStartingPointClosureIdentity::new(dataset, snapshot)
+            .map_err(|error| ah_fs_snapshots_traits::Error::provider(error.to_string()))?;
+        Ok(ZfsStartingPointPlan {
+            closure,
+            label: label.map(str::to_string),
+            identity: Self::planned_identity(&branch_id, &token, &Self::resource_owner()),
+        })
+    }
+
+    fn validate_starting_point_candidate(
+        plan: &ZfsStartingPointPlan,
+        candidate: &ResourceIntent,
+    ) -> anyhow::Result<()> {
+        let planned_name = plan.closure.to_resource_identity()?;
+        if candidate.provider != LedgerProvider::Zfs
+            || candidate.resource_kind != ZFS_STARTING_POINT_CANDIDATE_KIND
+            || candidate.branch_id != plan.branch_id()
+            || candidate.idempotency_token != plan.idempotency_token()
+            || candidate.planned_name != planned_name
+            || candidate.state != ResourceIntentState::Creating
+            || candidate.resource_identity.is_some()
+        {
+            anyhow::bail!(
+                "ZFS starting-point allocation requires the exact unpromoted candidate intent"
+            );
+        }
+        Ok(())
+    }
+
+    /// Allocate the independent dataset after its complete closure candidate is
+    /// durable. The returned workspace is the persistent dataset itself; callers
+    /// populate and snapshot it before atomically publishing the candidate.
+    pub async fn allocate_starting_point_after_candidate(
+        &self,
+        plan: &ZfsStartingPointPlan,
+        candidate: &ResourceIntent,
+        mode: WorkingCopyMode,
+    ) -> anyhow::Result<PreparedWorkspace> {
+        let provider = self.clone();
+        let allocation_plan = plan.clone();
+        self.allocate_starting_point_after_candidate_with(plan, candidate, move || async move {
+            tokio::task::spawn_blocking(move || {
+                let mountpoint = provider
+                    .daemon_client
+                    .create_zfs_owned(allocation_plan.dataset(), allocation_plan.identity.clone())
+                    .map_err(|error| {
+                        anyhow::anyhow!(
+                            "failed to create or adopt starting-point ZFS dataset '{}': {error}",
+                            allocation_plan.dataset()
+                        )
+                    })?;
+                let exec_path = PathBuf::from(mountpoint);
+                if !exec_path.is_dir() {
+                    anyhow::bail!(
+                        "starting-point ZFS dataset '{}' returned unusable mountpoint '{}'",
+                        allocation_plan.dataset(),
+                        exec_path.display()
+                    );
+                }
+                Ok(PreparedWorkspace {
+                    exec_path,
+                    working_copy: mode,
+                    provider: SnapshotProviderKind::Zfs,
+                    cleanup_token: format!(
+                        "zfs:starting-point-candidate:{}",
+                        allocation_plan.idempotency_token()
+                    ),
+                })
+            })
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("starting-point ZFS allocation worker failed: {error}")
+            })?
+        })
+        .await
+    }
+
+    async fn allocate_starting_point_after_candidate_with<F, Fut>(
+        &self,
+        plan: &ZfsStartingPointPlan,
+        candidate: &ResourceIntent,
+        allocate: F,
+    ) -> anyhow::Result<PreparedWorkspace>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<PreparedWorkspace>>,
+    {
+        Self::validate_starting_point_candidate(plan, candidate)?;
+        allocate().await
+    }
+
+    /// Snapshot a populated candidate dataset under the same exact authority.
+    /// This does not promote the candidate; publication remains a separate
+    /// tenant-scoped atomic database operation.
+    pub async fn snapshot_starting_point_candidate(
+        &self,
+        plan: &ZfsStartingPointPlan,
+        candidate: &ResourceIntent,
+        workspace: &PreparedWorkspace,
+    ) -> anyhow::Result<SnapshotRef> {
+        Self::validate_starting_point_candidate(plan, candidate)?;
+        if workspace.provider != SnapshotProviderKind::Zfs {
+            anyhow::bail!("starting-point ZFS snapshot received a non-ZFS workspace");
+        }
+        let provider = self.clone();
+        let allocation_plan = plan.clone();
+        let workspace_path = workspace.exec_path.clone();
+        tokio::task::spawn_blocking(move || {
+            provider
+                .daemon_client
+                .snapshot_zfs_owned(
+                    allocation_plan.dataset(),
+                    allocation_plan.snapshot(),
+                    allocation_plan.identity.clone(),
+                )
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "failed to create or adopt starting-point ZFS snapshot '{}': {error}",
+                        allocation_plan.snapshot()
+                    )
+                })?;
+            let mut metadata = HashMap::new();
+            metadata.insert("dataset".to_string(), allocation_plan.dataset().to_string());
+            metadata.insert(
+                "mountpoint".to_string(),
+                workspace_path.to_string_lossy().to_string(),
+            );
+            metadata.insert(
+                "workspace_path".to_string(),
+                workspace_path.to_string_lossy().to_string(),
+            );
+            metadata.insert("timestamp".to_string(), chrono::Utc::now().to_rfc3339());
+            metadata.insert("zfs_starting_point_closure".to_string(), "v1".to_string());
+            metadata.insert(
+                "resource_branch_id".to_string(),
+                allocation_plan.branch_id().to_string(),
+            );
+            metadata.insert(
+                "resource_intent_token".to_string(),
+                allocation_plan.idempotency_token().to_string(),
+            );
+            Ok(SnapshotRef {
+                id: allocation_plan.snapshot().to_string(),
+                label: allocation_plan.label.clone(),
+                provider: SnapshotProviderKind::Zfs,
+                meta: metadata,
+            })
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("starting-point ZFS snapshot worker failed: {error}"))?
+    }
+
+    /// Delete an exact published starting-point closure. The direct snapshot is
+    /// always deleted before its dataset; no recursive destroy is issued.
+    pub fn delete_starting_point_closure_exact(
+        &self,
+        closure: &ZfsStartingPointClosureIdentity,
+        branch_id: &str,
+        lease_id: &str,
+    ) -> Result<()> {
+        let actions = zfs_starting_point_cleanup_plan(closure)?;
+        execute_zfs_cleanup_plan(
+            &self.daemon_client,
+            &actions,
+            ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+            Some((branch_id, lease_id)),
+        )
+    }
+
+    /// Confirm both exact closure members absent before durable finalization.
+    pub fn confirm_starting_point_closure_absent_exact(
+        &self,
+        closure: &ZfsStartingPointClosureIdentity,
+        branch_id: &str,
+        lease_id: &str,
+    ) -> Result<bool> {
+        let policy =
+            Self::exact_resource_policy(ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, branch_id, lease_id);
+        for target in [&closure.snapshot, &closure.dataset] {
+            self.daemon_client
+                .confirm_zfs_absent_exact(target, policy.clone())
+                .map_err(|error| ah_fs_snapshots_traits::Error::provider(error.to_string()))?;
+        }
+        Ok(true)
     }
 
     fn allocate_retained_snapshot_plan(
@@ -1659,6 +1928,19 @@ fn zfs_snapshot_cleanup_plan(snapshot: &str) -> Result<Vec<ZfsCleanupAction>> {
     Ok(vec![ZfsCleanupAction::Delete(snapshot.to_string())])
 }
 
+fn zfs_starting_point_cleanup_plan(
+    closure: &ZfsStartingPointClosureIdentity,
+) -> Result<Vec<ZfsCleanupAction>> {
+    closure
+        .to_resource_identity()
+        .map_err(|error| ah_fs_snapshots_traits::Error::provider(error.to_string()))?;
+    Ok(vec![
+        ZfsCleanupAction::Delete(closure.snapshot.clone()),
+        ZfsCleanupAction::Unmount(closure.dataset.clone()),
+        ZfsCleanupAction::Delete(closure.dataset.clone()),
+    ])
+}
+
 fn validate_zfs_snapshot_client_lifecycle(snap: &SnapshotRef) -> Result<()> {
     if snap
         .meta
@@ -2194,7 +2476,10 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("system clock before UNIX_EPOCH")
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-fs-snapshots-zfs");
+        std::fs::create_dir_all(&directory).expect("create persistent ZFS provider log directory");
+        let path = directory.join(format!(
             "ah-test-zfs-{test_name}-{}-{now}.log",
             std::process::id()
         ));
@@ -2221,6 +2506,166 @@ mod tests {
     fn test_zfs_provider_creation() {
         let provider = ZfsProvider::new();
         assert_eq!(provider.kind(), SnapshotProviderKind::Zfs);
+    }
+
+    fn deterministic_starting_point_plan(label: &str) -> ZfsStartingPointPlan {
+        let dataset = format!("pool/project/ah_starting_point_{label}");
+        let branch = format!("starting-point-{label}");
+        let token = format!("zfs-starting-point-{label}");
+        ZfsStartingPointPlan {
+            closure: ZfsStartingPointClosureIdentity::new(
+                &dataset,
+                format!("{dataset}@ah_snapshot_{label}"),
+            )
+            .expect("valid deterministic closure"),
+            label: Some(label.to_string()),
+            identity: ZfsProvider::planned_identity(&branch, &token, "test-owner"),
+        }
+    }
+
+    #[tokio::test]
+    async fn starting_point_candidate_is_durable_before_allocation_callback() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let log = write_test_log(
+            "starting-point-intent-before-allocation",
+            "candidate must be durable and exact before allocation callback\n",
+        );
+        let _failure_log = FailureLog(&log);
+        let db = ah_local_db::Database::open_in_memory().await.expect("open database");
+        let tenant = ah_local_db::TenantContext::default();
+        let starting_points = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
+        let resources = starting_points.resource_intent_store();
+        let plan = deterministic_starting_point_plan("intent-before-allocation");
+        resources.ensure_branch(plan.branch_id()).await.expect("commit branch first");
+        let candidate = starting_points
+            .commit_zfs_candidate(&plan.intent_plan().expect("candidate plan"))
+            .await
+            .expect("commit exact candidate");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let callback_attempts = attempts.clone();
+        let callback_store = resources.clone();
+        let callback_intent = candidate.id.clone();
+
+        let workspace = ZfsProvider::new()
+            .allocate_starting_point_after_candidate_with(&plan, &candidate, move || async move {
+                let durable = callback_store.get(&callback_intent).await?.ok_or_else(|| {
+                    ah_local_db::Error::generic("candidate missing at allocation")
+                })?;
+                if durable.state != ResourceIntentState::Creating {
+                    return Err(anyhow::anyhow!("candidate was promoted before allocation"));
+                }
+                callback_attempts.fetch_add(1, Ordering::SeqCst);
+                Ok(PreparedWorkspace {
+                    exec_path: PathBuf::from("/deterministic/starting-point"),
+                    working_copy: WorkingCopyMode::CowOverlay,
+                    provider: SnapshotProviderKind::Zfs,
+                    cleanup_token: "not-cleanup-authority".to_string(),
+                })
+            })
+            .await
+            .unwrap_or_else(|error| panic!("allocate callback: {error:#}; log={}", log.display()));
+        assert_eq!(
+            workspace.provider,
+            SnapshotProviderKind::Zfs,
+            "log={}",
+            log.display()
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1, "log={}", log.display());
+
+        let mut mismatched = candidate.clone();
+        mismatched.branch_id.push_str("-foreign");
+        ZfsProvider::new()
+            .allocate_starting_point_after_candidate_with(&plan, &mismatched, || async {
+                panic!("mismatched candidate reached allocation side effect")
+            })
+            .await
+            .expect_err("mismatched candidate must fail before allocation");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1, "log={}", log.display());
+    }
+
+    #[tokio::test]
+    async fn failed_starting_point_allocation_keeps_unpublished_candidate_reclaimable() {
+        let log = write_test_log(
+            "starting-point-allocation-failure",
+            "injected allocation failure must leave creating candidate and no metadata\n",
+        );
+        let _failure_log = FailureLog(&log);
+        let db = ah_local_db::Database::open_in_memory().await.expect("open database");
+        let tenant = ah_local_db::TenantContext::default();
+        let starting_points = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
+        let resources = starting_points.resource_intent_store();
+        let plan = deterministic_starting_point_plan("allocation-failure");
+        resources.ensure_branch(plan.branch_id()).await.expect("commit branch first");
+        let candidate = starting_points
+            .commit_zfs_candidate(&plan.intent_plan().expect("candidate plan"))
+            .await
+            .expect("commit exact candidate");
+
+        ZfsProvider::new()
+            .allocate_starting_point_after_candidate_with(&plan, &candidate, || async {
+                anyhow::bail!("injected substrate allocation failure")
+            })
+            .await
+            .expect_err("allocation failure must propagate");
+        let durable = resources
+            .get(&candidate.id)
+            .await
+            .expect("read candidate")
+            .expect("candidate remains");
+        assert_eq!(
+            durable.state,
+            ResourceIntentState::Creating,
+            "log={}",
+            log.display()
+        );
+        assert!(durable.resource_identity.is_none(), "log={}", log.display());
+        assert!(
+            starting_points.list_all().await.expect("list metadata").is_empty(),
+            "failed candidate must not be auto-published; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn starting_point_cleanup_is_exact_child_before_parent_without_recursive_actions() {
+        let log = write_test_log(
+            "starting-point-exact-cleanup-order",
+            "direct snapshot delete, exact unmount, exact dataset delete; no recursive action\n",
+        );
+        let _failure_log = FailureLog(&log);
+        let closure = deterministic_starting_point_plan("cleanup-order").closure;
+        let plan = zfs_starting_point_cleanup_plan(&closure).expect("valid cleanup plan");
+        assert_eq!(
+            plan,
+            vec![
+                ZfsCleanupAction::Delete(closure.snapshot.clone()),
+                ZfsCleanupAction::Unmount(closure.dataset.clone()),
+                ZfsCleanupAction::Delete(closure.dataset.clone()),
+            ],
+            "log={}",
+            log.display()
+        );
+        assert!(
+            plan.iter()
+                .all(|action| !matches!(action, ZfsCleanupAction::RemoveDirectory(_))),
+            "starting-point teardown must never use recursive directory deletion; log={}",
+            log.display()
+        );
+
+        let executor = RecordingZfsCleanupExecutor::default();
+        execute_zfs_cleanup_plan(
+            &executor,
+            &plan,
+            ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+            Some((
+                "starting-point-cleanup-order",
+                "zfs-starting-point-cleanup-order",
+            )),
+        )
+        .expect("execute deterministic exact cleanup");
+        assert_eq!(executor.actions(), plan, "log={}", log.display());
     }
 
     #[test]

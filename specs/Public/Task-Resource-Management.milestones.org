@@ -2736,11 +2736,13 @@
 
     Session wrappers heartbeat the owning process for its full lifetime. The
     reconciler renews the ZFS substrate lease only while that durable owner is
-    fresh. Branch-row serialization and compare-and-set transitions establish a
-    strict renewal/delete order: once termination wins, late heartbeat or lease
-    renewal cannot revive the closure; while renewal wins, teardown revalidates
-    before deletion. Stopped owners become eligible after the bounded heartbeat
-    salvage interval and substrate lease expiry.
+    fresh. Renewal checks exact active branch/intent authority before and after
+    the provider operation without holding a database transaction across the
+    provider await. A concurrent termination may proceed; the post-operation
+    fence then reports lost authority, and exact immutable branch/token identity
+    prevents the late operation from touching a replacement resource. Stopped
+    owners become eligible after the bounded heartbeat salvage interval and
+    substrate lease expiry.
 
 *** Verification Evidence
     Independent acceptance is in progress. Observed results as of 2026-08-13:
