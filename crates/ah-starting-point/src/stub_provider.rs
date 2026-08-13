@@ -68,6 +68,13 @@ impl StubFsSnapshotProvider {
             cleanup_error: Some(error.into()),
         }
     }
+
+    fn cleanup_result(&self) -> ah_fs_snapshots_traits::Result<()> {
+        match &self.cleanup_error {
+            Some(error) => Err(ah_fs_snapshots_traits::Error::snapshot_cleanup(error)),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Default for StubFsSnapshotProvider {
@@ -146,10 +153,11 @@ impl FsSnapshotProvider for StubFsSnapshotProvider {
         Ok(Vec::new())
     }
 
+    fn delete_snapshot(&self, _snap: &SnapshotRef) -> ah_fs_snapshots_traits::Result<()> {
+        self.cleanup_result()
+    }
+
     fn cleanup(&self, _token: &str) -> ah_fs_snapshots_traits::Result<()> {
-        match &self.cleanup_error {
-            Some(error) => Err(ah_fs_snapshots_traits::Error::snapshot_cleanup(error)),
-            None => Ok(()),
-        }
+        self.cleanup_result()
     }
 }

@@ -27,10 +27,65 @@
 //! temp git repos.
 
 use ah_domain_types::fs_snapshots::{SnapshotProviderKind, WorkingCopyMode};
-use ah_domain_types::starting_point::StartingPointKind;
-use ah_fs_snapshots_traits::PreparedWorkspace;
-use ah_starting_point::{HostFsStartingPointProvider, StartingPointProvider};
-use std::path::PathBuf;
+use ah_domain_types::starting_point::{StartingPointKind, StorageBackend};
+use ah_fs_snapshots_traits::{FsSnapshotProvider, PreparedWorkspace};
+use ah_starting_point::{
+    HostFsStartingPointProvider, InMemoryAgentFsProvider, StartingPointProvider,
+};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static LOG_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+struct TestLog {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-starting-point-agentfs-inmemory");
+        std::fs::create_dir_all(&directory).expect("create AgentFS test log directory");
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before Unix epoch")
+            .as_nanos();
+        let sequence = LOG_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!(
+            "{name}-{}-{nanos}-{sequence}.log",
+            std::process::id()
+        ));
+        let file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .expect("create unique AgentFS test log");
+        let mut log = Self { path, file };
+        log.record(format!("test={name}"));
+        log
+    }
+
+    fn record(&mut self, message: impl AsRef<str>) {
+        writeln!(self.file, "{}", message.as_ref()).expect("write AgentFS test log");
+        self.file.flush().expect("flush AgentFS test log");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test log: {} ({size} bytes)",
+                self.path.display()
+            );
+        }
+    }
+}
 
 /// A freshly created in-memory provider should have no starting points.
 #[tokio::test]
@@ -119,6 +174,7 @@ async fn test_in_memory_provider_dirty_create_and_find() {
 /// 4. Verify storage stats and deletion.
 #[tokio::test]
 async fn test_in_memory_provider_snapshot_round_trip() {
+    let mut log = TestLog::new("in-memory-provider-snapshot-round-trip");
     let provider = HostFsStartingPointProvider::in_memory();
 
     let workspace = PreparedWorkspace {
@@ -133,6 +189,18 @@ async fn test_in_memory_provider_snapshot_round_trip() {
     // Capture dirty state -- this creates a REAL FsCore snapshot via snapshot_now().
     let dirty_sp = provider.capture_dirty(&workspace).await.expect("capture_dirty should succeed");
     assert_eq!(dirty_sp.kind, StartingPointKind::Dirty);
+    let StorageBackend::FsSnapshot { snapshot_id, .. } = &dirty_sp.storage;
+    log.record(format!("snapshot_id={snapshot_id}"));
+    assert_eq!(
+        snapshot_id.len(),
+        agentfs_core::SnapshotId::ENCODED_HEX_LEN,
+        "starting-point storage must carry a canonical SnapshotId"
+    );
+    assert_eq!(
+        snapshot_id.parse::<agentfs_core::SnapshotId>().map(|id| id.to_string()),
+        Ok(snapshot_id.clone()),
+        "stored SnapshotId must round-trip canonically"
+    );
 
     // Prepare a workspace from the dirty starting point. This exercises
     // the real branch_from_snapshot path because capture_dirty stored a
@@ -145,6 +213,23 @@ async fn test_in_memory_provider_snapshot_round_trip() {
         !workspace2.cleanup_token.is_empty(),
         "dirty workspace should have a cleanup token"
     );
+    log.record(format!(
+        "workspace_cleanup_token={}",
+        workspace2.cleanup_token
+    ));
+    assert_eq!(
+        workspace2.cleanup_token.len(),
+        agentfs_core::BranchId::ENCODED_HEX_LEN,
+        "workspace cleanup must carry a canonical BranchId"
+    );
+    assert_eq!(
+        workspace2
+            .cleanup_token
+            .parse::<agentfs_core::BranchId>()
+            .map(|id| id.to_string()),
+        Ok(workspace2.cleanup_token.clone()),
+        "workspace BranchId must round-trip canonically"
+    );
 
     // Storage stats should reflect our entries.
     let stats = provider.storage_stats().await.expect("storage_stats should succeed");
@@ -153,8 +238,76 @@ async fn test_in_memory_provider_snapshot_round_trip() {
         "should have 1 starting point (dirty)"
     );
 
-    // Delete the dirty starting point.
+    // A derived branch keeps its source snapshot busy. Reclaim the branch via
+    // its BranchId token before deleting the retained snapshot via SnapshotId.
+    provider
+        .cleanup_workspace(&workspace2)
+        .await
+        .expect("cleanup prepared workspace should succeed");
+    log.record("workspace_cleanup=success");
+
+    // Delete the dirty starting point and its backing snapshot.
     provider.delete(&dirty_sp.id).await.expect("delete should succeed");
+    log.record("snapshot_delete=success");
     let list = provider.list(&repo_url).await.expect("list should succeed after delete");
     assert_eq!(list.len(), 0, "repo should have no entries after delete");
+}
+
+/// Snapshot deletion must consume the 32-character SnapshotId contract, while
+/// workspace cleanup must continue to reject it as a BranchId token.
+#[test]
+fn test_in_memory_agentfs_snapshot_delete_does_not_use_branch_cleanup() {
+    let mut log = TestLog::new("in-memory-agentfs-snapshot-delete-not-branch-cleanup");
+    let provider = InMemoryAgentFsProvider::new();
+    let default_branch_token = agentfs_core::BranchId::DEFAULT.to_string();
+    let default_cleanup_error = provider
+        .cleanup(&default_branch_token)
+        .expect_err("the default branch must not be accepted as workspace cleanup authority");
+    log.record(format!(
+        "default_branch_cleanup_rejection={default_cleanup_error}"
+    ));
+    assert!(
+        default_cleanup_error
+            .to_string()
+            .contains("default AgentFS branch is not valid workspace cleanup authority"),
+        "cleanup must reject a canonical but unsafe default branch token"
+    );
+    assert!(
+        provider.core().branch_exists(agentfs_core::BranchId::DEFAULT),
+        "rejected cleanup must preserve the default branch"
+    );
+    let workspace = PreparedWorkspace {
+        exec_path: PathBuf::from("/tmp/ah-test-snapshot-delete"),
+        working_copy: WorkingCopyMode::Worktree,
+        provider: SnapshotProviderKind::AgentFs,
+        cleanup_token: "unused-workspace-token".to_string(),
+    };
+    let snapshot = provider
+        .snapshot_now(&workspace, Some("delete-contract"))
+        .expect("create AgentFS snapshot");
+    log.record(format!("snapshot={snapshot:?}"));
+
+    assert_eq!(snapshot.id.len(), agentfs_core::SnapshotId::ENCODED_HEX_LEN);
+    let cleanup_error = provider
+        .cleanup(&snapshot.id)
+        .expect_err("a SnapshotId must not be accepted as BranchId cleanup authority");
+    log.record(format!("branch_cleanup_rejection={cleanup_error}"));
+    assert!(
+        cleanup_error.to_string().contains("expected 16 lowercase hex characters"),
+        "snapshot/branch width confusion must be rejected explicitly"
+    );
+    assert_eq!(
+        provider.core().snapshot_list().len(),
+        1,
+        "rejected branch cleanup must not delete the snapshot"
+    );
+
+    provider
+        .delete_retained_snapshot(&snapshot)
+        .expect("delete snapshot through retained-snapshot contract");
+    log.record("snapshot_delete=success");
+    assert!(
+        provider.core().snapshot_list().is_empty(),
+        "snapshot deletion must reclaim the exact snapshot"
+    );
 }

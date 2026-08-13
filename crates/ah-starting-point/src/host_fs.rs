@@ -414,9 +414,7 @@ impl HostFsStartingPointProvider {
             return Ok(());
         }
 
-        self.fs_provider
-            .cleanup(snapshot.meta.get("cleanup_token").map(String::as_str).unwrap_or(&snapshot.id))
-            .map_err(anyhow::Error::from)
+        self.fs_provider.delete_retained_snapshot(snapshot).map_err(anyhow::Error::from)
     }
 
     /// Generate the next unique starting point ID.

@@ -9,14 +9,38 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+fn validate_canonical_lower_hex(
+    value: &str,
+    expected_len: usize,
+    identifier: &str,
+) -> Result<(), String> {
+    if value.len() != expected_len {
+        return Err(format!(
+            "Invalid {identifier} length: expected {expected_len} lowercase hex characters, got {}",
+            value.len()
+        ));
+    }
+
+    if let Some((index, byte)) = value
+        .bytes()
+        .enumerate()
+        .find(|(_, byte)| !matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(format!(
+            "Invalid {identifier}: expected canonical lowercase hex, found byte 0x{byte:02x} at offset {index}"
+        ));
+    }
+
+    Ok(())
+}
+
 /// Opaque snapshot identifier (ULID-like)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SnapshotId(pub [u8; 16]);
 
 impl fmt::Display for SnapshotId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Convert to base32hex string (ULID format)
-        let mut s = String::with_capacity(26);
+        let mut s = String::with_capacity(Self::ENCODED_HEX_LEN);
         for &byte in &self.0 {
             s.push_str(&format!("{:02x}", byte));
         }
@@ -28,15 +52,10 @@ impl FromStr for SnapshotId {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s.len() != 32 {
-            return Err("Invalid length".to_string());
-        }
+        validate_canonical_lower_hex(s, Self::ENCODED_HEX_LEN, "snapshot ID")?;
 
         let mut bytes = [0u8; 16];
         for (i, chunk) in s.as_bytes().chunks(2).enumerate() {
-            if chunk.len() != 2 {
-                return Err("Invalid hex".to_string());
-            }
             bytes[i] =
                 u8::from_str_radix(std::str::from_utf8(chunk).map_err(|_| "Invalid UTF-8")?, 16)
                     .map_err(|_| "Invalid hex digit")?;
@@ -156,6 +175,9 @@ pub struct AgentFsSnapshotMetadata {
 }
 
 impl SnapshotId {
+    /// Width of the canonical lowercase hexadecimal wire encoding.
+    pub const ENCODED_HEX_LEN: usize = 32;
+
     pub fn new() -> Self {
         Self(Self::generate_ulid())
     }
@@ -196,12 +218,7 @@ impl std::str::FromStr for BranchId {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s.len() != 16 {
-            return Err(format!(
-                "Invalid length: expected 16 hex characters, got {}",
-                s.len()
-            ));
-        }
+        validate_canonical_lower_hex(s, Self::ENCODED_HEX_LEN, "branch ID")?;
 
         let id = u64::from_str_radix(s, 16).map_err(|e| format!("Invalid hex digit: {}", e))?;
 
@@ -210,6 +227,15 @@ impl std::str::FromStr for BranchId {
 }
 
 impl BranchId {
+    /// Width of the canonical lowercase hexadecimal wire encoding.
+    ///
+    /// AgentFS used a 32-character branch encoding before branches migrated
+    /// from 128-bit byte arrays to `u64`. That migration was coordinated
+    /// across the protocol and mount paths; accepting the old width here
+    /// would make a current 32-character [`SnapshotId`] ambiguous with a
+    /// branch ID.
+    pub const ENCODED_HEX_LEN: usize = 16;
+
     pub fn new() -> Self {
         Self(Self::generate_id())
     }
@@ -234,6 +260,111 @@ impl BranchId {
 impl Default for BranchId {
     fn default() -> Self {
         Self::DEFAULT
+    }
+}
+
+#[cfg(test)]
+mod identifier_encoding_tests {
+    use super::{BranchId, SnapshotId};
+    use std::io::Write as _;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static LOG_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    struct TestLog {
+        path: PathBuf,
+        file: std::fs::File,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/test-logs/agentfs-core-identifiers");
+            std::fs::create_dir_all(&directory).expect("create identifier test log directory");
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock before Unix epoch")
+                .as_nanos();
+            let sequence = LOG_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let path = directory.join(format!(
+                "{name}-{}-{nanos}-{sequence}.log",
+                std::process::id()
+            ));
+            let file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+                .expect("create unique identifier test log");
+            let mut log = Self { path, file };
+            log.record(format!("test={name}"));
+            log
+        }
+
+        fn record(&mut self, message: impl AsRef<str>) {
+            writeln!(self.file, "{}", message.as_ref()).expect("write identifier test log");
+            self.file.flush().expect("flush identifier test log");
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.path.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn agentfs_id_text_encodings_are_canonical_and_unambiguous() {
+        let mut log = TestLog::new("agentfs-id-text-encodings-canonical-unambiguous");
+        let branch = BranchId(0x0123_4567_89ab_cdef);
+        let branch_text = branch.to_string();
+        let snapshot = SnapshotId([
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ]);
+        let snapshot_text = snapshot.to_string();
+        log.record(format!(
+            "branch={branch_text}\nsnapshot={snapshot_text}\nbranch_width={}\nsnapshot_width={}",
+            BranchId::ENCODED_HEX_LEN,
+            SnapshotId::ENCODED_HEX_LEN
+        ));
+
+        assert_eq!(branch_text.len(), BranchId::ENCODED_HEX_LEN);
+        assert_eq!(branch_text.parse::<BranchId>(), Ok(branch));
+        assert_eq!(snapshot_text.len(), SnapshotId::ENCODED_HEX_LEN);
+        assert_eq!(snapshot_text.parse::<SnapshotId>(), Ok(snapshot));
+
+        let invalid_branches = [
+            "0123456789ABCDEF",
+            "0123456789abcde",
+            "0123456789abcdef0",
+            "00000000000000000123456789abcdef",
+            "0123456789abcde/",
+        ];
+        for value in invalid_branches {
+            let result = value.parse::<BranchId>();
+            log.record(format!("rejected_branch={value:?} result={result:?}"));
+            assert!(result.is_err(), "noncanonical branch ID was accepted");
+        }
+
+        let invalid_snapshots = [
+            "0123456789ABCDEFFEDCBA9876543210",
+            "0123456789abcdef",
+            "0123456789abcdeffedcba987654321/",
+        ];
+        for value in invalid_snapshots {
+            let result = value.parse::<SnapshotId>();
+            log.record(format!("rejected_snapshot={value:?} result={result:?}"));
+            assert!(result.is_err(), "noncanonical snapshot ID was accepted");
+        }
     }
 }
 
