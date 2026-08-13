@@ -1905,6 +1905,77 @@ impl RestTaskHarness {
         self.session_id.clone().context("session id missing after launch")
     }
 
+    /// Wait until the production executor transitions the session to `Running`.
+    ///
+    /// Task creation intentionally returns while the session is queued. Tests
+    /// that exercise a running session must synchronize on its durable status
+    /// event rather than racing the executor's polling interval.
+    pub async fn wait_for_live_session(&self, session_id: &str) -> Result<()> {
+        let state = self
+            .app_state
+            .as_ref()
+            .context("wait_for_live_session requires retained AppState (multi-participant mode)")?;
+        let mut events = state
+            .session_store
+            .subscribe_session_events(session_id)
+            .await
+            .with_context(|| format!("subscribe to session {session_id} lifecycle"))?;
+
+        let current = state
+            .session_store
+            .get_session(session_id)
+            .await
+            .with_context(|| format!("read current session {session_id} status"))?
+            .with_context(|| format!("session {session_id} disappeared before becoming live"))?
+            .session
+            .status;
+        match current {
+            ah_rest_api_contract::SessionStatus::Running => return Ok(()),
+            ah_rest_api_contract::SessionStatus::Stopped
+            | ah_rest_api_contract::SessionStatus::Completed
+            | ah_rest_api_contract::SessionStatus::Failed
+            | ah_rest_api_contract::SessionStatus::Cancelled => {
+                anyhow::bail!("session {session_id} reached {current} before becoming live");
+            }
+            _ => {}
+        }
+
+        tokio::time::timeout(self.timeout, async {
+            loop {
+                match events.recv().await {
+                    Ok(ah_rest_api_contract::SessionEvent::Status(status))
+                        if status.status == ah_rest_api_contract::SessionStatus::Running =>
+                    {
+                        return Ok(());
+                    }
+                    Ok(ah_rest_api_contract::SessionEvent::Status(status))
+                        if matches!(
+                            status.status,
+                            ah_rest_api_contract::SessionStatus::Stopped
+                                | ah_rest_api_contract::SessionStatus::Completed
+                                | ah_rest_api_contract::SessionStatus::Failed
+                                | ah_rest_api_contract::SessionStatus::Cancelled
+                        ) =>
+                    {
+                        anyhow::bail!(
+                            "session {session_id} reached {} before becoming live",
+                            status.status
+                        );
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        anyhow::bail!(
+                            "session {session_id} lifecycle stream closed before Running"
+                        );
+                    }
+                }
+            }
+        })
+        .await
+        .with_context(|| format!("session {session_id} did not become live in time"))??;
+        Ok(())
+    }
+
     /// The session's provisioned workspace mount path (the resolver's org.toml
     /// root), captured from `get_session` after launch.
     pub fn mount_path(&self) -> Option<&PathBuf> {

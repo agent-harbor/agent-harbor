@@ -121,6 +121,7 @@ fn open_resume_generation(events: &[SessionEvent]) -> RunningAgentResult<Option<
 pub struct LiveAgentBridge {
     session_id: String,
     controller: Arc<dyn TaskController>,
+    session_store: Option<Arc<dyn SessionStore>>,
     running: bool,
     events_tx: broadcast::Sender<ah_core::task_manager::SessionEvent>,
 }
@@ -138,9 +139,54 @@ impl LiveAgentBridge {
         Self {
             session_id: session_id.into(),
             controller,
+            session_store: None,
             running,
             events_tx,
         }
+    }
+
+    /// Re-check persisted liveness immediately before probing or using the
+    /// live transport. The fixed `running` value remains the fallback for
+    /// bridges outside the REST delivery boundary and for transient store
+    /// read failures in `is_running`; `send_input` reports those failures.
+    pub fn with_session_store(mut self, session_store: Arc<dyn SessionStore>) -> Self {
+        self.session_store = Some(session_store);
+        self
+    }
+
+    async fn current_status(&self) -> RunningAgentResult<Option<SessionStatus>> {
+        let Some(store) = self.session_store.as_ref() else {
+            return Ok(None);
+        };
+        store
+            .get_session(&self.session_id)
+            .await
+            .map(|session| session.map(|internal| internal.session.status))
+            .map_err(|error| {
+                RunningAgentError::Transport(format!(
+                    "failed to refresh session {} at the live transport boundary: {error}",
+                    self.session_id
+                ))
+            })
+    }
+
+    async fn require_live_transport(&self) -> RunningAgentResult<()> {
+        let Some(status) = self.current_status().await? else {
+            if self.session_store.is_some() {
+                return Err(RunningAgentError::not_running(format!(
+                    "session {} disappeared before live delivery",
+                    self.session_id
+                )));
+            }
+            return Ok(());
+        };
+        if status != SessionStatus::Running {
+            return Err(RunningAgentError::not_running(format!(
+                "session {} changed to {status} before live delivery",
+                self.session_id
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -158,6 +204,7 @@ impl RunningAgent for LiveAgentBridge {
     }
 
     async fn send_input(&self, input: AgentInput) -> RunningAgentResult<()> {
+        self.require_live_transport().await?;
         match input {
             AgentInput::Prompt(text) => self
                 .controller
@@ -203,7 +250,11 @@ impl RunningAgent for LiveAgentBridge {
     }
 
     async fn is_running(&self) -> bool {
-        self.running
+        match self.current_status().await {
+            Ok(Some(status)) => status == SessionStatus::Running,
+            Ok(None) if self.session_store.is_some() => false,
+            Ok(None) | Err(_) => self.running,
+        }
     }
 }
 
@@ -342,6 +393,30 @@ impl RestSessionResumer {
         session_id: &str,
         queued: &[String],
     ) -> RunningAgentResult<SharedRunningAgent> {
+        // `Session::liveness` and process materialization are separated by an
+        // await boundary. Re-check before invoking either controller-owned or
+        // local-fork resume machinery. A mismatch here is definitively
+        // pre-transport, so callers may surface a retryable routing conflict;
+        // failures after this point remain ambiguous and must never fall back
+        // to live injection.
+        let current_status = self
+            .session_store
+            .get_session(session_id)
+            .await
+            .map_err(|error| RunningAgentError::Transport(error.to_string()))?
+            .ok_or_else(|| {
+                RunningAgentError::not_running(format!(
+                    "session {session_id} disappeared before dormant resume"
+                ))
+            })?
+            .session
+            .status;
+        if current_status.liveness() != ah_rest_api_contract::SessionLiveness::Dormant {
+            return Err(RunningAgentError::not_running(format!(
+                "session {session_id} changed to {current_status} before dormant resume"
+            )));
+        }
+
         let Some(machinery) = self.machinery.as_ref() else {
             self.controller
                 .resume_task(session_id)
@@ -524,16 +599,80 @@ impl SessionResumer for RestSessionResumer {
     }
 }
 
+async fn refresh_delivery_status(
+    session_store: &Arc<dyn SessionStore>,
+    session_id: &str,
+) -> ServerResult<SessionStatus> {
+    session_store
+        .get_session(session_id)
+        .await
+        .map_err(|error| {
+            ServerError::Internal(format!(
+                "failed to refresh session before message delivery: {error}"
+            ))
+        })?
+        .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))
+        .map(|internal| internal.session.status)
+}
+
+fn rest_delivery_session(
+    session_store: Arc<dyn SessionStore>,
+    controller: Arc<dyn TaskController>,
+    session_id: &str,
+    status: &SessionStatus,
+    inbox: &RestSessionInbox,
+) -> Session {
+    let liveness = status.liveness();
+    // Keep a late-bound bridge even for an observed dormant session. Its
+    // `is_running` probe re-reads persisted status at `Session::deliver`'s
+    // routing point, closing the authorization/attribution-to-route window
+    // without attempting both transports. A true Resuming observation remains
+    // explicit so the in-flight runtime owns consumption of the durable inbox.
+    let bridge: SharedRunningAgent = Arc::new(
+        LiveAgentBridge::new(
+            session_id,
+            controller.clone(),
+            matches!(liveness, ah_rest_api_contract::SessionLiveness::Live),
+        )
+        .with_session_store(session_store.clone()),
+    );
+    let mut session = Session::live(session_id, bridge);
+    if matches!(liveness, ah_rest_api_contract::SessionLiveness::Resuming) {
+        session.mark_resuming();
+    }
+    session.set_inbox(Arc::new(inbox.clone()));
+    session.set_resumer(Arc::new(rest_session_resumer(
+        session_store,
+        controller,
+        inbox.clone(),
+    )));
+    session
+}
+
+fn map_session_delivery_error(error: RunningAgentError) -> ServerError {
+    match error {
+        // `NotRunning` is emitted only before the selected transport accepts
+        // input (including the late persisted-status guards above), so a caller
+        // may retry the whole authorized request. Every other transport error
+        // is ambiguous and must remain a single-attempt server failure.
+        RunningAgentError::NotRunning(reason) => ServerError::Conflict(format!(
+            "session routing changed before message delivery: {reason}"
+        )),
+        error => ServerError::Internal(format!("failed to deliver message: {error}")),
+    }
+}
+
 /// Dispatch `message` into `session_id` through the unified
 /// [`Session::deliver`] entry point, the M1 replacement for the previous
 /// "only logs" stubs on `POST /sessions/{id}/input` and the `respond_to_feedback`
 /// "write DB and poll" path.
 ///
-/// `liveness_status` is the session's authoritative persisted status; it
-/// decides whether `Session::deliver` pushes to the live agent or resumes the
-/// dormant one. After routing, the captured messages are flushed to the durable
-/// recorded history (so a live-path message is not lost if the process dies
-/// before consuming it — the resume path already flushed them itself).
+/// `liveness_status` is the caller's latest observation. The delivery boundary
+/// refreshes the persisted status before deciding whether `Session::deliver`
+/// pushes to the live agent or resumes the dormant one. After routing, the
+/// captured messages are flushed to the durable recorded history (so a
+/// live-path message is not lost if the process dies before consuming it — the
+/// resume path already flushed them itself).
 pub async fn deliver_to_session(
     session_store: Arc<dyn SessionStore>,
     controller: Option<Arc<dyn TaskController>>,
@@ -560,6 +699,13 @@ pub async fn deliver_to_session(
 /// routes through [`Session::deliver_as`] when a [`Participant`] is supplied so
 /// the delivery records the sender's `participant_id` and roster transition;
 /// otherwise identical to the back-compatible [`deliver_to_session`].
+///
+/// # Security
+///
+/// This is an internal delivery boundary, not an authorization boundary. The
+/// caller must authorize `session_id` for its tenant or sharing grant before
+/// calling. The unscoped refresh below only re-reads that already-authorized
+/// session's routing state; it must never be used to discover a session id.
 #[allow(clippy::too_many_arguments)]
 pub async fn deliver_to_session_as(
     session_store: Arc<dyn SessionStore>,
@@ -574,28 +720,27 @@ pub async fn deliver_to_session_as(
     let controller = controller
         .ok_or_else(|| ServerError::NotImplemented("session delivery unavailable".into()))?;
     let inbox = RestSessionInbox::new();
-    let liveness = liveness_status.liveness();
-
-    let mut session = match liveness {
-        ah_rest_api_contract::SessionLiveness::Live => {
-            let bridge: SharedRunningAgent =
-                Arc::new(LiveAgentBridge::new(session_id, controller.clone(), true));
-            Session::live(session_id, bridge)
-        }
-        // Dormant or Resuming: start without a live handle. For Resuming the
-        // delivery simply queues; for Dormant the resumer materializes a handle.
-        _ => Session::dormant(session_id),
-    };
-    if matches!(liveness, ah_rest_api_contract::SessionLiveness::Resuming) {
-        session.mark_resuming();
+    // Callers commonly authorize and resolve attribution before they reach this
+    // boundary.  A queued task can become live during that work, so their
+    // `InternalSession` is only an observation, not routing authority.  Refresh
+    // at the single live/dormant decision point; otherwise a live runtime can be
+    // sent through the resume recipe and rejected as a duplicate runtime.
+    let current_status = refresh_delivery_status(&session_store, session_id).await?;
+    if current_status != liveness_status {
+        tracing::debug!(
+            %session_id,
+            observed_status = %liveness_status,
+            current_status = %current_status,
+            "session status changed before message delivery; routing on current state"
+        );
     }
-
-    session.set_inbox(Arc::new(inbox.clone()));
-    session.set_resumer(Arc::new(rest_session_resumer(
+    let mut session = rest_delivery_session(
         session_store.clone(),
         controller.clone(),
-        inbox.clone(),
-    )));
+        session_id,
+        &current_status,
+        &inbox,
+    );
     // For an attributed delivery, capture the emitted lifecycle events
     // (participant roster transitions + `SessionResumed{participant_id}`) so
     // they can be flushed to the durable recorded history — that is what makes
@@ -621,11 +766,8 @@ pub async fn deliver_to_session_as(
         Some(participant) => session
             .deliver_as(message, participant)
             .await
-            .map_err(|e| ServerError::Internal(format!("failed to deliver message: {e}")))?,
-        None => session
-            .deliver(message, deliverer)
-            .await
-            .map_err(|e| ServerError::Internal(format!("failed to deliver message: {e}")))?,
+            .map_err(map_session_delivery_error)?,
+        None => session.deliver(message, deliverer).await.map_err(map_session_delivery_error)?,
     };
 
     // Flush the captured roster / resume lifecycle events to the durable
@@ -834,8 +976,8 @@ impl FeedbackAnswerSink for RestFeedbackAnswerSink {
 ///   inbox to the recorded session-event stream so the prevented halt is
 ///   observable.
 ///
-/// `liveness_status` is the session's authoritative persisted status; it decides
-/// whether the delivery pushes or resumes.
+/// `liveness_status` is the caller's latest observation. This boundary refreshes
+/// it and uses the same late transport guards as human/participant delivery.
 #[allow(clippy::too_many_arguments)]
 pub async fn deliver_manager_decision(
     session_store: Arc<dyn SessionStore>,
@@ -851,26 +993,22 @@ pub async fn deliver_manager_decision(
         .ok_or_else(|| ServerError::NotImplemented("manager delivery unavailable".into()))?;
     let inbox = RestSessionInbox::new();
     let lifecycle = RecordingLifecycleSink::new();
-    let liveness = liveness_status.liveness();
-
-    let mut session = match liveness {
-        ah_rest_api_contract::SessionLiveness::Live => {
-            let bridge: SharedRunningAgent =
-                Arc::new(LiveAgentBridge::new(session_id, controller.clone(), true));
-            Session::live(session_id, bridge)
-        }
-        _ => Session::dormant(session_id),
-    };
-    if matches!(liveness, ah_rest_api_contract::SessionLiveness::Resuming) {
-        session.mark_resuming();
+    let current_status = refresh_delivery_status(&session_store, session_id).await?;
+    if current_status != liveness_status {
+        tracing::debug!(
+            %session_id,
+            observed_status = %liveness_status,
+            current_status = %current_status,
+            "session status changed before manager delivery; routing on current state"
+        );
     }
-
-    session.set_inbox(Arc::new(inbox.clone()));
-    session.set_resumer(Arc::new(rest_session_resumer(
+    let mut session = rest_delivery_session(
         session_store.clone(),
         controller.clone(),
-        inbox.clone(),
-    )));
+        session_id,
+        &current_status,
+        &inbox,
+    );
     session.set_lifecycle_sink(Arc::new(lifecycle.clone()));
 
     let delivery = ManagerDelivery::new(Arc::new(RestFeedbackAnswerSink::new(db, tenant)));
@@ -927,6 +1065,9 @@ fn map_delivery_error(err: DeliveryError) -> ServerError {
             // server fault.
             ServerError::BadRequest("manager decision was deferred to the human".into())
         }
+        DeliveryError::Delivery(RunningAgentError::NotRunning(reason)) => ServerError::Conflict(
+            format!("session routing changed before manager delivery: {reason}"),
+        ),
         other => ServerError::Internal(format!("failed to deliver manager decision: {other}")),
     }
 }
@@ -934,6 +1075,7 @@ fn map_delivery_error(err: DeliveryError) -> ServerError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dependencies::TaskController;
     use crate::models::DatabaseSessionStore;
     use crate::resume_machinery::ResumeLauncher;
     use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
@@ -944,6 +1086,29 @@ mod tests {
     use std::io::Write as _;
 
     struct FailureLog(std::path::PathBuf);
+
+    impl FailureLog {
+        fn new(name: &str) -> Self {
+            let path =
+                std::path::PathBuf::from("target/test-logs/ah-rest-server/session-delivery").join(
+                    format!("{name}-{}-{}.log", std::process::id(), uuid::Uuid::new_v4()),
+                );
+            std::fs::create_dir_all(path.parent().expect("log parent"))
+                .expect("create session-delivery log directory");
+            let mut file =
+                std::fs::File::create(&path).expect("create unique session-delivery test log");
+            writeln!(file, "test={name}").expect("initialize session-delivery test log");
+            Self(path)
+        }
+
+        fn record(&self, message: impl std::fmt::Display) {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&self.0)
+                .expect("open session-delivery test log");
+            writeln!(file, "{message}").expect("append session-delivery test log");
+        }
+    }
 
     impl Drop for FailureLog {
         fn drop(&mut self) {
@@ -956,6 +1121,524 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[derive(Default)]
+    struct DeliveryRecordingController {
+        injected: Mutex<Vec<(String, String)>>,
+        resumed: Mutex<Vec<String>>,
+        refuse_injection: bool,
+        refuse_resume: bool,
+    }
+
+    impl DeliveryRecordingController {
+        fn refusing_injection() -> Self {
+            Self {
+                refuse_injection: true,
+                ..Self::default()
+            }
+        }
+
+        fn refusing_resume() -> Self {
+            Self {
+                refuse_resume: true,
+                ..Self::default()
+            }
+        }
+    }
+
+    #[async_trait]
+    impl TaskController for DeliveryRecordingController {
+        async fn stop_task(&self, _session_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn resume_task(&self, session_id: &str) -> anyhow::Result<()> {
+            self.resumed.lock().expect("resume records").push(session_id.to_string());
+            anyhow::ensure!(!self.refuse_resume, "controller refused resume");
+            Ok(())
+        }
+
+        async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
+            self.injected
+                .lock()
+                .expect("injection records")
+                .push((session_id.to_string(), message.to_string()));
+            anyhow::ensure!(!self.refuse_injection, "controller refused injection");
+            Ok(())
+        }
+    }
+
+    async fn delivery_test_session(status: SessionStatus) -> (Arc<dyn SessionStore>, String) {
+        let db = Arc::new(Database::open_in_memory().await.expect("open delivery test database"));
+        let store: Arc<dyn SessionStore> = Arc::new(DatabaseSessionStore::new(db));
+        let session_id = store
+            .create_session(&resume_test_request())
+            .await
+            .expect("create delivery test session")
+            .pop()
+            .expect("created delivery test session id");
+        let mut session = store
+            .get_session(&session_id)
+            .await
+            .expect("read delivery test session")
+            .expect("delivery test session exists");
+        session.session.status = status;
+        store
+            .update_session(&session_id, &session)
+            .await
+            .expect("set delivery test status");
+        (store, session_id)
+    }
+
+    struct TransitionAfterReadStore {
+        inner: Arc<dyn SessionStore>,
+        transition_after_read: usize,
+        transition_to: SessionStatus,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl TransitionAfterReadStore {
+        fn new(
+            inner: Arc<dyn SessionStore>,
+            transition_after_read: usize,
+            transition_to: SessionStatus,
+        ) -> Self {
+            Self {
+                inner,
+                transition_after_read,
+                transition_to,
+                reads: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SessionStore for TransitionAfterReadStore {
+        async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
+            self.inner.create_session(request).await
+        }
+
+        async fn get_session(
+            &self,
+            session_id: &str,
+        ) -> anyhow::Result<Option<crate::models::InternalSession>> {
+            let observed = self.inner.get_session(session_id).await?;
+            let read = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if read == self.transition_after_read {
+                let mut transitioned = observed
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("transition target session disappeared"))?;
+                transitioned.session.status = self.transition_to.clone();
+                self.inner.update_session(session_id, &transitioned).await?;
+            }
+            Ok(observed)
+        }
+
+        async fn update_session(
+            &self,
+            session_id: &str,
+            session: &crate::models::InternalSession,
+        ) -> anyhow::Result<()> {
+            self.inner.update_session(session_id, session).await
+        }
+
+        async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
+            self.inner.delete_session(session_id).await
+        }
+
+        async fn list_sessions(
+            &self,
+            filters: &ah_rest_api_contract::FilterQuery,
+        ) -> anyhow::Result<Vec<ah_rest_api_contract::Session>> {
+            self.inner.list_sessions(filters).await
+        }
+
+        async fn add_session_event(
+            &self,
+            session_id: &str,
+            event: SessionEvent,
+        ) -> anyhow::Result<()> {
+            self.inner.add_session_event(session_id, event).await
+        }
+
+        async fn add_session_log(
+            &self,
+            session_id: &str,
+            log: ah_rest_api_contract::LogEntry,
+        ) -> anyhow::Result<()> {
+            self.inner.add_session_log(session_id, log).await
+        }
+
+        async fn get_session_logs(
+            &self,
+            session_id: &str,
+            query: &ah_rest_api_contract::LogQuery,
+        ) -> anyhow::Result<Vec<ah_rest_api_contract::LogEntry>> {
+            self.inner.get_session_logs(session_id, query).await
+        }
+
+        async fn get_session_events(&self, session_id: &str) -> anyhow::Result<Vec<SessionEvent>> {
+            self.inner.get_session_events(session_id).await
+        }
+    }
+
+    #[tokio::test]
+    async fn delivery_reroutes_dormant_to_live_after_boundary_refresh() {
+        let log = FailureLog::new("post-refresh-dormant-to-live");
+        let (inner, session_id) = delivery_test_session(SessionStatus::Stopped).await;
+        let store: Arc<dyn SessionStore> = Arc::new(TransitionAfterReadStore::new(
+            inner,
+            1,
+            SessionStatus::Running,
+        ));
+        let controller = Arc::new(DeliveryRecordingController::default());
+
+        let result = deliver_to_session_as(
+            store,
+            Some(controller.clone()),
+            None,
+            &session_id,
+            SessionStatus::Stopped,
+            "startup won after refresh",
+            SessionDeliverer::Human,
+            None,
+        )
+        .await;
+        let injected = controller.injected.lock().expect("injection records").clone();
+        let resumed = controller.resumed.lock().expect("resume records").clone();
+        log.record(format!(
+            "session={session_id}\nresult={result:?}\ninjected={injected:?}\nresumed={resumed:?}"
+        ));
+
+        assert_eq!(
+            result.expect("late live transition must use live transport"),
+            SessionDeliveryOutcome::PushedToLive
+        );
+        assert_eq!(injected.len(), 1);
+        assert!(
+            resumed.is_empty(),
+            "delivery must use exactly one transport"
+        );
+    }
+
+    #[tokio::test]
+    async fn delivery_reroutes_live_to_dormant_after_boundary_refresh() {
+        let log = FailureLog::new("post-refresh-live-to-dormant");
+        let (inner, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let store: Arc<dyn SessionStore> = Arc::new(TransitionAfterReadStore::new(
+            inner,
+            1,
+            SessionStatus::Stopped,
+        ));
+        let controller = Arc::new(DeliveryRecordingController::default());
+
+        let result = deliver_to_session_as(
+            store,
+            Some(controller.clone()),
+            None,
+            &session_id,
+            SessionStatus::Running,
+            "runtime stopped after refresh",
+            SessionDeliverer::Human,
+            None,
+        )
+        .await;
+        let injected = controller.injected.lock().expect("injection records").clone();
+        let resumed = controller.resumed.lock().expect("resume records").clone();
+        log.record(format!(
+            "session={session_id}\nresult={result:?}\ninjected={injected:?}\nresumed={resumed:?}"
+        ));
+
+        assert_eq!(
+            result.expect("late dormant transition must use resume transport"),
+            SessionDeliveryOutcome::ResumedAndConsumed
+        );
+        assert!(
+            injected.is_empty(),
+            "delivery must use exactly one transport"
+        );
+        assert_eq!(resumed, vec![session_id]);
+    }
+
+    #[tokio::test]
+    async fn delivery_fails_retryably_when_live_route_changes_at_transport_boundary() {
+        let log = FailureLog::new("transport-boundary-live-to-dormant");
+        let (inner, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let store: Arc<dyn SessionStore> = Arc::new(TransitionAfterReadStore::new(
+            inner,
+            2,
+            SessionStatus::Stopped,
+        ));
+        let controller = Arc::new(DeliveryRecordingController::default());
+
+        let result = deliver_to_session_as(
+            store,
+            Some(controller.clone()),
+            None,
+            &session_id,
+            SessionStatus::Running,
+            "never attempt both transports",
+            SessionDeliverer::Human,
+            None,
+        )
+        .await;
+        log.record(format!("session={session_id}\nresult={result:?}"));
+
+        assert!(matches!(result, Err(ServerError::Conflict(_))));
+        assert!(controller.injected.lock().expect("injection records").is_empty());
+        assert!(controller.resumed.lock().expect("resume records").is_empty());
+    }
+
+    #[tokio::test]
+    async fn delivery_fails_retryably_when_dormant_route_changes_at_transport_boundary() {
+        let log = FailureLog::new("transport-boundary-dormant-to-live");
+        let (inner, session_id) = delivery_test_session(SessionStatus::Stopped).await;
+        let store: Arc<dyn SessionStore> = Arc::new(TransitionAfterReadStore::new(
+            inner,
+            2,
+            SessionStatus::Running,
+        ));
+        let controller = Arc::new(DeliveryRecordingController::default());
+
+        let result = deliver_to_session_as(
+            store,
+            Some(controller.clone()),
+            None,
+            &session_id,
+            SessionStatus::Stopped,
+            "never attempt both transports",
+            SessionDeliverer::Human,
+            None,
+        )
+        .await;
+        log.record(format!("session={session_id}\nresult={result:?}"));
+
+        assert!(matches!(result, Err(ServerError::Conflict(_))));
+        assert!(controller.injected.lock().expect("injection records").is_empty());
+        assert!(controller.resumed.lock().expect("resume records").is_empty());
+    }
+
+    #[test]
+    fn manager_delivery_preserves_typed_pre_transport_conflict() {
+        let log = FailureLog::new("manager-typed-routing-conflict");
+        let mapped = map_delivery_error(DeliveryError::Delivery(RunningAgentError::not_running(
+            "session changed to running",
+        )));
+        log.record(format!("mapped={mapped:?}"));
+
+        match mapped {
+            ServerError::Conflict(message) => {
+                assert!(message.contains("session changed to running"), "{message}");
+            }
+            other => panic!("typed pre-transport conflict was flattened: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn delivery_refreshes_stale_dormant_observation_to_live_transport() {
+        let log = FailureLog::new("stale-dormant-to-live");
+        let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let controller = Arc::new(DeliveryRecordingController::default());
+
+        let result = deliver_to_session_as(
+            store,
+            Some(controller.clone()),
+            None,
+            &session_id,
+            SessionStatus::Stopped,
+            "approved while startup completed",
+            SessionDeliverer::Human,
+            None,
+        )
+        .await;
+
+        let injected = controller.injected.lock().expect("injection records").clone();
+        let resumed = controller.resumed.lock().expect("resume records").clone();
+        log.record(format!(
+            "session={session_id}\nobserved=stopped\ncurrent=running\nresult={result:?}\ninjected={injected:?}\nresumed={resumed:?}"
+        ));
+
+        let outcome = result.expect("current live state must select live transport");
+        assert_eq!(outcome, SessionDeliveryOutcome::PushedToLive);
+        assert_eq!(
+            injected,
+            vec![(session_id, "approved while startup completed".to_string())]
+        );
+        assert!(
+            resumed.is_empty(),
+            "a live runtime must not enter the resume recipe"
+        );
+    }
+
+    #[tokio::test]
+    async fn delivery_refreshes_stale_live_observation_to_stopped_resume() {
+        let log = FailureLog::new("stale-live-to-stopped");
+        let (store, session_id) = delivery_test_session(SessionStatus::Stopped).await;
+        let controller = Arc::new(DeliveryRecordingController::default());
+
+        let result = deliver_to_session_as(
+            store.clone(),
+            Some(controller.clone()),
+            None,
+            &session_id,
+            SessionStatus::Running,
+            "continue from stopped state",
+            SessionDeliverer::Human,
+            None,
+        )
+        .await;
+
+        let injected = controller.injected.lock().expect("injection records").clone();
+        let resumed = controller.resumed.lock().expect("resume records").clone();
+        let current = store
+            .get_session(&session_id)
+            .await
+            .expect("read resumed session")
+            .expect("resumed session exists")
+            .session
+            .status;
+        log.record(format!(
+            "session={session_id}\nobserved=running\ncurrent_before=stopped\nresult={result:?}\ninjected={injected:?}\nresumed={resumed:?}\ncurrent_after={current}"
+        ));
+
+        let outcome = result.expect("current stopped state must select resume transport");
+        assert_eq!(outcome, SessionDeliveryOutcome::ResumedAndConsumed);
+        assert!(
+            injected.is_empty(),
+            "a stopped session must not use live injection"
+        );
+        assert_eq!(resumed, vec![session_id]);
+        assert_eq!(current, SessionStatus::Running);
+    }
+
+    #[tokio::test]
+    async fn delivery_routes_every_persisted_status_once_for_controller_owned_runtimes() {
+        use SessionDeliveryOutcome::{PushedToLive, Queued as DeliveryQueued, ResumedAndConsumed};
+        use SessionStatus::{
+            Cancelled, Completed, Failed, Paused, Pausing, Provisioning, Queued, Resuming, Running,
+            Stopped, Stopping,
+        };
+
+        let log = FailureLog::new("persisted-status-routing");
+        let cases = [
+            (Queued, ResumedAndConsumed, 0, 1),
+            (Provisioning, DeliveryQueued, 0, 0),
+            (Running, PushedToLive, 1, 0),
+            (Pausing, ResumedAndConsumed, 0, 1),
+            (Paused, ResumedAndConsumed, 0, 1),
+            (Resuming, DeliveryQueued, 0, 0),
+            (Stopping, ResumedAndConsumed, 0, 1),
+            (Stopped, ResumedAndConsumed, 0, 1),
+            (Completed, ResumedAndConsumed, 0, 1),
+            (Failed, ResumedAndConsumed, 0, 1),
+            (Cancelled, ResumedAndConsumed, 0, 1),
+        ];
+
+        for (status, expected, expected_injections, expected_resumes) in cases {
+            let (store, session_id) = delivery_test_session(status.clone()).await;
+            // The default materialization mode models a remote/synthetic
+            // controller that owns its own resume operation.
+            let controller = Arc::new(DeliveryRecordingController::default());
+            let result = deliver_to_session_as(
+                store,
+                Some(controller.clone()),
+                None,
+                &session_id,
+                status.clone(),
+                "status routing probe",
+                SessionDeliverer::System,
+                None,
+            )
+            .await;
+            log.record(format!("status={status} result={result:?}"));
+
+            assert_eq!(
+                result.expect("status route must succeed"),
+                expected,
+                "status={status}"
+            );
+            assert_eq!(
+                controller.injected.lock().expect("injection records").len(),
+                expected_injections,
+                "status={status}"
+            );
+            assert_eq!(
+                controller.resumed.lock().expect("resume records").len(),
+                expected_resumes,
+                "status={status}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn delivery_does_not_fall_back_to_resume_after_live_injection_refusal() {
+        let log = FailureLog::new("live-refusal-no-resume-fallback");
+        let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let controller = Arc::new(DeliveryRecordingController::refusing_injection());
+
+        let result = deliver_to_session_as(
+            store,
+            Some(controller.clone()),
+            None,
+            &session_id,
+            SessionStatus::Running,
+            "do not duplicate me",
+            SessionDeliverer::Human,
+            None,
+        )
+        .await;
+        log.record(format!("session={session_id} result={result:?}"));
+
+        match result {
+            Err(ServerError::Internal(message)) => {
+                assert!(
+                    message.contains("controller refused injection"),
+                    "{message}"
+                );
+            }
+            other => panic!("live refusal must remain visible, got {other:?}"),
+        }
+        assert_eq!(
+            controller.injected.lock().expect("injection records").len(),
+            1
+        );
+        assert!(
+            controller.resumed.lock().expect("resume records").is_empty(),
+            "an ambiguous live-send failure must not retry through resume"
+        );
+    }
+
+    #[tokio::test]
+    async fn delivery_does_not_fall_back_to_live_injection_after_resume_refusal() {
+        let log = FailureLog::new("resume-refusal-no-live-fallback");
+        let (store, session_id) = delivery_test_session(SessionStatus::Stopped).await;
+        let controller = Arc::new(DeliveryRecordingController::refusing_resume());
+
+        let result = deliver_to_session_as(
+            store,
+            Some(controller.clone()),
+            None,
+            &session_id,
+            SessionStatus::Stopped,
+            "do not duplicate me",
+            SessionDeliverer::Human,
+            None,
+        )
+        .await;
+        log.record(format!("session={session_id} result={result:?}"));
+
+        match result {
+            Err(ServerError::Internal(message)) => {
+                assert!(message.contains("controller refused resume"), "{message}");
+            }
+            other => panic!("resume refusal must remain visible, got {other:?}"),
+        }
+        assert_eq!(controller.resumed.lock().expect("resume records").len(), 1);
+        assert!(
+            controller.injected.lock().expect("injection records").is_empty(),
+            "an ambiguous resume failure must not retry through live injection"
+        );
     }
 
     fn resume_test_request() -> CreateTaskRequest {
