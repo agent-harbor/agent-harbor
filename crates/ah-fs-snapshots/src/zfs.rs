@@ -122,9 +122,7 @@ impl ZfsWorkspaceAllocationPlan {
 /// Reconstruct the exact ephemeral workspace closure authorized by a durable
 /// resource intent. The transport token is derived from the immutable R1 plan,
 /// so a truncated or substituted cleanup token cannot omit an origin snapshot.
-pub fn zfs_workspace_cleanup_token_from_intent(
-    intent: &ResourceIntent,
-) -> anyhow::Result<String> {
+pub fn zfs_workspace_cleanup_token_from_intent(intent: &ResourceIntent) -> anyhow::Result<String> {
     if intent.resource_kind.ends_with("workspace-clone") || intent.resource_kind == "clone" {
         return Ok(format!("zfs:branch:{}", intent.planned_name));
     }
