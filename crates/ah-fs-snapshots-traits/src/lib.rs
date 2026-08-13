@@ -92,6 +92,14 @@ pub enum SnapshotFileScope {
 pub struct SnapshotOptions {
     /// Files that must be represented in the resulting snapshot.
     pub file_scope: SnapshotFileScope,
+    /// Keep provider-owned cleanup authority for a long-lived snapshot.
+    ///
+    /// Providers may materialize additional durable ownership state when this
+    /// is set. The returned [`SnapshotRef::meta`] must then carry the opaque
+    /// cleanup token needed by the owning higher layer, which must persist it
+    /// and eventually reclaim the snapshot. Ordinary session snapshots should
+    /// leave this disabled and use their existing provider lifecycle.
+    pub retain_for_explicit_cleanup: bool,
 }
 
 impl SnapshotOptions {
@@ -99,7 +107,14 @@ impl SnapshotOptions {
     pub const fn all_files() -> Self {
         Self {
             file_scope: SnapshotFileScope::All,
+            retain_for_explicit_cleanup: false,
         }
+    }
+
+    /// Require durable, explicit cleanup authority for the snapshot.
+    pub const fn retained(mut self) -> Self {
+        self.retain_for_explicit_cleanup = true;
+        self
     }
 }
 

@@ -8148,7 +8148,7 @@ impl StartingPointStore {
         }
 
         let id = params.id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        self.insert_on(tx.as_mut(), params, &id, true).await?;
+        self.insert_on(tx.as_mut(), params, &id, true, None).await?;
         let record = self
             .get_by_artifact_identity_including_tombstoned_on(tx.as_mut(), artifact_identity)
             .await?
@@ -8169,9 +8169,31 @@ impl StartingPointStore {
         &self,
         params: &CreateStartingPointParams,
     ) -> crate::Result<StartingPointRecord> {
+        self.insert_with_optional_created_at(params, None).await
+    }
+
+    /// Insert a starting point while preserving its authoritative creation time.
+    ///
+    /// Snapshot providers use this when publication and metadata persistence are
+    /// separate operations. Ordinary callers should use [`Self::insert`], which
+    /// assigns database time at insertion.
+    pub async fn insert_with_created_at(
+        &self,
+        params: &CreateStartingPointParams,
+        created_at: chrono::DateTime<chrono::Utc>,
+    ) -> crate::Result<StartingPointRecord> {
+        let created_at = created_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        self.insert_with_optional_created_at(params, Some(created_at.as_str())).await
+    }
+
+    async fn insert_with_optional_created_at(
+        &self,
+        params: &CreateStartingPointParams,
+        created_at: Option<&str>,
+    ) -> crate::Result<StartingPointRecord> {
         let id = params.id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let mut tx = self.begin_operation().await?;
-        self.insert_on(tx.as_mut(), params, &id, false).await?;
+        self.insert_on(tx.as_mut(), params, &id, false, created_at).await?;
         let record = self
             .get_on(tx.as_mut(), &id, false)
             .await?
@@ -8186,8 +8208,10 @@ impl StartingPointStore {
         params: &CreateStartingPointParams,
         id: &str,
         ignore_existing_id: bool,
+        created_at: Option<&str>,
     ) -> crate::Result<()> {
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let created_at = created_at.unwrap_or(&now);
         let org_id_expression = if crate::db_time::conn_is_postgres(conn) {
             "CAST(? AS UUID)"
         } else {
@@ -8222,7 +8246,7 @@ impl StartingPointStore {
             .bind(&params.base_commit)
             .bind(params.working_copy_patch.as_deref())
             .bind(&params.storage_json)
-            .bind(&now)
+            .bind(created_at)
             .bind(params.disk_usage_bytes)
             .bind(params.creation_duration_ms)
             .bind(&now)

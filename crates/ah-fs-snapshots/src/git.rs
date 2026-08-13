@@ -330,6 +330,150 @@ impl GitProvider {
         Ok(self.worktree_path(session_id, branch_name))
     }
 
+    fn snapshot_cleanup_token(
+        shadow_repo: &Path,
+        snapshot_ref_id: &str,
+        commit_hash: &str,
+    ) -> Result<String> {
+        let shadow_key =
+            shadow_repo.file_name().and_then(|name| name.to_str()).ok_or_else(|| {
+                ah_fs_snapshots_traits::Error::provider("Invalid Git shadow repository name")
+            })?;
+        Self::validate_snapshot_cleanup_component(
+            "Git snapshot cleanup token",
+            "shadow_key",
+            shadow_key,
+        )?;
+        Self::validate_snapshot_cleanup_component(
+            "Git snapshot cleanup token",
+            "snapshot_ref_id",
+            snapshot_ref_id,
+        )?;
+        Self::validate_commit_hash("Git snapshot cleanup token", commit_hash)?;
+        Ok(format!(
+            "git:snapshot:{shadow_key}:{snapshot_ref_id}:{commit_hash}"
+        ))
+    }
+
+    fn parse_snapshot_cleanup_token(token: &str) -> Result<(&str, &str, &str)> {
+        let parts: Vec<&str> = token.split(':').collect();
+        if parts.len() != 5 || parts[0] != "git" || parts[1] != "snapshot" {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Invalid Git snapshot cleanup token: {token}"
+            )));
+        }
+        Self::validate_snapshot_cleanup_component(token, "shadow_key", parts[2])?;
+        Self::validate_snapshot_cleanup_component(token, "snapshot_ref_id", parts[3])?;
+        Self::validate_commit_hash(token, parts[4])?;
+        Ok((parts[2], parts[3], parts[4]))
+    }
+
+    fn validate_snapshot_cleanup_component(token: &str, label: &str, value: &str) -> Result<()> {
+        let is_safe = !value.is_empty()
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+        if is_safe {
+            return Ok(());
+        }
+
+        Err(ah_fs_snapshots_traits::Error::provider(format!(
+            "Invalid Git snapshot cleanup token: unsafe {label} component in {token}"
+        )))
+    }
+
+    fn validate_commit_hash(token: &str, value: &str) -> Result<()> {
+        if (40..=64).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Ok(());
+        }
+
+        Err(ah_fs_snapshots_traits::Error::provider(format!(
+            "Invalid Git snapshot cleanup token: invalid commit hash in {token}"
+        )))
+    }
+
+    fn exact_shadow_repo_from_key(&self, token: &str, shadow_key: &str) -> Result<PathBuf> {
+        let root = self.shadow_repo_dir.canonicalize().map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Cannot resolve Git shadow root for cleanup token {token}: {error}"
+            ))
+        })?;
+        let candidate = self.shadow_repo_dir.join(shadow_key);
+        let resolved = candidate.canonicalize().map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Cannot resolve Git shadow repository for cleanup token {token}: {error}"
+            ))
+        })?;
+        if resolved.parent() != Some(root.as_path()) {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Git snapshot cleanup token resolves outside the configured shadow root: {token}"
+            )));
+        }
+        Ok(resolved)
+    }
+
+    fn delete_snapshot_ref_exact(&self, token: &str) -> Result<()> {
+        let (shadow_key, snapshot_ref_id, expected_commit) =
+            Self::parse_snapshot_cleanup_token(token)?;
+        let shadow_repo = self.exact_shadow_repo_from_key(token, shadow_key)?;
+        let snapshot_ref = format!("refs/agent-harbor/snapshots/{snapshot_ref_id}");
+        let lock = self.repo_lock(&shadow_repo);
+        let _guard = lock.lock().map_err(|error| Self::lock_poisoned_error(&shadow_repo, error))?;
+
+        let commit_ref = format!("{snapshot_ref}^{{commit}}");
+        let lookup = Self::git_command()
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &commit_ref,
+            ])
+            .current_dir(&shadow_repo)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|error| {
+                ah_fs_snapshots_traits::Error::provider(format!(
+                    "Failed to inspect Git snapshot ref {snapshot_ref}: {error}"
+                ))
+            })?;
+        if !lookup.status.success() {
+            if lookup.status.code() == Some(1) && lookup.stdout.is_empty() {
+                return Ok(());
+            }
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to inspect Git snapshot ref {snapshot_ref}: {}",
+                String::from_utf8_lossy(&lookup.stderr).trim()
+            )));
+        }
+        let actual_commit = String::from_utf8_lossy(&lookup.stdout).trim().to_string();
+        if actual_commit != expected_commit {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Refusing to delete Git snapshot ref {snapshot_ref}: expected {expected_commit}, found {actual_commit}"
+            )));
+        }
+
+        let deletion = Self::git_command()
+            .args(["update-ref", "-d", &snapshot_ref, expected_commit])
+            .current_dir(&shadow_repo)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|error| {
+                ah_fs_snapshots_traits::Error::provider(format!(
+                    "Failed to delete Git snapshot ref {snapshot_ref}: {error}"
+                ))
+            })?;
+        if !deletion.status.success() {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to exact-delete Git snapshot ref {snapshot_ref}: {}",
+                String::from_utf8_lossy(&deletion.stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+
     fn parse_managed_worktree_token<'a>(
         token: &'a str,
         token_kind: &str,
@@ -1162,6 +1306,31 @@ impl FsSnapshotProvider for GitProvider {
             shadow_repo.to_string_lossy().to_string(),
         );
         meta.insert("timestamp".to_string(), chrono::Utc::now().to_rfc3339());
+        if options.retain_for_explicit_cleanup {
+            let snapshot_ref_id = ah_fs_snapshots_traits::generate_unique_id();
+            let snapshot_ref = format!("refs/agent-harbor/snapshots/{snapshot_ref_id}");
+            let cleanup_token =
+                Self::snapshot_cleanup_token(&shadow_repo, &snapshot_ref_id, &commit_hash)?;
+            let ref_result = Self::git_command()
+                .args(["update-ref", &snapshot_ref, &commit_hash, ""])
+                .current_dir(&shadow_repo)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|error| {
+                    ah_fs_snapshots_traits::Error::provider(format!(
+                        "Failed to publish retained Git snapshot ref {snapshot_ref}: {error}"
+                    ))
+                })?;
+            if !ref_result.status.success() {
+                return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                    "Failed to publish retained Git snapshot ref {snapshot_ref}: {}",
+                    String::from_utf8_lossy(&ref_result.stderr).trim()
+                )));
+            }
+            meta.insert("snapshot_ref".to_string(), snapshot_ref);
+            meta.insert("cleanup_token".to_string(), cleanup_token);
+        }
 
         Ok(SnapshotRef {
             id: commit_hash,
@@ -1335,7 +1504,10 @@ impl FsSnapshotProvider for GitProvider {
     }
 
     fn cleanup(&self, token: &str) -> Result<()> {
-        if token.starts_with("git:inplace:") {
+        if token == "git:snapshot" || token.starts_with("git:snapshot:") {
+            self.delete_snapshot_ref_exact(token)?;
+            self.cleanup_readonly_mounts()
+        } else if token.starts_with("git:inplace:") {
             // Nothing to cleanup for in-place mode
             self.cleanup_readonly_mounts()
         } else if token.starts_with("git:worktree:") {
@@ -1594,6 +1766,33 @@ mod tests {
             )
         });
         (shadow_repo, commit)
+    }
+
+    fn create_published_test_snapshot(
+        log: &mut GitTestLog,
+        provider: &GitProvider,
+        repo: &Path,
+    ) -> SnapshotRef {
+        let workspace = PreparedWorkspace {
+            exec_path: repo.to_path_buf(),
+            working_copy: WorkingCopyMode::InPlace,
+            provider: SnapshotProviderKind::Git,
+            cleanup_token: format!("git:inplace:{}", repo.display()),
+        };
+        let snapshot = provider
+            .snapshot_now_with_options(
+                &workspace,
+                Some("cleanup-token-regression"),
+                SnapshotOptions::default().retained(),
+            )
+            .unwrap_or_else(|error| {
+                panic!(
+                    "failed to publish Git snapshot: {error}; full log: {}",
+                    log.path().display()
+                )
+            });
+        log.record(format!("snapshot={snapshot:?}"));
+        snapshot
     }
 
     #[test]
@@ -2038,6 +2237,234 @@ mod tests {
         assert!(
             victim.join("keep.txt").exists(),
             "cleanup must not delete directories outside the managed worktree cache"
+        );
+    }
+
+    #[test]
+    fn test_git_snapshot_cleanup_rejects_traversal_token() {
+        let mut log = GitTestLog::new("git-snapshot-cleanup-rejects-traversal-token");
+        let temp = tempfile::tempdir().expect("create cleanup-token tempdir");
+        let shadow_root = temp.path().join("shadows");
+        let worktree_root = temp.path().join("worktrees");
+        let victim = temp.path().join("victim");
+        std::fs::create_dir_all(&shadow_root).expect("create shadow root");
+        std::fs::create_dir_all(&victim).expect("create victim directory");
+        write_test_file(&mut log, &victim.join("keep.txt"), "keep\n");
+        let provider = GitProvider::with_config(shadow_root, worktree_root, false);
+        let token = format!("git:snapshot:../victim:snapshot-id:{}", "a".repeat(40));
+
+        let error = provider
+            .cleanup(&token)
+            .expect_err("traversal-bearing snapshot token must be rejected");
+        log.record(format!("cleanup_error={error}"));
+        assert!(
+            error.to_string().contains("unsafe shadow_key component"),
+            "unexpected traversal rejection; full log: {}",
+            log.path().display()
+        );
+        assert!(
+            victim.join("keep.txt").is_file(),
+            "cleanup escaped the configured shadow root; full log: {}",
+            log.path().display()
+        );
+    }
+
+    #[test]
+    fn test_git_snapshot_cleanup_rejects_wrong_expected_commit() {
+        let mut log = GitTestLog::new("git-snapshot-cleanup-rejects-wrong-expected-commit");
+        let temp = tempfile::tempdir().expect("create cleanup-token tempdir");
+        let repo = initialize_test_repo(temp.path(), &mut log);
+        write_test_file(&mut log, &repo.join("tracked.txt"), "tracked\n");
+        log.git_success(&repo, ["add", "tracked.txt"]);
+        log.git_success(&repo, ["commit", "--quiet", "-m", "initial"]);
+        let provider = GitProvider::with_config(
+            temp.path().join("shadows"),
+            temp.path().join("worktrees"),
+            false,
+        );
+        let snapshot = create_published_test_snapshot(&mut log, &provider, &repo);
+        let token = snapshot.meta.get("cleanup_token").expect("snapshot cleanup token");
+        let (shadow_key, snapshot_ref_id, expected_commit) =
+            GitProvider::parse_snapshot_cleanup_token(token).expect("parse generated token");
+        let wrong_commit = "0".repeat(expected_commit.len());
+        let forged = format!("git:snapshot:{shadow_key}:{snapshot_ref_id}:{wrong_commit}");
+
+        let error = provider
+            .cleanup(&forged)
+            .expect_err("wrong expected commit must not authorize deletion");
+        log.record(format!("cleanup_error={error}"));
+        assert!(
+            error.to_string().contains("Refusing to delete Git snapshot ref"),
+            "unexpected compare-and-delete rejection; full log: {}",
+            log.path().display()
+        );
+
+        let shadow_repo = Path::new(snapshot.meta.get("shadow_repo").expect("shadow repo"));
+        let snapshot_ref = snapshot.meta.get("snapshot_ref").expect("snapshot ref");
+        let commit_ref = format!("{snapshot_ref}^{{commit}}");
+        let lookup = log.run_git(
+            shadow_repo,
+            [
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &commit_ref,
+            ],
+        );
+        assert!(
+            lookup.status.success(),
+            "wrong token deleted the exact ref; full log: {}",
+            log.path().display()
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&lookup.stdout).trim(),
+            snapshot.id,
+            "wrong token changed the exact ref; full log: {}",
+            log.path().display()
+        );
+    }
+
+    #[test]
+    fn test_git_snapshot_cleanup_rejects_malformed_token() {
+        let mut log = GitTestLog::new("git-snapshot-cleanup-rejects-malformed-token");
+        let temp = tempfile::tempdir().expect("create cleanup-token tempdir");
+        let provider = GitProvider::with_config(
+            temp.path().join("shadows"),
+            temp.path().join("worktrees"),
+            false,
+        );
+        let malformed = [
+            "git:snapshot",
+            "git:snapshot:shadow:ref:not-hex",
+            "git:snapshot:shadow:ref:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "git:snapshot:shadow:ref:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:extra",
+            "git:snapshot:shadow:ref.with.dot:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ];
+
+        for token in malformed {
+            let error = provider
+                .cleanup(token)
+                .expect_err("malformed snapshot cleanup token must be rejected");
+            log.record(format!("token={token}\ncleanup_error={error}"));
+            assert!(
+                error.to_string().contains("Invalid Git snapshot cleanup token"),
+                "unexpected malformed-token rejection; full log: {}",
+                log.path().display()
+            );
+        }
+    }
+
+    #[test]
+    fn test_git_snapshot_cleanup_is_idempotent_when_ref_absent() {
+        let mut log = GitTestLog::new("git-snapshot-cleanup-idempotent-absent-ref");
+        let temp = tempfile::tempdir().expect("create cleanup-token tempdir");
+        let repo = initialize_test_repo(temp.path(), &mut log);
+        write_test_file(&mut log, &repo.join("tracked.txt"), "tracked\n");
+        log.git_success(&repo, ["add", "tracked.txt"]);
+        log.git_success(&repo, ["commit", "--quiet", "-m", "initial"]);
+        let provider = GitProvider::with_config(
+            temp.path().join("shadows"),
+            temp.path().join("worktrees"),
+            false,
+        );
+        let snapshot = create_published_test_snapshot(&mut log, &provider, &repo);
+        let token = snapshot.meta.get("cleanup_token").expect("snapshot cleanup token");
+        let shadow_repo = Path::new(snapshot.meta.get("shadow_repo").expect("shadow repo"));
+        let snapshot_ref = snapshot.meta.get("snapshot_ref").expect("snapshot ref");
+
+        provider.cleanup(token).unwrap_or_else(|error| {
+            panic!(
+                "initial exact cleanup failed: {error}; full log: {}",
+                log.path().display()
+            )
+        });
+        let commit_ref = format!("{snapshot_ref}^{{commit}}");
+        let absent = log.run_git(
+            shadow_repo,
+            [
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &commit_ref,
+            ],
+        );
+        assert_eq!(
+            absent.status.code(),
+            Some(1),
+            "exactly absent refs must report Git status 1, never an accepted status 128; full log: {}",
+            log.path().display()
+        );
+        assert!(
+            absent.stdout.is_empty(),
+            "full log: {}",
+            log.path().display()
+        );
+        assert!(
+            absent.stderr.is_empty(),
+            "full log: {}",
+            log.path().display()
+        );
+
+        provider.cleanup(token).unwrap_or_else(|error| {
+            panic!(
+                "idempotent exact cleanup failed: {error}; full log: {}",
+                log.path().display()
+            )
+        });
+        log.record("second_cleanup=success");
+    }
+
+    #[test]
+    fn test_git_snapshot_default_does_not_publish_retained_cleanup_ref() {
+        let mut log = GitTestLog::new("git-snapshot-default-has-no-retained-cleanup-ref");
+        let temp = tempfile::tempdir().expect("create snapshot-ownership tempdir");
+        let repo = initialize_test_repo(temp.path(), &mut log);
+        write_test_file(&mut log, &repo.join("tracked.txt"), "tracked\n");
+        log.git_success(&repo, ["add", "tracked.txt"]);
+        log.git_success(&repo, ["commit", "--quiet", "-m", "initial"]);
+        let provider = GitProvider::with_config(
+            temp.path().join("shadows"),
+            temp.path().join("worktrees"),
+            false,
+        );
+        let workspace = PreparedWorkspace {
+            exec_path: repo.clone(),
+            working_copy: WorkingCopyMode::InPlace,
+            provider: SnapshotProviderKind::Git,
+            cleanup_token: format!("git:inplace:{}", repo.display()),
+        };
+
+        let snapshot = provider
+            .snapshot_now(&workspace, Some("ordinary-session-snapshot"))
+            .unwrap_or_else(|error| {
+                panic!(
+                    "ordinary Git snapshot failed: {error}; full log: {}",
+                    log.path().display()
+                )
+            });
+        log.record(format!("snapshot={snapshot:?}"));
+        assert!(
+            !snapshot.meta.contains_key("cleanup_token")
+                && !snapshot.meta.contains_key("snapshot_ref"),
+            "ordinary snapshots must not transfer retained-ref ownership; full log: {}",
+            log.path().display()
+        );
+
+        let shadow_repo = Path::new(snapshot.meta.get("shadow_repo").expect("shadow repo"));
+        let refs = log.git_success(
+            shadow_repo,
+            [
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/agent-harbor/snapshots/",
+            ],
+        );
+        assert!(
+            refs.stdout.is_empty(),
+            "ordinary snapshot leaked a retained ref; full log: {}",
+            log.path().display()
         );
     }
 

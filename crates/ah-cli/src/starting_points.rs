@@ -31,10 +31,7 @@ use ah_domain_types::starting_point::{
     BuildConfig, StartingPoint, StartingPointKind, StorageStats,
 };
 use ah_fs_snapshots_traits::PreparedWorkspace;
-use ah_local_db::{
-    CreateStartingPointArtifactParams, CreateStartingPointParams, Database, StartingPointRecord,
-    StartingPointStore, TenantContext,
-};
+use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantContext};
 use ah_starting_point::{
     StartingPointProvider,
     branch_maintenance::{BranchMaintenanceRefresh, BranchMaintenanceStatus, RefreshTrigger},
@@ -398,13 +395,14 @@ impl ShowArgs {
 }
 
 impl DeleteArgs {
-    /// Execute the delete command, constructing a default `HostFsStartingPointProvider`.
+    /// Execute the delete command against the durable local starting-point store.
     ///
-    /// This is the production entry point. It creates a `GitProvider` with
-    /// default configuration and delegates to [`run_with_provider`].
+    /// The provider and metadata store share one database and tenant authority,
+    /// so exact snapshot cleanup remains available after CLI restarts.
     pub async fn run(&self) -> Result<()> {
-        let git_provider = ah_fs_snapshots::GitProvider::default();
-        let provider = ah_starting_point::HostFsStartingPointProvider::new(Box::new(git_provider));
+        let db = Database::open_default().await.context("Failed to open database")?;
+        let tenant = TenantContext::default();
+        let provider = persistent_git_provider(&db, &tenant);
         self.run_with_provider(&provider).await
     }
 
@@ -464,15 +462,15 @@ impl DeleteArgs {
 }
 
 impl CreateArgs {
-    /// Execute the create command, constructing a default `HostFsStartingPointProvider`.
+    /// Execute the create command against the durable local starting-point store.
     ///
-    /// This is the production entry point. It creates a `GitProvider` with
-    /// default configuration and delegates to [`run_with_provider`].
+    /// Snapshot publication and metadata persistence are owned by one provider,
+    /// including exact compensation if metadata persistence fails.
     pub async fn run(&self) -> Result<()> {
-        let git_provider = ah_fs_snapshots::GitProvider::default();
-        let provider = ah_starting_point::HostFsStartingPointProvider::new(Box::new(git_provider));
-        let created = self.run_with_provider(&provider).await?;
-        persist_created_starting_points(&created).await?;
+        let db = Database::open_default().await.context("Failed to open database")?;
+        let tenant = TenantContext::default();
+        let provider = persistent_git_provider(&db, &tenant);
+        self.run_with_provider(&provider).await?;
         Ok(())
     }
 
@@ -557,15 +555,14 @@ impl CreateArgs {
 const LARGE_WORKSPACE_THRESHOLD_BYTES: u64 = 1024 * 1024 * 1024;
 
 impl CaptureArgs {
-    /// Execute the capture command, constructing a default `HostFsStartingPointProvider`.
+    /// Execute capture against the durable local starting-point store.
     ///
-    /// This is the production entry point. It creates a `GitProvider` with
-    /// default configuration and delegates to [`run_with_provider`].
+    /// Snapshot publication and metadata persistence are owned by one provider.
     pub async fn run(&self) -> Result<()> {
-        let git_provider = ah_fs_snapshots::GitProvider::default();
-        let provider = ah_starting_point::HostFsStartingPointProvider::new(Box::new(git_provider));
-        let created = self.run_with_provider(&provider).await?;
-        persist_created_starting_points(std::slice::from_ref(&created)).await?;
+        let db = Database::open_default().await.context("Failed to open database")?;
+        let tenant = TenantContext::default();
+        let provider = persistent_git_provider(&db, &tenant);
+        self.run_with_provider(&provider).await?;
         Ok(())
     }
 
@@ -647,16 +644,15 @@ impl CaptureArgs {
 }
 
 impl StatusArgs {
-    /// Execute the status command, constructing a default `HostFsStartingPointProvider`.
+    /// Execute status against the durable local starting-point store.
     ///
-    /// This is the production entry point. It creates a `GitProvider` with
-    /// default configuration and delegates to [`run_with_provider`].
+    /// Filesystem and image-backed statistics are read through the same
+    /// database and tenant authority.
     pub async fn run(&self) -> Result<()> {
-        let git_provider = ah_fs_snapshots::GitProvider::default();
-        let provider = ah_starting_point::HostFsStartingPointProvider::new(Box::new(git_provider));
         let db = Database::open_default().await.context("Failed to open database")?;
         let tenant = TenantContext::default();
-        let store = StartingPointStore::new(db.pool(), &tenant);
+        let provider = persistent_git_provider(&db, &tenant);
+        let store = StartingPointStore::for_database(&db, &tenant);
         self.run_with_provider_and_store(&provider, &store).await
     }
 
@@ -804,76 +800,15 @@ fn print_branch_maintenance_refresh_text(refreshes: &[BranchMaintenanceRefresh])
     }
 }
 
-async fn persist_created_starting_points(created: &[StartingPoint]) -> Result<()> {
-    if created.is_empty() {
-        return Ok(());
-    }
-
-    let db = Database::open_default().await.context("Failed to open database")?;
-    let tenant = TenantContext::default();
-    let store = StartingPointStore::new(db.pool(), &tenant);
-
-    for sp in created {
-        let params = CreateStartingPointParams {
-            id: Some(sp.id.as_str().to_string()),
-            kind: starting_point_kind_string(sp.kind).to_string(),
-            repo_url: sp.repo_url.clone(),
-            base_commit: sp.base_commit.clone(),
-            working_copy_patch: sp.working_copy_patch.clone(),
-            storage_json: serde_json::to_string(&sp.storage)
-                .context("Failed to serialize starting-point storage metadata")?,
-            disk_usage_bytes: i64::try_from(sp.disk_usage_bytes).unwrap_or(i64::MAX),
-            creation_duration_ms: i64::try_from(sp.creation_duration.as_millis())
-                .unwrap_or(i64::MAX),
-            artifact: artifact_params(sp)?,
-        };
-        store
-            .insert(&params)
-            .await
-            .with_context(|| format!("Failed to persist starting point '{}'", sp.id))?;
-    }
-
-    Ok(())
-}
-
-fn artifact_params(sp: &StartingPoint) -> Result<Option<CreateStartingPointArtifactParams>> {
-    let Some(artifact) = sp.artifact_or_derived() else {
-        return Ok(None);
-    };
-
-    let provider_artifact_ref_json = serde_json::to_string(&artifact.provider_native_artifact_ref)
-        .context("Failed to serialize starting-point artifact provider reference")?;
-
-    Ok(Some(CreateStartingPointArtifactParams {
-        artifact_json: serde_json::to_string(&artifact)
-            .context("Failed to serialize starting-point artifact metadata")?,
-        artifact_kind: artifact.kind.as_str().to_string(),
-        artifact_identity: artifact.id.as_str().to_string(),
-        parent_artifact_identity: artifact.parent_layer.as_ref().map(|id| id.as_str().to_string()),
-        recipe_cache_key: artifact.recipe_cache_key.clone(),
-        resolved_source_commit: artifact.resolved_source_commit.clone(),
-        source_ref: artifact.source_ref.clone(),
-        execution_environment_json: serde_json::to_string(&artifact.execution_environment)
-            .context("Failed to serialize starting-point artifact execution environment")?,
-        architecture_json: serde_json::to_string(&artifact.architecture)
-            .context("Failed to serialize starting-point artifact architecture")?,
-        provider_artifact_ref_json,
-        artifact_size_bytes: i64::try_from(artifact.size_bytes).unwrap_or(i64::MAX),
-        artifact_build_duration_ms: i64::try_from(artifact.build_duration.as_millis())
-            .unwrap_or(i64::MAX),
-        artifact_created_at: artifact.created_at.to_rfc3339(),
-        artifact_last_used_at: artifact.last_used_at.map(|used_at| used_at.to_rfc3339()),
-        artifact_use_count: i64::try_from(artifact.use_count).unwrap_or(i64::MAX),
-        retention_class: artifact.retention_class.as_str().to_string(),
-    }))
-}
-
-fn starting_point_kind_string(kind: StartingPointKind) -> &'static str {
-    match kind {
-        StartingPointKind::CleanClone => "clean-clone",
-        StartingPointKind::CleanBuild => "clean-build",
-        StartingPointKind::Dirty => "dirty",
-    }
+fn persistent_git_provider(
+    database: &Database,
+    tenant: &TenantContext,
+) -> ah_starting_point::HostFsStartingPointProvider {
+    ah_starting_point::HostFsStartingPointProvider::persistent(
+        Box::new(ah_fs_snapshots::GitProvider::default()),
+        database,
+        tenant,
+    )
 }
 
 /// Estimate the total size (in bytes) of a directory by recursively walking

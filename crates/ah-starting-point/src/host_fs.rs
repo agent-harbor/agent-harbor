@@ -15,8 +15,12 @@
 //! - **M5** (done): Full VCS cleanup for `create_clean_clone`, build execution
 //!   for `create_clean_build`, real snapshot integration, and `snapshot_meta`
 //!   round-tripping for provider-specific metadata.
-//! - **M7**: Replace in-memory state with SQLite for cross-restart
-//!   durability.
+//! - **M7 provider + CLI** (done): Tenant-scoped SQLite metadata for
+//!   cross-restart durability, while retaining an explicit in-memory
+//!   constructor for tests and injection.
+//! - **M7 REST integration** (pending): The REST task executor still injects
+//!   an in-memory stub provider until it has request-scoped tenant/provider
+//!   construction.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,6 +34,10 @@ use ah_domain_types::starting_point::{
     StorageBackend, StorageStats,
 };
 use ah_fs_snapshots_traits::{FsSnapshotProvider, PreparedWorkspace, SnapshotOptions, SnapshotRef};
+use ah_local_db::{
+    CreateStartingPointArtifactParams, CreateStartingPointParams, Database, StartingPointRecord,
+    StartingPointStore, TenantContext,
+};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use wait_timeout::ChildExt;
@@ -198,13 +206,14 @@ fn finish_workspace_operation<T>(
 // Internal state
 // ---------------------------------------------------------------------------
 
-/// In-memory metadata store for starting points.
-///
-/// Protected by `Arc<Mutex<...>>` to satisfy `Send + Sync` requirements.
-/// Will be replaced by SQLite persistence in M7 for cross-restart durability.
 struct HostFsState {
     /// All known starting points, ordered by insertion time.
     starting_points: Vec<StartingPoint>,
+}
+
+enum HostFsMetadata {
+    InMemory(Arc<Mutex<HostFsState>>),
+    Persistent(StartingPointStore),
 }
 
 impl HostFsState {
@@ -226,27 +235,48 @@ impl HostFsState {
 /// [`FsSnapshotProvider`] (ZFS, Btrfs, AgentFS, or Git) and adds
 /// repository + commit + build lifecycle semantics.
 ///
-/// Metadata is currently stored in an in-memory map. M7 will replace
-/// this with SQLite persistence for cross-restart durability.
+/// Production callers must use [`Self::persistent`] so metadata and cleanup
+/// authority survive process restarts. [`Self::new`] is intentionally an
+/// in-memory dependency-injection constructor.
 pub struct HostFsStartingPointProvider {
     /// The Layer 1 filesystem snapshot provider.
     fs_provider: Box<dyn FsSnapshotProvider>,
-    /// In-memory metadata store. Maps starting point IDs to their metadata.
-    /// Will be replaced by SQLite in M7.
-    state: Arc<Mutex<HostFsState>>,
+    metadata: HostFsMetadata,
     /// Monotonic counter for generating unique starting point IDs.
     /// Lives outside the Mutex to allow lock-free ID generation.
     next_id: AtomicU64,
 }
 
 impl HostFsStartingPointProvider {
-    /// Create a new `HostFsStartingPointProvider` wrapping the given Layer 1 provider.
+    /// Create an in-memory provider wrapping the given Layer 1 provider.
     ///
-    /// The provider starts with an empty metadata store and an ID counter at 1.
+    /// This constructor never survives a process restart. It is intended for
+    /// tests and callers that explicitly own a transient metadata lifecycle;
+    /// production code must use [`Self::persistent`].
     pub fn new(fs_provider: Box<dyn FsSnapshotProvider>) -> Self {
         Self {
             fs_provider,
-            state: Arc::new(Mutex::new(HostFsState::new())),
+            metadata: HostFsMetadata::InMemory(Arc::new(Mutex::new(HostFsState::new()))),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    /// Create a durable provider whose metadata survives process restarts.
+    ///
+    /// The caller must supply the database and tenant authority for the
+    /// surrounding request or CLI operation. REST integrations must construct
+    /// this provider with request-scoped tenant authority rather than sharing a
+    /// default-tenant instance across requests.
+    pub fn persistent(
+        fs_provider: Box<dyn FsSnapshotProvider>,
+        database: &Database,
+        tenant: &TenantContext,
+    ) -> Self {
+        Self {
+            fs_provider,
+            metadata: HostFsMetadata::Persistent(StartingPointStore::for_database(
+                database, tenant,
+            )),
             next_id: AtomicU64::new(1),
         }
     }
@@ -314,12 +344,7 @@ impl HostFsStartingPointProvider {
             let provider = ah_fs_snapshots::ZfsProvider::new();
             let (branch_id, token) = self.next_zfs_workspace_identity("restore");
             let plan = provider
-                .plan_branch_from_snapshot(
-                    snapshot,
-                    &branch_id,
-                    &token,
-                    &Self::zfs_owner(),
-                )
+                .plan_branch_from_snapshot(snapshot, &branch_id, &token, &Self::zfs_owner())
                 .context("plan starting-point ZFS restore workspace")?;
             let db = self.open_zfs_intent_db().await?;
             let store = ah_local_db::ResourceIntentStore::new(db.pool());
@@ -358,7 +383,7 @@ impl HostFsStartingPointProvider {
         }
 
         self.fs_provider
-            .snapshot_now_with_options(workspace, Some(label), options)
+            .snapshot_now_with_options(workspace, Some(label), options.retained())
             .map_err(anyhow::Error::from)
     }
 
@@ -374,9 +399,7 @@ impl HostFsStartingPointProvider {
             return Ok(());
         }
 
-        self.fs_provider
-            .cleanup(&workspace.cleanup_token)
-            .map_err(anyhow::Error::from)
+        self.fs_provider.cleanup(&workspace.cleanup_token).map_err(anyhow::Error::from)
     }
 
     async fn delete_provider_snapshot(&self, snapshot: &SnapshotRef) -> Result<()> {
@@ -392,7 +415,7 @@ impl HostFsStartingPointProvider {
         }
 
         self.fs_provider
-            .cleanup(&snapshot.id)
+            .cleanup(snapshot.meta.get("cleanup_token").map(String::as_str).unwrap_or(&snapshot.id))
             .map_err(anyhow::Error::from)
     }
 
@@ -409,22 +432,69 @@ impl HostFsStartingPointProvider {
         StartingPointId::new(format!("sp-host-{nanos:x}-{n}"))
     }
 
-    /// Insert a starting point into the in-memory store and return a clone.
-    fn insert(&self, sp: StartingPoint) -> Result<StartingPoint> {
-        let mut state = self.state.lock().map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
-        state.starting_points.push(sp.clone());
+    async fn insert(&self, sp: StartingPoint) -> Result<StartingPoint> {
+        match &self.metadata {
+            HostFsMetadata::InMemory(state) => {
+                state
+                    .lock()
+                    .map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?
+                    .starting_points
+                    .push(sp.clone());
+            }
+            HostFsMetadata::Persistent(store) => {
+                let persistence = async {
+                    let params = starting_point_create_params(&sp)?;
+                    store
+                        .insert_with_created_at(&params, sp.created_at)
+                        .await
+                        .with_context(|| format!("persist starting point {}", sp.id))?;
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await;
+                if let Err(error) = persistence {
+                    let snapshot = reconstruct_snapshot_ref(&sp);
+                    return match self.delete_provider_snapshot(&snapshot).await {
+                        Ok(()) => Err(error.context(format!(
+                            "starting point {} was not published; backing snapshot reclaimed",
+                            sp.id
+                        ))),
+                        Err(cleanup_error) => Err(error.context(format!(
+                            "starting point {} was not published and backing snapshot cleanup failed: {cleanup_error:#}",
+                            sp.id
+                        ))),
+                    };
+                }
+            }
+        }
         Ok(sp)
     }
 
-    fn clean_clone_for_commit(
+    async fn all_starting_points(&self) -> Result<Vec<StartingPoint>> {
+        match &self.metadata {
+            HostFsMetadata::InMemory(state) => Ok(state
+                .lock()
+                .map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?
+                .starting_points
+                .clone()),
+            HostFsMetadata::Persistent(store) => store
+                .list_all()
+                .await
+                .context("list persistent starting points")?
+                .into_iter()
+                .map(starting_point_from_record)
+                .collect(),
+        }
+    }
+
+    async fn clean_clone_for_commit(
         &self,
         repo_url: &str,
         commit: &str,
     ) -> Result<Option<StartingPoint>> {
-        let state = self.state.lock().map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
-        let mut matched: Vec<&StartingPoint> = state
-            .starting_points
-            .iter()
+        let mut matched: Vec<StartingPoint> = self
+            .all_starting_points()
+            .await?
+            .into_iter()
             .filter(|sp| {
                 sp.repo_url == repo_url
                     && sp.base_commit == commit
@@ -432,24 +502,21 @@ impl HostFsStartingPointProvider {
             })
             .collect();
         matched.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-        Ok(matched.first().cloned().cloned())
+        Ok(matched.into_iter().next())
     }
 
-    fn best_incremental_clean_build(
+    async fn best_incremental_clean_build(
         &self,
         repo_url: &str,
         commit: &str,
         repo_path: &Path,
     ) -> Result<Option<StartingPoint>> {
-        let candidates: Vec<StartingPoint> = {
-            let state = self.state.lock().map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
-            state
-                .starting_points
-                .iter()
-                .filter(|sp| sp.repo_url == repo_url && sp.kind == StartingPointKind::CleanBuild)
-                .cloned()
-                .collect()
-        };
+        let candidates: Vec<StartingPoint> = self
+            .all_starting_points()
+            .await?
+            .into_iter()
+            .filter(|sp| sp.repo_url == repo_url && sp.kind == StartingPointKind::CleanBuild)
+            .collect();
 
         let mut best: Option<(u64, chrono::DateTime<chrono::Utc>, StartingPoint)> = None;
         for candidate in candidates {
@@ -559,6 +626,147 @@ fn reconstruct_snapshot_ref(sp: &StartingPoint) -> SnapshotRef {
     }
 }
 
+fn starting_point_kind_name(kind: StartingPointKind) -> &'static str {
+    match kind {
+        StartingPointKind::CleanClone => "clean-clone",
+        StartingPointKind::CleanBuild => "clean-build",
+        StartingPointKind::Dirty => "dirty",
+    }
+}
+
+fn parse_starting_point_kind(kind: &str) -> Result<StartingPointKind> {
+    match kind {
+        "clean-clone" => Ok(StartingPointKind::CleanClone),
+        "clean-build" => Ok(StartingPointKind::CleanBuild),
+        "dirty" => Ok(StartingPointKind::Dirty),
+        other => bail!("unknown persisted starting point kind {other:?}"),
+    }
+}
+
+fn starting_point_artifact_params(
+    starting_point: &StartingPoint,
+) -> Result<Option<CreateStartingPointArtifactParams>> {
+    let Some(artifact) = starting_point.artifact_or_derived() else {
+        return Ok(None);
+    };
+    Ok(Some(CreateStartingPointArtifactParams {
+        artifact_json: serde_json::to_string(&artifact)
+            .context("serialize starting point artifact")?,
+        artifact_kind: artifact.kind.as_str().to_string(),
+        artifact_identity: artifact.id.as_str().to_string(),
+        parent_artifact_identity: artifact.parent_layer.as_ref().map(|id| id.as_str().to_string()),
+        recipe_cache_key: artifact.recipe_cache_key.clone(),
+        resolved_source_commit: artifact.resolved_source_commit.clone(),
+        source_ref: artifact.source_ref.clone(),
+        execution_environment_json: serde_json::to_string(&artifact.execution_environment)
+            .context("serialize starting point execution environment")?,
+        architecture_json: serde_json::to_string(&artifact.architecture)
+            .context("serialize starting point architecture")?,
+        provider_artifact_ref_json: serde_json::to_string(&artifact.provider_native_artifact_ref)
+            .context(
+            "serialize starting point provider artifact reference",
+        )?,
+        artifact_size_bytes: checked_i64_from_u64(
+            artifact.size_bytes,
+            "artifact size",
+            starting_point.id.as_str(),
+        )?,
+        artifact_build_duration_ms: checked_i64_from_u128(
+            artifact.build_duration.as_millis(),
+            "artifact build duration",
+            starting_point.id.as_str(),
+        )?,
+        artifact_created_at: artifact.created_at.to_rfc3339(),
+        artifact_last_used_at: artifact.last_used_at.map(|used_at| used_at.to_rfc3339()),
+        artifact_use_count: checked_i64_from_u64(
+            artifact.use_count,
+            "artifact use count",
+            starting_point.id.as_str(),
+        )?,
+        retention_class: artifact.retention_class.as_str().to_string(),
+    }))
+}
+
+fn starting_point_create_params(
+    starting_point: &StartingPoint,
+) -> Result<CreateStartingPointParams> {
+    Ok(CreateStartingPointParams {
+        id: Some(starting_point.id.as_str().to_string()),
+        kind: starting_point_kind_name(starting_point.kind).to_string(),
+        repo_url: starting_point.repo_url.clone(),
+        base_commit: starting_point.base_commit.clone(),
+        working_copy_patch: starting_point.working_copy_patch.clone(),
+        storage_json: serde_json::to_string(&starting_point.storage)
+            .context("serialize starting point storage")?,
+        disk_usage_bytes: checked_i64_from_u64(
+            starting_point.disk_usage_bytes,
+            "disk usage",
+            starting_point.id.as_str(),
+        )?,
+        creation_duration_ms: checked_i64_from_u128(
+            starting_point.creation_duration.as_millis(),
+            "creation duration",
+            starting_point.id.as_str(),
+        )?,
+        artifact: starting_point_artifact_params(starting_point)?,
+    })
+}
+
+fn checked_i64_from_u64(value: u64, field: &str, id: &str) -> Result<i64> {
+    i64::try_from(value).with_context(|| {
+        format!("starting point {id} has {field} outside SQLite i64 range: {value}")
+    })
+}
+
+fn checked_i64_from_u128(value: u128, field: &str, id: &str) -> Result<i64> {
+    i64::try_from(value).with_context(|| {
+        format!("starting point {id} has {field} outside SQLite i64 range: {value}")
+    })
+}
+
+fn nonnegative_u64(value: i64, field: &str, id: &str) -> Result<u64> {
+    u64::try_from(value)
+        .with_context(|| format!("starting point {id} has negative {field}: {value}"))
+}
+
+fn starting_point_from_record(record: StartingPointRecord) -> Result<StartingPoint> {
+    let created_at = chrono::DateTime::parse_from_rfc3339(&record.created_at)
+        .with_context(|| format!("parse created_at for starting point {}", record.id))?
+        .with_timezone(&chrono::Utc);
+    let last_used_at = record
+        .last_used_at
+        .as_deref()
+        .map(chrono::DateTime::parse_from_rfc3339)
+        .transpose()
+        .with_context(|| format!("parse last_used_at for starting point {}", record.id))?
+        .map(|value| value.with_timezone(&chrono::Utc));
+    let artifact = record
+        .artifact_json
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .with_context(|| format!("parse artifact for starting point {}", record.id))?;
+    Ok(StartingPoint {
+        id: StartingPointId::new(record.id.clone()),
+        kind: parse_starting_point_kind(&record.kind)?,
+        repo_url: record.repo_url,
+        base_commit: record.base_commit,
+        working_copy_patch: record.working_copy_patch,
+        storage: serde_json::from_str(&record.storage_json)
+            .with_context(|| format!("parse storage for starting point {}", record.id))?,
+        artifact,
+        created_at,
+        disk_usage_bytes: nonnegative_u64(record.disk_usage_bytes, "disk usage", &record.id)?,
+        creation_duration: Duration::from_millis(nonnegative_u64(
+            record.creation_duration_ms,
+            "creation duration",
+            &record.id,
+        )?),
+        last_used_at,
+        use_count: nonnegative_u64(record.use_count, "use count", &record.id)?,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // StartingPointProvider implementation
 // ---------------------------------------------------------------------------
@@ -570,13 +778,11 @@ impl StartingPointProvider for HostFsStartingPointProvider {
     // -----------------------------------------------------------------
 
     async fn list(&self, repo_url: &str) -> Result<Vec<StartingPoint>> {
-        let state = self.state.lock().map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
-
-        let mut matched: Vec<StartingPoint> = state
-            .starting_points
-            .iter()
+        let mut matched: Vec<StartingPoint> = self
+            .all_starting_points()
+            .await?
+            .into_iter()
             .filter(|sp| sp.repo_url == repo_url)
-            .cloned()
             .collect();
 
         // Newest first, as specified by the trait contract.
@@ -590,41 +796,47 @@ impl StartingPointProvider for HostFsStartingPointProvider {
         commit: &str,
         kind: Option<StartingPointKind>,
     ) -> Result<Option<StartingPoint>> {
-        let state = self.state.lock().map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
-
-        let mut matched: Vec<&StartingPoint> = state
-            .starting_points
-            .iter()
+        let mut matched: Vec<StartingPoint> = self
+            .all_starting_points()
+            .await?
+            .into_iter()
             .filter(|sp| sp.repo_url == repo_url && sp.base_commit == commit)
             .filter(|sp| kind.is_none_or(|k| sp.kind == k))
             .collect();
 
         // Return the newest match.
         matched.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-        Ok(matched.first().cloned().cloned())
+        Ok(matched.into_iter().next())
     }
 
     async fn get(&self, id: &StartingPointId) -> Result<StartingPoint> {
-        let state = self.state.lock().map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
-
-        state
-            .starting_points
-            .iter()
-            .find(|sp| sp.id == *id)
-            .cloned()
-            .context(format!("starting point not found: {id}"))
+        match &self.metadata {
+            HostFsMetadata::InMemory(state) => state
+                .lock()
+                .map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?
+                .starting_points
+                .iter()
+                .find(|sp| sp.id == *id)
+                .cloned()
+                .context(format!("starting point not found: {id}")),
+            HostFsMetadata::Persistent(store) => store
+                .get(id.as_str())
+                .await
+                .with_context(|| format!("load persistent starting point {id}"))?
+                .map(starting_point_from_record)
+                .transpose()?
+                .context(format!("starting point not found: {id}")),
+        }
     }
 
     async fn storage_stats(&self) -> Result<StorageStats> {
-        let state = self.state.lock().map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
+        let starting_points = self.all_starting_points().await?;
 
-        let total_size_bytes: u64 =
-            state.starting_points.iter().map(|sp| sp.disk_usage_bytes).sum();
-        let starting_point_count = state.starting_points.len() as u64;
+        let total_size_bytes: u64 = starting_points.iter().map(|sp| sp.disk_usage_bytes).sum();
+        let starting_point_count = starting_points.len() as u64;
 
         // Oldest age: difference between now and the earliest created_at.
-        let oldest_age = state
-            .starting_points
+        let oldest_age = starting_points
             .iter()
             .map(|sp| sp.created_at)
             .min()
@@ -632,7 +844,7 @@ impl StartingPointProvider for HostFsStartingPointProvider {
 
         // Per-repository breakdown.
         let mut per_repo_map = std::collections::HashMap::<String, (u64, u64)>::new();
-        for sp in state.starting_points.iter() {
+        for sp in &starting_points {
             let entry = per_repo_map.entry(sp.repo_url.clone()).or_default();
             entry.0 += sp.disk_usage_bytes;
             entry.1 += 1;
@@ -725,7 +937,7 @@ impl StartingPointProvider for HostFsStartingPointProvider {
             use_count: 0,
         };
 
-        self.insert(sp)
+        self.insert(sp).await
     }
 
     /// Create a clean build starting point.
@@ -744,10 +956,10 @@ impl StartingPointProvider for HostFsStartingPointProvider {
         let id = self.next_id();
         let repo_path = std::path::Path::new(repo_url);
 
-        let base = if let Some(clean_clone) = self.clean_clone_for_commit(repo_url, commit)? {
+        let base = if let Some(clean_clone) = self.clean_clone_for_commit(repo_url, commit).await? {
             clean_clone
         } else if let Some(clean_build) =
-            self.best_incremental_clean_build(repo_url, commit, repo_path)?
+            self.best_incremental_clean_build(repo_url, commit, repo_path).await?
         {
             clean_build
         } else {
@@ -828,7 +1040,7 @@ impl StartingPointProvider for HostFsStartingPointProvider {
             use_count: 0,
         };
 
-        self.insert(sp)
+        self.insert(sp).await
     }
 
     /// Capture a dirty starting point (M4: metadata-level only).
@@ -857,7 +1069,7 @@ impl StartingPointProvider for HostFsStartingPointProvider {
         let sp =
             snapshot_ref_to_starting_point(id, &snap, &repo_url, commit, StartingPointKind::Dirty);
 
-        self.insert(sp)
+        self.insert(sp).await
     }
 
     /// Prepare a workspace from a starting point for agent execution.
@@ -872,12 +1084,12 @@ impl StartingPointProvider for HostFsStartingPointProvider {
         working_copy_mode: WorkingCopyMode,
     ) -> Result<PreparedWorkspace> {
         // Verify the starting point exists in our metadata store.
-        let _sp = self.get(&starting_point.id).await?;
+        let authoritative = self.get(&starting_point.id).await?;
 
         // Reconstruct the full SnapshotRef (including provider-specific
         // metadata such as the Git shadow repo path) from the stored
         // starting point metadata.
-        let snap = reconstruct_snapshot_ref(starting_point);
+        let snap = reconstruct_snapshot_ref(&authoritative);
 
         // Delegate to Layer 1.
         let workspace = self
@@ -903,26 +1115,52 @@ impl StartingPointProvider for HostFsStartingPointProvider {
     /// Reclaims the backing snapshot before removing metadata. A failed
     /// provider cleanup remains visible and retryable through the same ID.
     async fn delete(&self, id: &StartingPointId) -> Result<()> {
-        let starting_point = self
-            .state
-            .lock()
-            .map_err(|error| anyhow::anyhow!("lock poisoned: {error}"))?
-            .starting_points
-            .iter()
-            .find(|starting_point| starting_point.id == *id)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("starting point not found: {id}"))?;
+        let starting_point = self.get(id).await?;
+        let claim = match &self.metadata {
+            HostFsMetadata::InMemory(_) => None,
+            HostFsMetadata::Persistent(store) => Some(
+                store
+                    .claim_for_gc_if_not_in_use(id.as_str())
+                    .await
+                    .with_context(|| format!("claim starting point {id} for deletion"))?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("starting point is in use or already deleting: {id}")
+                    })?,
+            ),
+        };
         let snapshot = reconstruct_snapshot_ref(&starting_point);
         debug_assert_eq!(snapshot.id, starting_point_snapshot_id(&starting_point));
-        self.delete_provider_snapshot(&snapshot)
-            .await
-            .with_context(|| format!("failed to reclaim starting point {id}"))?;
+        if let Err(error) = self.delete_provider_snapshot(&snapshot).await {
+            if let (HostFsMetadata::Persistent(store), Some(claim)) =
+                (&self.metadata, claim.as_deref())
+            {
+                let restored = store
+                    .restore_gc_claim(id.as_str(), claim)
+                    .await
+                    .with_context(|| format!("restore deletion claim for starting point {id}"))?;
+                if !restored {
+                    bail!(
+                        "failed to restore the exact deletion claim for starting point {id} after provider cleanup failed: {error:#}"
+                    );
+                }
+            }
+            return Err(error).with_context(|| format!("failed to reclaim starting point {id}"));
+        }
 
-        let mut state = self.state.lock().map_err(|error| anyhow::anyhow!("lock poisoned: {error}"))?;
-        let original_len = state.starting_points.len();
-        state.starting_points.retain(|candidate| candidate.id != *id);
-        if state.starting_points.len() == original_len {
-            bail!("starting point metadata changed during delete: {id}");
+        match &self.metadata {
+            HostFsMetadata::InMemory(state) => {
+                let mut state =
+                    state.lock().map_err(|error| anyhow::anyhow!("lock poisoned: {error}"))?;
+                let original_len = state.starting_points.len();
+                state.starting_points.retain(|candidate| candidate.id != *id);
+                if state.starting_points.len() == original_len {
+                    bail!("starting point metadata changed during delete: {id}");
+                }
+            }
+            HostFsMetadata::Persistent(store) => store
+                .delete(id.as_str())
+                .await
+                .with_context(|| format!("finalize starting point metadata deletion {id}"))?,
         }
         Ok(())
     }
@@ -975,12 +1213,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn starting_point_delete_preserves_metadata_when_cleanup_fails() {
-        let log = lifecycle_test_log("starting-point-delete-preserves-metadata-on-cleanup-failure");
+    async fn starting_point_persistent_delete_restores_claim_when_cleanup_fails() {
+        let log = lifecycle_test_log("starting-point-persistent-delete-restores-failed-claim");
         let _failure_log = FailureLog(&log);
-        let provider = HostFsStartingPointProvider::new(Box::new(
-            crate::StubFsSnapshotProvider::with_cleanup_error("injected provider cleanup failure"),
-        ));
+        let database = Database::open_in_memory().await.expect("open in-memory database");
+        let tenant = TenantContext::default();
+        let provider = HostFsStartingPointProvider::persistent(
+            Box::new(crate::StubFsSnapshotProvider::with_cleanup_error(
+                "injected provider cleanup failure",
+            )),
+            &database,
+            &tenant,
+        );
         let workspace = PreparedWorkspace {
             exec_path: PathBuf::from("/synthetic/dirty-workspace"),
             working_copy: WorkingCopyMode::Worktree,
@@ -1012,7 +1256,106 @@ mod tests {
             "failed cleanup must remain retryable by starting-point ID; log={}",
             log.display()
         );
+        let record = StartingPointStore::for_database(&database, &tenant)
+            .get_including_tombstoned(starting_point.id.as_str())
+            .await
+            .expect("inspect restored persistent metadata")
+            .expect("failed cleanup must preserve persistent metadata");
+        assert_eq!(record.status, "active", "log={}", log.display());
+        assert!(record.tombstoned_at.is_none(), "log={}", log.display());
         append_lifecycle_test_log(&log, "metadata=preserved");
+    }
+
+    #[tokio::test]
+    async fn starting_point_prepare_uses_authoritative_stored_snapshot() {
+        let log = lifecycle_test_log("starting-point-prepare-authoritative-snapshot");
+        let _failure_log = FailureLog(&log);
+        let provider =
+            HostFsStartingPointProvider::new(Box::new(crate::StubFsSnapshotProvider::new()));
+        let workspace = PreparedWorkspace {
+            exec_path: PathBuf::from("/synthetic/dirty-workspace"),
+            working_copy: WorkingCopyMode::Worktree,
+            provider: SnapshotProviderKind::Git,
+            cleanup_token: "synthetic-workspace".to_string(),
+        };
+        let stored = provider
+            .capture_dirty(&workspace)
+            .await
+            .expect("capture synthetic starting point");
+        let stored_snapshot_id = starting_point_snapshot_id(&stored).to_string();
+        let mut forged = stored.clone();
+        let StorageBackend::FsSnapshot { snapshot_id, .. } = &mut forged.storage;
+        *snapshot_id = "attacker-selected-snapshot".to_string();
+
+        let prepared = provider
+            .prepare_workspace(&forged, WorkingCopyMode::Worktree)
+            .await
+            .expect("prepare from authoritative stored metadata");
+        append_lifecycle_test_log(
+            &log,
+            format!(
+                "stored_snapshot_id={stored_snapshot_id}\nprepared_path={}\ncleanup_token={}",
+                prepared.exec_path.display(),
+                prepared.cleanup_token
+            ),
+        );
+        assert!(
+            prepared.cleanup_token.contains(&stored_snapshot_id),
+            "the stored snapshot must be branched; log={}",
+            log.display()
+        );
+        assert!(
+            !prepared.cleanup_token.contains("attacker-selected-snapshot"),
+            "caller-supplied snapshot metadata must not select provider state; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn starting_point_persistence_rejects_numeric_overflow() {
+        let log = lifecycle_test_log("starting-point-persistence-rejects-numeric-overflow");
+        let _failure_log = FailureLog(&log);
+        let created_at = chrono::Utc::now();
+        let base = StartingPoint {
+            id: StartingPointId::new("overflow-regression"),
+            kind: StartingPointKind::CleanClone,
+            repo_url: "/repo".to_string(),
+            base_commit: "0123456789abcdef".to_string(),
+            working_copy_patch: None,
+            storage: StorageBackend::FsSnapshot {
+                snapshot_id: "snapshot-overflow".to_string(),
+                provider_kind: SnapshotProviderKind::Git,
+                snapshot_meta: HashMap::new(),
+            },
+            artifact: None,
+            created_at,
+            disk_usage_bytes: u64::MAX,
+            creation_duration: Duration::ZERO,
+            last_used_at: None,
+            use_count: 0,
+        };
+        let disk_error = starting_point_create_params(&base)
+            .expect_err("u64 disk usage outside i64 range must not be saturated");
+        append_lifecycle_test_log(&log, format!("disk_error={disk_error:#}"));
+        assert!(
+            format!("{disk_error:#}").contains("disk usage outside SQLite i64 range"),
+            "log={}",
+            log.display()
+        );
+
+        let duration_overflow = StartingPoint {
+            disk_usage_bytes: 0,
+            creation_duration: Duration::MAX,
+            ..base
+        };
+        let duration_error = starting_point_create_params(&duration_overflow)
+            .expect_err("duration outside i64 millisecond range must not be saturated");
+        append_lifecycle_test_log(&log, format!("duration_error={duration_error:#}"));
+        assert!(
+            format!("{duration_error:#}").contains("creation duration outside SQLite i64 range"),
+            "log={}",
+            log.display()
+        );
     }
 
     #[cfg(unix)]
