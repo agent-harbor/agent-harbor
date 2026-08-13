@@ -275,6 +275,29 @@ repos:
         entry: |
           bash -c '
           set -euo pipefail
+          # A zero-byte source file is never legitimately missing its header — it
+          # is a corruption signal (a truncated write, an interrupted formatter).
+          # addlicense treats it as unlicensed and writes a header into it, so the
+          # file becomes a plausible-looking 3-line stub: the data loss is
+          # disguised as a routine header insertion and can be staged and
+          # committed without anyone noticing. This has happened here: 14 files
+          # were reduced to identical header-only stubs that way. Stop before
+          # addlicense can paper over it. No tracked file matching this hook is
+          # legitimately empty, so this never fires on healthy input.
+          empty=()
+          for candidate in "$@"; do
+            [ -s "$candidate" ] || empty+=("$candidate")
+          done
+          if [ ${#empty[@]} -gt 0 ]; then
+            echo
+            echo "Refusing to run addlicense: the following files are EMPTY, which"
+            echo "means something truncated them. Writing a license header would"
+            echo "hide the data loss behind a plausible-looking stub:"
+            printf "  %s\n" "${empty[@]}"
+            echo
+            echo "Restore them first (e.g. git checkout -- <file>), then re-run."
+            exit 1
+          fi
           before=$(sha256sum "$@" 2>/dev/null | sort)
           addlicense -l AGPL-3.0-only -s=only -c "Schelling Point Labs Inc" "$@"
           after=$(sha256sum "$@" 2>/dev/null | sort)
