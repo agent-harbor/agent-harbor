@@ -12,27 +12,14 @@
 //! five different argv contracts, and a loop that had become claude-shaped
 //! would pass a claude-only suite.
 
-use loop_modes_e2e::{LoopModeTest, ah_binary, daemon_supported};
+use loop_modes_e2e::{LoopModeTest, ah_binary};
 
-/// Skip cleanly when this host cannot run the suite, rather than failing a
-/// developer who ran this crate's tests directly.
-///
-/// Two preconditions. `ah` must be built. And the platform must support the
-/// local daemon: every loop reaches providers through `POST /api/v1/ask`, which
-/// is what keeps credentials out of the TypeScript, and the unified daemon is
-/// `#[cfg(unix)]` — on Windows each test would otherwise sit out a two-minute
-/// readiness timeout and report a failure that says nothing about the loops.
+/// Skip cleanly when `ah` has not been built, rather than failing a developer
+/// who ran this crate's tests directly.
 macro_rules! require_ah {
     () => {
         if ah_binary().is_none() {
             eprintln!("skipping: the `ah` binary has not been built");
-            return;
-        }
-        if !daemon_supported() {
-            eprintln!(
-                "skipping: the local daemon the loops ask through is unix-only \
-                 (`daemon::runtime::run_unified_server` is `#[cfg(unix)]`)"
-            );
             return;
         }
     };

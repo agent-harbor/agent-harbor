@@ -34,18 +34,6 @@ pub const SUPPORTED_AGENTS: &[&str] = &["claude", "codex", "copilot", "gemini", 
 /// instead of reaching a model.
 const MOCK_LLM_ENDPOINT: &str = "http://127.0.0.1:1/v1";
 
-/// Whether this platform can run the local daemon the loops ask through.
-///
-/// Every loop reaches providers through `POST /api/v1/ask` on the local
-/// daemon — that is what keeps credentials off the TypeScript side — and
-/// `daemon::runtime::run_unified_server` is `#[cfg(unix)]`. On Windows the
-/// daemon bails at startup and the client sits out its two-minute readiness
-/// timeout, so every test here would report a false failure. Skipping loudly
-/// is honest; the suite runs for real on Linux and macOS.
-pub fn daemon_supported() -> bool {
-    cfg!(unix)
-}
-
 /// A prepared loop-mode test: workspace, scripted agent on PATH, scenario,
 /// and a private daemon.
 pub struct LoopModeTest {
