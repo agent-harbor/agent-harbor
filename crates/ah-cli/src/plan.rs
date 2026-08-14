@@ -16,7 +16,7 @@ use ah_lib_loader::AhLib;
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 // =============================================================================
 // Build-from-scratch phase gate (SW-M8)
@@ -834,296 +834,98 @@ impl PlanNewArgs {
 
     /// Execute the `ah plan new` command.
     #[allow(clippy::disallowed_methods)]
+    /// Execute `ah plan new` by handing the generation pipeline to the
+    /// workflow engine.
+    ///
+    /// Goal resolution, output-path inference, the build-from-scratch phase
+    /// gate, generation, validation and review all live in
+    /// `ah-lib/loops/rigid/plan.ts`. This side only normalises the flags.
     pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
-        if let Some(ref file_path) = self.fix_format {
-            return self.run_fix_format(file_path, config, ah_lib).await;
+        let mut args = Vec::new();
+
+        if let Some(spec) = &self.from_spec {
+            args.push(format!("--from-spec={}", spec.to_string_lossy()));
         }
-
-        let description = if self.description.is_empty() {
-            // No goal argument: open $EDITOR for free-form input. An
-            // empty save aborts with exit code 1 (propagated via the
-            // `EditorError::EmptyTaskPrompt` -> anyhow error path).
-            match self.prompt_goal_via_editor() {
-                Ok(goal) => Some(goal),
-                Err(EditorError::EmptyTaskPrompt) => {
-                    anyhow::bail!("Aborted: empty goal.");
-                }
-                Err(e) => return Err(e.into()),
-            }
-        } else {
-            Some(self.description.join(" "))
-        };
-
-        // `--dry-run` short-circuit (IP-M1 deliverable, formalised in
-        // IP-M13 end-to-end validation). When set, resolve the inferred
-        // output path and the iteration mode, print them, and exit
-        // without contacting any provider. This is the path the IP-M13
-        // offline-smoke harness exercises so it can run without LLM
-        // credentials.
-        //
-        // The user-facing summary goes to stdout (so test harnesses and
-        // shell pipelines can read the inferred path); structured detail
-        // also goes through `tracing::info!` for log aggregation.
+        if let Some(features) = &self.from_features {
+            args.push(format!("--from-features={}", features.to_string_lossy()));
+        }
+        if let Some(output) = &self.output {
+            args.push(format!("--output={}", output.to_string_lossy()));
+        }
+        args.push(format!("--milestones={}", self.milestones));
+        if let Some(service) = &self.service {
+            args.push(format!("--service={service}"));
+        }
+        if self.all {
+            args.push("--all".to_string());
+        }
+        if self.with_agents {
+            args.push("--with-agents".to_string());
+        }
+        if self.only_agents {
+            args.push("--only-agents".to_string());
+        }
+        if let Some(include) = &self.include {
+            args.push(format!("--include={}", include.join(",")));
+        }
+        if let Some(exclude) = &self.exclude {
+            args.push(format!("--exclude={}", exclude.join(",")));
+        }
+        if self.allow_login {
+            args.push("--allow-login".to_string());
+        }
+        if let Some(profile) = &self.browser_profile {
+            args.push(format!("--browser-profile={profile}"));
+        }
+        if let Some(timeout) = self.timeout {
+            args.push(format!("--timeout={timeout}"));
+        }
+        if self.parallel_tracks {
+            args.push("--parallel-tracks".to_string());
+        }
+        for track in &self.tracks {
+            args.push(format!("--tracks={track}"));
+        }
+        if self.stream {
+            args.push("--stream".to_string());
+        }
+        if self.no_stream {
+            args.push("--no-stream".to_string());
+        }
+        if self.review {
+            args.push("--review".to_string());
+        }
+        if let Some(fix) = &self.fix_format {
+            args.push(format!("--fix-format={}", fix.to_string_lossy()));
+        }
+        if let Some(iterations) = &self.iterations {
+            args.push(format!("--iterations={iterations}"));
+        }
+        if self.no_final_review {
+            args.push("--no-final-review".to_string());
+        }
         if self.dry_run {
-            let goal = description.clone().unwrap_or_default();
-            let inferred = self.resolved_output_path(&goal)?;
-            let mode = self.iteration_mode()?;
-
-            // Build the same PlanBlock the workflow resolver builds from a
-            // /plan directive so the printed prompt matches what the agent
-            // would actually receive on a live run. The CLI options map
-            // onto the resolver's `iterations`, `output`, `directory`, and
-            // `related-specs` keys; the goal becomes the block body.
-            use std::collections::BTreeMap;
-            let mut options: BTreeMap<String, String> = BTreeMap::new();
-            options.insert(
-                "iterations".to_string(),
-                self.iterations.clone().unwrap_or_else(|| "auto".to_string()),
-            );
-            // Serialise paths as forward-slash strings so the resulting
-            // outer-agent prompt is identical on every host (matches the
-            // TUI Plan modal — see `ah-tui::view_model::plan_modal::
-            // output_preview_for_request` and `ip_m11_plan_action_tests::
-            // e2e_tui_plan_action_creates_task`).
-            options.insert(
-                "output".to_string(),
-                ah_workflows::plan_resolver::path_to_posix_string(&inferred),
-            );
-            options.insert(
-                "directory".to_string(),
-                ah_workflows::plan_resolver::path_to_posix_string(&self.directory),
-            );
-            if !self.related_spec.is_empty() {
-                let joined = self
-                    .related_spec
-                    .iter()
-                    .map(|p| ah_workflows::plan_resolver::path_to_posix_string(p))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                options.insert("related-specs".to_string(), joined);
-            }
-            let block = ah_workflows::plan_resolver::PlanBlock {
-                options,
-                goal: goal.clone(),
-            };
-
-            // Load the outer-agent template from ah-lib (the same source
-            // the workflow resolver would use on a live /plan invocation).
-            let template = ah_lib
-                .workflow("iterative-planning/outer-agent.md")
-                .context("Failed to load iterative-planning/outer-agent.md from ah-lib")?;
-
-            // Repo root for {{REPO_ROOT}} substitution. Best-effort: the
-            // current working directory matches what the live invocation
-            // would compute. If a future caller wants to override, this
-            // is the natural seam.
-            let repo_root = std::env::current_dir()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| ".".to_string());
-
-            let resolved = ah_workflows::plan_resolver::resolve_plan(&block, &template, &repo_root);
-
-            let mut out = std::io::stdout().lock();
-            use std::io::Write as _;
-            writeln!(
-                out,
-                "ah plan: dry-run (no review iterations dispatched, provider lookup skipped)"
-            )?;
-            writeln!(
-                out,
-                "  goal: {}",
-                if goal.is_empty() {
-                    "<none>"
-                } else {
-                    goal.as_str()
-                },
-            )?;
-            writeln!(out, "  inferred output path: {}", inferred.display())?;
-            writeln!(out, "  iteration mode: {:?}", mode)?;
-            writeln!(out)?;
-            writeln!(out, "--- BEGIN PROMPT ---")?;
-            out.write_all(resolved.prompt.as_bytes())?;
-            if !resolved.prompt.ends_with('\n') {
-                writeln!(out)?;
-            }
-            writeln!(out, "--- END PROMPT ---")?;
-            info!("[dry-run] inferred output path: {}", inferred.display());
-            info!("[dry-run] iteration mode: {:?}", mode);
-            return Ok(());
+            args.push("--dry-run".to_string());
+        }
+        for spec in &self.related_spec {
+            args.push(format!("--related-spec={}", spec.to_string_lossy()));
+        }
+        args.push(format!("--directory={}", self.directory.to_string_lossy()));
+        if self.force {
+            args.push("--force".to_string());
+        }
+        if self.skip_gate {
+            args.push("--skip-gate".to_string());
+        }
+        for word in &self.description {
+            args.push(word.clone());
         }
 
-        // At least one source of context is required. With the editor
-        // flow above, `description` will always be `Some(_)` on the
-        // happy path; this guard remains in case future refactors call
-        // `run` with description suppressed.
-        if description.is_none() && self.from_spec.is_none() && self.from_features.is_none() {
-            anyhow::bail!(
-                "No project description or input sources provided.\n\n\
-                 Usage:\n  \
-                 ah plan \"Build me a clone of product P with features X, Y, Z\"\n  \
-                 ah plan --from-spec specs/my-project/ \"A task management application\"\n  \
-                 ah plan --from-features specs/features/ --milestones 8 \"My project\""
-            );
-        }
-
-        // Build-from-scratch phase gate (SW-M8): refuse to enter the
-        // planning phase until the feature catalog has passed its
-        // completeness gate and the specs have passed their convergence
-        // gate. Ledger-checked, no LLM. `--skip-gate` downgrades the
-        // refusal to a warning.
-        enforce_plan_gate(
-            self.from_features.as_deref(),
-            self.from_spec.as_deref(),
-            self.skip_gate,
-        )?;
-
-        let ask_config = config.ask().cloned().unwrap_or_default();
-        let research_config = config.research().cloned().unwrap_or_default();
-
-        // Resolve output path
-        let output_path =
-            self.output.clone().unwrap_or_else(|| PathBuf::from("plan.milestones.org"));
-
-        // Resolve timeout
-        let timeout = self
-            .timeout
-            .unwrap_or_else(|| research_config.timeout.unwrap_or(Self::PLAN_TIMEOUT));
-
-        // Resolve streaming
-        let stream = if self.stream {
-            true
-        } else if self.no_stream {
-            false
-        } else {
-            research_config.stream_enabled()
-        };
-
-        // Load spec context if available
-        let spec_context = if let Some(ref spec_dir) = self.from_spec {
-            load_spec_context(spec_dir)?
-        } else {
-            String::new()
-        };
-
-        // Load feature context if available
-        let feature_context = if let Some(ref features_dir) = self.from_features {
-            load_feature_context(features_dir)?
-        } else {
-            String::new()
-        };
-
-        // Determine selection mode
-        let mode = if self.only_agents {
-            SelectionMode::OnlyAgents
-        } else if self.all {
-            SelectionMode::All
-        } else if let Some(service) = self.service {
-            SelectionMode::Specific(service)
-        } else {
-            SelectionMode::First
-        };
-
-        // Discover available providers
-        let browser_profile =
-            self.browser_profile.as_deref().or(ask_config.browser_profile.as_deref());
-
-        let chat_services = if matches!(mode, SelectionMode::OnlyAgents) {
-            Vec::new()
-        } else {
-            provider_discovery::discover_chat_services(browser_profile)
-        };
-
-        let agents = if self.with_agents || matches!(mode, SelectionMode::OnlyAgents) {
-            provider_discovery::discover_agents().await
-        } else {
-            Vec::new()
-        };
-
-        let service_pref = ask_config.service_preference_or_default();
-        let agent_pref = ask_config.agent_preference_or_default();
-
-        let providers = provider_discovery::select_providers(
-            chat_services,
-            agents,
-            &service_pref,
-            &agent_pref,
-            &mode,
-            self.with_agents,
-            self.include.as_deref(),
-            self.exclude.as_deref(),
-        );
-
-        if providers.is_empty() {
-            anyhow::bail!(
-                "No available providers found.\n\n\
-                 To set up a browser profile:\n  \
-                 ah browser-profiles create default && ah browser-profiles login\n\n\
-                 To use local agents:\n  \
-                 ah plan --only-agents \"your project description\"\n\n\
-                 To allow managed login acquisition:\n  \
-                 ah plan --allow-login \"your project description\""
-            );
-        }
-
-        debug!(
-            providers = ?providers.iter().map(|p| p.name()).collect::<Vec<_>>(),
-            "Selected providers for plan generation"
-        );
-
-        let query_config = QueryConfig {
-            non_interactive: false,
-            timeout_secs: timeout,
-            stream,
-            deep_research: true,
-            thinking_level: ah_config_types::ask::ThinkingLevel::DeepThink,
-            continuation: Default::default(),
-            browser_engine: Default::default(),
-            incognito: false,
-        };
-
-        info!(
-            "Generating milestone plan{}",
-            description.as_deref().map(|d| format!(" for: {}", d)).unwrap_or_default()
-        );
-        info!(
-            "Using provider(s): {}",
-            providers.iter().map(|p| p.name()).collect::<Vec<_>>().join(", ")
-        );
-        info!("Target milestones: {}", self.milestones);
-
-        let template = ah_lib
-            .workflow("milestone-planning.md")
-            .context("Failed to load milestone-planning template from ah-lib")?;
-        let base_prompt = template
-            .replace(
-                "{{PROJECT_DESCRIPTION}}",
-                description.as_deref().unwrap_or(""),
-            )
-            .replace("{{SPEC_CONTEXT}}", &spec_context)
-            .replace("{{FEATURE_CONTEXT}}", &feature_context)
-            .replace("{{MILESTONE_COUNT}}", &self.milestones.to_string());
-
-        let result = if self.parallel_tracks {
-            self.run_parallel_tracks(&base_prompt, &output_path, &providers, &query_config)
-                .await
-        } else {
-            self.run_single_file(&base_prompt, &output_path, &providers, &query_config)
-                .await
-        };
-
-        // Run feasibility review after successful plan generation
-        if result.is_ok() && self.review {
-            self.run_review(
-                ah_lib,
-                description.as_deref(),
-                &output_path,
-                &providers,
-                &query_config,
-            )
-            .await;
-        }
-
-        result
+        // Generation drives `ah ask`, which reaches providers directly; no
+        // orchestration daemon is involved.
+        let exec = crate::exec_cmd::ExecArgs::without_daemon("plan", args);
+        let repo_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        exec.run(&repo_root, config, ah_lib).await
     }
 
     /// Fix org-mode formatting in an existing milestone file without changing substance.

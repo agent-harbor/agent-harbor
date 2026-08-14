@@ -29,7 +29,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use tracing::{debug, warn};
+use tracing::warn;
 
 /// Arguments for the `ah spec` lifecycle command.
 #[derive(Args, Clone)]
@@ -702,162 +702,74 @@ impl SpecNewArgs {
     /// reviewer off mid-answer. Override with `--timeout`.
     const SPEC_TIMEOUT: u64 = 3600;
 
-    /// Execute the `ah spec` command.
-    #[allow(clippy::disallowed_methods)]
+    /// Execute `ah spec new` by handing the generation pipeline to the
+    /// workflow engine.
+    ///
+    /// The pipeline itself lives in `ah-lib/loops/rigid/spec-new.ts`: which
+    /// documents the suite contains, which template each is generated from,
+    /// and where they are written are all things an operator should be able to
+    /// change without rebuilding `ah`. This side only normalises the flags.
     pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
-        let description = self.description.as_deref().ok_or_else(|| {
-            anyhow::anyhow!(
-                "No project description provided.\n\n\
-                 Usage:\n  \
-                 ah spec \"Build me a clone of product P with features X, Y, Z\"\n  \
-                 ah spec --deep --project-name my-app \"A task management application\""
-            )
-        })?;
+        let mut args = vec!["new".to_string()];
 
-        let ask_config = config.ask().cloned().unwrap_or_default();
-        let research_config = config.research().cloned().unwrap_or_default();
-
-        // Determine project name
-        let project_name =
-            self.project_name.clone().unwrap_or_else(|| derive_project_name(description));
-
-        // Resolve output directory: {output_dir}/{project_name}/
-        let project_dir = self.output_dir.join(&project_name);
-
-        // Resolve timeout
-        let timeout = self
-            .timeout
-            .unwrap_or_else(|| research_config.timeout.unwrap_or(Self::SPEC_TIMEOUT));
-
-        // Resolve streaming
-        let stream = if self.stream {
-            true
-        } else if self.no_stream {
-            false
-        } else {
-            research_config.stream_enabled()
-        };
-
-        // Load feature context if available
-        let feature_context = if let Some(ref features_dir) = self.from_features {
-            load_feature_context(features_dir)?
-        } else {
-            String::new()
-        };
-
-        std::fs::create_dir_all(&project_dir).with_context(|| {
-            format!(
-                "Failed to create output directory: {}",
-                project_dir.display()
-            )
-        })?;
-        // The Tier-1 Authoritative-Requirements.md is emitted by the selected
-        // mode itself (see `emit_authoritative_requirements`, called from
-        // `run_quick_with_query` / `run_deep_with_query`) so that each mode's
-        // "core suite" is self-contained. Emitting it here as well would write
-        // the file twice.
-
-        // Determine selection mode
-        let mode = if self.only_agents {
-            SelectionMode::OnlyAgents
-        } else if self.all {
-            SelectionMode::All
-        } else if let Some(service) = self.service {
-            SelectionMode::Specific(service)
-        } else {
-            SelectionMode::First
-        };
-
-        // Discover available providers
-        let browser_profile =
-            self.browser_profile.as_deref().or(ask_config.browser_profile.as_deref());
-
-        let chat_services = if matches!(mode, SelectionMode::OnlyAgents) {
-            Vec::new()
-        } else {
-            provider_discovery::discover_chat_services(browser_profile)
-        };
-
-        let agents = if self.with_agents || matches!(mode, SelectionMode::OnlyAgents) {
-            provider_discovery::discover_agents().await
-        } else {
-            Vec::new()
-        };
-
-        let service_pref = ask_config.service_preference_or_default();
-        let agent_pref = ask_config.agent_preference_or_default();
-
-        let providers = provider_discovery::select_providers(
-            chat_services,
-            agents,
-            &service_pref,
-            &agent_pref,
-            &mode,
-            self.with_agents,
-            self.include.as_deref(),
-            self.exclude.as_deref(),
-        );
-
-        if providers.is_empty() {
-            anyhow::bail!(
-                "No available providers found.\n\n\
-                 To set up a browser profile:\n  \
-                 ah browser-profiles create default && ah browser-profiles login\n\n\
-                 To use local agents:\n  \
-                 ah spec --only-agents \"your project description\"\n\n\
-                 To allow managed login acquisition:\n  \
-                 ah spec --allow-login \"your project description\""
-            );
+        if self.quick {
+            args.push("--quick".to_string());
+        }
+        if self.deep {
+            args.push("--deep".to_string());
+        }
+        args.push(format!(
+            "--output-dir={}",
+            self.output_dir.to_string_lossy()
+        ));
+        if let Some(name) = &self.project_name {
+            args.push(format!("--project-name={name}"));
+        }
+        if let Some(features) = &self.from_features {
+            args.push(format!("--from-features={}", features.to_string_lossy()));
+        }
+        if let Some(service) = &self.service {
+            args.push(format!("--service={service}"));
+        }
+        if self.all {
+            args.push("--all".to_string());
+        }
+        if self.with_agents {
+            args.push("--with-agents".to_string());
+        }
+        if self.only_agents {
+            args.push("--only-agents".to_string());
+        }
+        if let Some(include) = &self.include {
+            args.push(format!("--include={}", include.join(",")));
+        }
+        if let Some(exclude) = &self.exclude {
+            args.push(format!("--exclude={}", exclude.join(",")));
+        }
+        if self.allow_login {
+            args.push("--allow-login".to_string());
+        }
+        if let Some(profile) = &self.browser_profile {
+            args.push(format!("--browser-profile={profile}"));
+        }
+        if let Some(timeout) = self.timeout {
+            args.push(format!("--timeout={timeout}"));
+        }
+        if self.stream {
+            args.push("--stream".to_string());
+        }
+        if self.no_stream {
+            args.push("--no-stream".to_string());
+        }
+        if let Some(description) = &self.description {
+            args.push(description.clone());
         }
 
-        debug!(
-            providers = ?providers.iter().map(|p| p.name()).collect::<Vec<_>>(),
-            "Selected providers for spec generation"
-        );
-
-        let query_config = QueryConfig {
-            non_interactive: false,
-            timeout_secs: timeout,
-            stream,
-            deep_research: true,
-            thinking_level: ah_config_types::ask::ThinkingLevel::DeepThink,
-            continuation: Default::default(),
-            browser_engine: Default::default(),
-            incognito: false,
-        };
-
-        // Create output directory
-        std::fs::create_dir_all(&project_dir).with_context(|| {
-            format!(
-                "Failed to create output directory: {}",
-                project_dir.display()
-            )
-        })?;
-
-        let is_deep = self.deep;
-
-        if is_deep {
-            self.run_deep(
-                description,
-                &feature_context,
-                &project_dir,
-                &project_name,
-                &providers,
-                &query_config,
-                ah_lib,
-            )
-            .await
-        } else {
-            self.run_quick(
-                description,
-                &feature_context,
-                &project_dir,
-                &providers,
-                &query_config,
-                ah_lib,
-            )
-            .await
-        }
+        // Generation drives `ah ask`, which reaches providers directly; no
+        // orchestration daemon is involved.
+        let exec = crate::exec_cmd::ExecArgs::without_daemon("spec", args);
+        let repo_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        exec.run(&repo_root, config, ah_lib).await
     }
 
     /// Emit the Tier-1 `Authoritative-Requirements.md` at the project spec

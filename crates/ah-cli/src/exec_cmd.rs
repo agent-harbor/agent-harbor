@@ -45,6 +45,26 @@ pub struct ExecArgs {
     /// Arguments to pass to the workflow script
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub args: Vec<String>,
+
+    /// Run without a REST daemon.
+    ///
+    /// Only workflows that orchestrate sub-sessions need one. The generation
+    /// pipelines drive `ah ask`, which talks to providers directly, so starting
+    /// a daemon for them costs a two-minute wait and buys nothing.
+    #[arg(long)]
+    pub no_daemon: bool,
+}
+
+impl ExecArgs {
+    /// Build an invocation that does not need the orchestration SDK.
+    pub fn without_daemon(workflow: &str, args: Vec<String>) -> Self {
+        Self {
+            rest: Default::default(),
+            workflow: workflow.to_string(),
+            args,
+            no_daemon: true,
+        }
+    }
 }
 
 /// Everything a spawned script needs: where to find the interpreter, which
@@ -96,8 +116,12 @@ impl ExecContext {
     fn node_command(&self, script: &Path, args: &[String]) -> Command {
         let mut cmd = Command::new(&self.node_path);
         cmd.envs(self.node_env.iter().map(|(k, v)| (k, v)));
-        cmd.env("AH_REST_BASE_URL", &self.api_url);
-        cmd.env("AH_SDK_BASE_URL", &self.sdk_url);
+        if !self.api_url.is_empty() {
+            cmd.env("AH_REST_BASE_URL", &self.api_url);
+        }
+        if !self.sdk_url.is_empty() {
+            cmd.env("AH_SDK_BASE_URL", &self.sdk_url);
+        }
         if !self.auth_token.is_empty() {
             // `AH_API_KEY` is what the REST client wrapper reads; the
             // TaskOrchestrationSDK wrapper reads `AH_SDK_TOKEN` (see
@@ -332,27 +356,34 @@ impl ExecArgs {
             ah_core::nodejs_interpreter::find_nodejs_interpreter(&NodejsInterpreter::Auto)
                 .context("Failed to resolve NodeJS interpreter")?;
 
-        let target = self.rest.client_or_start_local_daemon(config).await?;
-        let base_url = target.base_url();
-        let api_url = base_url.to_string();
+        // Only stand up a daemon for workflows that orchestrate sub-sessions.
+        // A generation pipeline drives `ah ask`, which reaches providers
+        // directly; making it wait on a daemon it never calls turned a
+        // sub-second `--dry-run` into a two-minute timeout.
+        let (api_url, sdk_url, auth_token) = if self.no_daemon {
+            (String::new(), String::new(), String::new())
+        } else {
+            let target = self.rest.client_or_start_local_daemon(config).await?;
+            let base_url = target.base_url();
 
-        let mut sdk_url = base_url.clone();
-        if !sdk_url.path().ends_with("/api/v1/") && !sdk_url.path().ends_with("/api/v1") {
-            sdk_url = sdk_url.join("api/v1").context("Failed to derive the SDK base URL")?;
-        }
+            let mut sdk_url = base_url.clone();
+            if !sdk_url.path().ends_with("/api/v1/") && !sdk_url.path().ends_with("/api/v1") {
+                sdk_url = sdk_url.join("api/v1").context("Failed to derive the SDK base URL")?;
+            }
 
-        // Extract the API key or Bearer token from the resolved AuthConfig
-        let auth_token = match &target.rest_client().auth().method {
-            ah_rest_client::AuthMethod::ApiKey(token) => token.clone(),
-            ah_rest_client::AuthMethod::Bearer(token) => token.clone(),
-            ah_rest_client::AuthMethod::None => String::new(),
+            let auth_token = match &target.rest_client().auth().method {
+                ah_rest_client::AuthMethod::ApiKey(token) => token.clone(),
+                ah_rest_client::AuthMethod::Bearer(token) => token.clone(),
+                ah_rest_client::AuthMethod::None => String::new(),
+            };
+            (base_url.to_string(), sdk_url.to_string(), auth_token)
         };
 
         let ctx = ExecContext {
             node_path: node_cmd.path,
             node_env: node_cmd.env_vars,
             api_url,
-            sdk_url: sdk_url.to_string(),
+            sdk_url,
             auth_token,
             script_roots,
             ah_lib_root,

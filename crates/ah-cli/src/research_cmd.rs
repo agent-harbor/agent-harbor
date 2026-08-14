@@ -564,11 +564,81 @@ impl DiscoverArgs {
     /// Runs the feature-discovery pipeline; when legacy deep-research flags are
     /// detected it delegates to `ah ask --deep-research`.
     #[allow(clippy::disallowed_methods)]
+    /// Execute the feature-discovery pipeline by handing it to the workflow
+    /// engine.
+    ///
+    /// Discovery itself — the breadth pass, the expansion passes, the catalog
+    /// format and the Tier-1 emission — lives in
+    /// `ah-lib/loops/rigid/research.ts`. This side only normalises the flags.
     pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
         if self.is_legacy_mode() {
             return self.run_legacy(config).await;
         }
-        self.run_feature_discovery(config, ah_lib).await
+
+        let mut args = Vec::new();
+
+        if let Some(output) = &self.output_dir {
+            args.push(format!("--output-dir={}", output.to_string_lossy()));
+        }
+        if let Some(name) = &self.project_name {
+            args.push(format!("--project-name={name}"));
+        }
+        if let Some(service) = &self.service {
+            args.push(format!("--service={service}"));
+        }
+        if self.all {
+            args.push("--all".to_string());
+        }
+        if self.with_agents {
+            args.push("--with-agents".to_string());
+        }
+        if self.only_agents {
+            args.push("--only-agents".to_string());
+        }
+        if let Some(include) = &self.include {
+            for entry in include {
+                args.push(format!("--include={entry}"));
+            }
+        }
+        if let Some(exclude) = &self.exclude {
+            for entry in exclude {
+                args.push(format!("--exclude={entry}"));
+            }
+        }
+        if self.allow_login {
+            args.push("--allow-login".to_string());
+        }
+        if let Some(model) = &self.model {
+            args.push(format!("--model={model}"));
+        }
+        if let Some(profile) = &self.browser_profile {
+            args.push(format!("--browser-profile={profile}"));
+        }
+        if let Some(timeout) = self.timeout {
+            args.push(format!("--timeout={timeout}"));
+        }
+        if self.stream {
+            args.push("--stream".to_string());
+        }
+        if self.no_stream {
+            args.push("--no-stream".to_string());
+        }
+        args.push(format!("--iterations={}", self.iterations));
+        if !self.auto_halt {
+            args.push("--no-auto-halt".to_string());
+        }
+        for bundle in &self.attach_bundle {
+            args.push(format!("--attach-bundle={bundle}"));
+        }
+        if let Some(question) = &self.question {
+            args.push(question.clone());
+        }
+
+        // Generation drives `ah ask`, which reaches providers directly; no
+        // orchestration daemon is involved.
+        let exec = crate::exec_cmd::ExecArgs::without_daemon("research", args);
+        let repo_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        exec.run(&repo_root, config, ah_lib).await
     }
 
     /// Legacy mode: delegate to `ah ask --deep-research` with deprecation notice.
