@@ -183,6 +183,15 @@ pub enum MigrationError {
     /// Authorization and evidence resolved to the same inode.
     #[error("rollout authorization and evidence must be distinct files")]
     AliasedRolloutDocuments,
+    /// The cutover's authorization rests on POSIX file semantics (`O_NOFOLLOW`
+    /// plus the file's mode/uid/gid), which have no faithful equivalent here.
+    /// Fail CLOSED rather than authorize on weaker evidence — this ledger is
+    /// explicitly "never an authorization oracle", and the cutover ships as the
+    /// NixOS module `nix/legacy-signed-context-bridge.nix`, so no Windows
+    /// deployment exists to serve.
+    #[error("the legacy signed-context rollout ledger is only supported on unix")]
+    RolloutLedgerUnsupportedPlatform,
+
     /// The document handle or its metadata was unsafe.
     #[error("{plane} rollout document failed file-security validation")]
     UnsafeRolloutFile { plane: &'static str },

@@ -4677,12 +4677,18 @@ fn write_resource_config_log(root: &Path, name: &str, body: impl AsRef<[u8]>) ->
     log
 }
 
+// Every call site is `#[cfg(target_os = "linux")]`, so this is genuinely dead
+// elsewhere. Gate it to match its callers rather than silencing the lint.
+#[cfg(target_os = "linux")]
 fn append_resource_config_log(log: &Path, body: impl AsRef<[u8]>) {
     try_append_resource_config_log(log, body).unwrap_or_else(|error| {
         panic_with_log(&format!("failed to append test evidence: {error}"), log)
     });
 }
 
+// Every call site is `#[cfg(target_os = "linux")]`, so this is genuinely dead
+// elsewhere. Gate it to match its callers rather than silencing the lint.
+#[cfg(target_os = "linux")]
 fn try_append_resource_config_log(log: &Path, body: impl AsRef<[u8]>) -> io::Result<()> {
     let mut file = OpenOptions::new().append(true).open(log)?;
     file.write_all(body.as_ref())

@@ -10,9 +10,26 @@
 //! opened through one validated file handle before any database connection is
 //! attempted.
 
+#![cfg_attr(
+    not(unix),
+    allow(dead_code, unused_imports),
+    doc = "On non-unix targets only the fail-closed stub is reachable."
+)]
+// Everything below the stub — the canonical-JSON validators, schema constants
+// and digest helpers — exists to serve the unix implementation, which is the
+// only one that can authorize (it needs `O_NOFOLLOW` plus the file's
+// mode/uid/gid). On Windows `read_legacy_bridge_rollout` returns
+// `RolloutLedgerUnsupportedPlatform` before reaching any of it, so the whole
+// supporting cast is dead there. Said once here rather than annotating each
+// item, and deliberately NOT `#[cfg(unix)]`-gated wholesale: the shared types
+// stay compiled so `ah-migrate`'s public API has the same shape on every
+// platform.
+
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(unix)]
 use std::fs::OpenOptions;
 use std::io::Read as _;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
 
@@ -156,6 +173,24 @@ impl From<&ObservedProcess> for ProcessKey {
 
 /// Read and validate the independent operator authorization and rollout
 /// evidence documents before the legacy signed-context migration starts.
+/// Non-unix arm: fail CLOSED.
+///
+/// The unix implementation authorizes on POSIX file semantics — it opens each
+/// document with `O_NOFOLLOW | O_CLOEXEC` and validates the file's mode, uid and
+/// gid. Windows has no faithful equivalent, and this ledger is explicitly "an
+/// observation, never an authorization oracle", so approximating those checks
+/// with ACLs would weaken exactly the guarantee the module exists to provide.
+/// The cutover ships as the NixOS module `nix/legacy-signed-context-bridge.nix`,
+/// so there is no Windows deployment to serve.
+#[cfg(not(unix))]
+pub fn read_legacy_bridge_rollout(
+    _authorization_path: &Path,
+    _evidence_path: &Path,
+) -> Result<ValidatedLegacyBridgeRollout, MigrationError> {
+    Err(MigrationError::RolloutLedgerUnsupportedPlatform)
+}
+
+#[cfg(unix)]
 pub fn read_legacy_bridge_rollout(
     authorization_path: &Path,
     evidence_path: &Path,
@@ -347,6 +382,7 @@ struct FileSecuritySnapshot {
     changed_nanoseconds: i64,
 }
 
+#[cfg(unix)]
 impl From<&std::fs::Metadata> for FileSecuritySnapshot {
     fn from(metadata: &std::fs::Metadata) -> Self {
         Self {
@@ -367,6 +403,7 @@ impl From<&std::fs::Metadata> for FileSecuritySnapshot {
     }
 }
 
+#[cfg(unix)]
 fn read_safe_document(
     path: &Path,
     plane: &'static str,
@@ -400,6 +437,7 @@ fn read_safe_document(
     Ok((bytes, before.identity))
 }
 
+#[cfg(unix)]
 fn validate_metadata(
     metadata: &std::fs::Metadata,
     plane: &'static str,
@@ -424,6 +462,7 @@ fn validate_metadata(
     Ok(())
 }
 
+#[cfg(unix)]
 fn owner_is_safe(owner: u32, effective_uid: u32) -> bool {
     owner == 0 || owner == effective_uid
 }
@@ -599,7 +638,10 @@ fn parse_unique_json(bytes: &[u8]) -> Result<Value, serde_json::Error> {
     Ok(value)
 }
 
-#[cfg(test)]
+// The suite drives `symlink`, `PermissionsExt` and uid/gid checks — the very
+// POSIX semantics the unix implementation authorizes on — so it belongs with
+// that implementation rather than asserting something weaker elsewhere.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::fs;

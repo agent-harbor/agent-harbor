@@ -2,10 +2,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 #![allow(clippy::disallowed_methods)]
-
+// The legacy signed-context cutover is unix-only (its ledger authorizes on
+// O_NOFOLLOW plus the file's mode/uid/gid and fails closed elsewhere), so the
+// fixtures, constants and imports that serve only those two tests are dead on
+// other platforms. Said once rather than annotated per item; the other seven
+// PostgreSQL migration tests in this file still run everywhere.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::Write as _;
+// Only the rollout-document helper needs POSIX modes; the rollout ledger it
+// feeds is unix-only (it authorizes on O_NOFOLLOW + mode/uid/gid and fails
+// closed elsewhere), so both it and its two tests are gated to match.
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -409,6 +418,7 @@ fn observed_bridge_processes() -> Vec<Value> {
     .collect()
 }
 
+#[cfg(unix)]
 fn write_valid_rollout_documents(directory: &tempfile::TempDir) -> (PathBuf, PathBuf) {
     let observed = observed_bridge_processes();
     let authorized: Vec<Value> = observed
@@ -974,6 +984,7 @@ async fn assert_current_hosted_store_shapes(url: &str) {
     db.pool().close().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn legacy_signed_context_exact_cutover_is_atomic_fail_closed_and_idempotent() {
     let mut log =
@@ -1182,6 +1193,7 @@ async fn legacy_signed_context_exact_cutover_is_atomic_fail_closed_and_idempoten
     drop_bridge_roles(&admin_url, &names).await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn legacy_signed_context_complete_catalog_seal_rejects_hostile_object_classes() {
     let mut log =

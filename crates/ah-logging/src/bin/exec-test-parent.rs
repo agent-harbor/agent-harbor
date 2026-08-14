@@ -14,6 +14,9 @@
 
 use ah_logging::{Level, LogFormat, init_to_file};
 use std::env;
+// Only the `#[cfg(unix)]` exec-failure `writeln!` needs this; the Windows arm
+// spawns and forwards the exit status without writing to stderr.
+#[cfg(unix)]
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;

@@ -90,6 +90,12 @@ struct ManagedDirectory {
     descriptor: File,
 }
 
+// `CharacterDevice` is only ever CONSTRUCTED by the `#[cfg(unix)]` stat path
+// (Windows has no character-device entry kind), but it is still MATCHED on
+// cross-platform code paths, so the variant must exist everywhere. Silence the
+// never-constructed lint instead of `#[cfg]`-gating the variant, which would
+// break those matches.
+#[cfg_attr(not(unix), allow(dead_code))]
 enum EntryKind {
     Missing,
     Regular,
@@ -551,7 +557,7 @@ impl ManagedDirectory {
     #[cfg(not(unix))]
     fn open_private_regular(&self, name: &OsStr, create: bool) -> io::Result<File> {
         let path = self.display_path(name);
-        let file = OpenOptions::new().write(true).append(true).create(create).open(&path)?;
+        let file = OpenOptions::new().append(true).create(create).open(&path)?;
         if !file.metadata()?.file_type().is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

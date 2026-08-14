@@ -829,7 +829,7 @@ pub mod test_utils {
                 // Skip the escape sequence
                 chars.next(); // consume '['
                 // Skip until we find a letter (the end of the escape sequence)
-                while let Some(ch) = chars.next() {
+                for ch in chars.by_ref() {
                     if ch.is_ascii_alphabetic() {
                         break;
                     }
