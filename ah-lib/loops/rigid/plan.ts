@@ -44,7 +44,13 @@ import {
   runLoop,
   type ParsedArgs,
 } from '../utils.js';
-import { askOne, askOptionsFromFlags, type AskOptions } from '../ask.js';
+import {
+  askOne,
+  askOptionsFromFlags,
+  defaultDeps,
+  type AskOptions,
+  type LoopDeps,
+} from '../ask.js';
 import { ledgerConverged } from '../gate.js';
 
 /** Default target milestone count, matching `ah plan --milestones`. */
@@ -195,7 +201,7 @@ function writePlan(target: string, content: string): void {
 }
 
 /** `--fix-format`: repair org formatting without changing plan substance. */
-async function runFixFormat(filePath: string, ask: AskOptions): Promise<void> {
+async function runFixFormat(filePath: string, ask: AskOptions, deps: LoopDeps): Promise<void> {
   const target = path.resolve(filePath);
   if (!fs.existsSync(target)) {
     throw new Error(`Milestone file not found: ${target}`);
@@ -209,6 +215,7 @@ async function runFixFormat(filePath: string, ask: AskOptions): Promise<void> {
     }),
     'the formatting cleanup',
     ask,
+    deps,
   );
   const cleaned = stripCodeFences(result.content);
 
@@ -235,7 +242,12 @@ async function runFixFormat(filePath: string, ask: AskOptions): Promise<void> {
 }
 
 /** `--review`: a feasibility pass over the generated plan. */
-async function runReview(outputPath: string, description: string, ask: AskOptions): Promise<void> {
+async function runReview(
+  outputPath: string,
+  description: string,
+  ask: AskOptions,
+  deps: LoopDeps,
+): Promise<void> {
   console.log('Reviewing plan for feasibility...');
   const planContent = fs.readFileSync(outputPath, 'utf8');
   const result = await askOne(
@@ -245,6 +257,7 @@ async function runReview(outputPath: string, description: string, ask: AskOption
     }),
     'the feasibility review',
     ask,
+    deps,
   );
 
   console.log('--- Plan Review ---');
@@ -254,8 +267,8 @@ async function runReview(outputPath: string, description: string, ask: AskOption
   console.log(`Review saved to: ${reviewPath}`);
 }
 
-async function executeLoop(): Promise<void> {
-  const args = parseArgs();
+export async function executeLoop(deps: LoopDeps = defaultDeps, argv?: string[]): Promise<void> {
+  const args = parseArgs(argv);
 
   const ask = askOptionsFromFlags(
     (name, fallback) => flagString(args, name, fallback),
@@ -266,7 +279,7 @@ async function executeLoop(): Promise<void> {
 
   const fixFormat = flagOptional(args, 'fix-format');
   if (fixFormat) {
-    await runFixFormat(fixFormat, ask);
+    await runFixFormat(fixFormat, ask, deps);
     return;
   }
 
@@ -325,12 +338,12 @@ async function executeLoop(): Promise<void> {
 
   if (!flagBool(args, 'parallel-tracks')) {
     console.log(`Planning ${milestoneCount} milestone(s) into ${outputPath}`);
-    const result = await askOne(basePrompt, 'the milestone plan', ask);
+    const result = await askOne(basePrompt, 'the milestone plan', ask, deps);
     console.log(`  Got response from ${result.provider}`);
     writePlan(outputPath, result.content);
 
     if (flagBool(args, 'review')) {
-      await runReview(outputPath, description, ask);
+      await runReview(outputPath, description, ask, deps);
     }
     console.log('Plan generation complete.');
     return;
@@ -350,7 +363,7 @@ async function executeLoop(): Promise<void> {
       `${basePrompt}\n\nFocus on the ${track} track — generate milestones only for ` +
       `${track}-related features.`;
     try {
-      const result = await askOne(prompt, `the ${track} track plan`, ask);
+      const result = await askOne(prompt, `the ${track} track plan`, ask, deps);
       const filename = `${track}.milestones.org`;
       writePlan(path.join(outputDir, filename), result.content);
       succeeded.push({ track, filename });
@@ -383,4 +396,7 @@ async function executeLoop(): Promise<void> {
   }
 }
 
-runLoop('plan', executeLoop);
+// Auto-run only as a script; importing it for a test must not start a campaign.
+if (require.main === module) {
+  runLoop('plan', () => executeLoop());
+}

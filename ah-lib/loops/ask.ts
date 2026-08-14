@@ -177,13 +177,32 @@ export function firstSuccessful(results: ProviderResult[], what: string): Provid
   throw new Error(`Every provider failed while generating ${what}:\n${reasons}`);
 }
 
+/** The provider fan-out, as a value a pipeline can be handed. */
+export type AskFn = (prompt: string, options?: AskOptions) => Promise<ProviderResult[]>;
+
+/**
+ * The outside world a generation pipeline touches.
+ *
+ * Passing it in rather than importing it means a pipeline can be exercised
+ * end to end against a scripted provider — which is how the mocked-provider
+ * pipeline tests work without a browser, a login, or a network.
+ */
+export interface LoopDeps {
+  ask: AskFn;
+  runAh: (args: string[]) => Promise<string>;
+}
+
+/** The real implementations, used whenever a loop runs for real. */
+export const defaultDeps: LoopDeps = { ask, runAh };
+
 /** Ask, then take the first usable answer. */
 export async function askOne(
   prompt: string,
   what: string,
   options: AskOptions = {},
+  deps: LoopDeps = defaultDeps,
 ): Promise<ProviderResult> {
-  return firstSuccessful(await ask(prompt, options), what);
+  return firstSuccessful(await deps.ask(prompt, options), what);
 }
 
 /** Read the provider-selection options a loop was invoked with. */

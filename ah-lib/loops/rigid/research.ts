@@ -39,7 +39,13 @@ import {
   renderWorkflowTemplate,
   runLoop,
 } from '../utils.js';
-import { askOne, askOptionsFromFlags, runAh, type AskOptions } from '../ask.js';
+import {
+  askOne,
+  askOptionsFromFlags,
+  defaultDeps,
+  type AskOptions,
+  type LoopDeps,
+} from '../ask.js';
 import { specRootForFeaturesDir, writeAuthoritativeRequirements } from '../authoritative.js';
 
 /** Discovery passes when `--iterations` is not given. */
@@ -71,18 +77,22 @@ function writeCatalog(outputDir: string, description: string, features: Feature[
 }
 
 /** Prepend `--attach-bundle` context to the discovery prompt. */
-async function withAttachedBundles(prompt: string, bundles: string[]): Promise<string> {
+async function withAttachedBundles(
+  prompt: string,
+  bundles: string[],
+  deps: LoopDeps,
+): Promise<string> {
   if (bundles.length === 0) return prompt;
   const sections: string[] = [];
   for (const name of bundles) {
-    sections.push(await runAh(['bundle', name, '--stdout']));
+    sections.push(await deps.runAh(['bundle', name, '--stdout']));
   }
   sections.push(prompt);
   return sections.join('\n\n---\n\n');
 }
 
-async function executeLoop(): Promise<void> {
-  const args = parseArgs();
+export async function executeLoop(deps: LoopDeps = defaultDeps, argv?: string[]): Promise<void> {
+  const args = parseArgs(argv);
 
   const description = goalOf(args);
   if (!description) {
@@ -112,6 +122,7 @@ async function executeLoop(): Promise<void> {
       OUTPUT_DIR: outputDir,
     }),
     flagList(args, 'attach-bundle'),
+    deps,
   );
 
   if (flagBool(args, 'dry-run')) {
@@ -139,7 +150,7 @@ async function executeLoop(): Promise<void> {
 
     let discovered: Feature[];
     try {
-      const result = await askOne(prompt, `the feature catalog (pass ${pass})`, ask);
+      const result = await askOne(prompt, `the feature catalog (pass ${pass})`, ask, deps);
       console.log(`Got response from ${result.provider}`);
       discovered = parseFeatures(result.content);
     } catch (err) {
@@ -188,4 +199,7 @@ async function executeLoop(): Promise<void> {
   console.log(`\nFeature discovery complete: ${features.length} features in ${outputDir}`);
 }
 
-runLoop('research', executeLoop);
+// Auto-run only as a script; importing it for a test must not start discovery.
+if (require.main === module) {
+  runLoop('research', () => executeLoop());
+}

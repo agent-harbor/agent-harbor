@@ -4984,6 +4984,13 @@ test-loop-driver:
 test-workflow-sdk:
     yarn workspace @agent-harbor/workflow-sdk run test:run
 
+# Run the ah-lib loop tests (the generation pipelines, against a scripted provider).
+# ah-lib deliberately has no package.json — the whole tree is embedded into the
+# `ah` binary, so a node_modules/ here would be embedded with it. Vitest and its
+# dependencies resolve from the repo root instead.
+test-ah-lib:
+    cd ah-lib && node ../node_modules/vitest/vitest.mjs run
+
 # Run loop driver CLI
 # Usage: just run-loop-driver --help
 #        just run-loop-driver parse specs/Public/Long-Horizon-Loop-Driver.milestones.org

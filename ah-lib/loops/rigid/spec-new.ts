@@ -31,7 +31,13 @@ import {
   renderWorkflowTemplate,
   runLoop,
 } from '../utils.js';
-import { askOne, askOptionsFromFlags, type AskOptions } from '../ask.js';
+import {
+  askOne,
+  askOptionsFromFlags,
+  defaultDeps,
+  type AskOptions,
+  type LoopDeps,
+} from '../ask.js';
 import {
   AUTHORITATIVE_REQUIREMENTS_FILE,
   emitAuthoritativeRequirements,
@@ -76,9 +82,10 @@ async function generateDocument(
   prompt: string,
   projectDir: string,
   ask: AskOptions,
+  deps: LoopDeps,
 ): Promise<string> {
   console.log(`\nGenerating ${file}...`);
-  const result = await askOne(prompt, file, ask);
+  const result = await askOne(prompt, file, ask, deps);
   console.log(`  Got response from ${result.provider}${result.model ? ` (${result.model})` : ''}`);
 
   const target = path.join(projectDir, file);
@@ -88,8 +95,8 @@ async function generateDocument(
   return result.content;
 }
 
-async function executeLoop(): Promise<void> {
-  const args = parseArgs();
+export async function executeLoop(deps: LoopDeps = defaultDeps, argv?: string[]): Promise<void> {
+  const args = parseArgs(argv);
 
   const description = goalOf(args);
   if (!description) {
@@ -150,7 +157,7 @@ async function executeLoop(): Promise<void> {
 
   const written: Array<{ file: string; description: string }> = [];
   for (const doc of documents) {
-    await generateDocument(doc.file, promptFor(doc.template), projectDir, ask);
+    await generateDocument(doc.file, promptFor(doc.template), projectDir, ask, deps);
     written.push({ file: doc.file, description: doc.description });
   }
 
@@ -185,4 +192,7 @@ async function executeLoop(): Promise<void> {
   console.log(`@run-script ${handoff.join(' ')}`);
 }
 
-runLoop('spec-new', executeLoop);
+// Auto-run only as a script; importing it for a test must not generate a suite.
+if (require.main === module) {
+  runLoop('spec-new', () => executeLoop());
+}
