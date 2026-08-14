@@ -7818,6 +7818,125 @@ pub struct StartingPointFilter {
     pub limit: Option<i64>,
 }
 
+/// Canonical identity of the ZFS resources owned by one durable starting point.
+///
+/// Keeping both members explicit lets allocation, reconciliation, and cleanup
+/// agree on the complete ownership closure without interpreting an ad hoc JSON
+/// value. The serialized form is stored in both `planned_name` and
+/// `resource_identity` so the write-ahead plan and published identity remain
+/// byte-for-byte comparable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZfsStartingPointClosureIdentity {
+    /// Dataset that backs the starting point.
+    pub dataset: String,
+    /// Final snapshot under `dataset` used to branch new workspaces.
+    pub snapshot: String,
+}
+
+impl ZfsStartingPointClosureIdentity {
+    /// Construct and validate a complete dataset/snapshot closure.
+    pub fn new(dataset: impl Into<String>, snapshot: impl Into<String>) -> crate::Result<Self> {
+        let identity = Self {
+            dataset: dataset.into(),
+            snapshot: snapshot.into(),
+        };
+        identity.validate()?;
+        Ok(identity)
+    }
+
+    /// Parse the canonical ledger representation of a closure.
+    pub fn from_resource_identity(value: &str) -> crate::Result<Self> {
+        let identity: Self = serde_json::from_str(value).map_err(|error| {
+            crate::Error::generic(format!(
+                "invalid ZFS starting-point closure identity: {error}"
+            ))
+        })?;
+        identity.validate()?;
+        if identity.to_resource_identity()? != value {
+            return Err(crate::Error::generic(
+                "ZFS starting-point closure identity is not canonical",
+            ));
+        }
+        Ok(identity)
+    }
+
+    /// Return the canonical ledger representation of this closure.
+    pub fn to_resource_identity(&self) -> crate::Result<String> {
+        self.validate()?;
+        serde_json::to_string(self).map_err(crate::Error::from)
+    }
+
+    fn validate(&self) -> crate::Result<()> {
+        if is_blank_or_padded(&self.dataset) || is_blank_or_padded(&self.snapshot) {
+            return Err(crate::Error::generic(
+                "ZFS starting-point closure requires non-empty, unpadded dataset and snapshot names",
+            ));
+        }
+        if self.dataset.contains('@') {
+            return Err(crate::Error::generic(
+                "ZFS starting-point closure dataset must not contain a snapshot separator",
+            ));
+        }
+        let Some((snapshot_dataset, snapshot_component)) = self.snapshot.split_once('@') else {
+            return Err(crate::Error::generic(
+                "ZFS starting-point closure snapshot must include its dataset",
+            ));
+        };
+        if snapshot_dataset != self.dataset
+            || snapshot_component.is_empty()
+            || snapshot_component.contains('@')
+        {
+            return Err(crate::Error::generic(
+                "ZFS starting-point closure snapshot must be a direct snapshot of its dataset",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Exact write-ahead authority required to publish one durable ZFS
+/// starting-point closure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishZfsStartingPointClosure {
+    /// Exact candidate resource-intent row.
+    pub intent_id: String,
+    /// Exact durable ownership branch.
+    pub branch_id: String,
+    /// Exact idempotency and ZFS lease token.
+    pub idempotency_token: String,
+    /// Canonical identity of the complete dataset/snapshot closure.
+    pub closure: ZfsStartingPointClosureIdentity,
+}
+
+/// Exact authority returned after atomically claiming a published ZFS starting
+/// point and transitioning its closure intent to `terminating`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteZfsStartingPointClosureClaim {
+    /// Exact metadata tombstone token. It fences restore and finalization.
+    pub claim_token: String,
+    /// Exact tenant-owned closure intent.
+    pub intent_id: String,
+    /// Stable ownership root attached to both ZFS members.
+    pub branch_id: String,
+    /// Stable exact-delete lease token attached to both ZFS members.
+    pub idempotency_token: String,
+    /// Canonical child-before-parent closure identity.
+    pub closure: ZfsStartingPointClosureIdentity,
+}
+
+fn is_blank_or_padded(value: &str) -> bool {
+    value.is_empty() || value.trim() != value
+}
+
+/// Resource kind held while a ZFS starting point is being built but has not
+/// yet been atomically published.
+pub const ZFS_STARTING_POINT_CANDIDATE_KIND: &str = "starting-point-candidate";
+
+/// Resource kind held after starting-point metadata and substrate ownership
+/// have been atomically published.
+pub const ZFS_STARTING_POINT_CLOSURE_KIND: &str = "persistent-starting-point-closure";
+
 // =============================================================================
 // Starting Point Store
 // =============================================================================
@@ -7864,6 +7983,16 @@ impl StartingPointStore {
         } else {
             Ok(self.pool.begin().await?)
         }
+    }
+
+    /// Return a resource-intent store over this exact durable pool.
+    ///
+    /// Higher-level starting-point orchestration must use this accessor instead
+    /// of reopening the daemon database. Sharing the configured pool preserves
+    /// SQLite busy/WAL behavior and keeps one logical lifecycle on one database
+    /// ownership boundary.
+    pub fn resource_intent_store(&self) -> crate::ResourceIntentStore {
+        crate::ResourceIntentStore::new(&self.pool)
     }
 
     /// Record a successful Layer-3 project image build in the unified
@@ -8148,7 +8277,7 @@ impl StartingPointStore {
         }
 
         let id = params.id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        self.insert_on(tx.as_mut(), params, &id, true).await?;
+        self.insert_on(tx.as_mut(), params, &id, true, None).await?;
         let record = self
             .get_by_artifact_identity_including_tombstoned_on(tx.as_mut(), artifact_identity)
             .await?
@@ -8169,9 +8298,31 @@ impl StartingPointStore {
         &self,
         params: &CreateStartingPointParams,
     ) -> crate::Result<StartingPointRecord> {
+        self.insert_with_optional_created_at(params, None).await
+    }
+
+    /// Insert a starting point while preserving its authoritative creation time.
+    ///
+    /// Snapshot providers use this when publication and metadata persistence are
+    /// separate operations. Ordinary callers should use [`Self::insert`], which
+    /// assigns database time at insertion.
+    pub async fn insert_with_created_at(
+        &self,
+        params: &CreateStartingPointParams,
+        created_at: chrono::DateTime<chrono::Utc>,
+    ) -> crate::Result<StartingPointRecord> {
+        let created_at = created_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        self.insert_with_optional_created_at(params, Some(created_at.as_str())).await
+    }
+
+    async fn insert_with_optional_created_at(
+        &self,
+        params: &CreateStartingPointParams,
+        created_at: Option<&str>,
+    ) -> crate::Result<StartingPointRecord> {
         let id = params.id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let mut tx = self.begin_operation().await?;
-        self.insert_on(tx.as_mut(), params, &id, false).await?;
+        self.insert_on(tx.as_mut(), params, &id, false, created_at).await?;
         let record = self
             .get_on(tx.as_mut(), &id, false)
             .await?
@@ -8180,14 +8331,626 @@ impl StartingPointStore {
         Ok(record)
     }
 
+    /// Commit an organization-scoped ZFS starting-point candidate before any
+    /// substrate allocation.
+    ///
+    /// This is the write-ahead half of [`Self::publish_zfs_closure`]. It leaves
+    /// ordinary [`crate::ResourceIntentStore`] callers unchanged while ensuring
+    /// that only this store's tenant can later publish the candidate. Reusing a
+    /// token is idempotent only when every exact plan field and the tenant match.
+    pub async fn commit_zfs_candidate(
+        &self,
+        plan: &crate::ResourceIntentPlan,
+    ) -> crate::Result<crate::ResourceIntent> {
+        if plan.provider != crate::ResourceProvider::Zfs
+            || plan.resource_kind != ZFS_STARTING_POINT_CANDIDATE_KIND
+        {
+            return Err(crate::Error::generic(format!(
+                "ZFS starting-point candidate requires provider 'zfs' and resource kind '{ZFS_STARTING_POINT_CANDIDATE_KIND}'"
+            )));
+        }
+        if is_blank_or_padded(&plan.branch_id)
+            || is_blank_or_padded(&plan.planned_name)
+            || is_blank_or_padded(&plan.idempotency_token)
+        {
+            return Err(crate::Error::generic(
+                "ZFS starting-point candidate requires a complete exact plan",
+            ));
+        }
+        ZfsStartingPointClosureIdentity::from_resource_identity(&plan.planned_name)?;
+
+        let mut tx = self.begin_operation().await?;
+        // Make branch validation the transaction's first write. SQLite WAL
+        // transactions start deferred, and a read followed by a concurrent
+        // commit cannot be promoted to a writer (SQLITE_BUSY_SNAPSHOT):
+        // https://www.sqlite.org/isolation.html#isolation_and_concurrency
+        // This no-op update both validates the durable ownership root and
+        // acquires writer authority before any candidate state is read.
+        let branch_sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE resource_branches SET last_seen = last_seen WHERE id = ?",
+        );
+        if sqlx::query(&branch_sql)
+            .bind(&plan.branch_id)
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected()
+            != 1
+        {
+            tx.rollback().await?;
+            return Err(crate::Error::generic(format!(
+                "cannot commit ZFS starting-point candidate: owning branch '{}' does not exist (branch must be committed before its first resource intent)",
+                plan.branch_id
+            )));
+        }
+
+        let now = crate::db_time::db_now_conn(&mut tx).await?;
+        let intent_id = uuid::Uuid::new_v4().to_string();
+        let owner_org_expression = if crate::db_time::conn_is_postgres(tx.as_mut()) {
+            "CAST(? AS UUID)"
+        } else {
+            "?"
+        };
+        let insert_template = format!(
+            r#"
+            INSERT INTO resource_intents (
+                id, branch_id, provider, resource_kind, planned_name,
+                idempotency_token, state, resource_identity, created_at,
+                last_seen, owner_org_id
+            )
+            VALUES (?, ?, 'zfs', ?, ?, ?, 'creating', NULL, ?, ?, {owner_org_expression})
+            ON CONFLICT (idempotency_token) DO NOTHING
+            "#,
+        );
+        let insert_sql = portable_conn(tx.as_mut(), &insert_template);
+        sqlx::query(&insert_sql)
+            .bind(&intent_id)
+            .bind(&plan.branch_id)
+            .bind(ZFS_STARTING_POINT_CANDIDATE_KIND)
+            .bind(&plan.planned_name)
+            .bind(&plan.idempotency_token)
+            .bind(&now)
+            .bind(&now)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?;
+
+        let owner_org_predicate = if crate::db_time::conn_is_postgres(tx.as_mut()) {
+            "owner_org_id = CAST(? AS UUID)"
+        } else {
+            "owner_org_id = ?"
+        };
+        let exact_template = format!(
+            r#"
+            SELECT id, created_at, last_seen
+            FROM resource_intents
+            WHERE {owner_org_predicate}
+              AND branch_id = ?
+              AND provider = 'zfs'
+              AND resource_kind = ?
+              AND planned_name = ?
+              AND idempotency_token = ?
+              AND state = 'creating'
+              AND resource_identity IS NULL
+            LIMIT 1
+            "#,
+        );
+        let exact_sql = portable_conn(tx.as_mut(), &exact_template);
+        let exact = sqlx::query(&exact_sql)
+            .bind(self.tenant.org_id().as_str())
+            .bind(&plan.branch_id)
+            .bind(ZFS_STARTING_POINT_CANDIDATE_KIND)
+            .bind(&plan.planned_name)
+            .bind(&plan.idempotency_token)
+            .fetch_optional(tx.as_mut())
+            .await?;
+        let Some(exact) = exact else {
+            tx.rollback().await?;
+            return Err(crate::Error::generic(format!(
+                "ZFS starting-point candidate token '{}' is already bound to a foreign, mismatched, or non-creating intent",
+                plan.idempotency_token
+            )));
+        };
+        let intent_id = exact.try_get::<String, _>("id")?;
+        let intent = crate::ResourceIntent {
+            id: intent_id,
+            branch_id: plan.branch_id.clone(),
+            provider: crate::ResourceProvider::Zfs,
+            resource_kind: ZFS_STARTING_POINT_CANDIDATE_KIND.to_string(),
+            planned_name: plan.planned_name.clone(),
+            idempotency_token: plan.idempotency_token.clone(),
+            state: crate::ResourceIntentState::Creating,
+            resource_identity: None,
+            created_at: exact.try_get("created_at")?,
+            last_seen: exact.try_get("last_seen")?,
+        };
+        tx.commit().await?;
+        Ok(intent)
+    }
+
+    /// Atomically publish a starting point and promote its write-ahead ZFS
+    /// candidate intent to durable closure ownership.
+    ///
+    /// The candidate must belong to this store's organization and match the
+    /// exact intent id, branch, token, kind, state, and planned closure
+    /// identity. A missing, foreign, already-running, terminating, or otherwise
+    /// mismatched intent rejects publication. The metadata insert and intent
+    /// promotion commit together, so neither can become visible alone.
+    pub async fn publish_zfs_closure(
+        &self,
+        params: &CreateStartingPointParams,
+        created_at: chrono::DateTime<chrono::Utc>,
+        candidate: &PublishZfsStartingPointClosure,
+    ) -> crate::Result<StartingPointRecord> {
+        let id = params.id.as_deref().ok_or_else(|| {
+            crate::Error::generic(
+                "durable ZFS starting-point publication requires an explicit metadata id",
+            )
+        })?;
+        if is_blank_or_padded(id)
+            || is_blank_or_padded(&candidate.intent_id)
+            || is_blank_or_padded(&candidate.branch_id)
+            || is_blank_or_padded(&candidate.idempotency_token)
+        {
+            return Err(crate::Error::generic(
+                "durable ZFS starting-point publication requires complete candidate authority",
+            ));
+        }
+        uuid::Uuid::parse_str(&candidate.intent_id).map_err(|error| {
+            crate::Error::generic(format!(
+                "durable ZFS starting-point publication requires a valid candidate intent id: {error}"
+            ))
+        })?;
+        let closure_identity = candidate.closure.to_resource_identity()?;
+        let storage: ah_domain_types::starting_point::StorageBackend = serde_json::from_str(
+            &params.storage_json,
+        )
+        .map_err(|error| {
+            crate::Error::generic(format!(
+                "durable ZFS starting-point publication requires valid storage metadata: {error}"
+            ))
+        })?;
+        let ah_domain_types::starting_point::StorageBackend::FsSnapshot {
+            snapshot_id,
+            provider_kind,
+            ..
+        } = storage;
+        if provider_kind != ah_domain_types::fs_snapshots::SnapshotProviderKind::Zfs
+            || snapshot_id != candidate.closure.snapshot
+        {
+            return Err(crate::Error::generic(
+                "durable ZFS starting-point metadata must reference the exact candidate snapshot",
+            ));
+        }
+
+        let mut tx = self.begin_operation().await?;
+        let owner_org_predicate = if crate::db_time::conn_is_postgres(tx.as_mut()) {
+            "owner_org_id = CAST(? AS UUID)"
+        } else {
+            "owner_org_id = ?"
+        };
+        // Lock the exact tenant-owned candidate as the first statement in the
+        // transaction. Besides fencing concurrent publication, making this a
+        // write prevents SQLite from taking a stale read snapshot that cannot
+        // later be promoted for the metadata insert and candidate transition.
+        let candidate_template = format!(
+            r#"
+            UPDATE resource_intents
+            SET last_seen = last_seen
+            WHERE id = ?
+              AND {owner_org_predicate}
+              AND branch_id = ?
+              AND provider = 'zfs'
+              AND resource_kind = ?
+              AND planned_name = ?
+              AND idempotency_token = ?
+              AND state = 'creating'
+              AND resource_identity IS NULL
+            "#,
+        );
+        let candidate_sql = portable_conn(tx.as_mut(), &candidate_template);
+        let candidate_exists = sqlx::query(&candidate_sql)
+            .bind(&candidate.intent_id)
+            .bind(self.tenant.org_id().as_str())
+            .bind(&candidate.branch_id)
+            .bind(ZFS_STARTING_POINT_CANDIDATE_KIND)
+            .bind(&closure_identity)
+            .bind(&candidate.idempotency_token)
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected()
+            == 1;
+        if !candidate_exists {
+            tx.rollback().await?;
+            return Err(crate::Error::generic(format!(
+                "ZFS starting-point candidate '{}' is absent, foreign, mismatched, or no longer creating",
+                candidate.intent_id
+            )));
+        }
+
+        let created_at = created_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        self.insert_on(tx.as_mut(), params, id, false, Some(&created_at)).await?;
+
+        let now = crate::db_time::db_now_conn(&mut tx).await?;
+        let promote_template = format!(
+            r#"
+            UPDATE resource_intents
+            SET resource_kind = ?, resource_identity = ?, state = 'running', last_seen = ?
+            WHERE id = ?
+              AND {owner_org_predicate}
+              AND branch_id = ?
+              AND provider = 'zfs'
+              AND resource_kind = ?
+              AND planned_name = ?
+              AND idempotency_token = ?
+              AND state = 'creating'
+              AND resource_identity IS NULL
+            "#,
+        );
+        let promote_sql = portable_conn(tx.as_mut(), &promote_template);
+        let promoted = sqlx::query(&promote_sql)
+            .bind(ZFS_STARTING_POINT_CLOSURE_KIND)
+            .bind(&closure_identity)
+            .bind(&now)
+            .bind(&candidate.intent_id)
+            .bind(self.tenant.org_id().as_str())
+            .bind(&candidate.branch_id)
+            .bind(ZFS_STARTING_POINT_CANDIDATE_KIND)
+            .bind(&closure_identity)
+            .bind(&candidate.idempotency_token)
+            .execute(tx.as_mut())
+            .await?;
+        if promoted.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Err(crate::Error::generic(format!(
+                "ZFS starting-point candidate '{}' changed before atomic publication",
+                candidate.intent_id
+            )));
+        }
+
+        let record = self.get_on(tx.as_mut(), id, false).await?.ok_or_else(|| {
+            crate::Error::generic("starting-point metadata vanished during atomic ZFS publication")
+        })?;
+        tx.commit().await?;
+        Ok(record)
+    }
+
+    /// Atomically claim a published ZFS starting point and authorize teardown
+    /// of its exact closure.
+    ///
+    /// The metadata tombstone and the intent's `terminating` transition commit
+    /// together. A session that references the starting point fences the claim,
+    /// as does a foreign tenant, mismatched closure, or non-published intent.
+    /// Retrying after a restored metadata claim is allowed while the exact
+    /// intent remains `terminating`, or after a concurrent reconciler has
+    /// confirmed the substrate absent and moved it to `terminated`. Terminal
+    /// intent authority is never revived.
+    pub async fn claim_zfs_closure_for_delete(
+        &self,
+        id: &str,
+        closure: &ZfsStartingPointClosureIdentity,
+    ) -> crate::Result<Option<DeleteZfsStartingPointClosureClaim>> {
+        if is_blank_or_padded(id) {
+            return Err(crate::Error::generic(
+                "ZFS starting-point deletion requires a non-empty metadata id",
+            ));
+        }
+        let closure_identity = closure.to_resource_identity()?;
+        let mut tx = self.begin_operation().await?;
+        // Lock the active tenant-owned metadata row before reading any closure
+        // authority. SQLite WAL transactions start deferred, and a read
+        // followed by a concurrent commit cannot be promoted to a writer
+        // (SQLITE_BUSY_SNAPSHOT):
+        // https://www.sqlite.org/isolation.html#isolation_and_concurrency
+        // This no-op update waits through ordinary writer contention before a
+        // read snapshot exists. PostgreSQL gains the equivalent row lock.
+        let lock_sql = portable_conn(
+            tx.as_mut(),
+            r#"
+            UPDATE starting_points
+            SET status = status
+            WHERE id = ? AND CAST(org_id AS TEXT) = ? AND status = 'active'
+            "#,
+        );
+        if sqlx::query(&lock_sql)
+            .bind(id)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected()
+            != 1
+        {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+
+        let metadata_sql = portable_conn(
+            tx.as_mut(),
+            r#"
+            SELECT storage_json
+            FROM starting_points
+            WHERE id = ? AND CAST(org_id AS TEXT) = ? AND status = 'active'
+            LIMIT 1
+            "#,
+        );
+        let Some(metadata) = sqlx::query(&metadata_sql)
+            .bind(id)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_optional(tx.as_mut())
+            .await?
+        else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let storage_json = metadata.try_get::<String, _>("storage_json")?;
+        let storage: ah_domain_types::starting_point::StorageBackend =
+            serde_json::from_str(&storage_json).map_err(|error| {
+                crate::Error::generic(format!(
+                    "published ZFS starting point has invalid storage metadata: {error}"
+                ))
+            })?;
+        let ah_domain_types::starting_point::StorageBackend::FsSnapshot {
+            snapshot_id,
+            provider_kind,
+            ..
+        } = storage;
+        if provider_kind != ah_domain_types::fs_snapshots::SnapshotProviderKind::Zfs
+            || snapshot_id != closure.snapshot
+        {
+            tx.rollback().await?;
+            return Err(crate::Error::generic(
+                "published ZFS starting-point metadata does not match the requested closure",
+            ));
+        }
+
+        let owner_org_predicate = if crate::db_time::conn_is_postgres(tx.as_mut()) {
+            "owner_org_id = CAST(? AS UUID)"
+        } else {
+            "owner_org_id = ?"
+        };
+        let intent_template = format!(
+            r#"
+            SELECT id, branch_id, idempotency_token
+            FROM resource_intents
+            WHERE {owner_org_predicate}
+              AND provider = 'zfs'
+              AND resource_kind = ?
+              AND planned_name = ?
+              AND resource_identity = ?
+              AND state IN ('running', 'terminating', 'terminated')
+            LIMIT 1
+            "#,
+        );
+        let intent_sql = portable_conn(tx.as_mut(), &intent_template);
+        let Some(intent) = sqlx::query(&intent_sql)
+            .bind(self.tenant.org_id().as_str())
+            .bind(ZFS_STARTING_POINT_CLOSURE_KIND)
+            .bind(&closure_identity)
+            .bind(&closure_identity)
+            .fetch_optional(tx.as_mut())
+            .await?
+        else {
+            tx.rollback().await?;
+            return Err(crate::Error::generic(
+                "refusing ZFS starting-point deletion without exact tenant-owned closure authority",
+            ));
+        };
+        let intent_id = intent.try_get::<String, _>("id")?;
+        let branch_id = intent.try_get::<String, _>("branch_id")?;
+        let idempotency_token = intent.try_get::<String, _>("idempotency_token")?;
+
+        let branch_lock_sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE resource_branches SET last_seen = last_seen WHERE id = ?",
+        );
+        if sqlx::query(&branch_lock_sql)
+            .bind(&branch_id)
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected()
+            != 1
+        {
+            tx.rollback().await?;
+            return Err(crate::Error::generic(format!(
+                "published ZFS starting-point closure owns missing branch '{branch_id}'"
+            )));
+        }
+
+        let claim_token = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.9fZ").to_string();
+        let claim_sql = portable_conn(
+            tx.as_mut(),
+            r#"
+            UPDATE starting_points
+            SET status = 'tombstone', tombstoned_at = ?, updated_at = ?
+            WHERE id = ?
+              AND CAST(org_id AS TEXT) = ?
+              AND status = 'active'
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM sessions
+                  WHERE CAST(sessions.org_id AS TEXT) = ?
+                    AND sessions.status IN (
+                        'queued', 'provisioning', 'running', 'pausing',
+                        'paused', 'resuming', 'stopping'
+                    )
+                    AND (
+                        sessions.base_snapshot_id = starting_points.id
+                        OR (
+                            starting_points.artifact_identity IS NOT NULL
+                            AND sessions.starting_point_artifact_identity =
+                                starting_points.artifact_identity
+                        )
+                    )
+              )
+            "#,
+        );
+        if sqlx::query(&claim_sql)
+            .bind(&claim_token)
+            .bind(&claim_token)
+            .bind(id)
+            .bind(self.tenant.org_id().as_str())
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected()
+            != 1
+        {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+
+        let terminate_template = format!(
+            r#"
+            UPDATE resource_intents
+            SET state = CASE
+                    WHEN state = 'terminated' THEN state
+                    ELSE 'terminating'
+                END,
+                last_seen = CASE
+                    WHEN state = 'terminated' THEN last_seen
+                    ELSE ?
+                END
+            WHERE id = ?
+              AND {owner_org_predicate}
+              AND branch_id = ?
+              AND idempotency_token = ?
+              AND provider = 'zfs'
+              AND resource_kind = ?
+              AND planned_name = ?
+              AND resource_identity = ?
+              AND state IN ('running', 'terminating', 'terminated')
+            "#,
+        );
+        let terminate_sql = portable_conn(tx.as_mut(), &terminate_template);
+        if sqlx::query(&terminate_sql)
+            .bind(&claim_token)
+            .bind(&intent_id)
+            .bind(self.tenant.org_id().as_str())
+            .bind(&branch_id)
+            .bind(&idempotency_token)
+            .bind(ZFS_STARTING_POINT_CLOSURE_KIND)
+            .bind(&closure_identity)
+            .bind(&closure_identity)
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected()
+            != 1
+        {
+            tx.rollback().await?;
+            return Err(crate::Error::generic(
+                "ZFS starting-point closure changed during atomic deletion claim",
+            ));
+        }
+
+        tx.commit().await?;
+        Ok(Some(DeleteZfsStartingPointClosureClaim {
+            claim_token,
+            intent_id,
+            branch_id,
+            idempotency_token,
+            closure: closure.clone(),
+        }))
+    }
+
+    /// Finalize an exact ZFS starting-point deletion after authoritative
+    /// confirmation that both closure members are absent.
+    pub async fn finalize_zfs_closure_delete(
+        &self,
+        id: &str,
+        claim: &DeleteZfsStartingPointClosureClaim,
+        confirmed_absent: bool,
+    ) -> crate::Result<()> {
+        if !confirmed_absent {
+            return Err(crate::Error::generic(
+                "refusing to finalize ZFS starting-point deletion without exact absence confirmation",
+            ));
+        }
+        let closure_identity = claim.closure.to_resource_identity()?;
+        let mut tx = self.begin_operation().await?;
+        let owner_org_predicate = if crate::db_time::conn_is_postgres(tx.as_mut()) {
+            "owner_org_id = CAST(? AS UUID)"
+        } else {
+            "owner_org_id = ?"
+        };
+        let now = crate::db_time::db_now_conn(&mut tx).await?;
+        let intent_template = format!(
+            r#"
+            UPDATE resource_intents
+            SET state = 'terminated',
+                last_seen = CASE
+                    WHEN state = 'terminated' THEN last_seen
+                    ELSE ?
+                END
+            WHERE id = ?
+              AND {owner_org_predicate}
+              AND branch_id = ?
+              AND idempotency_token = ?
+              AND provider = 'zfs'
+              AND resource_kind = ?
+              AND planned_name = ?
+              AND resource_identity = ?
+              AND state IN ('terminating', 'terminated')
+            "#,
+        );
+        let intent_sql = portable_conn(tx.as_mut(), &intent_template);
+        if sqlx::query(&intent_sql)
+            .bind(&now)
+            .bind(&claim.intent_id)
+            .bind(self.tenant.org_id().as_str())
+            .bind(&claim.branch_id)
+            .bind(&claim.idempotency_token)
+            .bind(ZFS_STARTING_POINT_CLOSURE_KIND)
+            .bind(&closure_identity)
+            .bind(&closure_identity)
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected()
+            != 1
+        {
+            tx.rollback().await?;
+            return Err(crate::Error::generic(
+                "ZFS starting-point closure lost exact terminating authority before finalization",
+            ));
+        }
+
+        let metadata_sql = portable_conn(
+            tx.as_mut(),
+            r#"
+            DELETE FROM starting_points
+            WHERE id = ?
+              AND CAST(org_id AS TEXT) = ?
+              AND status = 'tombstone'
+              AND tombstoned_at = ?
+            "#,
+        );
+        if sqlx::query(&metadata_sql)
+            .bind(id)
+            .bind(self.tenant.org_id().as_str())
+            .bind(&claim.claim_token)
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected()
+            != 1
+        {
+            tx.rollback().await?;
+            return Err(crate::Error::generic(
+                "ZFS starting-point metadata claim changed before finalization",
+            ));
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn insert_on(
         &self,
         conn: &mut sqlx::AnyConnection,
         params: &CreateStartingPointParams,
         id: &str,
         ignore_existing_id: bool,
+        created_at: Option<&str>,
     ) -> crate::Result<()> {
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let created_at = created_at.unwrap_or(&now);
         let org_id_expression = if crate::db_time::conn_is_postgres(conn) {
             "CAST(? AS UUID)"
         } else {
@@ -8222,7 +8985,7 @@ impl StartingPointStore {
             .bind(&params.base_commit)
             .bind(params.working_copy_patch.as_deref())
             .bind(&params.storage_json)
-            .bind(&now)
+            .bind(created_at)
             .bind(params.disk_usage_bytes)
             .bind(params.creation_duration_ms)
             .bind(&now)
@@ -8837,6 +9600,1461 @@ impl StartingPointStore {
 mod starting_point_store_tests {
     use super::*;
     use crate::{Database, tenant::TenantContext};
+
+    struct ZfsPublicationFailureLog {
+        path: std::path::PathBuf,
+    }
+
+    impl ZfsPublicationFailureLog {
+        fn display(&self) -> std::path::Display<'_> {
+            self.path.display()
+        }
+
+        fn record(&mut self, message: impl AsRef<str>) {
+            use std::io::Write as _;
+
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&self.path)
+                .expect("open ZFS publication test log");
+            writeln!(file, "{}", message.as_ref()).expect("append ZFS publication test log");
+        }
+    }
+
+    impl Drop for ZfsPublicationFailureLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write as _;
+
+                let size =
+                    std::fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(
+                    stderr,
+                    "ZFS publication failure log: {} ({size} bytes)",
+                    self.path.display()
+                );
+            }
+        }
+    }
+
+    fn zfs_publication_log(name: &str) -> ZfsPublicationFailureLog {
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-local-db-zfs-publication");
+        let path = directory.join(format!("{name}-{}.log", uuid::Uuid::new_v4()));
+        let log = ZfsPublicationFailureLog { path };
+        std::fs::create_dir_all(&directory).expect("create ZFS publication test log directory");
+        std::fs::write(&log.path, format!("test={name}\n"))
+            .expect("create unique ZFS publication test log");
+        log
+    }
+
+    fn zfs_closure(label: &str) -> ZfsStartingPointClosureIdentity {
+        let dataset = format!("pool/work-ah_branch_{label}");
+        ZfsStartingPointClosureIdentity::new(&dataset, format!("{dataset}@ah_snapshot_final"))
+            .expect("construct valid test closure")
+    }
+
+    fn zfs_candidate_plan(
+        branch_id: &str,
+        token: &str,
+        closure: &ZfsStartingPointClosureIdentity,
+    ) -> crate::ResourceIntentPlan {
+        crate::ResourceIntentPlan {
+            branch_id: branch_id.to_string(),
+            provider: crate::ResourceProvider::Zfs,
+            resource_kind: ZFS_STARTING_POINT_CANDIDATE_KIND.to_string(),
+            planned_name: closure.to_resource_identity().expect("serialize valid test closure"),
+            idempotency_token: token.to_string(),
+        }
+    }
+
+    fn zfs_starting_point_params(
+        id: &str,
+        closure: &ZfsStartingPointClosureIdentity,
+    ) -> CreateStartingPointParams {
+        CreateStartingPointParams {
+            id: Some(id.to_string()),
+            kind: "clean-clone".to_string(),
+            repo_url: "https://example.invalid/zfs-publication.git".to_string(),
+            base_commit: "0123456789abcdef".to_string(),
+            working_copy_patch: None,
+            storage_json: serde_json::to_string(
+                &ah_domain_types::starting_point::StorageBackend::FsSnapshot {
+                    snapshot_id: closure.snapshot.clone(),
+                    provider_kind: ah_domain_types::fs_snapshots::SnapshotProviderKind::Zfs,
+                    snapshot_meta: std::collections::HashMap::new(),
+                },
+            )
+            .expect("serialize ZFS starting-point storage"),
+            disk_usage_bytes: 0,
+            creation_duration_ms: 5,
+            artifact: None,
+        }
+    }
+
+    async fn commit_zfs_candidate(
+        db: &Database,
+        store: &StartingPointStore,
+        branch_id: &str,
+        token: &str,
+        closure: &ZfsStartingPointClosureIdentity,
+    ) -> crate::ResourceIntent {
+        crate::ResourceIntentStore::new(db.pool())
+            .ensure_branch(branch_id)
+            .await
+            .expect("commit candidate ownership branch first");
+        store
+            .commit_zfs_candidate(&zfs_candidate_plan(branch_id, token, closure))
+            .await
+            .expect("commit organization-scoped ZFS candidate through production API")
+    }
+
+    fn zfs_candidate(
+        intent_id: &str,
+        branch_id: &str,
+        token: &str,
+        closure: &ZfsStartingPointClosureIdentity,
+    ) -> PublishZfsStartingPointClosure {
+        PublishZfsStartingPointClosure {
+            intent_id: intent_id.to_string(),
+            branch_id: branch_id.to_string(),
+            idempotency_token: token.to_string(),
+            closure: closure.clone(),
+        }
+    }
+
+    async fn zfs_intent_state(
+        db: &Database,
+        intent_id: &str,
+    ) -> (
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+    ) {
+        let sql = portable(
+            db.pool(),
+            r#"
+            SELECT branch_id, provider, resource_kind, resource_identity,
+                   CAST(owner_org_id AS TEXT) AS owner_org_id, state, last_seen
+            FROM resource_intents
+            WHERE id = ?
+            "#,
+        )
+        .await
+        .expect("adapt candidate-state query to database dialect");
+        let row = sqlx::query(&sql)
+            .bind(intent_id)
+            .fetch_one(db.pool())
+            .await
+            .expect("read exact candidate state");
+        (
+            row.try_get("branch_id").expect("decode branch id"),
+            row.try_get("provider").expect("decode provider"),
+            row.try_get("resource_kind").expect("decode resource kind"),
+            row.try_get("resource_identity").expect("decode resource identity"),
+            row.try_get("owner_org_id").expect("decode owner org"),
+            row.try_get("state").expect("decode state"),
+            row.try_get("last_seen").expect("decode last seen"),
+        )
+    }
+
+    #[tokio::test]
+    async fn zfs_candidate_commit_requires_durable_branch_and_preserves_ordinary_callers() {
+        let log = zfs_publication_log("candidate-write-ahead");
+        let db = Database::open_in_memory().await.expect("open test database");
+        let tenant = TenantContext::default();
+        let starting_points = StartingPointStore::new(db.pool(), &tenant);
+        let resources = crate::ResourceIntentStore::new(db.pool());
+        let closure = zfs_closure("write-ahead");
+        let plan = zfs_candidate_plan(
+            "starting-point-candidate-write-ahead",
+            "zfs-starting-point:candidate-write-ahead",
+            &closure,
+        );
+
+        let missing = starting_points
+            .commit_zfs_candidate(&plan)
+            .await
+            .expect_err("candidate must not create its ownership branch");
+        assert!(
+            missing.to_string().contains("branch must be committed"),
+            "{missing}; log={}",
+            log.display()
+        );
+        assert!(
+            !resources.branch_exists(&plan.branch_id).await.unwrap(),
+            "log={}",
+            log.display()
+        );
+        assert!(
+            resources.get_by_token(&plan.idempotency_token).await.unwrap().is_none(),
+            "log={}",
+            log.display()
+        );
+
+        resources.ensure_branch(&plan.branch_id).await.expect("commit branch boundary");
+        let branch_before = resources
+            .branch_last_seen(&plan.branch_id)
+            .await
+            .expect("read branch heartbeat")
+            .expect("branch exists");
+        let candidate = starting_points.commit_zfs_candidate(&plan).await.unwrap_or_else(|error| {
+            panic!(
+                "candidate write-ahead failed: {error}; log={}",
+                log.display()
+            )
+        });
+        let replay = starting_points.commit_zfs_candidate(&plan).await.unwrap_or_else(|error| {
+            panic!(
+                "candidate write-ahead replay failed: {error}; log={}",
+                log.display()
+            )
+        });
+        assert_eq!(candidate.id, replay.id, "log={}", log.display());
+        assert_eq!(
+            candidate,
+            replay,
+            "exact replay must return the unchanged row; log={}",
+            log.display()
+        );
+        assert_eq!(
+            resources.branch_last_seen(&plan.branch_id).await.unwrap().as_deref(),
+            Some(branch_before.as_str()),
+            "candidate commit and replay must not refresh the owning branch; log={}",
+            log.display()
+        );
+        let owner = sqlx::query("SELECT owner_org_id FROM resource_intents WHERE id = ?")
+            .bind(&candidate.id)
+            .fetch_one(db.pool())
+            .await
+            .expect("read candidate owner");
+        assert_eq!(
+            owner.try_get::<String, _>("owner_org_id").unwrap(),
+            tenant.org_id().as_str(),
+            "log={}",
+            log.display()
+        );
+
+        let ordinary = crate::ResourceIntentStore::new(db.pool());
+        ordinary
+            .ensure_branch("ordinary-resource-intent")
+            .await
+            .expect("create ordinary resource branch");
+        let ordinary_intent = ordinary
+            .commit_intent(&crate::ResourceIntentPlan {
+                branch_id: "ordinary-resource-intent".to_string(),
+                provider: crate::ResourceProvider::Zfs,
+                resource_kind: "workspace-clone".to_string(),
+                planned_name: "pool/work-ah_branch_ordinary".to_string(),
+                idempotency_token: "zfs-workspace:ordinary-resource-intent".to_string(),
+            })
+            .await
+            .expect("ordinary ResourceIntentStore commit remains compatible");
+        let owner = sqlx::query("SELECT owner_org_id FROM resource_intents WHERE id = ?")
+            .bind(&ordinary_intent.id)
+            .fetch_one(db.pool())
+            .await
+            .expect("read ordinary intent owner");
+        assert!(
+            owner.try_get::<Option<String>, _>("owner_org_id").unwrap().is_none(),
+            "ordinary intents must remain unscoped; log={}",
+            log.display()
+        );
+
+        let conflicting = zfs_candidate_plan(
+            "ordinary-resource-intent",
+            "zfs-workspace:ordinary-resource-intent",
+            &zfs_closure("ordinary-conflict"),
+        );
+        let conflict = starting_points
+            .commit_zfs_candidate(&conflicting)
+            .await
+            .expect_err("candidate must not adopt an unscoped token");
+        assert!(
+            conflict.to_string().contains("foreign, mismatched"),
+            "{conflict}; log={}",
+            log.display()
+        );
+        assert_eq!(
+            zfs_intent_state(&db, &ordinary_intent.id).await.4,
+            None,
+            "conflict must leave ordinary intent unscoped; log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn zfs_candidate_commit_rejects_invalid_plans_without_mutation() {
+        let log = zfs_publication_log("candidate-plan-validation");
+        let db = Database::open_in_memory().await.expect("open test database");
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let resources = crate::ResourceIntentStore::new(db.pool());
+        let branch = "starting-point-candidate-validation";
+        resources.ensure_branch(branch).await.expect("commit ownership branch");
+        let branch_before = resources
+            .branch_last_seen(branch)
+            .await
+            .expect("read branch heartbeat")
+            .expect("branch exists");
+        let closure = zfs_closure("candidate-plan-validation");
+        let base = zfs_candidate_plan(
+            branch,
+            "zfs-starting-point:candidate-plan-validation",
+            &closure,
+        );
+
+        let mut wrong_provider = base.clone();
+        wrong_provider.provider = crate::ResourceProvider::Cloud;
+        let mut wrong_kind = base.clone();
+        wrong_kind.resource_kind = "workspace-clone".to_string();
+        let mut padded_branch = base.clone();
+        padded_branch.branch_id = format!(" {branch}");
+        let mut blank_identity = base.clone();
+        blank_identity.planned_name.clear();
+        let mut padded_token = base.clone();
+        padded_token.idempotency_token.push(' ');
+        let mut noncanonical_identity = base.clone();
+        noncanonical_identity.planned_name = format!(
+            r#"{{"snapshot":"{}","dataset":"{}"}}"#,
+            closure.snapshot, closure.dataset
+        );
+
+        for (label, expected, plan) in [
+            ("provider", "requires provider 'zfs'", wrong_provider),
+            ("kind", "requires provider 'zfs'", wrong_kind),
+            ("branch", "complete exact plan", padded_branch),
+            ("identity", "complete exact plan", blank_identity),
+            ("token", "complete exact plan", padded_token),
+            ("canonical identity", "not canonical", noncanonical_identity),
+        ] {
+            let error = store
+                .commit_zfs_candidate(&plan)
+                .await
+                .expect_err("invalid candidate plan must fail closed");
+            assert!(
+                error.to_string().contains(expected),
+                "{label}: {error}; log={}",
+                log.display()
+            );
+        }
+
+        let intent_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM resource_intents")
+            .fetch_one(db.pool())
+            .await
+            .expect("count candidate intents");
+        assert_eq!(intent_count, 0, "log={}", log.display());
+        assert_eq!(
+            resources.branch_last_seen(branch).await.unwrap().as_deref(),
+            Some(branch_before.as_str()),
+            "rejected plans must not refresh the ownership branch; log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn zfs_candidate_commit_rejects_foreign_and_changed_replays_without_mutation() {
+        let log = zfs_publication_log("candidate-replay-authority");
+        let db = Database::open_in_memory().await.expect("open test database");
+        let owner = TenantContext::default();
+        let foreign = TenantContext::new(
+            crate::tenant::TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
+                .expect("valid foreign tenant id"),
+        );
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status) VALUES (?, 'Foreign', 'foreign-zfs-candidate', 'active')",
+        )
+        .bind(foreign.org_id().as_str())
+        .execute(db.pool())
+        .await
+        .expect("insert foreign organization");
+        let branch = "starting-point-candidate-authority";
+        let token = "zfs-starting-point:candidate-authority";
+        let closure = zfs_closure("candidate-authority");
+        let owner_store = StartingPointStore::new(db.pool(), &owner);
+        let intent = commit_zfs_candidate(&db, &owner_store, branch, token, &closure).await;
+        let before = zfs_intent_state(&db, &intent.id).await;
+
+        let foreign_error = StartingPointStore::new(db.pool(), &foreign)
+            .commit_zfs_candidate(&zfs_candidate_plan(branch, token, &closure))
+            .await
+            .expect_err("foreign tenant must not adopt exact token");
+        assert!(
+            foreign_error.to_string().contains("foreign"),
+            "{foreign_error}; log={}",
+            log.display()
+        );
+
+        crate::ResourceIntentStore::new(db.pool())
+            .ensure_branch("starting-point-candidate-other-branch")
+            .await
+            .expect("commit alternate branch");
+        for (label, plan) in [
+            (
+                "branch",
+                zfs_candidate_plan("starting-point-candidate-other-branch", token, &closure),
+            ),
+            (
+                "identity",
+                zfs_candidate_plan(branch, token, &zfs_closure("candidate-other-identity")),
+            ),
+        ] {
+            let error = owner_store
+                .commit_zfs_candidate(&plan)
+                .await
+                .expect_err("mismatched replay must fail");
+            assert!(
+                error.to_string().contains("mismatched"),
+                "{label}: {error}; log={}",
+                log.display()
+            );
+        }
+        assert_eq!(
+            zfs_intent_state(&db, &intent.id).await,
+            before,
+            "all token conflicts must be read-only; log={}",
+            log.display()
+        );
+
+        sqlx::query("UPDATE resource_intents SET state = 'failed' WHERE id = ?")
+            .bind(&intent.id)
+            .execute(db.pool())
+            .await
+            .expect("change candidate state");
+        let changed = zfs_intent_state(&db, &intent.id).await;
+        let state_error = owner_store
+            .commit_zfs_candidate(&zfs_candidate_plan(branch, token, &closure))
+            .await
+            .expect_err("changed candidate cannot be replayed");
+        assert!(
+            state_error.to_string().contains("non-creating"),
+            "{state_error}; log={}",
+            log.display()
+        );
+        assert_eq!(
+            zfs_intent_state(&db, &intent.id).await,
+            changed,
+            "rejected replay must not restore or mutate state; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn zfs_closure_identity_is_structured_canonical_and_exact() {
+        let log = zfs_publication_log("closure-identity");
+        let closure = zfs_closure("canonical");
+        let encoded = closure.to_resource_identity().expect("encode closure");
+        assert_eq!(
+            ZfsStartingPointClosureIdentity::from_resource_identity(&encoded).unwrap(),
+            closure,
+            "log={}",
+            log.display()
+        );
+        for invalid in [
+            "",
+            r#"{"snapshot":"pool/work@snap","dataset":"pool/work"}"#,
+            r#"{"dataset":"pool/work","snapshot":"pool/other@snap"}"#,
+            r#"{"dataset":"pool/work","snapshot":"pool/work@snap","extra":true}"#,
+        ] {
+            assert!(
+                ZfsStartingPointClosureIdentity::from_resource_identity(invalid).is_err(),
+                "invalid identity accepted: {invalid}; log={}",
+                log.display()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn zfs_starting_point_publication_commits_metadata_and_intent_together() {
+        let log = zfs_publication_log("commit-atomicity");
+        let db = Database::open_in_memory().await.expect("open test database");
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let closure = zfs_closure("publish-commit");
+        let intent = commit_zfs_candidate(
+            &db,
+            &store,
+            "starting-point-publish-commit",
+            "zfs-starting-point:publish-commit",
+            &closure,
+        )
+        .await;
+
+        let record = store
+            .publish_zfs_closure(
+                &zfs_starting_point_params("sp-zfs-publish-commit", &closure),
+                chrono::DateTime::parse_from_rfc3339("2026-08-13T01:02:03.456Z")
+                    .expect("parse fixed creation time")
+                    .with_timezone(&chrono::Utc),
+                &zfs_candidate(
+                    &intent.id,
+                    "starting-point-publish-commit",
+                    "zfs-starting-point:publish-commit",
+                    &closure,
+                ),
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!("atomic publication failed: {error}; log={}", log.display())
+            });
+
+        assert_eq!(record.id, "sp-zfs-publish-commit", "log={}", log.display());
+        assert_eq!(
+            record.created_at,
+            "2026-08-13T01:02:03.456000000Z",
+            "log={}",
+            log.display()
+        );
+        let intent = sqlx::query(
+            "SELECT resource_kind, resource_identity, state, owner_org_id FROM resource_intents WHERE id = ?",
+        )
+        .bind(&intent.id)
+        .fetch_one(db.pool())
+        .await
+        .expect("read promoted intent");
+        assert_eq!(
+            intent.try_get::<String, _>("resource_kind").unwrap(),
+            ZFS_STARTING_POINT_CLOSURE_KIND,
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            intent.try_get::<String, _>("resource_identity").unwrap(),
+            closure.to_resource_identity().unwrap(),
+            "log={}",
+            log.display()
+        );
+        assert_eq!(intent.try_get::<String, _>("state").unwrap(), "running");
+        assert_eq!(
+            intent.try_get::<String, _>("owner_org_id").unwrap(),
+            tenant.org_id().as_str()
+        );
+    }
+
+    #[tokio::test]
+    async fn zfs_starting_point_publication_rolls_back_on_metadata_or_promotion_failure() {
+        let log = zfs_publication_log("rollback-atomicity");
+        let db = Database::open_in_memory().await.expect("open test database");
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let metadata_closure = zfs_closure("metadata-rollback");
+        let metadata_intent = commit_zfs_candidate(
+            &db,
+            &store,
+            "starting-point-metadata-rollback",
+            "zfs-starting-point:metadata-rollback",
+            &metadata_closure,
+        )
+        .await;
+        let duplicate_id = "sp-zfs-duplicate-metadata";
+        store
+            .insert(&zfs_starting_point_params(duplicate_id, &metadata_closure))
+            .await
+            .expect("insert conflicting metadata row");
+        let before_metadata_failure = zfs_intent_state(&db, &metadata_intent.id).await;
+        store
+            .publish_zfs_closure(
+                &zfs_starting_point_params(duplicate_id, &metadata_closure),
+                chrono::Utc::now(),
+                &zfs_candidate(
+                    &metadata_intent.id,
+                    "starting-point-metadata-rollback",
+                    "zfs-starting-point:metadata-rollback",
+                    &metadata_closure,
+                ),
+            )
+            .await
+            .expect_err("metadata conflict must roll back publication");
+        assert_eq!(
+            zfs_intent_state(&db, &metadata_intent.id).await,
+            before_metadata_failure,
+            "metadata failure must not promote candidate; log={}",
+            log.display()
+        );
+
+        let closure = zfs_closure("promotion-rollback");
+        let intent = commit_zfs_candidate(
+            &db,
+            &store,
+            "starting-point-promotion-rollback",
+            "zfs-starting-point:promotion-rollback",
+            &closure,
+        )
+        .await;
+        sqlx::query(
+            "CREATE TRIGGER reject_test_candidate_promotion BEFORE UPDATE OF resource_kind ON resource_intents BEGIN SELECT RAISE(ABORT, 'injected candidate promotion failure'); END",
+        )
+        .execute(db.pool())
+        .await
+        .expect("install deterministic promotion failure");
+
+        let error = store
+            .publish_zfs_closure(
+                &zfs_starting_point_params("sp-zfs-publish-rollback", &closure),
+                chrono::Utc::now(),
+                &zfs_candidate(
+                    &intent.id,
+                    "starting-point-promotion-rollback",
+                    "zfs-starting-point:promotion-rollback",
+                    &closure,
+                ),
+            )
+            .await
+            .expect_err("injected promotion failure must reject publication");
+        assert!(
+            error.to_string().contains("injected candidate promotion failure"),
+            "unexpected error: {error}; log={}",
+            log.display()
+        );
+        assert!(
+            store.get("sp-zfs-publish-rollback").await.unwrap().is_none(),
+            "metadata insert must roll back with promotion; log={}",
+            log.display()
+        );
+        let intent = sqlx::query(
+            "SELECT resource_kind, resource_identity, state FROM resource_intents WHERE id = ?",
+        )
+        .bind(&intent.id)
+        .fetch_one(db.pool())
+        .await
+        .expect("read rolled-back candidate");
+        assert_eq!(
+            intent.try_get::<String, _>("resource_kind").unwrap(),
+            ZFS_STARTING_POINT_CANDIDATE_KIND
+        );
+        assert!(intent.try_get::<Option<String>, _>("resource_identity").unwrap().is_none());
+        assert_eq!(intent.try_get::<String, _>("state").unwrap(), "creating");
+    }
+
+    #[tokio::test]
+    async fn zfs_starting_point_publication_is_tenant_scoped() {
+        let log = zfs_publication_log("tenant-isolation");
+        let db = Database::open_in_memory().await.expect("open test database");
+        let owner = TenantContext::default();
+        let foreign = TenantContext::new(
+            crate::tenant::TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
+                .expect("valid foreign tenant id"),
+        );
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status) VALUES (?, 'Foreign', 'foreign-zfs-publication', 'active')",
+        )
+        .bind(foreign.org_id().as_str())
+        .execute(db.pool())
+        .await
+        .expect("insert foreign organization");
+        let closure = zfs_closure("tenant");
+        let owner_store = StartingPointStore::new(db.pool(), &owner);
+        let intent = commit_zfs_candidate(
+            &db,
+            &owner_store,
+            "starting-point-publish-tenant",
+            "zfs-starting-point:publish-tenant",
+            &closure,
+        )
+        .await;
+        let foreign_store = StartingPointStore::new(db.pool(), &foreign);
+        let conflicting_plan = zfs_candidate_plan(
+            "starting-point-publish-tenant",
+            "zfs-starting-point:publish-tenant",
+            &closure,
+        );
+        let conflict = foreign_store
+            .commit_zfs_candidate(&conflicting_plan)
+            .await
+            .expect_err("foreign organization must not adopt candidate token");
+        assert!(
+            conflict.to_string().contains("foreign"),
+            "{conflict}; log={}",
+            log.display()
+        );
+        let params = zfs_starting_point_params("sp-zfs-publish-tenant", &closure);
+        let candidate = zfs_candidate(
+            &intent.id,
+            "starting-point-publish-tenant",
+            "zfs-starting-point:publish-tenant",
+            &closure,
+        );
+        let error = foreign_store
+            .publish_zfs_closure(&params, chrono::Utc::now(), &candidate)
+            .await
+            .expect_err("foreign organization must not publish candidate");
+        assert!(
+            error.to_string().contains("foreign"),
+            "{error}; log={}",
+            log.display()
+        );
+        assert!(foreign_store.get(params.id.as_deref().unwrap()).await.unwrap().is_none());
+
+        owner_store
+            .publish_zfs_closure(&params, chrono::Utc::now(), &candidate)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("owner publication failed: {error}; log={}", log.display())
+            });
+        assert!(owner_store.get(params.id.as_deref().unwrap()).await.unwrap().is_some());
+        assert!(foreign_store.get(params.id.as_deref().unwrap()).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn zfs_starting_point_publication_rejects_every_changed_candidate_field() {
+        let log = zfs_publication_log("candidate-validation");
+        let db = Database::open_in_memory().await.expect("open test database");
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let closure = zfs_closure("validation");
+        let intent = commit_zfs_candidate(
+            &db,
+            &store,
+            "starting-point-publish-validation",
+            "zfs-starting-point:publish-validation",
+            &closure,
+        )
+        .await;
+
+        let absent_id = uuid::Uuid::new_v4().to_string();
+        let cases = [
+            zfs_candidate(
+                &absent_id,
+                "starting-point-publish-validation",
+                "zfs-starting-point:publish-validation",
+                &closure,
+            ),
+            zfs_candidate(
+                &intent.id,
+                "mismatched-branch",
+                "zfs-starting-point:publish-validation",
+                &closure,
+            ),
+            zfs_candidate(
+                &intent.id,
+                "starting-point-publish-validation",
+                "mismatched-token",
+                &closure,
+            ),
+            zfs_candidate(
+                &intent.id,
+                "starting-point-publish-validation",
+                "zfs-starting-point:publish-validation",
+                &zfs_closure("validation-mismatch"),
+            ),
+        ];
+        for (index, candidate) in cases.iter().enumerate() {
+            let id = format!("sp-zfs-invalid-{index}");
+            let error = store
+                .publish_zfs_closure(
+                    &zfs_starting_point_params(&id, &candidate.closure),
+                    chrono::Utc::now(),
+                    candidate,
+                )
+                .await
+                .expect_err("invalid candidate must reject publication");
+            assert!(
+                error.to_string().contains("absent, foreign, mismatched, or no longer creating"),
+                "case {index}: {error}; log={}",
+                log.display()
+            );
+            assert!(
+                store.get(&id).await.unwrap().is_none(),
+                "case {index}; log={}",
+                log.display()
+            );
+        }
+
+        for (index, mutation) in [
+            "state = 'terminating'",
+            "resource_identity = 'foreign-identity'",
+            "resource_kind = 'foreign-kind'",
+            "provider = 'cloud'",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mutation_closure = zfs_closure(&format!("changed-row-{index}"));
+            let mutation_branch = format!("starting-point-changed-row-{index}");
+            let mutation_token = format!("zfs-starting-point:changed-row-{index}");
+            let mutation_intent = commit_zfs_candidate(
+                &db,
+                &store,
+                &mutation_branch,
+                &mutation_token,
+                &mutation_closure,
+            )
+            .await;
+            sqlx::query(&format!(
+                "UPDATE resource_intents SET {mutation} WHERE id = ?"
+            ))
+            .bind(&mutation_intent.id)
+            .execute(db.pool())
+            .await
+            .expect("mutate exact candidate row");
+            let changed = zfs_intent_state(&db, &mutation_intent.id).await;
+            let id = format!("sp-zfs-changed-row-{index}");
+            store
+                .publish_zfs_closure(
+                    &zfs_starting_point_params(&id, &mutation_closure),
+                    chrono::Utc::now(),
+                    &zfs_candidate(
+                        &mutation_intent.id,
+                        &mutation_branch,
+                        &mutation_token,
+                        &mutation_closure,
+                    ),
+                )
+                .await
+                .expect_err("changed candidate row must reject publication");
+            assert!(
+                store.get(&id).await.unwrap().is_none(),
+                "case {index}; log={}",
+                log.display()
+            );
+            assert_eq!(
+                zfs_intent_state(&db, &mutation_intent.id).await,
+                changed,
+                "case {index}; log={}",
+                log.display()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn zfs_starting_point_publication_rejects_invalid_authority_and_storage() {
+        let log = zfs_publication_log("authority-and-storage-validation");
+        let db = Database::open_in_memory().await.expect("open test database");
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let closure = zfs_closure("input-validation");
+        let branch = "starting-point-input-validation";
+        let token = "zfs-starting-point:input-validation";
+        let intent = commit_zfs_candidate(&db, &store, branch, token, &closure).await;
+        let exact = zfs_candidate(&intent.id, branch, token, &closure);
+        let before = zfs_intent_state(&db, &intent.id).await;
+
+        let mut invalid_authorities = Vec::new();
+        let mut blank_intent = exact.clone();
+        blank_intent.intent_id = " ".to_string();
+        invalid_authorities.push(blank_intent);
+        let mut blank_branch = exact.clone();
+        blank_branch.branch_id.clear();
+        invalid_authorities.push(blank_branch);
+        let mut blank_token = exact.clone();
+        blank_token.idempotency_token = " token ".to_string();
+        invalid_authorities.push(blank_token);
+        for (index, authority) in invalid_authorities.iter().enumerate() {
+            let id = format!("sp-zfs-invalid-authority-{index}");
+            let error = store
+                .publish_zfs_closure(
+                    &zfs_starting_point_params(&id, &closure),
+                    chrono::Utc::now(),
+                    authority,
+                )
+                .await
+                .expect_err("invalid authority must fail closed");
+            assert!(
+                error.to_string().contains("complete candidate authority"),
+                "case {index}: {error}; log={}",
+                log.display()
+            );
+        }
+        let mut malformed_intent = exact.clone();
+        malformed_intent.intent_id = "not-a-uuid".to_string();
+        let malformed_error = store
+            .publish_zfs_closure(
+                &zfs_starting_point_params("sp-zfs-malformed-intent", &closure),
+                chrono::Utc::now(),
+                &malformed_intent,
+            )
+            .await
+            .expect_err("malformed intent authority must fail closed");
+        assert!(
+            malformed_error.to_string().contains("valid candidate intent id"),
+            "{malformed_error}; log={}",
+            log.display()
+        );
+
+        let mut missing_id = zfs_starting_point_params("unused", &closure);
+        missing_id.id = None;
+        store
+            .publish_zfs_closure(&missing_id, chrono::Utc::now(), &exact)
+            .await
+            .expect_err("metadata id is mandatory");
+
+        let mut invalid_storage = zfs_starting_point_params("sp-zfs-invalid-storage", &closure);
+        invalid_storage.storage_json = "not-json".to_string();
+        store
+            .publish_zfs_closure(&invalid_storage, chrono::Utc::now(), &exact)
+            .await
+            .expect_err("invalid storage JSON must fail closed");
+        invalid_storage.storage_json = serde_json::to_string(
+            &ah_domain_types::starting_point::StorageBackend::FsSnapshot {
+                snapshot_id: closure.snapshot.clone(),
+                provider_kind: ah_domain_types::fs_snapshots::SnapshotProviderKind::Git,
+                snapshot_meta: std::collections::HashMap::new(),
+            },
+        )
+        .unwrap();
+        store
+            .publish_zfs_closure(&invalid_storage, chrono::Utc::now(), &exact)
+            .await
+            .expect_err("non-ZFS storage must fail closed");
+        invalid_storage.storage_json = serde_json::to_string(
+            &ah_domain_types::starting_point::StorageBackend::FsSnapshot {
+                snapshot_id: zfs_closure("other-storage").snapshot,
+                provider_kind: ah_domain_types::fs_snapshots::SnapshotProviderKind::Zfs,
+                snapshot_meta: std::collections::HashMap::new(),
+            },
+        )
+        .unwrap();
+        store
+            .publish_zfs_closure(&invalid_storage, chrono::Utc::now(), &exact)
+            .await
+            .expect_err("wrong snapshot metadata must fail closed");
+
+        assert_eq!(
+            zfs_intent_state(&db, &intent.id).await,
+            before,
+            "invalid requests must not mutate candidate; log={}",
+            log.display()
+        );
+        assert!(
+            store.get("sp-zfs-invalid-storage").await.unwrap().is_none(),
+            "log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn zfs_starting_point_publication_and_delete_round_trip_on_postgres() {
+        let log = zfs_publication_log("postgres-round-trip");
+        let url = std::env::var("DATABASE_URL")
+            .expect("just test-rust-package must provide an ephemeral PostgreSQL DATABASE_URL");
+        assert!(
+            url.starts_with("postgres://") || url.starts_with("postgresql://"),
+            "package test DATABASE_URL must target PostgreSQL; log={}",
+            log.display()
+        );
+        let db = Database::open_postgres(&url, &crate::connection::PostgresConfig::default())
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "open migrated PostgreSQL database: {error}; log={}",
+                    log.display()
+                )
+            });
+        let tenant = TenantContext::default();
+        // This unit exercises SQL dialect parity. Hosted request paths must use
+        // `for_database` with an installed org-context provider; a bare test
+        // database intentionally has no such serving authority.
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let unique = uuid::Uuid::new_v4().to_string();
+        let branch = format!("starting-point-postgres-{unique}");
+        let token = format!("zfs-starting-point:postgres-{unique}");
+        let id = format!("sp-zfs-postgres-{unique}");
+        let closure = zfs_closure(&format!("postgres-{unique}"));
+        let intent = commit_zfs_candidate(&db, &store, &branch, &token, &closure).await;
+
+        let record = store
+            .publish_zfs_closure(
+                &zfs_starting_point_params(&id, &closure),
+                chrono::Utc::now(),
+                &zfs_candidate(&intent.id, &branch, &token, &closure),
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!("publish PostgreSQL closure: {error}; log={}", log.display())
+            });
+        assert_eq!(record.id, id, "log={}", log.display());
+        let promoted = zfs_intent_state(&db, &intent.id).await;
+        assert_eq!(
+            promoted.2,
+            ZFS_STARTING_POINT_CLOSURE_KIND,
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            promoted.3.as_deref(),
+            Some(intent.planned_name.as_str()),
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            promoted.4.as_deref(),
+            Some(tenant.org_id().as_str()),
+            "log={}",
+            log.display()
+        );
+        assert_eq!(promoted.5, "running", "log={}", log.display());
+
+        let claim = store
+            .claim_zfs_closure_for_delete(&id, &closure)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("claim PostgreSQL closure: {error}; log={}", log.display())
+            })
+            .unwrap_or_else(|| {
+                panic!("PostgreSQL closure claim was fenced; log={}", log.display())
+            });
+        store
+            .resource_intent_store()
+            .mark_terminated(&intent.id, true)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "confirm PostgreSQL closure absent concurrently: {error}; log={}",
+                    log.display()
+                )
+            });
+        store
+            .finalize_zfs_closure_delete(&id, &claim, true)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "finalize PostgreSQL closure: {error}; log={}",
+                    log.display()
+                )
+            });
+        assert!(
+            store.get_including_tombstoned(&id).await.unwrap().is_none(),
+            "PostgreSQL metadata and closure finalization must be atomic; log={}",
+            log.display()
+        );
+        assert_eq!(
+            zfs_intent_state(&db, &intent.id).await.5,
+            "terminated",
+            "log={}",
+            log.display()
+        );
+    }
+
+    async fn publish_test_zfs_closure(
+        db: &Database,
+        store: &StartingPointStore,
+        label: &str,
+    ) -> (
+        String,
+        ZfsStartingPointClosureIdentity,
+        crate::ResourceIntent,
+    ) {
+        let id = format!("sp-zfs-delete-{label}");
+        let branch = format!("starting-point-delete-{label}");
+        let token = format!("zfs-starting-point:delete-{label}");
+        let closure = zfs_closure(&format!("delete-{label}"));
+        let intent = commit_zfs_candidate(db, store, &branch, &token, &closure).await;
+        store
+            .publish_zfs_closure(
+                &zfs_starting_point_params(&id, &closure),
+                chrono::Utc::now(),
+                &zfs_candidate(&intent.id, &branch, &token, &closure),
+            )
+            .await
+            .expect("publish deletion fixture");
+        (id, closure, intent)
+    }
+
+    #[tokio::test]
+    async fn zfs_closure_delete_claim_and_finalize_are_atomic_and_confirmed() {
+        let log = zfs_publication_log("closure-delete-atomic");
+        let db = Database::open_in_memory().await.expect("open test database");
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let (id, closure, intent) = publish_test_zfs_closure(&db, &store, "atomic").await;
+
+        let claim = store
+            .claim_zfs_closure_for_delete(&id, &closure)
+            .await
+            .unwrap_or_else(|error| panic!("claim closure: {error}; log={}", log.display()))
+            .unwrap_or_else(|| panic!("closure claim was fenced; log={}", log.display()));
+        assert_eq!(claim.intent_id, intent.id, "log={}", log.display());
+        assert_eq!(claim.closure, closure, "log={}", log.display());
+        assert!(
+            store.get(&id).await.unwrap().is_none(),
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            zfs_intent_state(&db, &intent.id).await.5,
+            "terminating",
+            "metadata claim and intent transition must commit together; log={}",
+            log.display()
+        );
+
+        store
+            .finalize_zfs_closure_delete(&id, &claim, false)
+            .await
+            .expect_err("confirmation is mandatory");
+        assert_eq!(
+            zfs_intent_state(&db, &intent.id).await.5,
+            "terminating",
+            "unconfirmed finalization must preserve retry authority; log={}",
+            log.display()
+        );
+        store
+            .finalize_zfs_closure_delete(&id, &claim, true)
+            .await
+            .unwrap_or_else(|error| panic!("finalize closure: {error}; log={}", log.display()));
+        assert!(
+            store.get_including_tombstoned(&id).await.unwrap().is_none(),
+            "metadata must be removed only with terminal intent; log={}",
+            log.display()
+        );
+        assert_eq!(
+            zfs_intent_state(&db, &intent.id).await.5,
+            "terminated",
+            "log={}",
+            log.display()
+        );
+    }
+
+    /// Reproduces SQLite's stale WAL snapshot failure, then proves the public
+    /// delete-claim path takes writer authority before its authority reads.
+    #[tokio::test]
+    async fn zfs_closure_delete_claim_acquires_sqlite_writer_before_authority_reads() {
+        let mut log = zfs_publication_log("closure-delete-sqlite-writer-first");
+        let temp = tempfile::tempdir().expect("create file-backed SQLite test directory");
+        let database_url = format!("sqlite:{}", temp.path().join("state.db").display());
+        let db = Database::open(
+            &database_url,
+            &crate::PoolConfig {
+                min_connections: 1,
+                max_connections: 3,
+                ..crate::PoolConfig::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "open file-backed SQLite database: {error}; log={}",
+                log.display()
+            )
+        });
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let (id, closure, intent) =
+            publish_test_zfs_closure(&db, &store, "sqlite-writer-first").await;
+
+        // Recreate the parent implementation's read-then-write ordering using
+        // real independent pool connections. The contender commits after the
+        // deferred transaction has established its WAL snapshot, making that
+        // snapshot impossible to promote to a writer.
+        let mut stale_reader = db.pool().begin().await.unwrap_or_else(|error| {
+            panic!(
+                "begin deferred SQLite reader: {error}; log={}",
+                log.display()
+            )
+        });
+        let observed_status: String =
+            sqlx::query_scalar("SELECT status FROM starting_points WHERE id = ?")
+                .bind(&id)
+                .fetch_one(stale_reader.as_mut())
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "establish deferred WAL snapshot: {error}; log={}",
+                        log.display()
+                    )
+                });
+        assert_eq!(observed_status, "active", "log={}", log.display());
+        let mut contender = db.pool().acquire().await.unwrap_or_else(|error| {
+            panic!(
+                "acquire independent SQLite contender: {error}; log={}",
+                log.display()
+            )
+        });
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *contender)
+            .await
+            .expect("independent writer starts while deferred reader is active");
+        sqlx::query("UPDATE resource_branches SET last_seen = ? WHERE id = ?")
+            .bind("2099-01-01T00:00:00.000Z")
+            .bind(&intent.branch_id)
+            .execute(&mut *contender)
+            .await
+            .expect("independent writer updates durable authority root");
+        sqlx::query("COMMIT")
+            .execute(&mut *contender)
+            .await
+            .expect("independent writer commits after stale snapshot was established");
+        let stale_promotion = sqlx::query("UPDATE starting_points SET updated_at = ? WHERE id = ?")
+            .bind("2099-01-01T00:00:00.000Z")
+            .bind(&id)
+            .execute(stale_reader.as_mut())
+            .await
+            .expect_err("stale deferred WAL snapshot must not promote to a writer");
+        let sqlite_code = stale_promotion
+            .as_database_error()
+            .and_then(|error| error.code())
+            .map(|code| code.into_owned());
+        assert_eq!(
+            sqlite_code.as_deref(),
+            Some("517"),
+            "expected SQLITE_BUSY_SNAPSHOT from stale WAL promotion, got {stale_promotion}; log={}",
+            log.display()
+        );
+        log.record(format!(
+            "deferred reader reproduced stale WAL promotion failure code={}",
+            sqlite_code.as_deref().unwrap_or("missing")
+        ));
+        stale_reader.rollback().await.expect("release stale reader transaction");
+        drop(contender);
+
+        // Observe statement ordering through ordinary SQLite trigger semantics.
+        // The trigger fires only for the active-to-active no-op update; the
+        // later active-to-tombstone claim transition cannot satisfy it. This
+        // keeps the test on the real public operation with no test-only hook.
+        sqlx::query("CREATE TABLE zfs_claim_writer_first_probe (starting_point_id TEXT NOT NULL)")
+            .execute(db.pool())
+            .await
+            .expect("create writer-first ordering probe");
+        sqlx::query(
+            r#"
+            CREATE TRIGGER zfs_claim_writer_first_probe_trigger
+            BEFORE UPDATE OF status ON starting_points
+            WHEN OLD.status = 'active' AND NEW.status = 'active'
+            BEGIN
+                INSERT INTO zfs_claim_writer_first_probe (starting_point_id) VALUES (OLD.id);
+            END
+            "#,
+        )
+        .execute(db.pool())
+        .await
+        .expect("install writer-first ordering probe");
+
+        let claim = store
+            .claim_zfs_closure_for_delete(&id, &closure)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "production delete claim after contention probe: {error}; log={}",
+                    log.display()
+                )
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "delete claim was unexpectedly fenced; log={}",
+                    log.display()
+                )
+            });
+        assert_eq!(claim.intent_id, intent.id, "log={}", log.display());
+        let writer_first_hits: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM zfs_claim_writer_first_probe WHERE starting_point_id = ?",
+        )
+        .bind(&id)
+        .fetch_one(db.pool())
+        .await
+        .expect("read writer-first ordering probe");
+        assert_eq!(
+            writer_first_hits,
+            1,
+            "the public claim must lock active metadata before authority reads; log={}",
+            log.display()
+        );
+        assert_eq!(
+            zfs_intent_state(&db, &intent.id).await.5,
+            "terminating",
+            "writer-first claim must preserve the atomic intent transition; log={}",
+            log.display()
+        );
+        store
+            .finalize_zfs_closure_delete(&id, &claim, true)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "finalize writer-first claim: {error}; log={}",
+                    log.display()
+                )
+            });
+        assert!(
+            store.get_including_tombstoned(&id).await.unwrap().is_none(),
+            "writer-first claim must remain fully finalizable; log={}",
+            log.display()
+        );
+        log.record("production claim and finalization completed after contention probe");
+    }
+
+    #[tokio::test]
+    async fn zfs_closure_delete_failure_restores_retryable_exact_authority() {
+        let log = zfs_publication_log("closure-delete-retry");
+        let db = Database::open_in_memory().await.expect("open test database");
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let (id, closure, intent) = publish_test_zfs_closure(&db, &store, "retry").await;
+
+        let first = store
+            .claim_zfs_closure_for_delete(&id, &closure)
+            .await
+            .expect("first claim")
+            .expect("first claim authority");
+        assert!(
+            store.restore_gc_claim(&id, &first.claim_token).await.unwrap(),
+            "exact failed-cleanup claim must restore metadata; log={}",
+            log.display()
+        );
+        assert!(
+            store.get(&id).await.unwrap().is_some(),
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            zfs_intent_state(&db, &intent.id).await.5,
+            "terminating",
+            "restoring metadata must not revoke substrate teardown state; log={}",
+            log.display()
+        );
+
+        let retry = store
+            .claim_zfs_closure_for_delete(&id, &closure)
+            .await
+            .expect("retry claim")
+            .expect("retry authority");
+        assert_ne!(
+            retry.claim_token,
+            first.claim_token,
+            "each attempt needs independently fenced metadata authority; log={}",
+            log.display()
+        );
+        assert!(
+            !store.restore_gc_claim(&id, &first.claim_token).await.unwrap(),
+            "stale cleanup must not restore a newer claim; log={}",
+            log.display()
+        );
+        store
+            .finalize_zfs_closure_delete(&id, &retry, true)
+            .await
+            .expect("finalize retry");
+        assert_eq!(zfs_intent_state(&db, &intent.id).await.5, "terminated");
+    }
+
+    #[tokio::test]
+    async fn zfs_closure_delete_accepts_concurrent_confirmed_reconciliation() {
+        let log = zfs_publication_log("closure-delete-reconciler-race");
+        let db = Database::open_in_memory().await.expect("open test database");
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let resources = store.resource_intent_store();
+
+        let (direct_id, direct_closure, direct_intent) =
+            publish_test_zfs_closure(&db, &store, "reconciler-direct").await;
+        let direct_claim = store
+            .claim_zfs_closure_for_delete(&direct_id, &direct_closure)
+            .await
+            .expect("claim direct-race closure")
+            .expect("direct-race claim authority");
+        resources
+            .mark_terminated(&direct_intent.id, true)
+            .await
+            .expect("reconciler confirms direct-race closure absent");
+        store
+            .finalize_zfs_closure_delete(&direct_id, &direct_claim, true)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "finalize after concurrent reconciliation: {error}; log={}",
+                    log.display()
+                )
+            });
+        assert!(
+            store.get_including_tombstoned(&direct_id).await.unwrap().is_none(),
+            "confirmed concurrent cleanup must not strand metadata; log={}",
+            log.display()
+        );
+
+        let (retry_id, retry_closure, retry_intent) =
+            publish_test_zfs_closure(&db, &store, "reconciler-retry").await;
+        let first_claim = store
+            .claim_zfs_closure_for_delete(&retry_id, &retry_closure)
+            .await
+            .expect("claim retry-race closure")
+            .expect("retry-race claim authority");
+        resources
+            .mark_terminated(&retry_intent.id, true)
+            .await
+            .expect("reconciler confirms retry-race closure absent");
+        assert!(
+            store
+                .restore_gc_claim(&retry_id, &first_claim.claim_token)
+                .await
+                .expect("restore failed finalization claim"),
+            "failed finalization must restore retryable metadata; log={}",
+            log.display()
+        );
+        let retry_claim = store
+            .claim_zfs_closure_for_delete(&retry_id, &retry_closure)
+            .await
+            .expect("retry claim after reconciler completion")
+            .expect("terminated exact intent remains retry authority");
+        assert_eq!(
+            retry_claim.intent_id,
+            retry_intent.id,
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            zfs_intent_state(&db, &retry_intent.id).await.5,
+            "terminated",
+            "retry claim must not revive terminal intent authority; log={}",
+            log.display()
+        );
+        store
+            .finalize_zfs_closure_delete(&retry_id, &retry_claim, true)
+            .await
+            .expect("finalize restored claim over terminated authority");
+        assert!(
+            store.get_including_tombstoned(&retry_id).await.unwrap().is_none(),
+            "retry must finalize metadata after confirmed reconciliation; log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn zfs_closure_delete_is_tenant_scoped_and_exact() {
+        let log = zfs_publication_log("closure-delete-tenant-exact");
+        let db = Database::open_in_memory().await.expect("open test database");
+        let owner = TenantContext::default();
+        let foreign = TenantContext::new(
+            crate::TenantId::new("cccccccc-cccc-cccc-cccc-cccccccccccc")
+                .expect("valid foreign tenant"),
+        );
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status) VALUES (?, 'Foreign Delete', 'foreign-zfs-delete', 'active')",
+        )
+        .bind(foreign.org_id().as_str())
+        .execute(db.pool())
+        .await
+        .expect("insert foreign organization");
+        let owner_store = StartingPointStore::new(db.pool(), &owner);
+        let (id, closure, intent) =
+            publish_test_zfs_closure(&db, &owner_store, "tenant-exact").await;
+
+        assert!(
+            StartingPointStore::new(db.pool(), &foreign)
+                .claim_zfs_closure_for_delete(&id, &closure)
+                .await
+                .expect("foreign claim")
+                .is_none(),
+            "foreign tenant must not observe deletion authority; log={}",
+            log.display()
+        );
+        let mismatch = zfs_closure("delete-tenant-exact-mismatch");
+        owner_store
+            .claim_zfs_closure_for_delete(&id, &mismatch)
+            .await
+            .expect_err("mismatched closure must fail closed");
+        assert!(
+            owner_store.get(&id).await.unwrap().is_some(),
+            "rejected claims must leave metadata active; log={}",
+            log.display()
+        );
+        assert_eq!(
+            zfs_intent_state(&db, &intent.id).await.5,
+            "running",
+            "rejected claims must leave the closure protected; log={}",
+            log.display()
+        );
+    }
 
     #[tokio::test]
     async fn image_usage_compare_and_update_rejects_stale_identity_and_tombstone() {

@@ -183,6 +183,10 @@ impl MultiParticipantScenarioRunner {
         }
 
         let session_id = self.harness.launch_session().await.context("launch session")?;
+        self.harness
+            .wait_for_live_session(&session_id)
+            .await
+            .context("wait for live multi-participant session")?;
         info!(session_id = %session_id, "multi-participant session launched");
 
         // CFG4: now that the server (and its DB) is up, write the org roster as

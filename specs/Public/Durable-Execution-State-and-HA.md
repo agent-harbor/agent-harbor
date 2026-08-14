@@ -132,7 +132,8 @@ non-positive or out-of-range expiry, and any other lifecycle before invoking
 ZFS. Properties are part of allocation, not a fallible post-create `zfs set`.
 
 **Automatic reconciliation.** Startup and periodic inventory register ZFS even
-without `AH_ZFS_BASE_DATASET`; that variable enables allocation, not discovery.
+without `AH_ZFS_BASE_DATASET`; when set, that variable limits recovery inventory
+to the configured dataset tree. Allocation uses the separate durable plan API.
 Inventory and automatic destruction fail closed on missing, inherited,
 malformed, duplicate, unknown, or changed properties. Every ZFS intent-match
 route requires `ah:branch` and `ah:lease-id` to match the intent branch and
@@ -178,44 +179,43 @@ The script separately tears down the configured native test dataset or
 file-backed test pool. Both are test-residue cleanup, not production
 reconciliation or authority.
 
-**Critical outstanding production gaps.** The substrate layer above is not an
-end-to-end crash-tight lifecycle yet:
+**Production lifecycle.** M19 closes the end-to-end workspace lifecycle around
+the substrate rules above:
 
-1. `crates/ah-cli/src/rest_branch_cmd.rs::BranchCreateArgs::run_local` calls
-   `provision_agentfs_branch_with_obligation` only for AgentFS. Its normal
-   non-AgentFS branch calls `WorkspacePrepareArgs::prepare` directly.
-2. `crates/ah-cli/src/agent/workspace.rs::WorkspacePrepareArgs::prepare` reaches
-   `FsSnapshotProvider::prepare_writable_workspace` or `branch_from_snapshot`
-   before any M1 ZFS `ResourceIntent` is persisted.
-3. `crates/ah-fs-snapshots/src/zfs.rs` stamps metadata on the raw
-   `FsSnapshotProvider` path, but generates a fixed-expiry identity internally.
-   After a hard crash, that closure can have no matching durable intent.
-4. Production owner heartbeat and substrate lease renewal are not wired for
-   these ZFS workspace intents. A healthy session must be able to run without a
-   fixed upper bound and must never be reaped solely because the initial lease
-   expired; after owner death, the same design must make the closure reclaimable
-   within a bounded interval.
-5. Normal cleanup currently follows the cleanup token through
-   `WorkspaceCleanupArgs::run` to `FsSnapshotProvider::cleanup`; it is not yet
-   coupled to `mark_terminating`, confirming inventory, and
-   `mark_terminated(confirm_gone=true)` for a matching production ZFS intent.
+1. Every production non-AgentFS ZFS workspace allocation first commits one
+   exact `ResourceIntentPlan`, including ordinary isolated/CoW workspaces,
+   restored starting points, branch creation, agent/task/review/sandbox launch,
+   session fork, and REST resume. The shared raw `FsSnapshotProvider` allocation
+   methods fail closed for ZFS.
+2. The immutable branch, token, lifecycle, and exact snapshot/clone names flow
+   unchanged into atomic ZFS properties. An uncertain replay adopts only the
+   same complete locally-set identity and clone/origin relation.
+3. Cleanup first fences the matching intent into `terminating`, deletes the
+   exact clone before its private origin without recursive destroy, confirms
+   absence through the privileged daemon, and only then calls
+   `mark_terminated(confirm_gone=true)`. Partial or observational failure leaves
+   the intent retryable.
+4. The launch owner heartbeats for the complete session/branch lifetime. The
+   reconciler renews the substrate lease while that durable owner remains fresh,
+   stops renewal once termination wins, and reclaims an abandoned ephemeral
+   closure only after both the bounded owner salvage interval and lease expiry.
+   Persistent user branches and retained snapshots are not expiry-deletion
+   candidates.
 
-Until those gaps close, a hard-crash closure without intent is intentionally
-held for operator review or explicit manual GC. Automatic deletion would be an
-unsafe substitution for missing write-ahead ownership.
+A hard-crash object without a matching intent remains held for operator review
+or explicit manual GC. Automatic deletion is never substituted for missing
+write-ahead ownership.
 
-**Production files and call paths.** The next implementation agent should trace
-these together:
+**Production files and call paths.** The M19 implementation spans:
 
-- `crates/ah-cli/src/rest_branch_cmd.rs`: `BranchCreateArgs::run_local`,
-  `create_uses_agentfs`, and `provision_agentfs_branch_with_obligation` expose
-  the non-AgentFS R1 gap.
+- `crates/ah-cli/src/rest_branch_cmd.rs`: `BranchCreateArgs::run_local` and the
+  non-AgentFS branch lifecycle own durable branch creation and cleanup.
 - `crates/ah-cli/src/agent/workspace.rs`: `WorkspacePrepareArgs::prepare` and
   `WorkspaceCleanupArgs::run` are the shared allocation/cleanup core.
 - `crates/ah-cli/src/agent/start.rs`, `crates/ah-core/src/local_task_manager.rs`,
   and `crates/ah-cli/src/review.rs` spawn the shared `ah branch create` path.
-- `crates/ah-fs-snapshots/src/zfs.rs`: raw `FsSnapshotProvider` allocation,
-  fixed lease identity, partial cleanup guard, cleanup tokens, and retained
+- `crates/ah-fs-snapshots/src/zfs.rs`: immutable allocation plans, fail-closed
+  raw allocation, exact cleanup tokens, partial cleanup guard, and retained
   snapshots.
 - `crates/ah-local-db/src/resource_intents.rs`: M1 write-ahead provision,
   identity write-back, owner `last_seen`, terminating, and confirmed terminal
@@ -226,8 +226,9 @@ these together:
 - `crates/ah-fs-snapshots/src/resource_provider/zfs_identity.rs`: strict local
   identity/creation/origin reads, inventory, replay, and exact closure teardown.
 - `crates/ah-fs-snapshots/src/{reconciler,reestablish}.rs` and
-  `crates/ah-cli/src/daemon/runtime.rs`: intent matching, lease/stale-owner
-  decisions, and startup/periodic scheduling.
+  `crates/ah-cli/src/daemon/runtime.rs`: centralized intent matching,
+  lease/stale-owner policy, and startup/periodic scheduling. Runtime owns only
+  orchestration and lifetime wiring.
 - `crates/ah-cli/src/gc.rs`: separate operator-authorized ZFS GC.
 
 **Verification ground truth.** Current deterministic runs are:

@@ -31,6 +31,10 @@ use serde_json::{Value, json};
 use serial_test::serial;
 use tokio::task::JoinHandle;
 
+#[path = "common/failure_log.rs"]
+mod failure_log;
+use failure_log::FailureLog;
+
 struct RunningServer {
     base_url: String,
     handle: JoinHandle<()>,
@@ -108,17 +112,20 @@ async fn get_session(client: &Client, base_url: &str, session_id: &str) -> (Stat
     (status, body)
 }
 
-async fn post_lifecycle(client: &Client, base_url: &str, session_id: &str, verb: &str) {
+async fn post_lifecycle(
+    client: &Client,
+    base_url: &str,
+    session_id: &str,
+    verb: &str,
+) -> (StatusCode, String) {
     let response = client
         .post(format!("{base_url}/api/v1/sessions/{session_id}/{verb}"))
         .send()
         .await
         .unwrap_or_else(|_| panic!("{verb} request"));
-    assert!(
-        response.status().is_success(),
-        "{verb} should succeed, got {}",
-        response.status()
-    );
+    let status = response.status();
+    let body = response.text().await.expect("lifecycle response body");
+    (status, body)
 }
 
 /// Liveness/restore state is persisted and returned over REST; a dormant
@@ -126,6 +133,7 @@ async fn post_lifecycle(client: &Client, base_url: &str, session_id: &str, verb:
 #[tokio::test]
 #[serial]
 async fn test_session_state_persisted_and_exposed() {
+    let mut log = FailureLog::new("session-liveness-state", "persisted-and-exposed");
     let server = spawn_server().await;
     let client = Client::new();
     let base_url = server.base_url.clone();
@@ -135,6 +143,9 @@ async fn test_session_state_persisted_and_exposed() {
     // liveness exposed.
     let session_id = create_session(&client, &base_url).await;
     let (status, body) = get_session(&client, &base_url, &session_id).await;
+    log.record(format_args!(
+        "created_session={session_id} status={status} body={body}"
+    ));
     assert_eq!(
         status,
         StatusCode::OK,
@@ -148,12 +159,20 @@ async fn test_session_state_persisted_and_exposed() {
         "queued session must expose liveness=dormant; body={body}"
     );
 
-    // Explicit resume runs the M2 continuation path and adopts a fresh live
-    // handle under the same session id. Once the handler returns, the persisted
-    // REST projection is Running / Live rather than the internal transient
-    // Resuming state.
-    post_lifecycle(&client, &base_url, &session_id, "resume").await;
+    // The mock controller owns its resume boundary. Production TaskExecutor
+    // coverage separately proves the full M2 filesystem continuation path.
+    // Once the handler returns, the persisted REST projection is Running / Live.
+    let (resume_status, resume_body) =
+        post_lifecycle(&client, &base_url, &session_id, "resume").await;
+    log.record(format_args!(
+        "resume_status={resume_status} body={resume_body}"
+    ));
+    assert!(
+        resume_status.is_success(),
+        "resume should succeed, got {resume_status}"
+    );
     let (_, body) = get_session(&client, &base_url, &session_id).await;
+    log.record(format_args!("after_resume={body}"));
     assert_eq!(body["status"].as_str(), Some("running"));
     assert_eq!(
         body["liveness"].as_str(),
@@ -162,8 +181,16 @@ async fn test_session_state_persisted_and_exposed() {
     );
 
     // Parking the session returns it to Dormant; it stays addressable.
-    post_lifecycle(&client, &base_url, &session_id, "pause").await;
+    let (pause_status, pause_body) = post_lifecycle(&client, &base_url, &session_id, "pause").await;
+    log.record(format_args!(
+        "pause_status={pause_status} body={pause_body}"
+    ));
+    assert!(
+        pause_status.is_success(),
+        "pause should succeed, got {pause_status}"
+    );
     let (status, body) = get_session(&client, &base_url, &session_id).await;
+    log.record(format_args!("after_pause_status={status} body={body}"));
     assert_eq!(
         status,
         StatusCode::OK,
@@ -185,12 +212,16 @@ async fn test_session_state_persisted_and_exposed() {
         .send()
         .await
         .expect("prompt request");
+    let prompt_status = prompt_response.status();
     assert_eq!(
-        prompt_response.status(),
+        prompt_status,
         StatusCode::OK,
         "prompting a dormant session must be addressable, not rejected"
     );
     let prompt_body: Value = prompt_response.json().await.expect("prompt json");
+    log.record(format_args!(
+        "prompt_status={prompt_status} body={prompt_body}"
+    ));
     assert_eq!(
         prompt_body["accepted"].as_bool(),
         Some(true),
@@ -198,6 +229,7 @@ async fn test_session_state_persisted_and_exposed() {
     );
 
     let (_, body) = get_session(&client, &base_url, &session_id).await;
+    log.record(format_args!("after_prompt={body}"));
     assert_eq!(
         body["liveness"].as_str(),
         Some("resuming"),

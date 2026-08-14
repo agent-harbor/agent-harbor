@@ -49,6 +49,10 @@ use ah_local_db::resource_intents::ResourceProvider as LedgerProvider;
 use ah_local_db::{Database, ResourceIntentPlan, ResourceIntentState, ResourceIntentStore};
 use tempfile::TempDir;
 
+#[path = "common/failure_log.rs"]
+mod failure_log;
+use failure_log::FailureLog;
+
 // ===========================================================================
 // CLI harness helpers (spawn the real `ah` binary)
 // ===========================================================================
@@ -1171,6 +1175,7 @@ fn cleanup_git_branch(branch: &CreatedBranch, home: &Path) {
 /// a repo-scope hook is consent-gated (fails closed without consent).
 #[test]
 fn e2e_branch_pre_post_create_hooks_run_and_gate() {
+    let mut log = FailureLog::new("branch-m14", "branch-pre-post-create-hooks-run-and-gate");
     let repo = create_temp_git_repo_in(None);
     let repo_path = repo.path().to_path_buf();
     let home = TempDir::new().expect("home");
@@ -1196,6 +1201,7 @@ fn e2e_branch_pre_post_create_hooks_run_and_gate() {
         .current_dir(&repo_path)
         .output()
         .expect("hooked create");
+    log.output("trusted-hooks-create", &out);
     assert!(
         out.status.success(),
         "hooked create failed:\nstderr:{}",
@@ -1238,6 +1244,7 @@ fn e2e_branch_pre_post_create_hooks_run_and_gate() {
         .current_dir(&repo_path)
         .output()
         .expect("failing pre-create");
+    log.output("failing-pre-create", &fail);
     assert!(
         !fail.status.success(),
         "a failing pre-create must abort create"
@@ -1280,9 +1287,11 @@ fn e2e_branch_pre_post_create_hooks_run_and_gate() {
         .arg(&repo_path)
         .env("HOME", home.path())
         .env("AH_HOME", home.path())
+        .env("AH_DAEMON_DB_PATH", home.path().join("daemon.sqlite"))
         .current_dir(&repo_path)
         .output()
         .expect("repo hook without consent");
+    log.output("repo-hook-denied", &denied);
     assert!(
         !denied.status.success(),
         "an untrusted repo-scope hook must fail closed without consent"
@@ -1314,10 +1323,12 @@ fn e2e_branch_pre_post_create_hooks_run_and_gate() {
         .arg(&repo_path)
         .env("HOME", home.path())
         .env("AH_HOME", home.path())
+        .env("AH_DAEMON_DB_PATH", home.path().join("daemon.sqlite"))
         .env("AH_BRANCH_TRUST_REPO_HOOKS", "1")
         .current_dir(&repo_path)
         .output()
         .expect("repo hook with consent");
+    log.output("repo-hook-allowed", &allowed);
     assert!(
         allowed.status.success(),
         "consented repo hook create should succeed:\nstderr:{}",
@@ -1338,10 +1349,6 @@ fn e2e_branch_pre_post_create_hooks_run_and_gate() {
         exec_path: aexec,
     };
     cleanup_git_branch(&allowed_branch, home.path());
-
-    eprintln!(
-        "[m14] rung 5 OK: pre-create (host, pre-alloc) + post-create (in-branch, post-alloc) run; failing pre-create aborts with no resource; repo hook consent-gated."
-    );
 }
 
 fn git_worktree_count(repo: &Path) -> usize {

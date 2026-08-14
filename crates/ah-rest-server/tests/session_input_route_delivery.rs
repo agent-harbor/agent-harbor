@@ -40,17 +40,26 @@ use async_trait::async_trait;
 use axum::extract::{Path, State};
 use axum::{Extension, Json};
 
+#[path = "common/failure_log.rs"]
+mod failure_log;
+use failure_log::FailureLog;
+
 /// A recording live-delivery backend: captures every `inject_message` per
 /// session id so the test can prove a live-path message actually reached the
 /// agent-delivery path.
 #[derive(Default)]
 struct RecordingController {
     injected: Mutex<HashMap<String, Vec<String>>>,
+    resumed: Mutex<Vec<String>>,
 }
 
 impl RecordingController {
     fn injected_for(&self, session_id: &str) -> Vec<String> {
         self.injected.lock().unwrap().get(session_id).cloned().unwrap_or_default()
+    }
+
+    fn resumed(&self) -> Vec<String> {
+        self.resumed.lock().unwrap().clone()
     }
 }
 
@@ -59,7 +68,8 @@ impl TaskController for RecordingController {
     async fn stop_task(&self, _session_id: &str) -> anyhow::Result<()> {
         Ok(())
     }
-    async fn resume_task(&self, _session_id: &str) -> anyhow::Result<()> {
+    async fn resume_task(&self, session_id: &str) -> anyhow::Result<()> {
+        self.resumed.lock().unwrap().push(session_id.to_string());
         Ok(())
     }
     async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
@@ -207,6 +217,7 @@ async fn e2e_input_route_dispatches_through_session_live() {
 /// queued message is delivered into its history — not merely logged.
 #[tokio::test]
 async fn e2e_input_route_dispatches_through_session_dormant() {
+    let mut log = FailureLog::new("session-input-route", "dormant-delivery");
     let (state, controller) = build_state().await;
     let store = state.session_store.clone();
 
@@ -230,11 +241,14 @@ async fn e2e_input_route_dispatches_through_session_dormant() {
     )
     .await
     .expect("post_input");
+    log.record(format_args!("accepted={}", resp.0.accepted));
     assert!(resp.0.accepted);
 
     // The dormant session was resumed: its persisted status is now Running.
+    let persisted_status = store.get_session(&session_id).await.unwrap().unwrap().session.status;
+    log.record(format_args!("persisted_status={persisted_status:?}"));
     assert_eq!(
-        store.get_session(&session_id).await.unwrap().unwrap().session.status,
+        persisted_status,
         SessionStatus::Running,
         "delivering to a Dormant session must resume it"
     );
@@ -242,6 +256,7 @@ async fn e2e_input_route_dispatches_through_session_dormant() {
     // The queued message was consumed into the resumed session's durable
     // history (the resume path drains the inbox into canonical history).
     let events = store.get_session_events(&session_id).await.unwrap();
+    log.record(format_args!("events={events:?}"));
     assert!(
         events.iter().any(|e| matches!(e, SessionEvent::Log(l)
             if String::from_utf8_lossy(&l.message).contains("resume me"))),
@@ -254,4 +269,7 @@ async fn e2e_input_route_dispatches_through_session_dormant() {
         controller.injected_for(&session_id).is_empty(),
         "a Dormant session must be resumed, not live-pushed"
     );
+    let resumed = controller.resumed();
+    log.record(format_args!("controller_resumed={resumed:?}"));
+    assert_eq!(resumed, vec![session_id]);
 }

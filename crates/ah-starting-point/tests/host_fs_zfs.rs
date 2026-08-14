@@ -1,12 +1,11 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Conditional integration tests for `HostFsStartingPointProvider` with ZFS.
+//! Live integration tests for `HostFsStartingPointProvider` with ZFS.
 //!
-//! These tests require ZFS tooling and either root privileges or a current
-//! privileged filesystem-snapshots daemon. Genuine host capability gaps are
-//! recorded as tracked skips; setup, protocol, and cleanup failures remain
-//! hard test failures.
+//! These tests require ZFS tooling and a current privileged
+//! filesystem-snapshots daemon. Missing capabilities, setup failures, protocol
+//! failures, and cleanup residue are all hard test failures.
 //!
 //! # Running
 //!
@@ -28,9 +27,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ah_domain_types::fs_snapshots::WorkingCopyMode;
 use ah_domain_types::starting_point::{BuildConfig, StartingPointKind};
 use ah_fs_snapshots::ZfsProvider;
+use ah_local_db::{Database, TenantContext};
 use ah_starting_point::{HostFsStartingPointProvider, StartingPointProvider};
 use anyhow::{Context, Result};
-use fs_snapshots_test_harness::zfs::{self, zfs_available};
+use fs_snapshots_test_harness::zfs;
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -166,38 +166,70 @@ fn run_git(dir: &Path, args: &[&str], log: &mut ZfsTestLog) -> Result<std::proce
     Ok(output)
 }
 
-/// Return a tracked-skip reason for a genuine host capability gap.
-fn zfs_skip_reason() -> Option<String> {
-    if !zfs_available() {
-        return Some("ZFS tooling (zfs/zpool) is not available".to_string());
-    }
-    if zfs::get_zfs_test_mount_point().is_err() {
-        return Some(
-            "shared ZFS test filesystem is unavailable; run 'just create-test-filesystems'"
-                .to_string(),
-        );
-    }
-    None
-}
-
-macro_rules! require_zfs {
-    () => {
-        if let Some(reason) = zfs_skip_reason() {
-            ci_skip_tracker::skip!(&reason);
-        }
-    };
-}
-
 macro_rules! zfs_child {
     ($name:literal) => {
-        match zfs::TestZfsChildDataset::new($name) {
-            Ok(child) => child,
-            Err(error) if zfs::is_zfs_capability_unavailable(&error) => {
-                ci_skip_tracker::skip!(&error.to_string());
-            }
-            Err(error) => return Err(error),
-        }
+        zfs::TestZfsChildDataset::new($name)?
     };
+}
+
+async fn durable_zfs_provider() -> Result<HostFsStartingPointProvider> {
+    let database = Database::open_daemon_default()
+        .await
+        .context("open shared durable starting-point test database")?;
+    let tenant = TenantContext::default();
+    Ok(HostFsStartingPointProvider::persistent(
+        Box::new(ZfsProvider::new()),
+        &database,
+        &tenant,
+    ))
+}
+
+async fn delete_repo_starting_points(
+    provider: &HostFsStartingPointProvider,
+    repo_url: &str,
+    log: &mut ZfsTestLog,
+) -> Result<()> {
+    let starting_points = provider.list(repo_url).await?;
+    for starting_point in starting_points {
+        log.record(format!("delete starting_point={}", starting_point.id))?;
+        provider.delete(&starting_point.id).await?;
+    }
+    let remaining = provider.list(repo_url).await?;
+    anyhow::ensure!(
+        remaining.is_empty(),
+        "starting-point metadata remains after explicit deletion: {:?}",
+        remaining.iter().map(|sp| sp.id.as_str()).collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+fn zfs_resources_with_prefix(prefix: &str) -> Result<Vec<String>> {
+    let output = Command::new("zfs")
+        .args(["list", "-H", "-t", "filesystem,snapshot", "-o", "name"])
+        .output()
+        .context("list ZFS resources for exact residue assertion")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "zfs inventory failed during residue assertion: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(String::from_utf8(output.stdout)
+        .context("ZFS inventory emitted non-UTF-8 names")?
+        .lines()
+        .map(str::trim)
+        .filter(|name| name.starts_with(prefix))
+        .map(str::to_string)
+        .collect())
+}
+
+fn assert_zfs_prefix_absent(prefix: &str, log: &mut ZfsTestLog) -> Result<()> {
+    let residue = zfs_resources_with_prefix(prefix)?;
+    log.record(format!("final_prefix_inventory={residue:?}"))?;
+    anyhow::ensure!(
+        residue.is_empty(),
+        "exact ZFS residue remains for prefix '{prefix}': {residue:?}"
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -208,8 +240,8 @@ macro_rules! zfs_child {
 #[tokio::test]
 async fn test_host_fs_provider_list_zfs() -> Result<()> {
     logged_zfs_test!("host-fs-provider-list-zfs", log, {
-        require_zfs!();
         let child = zfs_child!("sp_zfs_list");
+        let resource_prefix = child.dataset.clone();
         let mount_point = child.mount_point.clone();
         log.record(format!(
             "dataset={} mountpoint={}",
@@ -219,7 +251,7 @@ async fn test_host_fs_provider_list_zfs() -> Result<()> {
 
         let commit = init_git_repo(&mount_point, &mut log)?;
         let repo_url = mount_point.to_str().context("ZFS test mountpoint is not valid UTF-8")?;
-        let provider = HostFsStartingPointProvider::new(Box::new(ZfsProvider::new()));
+        let provider = durable_zfs_provider().await?;
 
         // Empty at first.
         let list = provider.list(repo_url).await?;
@@ -232,7 +264,9 @@ async fn test_host_fs_provider_list_zfs() -> Result<()> {
         assert_eq!(list.len(), 1, "list should contain exactly one entry");
         assert_eq!(list[0].kind, StartingPointKind::CleanClone);
         log.record("verified one clean-clone starting point")?;
+        delete_repo_starting_points(&provider, repo_url, &mut log).await?;
         child.cleanup().context("exact ZFS list-test teardown left residue")?;
+        assert_zfs_prefix_absent(&resource_prefix, &mut log)?;
         Ok(())
     })
 }
@@ -241,8 +275,8 @@ async fn test_host_fs_provider_list_zfs() -> Result<()> {
 #[tokio::test]
 async fn test_host_fs_provider_create_clean_clone_zfs() -> Result<()> {
     logged_zfs_test!("host-fs-provider-create-clean-clone-zfs", log, {
-        require_zfs!();
         let child = zfs_child!("sp_zfs_clone");
+        let resource_prefix = child.dataset.clone();
         let mount_point = child.mount_point.clone();
         log.record(format!(
             "dataset={} mountpoint={}",
@@ -252,7 +286,7 @@ async fn test_host_fs_provider_create_clean_clone_zfs() -> Result<()> {
 
         let commit = init_git_repo(&mount_point, &mut log)?;
         let repo_url = mount_point.to_str().context("ZFS test mountpoint is not valid UTF-8")?;
-        let provider = HostFsStartingPointProvider::new(Box::new(ZfsProvider::new()));
+        let provider = durable_zfs_provider().await?;
 
         let sp = provider.create_clean_clone(repo_url, &commit).await?;
 
@@ -267,7 +301,9 @@ async fn test_host_fs_provider_create_clean_clone_zfs() -> Result<()> {
         let found = provider.find(repo_url, &commit, None).await?;
         assert!(found.is_some(), "should find the created starting point");
         log.record(format!("verified clean clone {}", sp.id))?;
+        delete_repo_starting_points(&provider, repo_url, &mut log).await?;
         child.cleanup().context("exact ZFS clone-test teardown left residue")?;
+        assert_zfs_prefix_absent(&resource_prefix, &mut log)?;
         Ok(())
     })
 }
@@ -277,8 +313,8 @@ async fn test_host_fs_provider_create_clean_clone_zfs() -> Result<()> {
 #[tokio::test]
 async fn test_host_fs_provider_create_clean_build_zfs() -> Result<()> {
     logged_zfs_test!("host-fs-provider-create-clean-build-zfs", log, {
-        require_zfs!();
         let child = zfs_child!("sp_zfs_build");
+        let resource_prefix = child.dataset.clone();
         let mount_point = child.mount_point.clone();
         log.record(format!(
             "dataset={} mountpoint={}",
@@ -288,7 +324,7 @@ async fn test_host_fs_provider_create_clean_build_zfs() -> Result<()> {
 
         let commit = init_git_repo(&mount_point, &mut log)?;
         let repo_url = mount_point.to_str().context("ZFS test mountpoint is not valid UTF-8")?;
-        let provider = HostFsStartingPointProvider::new(Box::new(ZfsProvider::new()));
+        let provider = durable_zfs_provider().await?;
 
         let build_config = BuildConfig {
             build_command: "echo built > build_flag.txt".to_string(),
@@ -300,8 +336,22 @@ async fn test_host_fs_provider_create_clean_build_zfs() -> Result<()> {
 
         assert_eq!(sp.kind, StartingPointKind::CleanBuild);
         assert_eq!(sp.base_commit, commit);
-        log.record(format!("verified clean build {}", sp.id))?;
+        let workspace = provider.prepare_workspace(&sp, WorkingCopyMode::CowOverlay).await?;
+        let build_flag = std::fs::read_to_string(workspace.exec_path.join("build_flag.txt"))
+            .context("clean-build snapshot did not retain the build command output")?;
+        assert_eq!(
+            build_flag, "built\n",
+            "restored clean-build workspace must contain the build artifact"
+        );
+        log.record(format!(
+            "verified clean build {} restored_workspace={} build_flag={build_flag:?}",
+            sp.id,
+            workspace.exec_path.display()
+        ))?;
+        provider.cleanup_workspace(&workspace).await?;
+        delete_repo_starting_points(&provider, repo_url, &mut log).await?;
         child.cleanup().context("exact ZFS build-test teardown left residue")?;
+        assert_zfs_prefix_absent(&resource_prefix, &mut log)?;
         Ok(())
     })
 }
@@ -311,8 +361,8 @@ async fn test_host_fs_provider_create_clean_build_zfs() -> Result<()> {
 #[tokio::test]
 async fn test_host_fs_provider_prepare_workspace_zfs() -> Result<()> {
     logged_zfs_test!("host-fs-provider-prepare-workspace-zfs", log, {
-        require_zfs!();
         let child = zfs_child!("sp_zfs_ws");
+        let resource_prefix = child.dataset.clone();
         let mount_point = child.mount_point.clone();
         log.record(format!(
             "dataset={} mountpoint={}",
@@ -322,7 +372,7 @@ async fn test_host_fs_provider_prepare_workspace_zfs() -> Result<()> {
 
         let commit = init_git_repo(&mount_point, &mut log)?;
         let repo_url = mount_point.to_str().context("ZFS test mountpoint is not valid UTF-8")?;
-        let provider = HostFsStartingPointProvider::new(Box::new(ZfsProvider::new()));
+        let provider = durable_zfs_provider().await?;
 
         let sp = provider.create_clean_clone(repo_url, &commit).await?;
         let workspace = provider.prepare_workspace(&sp, WorkingCopyMode::CowOverlay).await?;
@@ -349,7 +399,9 @@ async fn test_host_fs_provider_prepare_workspace_zfs() -> Result<()> {
             workspace.cleanup_token
         ))?;
         provider.cleanup_workspace(&workspace).await?;
+        delete_repo_starting_points(&provider, repo_url, &mut log).await?;
         child.cleanup().context("exact ZFS workspace-test teardown left residue")?;
+        assert_zfs_prefix_absent(&resource_prefix, &mut log)?;
         Ok(())
     })
 }
@@ -360,8 +412,8 @@ async fn test_host_fs_provider_prepare_workspace_zfs() -> Result<()> {
 #[tokio::test]
 async fn test_abandoned_prepared_workspace_is_reclaimed_zfs() -> Result<()> {
     logged_zfs_test!("abandoned-prepared-workspace-is-reclaimed-zfs", log, {
-        require_zfs!();
         let child = zfs_child!("sp_zfs_abandoned_ws");
+        let resource_prefix = child.dataset.clone();
         let mount_point = child.mount_point.clone();
         log.record(format!(
             "dataset={} mountpoint={}",
@@ -370,7 +422,7 @@ async fn test_abandoned_prepared_workspace_is_reclaimed_zfs() -> Result<()> {
         ))?;
         let commit = init_git_repo(&mount_point, &mut log)?;
         let repo_url = mount_point.to_str().context("ZFS test mountpoint is not valid UTF-8")?;
-        let provider = HostFsStartingPointProvider::new(Box::new(ZfsProvider::new()));
+        let provider = durable_zfs_provider().await?;
         let starting_point = provider.create_clean_clone(repo_url, &commit).await?;
         let workspace =
             provider.prepare_workspace(&starting_point, WorkingCopyMode::CowOverlay).await?;
@@ -387,6 +439,11 @@ async fn test_abandoned_prepared_workspace_is_reclaimed_zfs() -> Result<()> {
             !abandoned_path.exists(),
             "abandoned ZFS workspace mountpoint still exists after exact closure cleanup"
         );
+        provider
+            .delete(&starting_point.id)
+            .await
+            .context("finalize metadata after exact abandoned-closure recovery")?;
+        assert_zfs_prefix_absent(&resource_prefix, &mut log)?;
         Ok(())
     })
 }

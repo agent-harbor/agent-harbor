@@ -26,15 +26,23 @@ use ah_core::AgentLaunchConfig;
 use ah_core::observed_events::{
     AgentType, ObservedEvent, ObservedEventKind, ObservedEventTimeline, SessionMetadata,
 };
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_fs_snapshots::{
     FsSnapshotProvider, PreparedWorkspace, ProviderCapabilities, SnapshotInfo,
     SnapshotProviderKind, SnapshotRef, WorkingCopyMode,
 };
+use ah_rest_api_contract::{
+    CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+    SessionStatus,
+};
+use ah_rest_server::dependencies::TaskController;
+use ah_rest_server::models::{InMemorySessionStore, SessionStore};
 use ah_rest_server::resume_machinery::{
     ProductionResumeMachinery, ProviderFactory, ResumeContext, ResumeLauncher,
 };
+use ah_rest_server::session_delivery::{RestSessionInbox, RestSessionResumer};
 use ah_running_agent::mock::MockRunningAgent;
-use ah_running_agent::{RunningAgentResult, SharedRunningAgent};
+use ah_running_agent::{RunningAgent, RunningAgentResult, SessionResumer, SharedRunningAgent};
 use async_trait::async_trait;
 use mock_agent::MockAgentSessionWriter;
 
@@ -144,6 +152,76 @@ impl ResumeLauncher for RecordingLauncher {
     }
 }
 
+#[derive(Default)]
+struct MismatchedLauncher {
+    produced: Mutex<Option<Arc<MockRunningAgent>>>,
+}
+
+struct StatusCheckingLauncher {
+    store: Arc<dyn SessionStore>,
+    observed: Mutex<Vec<SessionStatus>>,
+}
+
+#[async_trait]
+impl ResumeLauncher for StatusCheckingLauncher {
+    async fn launch(
+        &self,
+        session_id: &str,
+        _launch_config: &AgentLaunchConfig,
+    ) -> RunningAgentResult<SharedRunningAgent> {
+        let status = self
+            .store
+            .get_session(session_id)
+            .await
+            .map_err(|error| ah_running_agent::RunningAgentError::Transport(error.to_string()))?
+            .expect("resume session must remain durable during launch")
+            .session
+            .status;
+        self.observed.lock().unwrap().push(status);
+        Ok(Arc::new(MockRunningAgent::new(session_id, vec![])))
+    }
+}
+
+#[derive(Default)]
+struct NoopController;
+
+#[async_trait]
+impl TaskController for NoopController {
+    async fn stop_task(&self, _session_id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ResumeLauncher for MismatchedLauncher {
+    async fn launch(
+        &self,
+        _session_id: &str,
+        _launch_config: &AgentLaunchConfig,
+    ) -> RunningAgentResult<SharedRunningAgent> {
+        let agent = Arc::new(MockRunningAgent::new("wrong-session", vec![]));
+        *self.produced.lock().unwrap() = Some(agent.clone());
+        Ok(agent)
+    }
+}
+
+struct FailureLog(PathBuf);
+
+impl Drop for FailureLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            use std::io::Write as _;
+
+            let size = std::fs::metadata(&self.0).map(|meta| meta.len()).unwrap_or(0);
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test log: {} ({size} bytes)",
+                self.0.display()
+            );
+        }
+    }
+}
+
 /// Build a `ResumeContext` for a mock-agent session with a prior history of two
 /// turns, a workspace at `workspace`, and one queued continuation message.
 fn make_context(session_id: &str, workspace: PathBuf) -> ResumeContext {
@@ -168,6 +246,7 @@ fn make_context(session_id: &str, workspace: PathBuf) -> ResumeContext {
 
     ResumeContext {
         session_id: session_id.to_string(),
+        resume_generation: "resume-generation-1".to_string(),
         agent_type: AgentType::MockAgent,
         // No import_session for the mock agent (no matching AgentExecutor); the
         // forker still regenerates + injects for real.
@@ -188,6 +267,176 @@ fn machinery(root: PathBuf, launcher: Arc<RecordingLauncher>) -> ProductionResum
         Arc::new(MockAgentSessionWriter::new()),
     );
     m
+}
+
+fn task_request() -> CreateTaskRequest {
+    CreateTaskRequest {
+        org_id: None,
+        project_id: None,
+        prompt: "resume activation barrier".into(),
+        repo: RepoConfig {
+            mode: RepoMode::None,
+            url: None,
+            branch: None,
+            commit: None,
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: None,
+        workspace_path: None,
+        working_copy_mode: None,
+        sandbox: None,
+        secret_shielding: None,
+        sudo: None,
+        agents: vec![AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".into(),
+            },
+            model: "sonnet".into(),
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        }],
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output: OutputConfig::default(),
+        task_executor: None,
+        extras: None,
+        manager: None,
+        labels: std::collections::HashMap::new(),
+        webhooks: Vec::new(),
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+        task_context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+    }
+}
+
+#[tokio::test]
+async fn resumed_runtime_identity_mismatch_is_stopped_and_rejected() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let log = PathBuf::from("target/test-logs/ah-rest-server").join(format!(
+        "resume-runtime-identity-mismatch-{}-{}.log",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(log.parent().expect("log parent")).expect("create log directory");
+    let _failure_log = FailureLog(log.clone());
+    let launcher = Arc::new(MismatchedLauncher::default());
+    let factory: ProviderFactory = {
+        let root = tmp.path().join("fork");
+        Arc::new(move |_workspace: &Path| {
+            Ok(Arc::new(TempWorkspaceProvider::new(root.clone())) as _)
+        })
+    };
+    let mut machinery = ProductionResumeMachinery::new(factory, launcher.clone());
+    machinery.register_writer(
+        AgentType::MockAgent,
+        Arc::new(MockAgentSessionWriter::new()),
+    );
+
+    let error = match machinery
+        .resume(make_context(
+            "expected-session",
+            tmp.path().join("workspace"),
+        ))
+        .await
+    {
+        Ok(_) => panic!("mismatched runtime identity must fail closed"),
+        Err(error) => error,
+    };
+    let produced = launcher.produced.lock().unwrap().clone().expect("launcher ran");
+    let running = produced.is_running().await;
+    std::fs::write(
+        &log,
+        format!("error={error} wrong_runtime_running={running}\n"),
+    )
+    .expect("write test log");
+    assert!(error.to_string().contains("identity mismatch"));
+    assert!(
+        !running,
+        "mismatched child must be stopped before returning the error"
+    );
+}
+
+#[tokio::test]
+async fn rest_resume_persists_resuming_before_runtime_launch() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let log = PathBuf::from("target/test-logs/ah-rest-server").join(format!(
+        "rest-resume-activation-barrier-{}-{}.log",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(log.parent().expect("log parent")).expect("create log directory");
+    let _failure_log = FailureLog(log.clone());
+
+    let store = Arc::new(InMemorySessionStore::new());
+    let session_id = store
+        .create_session(&task_request())
+        .await
+        .expect("create session")
+        .pop()
+        .expect("created session id");
+    let mut internal =
+        store.get_session(&session_id).await.expect("read session").expect("session");
+    internal.session.status = SessionStatus::Paused;
+    internal.session.workspace.mount_path = tmp.path().join("workspace").display().to_string();
+    store
+        .update_session(&session_id, &internal)
+        .await
+        .expect("persist dormant session");
+
+    let store_for_launcher: Arc<dyn SessionStore> = store.clone();
+    let launcher = Arc::new(StatusCheckingLauncher {
+        store: store_for_launcher.clone(),
+        observed: Mutex::new(Vec::new()),
+    });
+    let root = tmp.path().join("fork");
+    let factory: ProviderFactory = Arc::new(move |_workspace: &Path| {
+        Ok(Arc::new(TempWorkspaceProvider::new(root.clone())) as _)
+    });
+    let machinery = ProductionResumeMachinery::new(factory, launcher.clone())
+        .with_executor_factory(Arc::new(|_| None));
+    let resumer = RestSessionResumer::new(
+        store_for_launcher,
+        Arc::new(NoopController),
+        RestSessionInbox::new(),
+    )
+    .with_machinery(Arc::new(machinery));
+
+    let handle = resumer.resume(&session_id).await.expect("resume session");
+    let observed = launcher.observed.lock().unwrap().clone();
+    let final_status = store
+        .get_session(&session_id)
+        .await
+        .expect("read final session")
+        .expect("session")
+        .session
+        .status;
+    std::fs::write(
+        &log,
+        format!(
+            "session_id={session_id}\nlaunch_status={observed:?}\nfinal_status={final_status:?}\n"
+        ),
+    )
+    .expect("write test log");
+
+    assert_eq!(handle.session_id(), session_id);
+    assert_eq!(
+        observed,
+        vec![SessionStatus::Resuming],
+        "the durable owner must be live before runtime launch can start"
+    );
+    assert_eq!(final_status, SessionStatus::Running);
 }
 
 /// Resume produces a new `RunningAgent` adopted by the same `Session` id with no

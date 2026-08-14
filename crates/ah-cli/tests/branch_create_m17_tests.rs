@@ -22,6 +22,10 @@ use std::process::{Command, Output};
 
 use tempfile::TempDir;
 
+#[path = "common/failure_log.rs"]
+mod failure_log;
+use failure_log::FailureLog;
+
 fn ah() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ah"));
     // Isolate config discovery from the developer's real environment so a stray
@@ -505,6 +509,7 @@ fn branch_create_with_repo_hook(repo_path: &Path, home: &Path, consent_env: bool
         .arg(repo_path)
         .env("HOME", home)
         .env("AH_HOME", home)
+        .env("AH_DAEMON_DB_PATH", home.join("daemon.sqlite"))
         .current_dir(repo_path);
     if consent_env {
         cmd.env("AH_BRANCH_TRUST_REPO_HOOKS", "1");
@@ -517,6 +522,7 @@ fn branch_create_with_repo_hook(repo_path: &Path, home: &Path, consent_env: bool
 /// until re-consented.
 #[test]
 fn e2e_branch_hook_persisted_consent_and_reprompt_on_change() {
+    let mut log = FailureLog::new("branch-m17", "persisted-consent-and-reprompt");
     let repo = create_temp_git_repo();
     let repo_path = repo.path().to_path_buf();
     let home = TempDir::new().expect("home");
@@ -526,6 +532,7 @@ fn e2e_branch_hook_persisted_consent_and_reprompt_on_change() {
     // (1) First run consents via the env override; the hook runs AND the consent
     // is persisted for this exact command text.
     let first = branch_create_with_repo_hook(&repo_path, home.path(), true);
+    log.output("first-consented-create", &first);
     assert!(
         first.status.success(),
         "first (consented) run should succeed:\nstderr:{}",
@@ -541,6 +548,7 @@ fn e2e_branch_hook_persisted_consent_and_reprompt_on_change() {
     // (2) Second run WITHOUT the env override: the identical command is already
     // consented (persisted), so it runs without re-prompting even non-TTY.
     let second = branch_create_with_repo_hook(&repo_path, home.path(), false);
+    log.output("second-persisted-consent-create", &second);
     assert!(
         second.status.success(),
         "a previously-consented identical hook must run without re-prompting:\nstderr:{}",
@@ -557,6 +565,7 @@ fn e2e_branch_hook_persisted_consent_and_reprompt_on_change() {
     // consent no longer matches → fail closed on a non-TTY (re-prompt required).
     write_repo_post_create(&repo_path, &touch_hook("v2_marker.txt"));
     let third = branch_create_with_repo_hook(&repo_path, home.path(), false);
+    log.output("changed-hook-denied", &third);
     assert!(
         !third.status.success(),
         "a CHANGED hook command must re-prompt and fail closed non-TTY"
@@ -624,6 +633,7 @@ fn e2e_branch_hook_third_party_grant_refused() {
 /// after), alongside the other security-critical keys.
 #[test]
 fn e2e_config_explain_security_reports_branch_hooks() {
+    let mut log = FailureLog::new("branch-m17", "config-explain-security-branch-hooks");
     let repo = create_temp_git_repo();
     let repo_path = repo.path().to_path_buf();
     let home = TempDir::new().expect("home");
@@ -636,6 +646,7 @@ fn e2e_config_explain_security_reports_branch_hooks() {
             .args(["config", "--explain-security"])
             .env("HOME", home)
             .env("AH_HOME", home)
+            .env("AH_DAEMON_DB_PATH", home.join("daemon.sqlite"))
             .current_dir(&repo_path)
             .output()
             .expect("run config --explain-security")
@@ -643,6 +654,7 @@ fn e2e_config_explain_security_reports_branch_hooks() {
 
     // Before consent: the branch hook shows repo scope + NOT GRANTED.
     let before = explain(home.path());
+    log.output("explain-before-consent", &before);
     assert!(
         before.status.success(),
         "explain-security should succeed:\nstderr:{}",
@@ -669,6 +681,7 @@ fn e2e_config_explain_security_reports_branch_hooks() {
 
     // Grant consent by creating the branch once with the env override (persists).
     let created = branch_create_with_repo_hook(&repo_path, home.path(), true);
+    log.output("consented-create", &created);
     assert!(
         created.status.success(),
         "consented create should succeed:\nstderr:{}",
@@ -678,6 +691,7 @@ fn e2e_config_explain_security_reports_branch_hooks() {
 
     // After consent: the same hook shows GRANTED.
     let after = explain(home.path());
+    log.output("explain-after-consent", &after);
     let after_out = String::from_utf8_lossy(&after.stdout);
     assert!(
         after_out.contains("branch.post-create") && after_out.contains("GRANTED"),

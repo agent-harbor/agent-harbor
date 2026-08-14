@@ -20,6 +20,15 @@ pub use error::Error;
 // Re-export domain types for convenience
 pub use ah_domain_types::{SnapshotProviderKind, WorkingCopyMode};
 
+/// Provider-owned metadata key carrying exact retained-snapshot cleanup
+/// authority.
+///
+/// This key is currently part of the retained Git snapshot compatibility
+/// contract. Other providers must implement [`FsSnapshotProvider::delete_snapshot`]
+/// or override [`FsSnapshotProvider::delete_retained_snapshot`] rather than
+/// interpreting an arbitrary metadata value as workspace cleanup authority.
+pub const SNAPSHOT_CLEANUP_TOKEN_META_KEY: &str = "cleanup_token";
+
 /// Capabilities detected for a provider on a given repository path.
 #[derive(Clone, Debug)]
 pub struct ProviderCapabilities {
@@ -92,6 +101,14 @@ pub enum SnapshotFileScope {
 pub struct SnapshotOptions {
     /// Files that must be represented in the resulting snapshot.
     pub file_scope: SnapshotFileScope,
+    /// Keep provider-owned cleanup authority for a long-lived snapshot.
+    ///
+    /// Providers may materialize additional durable ownership state when this
+    /// is set. The returned [`SnapshotRef::meta`] must then carry the opaque
+    /// cleanup token needed by the owning higher layer, which must persist it
+    /// and eventually reclaim the snapshot. Ordinary session snapshots should
+    /// leave this disabled and use their existing provider lifecycle.
+    pub retain_for_explicit_cleanup: bool,
 }
 
 impl SnapshotOptions {
@@ -99,7 +116,14 @@ impl SnapshotOptions {
     pub const fn all_files() -> Self {
         Self {
             file_scope: SnapshotFileScope::All,
+            retain_for_explicit_cleanup: false,
         }
+    }
+
+    /// Require durable, explicit cleanup authority for the snapshot.
+    pub const fn retained(mut self) -> Self {
+        self.retain_for_explicit_cleanup = true;
+        self
     }
 }
 
@@ -505,6 +529,41 @@ pub trait FsSnapshotProvider: Send + Sync {
         )))
     }
 
+    /// Reclaim a retained snapshot through its provider-defined ownership
+    /// contract.
+    ///
+    /// Retained Git snapshots transfer exact ref-deletion authority through
+    /// [`SnapshotRef::meta`] for persisted compatibility. Other providers
+    /// delete the snapshot directly. A provider that introduces a different
+    /// retained-resource contract must override this method instead of
+    /// reusing the generic workspace cleanup path.
+    fn delete_retained_snapshot(&self, snap: &SnapshotRef) -> Result<()> {
+        let provider_kind = self.kind();
+        if snap.provider != provider_kind {
+            return Err(Error::snapshot_cleanup(format!(
+                "snapshot provider {:?} does not match deletion provider {:?}",
+                snap.provider, provider_kind
+            )));
+        }
+
+        match snap.meta.get(SNAPSHOT_CLEANUP_TOKEN_META_KEY) {
+            Some(token)
+                if provider_kind == SnapshotProviderKind::Git
+                    && token.starts_with("git:snapshot:") =>
+            {
+                self.cleanup(token)
+            }
+            Some(token) if token.trim().is_empty() => Err(Error::snapshot_cleanup(
+                "retained snapshot cleanup token is empty",
+            )),
+            Some(_) => Err(Error::snapshot_cleanup(format!(
+                "retained snapshot cleanup-token metadata is not valid for {:?}",
+                provider_kind
+            ))),
+            None => self.delete_snapshot(snap),
+        }
+    }
+
     /// Cleanup/destroy any resources created by this provider (workspaces, mounts).
     fn cleanup(&self, token: &str) -> Result<()>;
 
@@ -518,5 +577,210 @@ pub trait FsSnapshotProvider: Send + Sync {
     fn release_cleanup_ownership(&self, token: &str) -> Result<()> {
         let _ = token;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod retained_snapshot_deletion_tests {
+    use super::*;
+    use std::io::Write as _;
+    use std::sync::{Arc, Mutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TestLog {
+        path: PathBuf,
+        file: std::fs::File,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/test-logs/ah-fs-snapshots-traits-retained-delete");
+            std::fs::create_dir_all(&directory).expect("create retained-delete log directory");
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock before Unix epoch")
+                .as_nanos();
+            let path = directory.join(format!("{name}-{}-{nanos}.log", std::process::id()));
+            let file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+                .expect("create unique retained-delete test log");
+            let mut log = Self { path, file };
+            log.record(format!("test={name}"));
+            log
+        }
+
+        fn record(&mut self, message: impl AsRef<str>) {
+            writeln!(self.file, "{}", message.as_ref()).expect("write retained-delete test log");
+            self.file.flush().expect("flush retained-delete test log");
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.path.display()
+                );
+            }
+        }
+    }
+
+    struct RecordingProvider {
+        kind: SnapshotProviderKind,
+        deleted: Arc<Mutex<Vec<String>>>,
+        cleaned: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl RecordingProvider {
+        fn new(kind: SnapshotProviderKind) -> Self {
+            Self {
+                kind,
+                deleted: Arc::new(Mutex::new(Vec::new())),
+                cleaned: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn calls(&self) -> (Vec<String>, Vec<String>) {
+            (
+                self.deleted.lock().expect("deleted calls lock").clone(),
+                self.cleaned.lock().expect("cleanup calls lock").clone(),
+            )
+        }
+    }
+
+    impl FsSnapshotProvider for RecordingProvider {
+        fn kind(&self) -> SnapshotProviderKind {
+            self.kind.clone()
+        }
+
+        fn detect_capabilities(&self, _repo: &Path) -> ProviderCapabilities {
+            ProviderCapabilities {
+                kind: self.kind(),
+                score: 0,
+                supports_cow_overlay: false,
+                notes: Vec::new(),
+                metadata: HashMap::new(),
+            }
+        }
+
+        fn prepare_writable_workspace(
+            &self,
+            _repo: &Path,
+            _mode: WorkingCopyMode,
+        ) -> Result<PreparedWorkspace> {
+            Err(Error::provider("unused test operation"))
+        }
+
+        fn snapshot_now(
+            &self,
+            _ws: &PreparedWorkspace,
+            _label: Option<&str>,
+        ) -> Result<SnapshotRef> {
+            Err(Error::provider("unused test operation"))
+        }
+
+        fn mount_readonly(&self, _snap: &SnapshotRef) -> Result<PathBuf> {
+            Err(Error::provider("unused test operation"))
+        }
+
+        fn branch_from_snapshot(
+            &self,
+            _snap: &SnapshotRef,
+            _mode: WorkingCopyMode,
+        ) -> Result<PreparedWorkspace> {
+            Err(Error::provider("unused test operation"))
+        }
+
+        fn list_snapshots(&self, _directory: &Path) -> Result<Vec<SnapshotInfo>> {
+            Err(Error::provider("unused test operation"))
+        }
+
+        fn delete_snapshot(&self, snap: &SnapshotRef) -> Result<()> {
+            self.deleted.lock().expect("deleted calls lock").push(snap.id.clone());
+            Ok(())
+        }
+
+        fn cleanup(&self, token: &str) -> Result<()> {
+            self.cleaned.lock().expect("cleanup calls lock").push(token.to_string());
+            Ok(())
+        }
+    }
+
+    fn snapshot(provider: SnapshotProviderKind, cleanup_token: Option<&str>) -> SnapshotRef {
+        let mut meta = HashMap::new();
+        if let Some(token) = cleanup_token {
+            meta.insert(
+                SNAPSHOT_CLEANUP_TOKEN_META_KEY.to_string(),
+                token.to_string(),
+            );
+        }
+        SnapshotRef {
+            id: "snapshot-id".to_string(),
+            label: None,
+            provider,
+            meta,
+        }
+    }
+
+    #[test]
+    fn retained_snapshot_delete_dispatches_exact_git_authority_or_snapshot_id() {
+        let mut log = TestLog::new("dispatch-exact-git-authority-or-snapshot-id");
+        let git = RecordingProvider::new(SnapshotProviderKind::Git);
+        let git_token = "git:snapshot:shadow:ref:0123456789abcdef";
+        git.delete_retained_snapshot(&snapshot(SnapshotProviderKind::Git, Some(git_token)))
+            .expect("exact retained Git authority must use provider cleanup");
+        let git_calls = git.calls();
+        log.record(format!("git_calls={git_calls:?}"));
+        assert_eq!(git_calls, (Vec::new(), vec![git_token.to_string()]));
+
+        for kind in [
+            SnapshotProviderKind::AgentFs,
+            SnapshotProviderKind::Btrfs,
+            SnapshotProviderKind::Zfs,
+        ] {
+            let provider = RecordingProvider::new(kind.clone());
+            provider
+                .delete_retained_snapshot(&snapshot(kind.clone(), None))
+                .expect("provider must use the snapshot deletion contract");
+            let calls = provider.calls();
+            log.record(format!("provider={kind:?} calls={calls:?}"));
+            assert_eq!(calls, (vec!["snapshot-id".to_string()], Vec::new()));
+        }
+    }
+
+    #[test]
+    fn retained_snapshot_delete_rejects_wrong_or_ambiguous_authority() {
+        let mut log = TestLog::new("reject-wrong-or-ambiguous-authority");
+        let provider = RecordingProvider::new(SnapshotProviderKind::AgentFs);
+        let ambiguous = snapshot(SnapshotProviderKind::AgentFs, Some("0000000000000001"));
+        let error = provider
+            .delete_retained_snapshot(&ambiguous)
+            .expect_err("workspace authority must not be interpreted as snapshot deletion");
+        log.record(format!("ambiguous_error={error}"));
+        assert!(error.to_string().contains("not valid for AgentFs"));
+        assert_eq!(provider.calls(), (Vec::new(), Vec::new()));
+
+        let wrong_provider = snapshot(SnapshotProviderKind::Btrfs, None);
+        let error = provider
+            .delete_retained_snapshot(&wrong_provider)
+            .expect_err("snapshot provider mismatch must fail before deletion");
+        log.record(format!("provider_error={error}"));
+        assert!(error.to_string().contains("does not match deletion provider"));
+        assert_eq!(provider.calls(), (Vec::new(), Vec::new()));
+
+        let git = RecordingProvider::new(SnapshotProviderKind::Git);
+        for token in ["", "   ", "git:worktree:session:main"] {
+            let error = git
+                .delete_retained_snapshot(&snapshot(SnapshotProviderKind::Git, Some(token)))
+                .expect_err("non-snapshot Git authority must fail closed");
+            log.record(format!("git_token={token:?} error={error}"));
+        }
+        assert_eq!(git.calls(), (Vec::new(), Vec::new()));
     }
 }

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Complete M19 before claiming crash-tight ZFS lifecycle: route the normal non-AgentFS `ah branch create` / `WorkspacePrepareArgs` allocation paths through a matching M1 ResourceIntent before ZFS allocation, wire confirmed cleanup to terminal intent state, and renew owner heartbeat plus substrate lease for every healthy unbounded session while making a crashed owner reclaimable within a bounded interval. Then complete M20 with a genuine SIGKILL after a production real-ZFS allocation boundary, fresh-process reconciliation, and zero-residue before/after inventory. The four root-only ZFS/Btrfs tests that self-reported success after graceful skips are not acceptance evidence.
-  :last_updated: 2026-07-24
+  :next_steps: Finish independent M19 acceptance: rerun the exact and focused regressions, remaining touched-package suites, lint, formatting, prek, and the full root plus platform suite; record only observed final counts. M20 remains planned and unclaimed.
+  :last_updated: 2026-08-13
   :current_milestone: M19
-  :executive_summary: M18 completed the ZFS substrate safety layer: allocation atomically stamps five validated ZFS-only properties, exact probes plus automatic reconciliation and manual GC fail closed, legacy unowned daemon mutations are rejected, and the daemon destroys each validated object exactly and non-recursively while pair cleanup is child-before-parent. Generic independently selectable cleanup and age-only GC exclude ZFS. The end-to-end lifecycle is not complete: non-AgentFS production branch allocation and ordinary cleanup still lack durable intent authorization, ZFS owner heartbeat/lease renewal is not wired, and no genuine killed-process/live-ZFS zero-residue acceptance test exists.
+  :executive_summary: M19 implementation and production-call-path review are complete, including fail-closed raw ZFS boundaries, durable exact identity, confirmed cleanup, and lifetime-bound owner/lease renewal. Independent focused and five touched-package suites pass, but M19 remains in progress until the remaining touched packages and all broad quality/full-suite gates pass. M20 remains unproven and no historical live-ZFS evidence has been modified.
   :END:
 
 * Introduction
@@ -553,7 +553,7 @@
       pass).
     - *ZFS substrate recovery hardening (2026-07-15).* The ZFS provider is
       always registered for inventory-only recovery; ~AH_ZFS_BASE_DATASET~
-      remains allocation configuration. ZFS allocation stamps all five ZFS-only locally
+      limits recovery inventory to that dataset tree. ZFS allocation stamps all five ZFS-only locally
       validated properties atomically, and automatic inventory/deletion rejects
       missing, inherited, malformed, unknown, or mixed identity. A ZFS resource
       can be reaped automatically only through a matching durable intent whose
@@ -746,7 +746,7 @@
     - *Daemon-lifecycle wiring (also completes M3's scheduler).*
       ~spawn_local_reconciler(pool, config, interval)~ builds the local providers
       (~local_resource_providers~ — FSKit on macOS, FUSE on Unix, ZFS always
-      for property-tagged recovery with ~AH_ZFS_BASE_DATASET~ enabling allocation,
+      for property-tagged recovery with ~AH_ZFS_BASE_DATASET~ limiting inventory,
       devcontainer when
       ~AH_ENABLE_DEVCONTAINER_RECLAIM~ is set), runs the startup re-establishment
       pass, then the startup reconcile pass (both awaited), and finally spawns the
@@ -2664,7 +2664,7 @@
 
 ** M19: Production ZFS write-ahead, cleanup, and owner renewal
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M18
    :complexity: large
    :END:
@@ -2678,62 +2678,86 @@
     in bounded time.
 
 *** Deliverables
-    - [ ] Change ~BranchCreateArgs::run_local~ in
+    - [x] Change ~BranchCreateArgs::run_local~ in
       ~crates/ah-cli/src/rest_branch_cmd.rs~ so the non-AgentFS branch no longer
       calls ~WorkspacePrepareArgs::prepare~ directly. Commit the branch root and
       ZFS ~ResourceIntent~ before any ~prepare_writable_workspace~ or
       ~branch_from_snapshot~ allocation, and pass the exact branch/token identity
       through to the allocating ZFS commands.
-    - [ ] Cover every production caller that reaches the shared prepare core,
+    - [x] Cover every production caller that reaches the shared prepare core,
       including ~ah branch create~ spawned from ~agent/start.rs~,
       ~ah-core/src/local_task_manager.rs~, and ~review.rs~, plus restored-starting-
       point and ordinary CoW/isolated paths. A hard crash after either allocation
       command must leave both a matching durable intent and discoverable
       substrate identity.
-    - [ ] Wire normal cleanup (~WorkspaceCleanupArgs::run~ and the real
+    - [x] Wire normal cleanup (~WorkspaceCleanupArgs::run~ and the real
       branch/session teardown callers) through ~mark_terminating~, exact ZFS
       cleanup, confirming inventory/list-back, and
       ~mark_terminated(confirm_gone=true)~. Preserve retryable non-terminal state
       on partial failure.
-    - [ ] Wire production owner heartbeat and ZFS lease renewal to the actual
+    - [x] Wire production owner heartbeat and ZFS lease renewal to the actual
       branch/session lifetime. A healthy session may run longer than every fixed
       TTL without becoming reap-eligible; loss of the owner heartbeat must make
       a crashed session reclaimable within an explicitly bounded salvage/lease
       interval. Renewal and teardown must be race-safe.
-    - [ ] Add automated regressions for crash boundaries, allocation replay,
+    - [x] Add automated regressions for crash boundaries, allocation replay,
       cleanup retry/confirmation, heartbeat beyond nominal TTL, stopped
       heartbeat, and renewal-versus-delete races.
 
 *** Verification
     - test_name: production_zfs_intent_precedes_substrate_allocation
       description: Every production non-AgentFS ZFS path persists a matching durable intent before the first snapshot or clone command
-      status: pending
+      status: passing
       file: crates/ah-cli/src/rest_branch_cmd.rs
     - test_name: production_zfs_cleanup_confirms_absence_before_terminal
       description: Normal teardown remains retryable after partial failure and reaches terminal state only after exact absence confirmation
-      status: pending
+      status: passing
       file: crates/ah-cli/src/agent/workspace.rs
     - test_name: zfs_lease_renewal_preserves_live_owner_and_reclaims_stopped_owner
       description: Renewal protects a healthy session beyond the nominal TTL while stopped renewal permits bounded crash reclamation
-      status: pending
-      file: crates/ah-cli/src/daemon/runtime.rs
+      status: passing
+      file: crates/ah-fs-snapshots/src/reconciler.rs
 
-*** Critical Gap
-    Today ~run_local~ calls ~provision_agentfs_branch_with_obligation~ only when
-    ~create_uses_agentfs~ is true. Its non-AgentFS branch invokes
-    ~WorkspacePrepareArgs::prepare~ directly, which calls the raw
-    ~FsSnapshotProvider~. ~ZfsProvider::resource_identity~ stamps a generated
-    fixed-expiry identity, but that identity can have no matching M1 intent after
-    a hard crash. No production loop renews the owning ~resource_branches~ row or
-    the ZFS lease for this workspace. M18 therefore makes such a closure safe to
-    inventory and hold, not automatically reclaimable.
-    Ordinary ~WorkspaceCleanupArgs::run~ still authorizes raw
-    ~FsSnapshotProvider::cleanup~ from its cleanup token rather than a matching
-    durable intent transition. M18 makes each owned daemon deletion exact and
-    non-recursive and stops pair cleanup before the origin on clone failure, but
-    it does not supply the missing durable cleanup authorization or confirmed
-    terminal transition. M19 remains pending until both allocation and cleanup
-    are bound to durable intent state.
+*** Implementation Details
+    ~ZfsWorkspaceAllocationPlan~ computes the stable branch, intent, token, and
+    exact snapshot/clone identities before mutation. ~ah branch create~, agent
+    startup, the local task manager/review path, sandbox creation, task planning,
+    restored starting points, ordinary CoW workspaces, and REST session resume
+    all use the durable allocation path. The raw shared prepare API rejects ZFS
+    allocation without a ledger, and the reconciler's ZFS resource provider is
+    recovery-only even when ~AH_ZFS_BASE_DATASET~ scopes its inventory,
+    preventing an untracked production fallback.
+
+    The daemon stamps the planned identity atomically on each ZFS allocation and
+    validates exact identity and origin on replay. Cleanup takes the matching
+    intent through Terminating, performs exact non-recursive child-before-parent
+    teardown, probes/list-backs the target, and records Terminated only after
+    confirmed absence. Permission or observation failures remain retryable.
+
+    Session wrappers heartbeat the owning process for its full lifetime. The
+    reconciler renews the ZFS substrate lease only while that durable owner is
+    fresh. Renewal checks exact active branch/intent authority before and after
+    the provider operation without holding a database transaction across the
+    provider await. A concurrent termination may proceed; the post-operation
+    fence then reports lost authority, and exact immutable branch/token identity
+    prevents the late operation from touching a replacement resource. Stopped
+    owners become eligible after the bounded heartbeat salvage interval and
+    substrate lease expiry.
+
+*** Verification Evidence
+    Independent acceptance is in progress. Observed results as of 2026-08-13:
+    each of the three exact named tests passed individually; an additional
+    focused M19 filter selected and passed 78 concrete tests; and the
+    ~ah-local-db~ (341), ~ah-fs-snapshots-daemon~ (165),
+    ~ah-fs-snapshots~ (200), ~ah-cli~ (2932), and ~ah-rest-server~ (1671)
+    package suites passed. The REST package reported 9 and the CLI package 16
+    predeclared nextest exclusions; these are not M19 evidence. The remaining
+    touched-package, lint, formatting, prek, and full root plus platform gates
+    are still pending, so M19 remains in progress. Final evidence will record
+    actual ignored/runtime prerequisite records separately from nextest's
+    profile/name-filter exclusions. M19 does not claim the M20 genuine live-ZFS
+    SIGKILL, fresh-process recovery, or physical zero-residue inventory
+    acceptance.
 
 ** M20: Genuine killed-process live-ZFS acceptance and zero residue
    :PROPERTIES:

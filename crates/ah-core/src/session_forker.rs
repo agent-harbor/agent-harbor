@@ -65,14 +65,33 @@
 use crate::AgentType;
 use crate::observed_events::ObservedEventTimeline;
 use crate::session_writer::{AgentSessionWriter, SessionFileContent};
-use ah_fs_snapshots_traits::{FsSnapshotProvider, PreparedWorkspace, SnapshotRef, WorkingCopyMode};
+use ah_fs_snapshots_traits::{
+    FsSnapshotProvider, PreparedWorkspace, SnapshotProviderKind, SnapshotRef, WorkingCopyMode,
+};
 use chrono::{DateTime, Utc};
 use serde_json::json;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use uuid::Uuid;
+
+/// Async override for production substrates whose branch allocation must first
+/// commit durable ownership state. Providers without a write-ahead requirement
+/// continue through the forker's direct provider call.
+pub type SessionWorkspaceBrancher = Arc<
+    dyn Fn(
+            SnapshotRef,
+            WorkingCopyMode,
+        ) -> Pin<
+            Box<
+                dyn std::future::Future<Output = ah_fs_snapshots_traits::Result<PreparedWorkspace>>
+                    + Send,
+            >,
+        > + Send
+        + Sync,
+>;
 
 const GROK_HOME_DIR: &str = ".grok";
 const GROK_SESSIONS_DIR: &str = "sessions";
@@ -611,6 +630,9 @@ pub struct SessionForker {
     /// Snapshot provider for filesystem operations.
     snapshot_provider: Arc<dyn FsSnapshotProvider>,
 
+    /// Optional durable allocator used by production write-ahead substrates.
+    workspace_brancher: Option<SessionWorkspaceBrancher>,
+
     /// Session writers for each agent type.
     /// Writers are registered via `register_writer` and looked up by agent type during forking.
     session_writers: HashMap<AgentType, Arc<dyn AgentSessionWriter>>,
@@ -635,8 +657,15 @@ impl SessionForker {
     pub fn new(snapshot_provider: Arc<dyn FsSnapshotProvider>) -> Self {
         Self {
             snapshot_provider,
+            workspace_brancher: None,
             session_writers: HashMap::new(),
         }
+    }
+
+    /// Override workspace restoration with a durable async allocator.
+    pub fn with_workspace_brancher(mut self, brancher: SessionWorkspaceBrancher) -> Self {
+        self.workspace_brancher = Some(brancher);
+        self
     }
 
     /// Register a session writer for an agent type.
@@ -753,9 +782,18 @@ impl SessionForker {
         self.validate_fork_request(event_timeline, up_to_event_index, &agent_type)?;
 
         // 1. Branch from snapshot to create writable workspace
-        let workspace = self
-            .snapshot_provider
-            .branch_from_snapshot(snapshot_ref, WorkingCopyMode::CowOverlay)?;
+        let workspace = match &self.workspace_brancher {
+            Some(brancher) => brancher(snapshot_ref.clone(), WorkingCopyMode::CowOverlay).await?,
+            None if self.snapshot_provider.kind() == SnapshotProviderKind::Zfs => {
+                return Err(ah_fs_snapshots_traits::Error::provider(
+                    "ZFS session forks require a durable workspace brancher",
+                )
+                .into());
+            }
+            None => self
+                .snapshot_provider
+                .branch_from_snapshot(snapshot_ref, WorkingCopyMode::CowOverlay)?,
+        };
 
         // 2. Get session writer for this agent type
         let writer = self
@@ -1183,6 +1221,8 @@ mod tests {
         workspace_to_return: PreparedWorkspace,
         /// Whether to return an error.
         should_error: bool,
+        /// Provider kind exposed to production routing guards.
+        kind: SnapshotProviderKind,
     }
 
     impl MockSnapshotProvider {
@@ -1191,7 +1231,13 @@ mod tests {
                 branch_calls: Mutex::new(Vec::new()),
                 workspace_to_return: workspace,
                 should_error: false,
+                kind: SnapshotProviderKind::AgentFs,
             }
+        }
+
+        fn with_kind(mut self, kind: SnapshotProviderKind) -> Self {
+            self.kind = kind;
+            self
         }
 
         #[allow(dead_code)]
@@ -1207,12 +1253,12 @@ mod tests {
 
     impl FsSnapshotProvider for MockSnapshotProvider {
         fn kind(&self) -> SnapshotProviderKind {
-            SnapshotProviderKind::AgentFs
+            self.kind.clone()
         }
 
         fn detect_capabilities(&self, _repo: &Path) -> ProviderCapabilities {
             ProviderCapabilities {
-                kind: SnapshotProviderKind::AgentFs,
+                kind: self.kind.clone(),
                 score: 100,
                 supports_cow_overlay: true,
                 notes: vec!["Mock provider".to_string()],
@@ -1236,7 +1282,7 @@ mod tests {
             Ok(SnapshotRef {
                 id: "mock-snapshot-id".to_string(),
                 label: label.map(String::from),
-                provider: SnapshotProviderKind::AgentFs,
+                provider: self.kind.clone(),
                 meta: std::collections::HashMap::new(),
             })
         }
@@ -1503,6 +1549,107 @@ mod tests {
         assert_eq!(
             forked.workspace.exec_path, workspace.exec_path,
             "Should return the workspace"
+        );
+    }
+
+    #[tokio::test]
+    async fn zfs_session_fork_without_durable_brancher_fails_closed() {
+        let mut log = TestLog::new("zfs_session_fork_without_durable_brancher_fails_closed");
+        let provider = Arc::new(
+            MockSnapshotProvider::new(create_test_workspace()).with_kind(SnapshotProviderKind::Zfs),
+        );
+        let mut forker = SessionForker::new(provider.clone());
+        forker.register_writer(
+            AgentType::MockAgent,
+            Arc::new(MockSessionWriter::new(AgentType::MockAgent)),
+        );
+
+        let error = forker
+            .fork_session(
+                &create_test_snapshot(),
+                &create_test_timeline(),
+                2,
+                "This must not allocate without durable ownership.",
+                AgentType::MockAgent,
+            )
+            .await
+            .expect_err("raw ZFS session fork must be rejected");
+        writeln!(
+            log.file,
+            "error={error:#} raw_calls={:?}",
+            provider.get_branch_calls()
+        )
+        .expect("write session forker test log");
+
+        assert!(
+            error.to_string().contains("require a durable workspace brancher"),
+            "unexpected error: {error}; log={}",
+            log.path.display()
+        );
+        assert!(
+            provider.get_branch_calls().is_empty(),
+            "fail-closed guard must precede raw substrate allocation; log={}",
+            log.path.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_workspace_brancher_bypasses_raw_provider_allocation() {
+        let mut log = TestLog::new("durable_workspace_brancher_bypasses_raw_provider_allocation");
+        let workspace = create_test_workspace();
+        let provider = Arc::new(MockSnapshotProvider::new(workspace.clone()));
+        let durable_calls = Arc::new(Mutex::new(Vec::new()));
+        let durable_calls_out = Arc::clone(&durable_calls);
+        let durable_workspace = workspace.clone();
+        let brancher: SessionWorkspaceBrancher = Arc::new(move |snapshot, mode| {
+            let durable_calls = Arc::clone(&durable_calls_out);
+            let workspace = durable_workspace.clone();
+            Box::pin(async move {
+                durable_calls.lock().unwrap().push((snapshot.id, mode));
+                Ok(workspace)
+            })
+        });
+        let mut forker = SessionForker::new(provider.clone()).with_workspace_brancher(brancher);
+        forker.register_writer(
+            AgentType::MockAgent,
+            Arc::new(MockSessionWriter::new(AgentType::MockAgent)),
+        );
+
+        let forked = forker
+            .fork_session(
+                &create_test_snapshot(),
+                &create_test_timeline(),
+                2,
+                "Continue through durable allocation.",
+                AgentType::MockAgent,
+            )
+            .await
+            .expect("durable workspace brancher must complete the fork");
+        let calls = durable_calls.lock().unwrap().clone();
+        writeln!(
+            log.file,
+            "durable_calls={calls:?} raw_calls={:?} workspace={}",
+            provider.get_branch_calls(),
+            forked.workspace.exec_path.display()
+        )
+        .expect("write session forker test log");
+
+        assert_eq!(
+            calls,
+            vec![("test-snapshot-123".to_string(), WorkingCopyMode::CowOverlay)],
+            "durable allocator must receive the exact snapshot and mode; log={}",
+            log.path.display()
+        );
+        assert!(
+            provider.get_branch_calls().is_empty(),
+            "raw provider allocation must be bypassed when durable allocation is installed; log={}",
+            log.path.display()
+        );
+        assert_eq!(
+            forked.workspace.exec_path,
+            workspace.exec_path,
+            "fork must use the durable allocator's workspace; log={}",
+            log.path.display()
         );
     }
 

@@ -393,6 +393,32 @@ impl DaemonClient {
         self.zfs_delete_response(response)
     }
 
+    /// Delete a production workspace target only when its full stable intent
+    /// identity still matches.
+    pub fn delete_zfs_exact(
+        &self,
+        target: &str,
+        policy: crate::types::ZfsExactResourcePolicy,
+    ) -> Result<(), DaemonError> {
+        let response = self.send_request(Request::delete_zfs_exact(target.to_string(), policy))?;
+        self.zfs_delete_response(response)
+    }
+
+    /// Require an exact production target to be authoritatively absent. The
+    /// daemon performs this probe under the same mutation fence as renewal and
+    /// deletion; a present target or a control-plane error is an error.
+    pub fn confirm_zfs_absent_exact(
+        &self,
+        target: &str,
+        policy: crate::types::ZfsExactResourcePolicy,
+    ) -> Result<(), DaemonError> {
+        let response = self.send_request(Request::confirm_zfs_absent_exact(
+            target.to_string(),
+            policy,
+        ))?;
+        self.zfs_delete_response(response)
+    }
+
     fn zfs_delete_response(&self, response: Response) -> Result<(), DaemonError> {
         match response {
             Response::Success(_) => Ok(()),
@@ -420,6 +446,44 @@ impl DaemonClient {
             )),
             _ => Err(DaemonError::ProtocolError(
                 "Unexpected response to owned ZFS unmount".to_string(),
+            )),
+        }
+    }
+
+    /// Unmount a production workspace target under exact stable identity.
+    pub fn unmount_zfs_exact(
+        &self,
+        target: &str,
+        policy: crate::types::ZfsExactResourcePolicy,
+    ) -> Result<(), DaemonError> {
+        let response = self.send_request(Request::unmount_zfs_exact(target.to_string(), policy))?;
+        match response {
+            Response::Success(_) => Ok(()),
+            Response::Error(msg) => Err(DaemonError::DaemonError(
+                String::from_utf8_lossy(&msg).to_string(),
+            )),
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to exact ZFS unmount".to_string(),
+            )),
+        }
+    }
+
+    /// Renew an exact ephemeral clone or snapshot/clone closure. Stable
+    /// identity validation and serialization with teardown happen in the
+    /// privileged daemon.
+    pub fn renew_zfs_lease(
+        &self,
+        targets: Vec<String>,
+        identity: crate::types::ZfsResourceIdentity,
+    ) -> Result<(), DaemonError> {
+        let response = self.send_request(Request::renew_zfs_lease(targets, identity))?;
+        match response {
+            Response::Success(_) => Ok(()),
+            Response::Error(msg) => Err(DaemonError::DaemonError(
+                String::from_utf8_lossy(&msg).to_string(),
+            )),
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to ZFS lease renewal".to_string(),
             )),
         }
     }
@@ -887,6 +951,36 @@ pub enum DaemonError {
 mod tests {
     use super::*;
 
+    struct FailureLog(std::path::PathBuf);
+
+    impl Drop for FailureLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write as _;
+
+                let size = std::fs::metadata(&self.0).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.0.display()
+                );
+            }
+        }
+    }
+
+    fn client_test_log(name: &str) -> std::path::PathBuf {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-logs/daemon-client");
+        std::fs::create_dir_all(&dir).expect("create daemon client log directory");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time after epoch")
+            .as_nanos();
+        let path = dir.join(format!("{name}-{}-{}.log", std::process::id(), nanos));
+        std::fs::write(&path, format!("test={name}\n")).expect("create daemon client log");
+        path
+    }
+
     /// Verifies that DaemonClient uses default and overridden socket paths correctly.
     #[test]
     fn test_client_creation() {
@@ -953,5 +1047,88 @@ mod tests {
 
         let recover_req = Request::recover_agentfs_wedge();
         assert!(matches!(recover_req, Request::RecoverAgentfsWedge(_)));
+    }
+
+    #[test]
+    fn exact_zfs_client_methods_send_complete_wire_requests() {
+        use crate::types::{
+            ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, ZfsExactResourcePolicy, ZfsResourceIdentity,
+        };
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixListener;
+
+        let log = client_test_log("exact-zfs-client-methods-send-complete-wire-requests");
+        let _failure_log = FailureLog(log.clone());
+        let temp = tempfile::tempdir().expect("create client socket tempdir");
+        let socket = temp.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).expect("bind fake daemon socket");
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().expect("accept client request");
+                let mut length = [0_u8; 4];
+                stream.read_exact(&mut length).expect("read request length");
+                let mut bytes = vec![0_u8; u32::from_be_bytes(length) as usize];
+                stream.read_exact(&mut bytes).expect("read request body");
+                requests.push(Request::from_ssz_bytes(&bytes).expect("decode client request"));
+
+                let response = Response::success().as_ssz_bytes();
+                stream
+                    .write_all(&(response.len() as u32).to_be_bytes())
+                    .expect("write response length");
+                stream.write_all(&response).expect("write response body");
+            }
+            requests
+        });
+
+        let identity = ZfsResourceIdentity {
+            owner: b"deployment-a".to_vec(),
+            branch: b"branch-a".to_vec(),
+            lease_id: b"zfs-workspace:branch-a".to_vec(),
+            lease_expires_epoch: 4_000_000_000,
+            lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+        };
+        let policy = ZfsExactResourcePolicy {
+            owner: identity.owner.clone(),
+            branch: identity.branch.clone(),
+            lease_id: identity.lease_id.clone(),
+            lifecycle: identity.lifecycle.clone(),
+        };
+        let targets = vec![
+            "pool/work-ah_branch_branch-a".to_string(),
+            "pool/work@ah_snapshot_branch-a".to_string(),
+        ];
+        let client = DaemonClient::with_socket_path(&socket)
+            .with_io_timeout(std::time::Duration::from_secs(2));
+        client
+            .renew_zfs_lease(targets.clone(), identity.clone())
+            .expect("renew client call");
+        client
+            .unmount_zfs_exact(&targets[0], policy.clone())
+            .expect("unmount client call");
+        client
+            .delete_zfs_exact(&targets[0], policy.clone())
+            .expect("delete client call");
+        client
+            .confirm_zfs_absent_exact(&targets[0], policy.clone())
+            .expect("confirm-absent client call");
+
+        let requests = server.join().expect("join fake daemon");
+        writeln!(
+            std::fs::OpenOptions::new().append(true).open(&log).expect("open client log"),
+            "requests={requests:?}"
+        )
+        .expect("append client log");
+        assert_eq!(
+            requests,
+            vec![
+                Request::renew_zfs_lease(targets.clone(), identity),
+                Request::unmount_zfs_exact(targets[0].clone(), policy.clone()),
+                Request::delete_zfs_exact(targets[0].clone(), policy.clone()),
+                Request::confirm_zfs_absent_exact(targets[0].clone(), policy),
+            ],
+            "public client methods changed the exact wire contract; log={}",
+            log.display()
+        );
     }
 }

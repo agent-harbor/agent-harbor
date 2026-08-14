@@ -551,14 +551,42 @@ impl FsSnapshotProvider for InMemoryAgentFsProvider {
         Ok(snapshots)
     }
 
+    fn delete_snapshot(&self, snap: &SnapshotRef) -> ah_fs_snapshots_traits::Result<()> {
+        if snap.provider != SnapshotProviderKind::AgentFs {
+            return Err(ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
+                "snapshot provider {:?} does not match AgentFS",
+                snap.provider
+            )));
+        }
+        let snapshot_id: agentfs_core::SnapshotId = snap.id.parse().map_err(|e: String| {
+            ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
+                "invalid snapshot ID for deletion '{}': {e}",
+                snap.id
+            ))
+        })?;
+
+        self.core.snapshot_delete(snapshot_id).map_err(|e| {
+            ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
+                "failed to delete snapshot {snapshot_id}: {e}"
+            ))
+        })
+    }
+
     fn cleanup(&self, token: &str) -> ah_fs_snapshots_traits::Result<()> {
-        // The cleanup token is a branch ID in 16-char hex format.
+        // Workspace cleanup tokens are canonical BranchId encodings. Snapshot
+        // IDs use the separate delete_snapshot path and are never accepted as
+        // branch cleanup authority.
         let branch_id: agentfs_core::BranchId = token.parse().map_err(|e: String| {
             ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
                 "invalid branch ID in cleanup token '{}': {e}",
                 token
             ))
         })?;
+        if branch_id == agentfs_core::BranchId::DEFAULT {
+            return Err(ah_fs_snapshots_traits::Error::snapshot_cleanup(
+                "the default AgentFS branch is not valid workspace cleanup authority",
+            ));
+        }
 
         self.core.branch_delete(branch_id, true).map_err(|e| {
             ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(

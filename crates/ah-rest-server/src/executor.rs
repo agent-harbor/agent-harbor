@@ -763,6 +763,38 @@ fn append_direct_launcher_agent_flag(extra_cli_args: &mut Vec<String>, flag: Str
     extra_cli_args.push(flag);
 }
 
+fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&str> {
+    match agent_type {
+        AgentType::ClaudeCode => Ok("claude"),
+        AgentType::Codex => Ok("codex"),
+        AgentType::Goose => Ok("goose"),
+        AgentType::OpenCode => Ok("opencode"),
+        AgentType::Grok => Ok("grok"),
+        AgentType::Gemini => Ok("gemini"),
+        AgentType::Qwen => Ok("qwen"),
+        AgentType::AntiGravity => Ok("agy"),
+        AgentType::MockAgent => anyhow::bail!("mock agent has no production resume executable"),
+        AgentType::Unknown(name) => {
+            anyhow::bail!("unknown agent '{name}' has no production resume executable")
+        }
+    }
+}
+
+fn resumed_agent_cli_args(config: &ah_core::AgentLaunchConfig) -> Vec<String> {
+    let args = config.to_cli_args();
+    let mut native = Vec::with_capacity(args.len() + 1);
+    native.push("--".to_string());
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        if arg == "--cwd" {
+            let _ = args.next();
+            continue;
+        }
+        native.push(arg);
+    }
+    native
+}
+
 fn grok_max_turns_setting(session: &Session) -> Option<u64> {
     if session.agent.agent.software != AgentSoftware::Grok {
         return None;
@@ -990,6 +1022,7 @@ pub struct TaskExecutor {
     db: Arc<Database>,
     session_store: Arc<DatabaseSessionStore>,
     running_tasks: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<AgentProcessOutcome>>>>,
+    resuming_tasks: Arc<std::sync::Mutex<HashSet<String>>>,
     /// Cleanup ownership returned by local workspace provisioning, retained
     /// until an explicit stop/cancel releases the task's isolated workspace.
     provisioned_workspace_cleanups: Arc<Mutex<HashMap<String, ProvisionedWorkspaceCleanup>>>,
@@ -1179,6 +1212,7 @@ impl TaskExecutor {
             db,
             session_store,
             running_tasks: Arc::new(RwLock::new(HashMap::new())),
+            resuming_tasks: Arc::new(std::sync::Mutex::new(HashSet::new())),
             provisioned_workspace_cleanups: Arc::new(Mutex::new(HashMap::new())),
             max_concurrent_tasks: 5, // Default max concurrent tasks
             starting_point_provider,
@@ -1328,6 +1362,7 @@ impl TaskExecutor {
             db: Arc::clone(&self.db),
             session_store: Arc::clone(&self.session_store),
             running_tasks: Arc::clone(&self.running_tasks),
+            resuming_tasks: Arc::clone(&self.resuming_tasks),
             provisioned_workspace_cleanups: Arc::clone(&self.provisioned_workspace_cleanups),
             max_concurrent_tasks: self.max_concurrent_tasks,
             starting_point_provider: Arc::clone(&self.starting_point_provider),
@@ -1644,6 +1679,52 @@ impl TaskExecutor {
             #[cfg(unix)]
             let _ = std::fs::remove_file(&_path);
         }
+    }
+
+    /// Reserve one complete resume recipe before any filesystem allocation.
+    /// The returned guard removes the reservation on normal return, failure,
+    /// or future cancellation.
+    pub async fn reserve_resumed_task(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<crate::dependencies::ResumeTaskReservation> {
+        {
+            let mut resuming = self
+                .resuming_tasks
+                .lock()
+                .map_err(|_| anyhow::anyhow!("resumed-task reservation state is poisoned"))?;
+            if !resuming.insert(session_id.to_string()) {
+                anyhow::bail!("refusing duplicate resume recipe for session {session_id}");
+            }
+        }
+
+        let reservations = Arc::clone(&self.resuming_tasks);
+        let reserved_session_id = session_id.to_string();
+        let reservation = crate::dependencies::ResumeTaskReservation::new(move || {
+            if let Ok(mut resuming) = reservations.lock() {
+                resuming.remove(&reserved_session_id);
+            }
+        });
+        if self.running_tasks.read().await.contains_key(session_id) {
+            anyhow::bail!("refusing resume recipe for already-running session {session_id}");
+        }
+        Ok(reservation)
+    }
+
+    async fn acquire_resumed_launch_slot(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<
+        tokio::sync::RwLockWriteGuard<
+            '_,
+            HashMap<String, tokio::task::JoinHandle<AgentProcessOutcome>>,
+        >,
+    > {
+        let running_tasks = self.running_tasks.write().await;
+        if running_tasks.contains_key(session_id) {
+            anyhow::bail!("refusing duplicate resumed runtime for session {session_id}");
+        }
+        Ok(running_tasks)
     }
 
     async fn cleanup_provider_native_image_launch(&self, session_id: &str) -> Result<bool> {
@@ -2141,6 +2222,84 @@ impl TaskExecutor {
         }
 
         self.transition_session_status(session_id, SessionStatus::Running, None).await?;
+        Ok(())
+    }
+
+    /// Launch the fresh process prepared by the dormant-session continuation
+    /// machinery and retain its process task in the production executor. The
+    /// workspace was already restored durably, so the inner launcher must run
+    /// in-place and receive only the agent-native resume arguments.
+    pub async fn launch_resumed_task(
+        &self,
+        session_id: &str,
+        launch_config: &ah_core::AgentLaunchConfig,
+    ) -> anyhow::Result<()> {
+        let agent_type = resumed_agent_cli_name(&launch_config.agent_type)?;
+        self.ensure_task_manager_listener().await?;
+        // Admission and handoff are one critical section. Without this lock two
+        // concurrent resume requests can both pass the duplicate check, launch
+        // separate runtimes, and let the later insertion orphan the first one.
+        let mut running_tasks = self.acquire_resumed_launch_slot(session_id).await?;
+
+        let session_socket_path = rest_session_socket_path(session_id);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&session_socket_path);
+        self.session_socket_paths
+            .lock()
+            .await
+            .insert(session_id.to_string(), session_socket_path.clone());
+
+        let mut env_vars = self.agent_env_overrides.clone();
+        env_vars.retain(|(key, _)| key != "HOME");
+        env_vars.extend(launch_config.env_vars.clone());
+        env_vars.retain(|(key, _)| key != "HOME");
+        env_vars.push((
+            "HOME".to_string(),
+            launch_config.workspace_path.to_string_lossy().into_owned(),
+        ));
+        env_vars.push(("AH_TASK_MANAGER_DIRECT_SOCKET".to_string(), "1".to_string()));
+
+        let handle = match self
+            .agent_executor
+            .spawn_agent_process_with_env(
+                session_id,
+                agent_type,
+                "",
+                "",
+                WorkingCopyMode::InPlace,
+                Some(&launch_config.workspace_path),
+                None,
+                Some(self.task_manager_socket_path.clone()),
+                Some(session_socket_path),
+                env_vars,
+                resumed_agent_cli_args(launch_config),
+                true,
+            )
+            .await
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                drop(running_tasks);
+                self.cleanup_session_socket(session_id).await;
+                return Err(error);
+            }
+        };
+        tokio::task::yield_now().await;
+        if handle.is_finished() {
+            let outcome = handle.await;
+            drop(running_tasks);
+            self.cleanup_session_socket(session_id).await;
+            let outcome = outcome.map_err(|error| {
+                anyhow::anyhow!("resumed runtime task failed before handoff: {error}")
+            })?;
+            anyhow::ensure!(
+                outcome.success,
+                "resumed runtime failed before handoff: {}",
+                outcome.error.unwrap_or_else(|| "unknown launch failure".to_string())
+            );
+            anyhow::bail!("resumed runtime exited before handoff");
+        }
+        running_tasks.insert(session_id.to_string(), handle);
         Ok(())
     }
 
@@ -4088,6 +4247,7 @@ impl TaskExecutor {
         // Build the branch-create command (M17: supersedes `agent workspace prepare`)
         let mut cmd = tokio::process::Command::new(&ah_path);
         apply_agent_env_overrides(&mut cmd, &self.agent_env_overrides);
+        cmd.env("AH_BRANCH_EPHEMERAL_OWNER", "1");
         if let Some(cache_home) = workspace_cache_home.as_ref() {
             cmd.env("AH_CACHE_HOME", cache_home);
             info!(
@@ -7034,6 +7194,178 @@ mod tests {
     use tokio::sync::{Notify, oneshot};
     use tokio::time::{sleep, timeout};
     use url::Url;
+
+    struct M19FailureLog(PathBuf);
+
+    impl Drop for M19FailureLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write as _;
+
+                let size = std::fs::metadata(&self.0).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.0.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resumed_runtime_uses_exact_native_resume_args_without_nested_workspace_creation() {
+        let log = PathBuf::from("target/test-logs/ah-rest-server/executor").join(format!(
+            "resumed-runtime-native-args-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(log.parent().expect("log parent")).expect("create log directory");
+        let _failure_log = M19FailureLog(log.clone());
+        let config = ah_core::AgentLaunchConfig::new_for_fork(
+            AgentType::Codex,
+            "/workspace/exact-resume".into(),
+            "/workspace/exact-resume/.codex/session.jsonl".into(),
+        )
+        .with_extra_args(["--model", "gpt-test"]);
+
+        let args = resumed_agent_cli_args(&config);
+        std::fs::write(&log, format!("agent=codex args={args:?}\n")).expect("write test log");
+        assert_eq!(resumed_agent_cli_name(&config.agent_type).unwrap(), "codex");
+        assert_eq!(args.first().map(String::as_str), Some("--"));
+        assert_eq!(
+            args.iter().filter(|arg| arg.as_str() == "--session").count(),
+            1
+        );
+        assert!(
+            args.iter().any(|arg| arg == "/workspace/exact-resume/.codex/session.jsonl"),
+            "exact regenerated native session must reach the launched process"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "--cwd"),
+            "executor supplies the restored workspace as cwd; native args must not request a second workspace"
+        );
+        assert_eq!(
+            args.windows(2)
+                .filter(|pair| pair[0] == "--model" && pair[1] == "gpt-test")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_resumed_launch_admission_cannot_orphan_a_runtime() -> anyhow::Result<()> {
+        let log = PathBuf::from("target/test-logs/ah-rest-server/executor").join(format!(
+            "resumed-runtime-atomic-admission-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(log.parent().expect("log parent"))?;
+        let _failure_log = M19FailureLog(log.clone());
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(db, store, None);
+        let session_id = "m19-concurrent-resume";
+
+        let mut first = executor.acquire_resumed_launch_slot(session_id).await?;
+        let second = executor.acquire_resumed_launch_slot(session_id);
+        tokio::pin!(second);
+        let blocked_before_handoff = timeout(Duration::from_millis(25), &mut second).await.is_err();
+        assert!(
+            blocked_before_handoff,
+            "a concurrent resume must not pass admission while the first runtime is launching"
+        );
+
+        first.insert(
+            session_id.to_string(),
+            tokio::spawn(async { std::future::pending::<AgentProcessOutcome>().await }),
+        );
+        drop(first);
+        let duplicate_error = second
+            .await
+            .expect_err("the waiting resume must observe the committed running runtime");
+        assert!(
+            duplicate_error.to_string().contains("refusing duplicate resumed runtime"),
+            "unexpected duplicate admission error: {duplicate_error:#}"
+        );
+        assert_eq!(executor.running_tasks.read().await.len(), 1);
+        assert!(
+            executor.session_socket_path(session_id).await.is_none(),
+            "duplicate admission must not register or replace a session socket"
+        );
+
+        let handle = executor
+            .running_tasks
+            .write()
+            .await
+            .remove(session_id)
+            .expect("test runtime remains registered");
+        handle.abort();
+        std::fs::write(
+            &log,
+            format!(
+                "blocked_before_handoff={blocked_before_handoff}\nduplicate_error={duplicate_error:#}\nrunning_tasks_after_duplicate=1\nsocket_registered=false\n"
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn duplicate_resume_recipe_is_rejected_before_workspace_allocation() -> anyhow::Result<()>
+    {
+        let log = PathBuf::from("target/test-logs/ah-rest-server/executor").join(format!(
+            "resume-recipe-preallocation-reservation-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(log.parent().expect("log parent"))?;
+        let _failure_log = M19FailureLog(log.clone());
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(db, store, None);
+        let session_id = "m19-resume-recipe-reservation";
+
+        let first = executor.reserve_resumed_task(session_id).await?;
+        let duplicate = executor
+            .reserve_resumed_task(session_id)
+            .await
+            .expect_err("duplicate must fail before entering the resume recipe");
+        assert!(
+            duplicate.to_string().contains("duplicate resume recipe"),
+            "unexpected duplicate error: {duplicate:#}; log={}",
+            log.display()
+        );
+
+        drop(first);
+        let after_drop = executor
+            .reserve_resumed_task(session_id)
+            .await
+            .expect("dropping a cancelled recipe must release admission");
+        drop(after_drop);
+
+        executor.running_tasks.write().await.insert(
+            session_id.to_string(),
+            tokio::spawn(async { std::future::pending::<AgentProcessOutcome>().await }),
+        );
+        let running = executor
+            .reserve_resumed_task(session_id)
+            .await
+            .expect_err("an adopted runtime must reject a later resume recipe");
+        assert!(
+            running.to_string().contains("already-running"),
+            "unexpected running-runtime error: {running:#}; log={}",
+            log.display()
+        );
+        let handle = executor.running_tasks.write().await.remove(session_id).expect("test runtime");
+        handle.abort();
+
+        std::fs::write(
+            &log,
+            format!(
+                "duplicate_before_allocation={duplicate:#}\ncancellation_released=true\nrunning_runtime_rejected={running:#}\n"
+            ),
+        )?;
+        Ok(())
+    }
 
     fn test_llm_provider(model: Option<&str>) -> LlmProviderConfig {
         LlmProviderConfig {

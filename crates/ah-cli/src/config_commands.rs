@@ -629,9 +629,10 @@ pub async fn explain_security(repo: Option<String>, config_file: Option<&str>) -
     let prov = &resolved.provenance;
     let conflicts = &resolved.conflicts;
 
-    // Open the local consent store once (best-effort — a missing DB just means
-    // "no persisted consent").
-    let db = ah_local_db::Database::open_default().await.ok();
+    // Hook execution and resource lifecycle recovery share the daemon database.
+    // Reading consent from the legacy local state DB would make this report
+    // disagree with the production branch path after the ledger unification.
+    let db = ah_local_db::Database::open_daemon_default().await.ok();
 
     // Precompute the consent outcome for the `[branch]` lifecycle hooks so the
     // renderer below stays pure and unit-testable over injected DB layers.

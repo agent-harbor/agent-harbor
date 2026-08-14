@@ -22,7 +22,7 @@ repository.workspace = true
 # default regardless of this feature.
 default = ["test-support"]
 test-support = []
-zfs = ["ah-fs-snapshots/zfs"]
+zfs = ["ah-fs-snapshots/zfs", "ah-snapshot-service/zfs"]
 btrfs = ["ah-fs-snapshots/btrfs"]
 embeddings = ["ah-semantic-index/fastembed"]
 # Compile-time gate for the `/api/v1/__test/telegram/push` endpoint and

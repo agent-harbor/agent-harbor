@@ -3116,6 +3116,7 @@ async fn prepare_review_workspace(
     let mut command = Command::new(executable);
     command
         .args(["branch", "create", "--json"])
+        .env("AH_BRANCH_EPHEMERAL_OWNER", "1")
         .arg("--cwd")
         .arg(repo_root)
         .arg("--working-copy")

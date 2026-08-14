@@ -454,6 +454,20 @@ pub trait ResourceProvider: Send + Sync {
         }
         Ok(outcomes)
     }
+
+    /// Renew an exact live resource closure. Only lease-bearing providers
+    /// override this; callers must supply the durable branch/token identity and
+    /// a future deadline. Renewal is never inferred from expiry alone.
+    async fn renew_lease(
+        &self,
+        _resources: &[DiscoveredResource],
+        _branch_id: &str,
+        _token: &str,
+        _deployment_id: &str,
+        _new_expiry: SystemTime,
+    ) -> Result<()> {
+        Err(Error::provider("provider does not support lease renewal"))
+    }
 }
 
 /// Helper for providers: build the `ah-owner` / `ah-branch` label pairs a
@@ -493,8 +507,9 @@ pub fn validate_embeddable_branch_id(branch_id: &str) -> Result<()> {
 /// - **AgentFS-FSKit** — macOS only (the FSKit control plane).
 /// - **AgentFS-FUSE** — all Unix hosts (mount-table inventory is cheap and
 ///   non-destructive on a host with no AH FUSE mounts).
-/// - **ZFS** — always for property-tagged recovery; `AH_ZFS_BASE_DATASET`
-///   additionally enables allocation planning for that dataset.
+/// - **ZFS** — always for property-tagged recovery. A configured
+///   `AH_ZFS_BASE_DATASET` narrows planning and inventory but does not enable
+///   this recovery registry to allocate outside the durable ledger path.
 /// - **devcontainer** — only when `AH_ENABLE_DEVCONTAINER_RECLAIM` is set (the
 ///   Docker reclaim path is opt-in).
 ///
@@ -531,11 +546,9 @@ pub fn local_resource_providers_with_branch_control(
         providers.push(Box::new(FuseResourceProvider::new()));
     }
 
-    let zfs_provider = std::env::var("AH_ZFS_BASE_DATASET")
-        .ok()
-        .filter(|base| !base.trim().is_empty())
-        .map(ZfsResourceProvider::new)
-        .unwrap_or_else(ZfsResourceProvider::recovery);
+    let configured_zfs_base =
+        std::env::var("AH_ZFS_BASE_DATASET").ok().filter(|base| !base.trim().is_empty());
+    let zfs_provider = local_zfs_recovery_provider(configured_zfs_base);
     providers.push(Box::new(zfs_provider));
 
     if std::env::var_os("AH_ENABLE_DEVCONTAINER_RECLAIM").is_some() {
@@ -549,9 +562,48 @@ pub fn local_resource_providers_with_branch_control(
     providers
 }
 
+fn local_zfs_recovery_provider(configured_base: Option<String>) -> ZfsResourceProvider {
+    configured_base
+        .map(ZfsResourceProvider::new)
+        .unwrap_or_else(ZfsResourceProvider::recovery)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct FailureLog(std::path::PathBuf);
+
+    impl Drop for FailureLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write as _;
+
+                let size = std::fs::metadata(&self.0).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.0.display()
+                );
+            }
+        }
+    }
+
+    fn test_log(name: &str) -> std::path::PathBuf {
+        let log_dir = std::path::Path::new("target/test-logs/ah-fs-snapshots-provider");
+        std::fs::create_dir_all(log_dir).expect("create provider test log directory");
+        let log = log_dir.join(format!(
+            "{name}-{}-{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock after Unix epoch")
+                .as_nanos()
+        ));
+        std::fs::write(&log, format!("resource-provider regression: {name}\n"))
+            .expect("write provider test log");
+        log
+    }
 
     fn res(kind: &str, identity: &str, rank: u8) -> DiscoveredResource {
         DiscoveredResource {
@@ -655,6 +707,39 @@ mod tests {
                 ("ah-owner".to_string(), "dep1".to_string()),
                 ("ah-branch".to_string(), "b1".to_string()),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn production_reconciler_zfs_provider_cannot_allocate_without_durable_intent() {
+        let log = test_log("production-reconciler-zfs-recovery-only");
+        let _failure_log = FailureLog(log.clone());
+        let provider = local_zfs_recovery_provider(Some("tank/agent-harbor".to_string()));
+        let plan = provider.plan("session-123");
+        let error = provider
+            .create(
+                &plan,
+                &OwnerTags {
+                    branch_id: "session-123".to_string(),
+                    deployment_id: "deployment-456".to_string(),
+                },
+            )
+            .await
+            .expect_err("production reconciler provider must reject raw ZFS allocation");
+
+        std::fs::write(
+            &log,
+            format!(
+                "planned_name={}\nidempotency_token={}\nerror={error}\n",
+                plan.planned_name, plan.idempotency_token
+            ),
+        )
+        .expect("write production recovery-only evidence");
+        assert!(
+            error.to_string().contains("recovery-only provider")
+                && error.to_string().contains("ledger-backed durable allocator"),
+            "raw production allocation did not fail closed: {error}; log={}",
+            log.display()
         );
     }
 }

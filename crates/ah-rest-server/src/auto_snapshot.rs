@@ -10,7 +10,7 @@
 
 use ah_fs_snapshots::{SnapshotOptions, SnapshotProviderKind, SnapshotRef, provider_for_kind};
 use ah_rest_api_contract::{Session, SessionDiffEvent, SessionEvent, SessionToolStatus};
-use ah_snapshot_service::{SnapshotRequest, take_snapshot};
+use ah_snapshot_service::{SnapshotRequest, delete_snapshot, take_snapshot};
 use anyhow::Result;
 use std::{
     collections::HashMap,
@@ -258,7 +258,11 @@ pub async fn cleanup_session_snapshots(session_id: &str, workspace: &Path) -> Re
     let mut deleted = 0;
     for snapshot in snapshots.into_iter().rev() {
         match &snapshot.provider {
-            SnapshotProviderKind::Zfs | SnapshotProviderKind::Btrfs => {
+            SnapshotProviderKind::Zfs => {
+                delete_snapshot(workspace, &snapshot).await?;
+                deleted += 1;
+            }
+            SnapshotProviderKind::Btrfs => {
                 let provider = provider_for_kind(workspace, snapshot.provider.clone())?;
                 provider.delete_snapshot(&snapshot)?;
                 deleted += 1;

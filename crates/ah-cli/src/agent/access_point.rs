@@ -66,6 +66,7 @@ use tokio_stream::StreamExt;
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
 use tracing::{debug, error, info, warn};
 
+use crate::agent::workspace::WorkspaceCleanupArgs;
 use crate::sandbox::prepare_workspace_with_fallback;
 use crate::tui::FsSnapshotsType;
 
@@ -321,12 +322,12 @@ impl MessageRoutingContext for AccessPointRoutingContext {
         }
 
         if is_permission_request {
-            session_entry.set_state(SessionState::WaitingForInput).await;
+            session_entry.set_state(SessionState::WaitingForInput).await?;
         } else if let Some(update) = val.get("params").and_then(|p| p.get("update")) {
             if session_entry.get_state().await == SessionState::WaitingForInput {
                 if let Some(session_update) = update.get("sessionUpdate").and_then(|s| s.as_str()) {
                     if session_update == "tool_call_update" {
-                        session_entry.set_state(SessionState::Active).await;
+                        session_entry.set_state(SessionState::Active).await?;
                     }
                 }
             }
@@ -492,7 +493,12 @@ fn spawn_agent_message_router(
                     let sessions = agent_process.shared_process.active_sessions.read().await;
                     for session_id in sessions.iter() {
                         if let Some(session_entry) = session_registry.get(session_id).await {
-                            session_entry.set_state(SessionState::Failed).await;
+                            let cleanup_error = session_entry
+                                .set_state(SessionState::Failed)
+                                .await
+                                .err()
+                                .map(|error| format!("; workspace cleanup failed: {error:#}"))
+                                .unwrap_or_default();
 
                             let error_msg = json!({
                                 "jsonrpc": "2.0",
@@ -502,7 +508,7 @@ fn spawn_agent_message_router(
                                     "update": {
                                         "sessionUpdate": "session_ended",
                                         "reason": "process_error",
-                                        "message": format!("Agent process error: {}", err)
+                                        "message": format!("Agent process error: {}{}", err, cleanup_error)
                                     }
                                 }
                             })
@@ -528,7 +534,12 @@ fn spawn_agent_message_router(
         let sessions = agent_process.shared_process.active_sessions.read().await;
         for session_id in sessions.iter() {
             if let Some(session_entry) = session_registry.get(session_id).await {
-                session_entry.set_state(final_state).await;
+                let cleanup_error = session_entry
+                    .set_state(final_state)
+                    .await
+                    .err()
+                    .map(|error| format!("workspace cleanup failed: {error:#}"));
+                let success = exit_status.success() && cleanup_error.is_none();
 
                 let completion_msg = json!({
                     "jsonrpc": "2.0",
@@ -538,7 +549,8 @@ fn spawn_agent_message_router(
                         "update": {
                             "sessionUpdate": "session_ended",
                             "exitCode": exit_status.code(),
-                            "success": exit_status.success()
+                            "success": success,
+                            "message": cleanup_error
                         }
                     }
                 })
@@ -590,6 +602,33 @@ impl SessionRegistry {
         let mut sessions = self.sessions.write().await;
         sessions.remove(session_id)
     }
+
+    /// Atomically detach a session only if it is still idle. Detaching before
+    /// cleanup prevents a client from re-attaching while its workspace is
+    /// being terminated; a failed cleanup is restored for the next retry.
+    async fn take_if_stale(&self, session_id: &str) -> Option<Arc<SessionEntry>> {
+        let mut sessions = self.sessions.write().await;
+        let entry = sessions.get(session_id)?.clone();
+        let idle_duration =
+            Instant::now().saturating_duration_since(entry.entry.last_activity().await);
+        if idle_duration <= self.idle_timeout {
+            return None;
+        }
+        sessions.remove(session_id)
+    }
+
+    async fn restore_after_failed_cleanup(
+        &self,
+        session_id: String,
+        entry: Arc<SessionEntry>,
+    ) -> Result<()> {
+        let mut sessions = self.sessions.write().await;
+        if sessions.contains_key(&session_id) {
+            bail!("cannot restore stale session {session_id}: id was reused during cleanup");
+        }
+        sessions.insert(session_id, entry);
+        Ok(())
+    }
 }
 
 /// Entry for a single agent session with potentially multiple attached clients
@@ -610,6 +649,17 @@ struct SessionEntry {
     /// Creation timestamp
     #[allow(dead_code)]
     created_at: Instant,
+
+    /// Exact cleanup obligation for an ephemeral isolated workspace.
+    /// Taking it before execution makes terminal-state and stale-session
+    /// cleanup idempotent even when both paths race.
+    workspace_cleanup: Mutex<Option<WorkspaceCleanupArgs>>,
+
+    /// Serializes terminal state publication with every path that can discharge
+    /// the workspace obligation. A cleanup slot is temporarily empty while the
+    /// provider call is in flight, so the slot mutex alone cannot prove that a
+    /// second terminal/stale path waited for confirmed teardown.
+    lifecycle_transition: Mutex<()>,
 }
 
 impl SessionEntry {
@@ -618,6 +668,7 @@ impl SessionEntry {
         agent_process: Arc<AgentProcess>,
         agent: AgentDescriptor,
         workspace_dir: Option<PathBuf>,
+        workspace_cleanup: Option<WorkspaceCleanupArgs>,
         agent_session_id: Option<String>,
     ) -> Self {
         let (broadcast_tx, _) = broadcast::channel(1024);
@@ -662,6 +713,8 @@ impl SessionEntry {
             agent_broadcast: broadcast_tx,
             agent,
             created_at: Instant::now(),
+            workspace_cleanup: Mutex::new(workspace_cleanup),
+            lifecycle_transition: Mutex::new(()),
         }
     }
 
@@ -679,8 +732,17 @@ impl SessionEntry {
         self.entry.get_agent_session_id().await
     }
 
-    async fn set_state(&self, new_state: SessionState) {
+    async fn set_state(&self, new_state: SessionState) -> Result<()> {
+        let _transition = self.lifecycle_transition.lock().await;
         let old_state = self.entry.state().await;
+        if matches!(new_state, SessionState::Completed | SessionState::Failed) {
+            if let Err(error) = self.cleanup_workspace_inner().await {
+                self.entry.set_state(SessionState::Failed).await;
+                return Err(
+                    error.context("terminal access-point workspace cleanup remains retryable")
+                );
+            }
+        }
         if old_state != new_state {
             info!(
                 session_id = %self.entry.session_id(),
@@ -690,6 +752,16 @@ impl SessionEntry {
             );
             self.entry.set_state(new_state).await;
         }
+        Ok(())
+    }
+
+    async fn cleanup_workspace(&self) -> Result<()> {
+        let _transition = self.lifecycle_transition.lock().await;
+        self.cleanup_workspace_inner().await
+    }
+
+    async fn cleanup_workspace_inner(&self) -> Result<()> {
+        run_retryable_access_point_cleanup(&self.workspace_cleanup).await
     }
 
     async fn add_to_backlog(&self, message: String) {
@@ -717,6 +789,22 @@ impl SessionEntry {
     async fn get_translated_events(&self) -> Vec<SessionEvent> {
         self.entry.get_events().await
     }
+}
+
+async fn run_retryable_access_point_cleanup(
+    workspace_cleanup: &Mutex<Option<WorkspaceCleanupArgs>>,
+) -> Result<()> {
+    let cleanup = workspace_cleanup.lock().await.take();
+    if let Some(cleanup) = cleanup {
+        if let Err(error) = cleanup.clone().run(None).await {
+            let mut pending = workspace_cleanup.lock().await;
+            if pending.is_none() {
+                *pending = Some(cleanup);
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 // =============================================================================
@@ -4344,6 +4432,76 @@ async fn run_prefixed_proxy(
     }
 }
 
+async fn cleanup_access_point_workspace(cleanup: Option<WorkspaceCleanupArgs>) -> Result<()> {
+    if let Some(cleanup) = cleanup {
+        cleanup.run(None).await?;
+    }
+    Ok(())
+}
+
+fn access_point_workspace_cleanup(
+    workspace: &ah_fs_snapshots::PreparedWorkspace,
+) -> Option<WorkspaceCleanupArgs> {
+    (workspace.provider != ah_fs_snapshots::SnapshotProviderKind::Disable
+        && !workspace.cleanup_token.is_empty())
+    .then(|| WorkspaceCleanupArgs {
+        cleanup_token: workspace.cleanup_token.clone(),
+        exec_path: workspace.exec_path.clone(),
+    })
+}
+
+fn require_access_point_workspace(
+    result: Result<ah_fs_snapshots::PreparedWorkspace>,
+    source: &Path,
+) -> Result<ah_fs_snapshots::PreparedWorkspace> {
+    result.with_context(|| {
+        format!(
+            "failed to prepare isolated access-point workspace for {}; refusing host-workspace fallback",
+            source.display()
+        )
+    })
+}
+
+fn combine_access_point_failure_and_cleanup(
+    error: anyhow::Error,
+    cleanup: Result<()>,
+) -> Result<()> {
+    match cleanup {
+        Ok(()) => Err(error),
+        Err(cleanup_error) => Err(error.context(format!(
+            "access-point workspace cleanup remains retryable: {cleanup_error:#}"
+        ))),
+    }
+}
+
+async fn rollback_registered_access_point_session(
+    registry: &SessionRegistry,
+    session_id: &str,
+    expected_entry: &Arc<SessionEntry>,
+) -> Result<()> {
+    let entry = registry.remove(session_id).await.ok_or_else(|| {
+        anyhow::anyhow!("access-point session {session_id} disappeared during rollback")
+    })?;
+    if !Arc::ptr_eq(&entry, expected_entry) {
+        registry.restore_after_failed_cleanup(session_id.to_string(), entry).await?;
+        bail!("access-point session {session_id} changed identity during rollback");
+    }
+
+    match entry.cleanup_workspace().await {
+        Ok(()) => {
+            entry.agent_process.remove_session(session_id).await;
+            Ok(())
+        }
+        Err(cleanup_error) => {
+            registry
+                .restore_after_failed_cleanup(session_id.to_string(), entry)
+                .await
+                .context("restore access-point session after rollback cleanup failure")?;
+            Err(cleanup_error)
+        }
+    }
+}
+
 /// Create a new agent session and register it for multi-client access
 #[allow(clippy::too_many_arguments)]
 async fn create_new_session(
@@ -4364,23 +4522,22 @@ async fn create_new_session(
     let prefix = chosen_agent.prefix.clone();
     debug!(prefix = %prefix, "creating new session with agent");
 
-    // Prepare isolated workspace for this session (best effort).
+    // Prepare the isolated workspace before exposing the session to an agent.
+    // Falling back to the caller's host workspace after the configured provider
+    // chain fails would silently discard the requested isolation boundary.
     let mut workspace_dir: Option<PathBuf> = None;
+    let mut workspace_cleanup: Option<WorkspaceCleanupArgs> = None;
     if let Some(cwd) = session_params_readonly.and_then(|p| p.get("cwd")).and_then(|v| v.as_str()) {
         let cwd_path = PathBuf::from(cwd);
-        match prepare_workspace_with_fallback(&cwd_path, fs_snapshots, None, None).await {
-            Ok(prepared) => {
-                workspace_dir = Some(prepared.exec_path.clone());
-                // Point upstream agent at the isolated workspace.
-                if let Some(params_obj) =
-                    session_msg.get_mut("params").and_then(|v| v.as_object_mut())
-                {
-                    params_obj.insert("cwd".to_string(), json!(prepared.exec_path));
-                }
-            }
-            Err(err) => {
-                warn!(?err, cwd = %cwd_path.display(), "failed to prepare isolated workspace; proceeding without isolation");
-            }
+        let prepared = require_access_point_workspace(
+            prepare_workspace_with_fallback(&cwd_path, fs_snapshots, None, None).await,
+            &cwd_path,
+        )?;
+        workspace_dir = Some(prepared.exec_path.clone());
+        workspace_cleanup = access_point_workspace_cleanup(&prepared);
+        // Point upstream agent at the isolated workspace.
+        if let Some(params_obj) = session_msg.get_mut("params").and_then(|v| v.as_object_mut()) {
+            params_obj.insert("cwd".to_string(), json!(prepared.exec_path));
         }
     }
 
@@ -4411,10 +4568,17 @@ async fn create_new_session(
     }
 
     // Get or spawn agent from pool
-    let agent_process = agent_pool
+    let agent_process = match agent_pool
         .get_or_spawn(chosen_agent, &init_params, &registry)
         .await
-        .context("get or spawn agent from pool")?;
+        .context("get or spawn agent from pool")
+    {
+        Ok(agent_process) => agent_process,
+        Err(error) => {
+            let cleanup = cleanup_access_point_workspace(workspace_cleanup.take()).await;
+            return combine_access_point_failure_and_cleanup(error, cleanup);
+        }
+    };
 
     // Use the generated sessionId for this session
     let new_session_id = generated_session_id.clone();
@@ -4429,6 +4593,7 @@ async fn create_new_session(
         agent_process.clone(),
         chosen_agent.clone(),
         workspace_dir.clone(),
+        workspace_cleanup.take(),
         None, // agent_session_id - will be None since we inject sessionId via meta
     );
 
@@ -4468,10 +4633,16 @@ async fn create_new_session(
         internal_request_id = %internal_request_id,
         "sending session/new to agent"
     );
-    agent_process
+    if let Err(error) = agent_process
         .send_message(session_msg.to_string())
         .await
-        .context("send session/new to agent")?;
+        .context("send session/new to agent")
+    {
+        let cleanup =
+            rollback_registered_access_point_session(&registry, &new_session_id, &session_entry)
+                .await;
+        return combine_access_point_failure_and_cleanup(error, cleanup);
+    }
 
     // Wait for response via the pending request channel
     debug!(
@@ -4479,7 +4650,18 @@ async fn create_new_session(
         internal_request_id = %internal_request_id,
         "waiting for session/new response"
     );
-    let response_line = response_rx.await.context("agent did not respond to session/new")?;
+    let response_line = match response_rx.await.context("agent did not respond to session/new") {
+        Ok(response_line) => response_line,
+        Err(error) => {
+            let cleanup = rollback_registered_access_point_session(
+                &registry,
+                &new_session_id,
+                &session_entry,
+            )
+            .await;
+            return combine_access_point_failure_and_cleanup(error, cleanup);
+        }
+    };
 
     debug!(
         session_id = %new_session_id,
@@ -4488,7 +4670,18 @@ async fn create_new_session(
     );
 
     let mut response_val: Value =
-        serde_json::from_str(&response_line).context("parse session/new response")?;
+        match serde_json::from_str(&response_line).context("parse session/new response") {
+            Ok(response) => response,
+            Err(error) => {
+                let cleanup = rollback_registered_access_point_session(
+                    &registry,
+                    &new_session_id,
+                    &session_entry,
+                )
+                .await;
+                return combine_access_point_failure_and_cleanup(error, cleanup);
+            }
+        };
 
     // Apply model prefix rewriting and workspace metadata to the response
     if let Some(result) = response_val.get_mut("result") {
@@ -4510,7 +4703,16 @@ async fn create_new_session(
     }
 
     // Send response to client
-    client_writer.send(response_val.to_string()).await?;
+    if let Err(error) = client_writer
+        .send(response_val.to_string())
+        .await
+        .context("send session/new response to client")
+    {
+        let cleanup =
+            rollback_registered_access_point_session(&registry, &new_session_id, &session_entry)
+                .await;
+        return combine_access_point_failure_and_cleanup(error, cleanup);
+    }
 
     // Bridge client messages to agent
     let client_to_agent = async {
@@ -4791,14 +4993,35 @@ async fn cleanup_stale_sessions(registry: SessionRegistry) {
 
         // Remove stale sessions
         for session_id in stale_session_ids {
-            if let Some(entry) = registry.remove(&session_id).await {
-                info!(session_id = %session_id, "cleaning up stale session");
-                // Remove session from agent's active sessions list
-                // The agent process will be cleaned up separately if all sessions are idle
-                entry.agent_process.remove_session(&session_id).await;
+            if let Err(error) = cleanup_one_stale_session(&registry, &session_id).await {
+                error!(
+                    session_id = %session_id,
+                    error = %error,
+                    "stale access-point workspace cleanup remains retryable"
+                );
             }
         }
     }
+}
+
+async fn cleanup_one_stale_session(registry: &SessionRegistry, session_id: &str) -> Result<bool> {
+    let Some(entry) = registry.take_if_stale(session_id).await else {
+        return Ok(false);
+    };
+    info!(session_id, "cleaning up stale session");
+
+    if let Err(cleanup_error) = entry.cleanup_workspace().await {
+        registry
+            .restore_after_failed_cleanup(session_id.to_string(), entry)
+            .await
+            .context("restore stale session after failed workspace cleanup")?;
+        return Err(cleanup_error);
+    }
+
+    // Keep the pooled process ownership until cleanup succeeds. On failure the
+    // restored session remains registered in both places and can be retried.
+    entry.agent_process.remove_session(session_id).await;
+    Ok(true)
 }
 
 fn choose_agent<'a>(
@@ -4915,6 +5138,7 @@ mod tests {
     use super::*;
     use ah_connectivity::control_messages::{AuthzContext, TunnelError, TunnelReady};
     use clap::Parser;
+    use std::io::Write;
     use std::path::Path;
 
     /// Test container for parsing AccessPointArgs via clap
@@ -4922,6 +5146,472 @@ mod tests {
     struct TestCli {
         #[command(flatten)]
         args: AccessPointArgs,
+    }
+
+    struct FailureLog(PathBuf);
+
+    impl FailureLog {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "ah-cli-{name}-{}-{}.log",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::write(&path, format!("test={name}\n")).expect("create test log");
+            Self(path)
+        }
+
+        fn append(&self, message: impl AsRef<str>) {
+            let mut file =
+                std::fs::OpenOptions::new().append(true).open(&self.0).expect("open test log");
+            writeln!(file, "{}", message.as_ref()).expect("append test log");
+        }
+    }
+
+    impl Drop for FailureLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = std::fs::metadata(&self.0).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "test log: {} ({size} bytes)",
+                    self.0.display()
+                );
+            }
+        }
+    }
+
+    async fn test_access_point_session(
+        cleanup: WorkspaceCleanupArgs,
+        idle_timeout: Duration,
+    ) -> (SessionRegistry, Arc<SessionEntry>) {
+        let mut child = tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn test agent process");
+        let stdin = child.stdin.take().expect("test agent stdin");
+        let shared = Arc::new(SharedAgentProcess::new(
+            child,
+            FramedWrite::new(stdin, LinesCodec::new()),
+            "m19-test-agent".to_string(),
+        ));
+        let agent = AgentDescriptor {
+            cmd: AcpLaunchCommand {
+                binary: PathBuf::from("cat"),
+                args: Vec::new(),
+            },
+            prefix: "m19-test-agent".to_string(),
+            agent_name: Some("M19 test agent".to_string()),
+            models: Vec::new(),
+        };
+        let process = Arc::new(AgentProcess::new(agent.clone(), shared));
+        let session_id = uuid::Uuid::new_v4().to_string();
+        process.add_session(session_id.clone()).await;
+        let registry = SessionRegistry::new(idle_timeout);
+        registry
+            .insert(
+                session_id.clone(),
+                SessionEntry::new(
+                    session_id.clone(),
+                    process,
+                    agent,
+                    Some(PathBuf::from("/unused/m19-access-point-workspace")),
+                    Some(cleanup),
+                    None,
+                ),
+            )
+            .await;
+        let entry = registry.get(&session_id).await.expect("test session registered");
+        (registry, entry)
+    }
+
+    async fn stop_test_agent(entry: &SessionEntry) {
+        let mut child = entry.agent_process.shared_process.child_handle().lock().await;
+        if let Some(child) = child.as_mut() {
+            if child.try_wait().expect("probe test agent").is_none() {
+                child.kill().await.expect("kill test agent");
+                child.wait().await.expect("reap test agent");
+            }
+        }
+    }
+
+    fn test_git_cleanup_obligation(
+        log: &FailureLog,
+        name: &str,
+    ) -> (
+        tempfile::TempDir,
+        ah_fs_snapshots::PreparedWorkspace,
+        PathBuf,
+    ) {
+        let repo = tempfile::tempdir().expect("create source repository");
+        for args in [
+            vec!["init", "--quiet"],
+            vec!["config", "user.email", "m19@example.invalid"],
+            vec!["config", "user.name", "M19 verifier"],
+        ] {
+            let output = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(repo.path())
+                .output()
+                .expect("execute git fixture command");
+            log.append(format!(
+                "git {args:?}: status={} stdout={:?} stderr={:?}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+            assert!(
+                output.status.success(),
+                "git fixture command failed; log={}",
+                log.0.display()
+            );
+        }
+        std::fs::write(repo.path().join("README.md"), format!("{name}\n"))
+            .expect("write source fixture");
+        for args in [
+            vec!["add", "README.md"],
+            vec!["commit", "--quiet", "-m", name],
+        ] {
+            let output = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(repo.path())
+                .output()
+                .expect("execute git fixture command");
+            log.append(format!(
+                "git {args:?}: status={} stdout={:?} stderr={:?}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+            assert!(
+                output.status.success(),
+                "git fixture command failed; log={}",
+                log.0.display()
+            );
+        }
+
+        let workspace = ah_fs_snapshots::FsSnapshotProvider::prepare_writable_workspace(
+            &ah_fs_snapshots::GitProvider::new(),
+            repo.path(),
+            ah_fs_snapshots::WorkingCopyMode::Worktree,
+        )
+        .expect("prepare real Git workspace cleanup fixture");
+        log.append(format!(
+            "prepared cleanup_token={} exec_path={}",
+            workspace.cleanup_token,
+            workspace.exec_path.display()
+        ));
+        let path = workspace.exec_path.clone();
+        (repo, workspace, path)
+    }
+
+    #[tokio::test]
+    async fn access_point_terminal_states_discharge_workspace_cleanup() {
+        let log = FailureLog::new("access-point-terminal-cleanup");
+        for terminal_state in [SessionState::Completed, SessionState::Failed] {
+            let (_repo, workspace, workspace_path) =
+                test_git_cleanup_obligation(&log, &format!("terminal-{terminal_state:?}"));
+            assert!(workspace_path.exists(), "fixture workspace must exist");
+            let cleanup = access_point_workspace_cleanup(&workspace)
+                .expect("production access-point handoff must retain Git cleanup");
+            let (registry, entry) =
+                test_access_point_session(cleanup, Duration::from_secs(60)).await;
+
+            entry
+                .set_state(terminal_state)
+                .await
+                .expect("normal terminal transition cleans workspace");
+            let pending = entry.workspace_cleanup.lock().await.is_some();
+            let actual_state = entry.get_state().await;
+            log.append(format!(
+                "requested={terminal_state:?} actual={actual_state:?} pending={pending}"
+            ));
+            assert_eq!(actual_state, terminal_state);
+            assert!(
+                !pending,
+                "successful terminal cleanup must consume its obligation"
+            );
+            assert!(
+                !workspace_path.exists(),
+                "terminal transition must execute provider cleanup; log={}",
+                log.0.display()
+            );
+            stop_test_agent(&entry).await;
+            drop(registry);
+        }
+    }
+
+    #[tokio::test]
+    async fn access_point_stale_removal_detaches_then_discharges_workspace_cleanup() {
+        let log = FailureLog::new("access-point-stale-cleanup");
+        let (_repo, workspace, workspace_path) = test_git_cleanup_obligation(&log, "stale-session");
+        let cleanup = access_point_workspace_cleanup(&workspace)
+            .expect("production access-point handoff must retain Git cleanup");
+        let (registry, entry) = test_access_point_session(cleanup, Duration::ZERO).await;
+        let session_id = entry.entry.session_id().to_string();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        assert!(
+            cleanup_one_stale_session(&registry, &session_id)
+                .await
+                .expect("stale cleanup must succeed"),
+            "stale session must be claimed for cleanup"
+        );
+        let registry_present = registry.get(&session_id).await.is_some();
+        let process_present = entry
+            .agent_process
+            .shared_process
+            .active_sessions
+            .read()
+            .await
+            .contains(&session_id);
+        log.append(format!(
+            "workspace_exists={} registry_present={registry_present} process_present={process_present}",
+            workspace_path.exists()
+        ));
+        assert!(
+            !workspace_path.exists(),
+            "stale cleanup must execute provider teardown; log={}",
+            log.0.display()
+        );
+        assert!(
+            !registry_present && !process_present,
+            "successful stale cleanup must release both ownership registries; log={}",
+            log.0.display()
+        );
+        stop_test_agent(&entry).await;
+    }
+
+    #[tokio::test]
+    async fn access_point_terminal_and_stale_cleanup_share_one_lifecycle_fence() {
+        let log = FailureLog::new("access-point-cleanup-lifecycle-fence");
+        let (_repo, workspace, workspace_path) =
+            test_git_cleanup_obligation(&log, "terminal-stale-race");
+        let cleanup = access_point_workspace_cleanup(&workspace)
+            .expect("production access-point handoff must retain Git cleanup");
+        let (registry, entry) = test_access_point_session(cleanup, Duration::ZERO).await;
+        let session_id = entry.entry.session_id().to_string();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        let transition = entry.lifecycle_transition.lock().await;
+        let terminal_entry = Arc::clone(&entry);
+        let terminal =
+            tokio::spawn(async move { terminal_entry.set_state(SessionState::Completed).await });
+        let stale_registry = registry.clone();
+        let stale_session_id = session_id.clone();
+        let stale = tokio::spawn(async move {
+            cleanup_one_stale_session(&stale_registry, &stale_session_id).await
+        });
+        tokio::task::yield_now().await;
+
+        let state_while_fenced = entry.get_state().await;
+        let workspace_present_while_fenced = workspace_path.exists();
+        log.append(format!(
+            "terminal_finished={} stale_finished={} state_while_fenced={state_while_fenced:?} workspace_present_while_fenced={workspace_present_while_fenced}",
+            terminal.is_finished(),
+            stale.is_finished()
+        ));
+        assert!(
+            !terminal.is_finished() && !stale.is_finished(),
+            "terminal and stale teardown must both wait for the lifecycle fence; log={}",
+            log.0.display()
+        );
+        assert_eq!(
+            state_while_fenced,
+            SessionState::Active,
+            "terminal state was published before fenced cleanup; log={}",
+            log.0.display()
+        );
+        assert!(
+            workspace_present_while_fenced,
+            "workspace changed before the lifecycle fence was released; log={}",
+            log.0.display()
+        );
+
+        drop(transition);
+        terminal.await.expect("join terminal transition").expect("terminal transition");
+        assert!(
+            stale.await.expect("join stale cleanup").expect("stale cleanup"),
+            "stale session must remain claimable after terminal cleanup"
+        );
+        let final_state = entry.get_state().await;
+        let pending = entry.workspace_cleanup.lock().await.is_some();
+        log.append(format!(
+            "final_state={final_state:?} pending={pending} workspace_exists={}",
+            workspace_path.exists()
+        ));
+        assert_eq!(final_state, SessionState::Completed);
+        assert!(!pending, "successful cleanup must consume the obligation");
+        assert!(
+            !workspace_path.exists(),
+            "fenced cleanup did not remove the real workspace; log={}",
+            log.0.display()
+        );
+        assert!(
+            registry.get(&session_id).await.is_none(),
+            "successful stale cleanup must release registry ownership; log={}",
+            log.0.display()
+        );
+        stop_test_agent(&entry).await;
+    }
+
+    #[tokio::test]
+    async fn access_point_cleanup_failure_remains_retryable_across_terminal_and_stale_paths() {
+        let log = FailureLog::new("access-point-cleanup-failure-retryable");
+        let branch_id = format!("m19-missing-{}", uuid::Uuid::new_v4());
+        let planned_clone = format!("pool/work-ah_branch_{branch_id}");
+        let (registry, entry) = test_access_point_session(
+            WorkspaceCleanupArgs {
+                cleanup_token: format!("zfs:branch:{planned_clone}"),
+                exec_path: PathBuf::from(format!("/unused/{planned_clone}")),
+            },
+            Duration::ZERO,
+        )
+        .await;
+        let session_id = entry.entry.session_id().to_string();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        let first = entry
+            .set_state(SessionState::Completed)
+            .await
+            .expect_err("terminal cleanup failure must propagate");
+        assert_eq!(entry.get_state().await, SessionState::Failed);
+        let retained_after_first = entry.workspace_cleanup.lock().await.is_some();
+        let second = entry
+            .set_state(SessionState::Failed)
+            .await
+            .expect_err("same terminal state must retry cleanup");
+        let retained_after_second = entry.workspace_cleanup.lock().await.is_some();
+        let stale = cleanup_one_stale_session(&registry, &session_id)
+            .await
+            .expect_err("detached stale cleanup failure must propagate");
+        let restored = registry.get(&session_id).await;
+        let retained_after_stale = restored
+            .as_ref()
+            .expect("failed stale cleanup must restore session ownership")
+            .workspace_cleanup
+            .lock()
+            .await
+            .is_some();
+        let process_retained_after_stale = entry
+            .agent_process
+            .shared_process
+            .active_sessions
+            .read()
+            .await
+            .contains(&session_id);
+        log.append(format!(
+            "first={first:#}\nsecond={second:#}\nstale={stale:#}\nretained_first={retained_after_first}\nretained_second={retained_after_second}\nretained_stale={retained_after_stale}\nprocess_retained_stale={process_retained_after_stale}"
+        ));
+        assert!(
+            retained_after_first
+                && retained_after_second
+                && retained_after_stale
+                && process_retained_after_stale,
+            "failed cleanup must retain exact ownership in both registries; log={}",
+            log.0.display()
+        );
+        assert_eq!(
+            first.to_string(),
+            second.to_string(),
+            "terminal retries must execute the same exact obligation"
+        );
+        assert_eq!(
+            first.root_cause().to_string(),
+            stale.root_cause().to_string(),
+            "stale removal must retry the same exact obligation"
+        );
+        stop_test_agent(&entry).await;
+    }
+
+    #[tokio::test]
+    async fn access_point_launch_rollback_restores_ownership_when_cleanup_fails() {
+        let log = FailureLog::new("access-point-launch-rollback-ownership");
+        let branch_id = format!("m19-rollback-missing-{}", uuid::Uuid::new_v4());
+        let planned_clone = format!("pool/work-ah_branch_{branch_id}");
+        let (registry, entry) = test_access_point_session(
+            WorkspaceCleanupArgs {
+                cleanup_token: format!("zfs:branch:{planned_clone}"),
+                exec_path: PathBuf::from(format!("/unused/{planned_clone}")),
+            },
+            Duration::from_secs(60),
+        )
+        .await;
+        let session_id = entry.entry.session_id().to_string();
+
+        let cleanup_error =
+            rollback_registered_access_point_session(&registry, &session_id, &entry)
+                .await
+                .expect_err("failed launch cleanup must remain owned for retry");
+        let restored = registry
+            .get(&session_id)
+            .await
+            .expect("failed rollback cleanup must restore registry ownership");
+        let process_retained = entry
+            .agent_process
+            .shared_process
+            .active_sessions
+            .read()
+            .await
+            .contains(&session_id);
+        let exact_token = restored
+            .workspace_cleanup
+            .lock()
+            .await
+            .as_ref()
+            .map(|cleanup| cleanup.cleanup_token.clone());
+        log.append(format!(
+            "error={cleanup_error:#}\nregistry_restored={} process_retained={process_retained} exact_token={exact_token:?}",
+            Arc::ptr_eq(&restored, &entry)
+        ));
+        assert!(
+            Arc::ptr_eq(&restored, &entry) && process_retained,
+            "failed cleanup must restore the exact detached owner in both registries; log={}",
+            log.0.display()
+        );
+        assert_eq!(
+            exact_token.as_deref(),
+            Some(format!("zfs:branch:{planned_clone}").as_str()),
+            "rollback must retain the exact cleanup obligation; log={}",
+            log.0.display()
+        );
+        stop_test_agent(&entry).await;
+    }
+
+    #[test]
+    fn access_point_launch_failure_reports_cleanup_failure() {
+        let log = FailureLog::new("access-point-launch-and-cleanup-failure");
+        let error = combine_access_point_failure_and_cleanup(
+            anyhow::anyhow!("injected access-point launch failure"),
+            Err(anyhow::anyhow!("injected durable cleanup failure")),
+        )
+        .expect_err("both failures must be returned");
+        let rendered = format!("{error:#}");
+        log.append(&rendered);
+        assert!(rendered.contains("injected access-point launch failure"));
+        assert!(rendered.contains("injected durable cleanup failure"));
+    }
+
+    #[test]
+    fn access_point_isolation_failure_never_falls_back_to_host_workspace() {
+        let log = FailureLog::new("access-point-isolation-fails-closed");
+        let source = Path::new("/sensitive/host/workspace");
+        let error = require_access_point_workspace(
+            Err(anyhow::anyhow!("injected provider-chain exhaustion")),
+            source,
+        )
+        .expect_err("failed isolation must reject access-point session creation");
+        let rendered = format!("{error:#}");
+        log.append(&rendered);
+        assert!(
+            rendered.contains("refusing host-workspace fallback")
+                && rendered.contains("/sensitive/host/workspace")
+                && rendered.contains("injected provider-chain exhaustion"),
+            "unexpected fail-closed error: {rendered}; log={}",
+            log.0.display()
+        );
     }
 
     #[test]

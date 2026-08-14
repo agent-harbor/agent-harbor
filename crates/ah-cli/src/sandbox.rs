@@ -67,20 +67,27 @@ impl SandboxPreparedWorkspace {
         self.workspace
     }
 
-    fn cleanup(&mut self, workspace_path: &Path) {
+    async fn cleanup(&mut self, workspace_path: &Path) -> Result<()> {
         if self.workspace.provider == SnapshotProviderKind::Disable {
-            return;
+            return Ok(());
+        }
+
+        if self.workspace.provider == SnapshotProviderKind::Zfs {
+            (crate::agent::workspace::WorkspaceCleanupArgs {
+                cleanup_token: self.workspace.cleanup_token.clone(),
+                exec_path: self.workspace.exec_path.clone(),
+            })
+            .run(None)
+            .await
+            .context("failed to clean up durable sandbox ZFS workspace")?;
+            return Ok(());
         }
 
         if let Some(provider) = self.cleanup_provider.take() {
-            if let Err(err) = provider.cleanup(&self.workspace.cleanup_token) {
-                tracing::warn!(
-                    cleanup_token = self.workspace.cleanup_token,
-                    error = %err,
-                    "Failed to cleanup sandbox workspace"
-                );
-            }
-            return;
+            provider
+                .cleanup(&self.workspace.cleanup_token)
+                .context("failed to clean up sandbox workspace")?;
+            return Ok(());
         }
 
         cleanup_prepared_workspace(
@@ -88,6 +95,21 @@ impl SandboxPreparedWorkspace {
             self.workspace.provider.clone(),
             &self.workspace.cleanup_token,
         );
+        Ok(())
+    }
+}
+
+fn combine_sandbox_execution_and_workspace_cleanup<T>(
+    execution: Result<T>,
+    cleanup: Result<()>,
+) -> Result<T> {
+    match (execution, cleanup) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(cleanup_error)) => Err(cleanup_error),
+        (Err(error), Err(cleanup_error)) => Err(error.context(format!(
+            "sandbox execution failed and workspace cleanup remains retryable: {cleanup_error:#}"
+        ))),
     }
 }
 
@@ -1130,7 +1152,7 @@ impl SandboxRunArgs {
                     tracing::info!("Sandbox command completed successfully");
                 });
 
-            prepared_workspace.cleanup(&workspace_path);
+            let workspace_cleanup = prepared_workspace.cleanup(&workspace_path).await;
 
             tracing::info!(
                 target: "ah::sandbox::phases",
@@ -1139,7 +1161,7 @@ impl SandboxRunArgs {
                 "Sandbox cleanup completed"
             );
 
-            outcome
+            combine_sandbox_execution_and_workspace_cleanup(outcome, workspace_cleanup)
         };
 
         #[cfg(target_os = "macos")]
@@ -1703,7 +1725,7 @@ impl SandboxRunArgs {
                 "Command execution finished"
             );
 
-            prepared_workspace.cleanup(&workspace_path);
+            let workspace_cleanup = prepared_workspace.cleanup(&workspace_path).await;
 
             tracing::info!(
                 target: "ah::sandbox::phases",
@@ -1712,7 +1734,7 @@ impl SandboxRunArgs {
                 "Sandbox cleanup completed"
             );
 
-            result
+            combine_sandbox_execution_and_workspace_cleanup(result, workspace_cleanup)
         };
 
         #[cfg(target_os = "windows")]
@@ -1939,13 +1961,16 @@ impl SandboxRunArgs {
                     // Requirements"), the shim is the ONLY thing preventing
                     // writes from leaking to the host in interpose mode.
                     // No shim → guaranteed isolation violation → fail loud.
-                    prepared_workspace.cleanup(&workspace_path);
-                    return Err(anyhow::anyhow!(
+                    let execution = Err(anyhow::anyhow!(
                         "AgentFS interpose mode requires the shim DLL \
                          `agentfs_interpose_shim.dll`, which was not found in \
                          target/release or target/debug.\n\
                          Build it with: cargo build --release -p agentfs-interpose-shim"
                     ));
+                    return combine_sandbox_execution_and_workspace_cleanup(
+                        execution,
+                        prepared_workspace.cleanup(&workspace_path).await,
+                    );
                 } else {
                     tracing::warn!(
                         "AgentFS interpose shim not found; writes inside the \
@@ -2018,13 +2043,16 @@ impl SandboxRunArgs {
                 ) {
                     Ok(d) => d,
                     Err(e) => {
-                        prepared_workspace.cleanup(&workspace_path);
-                        return Err(e.context(
+                        let execution = Err(e.context(
                             "failed to launch agentfs-daemon for interpose mode \
-                             — refusing to proceed because falling back to an \
+                             - refusing to proceed because falling back to an \
                              unhooked syscall would leak writes to the host \
                              workspace (AgentFS.md:127-134)",
                         ));
+                        return combine_sandbox_execution_and_workspace_cleanup(
+                            execution,
+                            prepared_workspace.cleanup(&workspace_path).await,
+                        );
                     }
                 };
                 let pipe_name = daemon.pipe_name.clone();
@@ -2271,7 +2299,7 @@ impl SandboxRunArgs {
                 "Command execution finished"
             );
 
-            prepared_workspace.cleanup(&workspace_path);
+            let workspace_cleanup = prepared_workspace.cleanup(&workspace_path).await;
 
             tracing::info!(
                 target: "ah::sandbox::phases",
@@ -2280,7 +2308,7 @@ impl SandboxRunArgs {
                 "Sandbox cleanup completed"
             );
 
-            if exit_code == 0 {
+            let execution = if exit_code == 0 {
                 tracing::info!("Windows sandbox command completed successfully");
                 Ok(())
             } else {
@@ -2288,15 +2316,19 @@ impl SandboxRunArgs {
                     "Sandboxed command exited with code {}",
                     exit_code
                 ))
-            }
+            };
+            combine_sandbox_execution_and_workspace_cleanup(execution, workspace_cleanup)
         };
 
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         let result: Result<()> = {
-            prepared_workspace.cleanup(&workspace_path);
-            Err(anyhow::anyhow!(
+            let execution = Err(anyhow::anyhow!(
                 "Sandbox functionality is only available on Linux, macOS, and Windows"
-            ))
+            ));
+            combine_sandbox_execution_and_workspace_cleanup(
+                execution,
+                prepared_workspace.cleanup(&workspace_path).await,
+            )
         };
 
         result
@@ -2340,6 +2372,66 @@ pub async fn prepare_workspace_with_fallback(
     )
     .await?
     .into_workspace())
+}
+
+#[cfg(feature = "zfs")]
+async fn prepare_durable_zfs_workspace(
+    workspace_path: &Path,
+    mode: WorkingCopyMode,
+    existing_branch: Option<&str>,
+) -> Result<SandboxPreparedWorkspace> {
+    if existing_branch.is_some() {
+        anyhow::bail!(
+            "an existing ZFS branch must be entered through `ah branch create --exec` or \
+             `AH_BRANCH_EXEC_PATH`; refusing an untracked nested clone"
+        );
+    }
+    let branch_id = crate::agent::branch::new_branch_owner_id();
+    let db = crate::agent::branch::open_branch_intent_db().await?;
+    let store = ah_local_db::ResourceIntentStore::new(db.pool());
+    let prepared = crate::agent::workspace::WorkspacePrepareArgs {
+        working_copy: mode,
+        fs_snapshots: FsSnapshotsType::Zfs,
+        cwd: Some(workspace_path.to_path_buf()),
+        from_snapshot: None,
+        json: false,
+        task_id: None,
+        base_branch: None,
+    }
+    .prepare_with_zfs_intent(&branch_id, &store)
+    .await?;
+    let output = prepared.output;
+    let cleanup_token = output
+        .cleanup_token
+        .ok_or_else(|| anyhow::anyhow!("durable ZFS preparation returned no cleanup token"))?;
+    if let Err(error) = crate::agent::workspace::spawn_workspace_owner_heartbeat(
+        &branch_id,
+        std::process::id(),
+        Some((&cleanup_token, &output.exec_path)),
+    )
+    .await
+    {
+        let cleanup_result = (crate::agent::workspace::WorkspaceCleanupArgs {
+            cleanup_token: cleanup_token.clone(),
+            exec_path: output.exec_path.clone(),
+        })
+        .run(None)
+        .await;
+        return Err(match cleanup_result {
+            Ok(()) => error.context("sandbox ZFS heartbeat handoff failed; workspace cleaned up"),
+            Err(cleanup_error) => error.context(format!(
+                "sandbox ZFS heartbeat handoff failed and cleanup remains retryable: {cleanup_error}"
+            )),
+        });
+    }
+    Ok(SandboxPreparedWorkspace::without_provider(
+        PreparedWorkspace {
+            exec_path: output.exec_path,
+            working_copy: mode,
+            provider: SnapshotProviderKind::Zfs,
+            cleanup_token,
+        },
+    ))
 }
 
 async fn prepare_workspace_with_fallback_owned(
@@ -2828,39 +2920,9 @@ async fn prepare_workspace_with_fallback_owned(
                         "Trying ZFS workspace preparation mode"
                     );
 
-                    // Use branch reuse if a branch_id was provided
-                    let result = if let Some(existing_branch) = branch_id {
-                        tracing::info!(
-                            branch_id = %existing_branch,
-                            "Reusing existing ZFS clone for persistence"
-                        );
-                        provider.prepare_writable_workspace_with_branch(
-                            workspace_path,
-                            mode,
-                            existing_branch,
-                        )
-                    } else {
-                        provider.prepare_writable_workspace(workspace_path, mode)
-                    };
-
-                    match result {
-                        Ok(workspace) => {
-                            tracing::info!(
-                                provider = "ZFS",
-                                mode = ?workspace.working_copy,
-                                branch_reused = branch_id.is_some(),
-                                "Successfully prepared ZFS workspace"
-                            );
-                            return Ok(SandboxPreparedWorkspace::with_provider(
-                                workspace, provider,
-                            ));
-                        }
-                        Err(err) => {
-                            return Err(anyhow::anyhow!(
-                                "ZFS provider explicitly requested but failed: {err}"
-                            ));
-                        }
-                    }
+                    return prepare_durable_zfs_workspace(workspace_path, mode, branch_id)
+                        .await
+                        .context("ZFS provider explicitly requested but failed");
                 }
                 return Err(anyhow::anyhow!(
                     "ZFS provider explicitly requested but not available"
@@ -3048,16 +3110,14 @@ async fn prepare_workspace_with_fallback_owned(
                 if capabilities.score > 0 {
                     let mode = WorkingCopyMode::Isolated;
                     tracing::debug!(mode = ?mode, "Trying ZFS workspace preparation mode");
-                    match provider.prepare_writable_workspace(workspace_path, mode) {
+                    match prepare_durable_zfs_workspace(workspace_path, mode, branch_id).await {
                         Ok(workspace) => {
                             tracing::info!(
                                 provider = "ZFS",
                                 mode = ?workspace.working_copy,
                                 "Successfully prepared ZFS workspace (auto-selected)"
                             );
-                            return Ok(SandboxPreparedWorkspace::with_provider(
-                                workspace, provider,
-                            ));
+                            return Ok(workspace);
                         }
                         Err(err) => {
                             tracing::debug!("ZFS provider failed: {}", err);
@@ -5657,6 +5717,23 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
+    struct FailureLog(PathBuf);
+
+    impl Drop for FailureLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write as _;
+
+                let size = std::fs::metadata(&self.0).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.0.display()
+                );
+            }
+        }
+    }
+
     fn sandbox_run_args_for_test() -> SandboxRunArgs {
         SandboxRunArgs {
             sandbox_type: "local".to_string(),
@@ -5914,8 +5991,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn prepared_sandbox_workspace_keeps_provider_alive_until_cleanup() {
+    #[tokio::test]
+    async fn prepared_sandbox_workspace_keeps_provider_alive_until_cleanup() {
+        let log = std::env::temp_dir().join(format!(
+            "ah-sandbox-provider-lifetime-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&log, "sandbox provider ownership lifetime\n")
+            .expect("create sandbox test log");
+        let _failure_log = FailureLog(log.clone());
         let events = Arc::new(Mutex::new(Vec::new()));
         let provider = RecordingProvider {
             events: Arc::clone(&events),
@@ -5940,8 +6025,51 @@ mod tests {
             "provider must remain alive while the command workdir is still being used"
         );
 
-        prepared.cleanup(Path::new("/source/repo"));
-        assert_eq!(&*events.lock().unwrap(), &["cleanup", "drop"]);
+        prepared
+            .cleanup(Path::new("/source/repo"))
+            .await
+            .expect("cleanup recording workspace");
+        let actual = events.lock().unwrap().clone();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .and_then(|mut file| {
+                use std::io::Write as _;
+                writeln!(file, "events={actual:?}")
+            })
+            .expect("append sandbox test log");
+        assert_eq!(actual, ["cleanup", "drop"], "log={}", log.display());
+    }
+
+    #[test]
+    fn sandbox_completion_reports_retryable_workspace_cleanup_failure() {
+        let log = std::env::temp_dir().join(format!(
+            "ah-sandbox-cleanup-composition-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _failure_log = FailureLog(log.clone());
+        let combined = combine_sandbox_execution_and_workspace_cleanup::<()>(
+            Err(anyhow::anyhow!("sandbox command failed")),
+            Err(anyhow::anyhow!("ZFS absence not confirmed")),
+        )
+        .expect_err("both failures must remain visible");
+        let cleanup_only = combine_sandbox_execution_and_workspace_cleanup(
+            Ok(()),
+            Err(anyhow::anyhow!("cleanup failed")),
+        )
+        .expect_err("successful command must not hide cleanup failure");
+        std::fs::write(
+            &log,
+            format!("combined={combined:#}\ncleanup_only={cleanup_only:#}\n"),
+        )
+        .expect("write sandbox cleanup log");
+
+        let rendered = format!("{combined:#}");
+        assert!(rendered.contains("sandbox command failed"));
+        assert!(rendered.contains("workspace cleanup remains retryable"));
+        assert!(rendered.contains("ZFS absence not confirmed"));
+        assert!(cleanup_only.to_string().contains("cleanup failed"));
     }
 
     /// Tests parse_bool_flag handles yes/no, true/false, 1/0 values.

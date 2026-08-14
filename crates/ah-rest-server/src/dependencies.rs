@@ -63,9 +63,63 @@ pub trait ConversationPdfRenderer: Send + Sync {
     async fn render_pdf(&self, html: &str) -> anyhow::Result<Vec<u8>>;
 }
 
+/// Cancellation-safe ownership of one complete dormant-resume attempt.
+/// Dropping the value releases admission even when the request future is
+/// cancelled before allocation or launch completes.
+pub struct ResumeTaskReservation {
+    release: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl std::fmt::Debug for ResumeTaskReservation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ResumeTaskReservation")
+            .field("active", &self.release.is_some())
+            .finish()
+    }
+}
+
+impl ResumeTaskReservation {
+    pub(crate) fn new(release: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            release: Some(Box::new(release)),
+        }
+    }
+
+    pub fn noop() -> Self {
+        Self { release: None }
+    }
+}
+
+impl Drop for ResumeTaskReservation {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
+}
+
+/// Determines which side owns dormant-session filesystem materialization.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResumeMaterialization {
+    /// The controller resumes its own runtime; the REST server must not inspect
+    /// or fork a workspace that may be remote or synthetic.
+    ControllerOwned,
+    /// The REST server runs the durable local fork/import/launch recipe before
+    /// handing the exact launch configuration to the controller.
+    LocalFilesystemFork,
+}
+
 /// Task control surface that can be injected into handlers
 #[async_trait]
 pub trait TaskController: Send + Sync {
+    /// Declare where dormant-session filesystem materialization is owned.
+    /// Remote and synthetic controllers use the controller-owned default;
+    /// Agent Harbor's production local executor opts into the fenced fork path.
+    fn resume_materialization(&self) -> ResumeMaterialization {
+        ResumeMaterialization::ControllerOwned
+    }
+
     /// Stop a running task/session
     async fn stop_task(&self, session_id: &str) -> anyhow::Result<()>;
 
@@ -77,6 +131,29 @@ pub trait TaskController: Send + Sync {
     /// Resume a paused task/session (best-effort; may be a no-op if backend lacks support).
     async fn resume_task(&self, _session_id: &str) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// Reserve the complete dormant-resume recipe before it can allocate a
+    /// workspace. Implementations without local allocation may use the no-op
+    /// default; the production executor rejects duplicate or already-running
+    /// session ids here.
+    async fn reserve_resumed_task(
+        &self,
+        _session_id: &str,
+    ) -> anyhow::Result<ResumeTaskReservation> {
+        Ok(ResumeTaskReservation::noop())
+    }
+
+    /// Launch a fresh process for a dormant-session continuation. Test and
+    /// remote controllers may model this with their existing resume boundary;
+    /// the production executor consumes the exact forked launch config and
+    /// owns the resulting process for its entire lifetime.
+    async fn launch_resumed_task(
+        &self,
+        session_id: &str,
+        _launch_config: &ah_core::AgentLaunchConfig,
+    ) -> anyhow::Result<()> {
+        self.resume_task(session_id).await
     }
 
     /// Force-cancel a running task/session.
@@ -129,6 +206,10 @@ pub trait TaskController: Send + Sync {
 
 #[async_trait]
 impl TaskController for TaskExecutor {
+    fn resume_materialization(&self) -> ResumeMaterialization {
+        ResumeMaterialization::LocalFilesystemFork
+    }
+
     async fn stop_task(&self, session_id: &str) -> anyhow::Result<()> {
         self.stop_task(session_id).await?;
         Ok(())
@@ -140,6 +221,21 @@ impl TaskController for TaskExecutor {
 
     async fn resume_task(&self, session_id: &str) -> anyhow::Result<()> {
         self.resume_task(session_id).await
+    }
+
+    async fn reserve_resumed_task(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<ResumeTaskReservation> {
+        self.reserve_resumed_task(session_id).await
+    }
+
+    async fn launch_resumed_task(
+        &self,
+        session_id: &str,
+        launch_config: &ah_core::AgentLaunchConfig,
+    ) -> anyhow::Result<()> {
+        self.launch_resumed_task(session_id, launch_config).await
     }
 
     async fn cancel_task(&self, session_id: &str) -> anyhow::Result<()> {

@@ -389,6 +389,7 @@ pub use models::{
     CreateTaskParams,
     // Workspace types (team-aware store, Org-Team OT4)
     CreateWorkspaceParams,
+    DeleteZfsStartingPointClosureClaim,
     // Draft types
     DraftRecord,
     DraftStore,
@@ -409,6 +410,7 @@ pub use models::{
     LoginRequestRecord,
     LoginRequestStore,
     LoginStatus,
+    PublishZfsStartingPointClosure,
     RecordLayer3ProjectImageArtifactParams,
     RecordLayer4BranchStartingPointArtifactParams,
     // Recordings index (Dev-VM-Sessions M3 AHR streaming HWM + finalize state)
@@ -439,6 +441,9 @@ pub use models::{
     UpdateTaskParams,
     WorkspaceRecord,
     WorkspaceStore,
+    ZFS_STARTING_POINT_CANDIDATE_KIND,
+    ZFS_STARTING_POINT_CLOSURE_KIND,
+    ZfsStartingPointClosureIdentity,
     test_insert_minimal_session_row,
 };
 

@@ -9,9 +9,17 @@ use std::process::Command;
 use std::time::SystemTime;
 
 use ah_config_types::branch::{BranchConfig, CommandHook};
-use ah_fs_snapshots::cleanup::{BranchActivity, branch_listing, reap_branch_closure};
-use ah_fs_snapshots::resource_provider::local_resource_providers;
-use ah_local_db::{Database, HookConsentStore, ResourceIntentStore};
+use ah_fs_snapshots::cleanup::{
+    BranchActivity, CleanupExecution, branch_listing, reap_branch_closure,
+};
+use ah_fs_snapshots::resource_provider::{
+    DestroyOutcome, ResourceProviderKind, local_resource_providers,
+};
+#[cfg(test)]
+use ah_local_db::{Database, ResourceIntent};
+use ah_local_db::{
+    HookConsentStore, ResourceIntentState, ResourceIntentStore, ResourceProvider as LedgerProvider,
+};
 use ah_rest_api_contract::{
     CreateAgentFsBranchRequest, CreateAgentFsShareRequest, ListAgentFsBranchesQuery,
 };
@@ -20,7 +28,9 @@ use clap::{Args, Subcommand};
 use config_core::provenance::Scope;
 use serde_json::json;
 
-use crate::agent::workspace::WorkspacePrepareArgs;
+use crate::agent::workspace::{
+    WorkspaceCleanupArgs, WorkspacePrepareArgs, durable_zfs_cleanup_token,
+};
 use crate::config::{Config, ConfigResult};
 use crate::rest_cli::{
     RestTargetArgs, encode_path_segment_path, print_json, write_stdout, write_stdout_line,
@@ -201,7 +211,7 @@ impl BranchResourcesArgs {
     /// age/idle and flagging abandoned ones. Pure classification lives in
     /// `ah_fs_snapshots::cleanup::branch_listing`.
     async fn run(self, json_output: bool) -> Result<()> {
-        let db = Database::open_default().await.context("Failed to open local database")?;
+        let db = crate::agent::branch::open_branch_intent_db().await?;
         let store = ResourceIntentStore::new(db.pool());
         let branches = store.list_branches().await.context("Failed to list resource branches")?;
         let now = SystemTime::now();
@@ -272,11 +282,21 @@ impl BranchRmArgs {
         }
 
         let deployment_id =
-            std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "local".to_string());
-        let providers = local_resource_providers();
-        let executed = reap_branch_closure(&self.branch_id, &deployment_id, &providers)
-            .await
-            .with_context(|| format!("Failed to reap resource closure for {}", self.branch_id))?;
+            std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".to_string());
+        let db = crate::agent::branch::open_branch_intent_db().await?;
+        let store = ResourceIntentStore::new(db.pool());
+        let mut executed = cleanup_durable_zfs_branch(&self.branch_id, &store).await?;
+        let providers: Vec<_> = local_resource_providers()
+            .into_iter()
+            .filter(|provider| provider.kind() != ResourceProviderKind::Zfs)
+            .collect();
+        executed.extend(
+            reap_branch_closure(&self.branch_id, &deployment_id, &providers)
+                .await
+                .with_context(|| {
+                    format!("Failed to reap resource closure for {}", self.branch_id)
+                })?,
+        );
 
         if json_output {
             let rows: Vec<_> = executed
@@ -316,6 +336,40 @@ impl BranchRmArgs {
         }
         Ok(())
     }
+}
+
+async fn cleanup_durable_zfs_branch(
+    branch_id: &str,
+    store: &ResourceIntentStore,
+) -> Result<Vec<CleanupExecution>> {
+    let intents = store.list_for_branch(branch_id).await?;
+    let mut executed = Vec::new();
+    for intent in intents.into_iter().filter(|intent| {
+        intent.provider == LedgerProvider::Zfs
+            && matches!(
+                intent.state,
+                ResourceIntentState::Creating
+                    | ResourceIntentState::Running
+                    | ResourceIntentState::Terminating
+            )
+    }) {
+        let cleanup_token = durable_zfs_cleanup_token(&intent)?;
+        let targets =
+            ah_fs_snapshots::zfs_cleanup_targets(&cleanup_token).map_err(anyhow::Error::from)?;
+        WorkspaceCleanupArgs {
+            cleanup_token,
+            exec_path: PathBuf::from("."),
+        }
+        .run(None)
+        .await
+        .with_context(|| format!("Failed to clean durable ZFS branch {branch_id}"))?;
+        executed.extend(targets.into_iter().map(|identity| CleanupExecution {
+            provider: ResourceProviderKind::Zfs,
+            identity,
+            outcome: DestroyOutcome::Destroyed,
+        }));
+    }
+    Ok(executed)
 }
 
 impl RestBranchListArgs {
@@ -413,6 +467,7 @@ impl RestBranchCreateArgs {
         let working_copy = self.working_copy.unwrap_or(WorkingCopyMode::Isolated);
         let fs_snapshots = self.fs_snapshots.unwrap_or(FsSnapshotsType::Auto);
         let uses_agentfs = create_uses_agentfs(fs_snapshots, working_copy, &source_dir);
+        let session_owned = std::env::var_os("AH_BRANCH_EPHEMERAL_OWNER").is_some();
 
         let prepare_args = WorkspacePrepareArgs {
             working_copy,
@@ -439,12 +494,39 @@ impl RestBranchCreateArgs {
         }
 
         // --- allocation ---
-        let mut output = if uses_agentfs {
-            provision_agentfs_branch_with_obligation(&branch_id, prepare_args).await?
+        let (mut output, owns_zfs_workspace) = if uses_agentfs {
+            (
+                provision_agentfs_branch_with_obligation(&branch_id, prepare_args).await?,
+                false,
+            )
         } else {
-            prepare_args.prepare().await.context("Failed to prepare branch workspace")?
+            let db = crate::agent::branch::open_branch_intent_db().await?;
+            let store = ResourceIntentStore::new(db.pool());
+            let prepared = if session_owned {
+                prepare_args.prepare_with_zfs_intent(&branch_id, &store).await
+            } else {
+                prepare_args.prepare_with_persistent_zfs_intent(&branch_id, &store).await
+            }
+            .context("Failed to prepare branch workspace")?;
+            let owns_zfs = prepared.zfs_intent.is_some();
+            (prepared.output, owns_zfs)
         };
         output.branch_id = Some(branch_id.clone());
+
+        if owns_zfs_workspace
+            && session_owned
+            && std::env::var_os("AH_BRANCH_DISABLE_AUTO_HEARTBEAT").is_none()
+        {
+            if let Err(error) = spawn_branch_owner_heartbeat(&branch_id, &output).await {
+                let cleanup = cleanup_created_branch(&output).await;
+                return Err(branch_creation_failure_with_cleanup(
+                    error,
+                    cleanup,
+                    "branch heartbeat handoff failed; branch cleaned up",
+                    "branch heartbeat handoff failed and cleanup remains retryable",
+                ));
+            }
+        }
 
         // --- post-create hook (INSIDE the new branch, AFTER allocation) ---
         if let Some(resolved) = &post_hook {
@@ -468,8 +550,13 @@ impl RestBranchCreateArgs {
             if let Err(err) = result {
                 // A failed bootstrap must not leave a half-prepared branch behind:
                 // discharge the obligation by tearing the branch down.
-                cleanup_created_branch(&output);
-                return Err(err.context("branch post-create hook failed; branch cleaned up"));
+                let cleanup = cleanup_created_branch(&output).await;
+                return Err(branch_creation_failure_with_cleanup(
+                    err,
+                    cleanup,
+                    "branch post-create hook failed; branch cleaned up",
+                    "branch post-create hook failed and cleanup remains retryable",
+                ));
             }
         }
 
@@ -490,6 +577,43 @@ impl RestBranchCreateArgs {
 
         emit_branch_create_output(&output, json)
     }
+}
+
+async fn spawn_branch_owner_heartbeat(
+    branch_id: &str,
+    workspace: &WorkspacePrepareOutput,
+) -> Result<()> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+    let mut system = System::new();
+    let current = Pid::from_u32(std::process::id());
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[current]),
+        true,
+        ProcessRefreshKind::everything(),
+    );
+    let parent = system
+        .process(current)
+        .and_then(|process| process.parent())
+        .ok_or_else(|| anyhow::anyhow!("cannot identify branch owner process"))?;
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[parent]),
+        true,
+        ProcessRefreshKind::everything(),
+    );
+    let cleanup_token = workspace
+        .cleanup_token
+        .as_deref()
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("ZFS branch owner heartbeat requires a cleanup token"))?;
+    crate::agent::workspace::spawn_workspace_owner_heartbeat(
+        branch_id,
+        parent.as_u32(),
+        Some((cleanup_token, &workspace.exec_path)),
+    )
+    .await
+    .context("failed to start branch owner heartbeat")?;
+    Ok(())
 }
 
 /// Which lifecycle hook is being resolved (for error/audit messages).
@@ -952,8 +1076,8 @@ fn create_uses_agentfs(
 /// `cleanup_token` (or `exec_path`) is written back as the resource identity.
 ///
 /// NOTE: durable-ledger recording for the *non-AgentFS* providers (git/zfs/
-/// btrfs) is intentionally out of M17 scope — those keep the `cleanup_token`
-/// contract only. See the milestone.
+/// Other providers retain their cleanup-token contract. ZFS write-ahead is
+/// handled by `WorkspacePrepareArgs::prepare_with_zfs_intent` (M19).
 async fn provision_agentfs_branch_with_obligation(
     owner_id: &str,
     prepare_args: WorkspacePrepareArgs,
@@ -987,30 +1111,31 @@ async fn provision_agentfs_branch_with_obligation(
 
 /// Tear down a just-created branch when a post-create hook fails, using the
 /// provider-specific cleanup keyed by the `cleanup_token`.
-fn cleanup_created_branch(output: &WorkspacePrepareOutput) {
+async fn cleanup_created_branch(output: &WorkspacePrepareOutput) -> Result<()> {
     let Some(token) = output.cleanup_token.as_deref() else {
-        return;
+        return Ok(());
     };
     if token.is_empty() {
-        return;
+        return Ok(());
     }
-    let provider: Option<Box<dyn ah_fs_snapshots::FsSnapshotProvider>> =
-        if token.starts_with("git:") {
-            Some(Box::new(ah_fs_snapshots::GitProvider::new()))
-        } else if token.starts_with("agentfs:") {
-            Some(Box::new(ah_fs_snapshots::AgentFsProvider::new()))
-        } else {
-            ah_fs_snapshots::provider_for(&output.exec_path).ok()
-        };
-    if let Some(provider) = provider {
-        if let Err(err) = provider.cleanup(token) {
-            tracing::warn!(
-                target: "ah::branch::hooks",
-                cleanup_token = token,
-                error = %err,
-                "failed to clean up branch after post-create hook failure"
-            );
-        }
+    (WorkspaceCleanupArgs {
+        cleanup_token: token.to_string(),
+        exec_path: output.exec_path.clone(),
+    })
+    .run(None)
+    .await
+    .with_context(|| format!("failed to clean up newly created branch {token}"))
+}
+
+fn branch_creation_failure_with_cleanup(
+    error: anyhow::Error,
+    cleanup: Result<()>,
+    cleaned_context: &'static str,
+    retryable_context: &'static str,
+) -> anyhow::Error {
+    match cleanup {
+        Ok(()) => error.context(cleaned_context),
+        Err(cleanup_error) => error.context(format!("{retryable_context}: {cleanup_error:#}")),
     }
 }
 
@@ -1152,4 +1277,299 @@ fn validate_duration_hint(value: &str) -> Result<()> {
         bail!("--expires uses an unsupported unit; use s, m, h, or d");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_local_db::{PoolConfig, ResourceIntentPlan, ResourceIntentState, ResourceProvider};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn test_log(name: &str) -> PathBuf {
+        let dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-logs/rest-branch-command");
+        std::fs::create_dir_all(&dir).expect("create log directory");
+        let path = dir.join(format!(
+            "{name}-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, format!("test={name}\n")).expect("create unique test log");
+        path
+    }
+
+    fn append_test_log(path: &Path, line: impl AsRef<str>) {
+        use std::io::Write as _;
+
+        let mut log = std::fs::OpenOptions::new().append(true).open(path).expect("open test log");
+        writeln!(log, "{}", line.as_ref()).expect("append test log");
+    }
+
+    struct FailureLog<'a>(&'a Path);
+
+    impl Drop for FailureLog<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write as _;
+
+                let size = std::fs::metadata(self.0).map(|meta| meta.len()).unwrap_or(0);
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(stderr, "test log: {} ({size} bytes)", self.0.display());
+            }
+        }
+    }
+
+    #[test]
+    fn branch_creation_cleanup_failure_remains_explicitly_retryable() {
+        let log = test_log("branch-creation-cleanup-failure-remains-retryable");
+        let _failure_log = FailureLog(&log);
+
+        let error = branch_creation_failure_with_cleanup(
+            anyhow::anyhow!("post-create hook rejected the workspace"),
+            Err(anyhow::anyhow!("snapshot daemon unavailable")),
+            "branch post-create hook failed; branch cleaned up",
+            "branch post-create hook failed and cleanup remains retryable",
+        );
+        let rendered = format!("{error:#}");
+        append_test_log(&log, &rendered);
+
+        assert!(
+            rendered.contains("cleanup remains retryable: snapshot daemon unavailable"),
+            "cleanup failure must be preserved; log={}",
+            log.display()
+        );
+        assert!(
+            !rendered.contains("branch cleaned up"),
+            "a failed cleanup must not be reported as terminal; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn zfs_branch_rm_token_is_derived_from_exact_durable_intent_plan() {
+        let log = test_log("zfs-branch-rm-token-from-durable-intent");
+        let _failure_log = FailureLog(&log);
+        let intent = |resource_kind: &str, planned_name: &str| ResourceIntent {
+            id: format!("intent-{resource_kind}"),
+            branch_id: "branch-rm".to_string(),
+            provider: LedgerProvider::Zfs,
+            resource_kind: resource_kind.to_string(),
+            planned_name: planned_name.to_string(),
+            idempotency_token: "zfs-workspace:branch-rm".to_string(),
+            state: ResourceIntentState::Running,
+            resource_identity: Some(planned_name.to_string()),
+            created_at: "2026-08-13T00:00:00Z".to_string(),
+            last_seen: "2026-08-13T00:00:00Z".to_string(),
+        };
+
+        let closure = intent(
+            "persistent-workspace-closure",
+            "tank/work-ah_branch_branch-rm",
+        );
+        let closure_token = durable_zfs_cleanup_token(&closure).expect("closure cleanup token");
+        assert_eq!(
+            ah_fs_snapshots::zfs_cleanup_targets(&closure_token).expect("parse closure token"),
+            vec![
+                "tank/work-ah_branch_branch-rm".to_string(),
+                "tank/work@ah_snapshot_branch-rm".to_string(),
+            ],
+            "branch rm must target exact clone before exact private origin; log={}",
+            log.display()
+        );
+
+        let restored = intent(
+            "persistent-workspace-clone",
+            "tank/work-ah_branch_branch-rm",
+        );
+        let restored_token = durable_zfs_cleanup_token(&restored).expect("clone cleanup token");
+        assert_eq!(
+            ah_fs_snapshots::zfs_cleanup_targets(&restored_token).expect("parse clone token"),
+            vec!["tank/work-ah_branch_branch-rm".to_string()],
+            "restored starting-point origin must not be included in branch cleanup; log={}",
+            log.display()
+        );
+
+        let malformed = intent("persistent-workspace-closure", "tank/work-attacker");
+        assert!(
+            durable_zfs_cleanup_token(&malformed).is_err(),
+            "planned clone not bound to the durable branch must fail closed; log={}",
+            log.display()
+        );
+        append_test_log(
+            &log,
+            format!("closure={closure_token} restored={restored_token} malformed=rejected"),
+        );
+    }
+
+    #[tokio::test]
+    async fn production_zfs_intent_precedes_substrate_allocation() {
+        let log = test_log("production-zfs-intent-precedes-substrate-allocation");
+        let _failure_log = FailureLog(&log);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(
+            &format!("sqlite:{}", temp.path().join("intents.sqlite").display()),
+            &PoolConfig::default(),
+        )
+        .await
+        .expect("open ledger");
+        let store = ResourceIntentStore::new(db.pool());
+        let plan = ResourceIntentPlan {
+            branch_id: "branch-production-zfs".to_string(),
+            provider: ResourceProvider::Zfs,
+            resource_kind: "workspace-closure".to_string(),
+            planned_name: "tank/work-ah_branch_branch-production-zfs".to_string(),
+            idempotency_token: "zfs-workspace:branch-production-zfs".to_string(),
+        };
+        let allocations = AtomicUsize::new(0);
+        let substrate_identity = "tank/work-ah_branch_branch-production-zfs";
+
+        let uncertain = crate::agent::workspace::production_zfs_allocate_after_intent(
+            &store,
+            &plan,
+            || async {
+                allocations.fetch_add(1, Ordering::SeqCst);
+                let durable = store
+                    .get_by_token(&plan.idempotency_token)
+                    .await?
+                    .expect("intent must exist before allocation callback");
+                assert_eq!(
+                    durable.state,
+                    ResourceIntentState::Creating,
+                    "log={}",
+                    log.display()
+                );
+                Err::<((), String), _>(anyhow::anyhow!(
+                    "simulated hard crash after an uncertain allocation command"
+                ))
+            },
+        )
+        .await;
+        assert!(
+            uncertain.is_err(),
+            "crash boundary must fail; log={}",
+            log.display()
+        );
+        let creating = store
+            .get_by_token(&plan.idempotency_token)
+            .await
+            .expect("read intent")
+            .expect("durable intent");
+        assert_eq!(
+            creating.state,
+            ResourceIntentState::Creating,
+            "log={}",
+            log.display()
+        );
+        assert!(
+            creating.resource_identity.is_none(),
+            "log={}",
+            log.display()
+        );
+        append_test_log(
+            &log,
+            format!(
+                "uncertain_allocation state={:?} identity={:?}",
+                creating.state, creating.resource_identity
+            ),
+        );
+
+        // A fresh reconciler adopts by the planned clone name recovered from
+        // the atomic ZFS properties. The production retry must use that same R2
+        // identity; recording a transport cleanup token here would make replay
+        // fail after exactly the crash boundary R1 is intended to survive.
+        let adopted = store
+            .record_identity(&creating.id, substrate_identity)
+            .await
+            .expect("fresh-process substrate adoption");
+        assert_eq!(
+            adopted.state,
+            ResourceIntentState::Running,
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            adopted.resource_identity.as_deref(),
+            Some(substrate_identity),
+            "log={}",
+            log.display()
+        );
+        append_test_log(&log, format!("fresh_process_adopted={substrate_identity}"));
+
+        for attempt in 0..2 {
+            let (_, intent) = crate::agent::workspace::production_zfs_allocate_after_intent(
+                &store,
+                &plan,
+                || async {
+                    allocations.fetch_add(1, Ordering::SeqCst);
+                    let durable = store
+                        .get_by_token(&plan.idempotency_token)
+                        .await?
+                        .expect("intent must exist before allocation callback");
+                    assert_eq!(
+                        durable.state,
+                        ResourceIntentState::Running,
+                        "log={}",
+                        log.display()
+                    );
+                    assert_eq!(durable.branch_id, plan.branch_id, "log={}", log.display());
+                    assert_eq!(
+                        durable.planned_name,
+                        plan.planned_name,
+                        "log={}",
+                        log.display()
+                    );
+                    assert_eq!(
+                        durable.idempotency_token,
+                        plan.idempotency_token,
+                        "log={}",
+                        log.display()
+                    );
+                    Ok::<_, anyhow::Error>(((), substrate_identity.to_string()))
+                },
+            )
+            .await
+            .expect("write-ahead allocation orchestration");
+            assert_eq!(
+                intent.idempotency_token,
+                plan.idempotency_token,
+                "attempt={attempt}; log={}",
+                log.display()
+            );
+            assert_eq!(
+                intent.resource_identity.as_deref(),
+                Some(substrate_identity),
+                "attempt={attempt}; log={}",
+                log.display()
+            );
+            append_test_log(
+                &log,
+                format!(
+                    "replay_attempt={attempt} state={:?} identity={:?}",
+                    intent.state, intent.resource_identity
+                ),
+            );
+        }
+
+        let intents = store.list_for_branch(&plan.branch_id).await.expect("list intents");
+        assert_eq!(
+            intents.len(),
+            1,
+            "uncertain replay must reuse one durable intent; log={}",
+            log.display()
+        );
+        assert_eq!(
+            allocations.load(Ordering::SeqCst),
+            3,
+            "the fake models one uncertain command and two idempotent replays; log={}",
+            log.display()
+        );
+        append_test_log(
+            &log,
+            format!(
+                "final_intent_count={} allocation_attempts={}",
+                intents.len(),
+                allocations.load(Ordering::SeqCst)
+            ),
+        );
+    }
 }

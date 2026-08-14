@@ -156,49 +156,66 @@ pub async fn take_snapshot(req: SnapshotRequest) -> Result<SnapshotResult> {
     let recorder_socket = req.recorder_socket.clone();
     let working_copy = req.working_copy;
 
-    let label_for_blocking = label.clone();
-    let cleanup_token_for_blocking = cleanup_token.clone();
-
-    let (snapshot, usage): (SnapshotRef, ah_fs_snapshots::SnapshotUsage) = spawn_blocking(
-        move || -> Result<(SnapshotRef, ah_fs_snapshots::SnapshotUsage)> {
-            // When the provider kind is already known (e.g. from sandbox context),
-            // create the provider directly without capability detection. Detection
-            // may fail inside a sandbox where the bind-mounted workspace doesn't
-            // pass the provider's filesystem probes.
-            let provider = match provider_kind {
-                SnapshotProviderKind::Git => Box::new(ah_fs_snapshots::GitProvider::new())
-                    as Box<dyn ah_fs_snapshots::FsSnapshotProvider>,
-                _ => {
-                    // For other providers (ZFS, Btrfs, AgentFS, Auto), use
-                    // capability detection since they need daemon access.
-                    provider_for_kind(&workspace_path, provider_kind)
-                        .context("select snapshot provider")?
-                }
-            };
-            let prepared = PreparedWorkspace {
-                exec_path: workspace_path.clone(),
-                working_copy,
-                provider: provider.kind(),
-                cleanup_token: cleanup_token_for_blocking,
-            };
-            let snap = provider
-                .snapshot_now_with_options(&prepared, label_for_blocking.as_deref(), options)
-                .context("snapshot_now_with_options")?;
-            // Usage probe runs in the same blocking thread so we don't
-            // double-await. Failures here are non-fatal — fall back to
-            // an empty usage report.
-            let usage = provider.snapshot_usage(&snap).unwrap_or_else(|err| {
-                ah_fs_snapshots::SnapshotUsage {
-                    used_bytes: None,
-                    referenced_bytes: None,
-                    captures_content: true,
-                    notes: Some(format!("snapshot_usage probe failed: {}", err)),
-                }
-            });
-            Ok((snap, usage))
-        },
-    )
+    // Provider selection may probe the filesystem and invoke helper commands,
+    // so keep it off the async executor. Splitting selection from allocation
+    // also lets ZFS cross the durable write-ahead boundary before its daemon
+    // mutation while all other providers retain the existing trait path.
+    let (provider, prepared) = spawn_blocking(move || {
+        let provider = match provider_kind {
+            SnapshotProviderKind::Git => Box::new(ah_fs_snapshots::GitProvider::new())
+                as Box<dyn ah_fs_snapshots::FsSnapshotProvider>,
+            _ => provider_for_kind(&workspace_path, provider_kind)
+                .context("select snapshot provider")?,
+        };
+        let prepared = PreparedWorkspace {
+            exec_path: workspace_path,
+            working_copy,
+            provider: provider.kind(),
+            cleanup_token,
+        };
+        Ok::<_, anyhow::Error>((provider, prepared))
+    })
     .await??;
+
+    let (snapshot, usage): (SnapshotRef, ah_fs_snapshots::SnapshotUsage) =
+        if matches!(prepared.provider, SnapshotProviderKind::Zfs) {
+            #[cfg(all(feature = "zfs", unix))]
+            {
+                take_durable_zfs_snapshot(prepared, label.clone()).await?
+            }
+            #[cfg(not(all(feature = "zfs", unix)))]
+            {
+                anyhow::bail!(
+                    "ZFS snapshot selection requires the snapshot service 'zfs' feature on Unix"
+                );
+            }
+        } else {
+            let label_for_blocking = label.clone();
+            spawn_blocking(
+                move || -> Result<(SnapshotRef, ah_fs_snapshots::SnapshotUsage)> {
+                    let snap = provider
+                        .snapshot_now_with_options(
+                            &prepared,
+                            label_for_blocking.as_deref(),
+                            options,
+                        )
+                        .context("snapshot_now_with_options")?;
+                    // Usage probe runs in the same blocking thread so we don't
+                    // double-await. Failures here are non-fatal — fall back to
+                    // an empty usage report.
+                    let usage = provider.snapshot_usage(&snap).unwrap_or_else(|err| {
+                        ah_fs_snapshots::SnapshotUsage {
+                            used_bytes: None,
+                            referenced_bytes: None,
+                            captures_content: true,
+                            notes: Some(format!("snapshot_usage probe failed: {}", err)),
+                        }
+                    });
+                    Ok((snap, usage))
+                },
+            )
+            .await??
+        };
 
     if let Some(socket) = recorder_socket {
         let client = IpcClient::new(socket);
@@ -212,6 +229,86 @@ pub async fn take_snapshot(req: SnapshotRequest) -> Result<SnapshotResult> {
     }
 
     Ok(SnapshotResult { snapshot, usage })
+}
+
+/// Explicitly delete a snapshot through the provider's production lifecycle.
+/// Durable ZFS snapshots must close their matching resource intent; all other
+/// providers retain the synchronous trait behavior on a blocking worker.
+pub async fn delete_snapshot(workspace: &Path, snapshot: &SnapshotRef) -> Result<()> {
+    if matches!(snapshot.provider, SnapshotProviderKind::Zfs)
+        && snapshot.meta.contains_key("resource_intent_token")
+    {
+        #[cfg(all(feature = "zfs", unix))]
+        {
+            let db = ah_local_db::Database::open_daemon_default()
+                .await
+                .context("open resource-intent ledger for retained ZFS deletion")?;
+            let store = ah_local_db::ResourceIntentStore::new(db.pool());
+            ah_fs_snapshots::ZfsProvider::new()
+                .delete_retained_snapshot_after_intent(&store, snapshot)
+                .await
+                .context("delete retained ZFS snapshot after durable intent")?;
+            return Ok(());
+        }
+        #[cfg(not(all(feature = "zfs", unix)))]
+        {
+            anyhow::bail!(
+                "durable ZFS snapshot deletion requires the snapshot service 'zfs' feature on Unix"
+            );
+        }
+    }
+
+    let workspace = workspace.to_path_buf();
+    let snapshot = snapshot.clone();
+    spawn_blocking(move || {
+        let provider = provider_for_kind(&workspace, snapshot.provider.clone())
+            .context("select snapshot provider for deletion")?;
+        provider.delete_snapshot(&snapshot).context("delete snapshot")
+    })
+    .await??;
+    Ok(())
+}
+
+#[cfg(all(feature = "zfs", unix))]
+async fn take_durable_zfs_snapshot(
+    workspace: PreparedWorkspace,
+    label: Option<String>,
+) -> Result<(SnapshotRef, ah_fs_snapshots::SnapshotUsage)> {
+    let operation_id = ah_fs_snapshots::generate_unique_id();
+    let plan_provider = ah_fs_snapshots::ZfsProvider::new();
+    let plan = spawn_blocking(move || {
+        plan_provider
+            .plan_retained_snapshot(&workspace, label.as_deref(), &operation_id)
+            .context("plan retained ZFS snapshot")
+    })
+    .await??;
+
+    let db = ah_local_db::Database::open_daemon_default()
+        .await
+        .context("open resource-intent ledger for retained ZFS snapshot")?;
+    let store = ah_local_db::ResourceIntentStore::new(db.pool());
+    let provider = ah_fs_snapshots::ZfsProvider::new();
+    let (snapshot, _intent) = provider
+        .allocate_retained_snapshot_after_intent(&store, &plan)
+        .await
+        .context("allocate retained ZFS snapshot after durable intent")?;
+
+    let usage_provider = provider.clone();
+    let usage_snapshot = snapshot.clone();
+    let usage = spawn_blocking(move || {
+        use ah_fs_snapshots::FsSnapshotProvider as _;
+        usage_provider.snapshot_usage(&usage_snapshot).unwrap_or_else(|error| {
+            ah_fs_snapshots::SnapshotUsage {
+                used_bytes: None,
+                referenced_bytes: None,
+                captures_content: true,
+                notes: Some(format!("snapshot_usage probe failed: {error}")),
+            }
+        })
+    })
+    .await
+    .context("retained ZFS usage worker failed")?;
+    Ok((snapshot, usage))
 }
 
 #[cfg(test)]
