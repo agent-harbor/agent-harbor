@@ -1,0 +1,63 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# `ah plan new --parallel-tracks`: one plan per track plus a coordination
+# master. Each track's prompt carries a "Focus on the <track> track" suffix, so
+# the rules key off that and a per-track file proves the suffix was actually
+# threaded through rather than every track getting the same prompt.
+
+meta:
+  name: plan-tracks
+  description: One plan per parallel track plus the master file
+  modes: [plan-tracks]
+
+rules:
+  - id: backend
+    prompt_contains: ['Focus on the backend track']
+    responses:
+      - |
+        #+TITLE: Backend Plan
+
+        * Document
+          :PROPERTIES:
+          :current_milestone: M0
+          :END:
+
+        * Milestones
+
+        ** M0: Backend bootstrap
+           :PROPERTIES:
+           :status: planned
+           :END:
+
+        *** Deliverables
+            - [ ] Service skeleton
+
+        *** Verification
+            - test_name: backend_builds
+              status: pending
+
+  - id: frontend
+    prompt_contains: ['Focus on the frontend track']
+    responses:
+      - |
+        #+TITLE: Frontend Plan
+
+        * Document
+          :PROPERTIES:
+          :current_milestone: M0
+          :END:
+
+        * Milestones
+
+        ** M0: Frontend bootstrap
+           :PROPERTIES:
+           :status: planned
+           :END:
+
+        *** Deliverables
+            - [ ] App shell
+
+        *** Verification
+            - test_name: frontend_builds
+              status: pending

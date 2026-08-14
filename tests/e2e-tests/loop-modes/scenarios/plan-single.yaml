@@ -1,0 +1,61 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# `ah plan new`: one milestone file from `milestone-planning.md`, optionally
+# followed by a feasibility review. The plan response is deliberately a WELL
+# FORMED org file — the loop validates structure and a malformed one would be
+# written with a warning, which is a different assertion (plan-malformed).
+
+meta:
+  name: plan-single
+  description: Single-file plan generation, with the optional review pass
+  modes: [plan-single, plan-review]
+
+rules:
+  - id: milestone-planning
+    prompt_contains: ['expert test engineer and engineering manager']
+    responses:
+      - |
+        #+TITLE: Task Manager Plan
+
+        * Document
+          :PROPERTIES:
+          :current_milestone: M0
+          :END:
+
+        * Milestones
+
+        ** M0: Bootstrap
+           :PROPERTIES:
+           :status: planned
+           :END:
+
+        *** Deliverables
+            - [ ] Repository skeleton
+
+        *** Verification
+            - test_name: bootstrap_builds
+              status: pending
+
+        ** M1: Offline sync
+           :PROPERTIES:
+           :status: planned
+           :END:
+
+        *** Deliverables
+            - [ ] Queue edits while offline
+
+        *** Verification
+            - test_name: offline_queue_drains
+              status: pending
+
+  - id: plan-review
+    prompt_contains: ['reviewing a milestone plan']
+    responses:
+      - |
+        ## Feasibility review
+
+        - M0 is well scoped.
+        - M1 depends on M0 and says so.
+
+        No blocking feasibility issues.

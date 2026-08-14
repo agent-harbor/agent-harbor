@@ -107,7 +107,7 @@ describe('ah spec new --quick', () => {
 });
 
 describe('ah spec new --deep', () => {
-  it('writes the document set, the index, and hands off to refinement', async () => {
+  it('writes the document set and the index, and announces refinement', async () => {
     const log = vi.spyOn(console, 'log');
     const { deps, prompts } = scripted(prompt => (prompt.includes('API') ? '# API' : '# Document'));
 
@@ -122,11 +122,14 @@ describe('ah spec new --deep', () => {
     expect(index).toContain('[PRD.md](PRD.md)');
     expect(index).toContain('Product Requirements Document');
 
-    // The handoff is what makes deep "deep".
+    // Deep announces the refinement phase rather than nesting it. Generation
+    // runs daemon-free because `ah ask` reaches providers directly; a campaign
+    // that orchestrates sub-sessions needs a daemon, so nesting it made
+    // generation block for two minutes on something it never uses. `ah spec
+    // new --deep` therefore invokes refinement as a second step.
     const printed = log.mock.calls.flat().join('\n');
-    expect(printed).toContain('@run-script');
-    expect(printed).toContain('spec-refine.js');
-    expect(printed).toContain('--until-converged');
+    expect(printed).toContain('refinement campaign runs next');
+    expect(printed).not.toContain('@run-script');
   });
 });
 

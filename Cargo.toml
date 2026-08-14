@@ -284,6 +284,7 @@ members = [
   "tests/e2e-tests/ask-expert-integration",
   "tests/e2e-tests/claude-code-fork",
   "tests/e2e-tests/launcher-commands",
+  "tests/e2e-tests/loop-modes",
   "tests/e2e-tests/native-tui-mode",
   "tests/e2e-tests/review-harness",
   "tests/e2e-tests/task-executor-integration",

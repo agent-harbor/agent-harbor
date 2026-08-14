@@ -18,7 +18,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { deriveProjectName, quoteArg } from '@agent-harbor/workflow-sdk';
+import { deriveProjectName } from '@agent-harbor/workflow-sdk';
 import {
   emitDryRunPrompt,
   flagBool,
@@ -181,15 +181,12 @@ export async function executeLoop(deps: LoopDeps = defaultDeps, argv?: string[])
   console.log(
     `\nSpec generation complete. ${written.length + 1} documents written to ${projectDir}`,
   );
-  console.log('Handing off to the refinement campaign (--deep runs to the convergence gate)...');
-
-  const handoff = [
-    'ah-lib/dist/loops/agentic/spec-refine.js',
-    `--project-name=${projectName}`,
-    `--output-dir=${projectDir}`,
-    '--until-converged',
-  ].map(quoteArg);
-  console.log(`@run-script ${handoff.join(' ')}`);
+  // The handoff is NOT executed from here. Generation runs daemon-free
+  // (`ah ask` reaches providers directly), while a refinement campaign
+  // orchestrates sub-sessions through the SDK and needs one. Running the
+  // campaign as a nested script would force generation to wait on a daemon it
+  // never uses, so `ah spec new --deep` invokes refinement as a second step.
+  console.log('Generation complete; the refinement campaign runs next.');
 }
 
 // Auto-run only as a script; importing it for a test must not generate a suite.

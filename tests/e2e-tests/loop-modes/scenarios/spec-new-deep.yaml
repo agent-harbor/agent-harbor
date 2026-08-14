@@ -1,0 +1,45 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# `ah spec new --deep`: PRD, Architecture and API each from their own template,
+# then the index, then the handoff into refinement. Three distinct rules — a
+# single catch-all would pass even if the loop sent the same template three
+# times, which is the failure this mode is most likely to have.
+
+meta:
+  name: spec-new-deep
+  description: Deep mode generates the document set and hands off to refinement
+  modes: [spec-new-deep]
+
+rules:
+  - id: prd
+    prompt_contains: ['Product Requirements Document']
+    responses:
+      - |
+        # Product Requirements Document
+
+        ## Problem
+
+        Task state is lost when the network drops.
+
+  - id: architecture
+    prompt_contains: ['Architecture']
+    prompt_excludes: ['Product Requirements Document']
+    responses:
+      - |
+        # Architecture
+
+        ## Reliability
+
+        - Keep the first release simple.
+
+  - id: api
+    prompt_contains: ['API']
+    prompt_excludes: ['Product Requirements Document', 'Architecture']
+    responses:
+      - |
+        # API
+
+        ## Endpoints
+
+        - `GET /tasks`

@@ -1,0 +1,27 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# `ah spec new --quick`: one combined document from `spec-generation.md`, then
+# stop. Quick mode "skips refinement entirely" (Spec-Writing.md §/quickspec),
+# so a scenario that answered a refinement prompt would prove the mode wrong.
+
+meta:
+  name: spec-new-quick
+  description: Quick mode generates Spec.md and stops
+  modes: [spec-new-quick]
+
+rules:
+  - id: spec-generation
+    prompt_contains: ['senior technical writer and architect']
+    responses:
+      - |
+        # Task Manager Specification
+
+        ## Overview
+
+        A task manager with offline-first sync.
+
+        ## Requirements
+
+        - Tasks have a title, a state and an owner.
+        - Edits made offline reconcile on reconnect.

@@ -1,0 +1,26 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "loop-modes-e2e"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+# The scripted agent stands in for a third-party agent CLI. It is a real
+# executable rather than a shell script so the same shim works on Windows,
+# where an extensionless bash script is invisible to `PATHEXT`.
+[[bin]]
+name = "scripted-agent"
+path = "src/bin/scripted_agent.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_yaml = { workspace = true }
+tempfile = { workspace = true }
+which = { workspace = true }

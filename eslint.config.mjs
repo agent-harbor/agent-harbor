@@ -64,6 +64,8 @@ export default defineConfig(
             'eslint.config.mjs',
             'packages/*/tests/*.ts',
             'packages/*/vitest.config.ts',
+            'ah-lib/tests/*.ts',
+            'ah-lib/vitest.config.ts',
             'js-libs/*/tests/*.ts',
             'js-libs/*/vitest.config.ts',
             'js-libs/*/dist/*.{js,ts,tsx,jsx,cjs,mjs,d.ts}',

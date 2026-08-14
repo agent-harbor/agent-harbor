@@ -1,0 +1,105 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# A refinement campaign that actually converges, driving the four-signal gate
+# through a real sequence rather than asserting it on a fixture:
+#
+#   rounds 1-2  the alpha lens raises a real finding   -> new_must_fix > 0
+#   rounds 3-4  both lenses come back clean            -> the streak builds
+#   round 4     two clean rounds from two reviewers    -> the gate passes
+#
+# The beta lens is always clean, so convergence needs BOTH lenses quiet — a
+# single-reviewer campaign is refused, and this proves the loop counts two
+# distinct perspectives rather than one twice.
+
+meta:
+  name: spec-refine-converges
+  description: A refinement campaign driven to the convergence gate
+  modes: [spec-refine-rigid, spec-refine-smart, spec-refine-agentic]
+
+rules:
+  - id: review-alpha
+    prompt_contains: ['# External Design Review', 'alpha']
+    responses:
+      - |
+        SEVERITY: HIGH
+        LOCATION: Architecture.md / Reliability
+        PROBLEM: Architecture.md omits bounded retries.
+        FAILURE SCENARIO: A flapping peer retries forever and starves the queue.
+        FIX: Specify a retry budget with exponential backoff.
+
+        External dependencies I could not verify: none.
+      - |
+        SEVERITY: HIGH
+        LOCATION: Architecture.md / Reliability
+        PROBLEM: The retry budget does not say what happens when it is exhausted.
+        FAILURE SCENARIO: The queue stalls with no operator signal.
+        FIX: Specify the terminal state and the metric that reports it.
+
+        External dependencies I could not verify: none.
+      - |
+        No further design gaps found in this subsystem.
+
+        External dependencies I could not verify: none.
+
+  - id: review-other
+    prompt_contains: ['# External Design Review']
+    prompt_excludes: ['alpha']
+    responses:
+      - |
+        No design gaps found in this subsystem.
+
+        External dependencies I could not verify: none.
+
+  - id: frame-challenge
+    prompt_contains: ['# Frame Challenge']
+    responses:
+      - '{ "openChallenges": [] }'
+
+  - id: triage-accept
+    prompt_contains: ['# Un-primed Triage', 'SEVERITY: HIGH']
+    responses:
+      - |
+        - STATUS: ACCEPT
+          SEVERITY: high
+          LOCATION: Architecture.md
+          SECTION: Reliability
+          SUMMARY: Define retry budgets.
+          INSTRUCTION: Specify bounded retries with exponential backoff.
+
+  - id: triage-clean
+    prompt_contains: ['# Un-primed Triage']
+    prompt_excludes: ['SEVERITY: HIGH']
+    responses:
+      - |
+        - STATUS: ALREADY_PRESENT
+          SEVERITY: low
+          LOCATION: Architecture.md
+          SECTION: Reliability
+          SUMMARY: No new findings.
+          INSTRUCTION: None.
+
+  - id: apply
+    prompt_contains: ['# Apply Specification-Refinement Findings']
+    write_to_target_after: '## Target File (edit this file in place)'
+    responses:
+      - |
+        # Architecture
+
+        ## Reliability
+
+        - Keep the first release simple.
+        - Bound retries with exponential backoff (budget 1).
+      - |
+        # Architecture
+
+        ## Reliability
+
+        - Keep the first release simple.
+        - Bound retries with exponential backoff (budget 1).
+        - On budget exhaustion the queue enters a terminal state and reports it.
+
+  - id: consolidation
+    prompt_contains: ['# Specification Consolidation']
+    responses:
+      - '{ "contradictionsIntroduced": 0, "notes": ["nothing to merge"] }'

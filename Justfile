@@ -4985,6 +4985,14 @@ test-loop-driver:
 test-workflow-sdk:
     yarn workspace @agent-harbor/workflow-sdk run test:run
 
+# Run the loop-mode E2E matrix: every loop mode through the real `ah` binary,
+# once per supported agent CLI. The agents do not share an argv contract, so a
+# claude-only suite would not notice a loop that had become claude-shaped.
+test-loop-modes:
+    cargo build --bin ah
+    cargo build -p loop-modes-e2e --bin scripted-agent
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'cargo nextest run -p loop-modes-e2e'
+
 # Run the ah-lib loop tests (the generation pipelines, against a scripted provider).
 # ah-lib deliberately has no package.json — the whole tree is embedded into the
 # `ah` binary, so a node_modules/ here would be embedded with it. Vitest and its

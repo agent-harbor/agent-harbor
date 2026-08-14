@@ -1,0 +1,279 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Loop-mode E2E harness: drive an `ah` loop through the real binary with a
+//! scripted third-party agent standing in for the LLM, across every supported
+//! agent CLI.
+//!
+//! Only the agent is scripted. Provider discovery, the loop body in ah-lib,
+//! prompt rendering from ah-lib templates, file writes, the refinement ledger
+//! and the phase gates all run unmodified in a child `ah` process.
+
+pub mod scenario;
+
+use anyhow::{Context, Result};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// The agent CLIs `ah ask --only-agents` knows how to invoke.
+///
+/// This is the list in `parallel_query::agent_cli_invocation`. A loop must
+/// behave identically whichever of these answers, so every loop mode runs
+/// against all of them — a scenario that only ever ran under `claude` would
+/// not catch an argv contract that differs per agent.
+pub const SUPPORTED_AGENTS: &[&str] = &["claude", "codex", "copilot", "gemini", "amp"];
+
+/// The credential each agent's health check looks for.
+///
+/// Provider discovery only offers an agent that is both available AND
+/// authenticated, and every agent reads a different variable. Exporting only
+/// `ANTHROPIC_API_KEY` — as the existing spec-writing E2E does — makes `claude`
+/// the sole discoverable agent, so a matrix built that way would silently
+/// degrade to a claude-only suite no matter how many agents it named.
+fn auth_env_for(agent: &str) -> &'static [(&'static str, &'static str)] {
+    match agent {
+        "claude" => &[("ANTHROPIC_API_KEY", "sk-scripted")],
+        "codex" => &[("OPENAI_API_KEY", "sk-scripted")],
+        // Copilot's health check reads GH_TOKEN/GITHUB_TOKEN; the BYOK
+        // provider key alone is not what it probes for.
+        "copilot" => &[
+            ("GH_TOKEN", "ghp-scripted"),
+            ("GITHUB_TOKEN", "ghp-scripted"),
+            ("COPILOT_PROVIDER_API_KEY", "sk-scripted"),
+        ],
+        "gemini" => &[("GEMINI_API_KEY", "sk-scripted")],
+        "amp" => &[("AMP_API_KEY", "sk-scripted")],
+        _ => &[],
+    }
+}
+
+/// A prepared loop-mode test: workspace, scripted agent on PATH, scenario.
+pub struct LoopModeTest {
+    workspace: PathBuf,
+    bin_dir: PathBuf,
+    state_dir: PathBuf,
+    scenario_path: PathBuf,
+    trace_path: PathBuf,
+    agent: String,
+    ah: PathBuf,
+    _root: tempfile::TempDir,
+}
+
+/// The repository root, three levels up from this crate.
+pub fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf)
+        .expect("crate is three levels below the workspace root")
+}
+
+/// The `ah` binary under test, or `None` when it has not been built.
+pub fn ah_binary() -> Option<PathBuf> {
+    let root = workspace_root();
+    for candidate in [
+        "target/debug/ah",
+        "target/debug/ah.exe",
+        "target/release/ah",
+    ] {
+        let path = root.join(candidate);
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    which::which("ah").ok()
+}
+
+/// The compiled `scripted-agent`, built alongside this test crate.
+///
+/// `CARGO_BIN_EXE_*` is only defined for integration-test targets, so the
+/// binary is located by path instead — which also lets the harness be used
+/// from a library context.
+pub fn scripted_agent_binary() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("AH_SCRIPTED_AGENT_BIN") {
+        let path = PathBuf::from(explicit);
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    let name = format!("scripted-agent{}", std::env::consts::EXE_SUFFIX);
+    let root = workspace_root();
+    for profile in ["debug", "release"] {
+        let path = root.join("target").join(profile).join(&name);
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+pub fn scenarios_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scenarios")
+}
+
+impl LoopModeTest {
+    /// Prepare a workspace with `agent` scripted from `scenario`.
+    pub fn new(agent: &str, scenario_file: &str) -> Result<Self> {
+        let ah = ah_binary().context("the `ah` binary has not been built")?;
+        let shim = scripted_agent_binary().context("scripted-agent has not been built")?;
+
+        let root = tempfile::tempdir().context("create test root")?;
+        let workspace = root.path().join("workspace");
+        let bin_dir = root.path().join("bin");
+        let state_dir = root.path().join("state");
+        std::fs::create_dir_all(&workspace)?;
+        std::fs::create_dir_all(&bin_dir)?;
+        std::fs::create_dir_all(&state_dir)?;
+
+        // Install the scripted agent under the name `ah` will invoke. Copying
+        // the real executable (rather than writing a script) is what makes the
+        // shim resolvable on Windows as well as Unix.
+        let exe_suffix = std::env::consts::EXE_SUFFIX;
+        std::fs::copy(&shim, bin_dir.join(format!("{agent}{exe_suffix}")))
+            .with_context(|| format!("install scripted {agent}"))?;
+
+        let scenario_path = scenarios_dir().join(scenario_file);
+        anyhow::ensure!(
+            scenario_path.exists(),
+            "scenario {} does not exist",
+            scenario_path.display()
+        );
+        // Parse it here so a malformed scenario fails the test that owns it
+        // rather than the child process.
+        scenario::Scenario::load(&scenario_path)?;
+
+        let trace_path = root.path().join("prompts.log");
+
+        Ok(Self {
+            workspace,
+            bin_dir,
+            state_dir,
+            scenario_path,
+            trace_path,
+            agent: agent.to_string(),
+            ah,
+            _root: root,
+        })
+    }
+
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    /// Every prompt the loop sent, for diagnosing a failure.
+    pub fn prompt_trace(&self) -> String {
+        std::fs::read_to_string(&self.trace_path).unwrap_or_default()
+    }
+
+    /// The environment a child `ah` runs with.
+    fn env(&self) -> HashMap<String, String> {
+        // The PATH separator is `;` on Windows and `:` elsewhere. Hardcoding
+        // the Unix one makes the whole variable a single bogus entry, and the
+        // scripted agent is silently never found.
+        let separator = if cfg!(windows) { ';' } else { ':' };
+        let inherited = std::env::var("PATH").unwrap_or_default();
+        let path = format!("{}{separator}{inherited}", self.bin_dir.display());
+
+        let mut env = HashMap::new();
+        env.insert("PATH".to_string(), path);
+        env.insert(
+            "AH_SCENARIO_FILE".to_string(),
+            self.scenario_path.display().to_string(),
+        );
+        env.insert(
+            "AH_SCENARIO_STATE".to_string(),
+            self.state_dir.display().to_string(),
+        );
+        env.insert(
+            "AH_SCENARIO_TRACE".to_string(),
+            self.trace_path.display().to_string(),
+        );
+        // Make provider discovery treat THIS agent as authenticated, without
+        // touching the host keychain.
+        for (key, value) in auth_env_for(&self.agent) {
+            env.insert((*key).to_string(), (*value).to_string());
+        }
+        env.insert("AH_DISABLE_KEYCHAIN_FALLBACK".to_string(), "1".to_string());
+        env
+    }
+
+    /// Run `ah <args>` in the workspace and return `(stdout, stderr, ok)`.
+    pub fn run_ah(&self, args: &[&str]) -> (String, String, bool) {
+        let mut command = std::process::Command::new(&self.ah);
+        command.args(args).current_dir(&self.workspace);
+        for (key, value) in self.env() {
+            command.env(key, value);
+        }
+        let output = command.output().expect("spawn ah");
+        (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+            output.status.success(),
+        )
+    }
+
+    /// Run `ah <args>`, killing it after `seconds`.
+    ///
+    /// Some modes hand off to a phase this harness does not script — `ah spec
+    /// new --deep` chains into a refinement campaign that runs on the SDK
+    /// seam, not the agent-CLI seam. The generation half is still worth
+    /// asserting, so the child is bounded and whatever it produced first is
+    /// returned.
+    pub fn run_ah_bounded(&self, args: &[&str], seconds: u64) -> String {
+        use std::io::Read as _;
+
+        let mut command = std::process::Command::new(&self.ah);
+        command
+            .args(args)
+            .current_dir(&self.workspace)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        for (key, value) in self.env() {
+            command.env(key, value);
+        }
+        let mut child = command.spawn().expect("spawn ah");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+                Err(_) => break,
+            }
+        }
+
+        let mut stdout = String::new();
+        if let Some(mut out) = child.stdout.take() {
+            let _ = out.read_to_string(&mut stdout);
+        }
+        stdout
+    }
+
+    /// Run `ah <args>` and fail with the prompt trace when it does not succeed.
+    pub fn run_ah_ok(&self, args: &[&str]) -> String {
+        let (stdout, stderr, ok) = self.run_ah(args);
+        assert!(
+            ok,
+            "`ah {}` failed under agent `{}`\n--- stderr ---\n{stderr}\n--- prompts seen ---\n{}",
+            args.join(" "),
+            self.agent,
+            self.prompt_trace(),
+        );
+        stdout
+    }
+
+    pub fn read(&self, relative: &str) -> String {
+        let path = self.workspace.join(relative);
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
+    }
+
+    pub fn exists(&self, relative: &str) -> bool {
+        self.workspace.join(relative).exists()
+    }
+}

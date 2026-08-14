@@ -1,0 +1,72 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# `ah research`: a breadth pass then expansion passes. The expansion rule
+# returns a NEW feature on its first invocation and nothing new afterwards, so
+# the loop's auto-halt is exercised for real rather than asserted in isolation.
+#
+# The catalog carries both provenances: a developer-stated feature (binding)
+# and an agent proposal (not binding until confirmed). The Tier-1 document must
+# reflect that split.
+
+meta:
+  name: research-discovery
+  description: Breadth pass, expansion pass, auto-halt, and the provenance split
+  modes: [research-discovery, research-halt]
+
+rules:
+  - id: discovery
+    prompt_contains: ['senior product researcher']
+    responses:
+      - |
+        Here is the initial catalog.
+
+        ```json
+        [
+          {
+            "name": "Offline-first sync",
+            "description": "Edits sync when the device reconnects.",
+            "priority": "P0",
+            "complexity": "large",
+            "acceptance_criteria": ["Edits queue offline", "Queue drains on reconnect"],
+            "origin": "developer"
+          },
+          {
+            "name": "Audit Log",
+            "description": "Track who changed what.",
+            "priority": "P2",
+            "complexity": "medium",
+            "origin": "agent",
+            "authoritative_proposal": true
+          }
+        ]
+        ```
+
+  - id: expansion
+    prompt_contains: ['reviewing and expanding an existing feature catalog']
+    responses:
+      # Pass 2 finds one more feature...
+      - |
+        ```json
+        [
+          {
+            "name": "Bulk import",
+            "description": "Import tasks from CSV.",
+            "priority": "P3",
+            "complexity": "small",
+            "origin": "agent"
+          }
+        ]
+        ```
+      # ...pass 3 restates a known one, which must halt the loop.
+      - |
+        ```json
+        [
+          {
+            "name": "Offline-first sync",
+            "description": "Already known.",
+            "priority": "P0",
+            "origin": "developer"
+          }
+        ]
+        ```

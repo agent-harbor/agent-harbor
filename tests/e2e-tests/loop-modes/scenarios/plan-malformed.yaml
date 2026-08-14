@@ -1,0 +1,21 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# A model that returns something structurally incomplete. The loop must WRITE
+# it and warn rather than discard it: throwing away a long generation run over
+# a missing heading costs more than a file a human can repair, and `ah lint`
+# gives the detail. This scenario exists to pin that choice.
+
+meta:
+  name: plan-malformed
+  description: A structurally incomplete plan is written with a warning
+  modes: [plan-malformed]
+
+rules:
+  - id: milestone-planning
+    prompt_contains: ['expert test engineer and engineering manager']
+    responses:
+      - |
+        #+TITLE: Half A Plan
+
+        Some prose, but no Milestones section and no deliverables.
