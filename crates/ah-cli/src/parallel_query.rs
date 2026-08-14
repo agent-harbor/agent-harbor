@@ -43,6 +43,27 @@ pub(crate) struct QueryConfig {
     /// back to an interactive login surface; it fails fast with
     /// `not_authenticated`. Ignored by local agent CLIs.
     pub non_interactive: bool,
+    /// The LLM endpoint local agent CLIs are pinned to, and the key they
+    /// present to it.
+    ///
+    /// This is the production credential path: the deployment stands up an
+    /// LLM proxy, and every agent it launches is pointed at that proxy through
+    /// the agent's own base-URL environment variable — which is why nothing
+    /// upstream of here needs to know a provider secret. `None` leaves the
+    /// agent on whatever credentials it finds for itself, which is what a
+    /// developer running `ah ask` on their own machine wants.
+    pub agent_llm_endpoint: Option<AgentLlmEndpoint>,
+}
+
+/// An LLM endpoint a local agent CLI is pinned to.
+#[derive(Debug, Clone)]
+pub(crate) struct AgentLlmEndpoint {
+    /// Base URL — the deployment's LLM proxy.
+    pub base_url: String,
+    /// The key presented to that proxy. The proxy, not the agent, holds the
+    /// real provider credential, so this is frequently a placeholder that only
+    /// has to satisfy the CLI's "am I configured?" check.
+    pub api_key: Option<String>,
 }
 
 /// Query multiple providers in parallel and collect results.
@@ -173,7 +194,7 @@ async fn query_single(
         }
         Provider::Agent { name } => {
             // Shell out to agent CLI
-            query_agent_cli(question, name, config.timeout_secs).await
+            query_agent_cli(question, name, config).await
         }
     }
 }
@@ -216,14 +237,59 @@ fn agent_cli_invocation(agent_name: &str, question: &str) -> Option<(&'static st
     }
 }
 
+/// Pin one agent CLI's LLM traffic at `endpoint`.
+///
+/// Each CLI reads its own variables, so the mapping is per-agent — the same
+/// knowledge `ah-agents` applies when it launches a session, kept in agreement
+/// with it deliberately: an agent that a session can route through the proxy
+/// must be routable the same way when it answers a question.
+///
+/// A pure function so the mapping is unit-testable without spawning anything.
+fn agent_llm_env(agent_name: &str, endpoint: &AgentLlmEndpoint) -> Vec<(String, String)> {
+    let url = endpoint.base_url.as_str();
+    let mut env: Vec<(&str, String)> = match agent_name {
+        "claude" => vec![("ANTHROPIC_BASE_URL", url.to_string())],
+        "codex" => vec![
+            ("OPENAI_API_BASE", url.to_string()),
+            ("OPENAI_BASE_URL", url.to_string()),
+            ("CODEX_API_BASE", url.to_string()),
+        ],
+        "copilot" => vec![("COPILOT_PROVIDER_BASE_URL", url.to_string())],
+        "gemini" => vec![("GOOGLE_GEMINI_BASE_URL", url.to_string())],
+        "amp" => vec![("AMP_URL", url.to_string())],
+        _ => Vec::new(),
+    };
+
+    if let Some(key) = &endpoint.api_key {
+        let key_vars: &[&str] = match agent_name {
+            "claude" => &["ANTHROPIC_API_KEY"],
+            "codex" => &["OPENAI_API_KEY", "CODEX_API_KEY"],
+            // Copilot authenticates as GitHub and separately as a BYOK
+            // provider; the session path sets all three, so this does too.
+            "copilot" => &["GH_TOKEN", "GITHUB_TOKEN", "COPILOT_PROVIDER_API_KEY"],
+            "gemini" => &["GEMINI_API_KEY"],
+            "amp" => &["AMP_API_KEY"],
+            _ => &[],
+        };
+        env.extend(key_vars.iter().map(|name| (*name, key.clone())));
+    }
+
+    env.into_iter().map(|(name, value)| (name.to_string(), value)).collect()
+}
+
 /// Query a local agent CLI and return the result.
-async fn query_agent_cli(question: &str, agent_name: &str, timeout_secs: u64) -> ProviderResult {
+async fn query_agent_cli(question: &str, agent_name: &str, config: &QueryConfig) -> ProviderResult {
     let start = std::time::Instant::now();
+    let env = config
+        .agent_llm_endpoint
+        .as_ref()
+        .map(|endpoint| agent_llm_env(agent_name, endpoint))
+        .unwrap_or_default();
 
     let result = match agent_cli_invocation(agent_name, question) {
         Some((command, args)) => {
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            run_agent_command(command, &arg_refs, timeout_secs).await
+            run_agent_command(command, &arg_refs, &env, config.timeout_secs).await
         }
         None => {
             return ProviderResult {
@@ -260,15 +326,29 @@ async fn query_agent_cli(question: &str, agent_name: &str, timeout_secs: u64) ->
 }
 
 /// Run an agent CLI command and capture its output.
-async fn run_agent_command(command: &str, args: &[&str], _timeout_secs: u64) -> Result<String> {
+async fn run_agent_command(
+    command: &str,
+    args: &[&str],
+    env: &[(String, String)],
+    _timeout_secs: u64,
+) -> Result<String> {
     let command = command.to_string();
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let env: Vec<(String, String)> = env.to_vec();
 
     tokio::task::spawn_blocking(move || {
-        debug!(command = %command, args = ?args, "Running agent CLI command");
+        // The values are the deployment's endpoint and its placeholder key —
+        // never a provider secret — but keep them out of the log all the same.
+        debug!(
+            command = %command,
+            args = ?args,
+            env = ?env.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            "Running agent CLI command"
+        );
 
         let output = Command::new(&command)
             .args(&args)
+            .envs(env.iter().map(|(name, value)| (name.as_str(), value.as_str())))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -345,6 +425,71 @@ mod tests {
         assert!(
             args.windows(2).any(|w| w[0] == "--stream" && w[1] == "off"),
             "stream off: {args:?}"
+        );
+    }
+
+    // The production credential path: every agent is pinned at the
+    // deployment's LLM proxy through ITS OWN base-URL variable. Getting the
+    // variable name wrong does not fail loudly — the agent quietly talks to
+    // the real provider with the user's own credentials — so the mapping is
+    // pinned here, agent by agent, against `ah-agents`' session launchers.
+    #[test]
+    fn each_agent_is_pinned_through_its_own_base_url_variable() {
+        let endpoint = AgentLlmEndpoint {
+            base_url: "http://127.0.0.1:8080/v1".to_string(),
+            api_key: None,
+        };
+        let names = |agent: &str| -> Vec<String> {
+            agent_llm_env(agent, &endpoint).into_iter().map(|(name, _)| name).collect()
+        };
+
+        assert_eq!(names("claude"), vec!["ANTHROPIC_BASE_URL"]);
+        assert_eq!(
+            names("codex"),
+            vec!["OPENAI_API_BASE", "OPENAI_BASE_URL", "CODEX_API_BASE"]
+        );
+        assert_eq!(names("copilot"), vec!["COPILOT_PROVIDER_BASE_URL"]);
+        assert_eq!(names("gemini"), vec!["GOOGLE_GEMINI_BASE_URL"]);
+        assert_eq!(names("amp"), vec!["AMP_URL"]);
+
+        // Every variable carries the endpoint verbatim.
+        for agent in ["claude", "codex", "copilot", "gemini", "amp"] {
+            for (name, value) in agent_llm_env(agent, &endpoint) {
+                assert_eq!(value, endpoint.base_url, "{agent}/{name}");
+            }
+        }
+
+        // An agent with no known mapping gets nothing rather than a wrong
+        // variable that would silently be ignored.
+        assert!(agent_llm_env("bogus-agent", &endpoint).is_empty());
+    }
+
+    #[test]
+    fn the_proxy_key_reaches_every_variable_the_agent_reads() {
+        let endpoint = AgentLlmEndpoint {
+            base_url: "http://127.0.0.1:8080/v1".to_string(),
+            api_key: Some("proxy-placeholder".to_string()),
+        };
+        let env = agent_llm_env("copilot", &endpoint);
+        // Copilot authenticates as GitHub AND as a BYOK provider; missing
+        // either leaves it prompting for a login no daemon can complete.
+        for expected in ["GH_TOKEN", "GITHUB_TOKEN", "COPILOT_PROVIDER_API_KEY"] {
+            assert!(
+                env.iter().any(|(name, value)| name == expected && value == "proxy-placeholder"),
+                "copilot must receive {expected}: {env:?}"
+            );
+        }
+
+        // With no key configured, nothing key-shaped is exported: the agent
+        // keeps using whatever credentials it already has, which is what a
+        // developer running `ah ask` locally wants.
+        let keyless = AgentLlmEndpoint {
+            base_url: endpoint.base_url.clone(),
+            api_key: None,
+        };
+        assert!(
+            !agent_llm_env("claude", &keyless).iter().any(|(name, _)| name.contains("KEY")),
+            "no key must be invented"
         );
     }
 

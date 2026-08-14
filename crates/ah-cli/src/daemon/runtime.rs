@@ -932,6 +932,27 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 as std::sync::Arc<dyn ah_rest_server::executor_routing::ExecutorSessionRouter>,
         );
 
+        // Install the real `ah ask` fan-out behind `POST /api/v1/ask`. The
+        // ah-lib loops reach every provider through that endpoint, so that
+        // browser profiles, login acquisition and third-party agent session
+        // lifetime stay in this process and never cross the SDK boundary into
+        // the TypeScript. Without this, the endpoint keeps the unconfigured
+        // service and reports that no engine is installed.
+        // Local agent CLIs are pinned at the deployment's LLM proxy, the same
+        // endpoint spawned sessions use, so an ask carries no provider secret
+        // at any layer above this one. `AH_DEFAULT_LLM_PROVIDER_URL` is the env
+        // form of `execution.default_llm_provider_url`, for a daemon that was
+        // auto-started by a client rather than launched with a config file —
+        // which is how the loop-mode E2E matrix points every agent at its mock
+        // LLM server without handing the harness a single provider credential.
+        let ask_llm_provider_url = std::env::var("AH_DEFAULT_LLM_PROVIDER_URL")
+            .ok()
+            .filter(|url| !url.trim().is_empty())
+            .or_else(|| state.config.execution.default_llm_provider_url.clone());
+        state.ask_service = std::sync::Arc::new(
+            crate::ask_engine::CliAskService::from_ambient_config(ask_llm_provider_url),
+        );
+
         // LR3: install the production Tart-backed VM session launcher
         // so the new `POST /api/v1/vm-sessions/launch` endpoint can
         // stage the BI1 share + boot a Tart VM in-process. The

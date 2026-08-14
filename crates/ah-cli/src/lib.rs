@@ -14,6 +14,7 @@ pub mod acp;
 pub mod agent;
 pub mod agent_launchers;
 pub mod ask;
+pub mod ask_engine;
 pub mod auto_answer;
 pub mod branch;
 pub mod browser;

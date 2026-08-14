@@ -184,12 +184,27 @@ fn collect_services_from_profile(
     }
 }
 
-/// Discover local agents with active credentials.
-pub(crate) async fn discover_agents() -> Vec<String> {
+/// What it takes for a local agent to count as usable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgentAuthPolicy {
+    /// The agent must hold its own working credentials. This is the developer
+    /// path: `ah ask --with-agents` on a laptop reaches the provider directly,
+    /// so an agent that is installed but not logged in would only fail slowly.
+    RequireLocalCredentials,
+    /// Availability is enough, because the deployment pins every agent at its
+    /// own LLM proxy and the proxy holds the credential. Requiring a local
+    /// login here would reject exactly the agents the deployment can drive —
+    /// and would push per-agent secrets back out to callers that must never
+    /// see one.
+    ProvidedByProxy,
+}
+
+/// Discover local agents this process can drive.
+pub(crate) async fn discover_agents(policy: AgentAuthPolicy) -> Vec<String> {
     let statuses = collect_agent_health(None).await;
     statuses
         .into_iter()
-        .filter(|s| s.available && s.authenticated)
+        .filter(|s| s.available && (s.authenticated || policy == AgentAuthPolicy::ProvidedByProxy))
         // Return the stable machine key ("claude"), not the display name
         // ("Claude CLI"): callers match this against agent-preference keys in
         // `select_providers`, so returning the display name silently yielded

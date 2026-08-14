@@ -353,7 +353,10 @@ impl AskArgs {
         };
 
         let agents = if self.with_agents || matches!(mode, SelectionMode::OnlyAgents) {
-            provider_discovery::discover_agents().await
+            provider_discovery::discover_agents(
+                provider_discovery::AgentAuthPolicy::RequireLocalCredentials,
+            )
+            .await
         } else {
             Vec::new()
         };
@@ -414,6 +417,10 @@ impl AskArgs {
             browser_engine,
             incognito: self.incognito,
             non_interactive: self.non_interactive,
+            // The interactive CLI path: the developer's own agent credentials
+            // are the credentials. A deployment that pins agents at its LLM
+            // proxy does so through the ask endpoint, not here.
+            agent_llm_endpoint: None,
         };
 
         let results = parallel_query::query_parallel(&question, &providers, &query_config).await;
