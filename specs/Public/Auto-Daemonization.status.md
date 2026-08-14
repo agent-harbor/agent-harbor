@@ -2635,11 +2635,11 @@ on a clean checkout, with the strict anti-pattern rules below.
         write a session file inside the 30s discovery window, which
         is a real bug we want surfaced. Replaced with direct
         `?`-propagation (with a best-effort `cleanup().await.ok()`
-        on the prompt path). Three legitimate `if !cfg!(unix) {
-        skip!(...) }` platform gates were kept and annotated with a
-        comment that points back at this category (1) entry
-        (portable-pty's Unix backend is only compiled on
-        Unix-likes). Verified: 7 tests run, 7 passed, 0 skipped.
+        on the prompt path). Three `if !cfg!(unix) { skip!(...) }`
+        platform gates were kept at the time and annotated as
+        category (1). **That annotation was factually wrong and has
+        since been retracted — see the 2026-08-14 correction
+        below.** Verified: 7 tests run, 7 passed, 0 skipped.
       - `matrix_harness_parity.rs` — six `match Err => skip!` arms
         across the M5 parity tests
         (`matrix_harness_parity_with_tool_execution`,
@@ -2656,13 +2656,112 @@ on a clean checkout, with the strict anti-pattern rules below.
         level errors land at the call site, and those are real bugs.
         Replaced with a `require_mock_agent_binary()` helper for the
         M5 tests and direct `?`-propagation everywhere else; the two
-        legitimate `if !cfg!(unix) { skip!(...) }` platform gates in
-        the M16 tests were kept and annotated. Verified: 22 tests
+        `if !cfg!(unix) { skip!(...) }` platform gates in the M16
+        tests were kept and annotated. **That annotation was
+        factually wrong and has since been retracted — see the
+        2026-08-14 correction below.** Verified: 22 tests
         run, 21 passed; the single
         `matrix_harness_parity_tool_call` failure is a pre-existing
         parity assertion (RestTask reports 0 ToolUse events vs
         LocalTask's 1) that reproduces against the parent commit
         and is unrelated to this lift.
+
+      **Correction 2026-08-14 — the "PTY support requires Unix-like
+      platform" skips were NOT legitimate category (1) gates.**
+      The justification recorded above ("portable-pty's Unix backend
+      is only compiled on Unix-likes") is false. `portable-pty` is
+      cross-platform: version 0.8.1 — the version this workspace
+      pins — ships a full Windows ConPTY backend
+      (`src/win/conpty.rs`, `src/win/psuedocon.rs`) and
+      `src/lib.rs` defines
+      `pub type NativePtySystem = win::conpty::ConPtySystem` on
+      Windows, so `native_pty_system()` returns a working
+      ConPTY-backed implementation there. This was verified
+      empirically on a Windows 11 host: a probe spawning a child
+      through `native_pty_system()` opened the PTY, ran the child to
+      a clean exit, and read its output back byte-for-byte
+      (including a multi-byte UTF-8 payload written to the PTY's
+      input side and echoed by the child).
+
+      All 24 `if !cfg!(unix) { skip!("PTY support requires
+      Unix-like platform") }` gates (and the two `anyhow::ensure!`
+      equivalents) were therefore removed from
+      `matrix_native_tui.rs`, `matrix_harness_parity.rs`,
+      `opencode_native_tui.rs`, and `retry_after_long_wait.rs`.
+      Removing them is a no-op on Unix — the branch never fired
+      there — so this is a Windows-only behaviour change.
+
+      One genuine Windows divergence was found and fixed in the
+      harness itself: `NativeTuiHarnessBuilder::build()` forced
+      `use_recorder` for **every** agent on Windows to work around a
+      ConPTY reader-EOF issue. That force is now narrowed to the
+      agents that are actually driven through a PTY. OpenCode and
+      Grok are exempt because their direct path never opens a PTY at
+      all (`spawn_agent_pty` returns early and `send_prompt` runs a
+      single-turn `opencode run` / `grok -p` over piped stdio) — the
+      blanket force diverted them off that path and silently
+      dropped the terminal output those tests assert on.
+
+      Verified on Windows 11 after the change: `test_native_tui_
+      acp_parity`, `test_opencode_harness_parity`,
+      `test_native_tui_simple_scenario`, `matrix_native_tui_simple_
+      text`, `test_native_tui_tool_scenario`,
+      `test_native_tui_multi_agent`,
+      `e2e_native_tui_consent_real_agent_goose`,
+      `e2e_native_tui_consent_real_agent_opencode`, and
+      `e2e_native_tui_question_real_agent_claude` all RUN and PASS
+      through the ConPTY-backed harness.
+
+      Residual Windows blockers remain, all **outside** the PTY
+      layer. Where a gate was still required it is now a NARROW,
+      Windows-only tracked `skip!` whose message states the verified
+      cause — never the PTY myth:
+      - `e2e_native_tui_question_real_agent_grok` (gated) — real
+        grok's own native TUI composer corrupts the injected prompt
+        on Windows (it drops one character from the 89-character
+        scenario prompt; reproduced with both an em dash and a plain
+        ASCII hyphen at the same index, so it is position-dependent,
+        not an encoding fault). The proxy hard-matches the request
+        against `userInputs[].input`
+        (`ScenarioPlayer::user_input_entries_match`), so the
+        corrupted prompt never matches, the scripted
+        `ask_user_question` turn is never served, and grok retries
+        the LLM call until the test times out. The PTY layer is
+        exonerated: the same 89-byte prompt round-trips byte-exact
+        through a ConPTY probe, and the identical scenario and
+        prompt pass with real claude on the same host.
+      - The five `e2e_native_tui_question_human_path_*` tests
+        (gated once, in the shared
+        `run_native_tui_human_question_agent` helper) — the
+        human-path round-trip fails per-agent for four distinct
+        non-PTY reasons: `ah agent record` launches the agent
+        through `sh -c` and git-bash `sh` does not honour Windows
+        PATHEXT, so the `.cmd`-only gemini/qwen shims are
+        "command not found" (exit 127) and the session socket is
+        never created; codex exits 1 under the recorder after
+        "WARNING: proceeding, even though we could not create PATH
+        aliases"; grok hits the composer corruption above; and
+        claude never issues a proxy request at all
+        (phase=agent-startup-or-input). The auto-answer siblings are
+        deliberately left without a gate and do run.
+      - `e2e_native_tui_question_real_agent_mock_llm_only` (not
+        gated) — real codex exits 1 under `ah agent record` on
+        Windows, so the recorder's session socket is never
+        connectable. The test's PRE-EXISTING soft-skip already
+        records this as a tracked skip; it reproduces in isolation,
+        so it is a genuine blocker rather than host contention.
+      - `e2e_native_tui_question_real_agent_{gemini,qwen}`,
+        `e2e_native_tui_consent_real_agent_{copilot,cursor}`, and
+        `e2e_native_tui_amp_approval_real_agent` (not gated) —
+        these already degrade to their own pre-existing tracked
+        soft-skips (missing binary, or the same `sh -c` PATHEXT
+        blocker), so removing the PTY gate did not turn any of them
+        red.
+
+      The `sh -c` PATHEXT limitation in `ah agent record` is the
+      single highest-value follow-up: fixing it (resolving the agent
+      to a real executable path instead of relying on `sh` name
+      lookup) would unblock the gemini/qwen legs directly.
 
 - [x] O5 After M14: re-tick A5/B8/C6/D5/E5/F4/G4/H5/I4/J4/K3 to
       represent the strict gate (full suite passing) and remove

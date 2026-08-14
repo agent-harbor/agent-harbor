@@ -107,11 +107,6 @@ async fn test_opencode_native_tui_e2e() -> Result<()> {
     init_logging();
     info!("Test: test_opencode_native_tui_e2e");
 
-    // Skip on non-Unix (no PTY support)
-    if !cfg!(unix) {
-        skip!("PTY support requires Unix-like platform");
-    }
-
     // Check required binaries (with tracked skip if missing)
     assert!(
         which::which("llm-api-proxy").is_ok(),
@@ -251,11 +246,6 @@ async fn test_opencode_native_tui_session_file() -> Result<()> {
     init_logging();
     info!("Test: test_opencode_native_tui_session_file");
 
-    // Skip on non-Unix (no PTY support)
-    if !cfg!(unix) {
-        skip!("PTY support requires Unix-like platform");
-    }
-
     // Check required binaries (with tracked skip if missing)
     assert!(
         which::which("llm-api-proxy").is_ok(),
@@ -352,11 +342,6 @@ async fn test_opencode_native_tui_output_capture() -> Result<()> {
     init_logging();
     info!("Test: test_opencode_native_tui_output_capture");
 
-    // Skip on non-Unix
-    if !cfg!(unix) {
-        skip!("PTY support requires Unix-like platform");
-    }
-
     let scenario_path = scenarios_dir().join("basic").join("simple_text_short.yaml");
     assert!(
         scenario_path.exists(),
@@ -416,11 +401,6 @@ async fn test_opencode_native_tui_output_capture() -> Result<()> {
 async fn test_opencode_native_tui_tool_execution() -> Result<()> {
     init_logging();
     info!("Test: test_opencode_native_tui_tool_execution");
-
-    // Skip on non-Unix
-    if !cfg!(unix) {
-        skip!("PTY support requires Unix-like platform");
-    }
 
     // Check required binaries (with tracked skip if missing)
     assert!(

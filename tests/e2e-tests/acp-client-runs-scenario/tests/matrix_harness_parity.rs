@@ -49,7 +49,7 @@ use acp_client_runs_scenario::{
     test_harness::{TestEvent, TestHarness},
 };
 use anyhow::Result;
-use ci_skip_tracker::{skip, skip_if_binary_unavailable, skip_if_path_missing};
+use ci_skip_tracker::{skip_if_binary_unavailable, skip_if_path_missing};
 
 /// Assert that `mock-agent` is on PATH.
 ///
@@ -924,7 +924,6 @@ async fn matrix_harness_parity_terminal_execution() -> Result<()> {
 /// Test skips if:
 /// - OpenCode binary not available
 /// - LLM API Proxy not available
-/// - PTY support not available (non-Unix)
 ///
 /// NOTE: This test uses the two-phase pattern (prepare outside LocalSet, connect inside)
 /// to avoid runtime issues when mixing LocalSet with block_in_place calls.
@@ -932,14 +931,6 @@ async fn matrix_harness_parity_terminal_execution() -> Result<()> {
 async fn test_native_tui_acp_parity() -> Result<()> {
     init_logging();
     info!("Test: test_native_tui_acp_parity (M16)");
-
-    // Legitimate platform gate: portable-pty's Unix backend (used by
-    // NativeTuiHarness for PTY I/O) is only compiled on Unix-likes, so this
-    // test cannot run on Windows. Documented under M14 category (1) as a
-    // platform-gated skip in specs/Public/Auto-Daemonization.status.md.
-    if !cfg!(unix) {
-        skip!("PTY support requires Unix-like platform");
-    }
 
     // Check required binaries (with tracked skip if missing)
     skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
@@ -1023,14 +1014,6 @@ async fn test_native_tui_acp_parity() -> Result<()> {
 async fn test_opencode_harness_parity() -> Result<()> {
     init_logging();
     info!("Test: test_opencode_harness_parity (M16)");
-
-    // Legitimate platform gate: portable-pty's Unix backend (used by
-    // NativeTuiHarness for PTY I/O) is only compiled on Unix-likes, so this
-    // test cannot run on Windows. Documented under M14 category (1) as a
-    // platform-gated skip in specs/Public/Auto-Daemonization.status.md.
-    if !cfg!(unix) {
-        skip!("PTY support requires Unix-like platform");
-    }
 
     // Check required binaries (with tracked skip if missing)
     skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
@@ -1157,9 +1140,6 @@ async fn matrix_harness_parity_grok_acp_and_native_tui() -> Result<()> {
     init_logging();
     info!("Test: matrix_harness_parity_grok_acp_and_native_tui (M20)");
 
-    if !cfg!(unix) {
-        skip!("Grok NativeTuiHarness parity requires Unix PTY support");
-    }
     assert!(
         which::which("llm-api-proxy").is_ok(),
         "llm-api-proxy must be on PATH for Grok harness parity"
@@ -1231,9 +1211,6 @@ async fn matrix_harness_parity_agy() -> Result<()> {
     init_logging();
     info!("Test: matrix_harness_parity_agy (M20)");
 
-    if !cfg!(unix) {
-        skip!("AntiGravity NativeTuiHarness parity requires Unix PTY support");
-    }
     assert!(
         which::which("llm-api-proxy").is_ok(),
         "llm-api-proxy must be on PATH for agy harness parity"

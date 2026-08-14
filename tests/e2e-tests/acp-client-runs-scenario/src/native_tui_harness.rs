@@ -4993,11 +4993,24 @@ impl NativeTuiHarnessBuilder {
         // starts.
         let requested_proxy_port = self.proxy_port.unwrap_or(0);
 
-        // On Windows, always use the recorder wrapper to work around ConPTY EOF
-        // issues where the PTY reader returns immediately.  The `ah agent record`
-        // wrapper handles this with a direct spawn bypass.
-        let use_recorder =
-            cfg!(windows) || self.use_recorder || self.agent_type.native_tui_requires_recorder();
+        // On Windows, agents that are driven through a real PTY go via the
+        // recorder wrapper to work around ConPTY EOF issues where the PTY reader
+        // returns immediately. The `ah agent record` wrapper handles this with a
+        // direct spawn bypass.
+        //
+        // OpenCode and Grok are exempt because their direct path never opens a
+        // PTY at all: `spawn_agent_pty` returns early for them and `send_prompt`
+        // instead runs a single-turn native CLI command (`opencode run` /
+        // `grok -p`) over ordinary piped stdio. That piped stdio is what fills
+        // `captured_output` (see `capture_grok_output`). Forcing them onto the
+        // recorder diverts them away from that path, so the terminal output the
+        // tests assert on is never captured — while the ConPTY rationale above
+        // does not apply to them in the first place.
+        let windows_needs_recorder =
+            cfg!(windows) && !matches!(self.agent_type, AgentType::OpenCode | AgentType::Grok);
+        let use_recorder = windows_needs_recorder
+            || self.use_recorder
+            || self.agent_type.native_tui_requires_recorder();
 
         // Perform session seeding for agents that support it
         // If the scenario has historical events (before sessionStart), seed them.

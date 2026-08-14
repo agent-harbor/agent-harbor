@@ -48,7 +48,7 @@ use acp_client_runs_scenario::native_tui_harness::NativeTuiHarnessBuilder;
 use acp_client_runs_scenario::proxy_handle::ProxyHandle;
 use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness};
 use anyhow::{Context as AnyhowContext, Result};
-use ci_skip_tracker::{skip, skip_if_binary_unavailable, skip_if_path_missing};
+use ci_skip_tracker::{skip_if_binary_unavailable, skip_if_path_missing};
 use serde_json::json;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -331,9 +331,6 @@ async fn probe_retry_after_30s_tolerates_ttfb() -> Result<()> {
     init_logging();
     info!("Probe: retry_after_30s — does stock claude tolerate ~30s TTFB?");
 
-    if !cfg!(unix) {
-        skip!("PTY support requires Unix-like platform");
-    }
     skip_if_binary_unavailable!("llm-api-proxy", "probe requires llm-api-proxy on PATH");
     skip_if_binary_unavailable!("claude", "probe requires stock claude on PATH");
 
