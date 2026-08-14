@@ -1270,16 +1270,11 @@ impl PassthroughRecorder {
         // child's stdin), and no terminal-control sequences from the recorder
         // (the child's own output is captured verbatim, including any ANSI
         // sequences the child emits).
-        let (pty_writer, recorder_handle, child_killer, rx) = {
-            #[cfg(not(windows))]
-            {
-                Self::spawn_pty_backend(&config)?
-            }
-            #[cfg(windows)]
-            {
-                Self::spawn_piped_backend(&config)?
-            }
-        };
+        #[cfg(not(windows))]
+        let (pty_writer, recorder_handle, child_killer, rx, residual_process_group) =
+            Self::spawn_pty_backend(&config)?;
+        #[cfg(windows)]
+        let (pty_writer, recorder_handle, child_killer, rx) = Self::spawn_piped_backend(&config)?;
 
         // Create recording session
         let mut recording_session = RecordingSession::new(
@@ -1290,6 +1285,10 @@ impl PassthroughRecorder {
             writer,
             None, // No terminal state tracking
         );
+        #[cfg(unix)]
+        if let Some(process_group) = residual_process_group {
+            recording_session.set_residual_process_group(process_group);
+        }
 
         // Enable event fusion buffer for snapshot/session-event correlation.
         // The fusion buffer correlates snapshots with session file events via
@@ -1450,6 +1449,7 @@ impl PassthroughRecorder {
         std::thread::JoinHandle<Result<()>>,
         Box<dyn portable_pty::ChildKiller + Send + Sync>,
         mpsc::UnboundedReceiver<PtyEvent>,
+        Option<crate::pty_utils::ResidualPtyProcessGroup>,
     )> {
         // SC17: merge any MITM proxy env + trace-shim env on top of the
         // caller's baseline env before handing to portable-pty. The
@@ -1466,12 +1466,19 @@ impl PassthroughRecorder {
 
         let (mut recorder, rx) = PtyRecorder::spawn(&config.command, &config.args, pty_config)
             .context("Failed to spawn command in PTY")?;
+        let residual_process_group = recorder.residual_process_group();
 
         info!("Command spawned in PTY");
 
         let pty_writer = recorder.take_writer();
         let (recorder_handle, child_killer, _pty_control) = recorder.start_capture_and_get_killer();
-        Ok((pty_writer, recorder_handle, child_killer, rx))
+        Ok((
+            pty_writer,
+            recorder_handle,
+            child_killer,
+            rx,
+            residual_process_group,
+        ))
     }
 
     /// Spawn the child with piped stdio and bridge its output to a
@@ -2782,6 +2789,107 @@ mod tests {
         assert!(
             timer_fired.load(Ordering::SeqCst),
             "recorder monopolized the current-thread runtime while follower channels were closed"
+        );
+    }
+
+    /// Normal completion must not return while a helper from the recorded PTY
+    /// process group can still retain the session workspace as its cwd.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn normal_completion_terminates_residual_pty_process_group() {
+        use nix::sys::stat::Mode;
+        use nix::unistd::mkfifo;
+
+        let mut log = TestLog::new("normal-completion-terminates-residual-pty-process-group");
+        let temp = tempfile::tempdir().expect("create residual PTY process fixture");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("create retained workspace fixture");
+        let descendant_pid_file = temp.path().join("descendant.pid");
+        let release_fifo = temp.path().join("release.fifo");
+        mkfifo(&release_fifo, Mode::S_IRUSR | Mode::S_IWUSR)
+            .expect("create PTY leader release FIFO");
+
+        let config = PassthroughRecorderConfig {
+            command: "/bin/sh".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                "trap '' HUP; sleep 300 & printf '%s\\n' \"$!\" >\"$AH_TEST_DESCENDANT_PID_FILE\"; IFS= read -r _ <\"$AH_TEST_RELEASE_FIFO\"; exit 0"
+                    .to_owned(),
+            ],
+            env_vars: vec![
+                (
+                    "AH_TEST_DESCENDANT_PID_FILE".to_owned(),
+                    descendant_pid_file.to_string_lossy().into_owned(),
+                ),
+                (
+                    "AH_TEST_RELEASE_FIFO".to_owned(),
+                    release_fifo.to_string_lossy().into_owned(),
+                ),
+            ],
+            cwd: Some(workspace.clone()),
+            session_socket_path: None,
+            session_socket_grace_period_ms: 0,
+            ..Default::default()
+        };
+        let mut recorder =
+            PassthroughRecorder::start(config).await.expect("start residual PTY recorder");
+
+        let readiness_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !descendant_pid_file.is_file() && std::time::Instant::now() < readiness_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let descendant_pid = std::fs::read_to_string(&descendant_pid_file)
+            .expect("PTY child did not report its workspace-holding descendant")
+            .trim()
+            .parse::<i32>()
+            .expect("parse residual PTY descendant PID");
+        // SAFETY: signal zero probes the fixture PID without changing it.
+        let alive_before_leader_exit = unsafe { libc::kill(descendant_pid, 0) == 0 };
+
+        {
+            let mut release = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&release_fifo)
+                .expect("open PTY leader release FIFO");
+            writeln!(release, "release").expect("release PTY leader");
+        }
+
+        let run_result = tokio::time::timeout(Duration::from_secs(10), recorder.run()).await;
+        // SAFETY: signal zero probes the dedicated fixture PID.
+        let alive_after_recorder = unsafe { libc::kill(descendant_pid, 0) == 0 };
+        if alive_after_recorder {
+            // SAFETY: fail-safe cleanup is restricted to the PID reported by
+            // this test's own PTY descendant.
+            unsafe {
+                libc::kill(descendant_pid, libc::SIGKILL);
+            }
+        }
+        log.record(format!("workspace={}", workspace.display()));
+        log.record(format!("descendant_pid={descendant_pid}"));
+        log.record(format!(
+            "alive_before_leader_exit={alive_before_leader_exit}"
+        ));
+        log.record(format!("run_result={run_result:?}"));
+        log.record(format!("alive_after_recorder={alive_after_recorder}"));
+
+        assert!(
+            alive_before_leader_exit,
+            "fixture descendant did not retain the workspace before leader exit; log={}",
+            log.path.display()
+        );
+        let result = run_result
+            .expect("recorder did not finish residual process-group teardown")
+            .expect("recorder failed residual process-group teardown");
+        assert_eq!(
+            result.exit_status.code,
+            Some(0),
+            "log={}",
+            log.path.display()
+        );
+        assert!(
+            !alive_after_recorder,
+            "recorder returned while a PTY descendant retained the workspace; log={}",
+            log.path.display()
         );
     }
 

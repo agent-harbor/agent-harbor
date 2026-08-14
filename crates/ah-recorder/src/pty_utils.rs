@@ -68,6 +68,10 @@ use anyhow::{Context, Result};
 use nix::pty::OpenptyResult;
 use std::io;
 use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+#[cfg(not(target_os = "linux"))]
+use sysinfo::{Pid as SysPid, ProcessStatus, System};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tracing::{debug, trace};
 
@@ -166,6 +170,316 @@ pub(crate) fn signal_pty_target(target: PtySignalTarget, signal: libc::c_int) ->
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[derive(Clone, Debug)]
+struct PtyProcessIdentity {
+    pid: libc::pid_t,
+    start_time: u64,
+    #[cfg(target_os = "linux")]
+    pidfd: Result<
+        Arc<ah_proc_contain::linux::pidfd::PidFd>,
+        ah_proc_contain::linux::pidfd::PidFdError,
+    >,
+}
+
+impl PtyProcessIdentity {
+    fn capture(pid: libc::pid_t, start_time: u64) -> Self {
+        Self {
+            pid,
+            start_time,
+            #[cfg(target_os = "linux")]
+            pidfd: ah_proc_contain::linux::pidfd::PidFd::open(pid as u32).map(Arc::new),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct LinuxProcessSnapshot {
+    pgrp: libc::pid_t,
+    start_time: u64,
+    state: u8,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_snapshot(pid: libc::pid_t) -> io::Result<LinuxProcessSnapshot> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
+    let close = stat
+        .windows(2)
+        .rposition(|window| window == b") ")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed /proc stat"))?;
+    let fields = std::str::from_utf8(&stat[close + 2..])
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>();
+    if fields.len() < 20 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated /proc stat",
+        ));
+    }
+    Ok(LinuxProcessSnapshot {
+        state: fields[0].as_bytes()[0],
+        pgrp: fields[2]
+            .parse()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+        start_time: fields[19]
+            .parse()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+    })
+}
+
+/// Stable identities for members observed while a PTY session leader still
+/// proves ownership of its process group.
+///
+/// A numeric process-group ID is reusable after the last member exits. Keeping
+/// it past the leader's reap and signalling it later can therefore target an
+/// unrelated group. This tracker captures individual identities while the
+/// leader is still present, then normal completion only signals those members.
+#[derive(Clone, Debug)]
+pub(crate) struct ResidualPtyProcessGroup {
+    pgid: libc::pid_t,
+    leader: PtyProcessIdentity,
+    members: Arc<Mutex<Vec<PtyProcessIdentity>>>,
+}
+
+impl ResidualPtyProcessGroup {
+    pub(crate) fn capture(child_pid: u32) -> io::Result<Option<Self>> {
+        let PtySignalTarget::ProcessGroup(pgid) = validated_pty_signal_target(child_pid)? else {
+            return Ok(None);
+        };
+
+        #[cfg(target_os = "linux")]
+        let leader_start_time = linux_process_snapshot(pgid)?.start_time;
+        #[cfg(not(target_os = "linux"))]
+        let leader_start_time = System::new_all()
+            .process(SysPid::from_u32(child_pid))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "PTY leader disappeared"))?
+            .start_time();
+        let leader = PtyProcessIdentity::capture(pgid, leader_start_time);
+        let group = Self {
+            pgid,
+            leader: leader.clone(),
+            members: Arc::new(Mutex::new(vec![leader])),
+        };
+        group.refresh();
+        Ok(Some(group))
+    }
+
+    /// Add current group members only while the original leader identity is
+    /// still present. This is the continuity proof that makes a group scan safe.
+    pub(crate) fn refresh(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            let Ok(leader_snapshot) = linux_process_snapshot(self.leader.pid) else {
+                return;
+            };
+            if leader_snapshot.start_time != self.leader.start_time
+                || leader_snapshot.pgrp != self.pgid
+            {
+                return;
+            }
+            let Ok(mut members) = self.members.lock() else {
+                return;
+            };
+
+            if leader_snapshot.state == b'Z' {
+                // A zombie still occupies the original leader PID, so the
+                // process-group ID cannot have been reused. Its children have
+                // already been reparented, therefore discover surviving group
+                // members by pgrp before the direct child is reaped.
+                let Ok(proc_entries) = std::fs::read_dir("/proc") else {
+                    return;
+                };
+                for entry in proc_entries.flatten() {
+                    let Some(pid) = entry
+                        .file_name()
+                        .to_str()
+                        .and_then(|name| name.parse::<libc::pid_t>().ok())
+                    else {
+                        continue;
+                    };
+                    let Ok(snapshot) = linux_process_snapshot(pid) else {
+                        continue;
+                    };
+                    if snapshot.pgrp == self.pgid
+                        && !members.iter().any(|member| {
+                            member.pid == pid && member.start_time == snapshot.start_time
+                        })
+                    {
+                        members.push(PtyProcessIdentity::capture(pid, snapshot.start_time));
+                    }
+                }
+                return;
+            }
+
+            let mut pending = vec![self.leader.pid];
+            while let Some(parent) = pending.pop() {
+                let children =
+                    std::fs::read_to_string(format!("/proc/{parent}/task/{parent}/children"))
+                        .unwrap_or_default();
+                for child in children.split_ascii_whitespace() {
+                    let Ok(pid) = child.parse::<libc::pid_t>() else {
+                        continue;
+                    };
+                    pending.push(pid);
+                    let Ok(snapshot) = linux_process_snapshot(pid) else {
+                        continue;
+                    };
+                    if snapshot.pgrp != self.pgid
+                        || members.iter().any(|member| {
+                            member.pid == pid && member.start_time == snapshot.start_time
+                        })
+                    {
+                        continue;
+                    }
+                    members.push(PtyProcessIdentity::capture(pid, snapshot.start_time));
+                }
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let system = System::new_all();
+            if !self.identity_is_current(&self.leader, true) {
+                return;
+            }
+
+            let Ok(mut members) = self.members.lock() else {
+                return;
+            };
+            for (pid, process) in system.processes() {
+                let Ok(raw_pid) = libc::pid_t::try_from(pid.as_u32()) else {
+                    continue;
+                };
+                // SAFETY: getpgid only inspects the positive PID from sysinfo.
+                if unsafe { libc::getpgid(raw_pid) } != self.pgid {
+                    continue;
+                }
+                if members.iter().any(|member| {
+                    member.pid == raw_pid && member.start_time == process.start_time()
+                }) {
+                    continue;
+                }
+                members.push(PtyProcessIdentity::capture(raw_pid, process.start_time()));
+            }
+        }
+    }
+
+    fn identity_is_current(&self, identity: &PtyProcessIdentity, include_zombie: bool) -> bool {
+        if identity.pid <= 1 || identity.pid == unsafe { libc::getpid() } {
+            return false;
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            linux_process_snapshot(identity.pid).is_ok_and(|snapshot| {
+                snapshot.start_time == identity.start_time
+                    && snapshot.pgrp == self.pgid
+                    && (include_zombie || !matches!(snapshot.state, b'X' | b'Z'))
+            })
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let system = System::new_all();
+            let Some(process) = system.process(SysPid::from_u32(identity.pid as u32)) else {
+                return false;
+            };
+            if process.start_time() != identity.start_time
+                || (!include_zombie
+                    && matches!(
+                        process.status(),
+                        ProcessStatus::Dead | ProcessStatus::Zombie
+                    ))
+            {
+                return false;
+            }
+            // SAFETY: getpgid only inspects the captured positive PID.
+            unsafe { libc::getpgid(identity.pid) == self.pgid }
+        }
+    }
+
+    fn survivors(&self, identities: &[PtyProcessIdentity]) -> Vec<PtyProcessIdentity> {
+        identities
+            .iter()
+            .filter(|identity| self.identity_is_current(identity, false))
+            .cloned()
+            .collect()
+    }
+
+    fn signal_identity(&self, identity: &PtyProcessIdentity, signal: libc::c_int) {
+        if !self.identity_is_current(identity, false) {
+            return;
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            use ah_proc_contain::linux::pidfd::PidFdError;
+
+            match &identity.pidfd {
+                Ok(pidfd) => {
+                    let _ = pidfd.send_signal(signal);
+                    return;
+                }
+                Err(PidFdError::NotSupported) => {}
+                Err(_) => return,
+            }
+        }
+
+        // Other Unix kernels lack a portable pidfd. Revalidate immediately
+        // before the positive-PID signal and never use a retained group ID.
+        if self.identity_is_current(identity, false) {
+            // SAFETY: the positive PID and process identity were just checked.
+            unsafe {
+                libc::kill(identity.pid, signal);
+            }
+        }
+    }
+
+    pub(crate) fn terminate(&self) -> io::Result<()> {
+        const TERM_GRACE: Duration = Duration::from_secs(2);
+        const KILL_GRACE: Duration = Duration::from_secs(2);
+        const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+        self.refresh();
+        let identities = self
+            .members
+            .lock()
+            .map_err(|_| io::Error::other("PTY process identity tracker is poisoned"))?
+            .clone();
+        let mut survivors = self.survivors(&identities);
+        for identity in &survivors {
+            self.signal_identity(identity, libc::SIGTERM);
+        }
+
+        let term_deadline = Instant::now() + TERM_GRACE;
+        while !survivors.is_empty() && Instant::now() < term_deadline {
+            std::thread::sleep(POLL_INTERVAL);
+            survivors = self.survivors(&survivors);
+        }
+        for identity in &survivors {
+            self.signal_identity(identity, libc::SIGKILL);
+        }
+
+        let kill_deadline = Instant::now() + KILL_GRACE;
+        while !survivors.is_empty() && Instant::now() < kill_deadline {
+            std::thread::sleep(POLL_INTERVAL);
+            survivors = self.survivors(&survivors);
+        }
+        if survivors.is_empty() {
+            return Ok(());
+        }
+
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "PTY processes survived SIGKILL: {:?}",
+                survivors.iter().map(|process| process.pid).collect::<Vec<_>>()
+            ),
+        ))
+    }
 }
 
 /// A PTY pair consisting of master and slave file descriptors.

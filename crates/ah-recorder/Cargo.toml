@@ -40,6 +40,7 @@ portable-pty = "0.8"
 ratatui = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+sysinfo = { workspace = true }
 
 # Aliases for SSZ crates (matching daemon pattern)
 ssz = { package = "ethereum_ssz", version = "0.8" }
@@ -58,6 +59,9 @@ ah-passthrough-protocol = { workspace = true }
 serial_test = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ah-proc-contain = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 # Used by the PTY recorder's child-exit watchdog to wait on the spawned
