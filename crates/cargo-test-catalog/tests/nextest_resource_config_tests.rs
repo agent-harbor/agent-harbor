@@ -18,6 +18,8 @@ use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::process::{Child, ExitStatus};
 #[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
 use std::time::Instant;
 
 use cargo_test_catalog::yaml::parse_timeout_duration;
@@ -2642,7 +2644,7 @@ fn cleanup_test_processes_matches_worktree_temp_processes() {
     );
     fs::write(&fixture, process_list).expect("write fake ps fixture");
 
-    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+    let output = cleanup_test_processes_command(&root)
         .arg("unit-test")
         .env("AH_TEST_WORKTREE_ROOT", &root)
         .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
@@ -2729,7 +2731,7 @@ fn cleanup_test_processes_matches_cached_target_detached_daemons_conservatively(
     );
     fs::write(&fixture, process_list).expect("write cached-target process fixture");
 
-    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+    let output = cleanup_test_processes_command(&root)
         .arg("cached-target-regression")
         .env("AH_TEST_WORKTREE_ROOT", &root)
         .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
@@ -2813,6 +2815,23 @@ fn parse_cleanup_candidate_pids(stderr: &str, phase: &str) -> Result<BTreeSet<u3
     Ok(candidates)
 }
 
+#[cfg(unix)]
+fn cleanup_test_processes_command(root: &Path) -> Command {
+    let mut command = Command::new(root.join("scripts/cleanup-test-processes.sh"));
+    command
+        .env_remove("AH_TEST_SUITE_RUN_ID")
+        .env_remove("AH_TEST_SUITE_OWNER_PID")
+        .env_remove("AH_TEST_SUITE_OWNER_START_TIME")
+        // Synthetic process-table fixtures must not inherit the real outer
+        // nextest wrapper registry. Tests that exercise registry behavior set
+        // their own explicit directory after constructing this command.
+        .env(
+            "AH_TEST_SUITE_REGISTRY_DIR",
+            root.join("target/test-runtime/cleanup-fixture-no-live-owners"),
+        );
+    command
+}
+
 #[cfg(target_os = "linux")]
 const PARENT_BOUND_FAKE_AH_SOURCE: &str = r#"
 #define _GNU_SOURCE
@@ -2875,6 +2894,9 @@ int main(void) {
     }
 }
 "#;
+
+#[cfg(target_os = "linux")]
+static FIXTURE_READINESS_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "linux")]
 fn compile_parent_bound_fake_ah(temp: &Path, log: &Path) -> PathBuf {
@@ -3019,9 +3041,27 @@ fn spawn_parent_bound_fake_ah(
     label: &str,
     log: &Path,
 ) -> ScopedTestChild {
+    spawn_parent_bound_fake_ah_for_suite(fake_ah, args, ownership_root, None, label, log)
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_parent_bound_fake_ah_for_suite(
+    fake_ah: &Path,
+    args: &[String],
+    ownership_root: Option<&Path>,
+    suite_identity: Option<(&str, u32, &str)>,
+    label: &str,
+    log: &Path,
+) -> ScopedTestChild {
+    let readiness_path = fake_ah.parent().unwrap_or_else(|| Path::new(".")).join(format!(
+        ".fixture-ready-{}-{}",
+        std::process::id(),
+        FIXTURE_READINESS_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+    ));
     let mut command = Command::new(fake_ah);
     command
         .args(args)
+        .env("AH_TEST_PARENT_DEATH_READY_FILE", &readiness_path)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     if let Some(ownership_root) = ownership_root {
@@ -3029,16 +3069,71 @@ fn spawn_parent_bound_fake_ah(
     } else {
         command.env_remove("AH_TEST_WORKTREE_ROOT");
     }
-    command.env_remove("AH_TEST_PARENT_DEATH_READY_FILE");
+    if let Some((run_id, owner_pid, owner_start_time)) = suite_identity {
+        command
+            .env("AH_TEST_SUITE_RUN_ID", run_id)
+            .env("AH_TEST_SUITE_OWNER_PID", owner_pid.to_string())
+            .env("AH_TEST_SUITE_OWNER_START_TIME", owner_start_time);
+    } else {
+        command
+            .env_remove("AH_TEST_SUITE_RUN_ID")
+            .env_remove("AH_TEST_SUITE_OWNER_PID")
+            .env_remove("AH_TEST_SUITE_OWNER_START_TIME");
+    }
     let child = command.spawn().unwrap_or_else(|error| {
         panic_with_log(
             &format!("failed to spawn {label} parent-bound fixture: {error}"),
             log,
         )
     });
-    let child = ScopedTestChild::new(label, child, log);
+    let mut child = ScopedTestChild::new(label, child, log);
+    let readiness_deadline = Instant::now() + Duration::from_secs(5);
+    while !readiness_path.is_file() && Instant::now() < readiness_deadline {
+        if !matches!(child.try_wait(), Ok(None)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let ready = readiness_path.is_file();
+    let _ = fs::remove_file(&readiness_path);
+    if !ready {
+        panic_with_log(
+            &format!("{label} did not complete its readiness handshake"),
+            log,
+        );
+    }
     append_resource_config_log(log, format!("spawned {label}: pid={}\n", child.id()));
     child
+}
+
+#[cfg(unix)]
+fn process_start_identity(pid: u32) -> String {
+    if cfg!(target_os = "linux") {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat"))
+            .unwrap_or_else(|error| panic!("read process start identity for PID {pid}: {error}"));
+        let (_, fields_after_comm) = stat
+            .rsplit_once(") ")
+            .unwrap_or_else(|| panic!("malformed /proc/{pid}/stat: {stat:?}"));
+        return fields_after_comm
+            .split_whitespace()
+            .nth(19)
+            .unwrap_or_else(|| panic!("missing start-time field in /proc/{pid}/stat: {stat:?}"))
+            .to_owned();
+    }
+
+    let output = Command::new("ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .output()
+        .unwrap_or_else(|error| panic!("read process start identity for PID {pid}: {error}"));
+    assert!(
+        output.status.success(),
+        "ps failed while reading process start identity for PID {pid}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("ps process start identity is UTF-8")
+        .trim()
+        .to_owned()
 }
 
 #[cfg(target_os = "linux")]
@@ -3179,8 +3274,7 @@ fn cleanup_test_processes_uses_exact_live_argv_and_environment() {
         &log,
     );
 
-    std::thread::sleep(Duration::from_millis(50));
-    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+    let output = cleanup_test_processes_command(&root)
         .arg("live-argv-regression")
         .env("AH_TEST_WORKTREE_ROOT", &ownership_root)
         .env_remove("AH_TEST_CLEANUP_PS_FIXTURE")
@@ -3285,6 +3379,356 @@ fn cleanup_test_processes_uses_exact_live_argv_and_environment() {
     assert!(
         !candidates.contains(&malformed_pid),
         "lexically escaping a test run must not prove test ownership; candidates={candidates:?}; stderr={stderr}; {}",
+        test_log_context(&log)
+    );
+}
+
+/// A nested suite may reclaim stale children, but never a process whose exact
+/// inherited identity points at another live wrapper in the same worktree.
+///
+/// @tag process-lifecycle
+/// @tag linux
+#[cfg(target_os = "linux")]
+#[test]
+fn cleanup_test_processes_respects_live_suite_owner_identity() {
+    let root = workspace_root();
+    let log = write_resource_config_log(
+        &root,
+        "cleanup-test-processes-suite-owner-identity",
+        "test: cleanup_test_processes_respects_live_suite_owner_identity\n",
+    );
+    let temp = tempfile::tempdir().unwrap_or_else(|error| {
+        panic_with_log(&format!("create suite identity fixture: {error}"), &log)
+    });
+    let ownership_root = temp.path().join("isolated suite identity worktree");
+    fs::create_dir(&ownership_root)
+        .unwrap_or_else(|error| panic_with_log(&format!("create ownership root: {error}"), &log));
+    let hash = worktree_hash(&ownership_root);
+    let daemon_args =
+        live_argv_daemon_args(&format!("/home/test/.aht-{hash}/run-suite-owner-identity"));
+    let fake_ah = compile_parent_bound_fake_ah(temp.path(), &log);
+    let unusual_owner_path = temp.path().join("owner ) weird");
+    fs::copy(&fake_ah, &unusual_owner_path)
+        .unwrap_or_else(|error| panic_with_log(&format!("copy unusual owner: {error}"), &log));
+    let mut unusual_owner = spawn_parent_bound_fake_ah(
+        &unusual_owner_path,
+        &[],
+        None,
+        "live suite owner with unusual comm",
+        &log,
+    );
+    let owner_pid = unusual_owner.id();
+    let owner_start = process_start_identity(owner_pid);
+
+    let mut live_foreign = spawn_parent_bound_fake_ah_for_suite(
+        &fake_ah,
+        &daemon_args,
+        Some(&ownership_root),
+        Some(("outer-live-suite", owner_pid, &owner_start)),
+        "live foreign suite daemon",
+        &log,
+    );
+    let mut stale_foreign = spawn_parent_bound_fake_ah_for_suite(
+        &fake_ah,
+        &daemon_args,
+        Some(&ownership_root),
+        Some(("stale-suite", owner_pid, "not-a-live-start-time")),
+        "stale foreign suite daemon",
+        &log,
+    );
+    let mut ambiguous_foreign = spawn_parent_bound_fake_ah_for_suite(
+        &fake_ah,
+        &daemon_args,
+        Some(&ownership_root),
+        Some(("partially-sanitized-suite", owner_pid, "")),
+        "foreign suite daemon with incomplete owner identity",
+        &log,
+    );
+    let invocation_owner_pid = std::process::id();
+    let invocation_owner_start = process_start_identity(invocation_owner_pid);
+    let run_cleanup = |run_id: Option<&str>| {
+        let mut command = cleanup_test_processes_command(&root);
+        command
+            .arg("suite-owner-regression")
+            .env("AH_TEST_WORKTREE_ROOT", &ownership_root)
+            .env(
+                "AH_TEST_SUITE_REGISTRY_DIR",
+                temp.path().join("suite-registry"),
+            )
+            .env("AH_TEST_CLEANUP_DRY_RUN", "1")
+            .env_remove("AH_TEST_CLEANUP_PS_FIXTURE");
+        if let Some(run_id) = run_id {
+            command
+                .env("AH_TEST_SUITE_RUN_ID", run_id)
+                .env("AH_TEST_SUITE_OWNER_PID", invocation_owner_pid.to_string())
+                .env("AH_TEST_SUITE_OWNER_START_TIME", &invocation_owner_start);
+        }
+        command
+            .output()
+            .unwrap_or_else(|error| panic_with_log(&format!("run suite cleanup: {error}"), &log))
+    };
+    let output = run_cleanup(Some("nested-suite"));
+    let direct_output = run_cleanup(None);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let direct_stderr = String::from_utf8_lossy(&direct_output.stderr);
+    append_resource_config_log(
+        &log,
+        format!(
+            "command: nested cleanup-test-processes.sh suite-owner-regression\nstatus={}\n\
+             live_foreign_pid={}\nstale_foreign_pid={}\nambiguous_foreign_pid={}\n\
+             owner_pid={owner_pid}\n\
+             owner_start={owner_start}\n--- stdout ---\n{}\n--- stderr ---\n{}\n\
+             command: direct cleanup-test-processes.sh suite-owner-regression\nstatus={}\n\
+             --- stdout ---\n{}\n--- stderr ---\n{}",
+            output.status,
+            live_foreign.id(),
+            stale_foreign.id(),
+            ambiguous_foreign.id(),
+            String::from_utf8_lossy(&output.stdout),
+            stderr,
+            direct_output.status,
+            String::from_utf8_lossy(&direct_output.stdout),
+            direct_stderr,
+        ),
+    );
+    assert!(
+        output.status.success(),
+        "suite-aware cleanup failed: status={}; {}",
+        output.status,
+        test_log_context(&log)
+    );
+    let candidates = parse_cleanup_candidate_pids(&stderr, "suite-owner-regression")
+        .unwrap_or_else(|error| panic!("{error}; stderr={stderr}; {}", test_log_context(&log)));
+    assert!(
+        direct_output.status.success(),
+        "direct cleanup failed: status={}; {}",
+        direct_output.status,
+        test_log_context(&log)
+    );
+    let direct_candidates = parse_cleanup_candidate_pids(&direct_stderr, "suite-owner-regression")
+        .unwrap_or_else(|error| {
+            panic!(
+                "{error}; stderr={direct_stderr}; {}",
+                test_log_context(&log)
+            )
+        });
+    assert!(
+        !candidates.contains(&live_foreign.id()),
+        "nested cleanup selected a process owned by a live outer suite; candidates={candidates:?}; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        candidates.contains(&stale_foreign.id()),
+        "cleanup did not reclaim a process whose recorded owner is dead; candidates={candidates:?}; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        !candidates.contains(&ambiguous_foreign.id()),
+        "cleanup treated incomplete foreign ownership as demonstrably stale; candidates={candidates:?}; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        !direct_candidates.contains(&live_foreign.id()),
+        "direct maintenance cleanup selected a process owned by a live suite; candidates={direct_candidates:?}; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        direct_candidates.contains(&stale_foreign.id()),
+        "direct maintenance cleanup did not select a process with a reused owner PID/start mismatch; candidates={direct_candidates:?}; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        !direct_candidates.contains(&ambiguous_foreign.id()),
+        "direct maintenance treated incomplete foreign ownership as demonstrably stale; candidates={direct_candidates:?}; {}",
+        test_log_context(&log)
+    );
+
+    let live_cleanup = live_foreign.terminate_and_reap();
+    let stale_cleanup = stale_foreign.terminate_and_reap();
+    let ambiguous_cleanup = ambiguous_foreign.terminate_and_reap();
+    let owner_cleanup = unusual_owner.terminate_and_reap();
+    append_resource_config_log(
+        &log,
+        format!(
+            "live_cleanup={live_cleanup:?}\nstale_cleanup={stale_cleanup:?}\n\
+             ambiguous_cleanup={ambiguous_cleanup:?}\n\
+             owner_cleanup={owner_cleanup:?}\n"
+        ),
+    );
+    assert!(
+        live_cleanup.is_ok()
+            && stale_cleanup.is_ok()
+            && ambiguous_cleanup.is_ok()
+            && owner_cleanup.is_ok(),
+        "fixture cleanup failed: live={live_cleanup:?}, stale={stale_cleanup:?}, ambiguous={ambiguous_cleanup:?}, owner={owner_cleanup:?}; {}",
+        test_log_context(&log)
+    );
+}
+
+/// Platforms without readable `/proc/<pid>/environ` use the live-owner
+/// registry as a conservative barrier around worktree-wide cleanup.
+///
+/// @tag process-lifecycle
+/// @tag unix
+#[cfg(unix)]
+#[test]
+fn cleanup_test_processes_registry_fallback_preserves_live_suites() {
+    let root = workspace_root();
+    let log = write_resource_config_log(
+        &root,
+        "cleanup-test-processes-registry-fallback",
+        "test: cleanup_test_processes_registry_fallback_preserves_live_suites\n",
+    );
+    let temp = tempfile::tempdir().unwrap_or_else(|error| {
+        panic_with_log(&format!("create registry fallback fixture: {error}"), &log)
+    });
+    let ownership_root = temp.path().join("registry fallback worktree");
+    let registry = temp.path().join("suite-registry");
+    fs::create_dir_all(&ownership_root)
+        .unwrap_or_else(|error| panic_with_log(&format!("create ownership root: {error}"), &log));
+    fs::create_dir_all(&registry)
+        .unwrap_or_else(|error| panic_with_log(&format!("create owner registry: {error}"), &log));
+
+    let hash = worktree_hash(&ownership_root);
+    let fixture = temp.path().join("ps.txt");
+    fs::write(
+        &fixture,
+        format!(
+            "6101 1 /cache/debug/ah daemon serve --daemon-child --pid-file {}/.aht-{hash}/run-registry/ah-home/server.pid --control-sock {}/.aht-{hash}/run-registry/agentharbor/daemon.sock --task-manager-sock {}/.aht-{hash}/run-registry/sockets/task-manager.sock\n",
+            temp.path().display(),
+            temp.path().display(),
+            temp.path().display(),
+        ),
+    )
+    .unwrap_or_else(|error| panic_with_log(&format!("write process fixture: {error}"), &log));
+
+    let owner_pid = std::process::id();
+    let owner_start = process_start_identity(owner_pid);
+    let live_owner = registry.join("outer-live-suite");
+    let stale_owner = registry.join("stale-suite");
+    let live_temp_owner = registry.join(format!("registering-suite.tmp-{owner_pid}"));
+    let stale_temp_owner = registry.join("interrupted-suite.tmp-2147483647");
+    let malformed_owner = registry.join("malformed-owner");
+    fs::write(&live_owner, format!("{owner_pid}\n{owner_start}\n"))
+        .unwrap_or_else(|error| panic_with_log(&format!("write live owner: {error}"), &log));
+    fs::write(&stale_owner, format!("{}\nstale-start\n", u32::MAX))
+        .unwrap_or_else(|error| panic_with_log(&format!("write stale owner: {error}"), &log));
+    // Model a wrapper that is midway through its two-line atomic registration.
+    // Its PID suffix keeps this incomplete record alive until registration can
+    // finish, whereas the interrupted record has no demonstrably live writer.
+    fs::write(&live_temp_owner, format!("{owner_pid}\n")).unwrap_or_else(|error| {
+        panic_with_log(&format!("write live temporary owner: {error}"), &log)
+    });
+    fs::write(&stale_temp_owner, "2147483647\n").unwrap_or_else(|error| {
+        panic_with_log(&format!("write stale temporary owner: {error}"), &log)
+    });
+    fs::write(
+        &malformed_owner,
+        "999999999999999999999999999999999999\nmalformed-start\n",
+    )
+    .unwrap_or_else(|error| panic_with_log(&format!("write malformed owner: {error}"), &log));
+
+    let run_cleanup = |run_id: Option<&str>| {
+        let mut command = cleanup_test_processes_command(&root);
+        command
+            .arg("registry-fallback-regression")
+            .env("AH_TEST_WORKTREE_ROOT", &ownership_root)
+            .env("AH_TEST_SUITE_REGISTRY_DIR", &registry)
+            .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
+            .env("AH_TEST_CLEANUP_DRY_RUN", "1");
+        if let Some(run_id) = run_id {
+            command
+                .env("AH_TEST_SUITE_RUN_ID", run_id)
+                .env("AH_TEST_SUITE_OWNER_PID", owner_pid.to_string())
+                .env("AH_TEST_SUITE_OWNER_START_TIME", &owner_start);
+        }
+        command.output().unwrap_or_else(|error| {
+            panic_with_log(&format!("run registry fallback cleanup: {error}"), &log)
+        })
+    };
+
+    let guarded = run_cleanup(Some("nested-suite"));
+    let direct_guarded = run_cleanup(None);
+    assert!(
+        guarded.status.success(),
+        "registry-guarded cleanup failed: status={}; {}",
+        guarded.status,
+        test_log_context(&log)
+    );
+    assert!(
+        !String::from_utf8_lossy(&guarded.stderr).contains("Cleaning stale"),
+        "a live foreign owner must suppress fallback cleanup; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        direct_guarded.status.success()
+            && !String::from_utf8_lossy(&direct_guarded.stderr).contains("Cleaning stale"),
+        "direct maintenance must preserve candidates while any live suite is registered; status={} stderr={}; {}",
+        direct_guarded.status,
+        String::from_utf8_lossy(&direct_guarded.stderr),
+        test_log_context(&log)
+    );
+    assert!(
+        live_owner.exists(),
+        "live owner record was pruned; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        !stale_owner.exists(),
+        "provably stale owner record was not pruned; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        live_temp_owner.exists(),
+        "an in-progress registration owned by a live wrapper was pruned; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        !stale_temp_owner.exists(),
+        "an interrupted temporary registration was not pruned; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        !malformed_owner.exists(),
+        "an oversized malformed PID record was not pruned safely; {}",
+        test_log_context(&log)
+    );
+
+    fs::remove_file(&live_owner)
+        .unwrap_or_else(|error| panic_with_log(&format!("remove live owner: {error}"), &log));
+    let reclaimable = run_cleanup(None);
+    let reclaimable_stderr = String::from_utf8_lossy(&reclaimable.stderr);
+    append_resource_config_log(
+        &log,
+        format!(
+            "guarded_status={}\n--- guarded stdout ---\n{}\n--- guarded stderr ---\n{}\n\
+             direct_guarded_status={}\n--- direct guarded stdout ---\n{}\n\
+             --- direct guarded stderr ---\n{}\n\
+             reclaimable_status={}\n--- reclaimable stdout ---\n{}\n--- reclaimable stderr ---\n{}",
+            guarded.status,
+            String::from_utf8_lossy(&guarded.stdout),
+            String::from_utf8_lossy(&guarded.stderr),
+            direct_guarded.status,
+            String::from_utf8_lossy(&direct_guarded.stdout),
+            String::from_utf8_lossy(&direct_guarded.stderr),
+            reclaimable.status,
+            String::from_utf8_lossy(&reclaimable.stdout),
+            reclaimable_stderr,
+        ),
+    );
+    assert!(
+        reclaimable.status.success(),
+        "fallback cleanup failed after owner exit: status={}; {}",
+        reclaimable.status,
+        test_log_context(&log)
+    );
+    let candidates =
+        parse_cleanup_candidate_pids(&reclaimable_stderr, "registry-fallback-regression")
+            .unwrap_or_else(|error| panic!("{error}; {}", test_log_context(&log)));
+    assert_eq!(
+        candidates,
+        BTreeSet::from([6101]),
+        "the unowned candidate must become reclaimable after the live suite exits; {}",
         test_log_context(&log)
     );
 }
@@ -3534,7 +3978,7 @@ fi
         fs::set_permissions(executable, permissions).expect("make fixture script executable");
     }
 
-    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+    let output = cleanup_test_processes_command(&root)
         .arg("startup")
         .env("AH_TEST_WORKTREE_ROOT", &root)
         .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
@@ -3631,7 +4075,7 @@ esac
         fs::set_permissions(executable, permissions).expect("make fixture script executable");
     }
 
-    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+    let output = cleanup_test_processes_command(&root)
         .arg("bounded-recollection-regression")
         .env("AH_TEST_WORKTREE_ROOT", &root)
         .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
@@ -3706,7 +4150,7 @@ fn cleanup_test_processes_stops_after_the_configured_generation_bound() {
         fs::set_permissions(executable, permissions).expect("make fixture script executable");
     }
 
-    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+    let output = cleanup_test_processes_command(&root)
         .arg("generation-bound-regression")
         .env("AH_TEST_WORKTREE_ROOT", &root)
         .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
@@ -3794,7 +4238,7 @@ fi
         fs::set_permissions(executable, permissions).expect("make fixture script executable");
     }
 
-    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+    let output = cleanup_test_processes_command(&root)
         .arg("pid-reuse-regression")
         .env("AH_TEST_WORKTREE_ROOT", &root)
         .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
@@ -3881,7 +4325,7 @@ fi
         fs::set_permissions(executable, permissions).expect("make fixture script executable");
     }
 
-    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+    let output = cleanup_test_processes_command(&root)
         .arg("pid-reuse-after-term-regression")
         .env("AH_TEST_WORKTREE_ROOT", &root)
         .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
@@ -3948,7 +4392,7 @@ fn cleanup_test_processes_matches_logged_test_server_processes() {
     );
     fs::write(&fixture, process_list).expect("write fake ps fixture");
 
-    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+    let output = cleanup_test_processes_command(&root)
         .arg("unit-test")
         .env("AH_TEST_WORKTREE_ROOT", &root)
         .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
@@ -3998,7 +4442,7 @@ fn cleanup_test_processes_scans_proc_without_invoking_ps() {
     let mut path_entries = vec![fake_bin.clone()];
     path_entries.extend(std::env::split_paths(&path));
     let path = std::env::join_paths(path_entries).expect("build PATH");
-    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+    let output = cleanup_test_processes_command(&root)
         .arg("proc-scan-regression")
         .env("AH_TEST_WORKTREE_ROOT", &root)
         .env_remove("AH_TEST_CLEANUP_PS_FIXTURE")
@@ -4058,6 +4502,7 @@ fn run_test_suite_defaults_isolate_ah_daemon_paths() {
     let output = Command::new(root.join("scripts/run-test-suite.sh"))
         .arg("env")
         .current_dir(&fake_repo)
+        .env("CARGO_TARGET_DIR", fake_repo.join("target"))
         .env("AH_TEST_TMPDIR_BASE", &temp_base)
         .env_remove("AH_TEST_TMPDIR")
         .env_remove("AH_HOME")
@@ -4174,6 +4619,7 @@ fn run_test_suite_invokes_cached_daemon_cleanup_on_startup_and_exit() {
     let output = Command::new(root.join("scripts/run-test-suite.sh"))
         .arg("true")
         .current_dir(&fake_repo)
+        .env("CARGO_TARGET_DIR", fake_repo.join("target"))
         .env("AH_TEST_TMPDIR_BASE", &temp_base)
         .env_remove("AH_TEST_TMPDIR")
         .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
@@ -4209,6 +4655,335 @@ fn run_test_suite_invokes_cached_daemon_cleanup_on_startup_and_exit() {
         stderr.matches("during exit: 5101").count(),
         1,
         "wrapper must run cleanup exactly once after its command exits; stderr={stderr}; {}",
+        test_log_context(&log)
+    );
+}
+
+/// Two wrappers that leave together must unregister before their exit scans.
+/// Otherwise each can observe the other owner, suppress broad cleanup, and
+/// then remove both registry records without reclaiming an unmarked child.
+///
+/// @tag process-lifecycle
+/// @tag nested-cargo
+/// @tag unix
+#[cfg(unix)]
+#[test]
+fn simultaneous_run_test_suite_exits_leave_cleanup_unblocked() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let root = workspace_root();
+    let log = write_resource_config_log(
+        &root,
+        "run-test-suite-simultaneous-exit",
+        "test: simultaneous_run_test_suite_exits_leave_cleanup_unblocked\n",
+    );
+    let temp = tempfile::tempdir().unwrap_or_else(|error| {
+        panic_with_log(
+            &format!("create simultaneous-exit fixture root: {error}"),
+            &log,
+        )
+    });
+    let fake_repo = temp.path().join("simultaneous exit worktree");
+    let temp_base = temp.path().join("test temp base");
+    let cleanup_barrier = temp.path().join("cleanup barrier");
+    let exit_phase = temp.path().join("exit phase");
+    let go = temp.path().join("release wrappers");
+    fs::create_dir_all(&fake_repo)
+        .unwrap_or_else(|error| panic_with_log(&format!("create fake repo: {error}"), &log));
+    fs::create_dir_all(&temp_base)
+        .unwrap_or_else(|error| panic_with_log(&format!("create temp base: {error}"), &log));
+    fs::create_dir_all(&cleanup_barrier)
+        .unwrap_or_else(|error| panic_with_log(&format!("create cleanup barrier: {error}"), &log));
+
+    let git_init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&fake_repo)
+        .output()
+        .unwrap_or_else(|error| panic_with_log(&format!("initialize fake repo: {error}"), &log));
+    assert!(
+        git_init.status.success(),
+        "git init failed: status={} stderr={}; {}",
+        git_init.status,
+        String::from_utf8_lossy(&git_init.stderr),
+        test_log_context(&log)
+    );
+
+    let hash = worktree_hash(&fake_repo);
+    let process_fixture = temp.path().join("simultaneous-exit-process-fixture.sh");
+    fs::write(
+        &process_fixture,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+[[ -f "$AH_SIMULTANEOUS_EXIT_PHASE" ]] || exit 0
+: >"$AH_SIMULTANEOUS_CLEANUP_BARRIER/$AH_TEST_SUITE_RUN_ID"
+for _attempt in $(seq 1 500); do
+  owner_count=$(find "$AH_SIMULTANEOUS_CLEANUP_BARRIER" -mindepth 1 -maxdepth 1 -type f | wc -l)
+  [[ "$owner_count" -ge 2 ]] && break
+  sleep 0.01
+done
+[[ "$owner_count" -ge 2 ]] || exit 78
+printf '7101 1 /cache/debug/ah daemon serve --daemon-child --pid-file {}/.aht-{hash}/run-simultaneous/ah-home/server.pid --control-sock {}/.aht-{hash}/run-simultaneous/agentharbor/daemon.sock --task-manager-sock {}/.aht-{hash}/run-simultaneous/sockets/task-manager.sock\n'
+"#,
+            temp.path().display(),
+            temp.path().display(),
+            temp.path().display(),
+        ),
+    )
+    .unwrap_or_else(|error| {
+        panic_with_log(&format!("write simultaneous-exit fixture: {error}"), &log)
+    });
+    let mut permissions = fs::metadata(&process_fixture)
+        .unwrap_or_else(|error| panic_with_log(&format!("stat fixture: {error}"), &log))
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&process_fixture, permissions)
+        .unwrap_or_else(|error| panic_with_log(&format!("make fixture executable: {error}"), &log));
+
+    let wrapper = root.join("scripts/run-test-suite.sh");
+    let wrapper_command = r#"
+set -euo pipefail
+: >"$1"
+for _attempt in $(seq 1 500); do
+  [[ -f "$2" ]] && break
+  sleep 0.01
+done
+[[ -f "$2" ]]
+: >"$3"
+"#;
+    let spawn_wrapper = |label: &str, ready: &Path| {
+        let mut command = Command::new(&wrapper);
+        command
+            .arg("bash")
+            .arg("-c")
+            .arg(wrapper_command)
+            .arg(label)
+            .arg(ready)
+            .arg(&go)
+            .arg(&exit_phase)
+            .current_dir(&fake_repo)
+            .env("CARGO_TARGET_DIR", fake_repo.join("target"))
+            .env("AH_TEST_TMPDIR_BASE", &temp_base)
+            .env("AH_TEST_CLEANUP_PS_FIXTURE", &process_fixture)
+            .env("AH_TEST_CLEANUP_DRY_RUN", "1")
+            .env("AH_TEST_CLEANUP_SETTLE_SECONDS", "0")
+            .env("AH_SIMULTANEOUS_EXIT_PHASE", &exit_phase)
+            .env("AH_SIMULTANEOUS_CLEANUP_BARRIER", &cleanup_barrier)
+            .env_remove("AH_TEST_TMPDIR")
+            .env_remove("AH_TEST_SUITE_RUN_ID")
+            .env_remove("AH_TEST_SUITE_OWNER_PID")
+            .env_remove("AH_TEST_SUITE_OWNER_START_TIME")
+            .env_remove("AH_TEST_SUITE_REGISTRY_DIR")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command.spawn().unwrap_or_else(|error| {
+            panic_with_log(&format!("spawn {label} wrapper: {error}"), &log)
+        })
+    };
+
+    let ready_a = temp.path().join("wrapper-a-ready");
+    let ready_b = temp.path().join("wrapper-b-ready");
+    let mut wrapper_a = spawn_wrapper("wrapper-a", &ready_a);
+    let mut wrapper_b = spawn_wrapper("wrapper-b", &ready_b);
+    let readiness_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !(ready_a.is_file() && ready_b.is_file())
+        && std::time::Instant::now() < readiness_deadline
+    {
+        for (label, child) in [("wrapper-a", &mut wrapper_a), ("wrapper-b", &mut wrapper_b)] {
+            if let Some(status) = child
+                .try_wait()
+                .unwrap_or_else(|error| panic_with_log(&format!("inspect {label}: {error}"), &log))
+            {
+                panic_with_log(
+                    &format!("{label} exited before the readiness barrier: {status}"),
+                    &log,
+                );
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        ready_a.is_file() && ready_b.is_file(),
+        "both wrappers must complete startup cleanup and reach the exit barrier; {}",
+        test_log_context(&log)
+    );
+    fs::write(&go, "release\n")
+        .unwrap_or_else(|error| panic_with_log(&format!("release wrappers: {error}"), &log));
+
+    let output_a = wrapper_a
+        .wait_with_output()
+        .unwrap_or_else(|error| panic_with_log(&format!("wait for wrapper-a: {error}"), &log));
+    let output_b = wrapper_b
+        .wait_with_output()
+        .unwrap_or_else(|error| panic_with_log(&format!("wait for wrapper-b: {error}"), &log));
+    let stderr_a = String::from_utf8_lossy(&output_a.stderr);
+    let stderr_b = String::from_utf8_lossy(&output_b.stderr);
+    append_resource_config_log(
+        &log,
+        format!(
+            "wrapper_a_status={}\n--- wrapper-a stdout ---\n{}\n--- wrapper-a stderr ---\n{}\n\
+             wrapper_b_status={}\n--- wrapper-b stdout ---\n{}\n--- wrapper-b stderr ---\n{}",
+            output_a.status,
+            String::from_utf8_lossy(&output_a.stdout),
+            stderr_a,
+            output_b.status,
+            String::from_utf8_lossy(&output_b.stdout),
+            stderr_b,
+        ),
+    );
+    assert!(
+        output_a.status.success() && output_b.status.success(),
+        "both wrappers must finish successfully: a={}, b={}; {}",
+        output_a.status,
+        output_b.status,
+        test_log_context(&log)
+    );
+    assert!(
+        stderr_a.contains("during exit: 7101") || stderr_b.contains("during exit: 7101"),
+        "at least one simultaneous exit scan must be unblocked after both owners unregister; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        !stderr_a.contains("during startup: 7101") && !stderr_b.contains("during startup: 7101"),
+        "the exit-only fixture must not affect startup cleanup; {}",
+        test_log_context(&log)
+    );
+    let registry = fake_repo.join("target/test-runtime/test-suite-owners");
+    let remaining_owners = fs::read_dir(&registry)
+        .unwrap_or_else(|error| panic_with_log(&format!("read owner registry: {error}"), &log))
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name())
+        .collect::<Vec<_>>();
+    assert!(
+        remaining_owners.is_empty(),
+        "successful wrappers must leave no owner records: {remaining_owners:?}; {}",
+        test_log_context(&log)
+    );
+}
+
+/// Exercises two real wrapper invocations and a daemon-shaped live child. The
+/// inner wrapper's startup and exit cleanup must leave the outer child alive.
+///
+/// @tag process-lifecycle
+/// @tag nested-cargo
+/// @tag linux
+#[cfg(target_os = "linux")]
+#[test]
+fn nested_run_test_suite_preserves_outer_suite_processes() {
+    let root = workspace_root();
+    let log = write_resource_config_log(
+        &root,
+        "run-test-suite-nested-owner-isolation",
+        "test: nested_run_test_suite_preserves_outer_suite_processes\n",
+    );
+    let temp = tempfile::tempdir().unwrap_or_else(|error| {
+        panic_with_log(&format!("create nested wrapper fixture: {error}"), &log)
+    });
+    let fake_repo = temp.path().join("nested wrapper worktree");
+    let temp_base = temp.path().join("test temp base");
+    fs::create_dir_all(&fake_repo)
+        .unwrap_or_else(|error| panic_with_log(&format!("create fake repo: {error}"), &log));
+    fs::create_dir_all(&temp_base)
+        .unwrap_or_else(|error| panic_with_log(&format!("create temp base: {error}"), &log));
+    let git_init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&fake_repo)
+        .output()
+        .unwrap_or_else(|error| panic_with_log(&format!("initialize fake repo: {error}"), &log));
+    assert!(
+        git_init.status.success(),
+        "git init failed: status={} stderr={}; {}",
+        git_init.status,
+        String::from_utf8_lossy(&git_init.stderr),
+        test_log_context(&log)
+    );
+
+    let fake_ah = compile_parent_bound_fake_ah(temp.path(), &log);
+    let hash = worktree_hash(&fake_repo);
+    let run_root = temp.path().join(format!(".aht-{hash}/run-nested-wrapper"));
+    let nested_log = temp.path().join("nested-wrapper.log");
+    let wrapper = root.join("scripts/run-test-suite.sh");
+    let shell = r#"
+set -euo pipefail
+fake_ah=$1
+run_root=$2
+nested_wrapper=$3
+nested_log=$4
+readiness_file=$5
+AH_TEST_PARENT_DEATH_READY_FILE="$readiness_file" "$fake_ah" \
+  --log-file "$run_root/ah-home/daemon.log" \
+  daemon serve --daemon-child \
+  --pid-file "$run_root/ah-home/server.pid" \
+  --control-sock "$run_root/agentharbor/daemon.sock" \
+	  --task-manager-sock "$run_root/sockets/task-manager.sock" &
+fixture_pid=$!
+cleanup_fixture() {
+  kill "$fixture_pid" 2>/dev/null || true
+  wait "$fixture_pid" 2>/dev/null || true
+}
+trap cleanup_fixture EXIT
+for _attempt in $(seq 1 500); do
+	  if [[ -f "$readiness_file" ]]; then
+	    break
+	  fi
+	  kill -0 "$fixture_pid"
+	  sleep 0.01
+	done
+	[[ -f "$readiness_file" ]]
+	kill -0 "$fixture_pid"
+printf 'outer_run_id=%s fixture_pid=%s\n' "$AH_TEST_SUITE_RUN_ID" "$fixture_pid" >>"$nested_log"
+"$nested_wrapper" true >>"$nested_log" 2>&1
+kill -0 "$fixture_pid"
+printf 'outer fixture survived nested startup and exit cleanup\n' >>"$nested_log"
+cleanup_fixture
+trap - EXIT
+"#;
+
+    let output = Command::new(&wrapper)
+        .arg("bash")
+        .arg("-c")
+        .arg(shell)
+        .arg("nested-wrapper-fixture")
+        .arg(&fake_ah)
+        .arg(&run_root)
+        .arg(&wrapper)
+        .arg(&nested_log)
+        .arg(temp.path().join("nested-wrapper.ready"))
+        .current_dir(&fake_repo)
+        .env("CARGO_TARGET_DIR", fake_repo.join("target"))
+        .env("AH_TEST_TMPDIR_BASE", &temp_base)
+        .env("AH_TEST_MEMORY_LIMIT", "none")
+        .env_remove("AH_TEST_TMPDIR")
+        .env_remove("AH_TEST_SUITE_RUN_ID")
+        .env_remove("AH_TEST_SUITE_OWNER_PID")
+        .env_remove("AH_TEST_SUITE_OWNER_START_TIME")
+        .env_remove("AH_TEST_SUITE_REGISTRY_DIR")
+        .output()
+        .unwrap_or_else(|error| panic_with_log(&format!("run outer wrapper: {error}"), &log));
+    let nested_output = fs::read_to_string(&nested_log)
+        .unwrap_or_else(|error| panic_with_log(&format!("read nested wrapper log: {error}"), &log));
+    append_resource_config_log(
+        &log,
+        format!(
+            "command: {} bash -c <nested-owner-probe>\nstatus={}\n\
+             --- stdout ---\n{}\n--- stderr ---\n{}\n--- nested wrapper ---\n{}",
+            wrapper.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+            nested_output,
+        ),
+    );
+    assert!(
+        output.status.success(),
+        "nested wrapper ownership probe failed: status={}; {}",
+        output.status,
+        test_log_context(&log)
+    );
+    assert!(
+        nested_output.contains("outer fixture survived nested startup and exit cleanup"),
+        "nested wrapper did not preserve the outer suite process; {}",
         test_log_context(&log)
     );
 }
@@ -4306,25 +5081,33 @@ fn agentfs_starting_point_fuse_tests_have_extended_timeout() {
 }
 
 #[test]
-fn single_profile_global_timeout_covers_serial_package_validation() {
+fn single_profile_does_not_cancel_serial_package_validation() {
     let root = workspace_root();
     let config = read_nextest_config(&root);
-
-    let timeout = config
+    let single_profile = config
         .get("profile")
         .and_then(toml::Value::as_table)
         .and_then(|profiles| profiles.get("single"))
         .and_then(toml::Value::as_table)
-        .and_then(|profile| profile.get("global-timeout"))
-        .and_then(toml::Value::as_str)
-        .unwrap_or_else(|| panic!("profile.single.global-timeout missing from nextest config"));
-    let timeout = parse_timeout_duration(timeout)
-        .unwrap_or_else(|err| panic!("profile.single.global-timeout is invalid: {err}"));
+        .expect("profile.single missing from nextest config");
+    let global_timeout = single_profile.get("global-timeout");
+    let slow_timeout = single_profile.get("slow-timeout");
+    let log = write_resource_config_log(
+        &root,
+        "single-profile-suite-timeout",
+        format!("global-timeout={global_timeout:?}\nslow-timeout={slow_timeout:?}\n"),
+    );
 
     assert!(
-        timeout >= Duration::from_secs(30 * 60),
-        "profile.single.global-timeout must leave enough room for serial \
-         acp-client-runs-scenario package validation"
+        slow_timeout.is_some(),
+        "profile.single must retain per-test timeout containment; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        global_timeout.is_none(),
+        "profile.single must not impose a wall-clock deadline on serialized \
+         package validation; {}",
+        test_log_context(&log)
     );
 }
 
@@ -4685,18 +5468,18 @@ fn write_resource_config_log(root: &Path, name: &str, body: impl AsRef<[u8]>) ->
     log
 }
 
-// Every call site is `#[cfg(target_os = "linux")]`, so this is genuinely dead
-// elsewhere. Gate it to match its callers rather than silencing the lint.
-#[cfg(target_os = "linux")]
+// Every call site is Unix-only, so this is genuinely dead on Windows. Gate it
+// to match its callers rather than silencing the lint.
+#[cfg(unix)]
 fn append_resource_config_log(log: &Path, body: impl AsRef<[u8]>) {
     try_append_resource_config_log(log, body).unwrap_or_else(|error| {
         panic_with_log(&format!("failed to append test evidence: {error}"), log)
     });
 }
 
-// Every call site is `#[cfg(target_os = "linux")]`, so this is genuinely dead
-// elsewhere. Gate it to match its callers rather than silencing the lint.
-#[cfg(target_os = "linux")]
+// Every call site is Unix-only, so this is genuinely dead on Windows. Gate it
+// to match its callers rather than silencing the lint.
+#[cfg(unix)]
 fn try_append_resource_config_log(log: &Path, body: impl AsRef<[u8]>) -> io::Result<()> {
     let mut file = OpenOptions::new().append(true).open(log)?;
     file.write_all(body.as_ref())

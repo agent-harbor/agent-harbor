@@ -21,6 +21,158 @@ if [[ -z "$repo_root" ]]; then
   repo_root="$(cd "$script_dir/.." && pwd)"
 fi
 repo_hash="$(printf '%s' "$repo_root" | md5sum | cut -c1-8)"
+suite_run_id="${AH_TEST_SUITE_RUN_ID:-}"
+suite_owner_pid="${AH_TEST_SUITE_OWNER_PID:-}"
+suite_owner_start_time="${AH_TEST_SUITE_OWNER_START_TIME:-}"
+suite_registry_dir="${AH_TEST_SUITE_REGISTRY_DIR:-${CARGO_TARGET_DIR:-$repo_root/target}/test-runtime/test-suite-owners}"
+
+process_start_identity() {
+  local pid="$1" stat fields_after_comm
+  if [[ -r "/proc/$pid/stat" ]]; then
+    # Field 2 (`comm`) is parenthesized but may itself contain whitespace and
+    # parentheses. Strip through the final `) ` delimiter before counting from
+    # field 3 (`state`); whitespace-based parsing of the whole line can mistake
+    # an attacker-controlled process name for the start-time field.
+    stat="$(<"/proc/$pid/stat")" || return 1
+    fields_after_comm=${stat##*) }
+    [[ "$fields_after_comm" != "$stat" ]] || return 1
+    set -- $fields_after_comm
+    [[ "$#" -ge 20 ]] || return 1
+    printf '%s\n' "${20}"
+  else
+    ps -o lstart= -p "$pid" 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+  fi
+}
+
+owner_identity_is_live() {
+  local owner_pid="$1" expected_start="$2" actual_start
+  [[ "$owner_pid" =~ ^[0-9]{1,10}$ && -n "$expected_start" ]] || return 1
+  ((10#$owner_pid > 1 && 10#$owner_pid <= 2147483647)) || return 1
+  kill -0 "$owner_pid" 2>/dev/null || return 1
+
+  if [[ ! -r "/proc/$owner_pid/stat" ]]; then
+    # `ps -o lstart` is only precise to one second on macOS. A PID can be
+    # recycled inside that window, so matching it against the recorded value
+    # could incorrectly authorize cleanup of a new live suite. Treat every
+    # live PID as a live registration on platforms without /proc; stale records
+    # are pruned once the PID no longer exists.
+    return 0
+  fi
+
+  actual_start="$(process_start_identity "$owner_pid")" || return 1
+  [[ -n "$actual_start" && "$actual_start" == "$expected_start" ]]
+}
+
+another_live_suite_is_registered() {
+  local owner_file owner_id owner_pid owner_start
+  [[ -n "$suite_registry_dir" && -d "$suite_registry_dir" ]] || return 1
+  for owner_file in "$suite_registry_dir"/*; do
+    [[ -f "$owner_file" ]] || continue
+    owner_id=${owner_file##*/}
+    [[ "$owner_id" == "$suite_run_id" || "$owner_id" == *.tmp-* ]] && continue
+    {
+      IFS= read -r owner_pid
+      IFS= read -r owner_start
+    } <"$owner_file" || continue
+    if owner_identity_is_live "$owner_pid" "$owner_start"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+prune_stale_suite_registry() {
+  local owner_file owner_id owner_pid owner_start temp_owner_pid
+  [[ -n "$suite_registry_dir" && -d "$suite_registry_dir" ]] || return 0
+  for owner_file in "$suite_registry_dir"/*; do
+    [[ -f "$owner_file" ]] || continue
+    owner_id=${owner_file##*/}
+    [[ "$owner_id" == "$suite_run_id" ]] && continue
+    owner_pid=""
+    owner_start=""
+    {
+      IFS= read -r owner_pid
+      IFS= read -r owner_start
+    } <"$owner_file" || true
+    if [[ "$owner_id" == *.tmp-* ]]; then
+      # Registration writes this temporary record and atomically renames it.
+      # A SIGKILL between those operations must not leak the temporary file,
+      # but deleting an actively written record could make a live wrapper's
+      # registration fail. Complete records use the same start-identity check
+      # as final records; an incomplete record is retained only while the PID
+      # encoded by run-test-suite.sh's temporary filename is still live.
+      temp_owner_pid=${owner_id##*.tmp-}
+      if owner_identity_is_live "$owner_pid" "$owner_start"; then
+        continue
+      fi
+      if [[ -z "$owner_start" && "$temp_owner_pid" =~ ^[0-9]{1,10}$ ]] &&
+        ((10#$temp_owner_pid > 1 && 10#$temp_owner_pid <= 2147483647)) &&
+        kill -0 "$temp_owner_pid" 2>/dev/null; then
+        continue
+      fi
+      rm -f -- "$owner_file"
+      continue
+    fi
+    if ! owner_identity_is_live "$owner_pid" "$owner_start"; then
+      rm -f -- "$owner_file"
+    fi
+  done
+}
+
+broad_worktree_cleanup_is_safe() {
+  ! another_live_suite_is_registered
+}
+
+read_proc_suite_identity() {
+  local pid="$1" entry
+  proc_suite_run_id=""
+  proc_suite_owner_pid=""
+  proc_suite_owner_start_time=""
+  while IFS= read -r -d '' entry; do
+    case "$entry" in
+    AH_TEST_SUITE_RUN_ID=*) proc_suite_run_id=${entry#*=} ;;
+    AH_TEST_SUITE_OWNER_PID=*) proc_suite_owner_pid=${entry#*=} ;;
+    AH_TEST_SUITE_OWNER_START_TIME=*) proc_suite_owner_start_time=${entry#*=} ;;
+    esac
+  done <"/proc/$pid/environ" 2>/dev/null || true
+}
+
+candidate_is_owned_by_cleanup_invocation() {
+  local pid="$1" proc_source_row="$2"
+
+  if [[ "$proc_source_row" == "1" && -r "/proc/$pid/environ" ]]; then
+    read_proc_suite_identity "$pid"
+    if [[ -n "$suite_run_id" && "$proc_suite_run_id" == "$suite_run_id" &&
+      "$proc_suite_owner_pid" == "$suite_owner_pid" &&
+      "$proc_suite_owner_start_time" == "$suite_owner_start_time" ]]; then
+      return 0
+    fi
+    if [[ -n "$proc_suite_run_id" ]]; then
+      # A live wrapper owns this process, including when this script was invoked
+      # directly without a suite identity. A dead owner is stale and may be
+      # reclaimed; PID reuse is excluded by the process start-time comparison.
+      # Missing or malformed owner metadata is ambiguous, not proof of death:
+      # environment sanitizers can preserve only part of the identity tuple.
+      [[ "$proc_suite_owner_pid" =~ ^[0-9]{1,10}$ &&
+        -n "$proc_suite_owner_start_time" ]] || return 1
+      ((10#$proc_suite_owner_pid > 1 && 10#$proc_suite_owner_pid <= 2147483647)) || return 1
+      ! owner_identity_is_live "$proc_suite_owner_pid" "$proc_suite_owner_start_time"
+      return
+    fi
+  fi
+
+  # Unmarked processes may predate this protocol or may have deliberately
+  # sanitized their environment. Only perform broad worktree cleanup when no
+  # other live wrapper could own them.
+  ! another_live_suite_is_registered
+}
+
+emit_candidate_if_owned() {
+  local pid="$1" proc_source_row="$2"
+  if candidate_is_owned_by_cleanup_invocation "$pid" "$proc_source_row"; then
+    printf '%s\n' "$pid"
+  fi
+}
 
 proc_source() {
   local comm_path pid comm ppid args key value
@@ -351,28 +503,28 @@ collect_test_pids() {
     fi
 
     if [[ "$args" == *"$repo_root"* && "$args" == *"llm-api-proxy test-server"* ]]; then
-      printf '%s\n' "$pid"
+      emit_candidate_if_owned "$pid" "$proc_source_row"
       continue
     fi
 
     if [[ "$proc_source_row" == "1" ]] && is_owned_proc_daemon_child "$pid"; then
-      printf '%s\n' "$pid"
+      emit_candidate_if_owned "$pid" "$proc_source_row"
       continue
     fi
     if [[ "$proc_source_row" == "0" ]] && is_owned_daemon_child "$args"; then
-      printf '%s\n' "$pid"
+      emit_candidate_if_owned "$pid" "$proc_source_row"
       continue
     fi
 
     # Quoted literal segments are intentionally interleaved with glob segments.
     # shellcheck disable=SC2027
     if [[ "$args" == "$repo_root"/target/*"/ah --log-file "$repo_root"/target/test-logs/"*" server start "* ]]; then
-      printf '%s\n' "$pid"
+      emit_candidate_if_owned "$pid" "$proc_source_row"
       continue
     fi
 
     if [[ "$args" == "$repo_root"/target/*"/ah --log-file "*"/.aht-${repo_hash}/run-"*" server start "* ]]; then
-      printf '%s\n' "$pid"
+      emit_candidate_if_owned "$pid" "$proc_source_row"
       continue
     fi
 
@@ -383,7 +535,7 @@ collect_test_pids() {
     # binary and temp hash so cleanup cannot touch a developer recording or a
     # concurrently tested worktree.
     if [[ "$args" == "$repo_root"/target/*"/ah agent record --out-file "*"/.aht-${repo_hash}/run-"* ]]; then
-      printf '%s\n' "$pid"
+      emit_candidate_if_owned "$pid" "$proc_source_row"
       continue
     fi
 
@@ -393,13 +545,13 @@ collect_test_pids() {
     # built entry point and its hashed test temp root before claiming it.
     if [[ "$args" == *"$repo_root/packages/loop-driver/dist/cli.js run "* &&
       "$args" == *"/.aht-${repo_hash}/run-"* ]]; then
-      printf '%s\n' "$pid"
+      emit_candidate_if_owned "$pid" "$proc_source_row"
       continue
     fi
 
     if [[ "$args" == *"/.aht-${repo_hash}/run-"* &&
       "$args" == *"/external-installed-roots/"*"/bin/ah daemon serve --daemon-child --upgrade-from "* ]]; then
-      printf '%s\n' "$pid"
+      emit_candidate_if_owned "$pid" "$proc_source_row"
       continue
     fi
 
@@ -411,7 +563,7 @@ collect_test_pids() {
       if [[ "$args" == *" --log-dir $repo_root/target/test-logs/"* ||
         "$args" == *" --log-dir target/test-logs/"* ||
         "$args" == *"/.aht-${repo_hash}/run-"* ]]; then
-        printf '%s\n' "$pid"
+        emit_candidate_if_owned "$pid" "$proc_source_row"
         continue
       fi
 
@@ -422,7 +574,7 @@ collect_test_pids() {
       if [[ -n "$socket_path" ]]; then
         socket_dir="$(dirname "$socket_path")"
         if [[ -e "$socket_dir/.auto-spawned-by-test-harness" ]]; then
-          printf '%s\n' "$pid"
+          emit_candidate_if_owned "$pid" "$proc_source_row"
         fi
       fi
       continue
@@ -430,20 +582,20 @@ collect_test_pids() {
 
     if [[ "$args" == *"agentfs-daemon /tmp/ah-afs-interpose-"* &&
       "$args" == *" --log-dir /tmp/sandbox-workspace-agentfs-linux-"* ]]; then
-      printf '%s\n' "$pid"
+      emit_candidate_if_owned "$pid" "$proc_source_row"
       continue
     fi
 
     if [[ "$args" == *"wezterm-mux-server --config unix_domains ="* &&
       "$args" == *"socket_path = '$repo_root/target/test-runtime/wezterm/"*"/srv.sock'"* ]]; then
-      printf '%s\n' "$pid"
+      emit_candidate_if_owned "$pid" "$proc_source_row"
       continue
     fi
 
     if [[ "$ppid" == "1" &&
       "$args" == *"wezterm-mux-server --config unix_domains ="* &&
       "$args" == *"socket_path = '/tmp/wt-"*"/srv.sock'"* ]]; then
-      printf '%s\n' "$pid"
+      emit_candidate_if_owned "$pid" "$proc_source_row"
     fi
   done < <(ps_source)
 }
@@ -567,6 +719,7 @@ cleanup_windows_worktree_binaries() {
   esac
   command -v powershell.exe >/dev/null 2>&1 || return 0
   [[ "${AH_TEST_CLEANUP_DRY_RUN:-0}" == "1" ]] && return 0
+  broad_worktree_cleanup_is_safe || return 0
 
   # Native (backslash) spelling of the worktree root for the path comparison.
   local win_root
@@ -592,9 +745,10 @@ cleanup_windows_worktree_binaries() {
     ' >/dev/null 2>&1 || true
 }
 
+prune_stale_suite_registry
 cleanup_test_processes_bounded
 cleanup_windows_worktree_binaries
 
-if [[ "${AH_TEST_CLEANUP_DRY_RUN:-0}" != "1" ]]; then
+if [[ "${AH_TEST_CLEANUP_DRY_RUN:-0}" != "1" ]] && broad_worktree_cleanup_is_safe; then
   rm -rf "$repo_root/target/test-runtime/wezterm" 2>/dev/null || true
 fi

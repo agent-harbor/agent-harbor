@@ -701,10 +701,11 @@ status-level = "fail"
 final-status-level = "fail"
 success-output = "immediate"
 retries = 0
-# Increased from 20m to 30m to accommodate serial package-level validation.
-# acp-client-runs-scenario currently runs 500+ tests in this single-threaded
-# profile, including matrix/native-TUI checks that spawn live agent processes.
-global-timeout = "30m"
+# Do not impose a suite-wide deadline here. Package validation is deliberately
+# single-threaded and acp-client-runs-scenario contains serialized real-agent
+# and native-TUI matrices, so catalog growth can otherwise abort a healthy test
+# near the end of the package. The per-test timeout below remains the bound for
+# an individual stalled test.
 # Disable slow-timeout for single profile since we want tests to run to completion
 slow-timeout = { period = "600s", terminate-after = 1, grace-period = "10s" }
 # Force all LocalTaskHarness tests to run serially to avoid socket conflicts
