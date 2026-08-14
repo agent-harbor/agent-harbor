@@ -760,9 +760,14 @@ impl PlanNewArgs {
             args.push(word.clone());
         }
 
-        // Generation drives `ah ask`, which reaches providers directly; no
-        // orchestration daemon is involved.
-        let exec = crate::exec_cmd::ExecArgs::without_daemon("plan", args);
+        // Generation asks providers through the SDK, so it needs the daemon.
+        // A `--dry-run` only renders the prompt it would have sent, so it does
+        // not — and must not wait two minutes to print one.
+        let exec = if self.dry_run {
+            crate::exec_cmd::ExecArgs::without_daemon("plan", args)
+        } else {
+            crate::exec_cmd::ExecArgs::for_workflow("plan", args)
+        };
         let repo_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         exec.run(&repo_root, config, ah_lib).await
     }

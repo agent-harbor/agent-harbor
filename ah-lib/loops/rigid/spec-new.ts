@@ -21,6 +21,7 @@ import * as path from 'path';
 import { deriveProjectName } from '@agent-harbor/workflow-sdk';
 import {
   emitDryRunPrompt,
+  emitRunScript,
   flagBool,
   flagList,
   flagOptional,
@@ -181,12 +182,17 @@ export async function executeLoop(deps: LoopDeps = defaultDeps, argv?: string[])
   console.log(
     `\nSpec generation complete. ${written.length + 1} documents written to ${projectDir}`,
   );
-  // The handoff is NOT executed from here. Generation runs daemon-free
-  // (`ah ask` reaches providers directly), while a refinement campaign
-  // orchestrates sub-sessions through the SDK and needs one. Running the
-  // campaign as a nested script would force generation to wait on a daemon it
-  // never uses, so `ah spec new --deep` invokes refinement as a second step.
-  console.log('Generation complete; the refinement campaign runs next.');
+  // What makes `--deep` deep is not the document count — it is that generation
+  // is followed by refinement to the convergence gate. The handoff is emitted
+  // here, in the mode that owns the decision, so the campaign addresses the
+  // directory this run actually wrote rather than a project name re-derived by
+  // a second caller from the same description.
+  console.log('Generation complete; handing off to the refinement campaign.');
+  emitRunScript('ah-lib/dist/loops/agentic/spec-refine.js', [
+    `--project-name=${projectName}`,
+    `--output-dir=${outputDir}`,
+    '--until-converged',
+  ]);
 }
 
 // Auto-run only as a script; importing it for a test must not generate a suite.

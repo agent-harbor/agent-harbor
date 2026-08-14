@@ -627,9 +627,8 @@ impl DiscoverArgs {
             args.push(question.clone());
         }
 
-        // Generation drives `ah ask`, which reaches providers directly; no
-        // orchestration daemon is involved.
-        let exec = crate::exec_cmd::ExecArgs::without_daemon("research", args);
+        // Discovery asks providers through the SDK, so it needs the daemon.
+        let exec = crate::exec_cmd::ExecArgs::for_workflow("research", args);
         let repo_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         exec.run(&repo_root, config, ah_lib).await
     }

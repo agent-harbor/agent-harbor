@@ -473,7 +473,10 @@ impl SpecConsolidateArgs {
         let browser_profile = ask_config.browser_profile.as_deref();
         let chat_services = provider_discovery::discover_chat_services(browser_profile);
         let agents = if self.with_agents || self.only_agents {
-            provider_discovery::discover_agents().await
+            provider_discovery::discover_agents(
+                provider_discovery::AgentAuthPolicy::RequireLocalCredentials,
+            )
+            .await
         } else {
             Vec::new()
         };
@@ -498,6 +501,10 @@ impl SpecConsolidateArgs {
             browser_engine: Default::default(),
             incognito: true,
             non_interactive: false,
+            // The interactive CLI path: the operator's own agent
+            // credentials are the credentials. A deployment that pins
+            // agents at its LLM proxy does so through the ask endpoint.
+            agent_llm_endpoint: None,
         };
 
         let bundles = config.bundles().cloned().unwrap_or_default();
@@ -694,53 +701,6 @@ impl RefinementDomain {
     }
 }
 
-/// Derive the project directory name from a description, matching
-/// `deriveProjectName` in `@agent-harbor/workflow-sdk`.
-///
-/// `ah spec new --deep` runs generation and refinement as two invocations, and
-/// the second must address the directory the first wrote. Both sides therefore
-/// apply the same rule: the first three substantive words, hyphen-joined.
-fn derive_project_name_for_handoff(description: &str) -> String {
-    const STOP_WORDS: &[&str] = &[
-        "a",
-        "an",
-        "the",
-        "me",
-        "my",
-        "for",
-        "to",
-        "of",
-        "in",
-        "on",
-        "with",
-        "and",
-        "or",
-        "build",
-        "create",
-        "make",
-        "develop",
-        "implement",
-    ];
-    let words: Vec<&str> = description
-        .split_whitespace()
-        .filter(|w| !STOP_WORDS.contains(&w.to_lowercase().as_str()))
-        .take(3)
-        .collect();
-    if words.is_empty() {
-        return "project".to_string();
-    }
-    words
-        .iter()
-        .map(|w| {
-            w.to_lowercase()
-                .chars()
-                .filter(|c| c.is_alphanumeric() || *c == '-')
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("-")
-}
-
 impl SpecNewArgs {
     /// Default per-service timeout for spec generation and review dispatches
     /// (1 hour). This is an upper bound, not a fixed wait — a deep-think review
@@ -812,37 +772,13 @@ impl SpecNewArgs {
             args.push(description.clone());
         }
 
-        // Generation drives `ah ask`, which reaches providers directly, so it
-        // runs daemon-free.
-        let exec = crate::exec_cmd::ExecArgs::without_daemon("spec", args);
+        // Generation asks providers through the SDK, so it needs the daemon.
+        // `--deep`'s handoff into the refinement campaign is the loop's own
+        // decision — it emits `@run-script` — so this side stays a pure flag
+        // normaliser and the project name is derived in exactly one place.
+        let exec = crate::exec_cmd::ExecArgs::for_workflow("spec", args);
         let repo_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        exec.run(&repo_root, config, ah_lib).await?;
-
-        if !self.deep {
-            return Ok(());
-        }
-
-        // `--deep` is "generate THEN refine to the convergence gate". The
-        // campaign orchestrates sub-sessions through the SDK and does need a
-        // daemon — but as a SECOND invocation, so generation never waits on one
-        // it does not use.
-        let project_name = self
-            .project_name
-            .clone()
-            .or_else(|| self.description.as_deref().map(derive_project_name_for_handoff))
-            .unwrap_or_else(|| "project".to_string());
-        let refine = crate::exec_cmd::ExecArgs {
-            workflow: "spec".to_string(),
-            args: vec![
-                "refine".to_string(),
-                format!("--project-name={project_name}"),
-                format!("--output-dir={}", self.output_dir.to_string_lossy()),
-                "--until-converged".to_string(),
-            ],
-            rest: Default::default(),
-            no_daemon: false,
-        };
-        refine.run(&repo_root, config, ah_lib).await
+        exec.run(&repo_root, config, ah_lib).await
     }
 }
 
@@ -1101,7 +1037,10 @@ impl SpecRefineArgs {
         let browser_profile = ask_config.browser_profile.as_deref();
         let chat_services = provider_discovery::discover_chat_services(browser_profile);
         let agents = if self.with_agents || self.only_agents {
-            provider_discovery::discover_agents().await
+            provider_discovery::discover_agents(
+                provider_discovery::AgentAuthPolicy::RequireLocalCredentials,
+            )
+            .await
         } else {
             Vec::new()
         };
@@ -1126,6 +1065,10 @@ impl SpecRefineArgs {
             browser_engine: self.resolve_browser_engine()?,
             incognito: true,
             non_interactive: false,
+            // The interactive CLI path: the operator's own agent
+            // credentials are the credentials. A deployment that pins
+            // agents at its LLM proxy does so through the ask endpoint.
+            agent_llm_endpoint: None,
         };
 
         // `--review-only`: dispatch reviewers and emit a typed-org findings
@@ -2250,7 +2193,10 @@ impl SpecRefineArgs {
         let browser_profile = ask_config.browser_profile.as_deref();
         let chat_services = provider_discovery::discover_chat_services(browser_profile);
         let agents = if self.with_agents || self.only_agents {
-            provider_discovery::discover_agents().await
+            provider_discovery::discover_agents(
+                provider_discovery::AgentAuthPolicy::RequireLocalCredentials,
+            )
+            .await
         } else {
             Vec::new()
         };
@@ -2265,6 +2211,10 @@ impl SpecRefineArgs {
             browser_engine: Default::default(),
             incognito: true,
             non_interactive: false,
+            // The interactive CLI path: the operator's own agent
+            // credentials are the credentials. A deployment that pins
+            // agents at its LLM proxy does so through the ask endpoint.
+            agent_llm_endpoint: None,
         };
 
         let mut notes = Vec::new();
@@ -9026,6 +8976,7 @@ write-off transition.\n";
             browser_engine: Default::default(),
             incognito: false,
             non_interactive: true,
+            agent_llm_endpoint: None,
         }
     }
 

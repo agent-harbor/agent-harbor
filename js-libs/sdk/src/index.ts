@@ -74,6 +74,59 @@ export interface NotificationRequest {
   links?: Array<{ label: string; href: string }>;
 }
 
+/**
+ * Thinking modality for {@link TaskOrchestrationSDK.ask}, in the same
+ * vocabulary as the `ah ask` flags. Defaults to `deep-research`, matching the
+ * review default in `Spec-Writing.md`.
+ */
+export type AskModality = 'instant' | 'deep-think' | 'deep-research';
+
+/**
+ * One ask. Every field mirrors an `ah ask` flag — deliberately including no
+ * credential of any kind. Which browser profile is authenticated, whether a
+ * login must be re-acquired, and how a third-party agent's session is driven
+ * are resolved server-side; the caller names providers and a modality.
+ */
+export interface AskRequest {
+  prompt: string;
+  /** Restrict to one chat service. */
+  service?: string;
+  /** Fan out to every online service with a configured browser profile. */
+  all?: boolean;
+  /** Also query local agents with active credentials. */
+  withAgents?: boolean;
+  /** Query only local agents. */
+  onlyAgents?: boolean;
+  include?: string[];
+  exclude?: string[];
+  /** Permit managed login acquisition when a profile's session has expired. */
+  allowLogin?: boolean;
+  model?: string;
+  browserProfile?: string;
+  timeoutSeconds?: number;
+  stream?: boolean;
+  modality?: AskModality;
+  /** Temporary chat: no cross-conversation memory, required for reviewer independence. */
+  incognito?: boolean;
+}
+
+/** One provider's answer, in the shape `ah ask --json` prints. */
+export interface AskProviderResult {
+  provider: string;
+  content: string;
+  model?: string;
+  durationMs?: number;
+  error?: string | null;
+  conversationId?: string | null;
+}
+
+export interface AskResponse {
+  results: AskProviderResult[];
+  /** Asks this task has spent, so a long campaign can see the ceiling coming. */
+  asksSpent: number;
+  askLimit: number;
+}
+
 export interface TaskOrchestrationSdkOptions {
   baseUrl?: string;
   token?: string;
@@ -303,6 +356,25 @@ export class TaskOrchestrationSDK {
       return undefined;
     },
   };
+
+  /**
+   * Put a question to the configured providers and get every answer back.
+   *
+   * Unscoped by design: an ask belongs to no task's workspace, so it posts to
+   * `/ask` rather than under `/tasks/:id` — which also means it needs no
+   * `discover()` round-trip to learn a task id first.
+   *
+   * A provider that failed comes back as a result carrying `error`, not as a
+   * thrown exception; a fan-out where three of four answered is a success. A
+   * throw means the ask could not be attempted at all — no engine configured,
+   * no providers available, or the task's ask ceiling reached (429).
+   */
+  async ask(request: AskRequest): Promise<AskResponse> {
+    return this.request<AskResponse>('/ask', {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
 
   readonly channels = {
     notify: async (request: NotificationRequest): Promise<Record<string, unknown>> =>

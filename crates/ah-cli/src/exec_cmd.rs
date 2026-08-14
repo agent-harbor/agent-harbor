@@ -48,21 +48,32 @@ pub struct ExecArgs {
 
     /// Run without a REST daemon.
     ///
-    /// Only workflows that orchestrate sub-sessions need one. The generation
-    /// pipelines drive `ah ask`, which talks to providers directly, so starting
-    /// a daemon for them costs a two-minute wait and buys nothing.
+    /// Almost every workflow needs one: both halves of the SDK — spawning
+    /// sub-sessions and asking providers through `POST /api/v1/ask` — are REST
+    /// calls. The exception is a workflow that only *renders* what it would
+    /// send (`--dry-run`); making that wait on a daemon it never calls turned a
+    /// sub-second preview into a two-minute timeout.
     #[arg(long)]
     pub no_daemon: bool,
 }
 
 impl ExecArgs {
-    /// Build an invocation that does not need the orchestration SDK.
-    pub fn without_daemon(workflow: &str, args: Vec<String>) -> Self {
+    /// Build an invocation that talks to the orchestration SDK.
+    pub fn for_workflow(workflow: &str, args: Vec<String>) -> Self {
         Self {
             rest: Default::default(),
             workflow: workflow.to_string(),
             args,
+            no_daemon: false,
+        }
+    }
+
+    /// Build an invocation for a workflow that will not reach the SDK — a
+    /// `--dry-run` that renders a prompt and exits.
+    pub fn without_daemon(workflow: &str, args: Vec<String>) -> Self {
+        Self {
             no_daemon: true,
+            ..Self::for_workflow(workflow, args)
         }
     }
 }
@@ -356,10 +367,12 @@ impl ExecArgs {
             ah_core::nodejs_interpreter::find_nodejs_interpreter(&NodejsInterpreter::Auto)
                 .context("Failed to resolve NodeJS interpreter")?;
 
-        // Only stand up a daemon for workflows that orchestrate sub-sessions.
-        // A generation pipeline drives `ah ask`, which reaches providers
-        // directly; making it wait on a daemon it never calls turned a
-        // sub-second `--dry-run` into a two-minute timeout.
+        // Stand up a daemon unless the workflow will not reach the SDK. Both
+        // halves of the SDK are REST calls — spawning sub-sessions AND asking
+        // providers through `POST /api/v1/ask` — so a pipeline that generates
+        // anything needs one. Only a `--dry-run` that renders a prompt and
+        // exits can skip it; making that wait turned a sub-second preview into
+        // a two-minute timeout.
         let (api_url, sdk_url, auth_token) = if self.no_daemon {
             (String::new(), String::new(), String::new())
         } else {

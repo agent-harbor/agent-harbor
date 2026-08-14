@@ -12,6 +12,7 @@ import {
   flagString,
   ledgerDirForDomain,
   parseArgs as parseArgvTail,
+  quoteArg,
   renderTemplate,
   unresolvedPlaceholders,
   type ParsedArgs,
@@ -281,4 +282,17 @@ export function emitDryRunPrompt(prompt: string): void {
   console.log('@dry-run-prompt');
   console.log(prompt);
   console.log('@end-dry-run-prompt');
+}
+
+/**
+ * Yield control to another loop script.
+ *
+ * A loop that hands off — `ah spec new --deep` chaining into the refinement
+ * campaign — emits this rather than having the Rust front-end run two
+ * invocations. The handoff is part of what the mode *means*, so it belongs
+ * beside the mode's other decisions where an operator can change it, and the
+ * arguments it passes are derived once here rather than mirrored in Rust.
+ */
+export function emitRunScript(scriptPath: string, args: string[] = []): void {
+  console.log(`@run-script ${[scriptPath, ...args.map(quoteArg)].join(' ')}`);
 }

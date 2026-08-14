@@ -2,34 +2,27 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: Apache-2.0
  *
- * `ah ask` — the provider fan-out primitive the generation loops are built on.
+ * The provider fan-out the generation and refinement loops are built on.
  *
- * Discovering chat services and local agents, driving them through browser
- * automation, and collecting their answers is native work. It is also already
- * a command: `ah ask --json` returns one record per provider, which is exactly
- * what a loop needs. `Spec-Writing.md` says so directly — "Reviews are `ah ask`
- * invocations and inherit its modality flags" — so a loop that shells out here
- * is using the documented interface rather than reaching around it.
+ * The loops decide *what* to ask and *what to do with the answer*. They must
+ * never decide *how* a provider is reached: which browser profile is
+ * authenticated, whether a login has to be re-acquired, how a third-party
+ * agent's session is driven, and which proxy its API traffic is pinned to are
+ * all server-side concerns. So this module is one call —
+ * `sdk.ask()` → `POST /api/v1/ask` — and the daemon does the rest.
  *
- * That split is what lets the loop bodies live in ah-lib: everything above the
- * fan-out (which documents to generate, in what order, from which template,
- * validated how, written where) is orchestration an operator can change.
+ * That is the whole reason the loop bodies can live in ah-lib and be
+ * overridden: everything above the fan-out (which documents to generate, in
+ * what order, from which template, validated how, written where) is
+ * orchestration an operator can change, and nothing below it is reachable from
+ * here even by accident. No credential is read, passed, or seen by this file.
  */
 
 import { spawn } from 'child_process';
-import * as fs from 'fs';
-import * as os from 'os';
-import * as path from 'path';
+import { sdk, type AskProviderResult } from '@agent-harbor/sdk';
 
-/** One provider's answer, mirroring `ah ask --json`'s `results[]` entries. */
-export interface ProviderResult {
-  provider: string;
-  content: string;
-  model?: string;
-  duration_ms?: number;
-  error?: string | null;
-  conversation_id?: string | null;
-}
+/** One provider's answer. The SDK's wire shape, re-exported for the loops. */
+export type ProviderResult = AskProviderResult;
 
 /** Provider selection and modality, mirroring the `ah ask` flags. */
 export interface AskOptions {
@@ -54,40 +47,9 @@ export interface AskOptions {
   incognito?: boolean;
 }
 
-/** The `ah` executable to shell out to. */
+/** The `ah` executable to shell out to for the rigid sub-tools. */
 export function ahBinary(): string {
   return process.env.AH_BIN ?? 'ah';
-}
-
-/** Translate {@link AskOptions} into `ah ask` flags. */
-export function askFlags(options: AskOptions): string[] {
-  const flags: string[] = [];
-  if (options.service) flags.push(`--service=${options.service}`);
-  if (options.all) flags.push('--all');
-  if (options.withAgents) flags.push('--with-agents');
-  if (options.onlyAgents) flags.push('--only-agents');
-  if (options.include?.length) flags.push(`--include=${options.include.join(',')}`);
-  if (options.exclude?.length) flags.push(`--exclude=${options.exclude.join(',')}`);
-  if (options.allowLogin) flags.push('--allow-login');
-  if (options.model) flags.push(`--model=${options.model}`);
-  if (options.browserProfile) flags.push(`--browser-profile=${options.browserProfile}`);
-  if (options.timeoutSeconds !== undefined) flags.push(`--timeout=${options.timeoutSeconds}`);
-  if (options.stream) flags.push('--stream');
-  if (options.incognito) flags.push('--incognito');
-  switch (options.modality) {
-    case 'instant':
-      flags.push('--instant');
-      break;
-    case 'deep-think':
-      flags.push('--deep-think');
-      break;
-    case 'deep-research':
-      flags.push('--deep-research');
-      break;
-    default:
-      break;
-  }
-  return flags;
 }
 
 /** Spawn a process, capturing stdout and letting stderr through to the user. */
@@ -105,7 +67,13 @@ function run(command: string, args: string[]): Promise<{ code: number; stdout: s
   });
 }
 
-/** Run an `ah` sub-tool, resolving with its stdout or rejecting on failure. */
+/**
+ * Run an `ah` sub-tool, resolving with its stdout or rejecting on failure.
+ *
+ * Still a subprocess, and correctly so: these are the rigid, side-effecting
+ * tools a loop composes (`ah bundle`, `ah repo …`). They touch the workspace,
+ * not a provider, so they carry no credential and need no server round-trip.
+ */
 export async function runAh(args: string[]): Promise<string> {
   const { code, stdout } = await run(ahBinary(), args);
   if (code !== 0) {
@@ -117,36 +85,28 @@ export async function runAh(args: string[]): Promise<string> {
 /**
  * Ask the configured providers a question and return every provider's answer.
  *
- * The prompt goes through a temp file rather than argv: generation prompts
- * carry whole feature catalogs and specification suites, and every platform
- * has an argv length limit that a real catalog will exceed.
+ * The prompt travels in a request body rather than argv: generation prompts
+ * carry whole feature catalogs and specification suites, and every platform has
+ * an argv length limit a real catalog will exceed.
  */
 export async function ask(prompt: string, options: AskOptions = {}): Promise<ProviderResult[]> {
-  const promptFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ah-ask-')), 'prompt.md');
-  fs.writeFileSync(promptFile, prompt, 'utf8');
-
-  try {
-    const { code, stdout } = await run(ahBinary(), [
-      'ask',
-      '--json',
-      `--prompt-file=${promptFile}`,
-      ...askFlags(options),
-    ]);
-
-    let parsed: { results?: ProviderResult[] };
-    try {
-      parsed = JSON.parse(stdout) as { results?: ProviderResult[] };
-    } catch {
-      throw new Error(
-        code === 0
-          ? `\`ah ask\` returned output that is not JSON:\n${stdout.slice(0, 500)}`
-          : `\`ah ask\` exited ${code} without a JSON result`,
-      );
-    }
-    return parsed.results ?? [];
-  } finally {
-    fs.rmSync(path.dirname(promptFile), { recursive: true, force: true });
-  }
+  const response = await sdk.ask({
+    prompt,
+    ...(options.service !== undefined ? { service: options.service } : {}),
+    ...(options.all !== undefined ? { all: options.all } : {}),
+    ...(options.withAgents !== undefined ? { withAgents: options.withAgents } : {}),
+    ...(options.onlyAgents !== undefined ? { onlyAgents: options.onlyAgents } : {}),
+    ...(options.include?.length ? { include: options.include } : {}),
+    ...(options.exclude?.length ? { exclude: options.exclude } : {}),
+    ...(options.allowLogin !== undefined ? { allowLogin: options.allowLogin } : {}),
+    ...(options.model !== undefined ? { model: options.model } : {}),
+    ...(options.browserProfile !== undefined ? { browserProfile: options.browserProfile } : {}),
+    ...(options.timeoutSeconds !== undefined ? { timeoutSeconds: options.timeoutSeconds } : {}),
+    ...(options.stream !== undefined ? { stream: options.stream } : {}),
+    ...(options.modality !== undefined ? { modality: options.modality } : {}),
+    ...(options.incognito !== undefined ? { incognito: options.incognito } : {}),
+  });
+  return response.results;
 }
 
 /**
@@ -185,7 +145,7 @@ export type AskFn = (prompt: string, options?: AskOptions) => Promise<ProviderRe
  *
  * Passing it in rather than importing it means a pipeline can be exercised
  * end to end against a scripted provider — which is how the mocked-provider
- * pipeline tests work without a browser, a login, or a network.
+ * pipeline tests work without a daemon, a browser, a login, or a network.
  */
 export interface LoopDeps {
   ask: AskFn;

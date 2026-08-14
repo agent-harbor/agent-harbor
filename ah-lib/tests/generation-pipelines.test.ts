@@ -122,14 +122,31 @@ describe('ah spec new --deep', () => {
     expect(index).toContain('[PRD.md](PRD.md)');
     expect(index).toContain('Product Requirements Document');
 
-    // Deep announces the refinement phase rather than nesting it. Generation
-    // runs daemon-free because `ah ask` reaches providers directly; a campaign
-    // that orchestrates sub-sessions needs a daemon, so nesting it made
-    // generation block for two minutes on something it never uses. `ah spec
-    // new --deep` therefore invokes refinement as a second step.
+    // What makes deep "deep" is the handoff into refinement, and the loop —
+    // not the Rust front-end — emits it, so the campaign is addressed at the
+    // project name THIS run derived rather than one re-derived by a caller.
     const printed = log.mock.calls.flat().join('\n');
-    expect(printed).toContain('refinement campaign runs next');
-    expect(printed).not.toContain('@run-script');
+    expect(printed).toContain('@run-script ah-lib/dist/loops/agentic/spec-refine.js');
+    expect(printed).toContain('--project-name=demo');
+    expect(printed).toContain('--until-converged');
+  });
+
+  it('hands the campaign the project name it derived, not the raw description', async () => {
+    const log = vi.spyOn(console, 'log');
+    const { deps } = scripted('# Document');
+
+    await runSpec(deps, ['--deep', '--output-dir=out', 'Build me a task management tool']);
+
+    const printed = log.mock.calls.flat().join('\n');
+    expect(printed).toContain('--project-name=task-management-tool');
+    expect(printed).toContain('--output-dir=out');
+  });
+
+  it('makes no handoff in quick mode', async () => {
+    const log = vi.spyOn(console, 'log');
+    const { deps } = scripted('# Spec');
+    await runSpec(deps, ['--project-name=demo', 'Build a note app']);
+    expect(log.mock.calls.flat().join('\n')).not.toContain('@run-script');
   });
 });
 
