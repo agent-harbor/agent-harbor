@@ -8,6 +8,7 @@
 //! to pick the intended binary without relying solely on PATH ordering.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
@@ -124,19 +125,81 @@ pub(crate) fn resolve_preferred_binary(
 /// native agents (codex, goose, opencode, grok, cursor) are unaffected.
 pub(crate) fn agent_command(binary_path: &str) -> Command {
     match node_wrap_target(Path::new(binary_path)) {
-        Some(js_entry) => {
-            let mut cmd = Command::new("node");
-            cmd.arg(js_entry);
+        Some(launch) => {
+            let mut cmd = Command::new(launch.node);
+            cmd.arg(launch.js_entry);
             cmd
         }
         None => Command::new(binary_path),
     }
 }
 
-/// The JavaScript entry `node` should run for `binary_path`, or `None` when the
-/// path is a normal native executable that must be spawned directly.
+/// A node-wrapped agent launch: the `node` executable to spawn plus the
+/// JavaScript entry handed to it as the first argument.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeLaunch {
+    /// The `node` executable to spawn. Either the interpreter a launcher shim
+    /// names explicitly, or the bare name `node` (resolved from `PATH` at spawn
+    /// time) when the shim leaves it implicit.
+    pub node: PathBuf,
+    /// The JavaScript entry `node` must run.
+    pub js_entry: PathBuf,
+}
+
+impl NodeLaunch {
+    /// The program plus argument prefix this launch expands to, as strings —
+    /// the shape a `Command`-style API (or a PTY spawn) consumes.
+    pub fn program_and_prefix_args(&self) -> (String, Vec<String>) {
+        (
+            self.node.to_string_lossy().into_owned(),
+            vec![self.js_entry.to_string_lossy().into_owned()],
+        )
+    }
+}
+
+/// Resolve a command word — a bare name such as `gemini`, or an explicit path —
+/// to the node-wrapped launch it actually needs, or `None` when it is already
+/// directly spawnable.
 ///
-/// Recognizes two shapes:
+/// This is the shared entry point for launch channels that start from a NAME
+/// rather than from an already-resolved [`resolve_preferred_binary`] path: the
+/// `ah agent record` recorder is handed `<command> <args…>` on its own command
+/// line and must reach the same launchable program that `ah agent start` does.
+///
+/// `path` is the `PATH` the CHILD will run with. The recorder applies `--env`
+/// overrides to its PTY child (the version matrices pin a build by prepending a
+/// directory that way), so resolving against the caller's own `PATH` would pin
+/// the wrong binary. `None` means "use this process's `PATH`".
+///
+/// Returning `None` for everything it does not positively recognize is
+/// deliberate: the caller then spawns exactly what it was given, so this can
+/// only ever turn an unspawnable shim into a working launch, never redirect a
+/// working one.
+pub fn node_launch_for_command(command: &str, path: Option<&OsStr>) -> Option<NodeLaunch> {
+    node_wrap_target(&resolve_command_path(command, path)?)
+}
+
+/// Resolve a command word to a filesystem path the way the spawning OS would.
+///
+/// A word containing a separator is already a path and is used verbatim. A bare
+/// name goes through `which`, which honours Windows `PATHEXT` — the whole point
+/// here, because the agents installed only as `<name>.cmd` are invisible to a
+/// plain exact-filename `PATH` scan (notably MSYS/git-bash `sh`).
+fn resolve_command_path(command: &str, path: Option<&OsStr>) -> Option<PathBuf> {
+    let as_path = Path::new(command);
+    if as_path.components().count() > 1 {
+        return Some(as_path.to_path_buf());
+    }
+    match path {
+        Some(path) => which::which_in(command, Some(path), std::env::current_dir().ok()?).ok(),
+        None => which::which(command).ok(),
+    }
+}
+
+/// The `node` launch `binary_path` really performs, or `None` when the path is a
+/// normal native executable that must be spawned directly.
+///
+/// Recognizes three shapes:
 ///
 /// 1. The JS entry itself (`.js` / `.mjs` / `.cjs`) — what the version matrix
 ///    pins through `AH_<TOOL>_BINARY`, and what a user gets by pointing the
@@ -146,11 +209,26 @@ pub(crate) fn agent_command(binary_path: &str) -> Command {
 ///    shim (`.cmd`, `.ps1`, or the extension-less `sh` script) always names its
 ///    JS target as a quoted path relative to the shim's own directory
 ///    (`"%dp0%\..\<pkg>\<entry>.js"` / `"$basedir/../<pkg>/<entry>.js"`), so we
-///    read it back out and verify the file exists before trusting it.
+///    read it back out and verify the file exists before trusting it. The
+///    interpreter is left implicit (`%_prog%` / `exec node`), so it falls back
+///    to `node` from `PATH`.
+/// 3. A Windows batch launcher (`.cmd` / `.bat`) ANYWHERE that names BOTH an
+///    interpreter and its JS entry — e.g. the DIY toolchain's
+///    `call "…\node.exe" "…\@google\gemini-cli\bundle\gemini.js" %*`, which is
+///    how gemini and qwen are installed on a Windows dev box (no extension-less
+///    sibling exists, so `sh` cannot launch them at all). A batch file is never
+///    directly launchable — it is not a PE, so `CreateProcessW` silently
+///    re-enters through `%COMSPEC% /c`; MSYS `sh` ignores `PATHEXT` and cannot
+///    find it; and Rust's CVE-2024-24576 mitigation rejects every argument
+///    containing CR or LF — so re-deriving the launch it performs is strictly
+///    better than launching it as-is. Requiring the batch file to name its
+///    interpreter keeps that reinterpretation faithful: a batch file that does
+///    anything more interesting than "run this JS with this node" does not
+///    match and is left alone.
 ///
 /// Anything we cannot positively resolve falls through to `None`, i.e. the
 /// previous behaviour of spawning the path as-is — never a hard failure.
-fn node_wrap_target(binary_path: &Path) -> Option<PathBuf> {
+fn node_wrap_target(binary_path: &Path) -> Option<NodeLaunch> {
     let extension = binary_path
         .extension()
         .and_then(|e| e.to_str())
@@ -158,50 +236,93 @@ fn node_wrap_target(binary_path: &Path) -> Option<PathBuf> {
         .unwrap_or_default();
 
     if matches!(extension.as_str(), "js" | "mjs" | "cjs") {
-        return binary_path.is_file().then(|| binary_path.to_path_buf());
+        return binary_path.is_file().then(|| NodeLaunch {
+            node: PathBuf::from("node"),
+            js_entry: binary_path.to_path_buf(),
+        });
     }
 
-    // Only shims npm itself generated live in a `node_modules/.bin` directory;
-    // requiring that ancestry keeps us from parsing unrelated batch files.
     let shim_dir = binary_path.parent()?;
-    if shim_dir.file_name()? != ".bin"
-        || shim_dir.parent()?.file_name()? != std::ffi::OsStr::new("node_modules")
-    {
-        return None;
-    }
-    if !matches!(extension.as_str(), "cmd" | "bat" | "ps1" | "") {
+    // Only shims npm itself generated live in a `node_modules/.bin` directory;
+    // that ancestry is what lets us trust a shim that leaves its interpreter
+    // implicit, and what keeps us from parsing unrelated extension-less scripts.
+    let npm_shim_dir = shim_dir.file_name() == Some(OsStr::new(".bin"))
+        && shim_dir.parent().and_then(Path::file_name) == Some(OsStr::new("node_modules"));
+    let parseable = if npm_shim_dir {
+        matches!(extension.as_str(), "cmd" | "bat" | "ps1" | "")
+    } else {
+        // Outside `node_modules/.bin` only batch files qualify — see shape 3.
+        matches!(extension.as_str(), "cmd" | "bat")
+    };
+    if !parseable {
         return None;
     }
 
     let shim = std::fs::read_to_string(binary_path).ok()?;
-    js_target_in_npm_shim(&shim, shim_dir)
+    let (node, js_entry) = node_launch_in_shim(&shim, shim_dir)?;
+    let node = match node {
+        Some(node) => node,
+        // npm's own shims exec `node` from `PATH` (`%_prog%` / `exec node`), so
+        // an unnamed interpreter is expected there and preserves the historical
+        // `Command::new("node")` behaviour. A batch file elsewhere that never
+        // names one is not a shim we understand.
+        None if npm_shim_dir => PathBuf::from("node"),
+        None => return None,
+    };
+    Some(NodeLaunch { node, js_entry })
 }
 
-/// Extract the JS entry an npm launcher shim execs, resolved against the shim's
-/// own directory. Returns `None` unless the resolved file actually exists, so a
+/// Extract `(interpreter, js-entry)` from a launcher shim, resolved against the
+/// shim's own directory. The interpreter is `None` when the shim leaves it
+/// implicit. Returns `None` unless the JS entry actually exists on disk, so a
 /// shim shape we do not understand degrades to "spawn the path as-is".
-fn js_target_in_npm_shim(shim: &str, shim_dir: &Path) -> Option<PathBuf> {
+fn node_launch_in_shim(shim: &str, shim_dir: &Path) -> Option<(Option<PathBuf>, PathBuf)> {
+    let mut node: Option<PathBuf> = None;
+    let mut js_entry: Option<PathBuf> = None;
+
     for quoted in shim.split('"').skip(1).step_by(2) {
-        let lowered = quoted.to_ascii_lowercase();
-        if !(lowered.ends_with(".js") || lowered.ends_with(".mjs") || lowered.ends_with(".cjs")) {
+        let Some(resolved) = resolve_shim_path_token(quoted, shim_dir) else {
             continue;
-        }
-        // Both shim flavours anchor the entry at the shim's own directory:
-        // cmd.exe expands `%dp0%` to it (with a trailing separator), the `sh`
-        // shim assigns it to `$basedir`.
-        let relative = quoted
-            .trim_start_matches("%dp0%")
-            .trim_start_matches("$basedir")
-            .trim_start_matches(['\\', '/']);
-        if relative.is_empty() {
-            continue;
-        }
-        let candidate = shim_dir.join(relative.replace('\\', "/"));
-        if candidate.is_file() {
-            return Some(candidate);
+        };
+        if is_javascript_entry(&resolved) {
+            js_entry.get_or_insert(resolved);
+        } else if node.is_none() && is_node_interpreter(&resolved) {
+            node = Some(resolved);
         }
     }
-    None
+
+    js_entry.map(|js_entry| (node, js_entry))
+}
+
+/// Resolve one quoted token of a launcher shim to an existing file, or `None`.
+fn resolve_shim_path_token(quoted: &str, shim_dir: &Path) -> Option<PathBuf> {
+    // Both npm shim flavours anchor their target at the shim's own directory:
+    // cmd.exe expands `%dp0%` to it (with a trailing separator), the `sh` shim
+    // assigns it to `$basedir`. Every other token is taken as written, so an
+    // absolute path (what the DIY toolchain shims emit) survives intact and a
+    // leftover cmd.exe variable such as `%_prog%` simply fails to exist.
+    let token = ["%dp0%", "%~dp0", "$basedir"]
+        .iter()
+        .find_map(|prefix| quoted.strip_prefix(prefix))
+        .map(|rest| rest.trim_start_matches(['\\', '/']))
+        .unwrap_or(quoted);
+    if token.is_empty() {
+        return None;
+    }
+    let candidate = shim_dir.join(token.replace('\\', "/"));
+    candidate.is_file().then_some(candidate)
+}
+
+fn is_javascript_entry(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "js" | "mjs" | "cjs"))
+}
+
+fn is_node_interpreter(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("node"))
 }
 
 fn resolve_latest_codex_on_path(binary_name: &str) -> Option<String> {
@@ -667,7 +788,12 @@ exec node  "$basedir/../{package}/{entry}" "$@"
             write_npm_install(dir.path(), "qwen", "@qwen-code/qwen-code", "cli-entry.js");
 
         let resolved = node_wrap_target(&js_entry).expect("js entry must node-wrap");
-        assert_eq!(resolved, js_entry);
+        assert_eq!(resolved.js_entry, js_entry);
+        assert_eq!(
+            resolved.node,
+            PathBuf::from("node"),
+            "a bare JS entry must keep resolving `node` from PATH at spawn time",
+        );
     }
 
     /// REGRESSION: an npm launcher shim — what `which::which("qwen")` resolves
@@ -687,11 +813,80 @@ exec node  "$basedir/../{package}/{entry}" "$@"
             let resolved = node_wrap_target(&bin_dir.join(shim))
                 .unwrap_or_else(|| panic!("{shim} must node-wrap"));
             assert_eq!(
-                std::fs::canonicalize(&resolved).expect("canonicalize resolved"),
+                std::fs::canonicalize(&resolved.js_entry).expect("canonicalize resolved"),
                 std::fs::canonicalize(&js_entry).expect("canonicalize entry"),
                 "{shim} must resolve to the package JS entry",
             );
+            assert_eq!(
+                resolved.node,
+                PathBuf::from("node"),
+                "{shim} leaves its interpreter implicit, so `node` must come from PATH",
+            );
         }
+    }
+
+    /// REGRESSION (Windows DIY toolchain): gemini and qwen are installed ONLY as
+    /// `<name>.cmd` launchers in the toolchain's shim directory — there is no
+    /// extension-less sibling and no `node_modules/.bin` ancestry. A `.cmd` is
+    /// not launchable: `CreateProcessW` has to re-enter through `%COMSPEC% /c`,
+    /// MSYS `sh` ignores `PATHEXT` and reports `command not found` (exit 127),
+    /// and Rust rejects any argument containing CR/LF. The shim names its
+    /// interpreter and JS entry outright, so it must resolve to `node <entry>`.
+    #[test]
+    fn node_wraps_a_toolchain_batch_launcher_naming_its_interpreter() {
+        let dir = TempDir::new().expect("tempdir");
+        let node = dir.path().join("node").join("node.exe");
+        std::fs::create_dir_all(node.parent().expect("node dir")).expect("create node dir");
+        std::fs::write(&node, "binary").expect("write node stub");
+        let js_entry = write_npm_install(
+            &dir.path().join("gemini"),
+            "gemini",
+            "@google/gemini-cli",
+            "bundle-gemini.js",
+        );
+
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+        let shim = bin_dir.join("gemini.cmd");
+        std::fs::write(
+            &shim,
+            format!(
+                "@echo off\r\ncall \"{}\" \"{}\" %*\r\n",
+                node.display(),
+                js_entry.display()
+            ),
+        )
+        .expect("write toolchain shim");
+
+        let resolved = node_wrap_target(&shim).expect("toolchain .cmd shim must node-wrap");
+        assert_eq!(
+            std::fs::canonicalize(&resolved.js_entry).expect("canonicalize resolved"),
+            std::fs::canonicalize(&js_entry).expect("canonicalize entry"),
+        );
+        assert_eq!(
+            std::fs::canonicalize(&resolved.node).expect("canonicalize node"),
+            std::fs::canonicalize(&node).expect("canonicalize node stub"),
+            "the shim's own interpreter must be used, not whatever `node` PATH holds",
+        );
+    }
+
+    /// A batch launcher outside `node_modules/.bin` that never names an
+    /// interpreter is not a shim we understand, so it must be left alone rather
+    /// than silently rewritten into a `node` launch.
+    #[test]
+    fn batch_launcher_without_an_interpreter_is_not_node_wrapped() {
+        let dir = TempDir::new().expect("tempdir");
+        let js_entry = dir.path().join("tool.js");
+        std::fs::write(&js_entry, "#!/usr/bin/env node\n").expect("write js");
+
+        let shim = dir.path().join("tool.cmd");
+        std::fs::write(
+            &shim,
+            format!("@echo off\r\nsetlocal\r\nmy-runner \"{}\" %*\r\n", js_entry.display()),
+        )
+        .expect("write shim");
+
+        assert!(node_wrap_target(&shim).is_none());
     }
 
     /// Native agent binaries (codex, goose, opencode, grok, cursor) must be
@@ -703,11 +898,75 @@ exec node  "$basedir/../{package}/{entry}" "$@"
         std::fs::write(&native, "binary").expect("write native stub");
         assert!(node_wrap_target(&native).is_none());
 
-        // A batch file that is NOT an npm shim must also be left alone: we only
-        // parse files npm itself generated under `node_modules/.bin/`.
+        // A batch file whose named target does not exist on disk must be left
+        // alone: every token a shim names is verified before it is trusted.
         let stray = dir.path().join("helper.cmd");
         std::fs::write(&stray, "@echo off\r\nnode \"whatever.js\"\r\n").expect("write stray");
         assert!(node_wrap_target(&stray).is_none());
+    }
+
+    /// REGRESSION: `node_launch_for_command` must find a `.cmd`-only agent BY
+    /// NAME against a caller-supplied PATH — the recorder's channel is a bare
+    /// command word plus the PATH its PTY child will run with, and resolving
+    /// against the launching process's own PATH would pin the wrong build.
+    #[cfg(windows)]
+    #[test]
+    fn resolves_a_cmd_only_agent_by_name_against_the_child_path() {
+        let dir = TempDir::new().expect("tempdir");
+        let node = dir.path().join("node.exe");
+        std::fs::write(&node, "binary").expect("write node stub");
+        let js_entry = dir.path().join("gemini.js");
+        std::fs::write(&js_entry, "#!/usr/bin/env node\n").expect("write js");
+
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+        std::fs::write(
+            bin_dir.join("gemini.cmd"),
+            format!(
+                "@echo off\r\ncall \"{}\" \"{}\" %*\r\n",
+                node.display(),
+                js_entry.display()
+            ),
+        )
+        .expect("write toolchain shim");
+
+        // Deliberately NOT on this process's PATH: only the child PATH has it.
+        let launch = node_launch_for_command("gemini", Some(bin_dir.as_os_str()))
+            .expect("a .cmd-only agent must resolve to a node launch");
+        assert_eq!(
+            std::fs::canonicalize(&launch.js_entry).expect("canonicalize entry"),
+            std::fs::canonicalize(&js_entry).expect("canonicalize expected"),
+        );
+
+        let (program, prefix) = launch.program_and_prefix_args();
+        assert_eq!(prefix.len(), 1, "node takes exactly the JS entry as prefix");
+        assert!(
+            program.to_ascii_lowercase().ends_with("node.exe"),
+            "unexpected program {program}",
+        );
+    }
+
+    /// A command that is already a real executable must resolve to `None` so the
+    /// caller spawns exactly what it was handed. This is what keeps the recorder
+    /// change inert for every native agent, and on Unix generally.
+    #[test]
+    fn a_native_executable_command_is_left_untouched() {
+        let dir = TempDir::new().expect("tempdir");
+        let native = dir.path().join(if cfg!(windows) { "codex.exe" } else { "codex" });
+        std::fs::write(&native, "binary").expect("write native stub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&native).expect("stat").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&native, perms).expect("chmod");
+        }
+
+        assert!(node_launch_for_command("codex", Some(dir.path().as_os_str())).is_none());
+        assert!(
+            node_launch_for_command(native.to_str().expect("utf8 path"), None).is_none(),
+            "an explicit path must not be re-resolved through PATH either",
+        );
     }
 
     /// A shim shape we cannot parse (or whose target is missing) must degrade to

@@ -2292,24 +2292,27 @@ async fn run_native_tui_human_question_agent(agent: AgentType) -> Result<()> {
     );
     let log_hint = || native_tui_log_hint(&log_path);
 
-    // Windows gate. This is NOT a PTY gate — the PTY layer works here:
+    // Per-agent Windows gate. This is NOT a PTY gate — the PTY layer works here:
     // `portable-pty` drives a ConPTY on Windows, and the auto-answer siblings
     // (`e2e_native_tui_question_real_agent_claude`,
     // `e2e_native_tui_consent_real_agent_{goose,opencode}`) run and pass on this
     // same host through the same recorder + ConPTY path.
     //
-    // What is broken is the human-path round-trip specifically, and it is broken
-    // per-agent for reasons that all sit ABOVE the terminal layer. Each was
+    // Gemini and Qwen used to be gated here too, for a launcher defect that has
+    // since been FIXED and is not re-listed below: the harness routed the agent
+    // through `sh -c`, and MSYS `sh` ignores Windows `PATHEXT`, so agents
+    // installed only as `<name>.cmd` died with `command not found` (exit 127).
+    // The recorder now receives a plain argv (`recorder_handle::
+    // push_recorded_child_command`) and resolves launcher shims to the `node
+    // <js-entry>` they perform (`ah_agents::binary_resolver::
+    // node_launch_for_command`), so both agents launch and these two legs RUN on
+    // Windows.
+    //
+    // What remains gated is per-agent and sits ABOVE the terminal layer. Each was
     // reproduced first-hand on Windows 11 (2026-08-14):
-    //   - Gemini / Qwen: `ah agent record` launches the agent through
-    //     `sh -c`, and git-bash `sh` does not honour Windows PATHEXT. These
-    //     agents are installed only as `gemini.cmd` / `qwen.cmd`, which
-    //     `which::which` (PATHEXT-aware) resolves but `sh` cannot, so the
-    //     recorder dies with `sh: line 1: gemini: command not found` (exit 127)
-    //     and its session socket is never created.
     //   - Codex: codex itself exits 1 under the recorder after
     //     "WARNING: proceeding, even though we could not create PATH aliases",
-    //     so the session socket is likewise never created.
+    //     so the session socket is never created.
     //   - Grok: grok's own TUI composer corrupts the injected prompt (it drops
     //     one character from the 89-character scenario prompt — reproduced with
     //     both an em dash and a plain ASCII hyphen at the same index, so it is
@@ -2322,15 +2325,29 @@ async fn run_native_tui_human_question_agent(agent: AgentType) -> Result<()> {
     //     (phase=agent-startup-or-input, no agent request observed in 50s),
     //     even though its auto-answer sibling passes.
     //
-    // Gate the human path only; the auto-answer paths stay un-gated and running.
+    // Gate the human path only, and only for those agents; the auto-answer paths
+    // stay un-gated and running.
     if cfg!(windows) {
-        skip!(
-            "native-TUI human-path round-trip is not yet supported on Windows: the recorder's \
-             `sh -c` launcher cannot resolve .cmd-only agents (gemini/qwen), codex exits 1 under \
-             the recorder, grok's composer corrupts the injected prompt, and claude never issues \
-             a proxy request. Not a PTY limitation — ConPTY works and the auto-answer siblings \
-             pass on this host."
-        );
+        match agent {
+            AgentType::Codex => skip!(
+                "codex exits 1 under the recorder on Windows (\"could not create PATH aliases\"), \
+                 so its session socket is never created. Not a PTY limitation — ConPTY works and \
+                 the auto-answer siblings pass on this host."
+            ),
+            AgentType::Grok => skip!(
+                "grok's own TUI composer corrupts the injected prompt on Windows (one character \
+                 dropped at a fixed index, reproduced with both an em dash and a plain ASCII \
+                 hyphen), so the proxy's hard `userInputs[].input` match never fires. The PTY \
+                 layer is exonerated: the same prompt round-trips byte-exact through a ConPTY \
+                 probe."
+            ),
+            AgentType::ClaudeCode => skip!(
+                "claude never issues a proxy request in the human path on Windows \
+                 (phase=agent-startup-or-input, no agent request observed in 50s), even though its \
+                 auto-answer sibling passes on this host."
+            ),
+            _ => {}
+        }
     }
 
     which::which("llm-api-proxy")

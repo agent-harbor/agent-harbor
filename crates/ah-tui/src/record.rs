@@ -4328,9 +4328,25 @@ async fn setup_session_socket(
                         // backlog replay. Command-only clients do not consume PTY
                         // output; their InjectInput/Signal/Answer frames must not
                         // depend on the outbound socket buffer accepting backlog.
+                        //
+                        // The READER — never the writer — decides when this
+                        // follower is finished. A command-only client writes one
+                        // frame and closes immediately, which makes the very next
+                        // backlog write fail (`os error 232`, "the pipe is being
+                        // closed", on Windows named pipes; `EPIPE` on a unix
+                        // socket). Tearing the task down on that would discard the
+                        // frame ALREADY sitting in the receive buffer, and whether
+                        // it did was a pure race against how much backlog had to be
+                        // replayed first. Once the writer is done we simply stop
+                        // polling it and keep draining the reader until it reports
+                        // EOF, which is what actually proves the client is gone.
+                        let mut writer_done = false;
                         loop {
                             let message = tokio::select! {
-                                () = &mut writer_loop => break,
+                                () = &mut writer_loop, if !writer_done => {
+                                    writer_done = true;
+                                    continue;
+                                }
                                 message = TaskManagerMessage::read_from(&mut reader) => message,
                             };
                             match message {
@@ -6155,8 +6171,52 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // the notification transport is broadcast-only.
     tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
 
+    // Resolve the recorded command to something directly spawnable before the
+    // PTY sees it.
+    //
+    // Several agent CLIs are installed only as launcher shims — on a Windows dev
+    // box gemini and qwen exist purely as `<name>.cmd` (no extension-less
+    // sibling). Handing such a name straight to the PTY "works" only by accident:
+    // a batch file is not a PE, so `CreateProcessW` re-enters through
+    // `%COMSPEC% /c` and interposes a shell between the recorder and the agent,
+    // and any argument containing CR/LF becomes unrepresentable. Resolving the
+    // shim to the `node <js-entry>` launch it performs internally removes both
+    // problems and matches how `ah agent start` launches the same agent.
+    //
+    // The resolution is against the PATH the PTY CHILD will run with (`--env`
+    // overrides), not the recorder's own, so a pinned build stays pinned. A
+    // command that is already a real executable resolves to `None` and is spawned
+    // untouched — the no-op case for every native agent, and on Unix.
+    let child_path = pty_config
+        .env_vars
+        .iter()
+        .find(|(key, _)| {
+            if cfg!(windows) {
+                key.eq_ignore_ascii_case("PATH")
+            } else {
+                key == "PATH"
+            }
+        })
+        .map(|(_, value)| std::ffi::OsString::from(value));
+    let (spawn_command, spawn_args) =
+        match ah_agents::binary_resolver::node_launch_for_command(&args.command, child_path.as_deref())
+        {
+            Some(launch) => {
+                let (program, mut spawn_args) = launch.program_and_prefix_args();
+                info!(
+                    command = %args.command,
+                    program = %program,
+                    js_entry = %launch.js_entry.display(),
+                    "Recorded command is a launcher shim; spawning its node entry directly"
+                );
+                spawn_args.extend(args.args.iter().cloned());
+                (program, spawn_args)
+            }
+            None => (args.command.clone(), args.args.clone()),
+        };
+
     // Spawn command in PTY
-    let (mut recorder, rx) = PtyRecorder::spawn(&args.command, &args.args, pty_config.clone())
+    let (mut recorder, rx) = PtyRecorder::spawn(&spawn_command, &spawn_args, pty_config.clone())
         .context("Failed to spawn command in PTY")?;
 
     info!("Command spawned, starting capture");
@@ -10189,7 +10249,7 @@ mod session_socket_tests {
     #[cfg(unix)]
     use super::retryable_session_socket_accept_error;
     use tempfile::tempdir;
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt};
     use tokio::time::{Duration, timeout};
 
     fn write_socket_test_log(test_name: &str, contents: &str) -> std::path::PathBuf {
@@ -10306,6 +10366,95 @@ mod session_socket_tests {
             "session socket survived joined shutdown; {}",
             socket_log_hint(&log_path)
         );
+    }
+
+    /// A command-only client that disconnects mid-backlog-replay, right after
+    /// writing, must still have its frame consumed.
+    ///
+    /// The disconnect makes the in-flight backlog write fail (`os error 232` on
+    /// a Windows named pipe, `EPIPE` on a unix socket). The follower task must
+    /// not end on that: the reader, not the writer, owns the follower's
+    /// lifetime, because a frame the client already sent can still be sitting in
+    /// the receive queue. Losing it is otherwise a pure race against how much
+    /// backlog had to be replayed first.
+    ///
+    /// Honest scope note: this covers the SERVER half of the M14 human-path
+    /// answer loss. The condition that actually made qwen's parked native-TUI
+    /// question go unanswered on Windows was the CLIENT half — a Windows named
+    /// pipe discards unread bytes when the writing end is closed outright, which
+    /// `NativeTuiHarness::deliver_human_answer` now avoids by half-closing.
+    #[tokio::test]
+    async fn command_client_answer_survives_an_immediate_disconnect() {
+        let log_path = write_socket_test_log(
+            "command-client-answer-survives-an-immediate-disconnect",
+            "fixture=4 MiB unread PTY backlog\ncommand=DeliverQuestionAnswer(JWT)\nclose=drop without shutdown\n",
+        );
+        let dir = tempdir().expect("tmpdir");
+        let socket_path = dir.path().join("session.sock");
+        let (inject_tx, _inject_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (signal_tx, _signal_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (resize_tx, _resize_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (answer_tx, mut answer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (session_socket, mut server) =
+            setup_session_socket(&socket_path, inject_tx, signal_tx, resize_tx, answer_tx)
+                .await
+                .expect("session socket");
+
+        let large_frame =
+            TaskManagerMessage::PtyData(vec![7u8; 1024 * 1024]).to_length_prefixed_bytes();
+        {
+            let mut backlog = session_socket.backlog.lock().unwrap();
+            for _ in 0..4 {
+                backlog.push(large_frame.clone());
+            }
+        }
+
+        {
+            let mut command_client =
+                ipc_connect(&socket_path).await.expect("connect command client");
+            TaskManagerMessage::DeliverQuestionAnswer(b"JWT".to_vec())
+                .write_to(&mut command_client)
+                .await
+                .expect("send answer without reading backlog");
+            // Consume a sliver of the backlog so the follower's writer is
+            // provably mid-replay (with megabytes still queued) at the moment we
+            // disconnect. Without this the test races the accept and can pass
+            // trivially, never exercising the failure it is here to pin.
+            let mut sink = [0u8; 4096];
+            timeout(Duration::from_secs(5), command_client.read_exact(&mut sink))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "backlog replay never started; {}",
+                        socket_log_hint(&log_path)
+                    )
+                })
+                .expect("read a slice of the replayed backlog");
+            // No `shutdown()`: dropping the client closes BOTH directions at once,
+            // exactly as the harness's answer delivery does.
+        }
+
+        let answer = timeout(Duration::from_secs(5), answer_rx.recv())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "answer lost when the client disconnected during backlog replay; {}",
+                    socket_log_hint(&log_path)
+                )
+            })
+            .unwrap_or_else(|| panic!("answer channel closed; {}", socket_log_hint(&log_path)));
+        assert_eq!(
+            answer,
+            b"JWT",
+            "wrong answer payload; {}",
+            socket_log_hint(&log_path)
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .and_then(|mut log| std::io::Write::write_all(&mut log, b"result=ok\n"))
+            .expect("append session-socket test result");
+        server.shutdown().await;
     }
 
     /// A follower joining at the backlog/live boundary must observe each frame

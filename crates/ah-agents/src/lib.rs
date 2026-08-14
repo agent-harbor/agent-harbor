@@ -160,8 +160,15 @@ pub mod terminal_interceptor;
 pub mod traits;
 pub mod tui_session;
 
-// Shared utilities
-pub(crate) mod binary_resolver;
+// Shared utilities.
+//
+// `binary_resolver` is public for its launch-resolution surface
+// (`node_launch_for_command`): every channel that starts from an agent NAME —
+// `ah agent start` inside this crate, and the `ah agent record` recorder outside
+// it — must reach the same launchable program, or an agent that is installed
+// only as a launcher shim works through one and not the other. Its
+// preferred-binary selection stays crate-private.
+pub mod binary_resolver;
 pub mod snapshot;
 
 // Output matchers for terminal line mapping

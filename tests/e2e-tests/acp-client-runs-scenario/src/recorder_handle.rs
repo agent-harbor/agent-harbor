@@ -71,6 +71,75 @@ use tokio::process::{Child, Command};
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
+/// `true` when `name` is a POSIX shell environment-variable name, i.e. the
+/// left-hand side of a leading `NAME=value` assignment in a recorder command.
+fn is_shell_environment_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|first| first == '_' || first.is_ascii_alphabetic())
+        && chars.all(|character| character == '_' || character.is_ascii_alphanumeric())
+}
+
+/// Split a POSIX recorder command string into the leading `NAME=value`
+/// assignments and the argv that follows them.
+///
+/// THE single parse of a recorder command string: the assignments are what
+/// [`RecorderOptions::env_vars`] forwards to `ah agent record --env`, and the
+/// argv is what the recorder must ultimately spawn. Deriving both from one
+/// tokenization keeps the two halves from ever disagreeing about where the
+/// environment prefix stops and the executable begins.
+pub fn split_recorder_command(command: &str) -> Result<(Vec<(String, String)>, Vec<String>)> {
+    let tokens = shell_words::split(command).context("parse recorder agent command")?;
+    let mut environment = Vec::new();
+    let mut argv = Vec::new();
+    let mut in_prefix = true;
+    for token in tokens {
+        if in_prefix {
+            match token.split_once('=') {
+                Some((name, value)) if is_shell_environment_name(name) => {
+                    environment.push((name.to_string(), value.to_string()));
+                    continue;
+                }
+                _ => in_prefix = false,
+            }
+        }
+        argv.push(token);
+    }
+    Ok((environment, argv))
+}
+
+/// Append the recorded child command to `cmd`, after the `--` separator.
+///
+/// On Unix the command string is handed to `sh -c` verbatim, exactly as it
+/// always has been: `sh` applies the leading `NAME=value` assignments and
+/// resolves the executable from the child's `PATH`.
+///
+/// On Windows the shell is bypassed. MSYS/git-bash `sh` resolves a bare command
+/// name by exact filename and does NOT honour Windows `PATHEXT`, so an agent
+/// installed only as `<name>.cmd` — how the DIY toolchain installs gemini and
+/// qwen, with no extension-less sibling — dies with
+/// `sh: line 1: <name>: command not found` (exit 127) before the recorder ever
+/// creates its session socket. `ah agent record` resolves the program itself
+/// (PATHEXT-aware, and node-wrapping a launcher shim), so we hand it a plain
+/// argv instead. Dropping the assignments loses nothing: they are forwarded
+/// structurally through `--env` from the same [`split_recorder_command`] parse,
+/// which is the production contract the recorder applies to its PTY child.
+fn push_recorded_child_command(cmd: &mut Command, agent_cmd: &str) -> Result<()> {
+    cmd.arg("--");
+    if cfg!(windows) {
+        let (_, argv) = split_recorder_command(agent_cmd)?;
+        let (program, args) = argv
+            .split_first()
+            .with_context(|| format!("recorder agent command has no executable: {agent_cmd}"))?;
+        cmd.arg(program);
+        cmd.args(args);
+    } else {
+        // Unix is untouched: not even the tokenization runs, so a command string
+        // the recorder used to accept cannot start failing to parse here.
+        cmd.arg("sh").arg("-c").arg(agent_cmd);
+    }
+    Ok(())
+}
+
 fn recorder_output_log_paths() -> Result<(PathBuf, PathBuf)> {
     let directory =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-logs/recorder-output");
@@ -564,7 +633,7 @@ impl RecorderHandle {
         }
 
         // Add the agent command after --
-        cmd.arg("--").arg("sh").arg("-c").arg(agent_cmd);
+        push_recorded_child_command(&mut cmd, agent_cmd)?;
 
         cmd.current_dir(working_dir);
 
@@ -1126,6 +1195,85 @@ impl RecorderBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The environment prefix and the argv must come out of ONE tokenization,
+    /// and the split must stop at the executable — a later `key=value` ARGUMENT
+    /// (codex passes several) is not environment.
+    #[test]
+    fn split_recorder_command_separates_environment_from_argv() {
+        let (env, argv) = split_recorder_command(
+            "NO_COLOR= HOME='/tmp/a b' GEMINI_API_KEY=test-session gemini --yolo -c model=x",
+        )
+        .expect("split");
+
+        assert_eq!(
+            env,
+            vec![
+                ("NO_COLOR".to_string(), String::new()),
+                ("HOME".to_string(), "/tmp/a b".to_string()),
+                ("GEMINI_API_KEY".to_string(), "test-session".to_string()),
+            ]
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "gemini".to_string(),
+                "--yolo".to_string(),
+                "-c".to_string(),
+                "model=x".to_string(),
+            ],
+            "assignments AFTER the executable are arguments, not environment",
+        );
+    }
+
+    /// REGRESSION (Windows): the recorded child must not be routed through
+    /// git-bash `sh`, which resolves a bare command name by exact filename and
+    /// ignores `PATHEXT` — so a `.cmd`-only agent (gemini/qwen on the DIY
+    /// toolchain) died with `command not found` (exit 127) before the recorder's
+    /// session socket existed. Unix keeps the `sh -c` form unchanged.
+    #[test]
+    fn recorded_child_command_bypasses_the_shell_on_windows() {
+        let agent_cmd = "HOME=/tmp/x gemini --yolo";
+        let mut cmd = Command::new("ah");
+        push_recorded_child_command(&mut cmd, agent_cmd).expect("push child command");
+
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+
+        if cfg!(windows) {
+            assert_eq!(
+                args,
+                vec!["--".to_string(), "gemini".to_string(), "--yolo".to_string()],
+            );
+        } else {
+            assert_eq!(
+                args,
+                vec![
+                    "--".to_string(),
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    agent_cmd.to_string(),
+                ],
+            );
+        }
+    }
+
+    /// A command string with no executable must fail loudly rather than spawn a
+    /// recorder with an empty argv.
+    #[test]
+    fn recorded_child_command_rejects_an_environment_only_command() {
+        let agent_cmd = "HOME=/tmp/x";
+        let mut cmd = Command::new("ah");
+        let result = push_recorded_child_command(&mut cmd, agent_cmd);
+        if cfg!(windows) {
+            assert!(result.is_err(), "environment-only command must be rejected");
+        } else {
+            assert!(result.is_ok(), "unix keeps handing the string to sh -c");
+        }
+    }
 
     /// Tests RecorderOptions default values.
     #[test]

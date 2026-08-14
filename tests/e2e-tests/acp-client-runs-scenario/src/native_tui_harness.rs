@@ -469,28 +469,15 @@ fn enable_qwen_tui_colors(command: &mut CommandBuilder) {
     command.env_remove("NO_COLOR");
 }
 
-fn is_shell_environment_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars.next().is_some_and(|first| first == '_' || first.is_ascii_alphabetic())
-        && chars.all(|character| character == '_' || character.is_ascii_alphanumeric())
-}
-
 /// Extract the POSIX environment assignments that precede the executable in a
 /// recorder shell command. These values must also reach `ah agent record` via
 /// its structured `--env` surface so recorder-owned monitoring resolves the
 /// same HOME/config roots as the PTY child.
+///
+/// Delegates to [`crate::recorder_handle::split_recorder_command`] so this half
+/// of the parse can never drift from the argv half the recorder actually spawns.
 fn leading_shell_environment(command: &str) -> Result<Vec<(String, String)>> {
-    let mut environment = Vec::new();
-    for token in shell_words::split(command).context("parse recorder agent command")? {
-        let Some((name, value)) = token.split_once('=') else {
-            break;
-        };
-        if !is_shell_environment_name(name) {
-            break;
-        }
-        environment.push((name.to_string(), value.to_string()));
-    }
-    Ok(environment)
+    Ok(crate::recorder_handle::split_recorder_command(command)?.0)
 }
 
 /// Pre-write GitHub Copilot CLI config under `<home>/.copilot` so real copilot
@@ -3456,6 +3443,15 @@ impl NativeTuiHarness {
         })?;
         socket.flush().await.with_context(|| {
             format!("flush DeliverQuestionAnswer frame; {recorder_output_hint}")
+        })?;
+        // Half-close instead of dropping the connection outright. A Windows
+        // named pipe is not a socket: `CloseHandle` on the writing end can
+        // discard bytes the reader has not consumed yet, and the recorder is
+        // busy replaying its PTY backlog to this brand-new follower before it
+        // gets to our frame. `shutdown` ends the write direction in an ordered
+        // way, so the already-written frame stays readable.
+        socket.shutdown().await.with_context(|| {
+            format!("half-close after DeliverQuestionAnswer; {recorder_output_hint}")
         })?;
         Ok(())
     }
