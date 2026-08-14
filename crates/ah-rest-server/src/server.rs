@@ -717,6 +717,10 @@ impl Server {
             )
             // Manager-facing TaskOrchestrationSDK discovery
             .route("/sdk", get(handlers::sdk::discover_sdk))
+            // The `ah ask` provider fan-out. Unscoped by design: an ask belongs
+            // to no task's workspace, so it sits here beside `/sdk` rather than
+            // under `/tasks/:id`. See `handlers::sdk::ask`.
+            .route("/ask", post(handlers::sdk::ask))
             // Task management
             // Extras management (EX5) — list/info/add/remove/install/publish
             .route(

@@ -53,6 +53,7 @@ const SDK_CAPABILITIES: &[&str] = &[
     "feedback",
     "memory",
     "channels.notify",
+    "ask",
 ];
 
 #[derive(Debug, Serialize)]
@@ -676,6 +677,85 @@ pub async fn send_notification(
             error: Some(err.to_string()),
         })),
     }
+}
+
+/// `POST /api/v1/ask` — the provider fan-out the ah-lib loops are built on.
+///
+/// Deliberately NOT task-scoped. An ask is a question to a model; it belongs to
+/// no task's workspace, reads no task state and writes none, so putting it
+/// under `/tasks/:id` would model a relationship that does not exist. It sits
+/// beside the other unscoped SDK routes (`GET /sdk`,
+/// `POST /manager/notifications`).
+///
+/// **Authorization.** Every task-scoped SDK handler calls
+/// [`ensure_sdk_task`] to check the path's task id against the token's. There
+/// is no path id here, so this endpoint authorizes on the token's validity
+/// alone — the middleware has already verified the signature, the `sdk` scope,
+/// the tenant and that the token's task is not terminal. That is a deliberate
+/// line, not an omission: it is the same posture as
+/// `POST /manager/notifications`, and it is stated explicitly because `ask` is
+/// the one SDK capability that spends real money on the caller's behalf.
+///
+/// **Role.** Also deliberately not gated to `{manager, supervisor}` the way
+/// `spawnSession` and `writeLoopState` are. Those are gated because a
+/// prompt-injected implementer could fan out work or forge campaign state;
+/// `ask` can do neither. Reviewers, triage passes and consolidation sub-agents
+/// all legitimately need it, and gating it would only push loop authors into
+/// laundering asks through a manager session. The spend exposure is bounded by
+/// [`crate::ask_service::AskAccounting`] instead.
+pub async fn ask(
+    // Optional so a caller that presents no SDK token is told to authenticate
+    // rather than tripping axum's missing-extension rejection, which surfaces
+    // as an opaque 500. Ask is an SDK capability: spend is accounted against
+    // the token's task, so there is no meaningful unauthenticated form of it.
+    sdk: Option<Extension<SdkAuthContext>>,
+    State(state): State<AppState>,
+    Json(request): Json<crate::ask_service::AskRequest>,
+) -> ServerResult<Json<AskResponse>> {
+    let Some(Extension(sdk)) = sdk else {
+        return Err(ServerError::Auth(
+            "ask requires an SDK token (`Authorization: AhSdkToken <token>`)".to_string(),
+        ));
+    };
+    if request.prompt.trim().is_empty() {
+        return Err(ServerError::BadRequest(
+            "ask prompt cannot be empty".to_string(),
+        ));
+    }
+
+    let spent = state.ask_accounting.charge(&sdk.task_id).map_err(|limit| {
+        ServerError::TooManyRequests(format!(
+            "task {} has reached its ask ceiling of {limit}; \
+             a loop that needs more asks than this is looping, not working",
+            sdk.task_id
+        ))
+    })?;
+
+    // A fan-out that could not be attempted is a property of the deployment,
+    // not a bug in the request — no engine installed, no provider available,
+    // no profile authenticated. `Internal` would flatten all of those to
+    // "Internal server error" and strand the loop author with nothing to act
+    // on, so the cause is reported.
+    let results = state.ask_service.ask(&request).await.map_err(ServerError::ServiceUnavailable)?;
+
+    Ok(Json(AskResponse {
+        results,
+        asks_spent: spent,
+        ask_limit: state.ask_accounting.limit(),
+    }))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskResponse {
+    /// One record per provider, in the shape `ah ask --json` prints. A provider
+    /// that failed appears here carrying `error`, so a caller can report which
+    /// of four providers went down rather than just "no answer".
+    pub results: Vec<crate::ask_service::AskProviderResult>,
+    /// Asks this task has now spent, so a long campaign can see itself
+    /// approaching the ceiling instead of hitting it.
+    pub asks_spent: u64,
+    pub ask_limit: u64,
 }
 
 async fn require_tenant_parent_sessions(

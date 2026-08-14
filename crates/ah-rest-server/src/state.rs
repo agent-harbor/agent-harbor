@@ -3057,6 +3057,25 @@ pub struct AppState {
     /// completes deterministically.
     pub vm_session_launcher: std::sync::Arc<dyn crate::vm_session_launcher::VmSessionLauncher>,
 
+    /// The provider fan-out behind `POST /api/v1/ask`.
+    ///
+    /// The ah-lib loops ask questions through `sdk.ask()` so that provider
+    /// discovery, browser profiles, MITM-proxy injection and third-party agent
+    /// session lifetime stay on this side of the SDK boundary — the TypeScript
+    /// never sees a credential.
+    ///
+    /// Defaults to [`crate::ask_service::UnconfiguredAskService`]. The daemon
+    /// runtime installs the CLI's real engine (the only place the
+    /// browser-automation stack is linked); tests install a
+    /// [`crate::ask_service::StubAskService`].
+    pub ask_service: std::sync::Arc<dyn crate::ask_service::AskService>,
+
+    /// Per-task ask accounting for `POST /api/v1/ask`.
+    ///
+    /// `ask` is not role-gated (see [`crate::ask_service::AskAccounting`]);
+    /// this is what bounds it instead.
+    pub ask_accounting: std::sync::Arc<crate::ask_service::AskAccounting>,
+
     /// Active `/vm-sessions/launch` specs keyed by REST session id.
     ///
     /// A launch handler can be cancelled by a client disconnect before it

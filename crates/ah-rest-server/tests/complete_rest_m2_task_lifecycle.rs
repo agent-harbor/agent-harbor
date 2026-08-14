@@ -380,6 +380,8 @@ async fn spawn_m2_server_with_recordings_dir(
         scheduled_tasks_wakeup_tx: None,
         scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
         vm_session_launcher: ah_rest_server::vm_session_launcher::unconfigured_launcher(),
+        ask_service: ah_rest_server::ask_service::unconfigured_ask_service(),
+        ask_accounting: std::sync::Arc::new(ah_rest_server::ask_service::AskAccounting::default()),
         active_vm_session_launches: std::sync::Arc::new(tokio::sync::Mutex::new(
             std::collections::HashMap::new(),
         )),

@@ -16,6 +16,7 @@ pub mod acp_bridge_running_agent;
 pub mod acp_client;
 pub mod agentfs_snapshots;
 pub mod ahr_events;
+pub mod ask_service;
 pub mod auth;
 pub mod auto_snapshot;
 pub mod blocking_question_bridge;

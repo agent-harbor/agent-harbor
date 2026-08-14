@@ -312,12 +312,8 @@ async fn authorize_sdk_request(
         return Err(sdk_forbidden());
     };
 
-    if rest == "/sdk" {
-        return allow_method(method, &[Method::GET]);
-    }
-
-    if rest == "/manager/notifications" {
-        return allow_method(method, &[Method::POST]);
+    if let Some(verdict) = authorize_unscoped_sdk_path(method, rest) {
+        return verdict;
     }
 
     if let Some((task_id, tail)) = parse_task_path(rest) {
@@ -339,6 +335,29 @@ async fn authorize_sdk_request(
     }
 
     Err(sdk_forbidden())
+}
+
+/// The SDK routes that carry no task id in their path, and the methods each
+/// allows. `None` means `rest` is not one of them.
+///
+/// These three authorize on the token's validity alone — the middleware has
+/// already checked the signature, the `sdk` scope, the tenant, and that the
+/// token's task is not terminal. There is no path id to compare against,
+/// because none of them read or write task state:
+///
+/// - `GET /sdk` reports capabilities.
+/// - `POST /manager/notifications` reaches the operator's channels.
+/// - `POST /ask` puts a question to a model. It is the one capability that
+///   spends real money on the caller's behalf, which is why the absence of a
+///   scope check here is written down rather than merely true; its exposure is
+///   bounded per task by [`crate::ask_service::AskAccounting`] instead.
+fn authorize_unscoped_sdk_path(method: &Method, rest: &str) -> Option<Result<(), ServerError>> {
+    match rest {
+        "/sdk" => Some(allow_method(method, &[Method::GET])),
+        "/manager/notifications" => Some(allow_method(method, &[Method::POST])),
+        "/ask" => Some(allow_method(method, &[Method::POST])),
+        _ => None,
+    }
 }
 
 fn authorize_task_sdk_tail(method: &Method, tail: &str) -> Result<(), ServerError> {
@@ -470,6 +489,32 @@ mod tests {
         );
         assert_eq!(parse_session_path("/sessions/s-1"), Some(("s-1", "")));
         assert_eq!(parse_session_path("/tasks/t-1"), None);
+    }
+
+    // `/ask` is the third unscoped SDK route. It must be reachable with POST
+    // and nothing else, and it must NOT be mistaken for a task or session
+    // path — a token scoped to task A may ask a question just as a token
+    // scoped to task B may, because an ask touches neither one's state.
+    #[test]
+    fn unscoped_ask_route_allows_post_only() {
+        assert!(authorize_unscoped_sdk_path(&Method::POST, "/ask").expect("known route").is_ok());
+        for denied in [Method::GET, Method::PUT, Method::DELETE, Method::PATCH] {
+            let err = authorize_unscoped_sdk_path(&denied, "/ask")
+                .expect("known route")
+                .expect_err("only POST may ask");
+            assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
+        }
+
+        // The other two unscoped routes keep their own single method.
+        assert!(authorize_unscoped_sdk_path(&Method::GET, "/sdk").expect("known").is_ok());
+        assert!(authorize_unscoped_sdk_path(&Method::POST, "/sdk").expect("known").is_err());
+
+        // An unknown path falls through to the scoped matchers rather than
+        // being silently allowed by this table.
+        assert!(authorize_unscoped_sdk_path(&Method::POST, "/asking").is_none());
+        assert!(authorize_unscoped_sdk_path(&Method::POST, "/tasks/t-1/sub-sessions").is_none());
+        assert!(parse_task_path("/ask").is_none());
+        assert!(parse_session_path("/ask").is_none());
     }
 
     #[test]

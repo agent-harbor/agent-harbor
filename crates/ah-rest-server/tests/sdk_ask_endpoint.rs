@@ -1,0 +1,395 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `POST /api/v1/ask` — the provider fan-out the ah-lib loops are built on.
+//!
+//! The endpoint exists so that the TypeScript loops never touch a credential:
+//! they name providers and a modality, and the daemon resolves browser
+//! profiles, login acquisition and agent session lifetime on this side. These
+//! tests pin the properties that make that true — it is unscoped, it is
+//! reachable by any valid SDK token regardless of role, it is bounded per task,
+//! and it reports a missing engine instead of pretending to answer.
+
+use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_rest_api_contract::{
+    CreateTaskRequest, CreateTaskResponse, OutputConfig, RepoConfig, RepoMode, RuntimeConfig,
+    RuntimeType,
+};
+use ah_rest_client::{AuthConfig, RestClient};
+use ah_rest_server::{
+    Server, ServerConfig,
+    ask_service::{AskAccounting, StubAskService},
+    dependencies::DefaultServerDependencies,
+    sdk_auth::SdkTokenIssuer,
+    state::AppState,
+};
+use reqwest::{Client, Method, StatusCode};
+use serde_json::{Value, json};
+use tokio::task::JoinHandle;
+
+struct RunningServer {
+    base_url: String,
+    sdk_issuer: Arc<SdkTokenIssuer>,
+    handle: JoinHandle<()>,
+}
+
+impl RunningServer {
+    fn api_url(&self, path: &str) -> String {
+        format!("{}/api/v1{path}", self.base_url)
+    }
+
+    fn mint_sdk_token(&self, task_id: &str) -> String {
+        self.sdk_issuer.mint_manager_token(task_id).expect("mint SDK token")
+    }
+
+    async fn stop(self) {
+        self.handle.abort();
+        let _ = self.handle.await;
+    }
+}
+
+/// Start a read-only server whose ask engine is `install`.
+async fn start_server(
+    temp: &Path,
+    install: impl FnOnce(&mut AppState),
+) -> anyhow::Result<RunningServer> {
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse()?,
+        database_path: temp.join("rest.sqlite").to_string_lossy().to_string(),
+        recordings_dir: Some(temp.join("recordings")),
+        enable_cors: true,
+        ..ServerConfig::default()
+    };
+    let deps = DefaultServerDependencies::new_read_only(config.clone()).await?;
+    let (mut state, _abort_handles) = deps.into_state_with_abort_handles();
+    install(&mut state);
+
+    let sdk_issuer = Arc::clone(&state.sdk_tokens);
+    let server = Server::with_state(config, state).await?;
+    let bound = server.bind().await?;
+    let base_url = format!("http://{}", bound.local_addr());
+    let handle = tokio::spawn(async move {
+        bound.serve().await.expect("server should run");
+    });
+
+    let http = Client::new();
+    let healthz = format!("{base_url}/api/v1/healthz");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(response) = http.get(&healthz).send().await {
+            if response.status().is_success() {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "server did not become healthy at {healthz}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    Ok(RunningServer {
+        base_url,
+        sdk_issuer,
+        handle,
+    })
+}
+
+async fn create_task(server: &RunningServer, workspace: &Path) -> anyhow::Result<String> {
+    std::fs::create_dir_all(workspace)?;
+    let request = CreateTaskRequest {
+        org_id: None,
+        project_id: None,
+        prompt: "refine the spec".to_string(),
+        repo: RepoConfig {
+            mode: RepoMode::None,
+            url: None,
+            branch: None,
+            commit: None,
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: None,
+        workspace_path: Some(workspace.to_string_lossy().to_string()),
+        working_copy_mode: Some("in_place".to_string()),
+        sandbox: None,
+        secret_shielding: None,
+        sudo: None,
+        agents: vec![AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: "sonnet".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: Some("Claude Sonnet".to_string()),
+            acp_stdio_launch_command: None,
+        }],
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output: OutputConfig::default(),
+        task_executor: None,
+        extras: None,
+        manager: None,
+        labels: HashMap::new(),
+        webhooks: Vec::new(),
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+        task_context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+    };
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let created: CreateTaskResponse = client.create_task(&request).await?;
+    Ok(created.task_id)
+}
+
+async fn ask(
+    http: &Client,
+    server: &RunningServer,
+    token: &str,
+    body: Value,
+) -> anyhow::Result<reqwest::Response> {
+    Ok(http
+        .post(server.api_url("/ask"))
+        .header("Authorization", format!("AhSdkToken {token}"))
+        .json(&body)
+        .send()
+        .await?)
+}
+
+#[tokio::test]
+async fn ask_returns_every_provider_answer_and_records_the_spend() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let engine = StubAskService::answering("# Architecture\n\nthe answer");
+    let installed = Arc::clone(&engine);
+    let server = start_server(temp.path(), move |state| {
+        state.ask_service = installed;
+    })
+    .await?;
+    let task_id = create_task(&server, &temp.path().join("workspace")).await?;
+    let token = server.mint_sdk_token(&task_id);
+    let http = Client::new();
+
+    let response = ask(
+        &http,
+        &server,
+        &token,
+        json!({
+            "prompt": "Draft the architecture document",
+            "onlyAgents": true,
+            "include": ["claude"],
+            "modality": "deep-think",
+            "incognito": true
+        }),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body: Value = response.json().await?;
+    assert_eq!(
+        body["results"][0]["content"],
+        "# Architecture\n\nthe answer"
+    );
+    // The caller can see the ceiling approaching rather than only discovering
+    // it when a long campaign is refused mid-round.
+    assert_eq!(body["asksSpent"], 1);
+    assert!(body["askLimit"].as_u64().unwrap() > 1);
+
+    // Selection and modality reached the engine intact — an endpoint that
+    // silently dropped `incognito` would break reviewer independence without
+    // failing anything.
+    let calls = engine.calls.lock().await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].prompt, "Draft the architecture document");
+    assert!(calls[0].only_agents);
+    assert_eq!(calls[0].include, vec!["claude".to_string()]);
+    assert!(calls[0].incognito);
+    drop(calls);
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn ask_is_not_scoped_to_the_token_s_task() -> anyhow::Result<()> {
+    // The point of putting `/ask` at the top level rather than under
+    // `/tasks/:id`: an ask reads and writes no task state, so a token minted
+    // for one task is as entitled to ask as a token minted for any other.
+    // Were the route task-scoped, every loop would need a task id it has no
+    // other use for.
+    let temp = tempfile::tempdir()?;
+    let engine = StubAskService::answering("answer");
+    let installed = Arc::clone(&engine);
+    let server = start_server(temp.path(), move |state| {
+        state.ask_service = installed;
+    })
+    .await?;
+
+    let first = create_task(&server, &temp.path().join("ws-one")).await?;
+    let second = create_task(&server, &temp.path().join("ws-two")).await?;
+    assert_ne!(first, second);
+    let http = Client::new();
+
+    for task_id in [&first, &second] {
+        let token = server.mint_sdk_token(task_id);
+        let status = ask(&http, &server, &token, json!({"prompt": "hi"})).await?.status();
+        assert_eq!(status, StatusCode::OK, "task {task_id} must be able to ask");
+    }
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn ask_rejects_the_wrong_method_and_an_empty_prompt() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let engine = StubAskService::answering("answer");
+    let installed = Arc::clone(&engine);
+    let server = start_server(temp.path(), move |state| {
+        state.ask_service = installed;
+    })
+    .await?;
+    let task_id = create_task(&server, &temp.path().join("workspace")).await?;
+    let token = server.mint_sdk_token(&task_id);
+    let http = Client::new();
+
+    // The SDK allowlist admits POST and nothing else.
+    let status = http
+        .request(Method::GET, server.api_url("/ask"))
+        .header("Authorization", format!("AhSdkToken {token}"))
+        .send()
+        .await?
+        .status();
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // An empty prompt is a caller bug, and burning a provider round-trip on it
+    // would report the failure as the model's.
+    let status = ask(&http, &server, &token, json!({"prompt": "   "})).await?.status();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(engine.calls.lock().await.is_empty());
+
+    // No credential, no answer.
+    let status = http
+        .post(server.api_url("/ask"))
+        .json(&json!({"prompt": "hi"}))
+        .send()
+        .await?
+        .status();
+    assert!(
+        status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN,
+        "an unauthenticated ask must be refused, got {status}"
+    );
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn ask_is_bounded_per_task_rather_than_gated_by_role() -> anyhow::Result<()> {
+    // `ask` is deliberately available to every SDK role — reviewers and triage
+    // sub-agents need it, and gating it would only push loop authors into
+    // laundering asks through a manager session. The exposure a role gate
+    // would have covered, an injected session fanning out without bound, is
+    // covered by the per-task ceiling instead.
+    let temp = tempfile::tempdir()?;
+    let engine = StubAskService::answering("answer");
+    let installed = Arc::clone(&engine);
+    let server = start_server(temp.path(), move |state| {
+        state.ask_service = installed;
+        state.ask_accounting = Arc::new(AskAccounting::with_limit(2));
+    })
+    .await?;
+
+    let first = create_task(&server, &temp.path().join("ws-one")).await?;
+    let second = create_task(&server, &temp.path().join("ws-two")).await?;
+    let first_token = server.mint_sdk_token(&first);
+    let http = Client::new();
+
+    for expected in [1u64, 2] {
+        let response = ask(&http, &server, &first_token, json!({"prompt": "hi"})).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.json::<Value>().await?["asksSpent"], expected);
+    }
+
+    let response = ask(&http, &server, &first_token, json!({"prompt": "hi"})).await?;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    // The refusal names the ceiling, so an operator can raise it deliberately.
+    let detail = response.json::<Value>().await?;
+    assert!(
+        detail.to_string().contains('2'),
+        "the refusal must name the ceiling: {detail}"
+    );
+
+    // One runaway campaign must not silence every other task on the daemon.
+    let second_token = server.mint_sdk_token(&second);
+    let status = ask(&http, &server, &second_token, json!({"prompt": "hi"})).await?.status();
+    assert_eq!(status, StatusCode::OK);
+
+    // Exactly three asks reached the engine: the refused one never did.
+    assert_eq!(engine.calls.lock().await.len(), 3);
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_server_without_an_ask_engine_says_so() -> anyhow::Result<()> {
+    // A daemon not started by the `ah` binary has no browser-automation stack
+    // and no agent adapters. Reporting that plainly beats returning an empty
+    // result set, which a loop would read as "every provider failed".
+    let temp = tempfile::tempdir()?;
+    let server = start_server(temp.path(), |_state| {}).await?;
+    let task_id = create_task(&server, &temp.path().join("workspace")).await?;
+    let token = server.mint_sdk_token(&task_id);
+    let http = Client::new();
+
+    let response = ask(&http, &server, &token, json!({"prompt": "hi"})).await?;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    // A 500 would flatten this to "Internal server error" and strand the loop
+    // author with nothing to act on. The cause has to reach them.
+    let detail = response.json::<Value>().await?.to_string();
+    assert!(
+        detail.contains("no ask engine is configured"),
+        "the failure must name its cause: {detail}"
+    );
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn discovery_advertises_ask_so_a_wrapper_can_fail_fast() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let server = start_server(temp.path(), |_state| {}).await?;
+    let task_id = create_task(&server, &temp.path().join("workspace")).await?;
+    let token = server.mint_sdk_token(&task_id);
+
+    let capabilities: Value = Client::new()
+        .get(server.api_url("/sdk"))
+        .header("Authorization", format!("AhSdkToken {token}"))
+        .send()
+        .await?
+        .json()
+        .await?;
+
+    let names: Vec<&str> = capabilities["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(names.contains(&"ask"), "capabilities were {names:?}");
+
+    server.stop().await;
+    Ok(())
+}
