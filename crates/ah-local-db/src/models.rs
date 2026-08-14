@@ -8360,15 +8360,22 @@ impl StartingPointStore {
         ZfsStartingPointClosureIdentity::from_resource_identity(&plan.planned_name)?;
 
         let mut tx = self.begin_operation().await?;
+        // Make branch validation the transaction's first write. SQLite WAL
+        // transactions start deferred, and a read followed by a concurrent
+        // commit cannot be promoted to a writer (SQLITE_BUSY_SNAPSHOT):
+        // https://www.sqlite.org/isolation.html#isolation_and_concurrency
+        // This no-op update both validates the durable ownership root and
+        // acquires writer authority before any candidate state is read.
         let branch_sql = portable_conn(
             tx.as_mut(),
-            "SELECT 1 FROM resource_branches WHERE id = ? LIMIT 1",
+            "UPDATE resource_branches SET last_seen = last_seen WHERE id = ?",
         );
         if sqlx::query(&branch_sql)
             .bind(&plan.branch_id)
-            .fetch_optional(tx.as_mut())
+            .execute(tx.as_mut())
             .await?
-            .is_none()
+            .rows_affected()
+            != 1
         {
             tx.rollback().await?;
             return Err(crate::Error::generic(format!(
@@ -8522,10 +8529,14 @@ impl StartingPointStore {
         } else {
             "owner_org_id = ?"
         };
+        // Lock the exact tenant-owned candidate as the first statement in the
+        // transaction. Besides fencing concurrent publication, making this a
+        // write prevents SQLite from taking a stale read snapshot that cannot
+        // later be promoted for the metadata insert and candidate transition.
         let candidate_template = format!(
             r#"
-            SELECT 1
-            FROM resource_intents
+            UPDATE resource_intents
+            SET last_seen = last_seen
             WHERE id = ?
               AND {owner_org_predicate}
               AND branch_id = ?
@@ -8535,7 +8546,6 @@ impl StartingPointStore {
               AND idempotency_token = ?
               AND state = 'creating'
               AND resource_identity IS NULL
-            LIMIT 1
             "#,
         );
         let candidate_sql = portable_conn(tx.as_mut(), &candidate_template);
@@ -8546,9 +8556,10 @@ impl StartingPointStore {
             .bind(ZFS_STARTING_POINT_CANDIDATE_KIND)
             .bind(&closure_identity)
             .bind(&candidate.idempotency_token)
-            .fetch_optional(tx.as_mut())
+            .execute(tx.as_mut())
             .await?
-            .is_some();
+            .rows_affected()
+            == 1;
         if !candidate_exists {
             tx.rollback().await?;
             return Err(crate::Error::generic(format!(
@@ -8626,6 +8637,32 @@ impl StartingPointStore {
         }
         let closure_identity = closure.to_resource_identity()?;
         let mut tx = self.begin_operation().await?;
+        // Lock the active tenant-owned metadata row before reading any closure
+        // authority. SQLite WAL transactions start deferred, and a read
+        // followed by a concurrent commit cannot be promoted to a writer
+        // (SQLITE_BUSY_SNAPSHOT):
+        // https://www.sqlite.org/isolation.html#isolation_and_concurrency
+        // This no-op update waits through ordinary writer contention before a
+        // read snapshot exists. PostgreSQL gains the equivalent row lock.
+        let lock_sql = portable_conn(
+            tx.as_mut(),
+            r#"
+            UPDATE starting_points
+            SET status = status
+            WHERE id = ? AND CAST(org_id AS TEXT) = ? AND status = 'active'
+            "#,
+        );
+        if sqlx::query(&lock_sql)
+            .bind(id)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected()
+            != 1
+        {
+            tx.rollback().await?;
+            return Ok(None);
+        }
 
         let metadata_sql = portable_conn(
             tx.as_mut(),
@@ -9571,6 +9608,16 @@ mod starting_point_store_tests {
     impl ZfsPublicationFailureLog {
         fn display(&self) -> std::path::Display<'_> {
             self.path.display()
+        }
+
+        fn record(&mut self, message: impl AsRef<str>) {
+            use std::io::Write as _;
+
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&self.path)
+                .expect("open ZFS publication test log");
+            writeln!(file, "{}", message.as_ref()).expect("append ZFS publication test log");
         }
     }
 
@@ -10660,6 +10707,172 @@ mod starting_point_store_tests {
             "log={}",
             log.display()
         );
+    }
+
+    /// Reproduces SQLite's stale WAL snapshot failure, then proves the public
+    /// delete-claim path takes writer authority before its authority reads.
+    #[tokio::test]
+    async fn zfs_closure_delete_claim_acquires_sqlite_writer_before_authority_reads() {
+        let mut log = zfs_publication_log("closure-delete-sqlite-writer-first");
+        let temp = tempfile::tempdir().expect("create file-backed SQLite test directory");
+        let database_url = format!("sqlite:{}", temp.path().join("state.db").display());
+        let db = Database::open(
+            &database_url,
+            &crate::PoolConfig {
+                min_connections: 1,
+                max_connections: 3,
+                ..crate::PoolConfig::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "open file-backed SQLite database: {error}; log={}",
+                log.display()
+            )
+        });
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let (id, closure, intent) =
+            publish_test_zfs_closure(&db, &store, "sqlite-writer-first").await;
+
+        // Recreate the parent implementation's read-then-write ordering using
+        // real independent pool connections. The contender commits after the
+        // deferred transaction has established its WAL snapshot, making that
+        // snapshot impossible to promote to a writer.
+        let mut stale_reader = db.pool().begin().await.unwrap_or_else(|error| {
+            panic!(
+                "begin deferred SQLite reader: {error}; log={}",
+                log.display()
+            )
+        });
+        let observed_status: String =
+            sqlx::query_scalar("SELECT status FROM starting_points WHERE id = ?")
+                .bind(&id)
+                .fetch_one(stale_reader.as_mut())
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "establish deferred WAL snapshot: {error}; log={}",
+                        log.display()
+                    )
+                });
+        assert_eq!(observed_status, "active", "log={}", log.display());
+        let mut contender = db.pool().acquire().await.unwrap_or_else(|error| {
+            panic!(
+                "acquire independent SQLite contender: {error}; log={}",
+                log.display()
+            )
+        });
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *contender)
+            .await
+            .expect("independent writer starts while deferred reader is active");
+        sqlx::query("UPDATE resource_branches SET last_seen = ? WHERE id = ?")
+            .bind("2099-01-01T00:00:00.000Z")
+            .bind(&intent.branch_id)
+            .execute(&mut *contender)
+            .await
+            .expect("independent writer updates durable authority root");
+        sqlx::query("COMMIT")
+            .execute(&mut *contender)
+            .await
+            .expect("independent writer commits after stale snapshot was established");
+        let stale_promotion = sqlx::query("UPDATE starting_points SET updated_at = ? WHERE id = ?")
+            .bind("2099-01-01T00:00:00.000Z")
+            .bind(&id)
+            .execute(stale_reader.as_mut())
+            .await
+            .expect_err("stale deferred WAL snapshot must not promote to a writer");
+        let sqlite_code = stale_promotion
+            .as_database_error()
+            .and_then(|error| error.code())
+            .map(|code| code.into_owned());
+        assert_eq!(
+            sqlite_code.as_deref(),
+            Some("517"),
+            "expected SQLITE_BUSY_SNAPSHOT from stale WAL promotion, got {stale_promotion}; log={}",
+            log.display()
+        );
+        log.record(format!(
+            "deferred reader reproduced stale WAL promotion failure code={}",
+            sqlite_code.as_deref().unwrap_or("missing")
+        ));
+        stale_reader.rollback().await.expect("release stale reader transaction");
+        drop(contender);
+
+        // Observe statement ordering through ordinary SQLite trigger semantics.
+        // The trigger fires only for the active-to-active no-op update; the
+        // later active-to-tombstone claim transition cannot satisfy it. This
+        // keeps the test on the real public operation with no test-only hook.
+        sqlx::query("CREATE TABLE zfs_claim_writer_first_probe (starting_point_id TEXT NOT NULL)")
+            .execute(db.pool())
+            .await
+            .expect("create writer-first ordering probe");
+        sqlx::query(
+            r#"
+            CREATE TRIGGER zfs_claim_writer_first_probe_trigger
+            BEFORE UPDATE OF status ON starting_points
+            WHEN OLD.status = 'active' AND NEW.status = 'active'
+            BEGIN
+                INSERT INTO zfs_claim_writer_first_probe (starting_point_id) VALUES (OLD.id);
+            END
+            "#,
+        )
+        .execute(db.pool())
+        .await
+        .expect("install writer-first ordering probe");
+
+        let claim = store
+            .claim_zfs_closure_for_delete(&id, &closure)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "production delete claim after contention probe: {error}; log={}",
+                    log.display()
+                )
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "delete claim was unexpectedly fenced; log={}",
+                    log.display()
+                )
+            });
+        assert_eq!(claim.intent_id, intent.id, "log={}", log.display());
+        let writer_first_hits: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM zfs_claim_writer_first_probe WHERE starting_point_id = ?",
+        )
+        .bind(&id)
+        .fetch_one(db.pool())
+        .await
+        .expect("read writer-first ordering probe");
+        assert_eq!(
+            writer_first_hits,
+            1,
+            "the public claim must lock active metadata before authority reads; log={}",
+            log.display()
+        );
+        assert_eq!(
+            zfs_intent_state(&db, &intent.id).await.5,
+            "terminating",
+            "writer-first claim must preserve the atomic intent transition; log={}",
+            log.display()
+        );
+        store
+            .finalize_zfs_closure_delete(&id, &claim, true)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "finalize writer-first claim: {error}; log={}",
+                    log.display()
+                )
+            });
+        assert!(
+            store.get_including_tombstoned(&id).await.unwrap().is_none(),
+            "writer-first claim must remain fully finalizable; log={}",
+            log.display()
+        );
+        log.record("production claim and finalization completed after contention probe");
     }
 
     #[tokio::test]
