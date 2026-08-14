@@ -1,19 +1,117 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Stub implementation for ZFS provider when the zfs feature is not enabled.
+//! Stub implementation for ZFS provider when the zfs feature is not enabled,
+//! or when the host is not POSIX.
+//!
+//! ZFS allocation and teardown go through `ah-fs-snapshots-daemon`'s privileged
+//! client, which only compiles on unix, so the real [`crate::zfs`] provider is
+//! `#[cfg(all(feature = "zfs", unix))]`. The `ah-cli` call sites are NOT
+//! cfg-gated — a `zfs:` cleanup token or a `--fs-snapshots=zfs` request is a
+//! runtime input on every platform — so this stub must expose the same surface
+//! and fail closed at runtime instead of failing to build.
 
 use crate::*;
+use ah_local_db::{ResourceIntent, ResourceIntentStore};
 use std::path::PathBuf;
 
 /// Stub ZFS provider that returns an error when used without the zfs feature.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ZfsProvider;
+
+/// Stub allocation plan.
+///
+/// Uninhabited on purpose: the only constructors are
+/// [`ZfsProvider::plan_writable_workspace`] and
+/// [`ZfsProvider::plan_branch_from_snapshot`], which always fail here, so no
+/// value of this type can exist and every method on it is statically
+/// unreachable.
+pub enum ZfsWorkspaceAllocationPlan {}
+
+impl ZfsWorkspaceAllocationPlan {
+    /// The durable resource kind this plan would allocate.
+    pub fn resource_kind(&self) -> &'static str {
+        match *self {}
+    }
+
+    /// Exact child-before-parent resource list used for renewal/confirmation.
+    pub fn targets(&self) -> Vec<String> {
+        match *self {}
+    }
+}
+
+fn unavailable() -> Error {
+    Error::provider(
+        "ZFS support is not available on this platform - the privileged snapshot daemon is POSIX-only",
+    )
+}
 
 impl ZfsProvider {
     /// Create a new ZFS provider stub.
     pub fn new() -> Self {
         Self
+    }
+
+    /// Plan an ordinary private snapshot/clone workspace without allocating it.
+    pub fn plan_writable_workspace(
+        &self,
+        _repo: &Path,
+        _branch_id: &str,
+        _token: &str,
+        _owner: &str,
+    ) -> Result<ZfsWorkspaceAllocationPlan> {
+        Err(unavailable())
+    }
+
+    /// Plan a writable clone of a retained starting-point snapshot.
+    pub fn plan_branch_from_snapshot(
+        &self,
+        _snap: &SnapshotRef,
+        _branch_id: &str,
+        _token: &str,
+        _owner: &str,
+    ) -> Result<ZfsWorkspaceAllocationPlan> {
+        Err(unavailable())
+    }
+
+    /// Commit the durable intent and execute a previously planned allocation.
+    pub async fn allocate_plan_after_intent_with_kind(
+        &self,
+        _store: &ResourceIntentStore,
+        _plan: &ZfsWorkspaceAllocationPlan,
+        _mode: WorkingCopyMode,
+        _resource_kind: &str,
+    ) -> anyhow::Result<(PreparedWorkspace, ResourceIntent)> {
+        Err(unavailable().into())
+    }
+
+    /// Destroy the exact closure a durable intent authorizes.
+    pub async fn cleanup_workspace_after_intent(
+        &self,
+        _store: &ResourceIntentStore,
+        _cleanup_token: &str,
+    ) -> anyhow::Result<ResourceIntent> {
+        Err(unavailable().into())
+    }
+
+    /// Destroy an exact ephemeral workspace closure under stable identity.
+    pub fn cleanup_workspace_exact(
+        &self,
+        _token: &str,
+        _branch_id: &str,
+        _lease_id: &str,
+    ) -> Result<()> {
+        Err(unavailable())
+    }
+
+    /// Authoritatively confirm an exact workspace closure is absent.
+    pub fn confirm_workspace_absent_exact(
+        &self,
+        _token: &str,
+        _branch_id: &str,
+        _lease_id: &str,
+    ) -> Result<bool> {
+        Err(unavailable())
     }
 }
 

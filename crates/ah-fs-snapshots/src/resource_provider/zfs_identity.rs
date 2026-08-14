@@ -30,7 +30,10 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
 use ah_fs_snapshots_daemon::client::DaemonClient;
+#[cfg(not(unix))]
+use non_posix_daemon_stub::DaemonClient;
 use ah_fs_snapshots_daemon::types::{
     ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, ZFS_LIFECYCLE_PROPERTY, ZFS_LIFECYCLE_RETAINED_SNAPSHOT,
     ZfsExactResourcePolicy, ZfsResourceIdentity,
@@ -42,6 +45,63 @@ use super::{
     ReestablishTarget, ResourceHandle, ResourcePlan, ResourceProvider, ResourceProviderKind,
     SystemCommandRunner, validate_embeddable_branch_id,
 };
+
+/// Stand-in for the privileged snapshot daemon's client on non-POSIX hosts.
+///
+/// ZFS is a POSIX-only substrate, so `ah-fs-snapshots-daemon` compiles its
+/// privileged client behind `#[cfg(unix)] pub mod client`. This module, however,
+/// is NOT unix-only: its naming and marker helpers (`ZFS_BRANCH_MARKER`,
+/// `plan_snapshot_name`, …) are consumed by `ah-cli` on every platform, so the
+/// module must still compile on Windows. Mirroring the crate's existing
+/// `zfs_stub` pattern, the privileged seam therefore fails closed here instead of
+/// breaking the build. Every method is unreachable in practice — reaching one
+/// requires a live ZFS pool, which cannot exist on a host without the daemon.
+#[cfg(not(unix))]
+mod non_posix_daemon_stub {
+    use ah_fs_snapshots_daemon::types::{ZfsExactResourcePolicy, ZfsResourceIdentity};
+
+    #[derive(Debug)]
+    pub(super) struct DaemonClient;
+
+    #[derive(Debug)]
+    pub(super) struct DaemonError;
+
+    impl std::fmt::Display for DaemonError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("the privileged ZFS snapshot daemon is POSIX-only")
+        }
+    }
+
+    impl DaemonClient {
+        pub(super) fn new() -> Self {
+            Self
+        }
+
+        pub(super) fn unmount_zfs_exact(
+            &self,
+            _target: &str,
+            _policy: ZfsExactResourcePolicy,
+        ) -> Result<(), DaemonError> {
+            Err(DaemonError)
+        }
+
+        pub(super) fn delete_zfs_exact(
+            &self,
+            _target: &str,
+            _policy: ZfsExactResourcePolicy,
+        ) -> Result<(), DaemonError> {
+            Err(DaemonError)
+        }
+
+        pub(super) fn renew_zfs_lease(
+            &self,
+            _targets: Vec<String>,
+            _identity: ZfsResourceIdentity,
+        ) -> Result<(), DaemonError> {
+            Err(DaemonError)
+        }
+    }
+}
 
 /// Marker for a temporary (per-session) AH clone dataset.
 pub const ZFS_CLONE_MARKER: &str = "-ah_clone_";

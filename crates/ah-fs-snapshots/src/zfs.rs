@@ -23,6 +23,12 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use crate::run_zfs_cleanup_state_machine;
+// The cleanup-token derivation/parsing pair lives in a substrate-free module so
+// it also exists on non-POSIX hosts, where the privileged daemon (and therefore
+// this provider) cannot be built. Re-exported here so `crate::zfs::…` paths and
+// this module's own callers are unchanged.
+pub use crate::zfs_tokens::{zfs_cleanup_targets, zfs_workspace_cleanup_token_from_intent};
+
 /// ZFS snapshot provider implementation.
 #[derive(Clone)]
 pub struct ZfsProvider {
@@ -172,40 +178,6 @@ impl ZfsWorkspaceAllocationPlan {
             None => format!("zfs:branch:{}", self.clone),
         }
     }
-}
-
-/// Reconstruct the exact ephemeral workspace closure authorized by a durable
-/// resource intent. The transport token is derived from the immutable R1 plan,
-/// so a truncated or substituted cleanup token cannot omit an origin snapshot.
-pub fn zfs_workspace_cleanup_token_from_intent(intent: &ResourceIntent) -> anyhow::Result<String> {
-    if intent.resource_kind.ends_with("workspace-clone") || intent.resource_kind == "clone" {
-        return Ok(format!("zfs:branch:{}", intent.planned_name));
-    }
-    if intent.resource_kind.ends_with("workspace-closure") || intent.resource_kind == "closure" {
-        let suffix = format!(
-            "{}{}",
-            crate::resource_provider::zfs_identity::ZFS_BRANCH_MARKER,
-            intent.branch_id
-        );
-        let dataset = intent.planned_name.strip_suffix(&suffix).ok_or_else(|| {
-            anyhow::anyhow!(
-                "ZFS closure intent {} has a planned clone outside its durable branch identity",
-                intent.id
-            )
-        })?;
-        let snapshot =
-            crate::resource_provider::zfs_identity::plan_snapshot_name(dataset, &intent.branch_id);
-        return Ok(format!(
-            "zfs:cow-v2:{}:{snapshot}{}",
-            snapshot.len(),
-            intent.planned_name
-        ));
-    }
-    anyhow::bail!(
-        "ZFS intent {} has unsupported resource kind {:?}",
-        intent.id,
-        intent.resource_kind
-    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1872,51 +1844,6 @@ fn zfs_cow_cleanup_plan(snapshot: &str, clone: &str) -> Result<Vec<ZfsCleanupAct
 
 fn zfs_branch_cleanup_plan(clone: &str) -> Result<Vec<ZfsCleanupAction>> {
     zfs_partial_cleanup_plan(None, Some(clone))
-}
-
-/// Parse an ephemeral cleanup token into exact child-before-parent targets.
-pub fn zfs_cleanup_targets(token: &str) -> Result<Vec<String>> {
-    if let Some(rest) = token.strip_prefix("zfs:cow-v2:") {
-        let (snapshot_len, targets) = rest.split_once(':').ok_or_else(|| {
-            ah_fs_snapshots_traits::Error::provider("invalid ZFS CoW v2 cleanup token")
-        })?;
-        let snapshot_len = snapshot_len.parse::<usize>().map_err(|_| {
-            ah_fs_snapshots_traits::Error::provider("invalid ZFS CoW v2 snapshot length")
-        })?;
-        let snapshot = targets.get(..snapshot_len).ok_or_else(|| {
-            ah_fs_snapshots_traits::Error::provider("invalid ZFS CoW v2 snapshot boundary")
-        })?;
-        let clone = targets.get(snapshot_len..).ok_or_else(|| {
-            ah_fs_snapshots_traits::Error::provider("invalid ZFS CoW v2 clone boundary")
-        })?;
-        if snapshot.is_empty() || clone.is_empty() {
-            return Err(ah_fs_snapshots_traits::Error::provider(
-                "invalid empty ZFS CoW v2 cleanup target",
-            ));
-        }
-        Ok(vec![clone.to_string(), snapshot.to_string()])
-    } else if let Some(rest) = token.strip_prefix("zfs:cow:") {
-        let (snapshot, clone) = rest.split_once(':').ok_or_else(|| {
-            ah_fs_snapshots_traits::Error::provider("invalid ZFS CoW cleanup token")
-        })?;
-        if snapshot.is_empty() || clone.is_empty() {
-            return Err(ah_fs_snapshots_traits::Error::provider(
-                "invalid empty ZFS CoW cleanup target",
-            ));
-        }
-        Ok(vec![clone.to_string(), snapshot.to_string()])
-    } else if let Some(clone) = token.strip_prefix("zfs:branch:") {
-        if clone.is_empty() {
-            return Err(ah_fs_snapshots_traits::Error::provider(
-                "invalid empty ZFS branch cleanup target",
-            ));
-        }
-        Ok(vec![clone.to_string()])
-    } else {
-        Err(ah_fs_snapshots_traits::Error::provider(
-            "cleanup token does not identify an ephemeral ZFS workspace",
-        ))
-    }
 }
 
 fn zfs_snapshot_cleanup_plan(snapshot: &str) -> Result<Vec<ZfsCleanupAction>> {

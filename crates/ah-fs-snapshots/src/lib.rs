@@ -67,6 +67,10 @@ pub mod winfsp_mount_lease;
 mod zfs;
 #[cfg(all(feature = "zfs", not(unix)))]
 mod zfs_stub;
+/// Cleanup-token derivation/parsing, deliberately outside the unix gate — see
+/// the module docs.
+#[cfg(feature = "zfs")]
+mod zfs_tokens;
 
 #[cfg(all(feature = "btrfs", unix))]
 mod btrfs;
@@ -80,10 +84,12 @@ pub use agentfs::{AgentFsMode, AgentFsProvider};
 #[cfg(all(feature = "zfs", unix))]
 pub use zfs::{
     ZfsProvider, ZfsRetainedSnapshotPlan, ZfsStartingPointPlan, ZfsWorkspaceAllocationPlan,
-    allocate_zfs_after_intent, zfs_cleanup_targets, zfs_workspace_cleanup_token_from_intent,
+    allocate_zfs_after_intent,
 };
 #[cfg(all(feature = "zfs", not(unix)))]
-pub use zfs_stub::ZfsProvider;
+pub use zfs_stub::{ZfsProvider, ZfsWorkspaceAllocationPlan};
+#[cfg(feature = "zfs")]
+pub use zfs_tokens::{zfs_cleanup_targets, zfs_workspace_cleanup_token_from_intent};
 
 #[cfg(all(feature = "btrfs", unix))]
 pub use btrfs::BtrfsProvider;
