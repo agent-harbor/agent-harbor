@@ -383,13 +383,20 @@ pub fn shared_input_banner_label(
 /// click (Session-Viewer-UI-Extensions M5). New-window placements open a window;
 /// pane/split placements split the current pane. Best-effort — failures (e.g. no
 /// mux server) are logged, not fatal.
+fn external_editor_command_line(command: &[String]) -> String {
+    shell_words::join(command.iter().map(String::as_str))
+}
+
 fn dispatch_external_editor_open(open: &crate::switchable::ExternalOpen) {
     use ah_mux_core::{CommandOptions, Multiplexer, SplitDirection, WindowOptions};
 
     if open.command.is_empty() {
         return;
     }
-    let command_line = open.command.join(" ");
+    // Multiplexer adapters receive a shell command line. Preserve argv
+    // boundaries so repository-controlled file names cannot introduce shell
+    // syntax when substituted into the editor command.
+    let command_line = external_editor_command_line(&open.command);
     let cwd = open.cwd.as_deref();
     let mux = match ah_mux::multiplexer_by_name(&open.backend) {
         Ok(m) => m,
@@ -924,12 +931,20 @@ fn run_agent_activity_loop_sync(
     // close any whose child has exited. The pump is a cheap no-op when no editor
     // pane is open (the read-only follower / no-hosted-view cases are untouched,
     // preserving snapshot parity), so it is safe to run unconditionally.
-    let (tx_pty_tick, rx_pty_tick) = chan::unbounded::<()>();
+    // One pending wakeup is sufficient: PTY reads drain until WouldBlock. A
+    // bounded channel prevents an unresponsive UI loop accumulating ticks.
+    let (tx_pty_tick, rx_pty_tick) = chan::bounded::<()>(1);
     {
         let tx_pty_tick = tx_pty_tick.clone();
         thread::spawn(move || {
-            while tx_pty_tick.send(()).is_ok() {
+            loop {
                 thread::sleep(Duration::from_millis(16));
+                if matches!(
+                    tx_pty_tick.try_send(()),
+                    Err(chan::TrySendError::Disconnected(_))
+                ) {
+                    break;
+                }
             }
         });
     }
@@ -1305,9 +1320,9 @@ fn run_agent_activity_loop_sync(
             }
 
             recv(rx_pty_tick) -> _ => {
-                // M5 live-PTY pump: drain any hosted click-to-open editor pane and
-                // close it (returning focus to the session view) when its child
-                // exits. No-op when no editor pane is open.
+                // M5 live-PTY pump: drain any hosted click-to-open editor pane,
+                // present its final terminal frame, then close it on a later tick
+                // when its child exits. No-op when no editor pane is open.
                 if session.pump_and_reap_editors() {
                     needs_redraw = true;
                 }
@@ -1596,6 +1611,56 @@ mod tests {
             None,
             Theme::default(),
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_editor_command_line_preserves_literal_argv() {
+        use std::io::Write as _;
+
+        let log_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-tui/external-editor-command");
+        std::fs::create_dir_all(&log_dir).expect("create external editor test log directory");
+        let log = log_dir.join(format!("literal-argv-{}.log", uuid::Uuid::new_v4()));
+        let workspace = tempfile::tempdir().expect("create external editor shell workspace");
+        let malicious = "$(touch${IFS}AH-EXTERNAL-EDITOR-INJECTION)";
+        let command = vec!["printf".to_owned(), "%s".to_owned(), malicious.to_owned()];
+        let command_line = external_editor_command_line(&command);
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&command_line)
+            .current_dir(workspace.path())
+            .output()
+            .expect("execute quoted external editor command");
+        let marker = workspace.path().join("AH-EXTERNAL-EDITOR-INJECTION");
+        let mut log_file = std::fs::File::create(&log).expect("create external editor test log");
+        writeln!(
+            log_file,
+            "command={command_line:?}\nstatus={}\nstdout={:?}\nstderr={:?}\nmarker_exists={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+            marker.exists(),
+        )
+        .expect("write external editor test log");
+        let size = log_file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+
+        assert!(
+            output.status.success(),
+            "quoted external editor command failed; log={} ({size} bytes)",
+            log.display()
+        );
+        assert_eq!(
+            output.stdout,
+            malicious.as_bytes(),
+            "external editor argv was reinterpreted; log={} ({size} bytes)",
+            log.display()
+        );
+        assert!(
+            !marker.exists(),
+            "external editor argument executed as shell syntax; log={} ({size} bytes)",
+            log.display()
+        );
     }
 
     /// M4 auto-raise: a request registered on the `PendingRegistry` is detected

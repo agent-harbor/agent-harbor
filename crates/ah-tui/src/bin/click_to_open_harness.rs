@@ -82,7 +82,10 @@ async fn main() -> anyhow::Result<()> {
     let settings = ah_tui::settings::Settings {
         click_to_open: Some(true),
         file_open_split_mode: Some(SplitMode::None),
-        editor_open_command: Some("cat {file} ; cat".to_string()),
+        // `open-command` is parsed as argv and never interpreted implicitly by a
+        // shell. Invoke one explicitly so the fixture prints the file and remains
+        // alive for the real-PTY click assertion.
+        editor_open_command: Some("sh -c 'cat \"$1\"; cat' sh {file}".to_string()),
         ..ah_tui::settings::Settings::default()
     };
 

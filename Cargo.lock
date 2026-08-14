@@ -2431,7 +2431,6 @@ version = "0.4.0"
 dependencies = [
  "ah-mux-core",
  "ah-proc-contain",
- "ah-recorder",
  "crossterm 0.28.1",
  "insta",
  "libc",
@@ -3402,6 +3401,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "shell-words",
  "similar",
  "ssz_rs",
  "strsim",
