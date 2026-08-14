@@ -4962,12 +4962,13 @@ test-vault-pki: identity-services-start
 # Invoke the TypeScript compiler directly via Node against the
 # workspace's `tsconfig.json` (cwd = the workspace dir) — no
 # PATH dependency, no yarn shell wrapper.
+#
+# Build order matters: each package resolves its imports through the
+# `types`/`main` entries of the ones before it, which point into their `dist/`.
+# Building `ah-lib` before `sdk`/`milestones-file` fails on a clean checkout
+# with "Cannot find module '@agent-harbor/sdk'".
 build-loop-driver:
     if [ ! -e node_modules/@agent-harbor/milestones-file ] || [ ! -e node_modules/@agent-harbor/rest-client ] || [ ! -e node_modules/@agent-harbor/sse-client ] || [ ! -e node_modules/@agent-harbor/sdk ] || [ ! -e node_modules/@agent-harbor/workflow-sdk ]; then yarn install --immutable; fi
-    # Dependency order matters: each package resolves its imports through the
-    # `types`/`main` entries of the ones below it, which point into their
-    # `dist/`. Building `ah-lib` before `sdk`/`milestones-file` fails on a clean
-    # checkout with "Cannot find module '@agent-harbor/sdk'".
     cd js-libs/rest-client && node ../../node_modules/typescript/bin/tsc
     cd js-libs/sse-client && node ../../node_modules/typescript/bin/tsc
     cd js-libs/milestones-file && node ../../node_modules/typescript/bin/tsc
