@@ -25,7 +25,6 @@
  * recorded as a durable `manager_note` milestone entry.
  */
 
-import { spawn } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { sdk } from '@agent-harbor/sdk';
@@ -37,6 +36,9 @@ import {
   type RefinementDomain,
 } from '@agent-harbor/workflow-sdk';
 import { renderWorkflowTemplate, runSession, runSessionsConcurrently } from './utils.js';
+import { runAh } from './ask.js';
+
+export { runAh };
 
 /** Consolidation cadence: a consolidation pass every N rounds, and before any
  *  convergence claim (`Spec-Writing.md` §"Consolidation is not optional"). */
@@ -67,29 +69,6 @@ export function parseReviewers(specs: string[]): Reviewer[] {
   return reviewers.filter(
     (reviewer, index) => reviewers.findIndex(other => other.key === reviewer.key) === index,
   );
-}
-
-/** The `ah` executable a loop shells out to for its mechanical tool calls. */
-function ahBinary(): string {
-  return process.env.AH_BIN ?? 'ah';
-}
-
-/** Run an `ah` sub-tool, resolving with its stdout or rejecting on failure. */
-export function runAh(args: string[]): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(ahBinary(), args, { stdio: ['ignore', 'pipe', 'inherit'] });
-    let stdout = '';
-    child.stdout.on('data', chunk => {
-      stdout += String(chunk);
-    });
-    child.on('error', err =>
-      reject(new Error(`failed to run \`${ahBinary()} ${args.join(' ')}\`: ${err.message}`)),
-    );
-    child.on('close', code => {
-      if (code === 0) resolve(stdout);
-      else reject(new Error(`\`${ahBinary()} ${args.join(' ')}\` exited ${code}`));
-    });
-  });
 }
 
 /**

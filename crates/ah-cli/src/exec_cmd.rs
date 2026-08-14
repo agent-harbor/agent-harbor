@@ -64,6 +64,8 @@ struct ExecContext {
     /// loop script resolves prompt templates through the same overlay → base
     /// order the Rust `AhLib` loader uses.
     ah_lib_overlay: Option<PathBuf>,
+    /// This very `ah` executable, passed as `AH_BIN`.
+    ah_bin: Option<PathBuf>,
 }
 
 impl ExecContext {
@@ -114,6 +116,13 @@ impl ExecContext {
         }
         if let Some(overlay) = &self.ah_lib_overlay {
             cmd.env("AH_LIB_OVERLAY_DIR", overlay);
+        }
+        // Loops drive the mechanical steps through `ah` sub-tools. Point them
+        // at THIS binary rather than whatever `ah` is on PATH: a loop launched
+        // by a freshly-built `ah` must not silently shell out to an older
+        // installed one.
+        if let Some(bin) = &self.ah_bin {
+            cmd.env("AH_BIN", bin);
         }
         cmd.arg(script).args(args);
         cmd
@@ -348,6 +357,7 @@ impl ExecArgs {
             script_roots,
             ah_lib_root,
             ah_lib_overlay: ah_lib.overlay_path().map(Path::to_path_buf),
+            ah_bin: std::env::current_exe().ok(),
         };
 
         let mut child = ctx.spawn_streaming(&script_path, &self.args)?;

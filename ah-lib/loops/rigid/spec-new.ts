@@ -2,20 +2,27 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: Apache-2.0
  *
- * The rigid spec-generation loop.
+ * `ah spec new` — the specification generation pipeline.
  *
  * Generation is a rigid pipeline (`Spec-Writing.md` §"Execution model"):
- * resolve the document set, generate it from the canonical
- * `ah-lib/workflows/spec-generation.md` template, and write it. `--quick`
- * stops there. `--deep` hands off to `ah spec refine --until-converged`, which
- * is the whole difference between the two modes.
+ * resolve the document set, generate each document from its template by
+ * fanning out across providers and taking the best answer, and write it.
+ *
+ * `--quick` stops there — it "skips refinement entirely". `--deep` chains
+ * straight into `ah spec refine --until-converged`; that handoff, not the
+ * document count, is the real difference between the two modes.
+ *
+ * The provider fan-out is `ah ask`; everything else — which documents, from
+ * which template, written where — is here in ah-lib where it can be changed.
  */
 
+import * as fs from 'fs';
 import * as path from 'path';
-import { quoteArg } from '@agent-harbor/workflow-sdk';
+import { deriveProjectName, quoteArg } from '@agent-harbor/workflow-sdk';
 import {
   emitDryRunPrompt,
   flagBool,
+  flagList,
   flagOptional,
   flagString,
   goalOf,
@@ -23,20 +30,62 @@ import {
   readContextDir,
   renderWorkflowTemplate,
   runLoop,
-  runSession,
 } from '../utils.js';
+import { askOne, askOptionsFromFlags, type AskOptions } from '../ask.js';
+import {
+  AUTHORITATIVE_REQUIREMENTS_FILE,
+  emitAuthoritativeRequirements,
+} from '../authoritative.js';
 
-/** Derive a project directory name from a free-form description. */
-function deriveProjectName(description: string): string {
-  const slug = description
-    .toLowerCase()
-    .split(/\s+/)
-    .slice(0, 5)
-    .join('-')
-    .replace(/[^a-z0-9-]/g, '')
-    .replace(/-+/g, '-')
-    .replace(/^-+|-+$/g, '');
-  return slug.length > 0 ? slug : 'project';
+/**
+ * The deep-mode document set: the file each document is written to, and the
+ * ah-lib template it is generated from.
+ */
+const DEEP_DOCUMENTS: Array<{ file: string; template: string; description: string }> = [
+  { file: 'PRD.md', template: 'spec-prd.md', description: 'Product Requirements Document' },
+  {
+    file: 'Architecture.md',
+    template: 'spec-architecture.md',
+    description: 'System architecture and design decisions',
+  },
+  { file: 'API.md', template: 'spec-api.md', description: 'API contracts and endpoints' },
+];
+
+/** Render the suite's index from the documents that were actually written. */
+function generateSpecIndex(
+  description: string,
+  documents: Array<{ file: string; description: string }>,
+): string {
+  return [
+    '# Spec Index',
+    '',
+    `Auto-generated specification suite for: ${description}`,
+    '',
+    '## Documents',
+    '',
+    '| Document | Description |',
+    '|----------|-------------|',
+    ...documents.map(doc => `| [${doc.file}](${doc.file}) | ${doc.description} |`),
+    '',
+  ].join('\n');
+}
+
+/** Generate one document and write it, returning its content. */
+async function generateDocument(
+  file: string,
+  prompt: string,
+  projectDir: string,
+  ask: AskOptions,
+): Promise<string> {
+  console.log(`\nGenerating ${file}...`);
+  const result = await askOne(prompt, file, ask);
+  console.log(`  Got response from ${result.provider}${result.model ? ` (${result.model})` : ''}`);
+
+  const target = path.join(projectDir, file);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, result.content, 'utf8');
+  console.log(`  Created: ${target}`);
+  return result.content;
 }
 
 async function executeLoop(): Promise<void> {
@@ -45,60 +94,88 @@ async function executeLoop(): Promise<void> {
   const description = goalOf(args);
   if (!description) {
     throw new Error(
-      'No project description given.\n\nUsage:\n  ah exec spec new "Build a task app"\n  ' +
-        'ah exec spec new --deep --project-name my-app "A task management application"',
+      'No project description provided.\n\nUsage:\n' +
+        '  ah spec "Build me a clone of product P with features X, Y, Z"\n' +
+        '  ah spec --deep --project-name my-app "A task management application"',
     );
   }
 
   const projectName = flagString(args, 'project-name', deriveProjectName(description));
   const outputDir = flagString(args, 'output-dir', 'specs');
   const projectDir = path.resolve(outputDir, projectName);
-  const featureContext = readContextDir(flagOptional(args, 'from-features'), {
-    extensions: ['.org'],
-  });
+  const featuresDir = flagOptional(args, 'from-features');
+  const featureContext = readContextDir(featuresDir, { extensions: ['.org', '.md'] });
   const deep = flagBool(args, 'deep');
 
-  const prompt = [
-    renderWorkflowTemplate('spec-generation.md', {
+  const ask = askOptionsFromFlags(
+    (name, fallback) => flagString(args, name, fallback),
+    name => flagOptional(args, name),
+    name => flagBool(args, name),
+    name => flagList(args, name),
+  );
+
+  const documents = deep
+    ? DEEP_DOCUMENTS
+    : [
+        {
+          file: 'Spec.md',
+          template: 'spec-generation.md',
+          description: 'Combined specification',
+        },
+      ];
+
+  const promptFor = (template: string) =>
+    renderWorkflowTemplate(template, {
       PROJECT_DESCRIPTION: description,
       FEATURE_CONTEXT: featureContext || '(no feature catalog supplied)',
-    }),
-    renderWorkflowTemplate('fragments/write-output.md', {
-      OUTPUT_DESCRIPTION: 'the document suite',
-      OUTPUT_PATH: `${projectDir}/`,
-    }),
-  ].join('\n\n');
+    });
 
   if (flagBool(args, 'dry-run')) {
     console.log('Outer loop mode: rigid');
     console.log(`Mode: ${deep ? 'deep' : 'quick'}`);
     console.log(`Project: ${projectName}`);
     console.log(`Output: ${projectDir}`);
-    emitDryRunPrompt(prompt);
+    console.log(`Documents: ${documents.map(d => d.file).join(', ')}`);
+    emitDryRunPrompt(promptFor(documents[0].template));
     return;
   }
 
-  console.log(`Generating the ${deep ? 'deep' : 'quick'} spec suite for ${projectName}`);
-  await runSession('generate the specification suite', {
-    role: 'planning',
-    prompt,
-    metadata: {
-      projectName,
-      phase: 'generate',
-      mode: deep ? 'deep' : 'quick',
-      outputDir: projectDir,
-      loopMode: 'rigid',
-    },
-  });
+  console.log(`Generating ${deep ? 'deep' : 'quick'} spec for: ${description}`);
+  fs.mkdirSync(projectDir, { recursive: true });
+
+  // The Tier-1 authoritative-requirements document is part of every mode's
+  // core suite, and is emitted BEFORE generation so the developer's binding
+  // intent exists even if a later document fails.
+  emitAuthoritativeRequirements(projectDir, description, featuresDir);
+
+  const written: Array<{ file: string; description: string }> = [];
+  for (const doc of documents) {
+    await generateDocument(doc.file, promptFor(doc.template), projectDir, ask);
+    written.push({ file: doc.file, description: doc.description });
+  }
+
+  if (deep) {
+    const indexPath = path.join(projectDir, 'Spec-Index.md');
+    fs.writeFileSync(indexPath, generateSpecIndex(description, written), 'utf8');
+    console.log(`  Created: ${indexPath}`);
+  }
+
+  // A generation failure must not leave the suite without its binding half.
+  const authoritativePath = path.join(projectDir, AUTHORITATIVE_REQUIREMENTS_FILE);
+  if (!fs.existsSync(authoritativePath)) {
+    emitAuthoritativeRequirements(projectDir, description, featuresDir);
+  }
 
   if (!deep) {
-    console.log(`Quick suite written to ${projectDir}. Generation stops here by design.`);
+    console.log(`\nSpec generation complete. Output: ${projectDir}`);
     return;
   }
 
-  // `--deep` is generation THEN refinement to the convergence gate; the
-  // workflow engine runs the refinement loop as the next rigid step.
+  console.log(
+    `\nSpec generation complete. ${written.length + 1} documents written to ${projectDir}`,
+  );
   console.log('Handing off to the refinement campaign (--deep runs to the convergence gate)...');
+
   const handoff = [
     'ah-lib/dist/loops/agentic/spec-refine.js',
     `--project-name=${projectName}`,
@@ -108,4 +185,4 @@ async function executeLoop(): Promise<void> {
   console.log(`@run-script ${handoff.join(' ')}`);
 }
 
-runLoop('rigid spec-new loop', executeLoop);
+runLoop('spec-new', executeLoop);
