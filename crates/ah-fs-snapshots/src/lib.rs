@@ -87,7 +87,7 @@ pub use zfs::{
     allocate_zfs_after_intent,
 };
 #[cfg(all(feature = "zfs", not(unix)))]
-pub use zfs_stub::{ZfsProvider, ZfsWorkspaceAllocationPlan};
+pub use zfs_stub::{ZfsProvider, ZfsWorkspaceAllocationPlan, allocate_zfs_after_intent};
 #[cfg(feature = "zfs")]
 pub use zfs_tokens::{zfs_cleanup_targets, zfs_workspace_cleanup_token_from_intent};
 

@@ -79,6 +79,10 @@ fn is_shell_environment_name(name: &str) -> bool {
         && chars.all(|character| character == '_' || character.is_ascii_alphanumeric())
 }
 
+/// A recorder command split into its leading `NAME=value` assignments and the
+/// argv that follows: `(environment, argv)`.
+pub type SplitRecorderCommand = (Vec<(String, String)>, Vec<String>);
+
 /// Split a POSIX recorder command string into the leading `NAME=value`
 /// assignments and the argv that follows them.
 ///
@@ -87,7 +91,7 @@ fn is_shell_environment_name(name: &str) -> bool {
 /// argv is what the recorder must ultimately spawn. Deriving both from one
 /// tokenization keeps the two halves from ever disagreeing about where the
 /// environment prefix stops and the executable begins.
-pub fn split_recorder_command(command: &str) -> Result<(Vec<(String, String)>, Vec<String>)> {
+pub fn split_recorder_command(command: &str) -> Result<SplitRecorderCommand> {
     let tokens = shell_words::split(command).context("parse recorder agent command")?;
     let mut environment = Vec::new();
     let mut argv = Vec::new();
@@ -1237,11 +1241,8 @@ mod tests {
         let mut cmd = Command::new("ah");
         push_recorded_child_command(&mut cmd, agent_cmd).expect("push child command");
 
-        let args: Vec<String> = cmd
-            .as_std()
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
 
         if cfg!(windows) {
             assert_eq!(

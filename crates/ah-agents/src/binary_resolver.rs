@@ -882,7 +882,10 @@ exec node  "$basedir/../{package}/{entry}" "$@"
         let shim = dir.path().join("tool.cmd");
         std::fs::write(
             &shim,
-            format!("@echo off\r\nsetlocal\r\nmy-runner \"{}\" %*\r\n", js_entry.display()),
+            format!(
+                "@echo off\r\nsetlocal\r\nmy-runner \"{}\" %*\r\n",
+                js_entry.display()
+            ),
         )
         .expect("write shim");
 

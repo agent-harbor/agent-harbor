@@ -35,10 +35,14 @@ use ah_domain_types::starting_point::{
 };
 use ah_fs_snapshots_traits::{FsSnapshotProvider, PreparedWorkspace, SnapshotOptions, SnapshotRef};
 use ah_local_db::{
-    CreateStartingPointArtifactParams, CreateStartingPointParams, Database,
-    PublishZfsStartingPointClosure, ResourceIntent, ResourceIntentStore, StartingPointRecord,
+    CreateStartingPointArtifactParams, CreateStartingPointParams, Database, StartingPointRecord,
     StartingPointStore, TenantContext,
 };
+// Consumed only by the `#[cfg(all(feature = "zfs", unix))]` ZFS starting-point
+// path below, so importing them unconditionally trips `-D unused-imports`
+// wherever that path is not compiled.
+#[cfg(all(feature = "zfs", unix))]
+use ah_local_db::{PublishZfsStartingPointClosure, ResourceIntent, ResourceIntentStore};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use wait_timeout::ChildExt;
@@ -1158,6 +1162,10 @@ fn snapshot_ref_to_starting_point(
     }
 }
 
+// Both call sites are `#[cfg(all(feature = "zfs", unix))]`, so this is dead
+// wherever that path is not compiled. Gate it to match its callers rather
+// than silencing the lint.
+#[cfg(all(feature = "zfs", unix))]
 fn completed_starting_point_from_snapshot(
     id: StartingPointId,
     snap: &SnapshotRef,

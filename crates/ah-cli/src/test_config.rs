@@ -381,7 +381,12 @@ mod tests {
         fs::write(&test_log, format!("{error_text}\n")).expect("write full test log");
 
         assert!(
-            error_text.contains("exit status: 2"),
+            // Rust renders `ExitStatus` as "exit status: 2" on unix and
+            // "exit code: 2" on Windows. Accept both spellings of the SAME
+            // status rather than asserting one platform's wording — the
+            // contract is that the distinct code survives, and
+            // `agentfs-e2e-tests/src/lib.rs` already pins statuses this way.
+            error_text.contains("exit status: 2") || error_text.contains("exit code: 2"),
             "preflight must preserve the distinct checker status; log={}",
             test_log.display()
         );
@@ -405,6 +410,13 @@ mod tests {
             .output()
             .expect("run property command fixture");
 
+        // Capture the status's OWN rendering before `output` is moved: Rust
+        // formats `ExitStatus` as "exit status: 17" on unix but "exit code: 17"
+        // on Windows, so hardcoding either spelling asserts the platform rather
+        // than the contract. Comparing against the same Display the production
+        // code formats is exact on every platform and cannot drift.
+        let status_text = output.status.to_string();
+
         let error = checked_zfs_property("rpool/test", "mounted", output)
             .expect_err("failed mounted inspection must not be treated as mounted");
         let error_text = error.to_string();
@@ -417,7 +429,7 @@ mod tests {
             test_log.display()
         );
         assert!(
-            error_text.contains("exit status: 17") && error_text.contains("permission denied"),
+            error_text.contains(&status_text) && error_text.contains("permission denied"),
             "error must preserve command status and diagnostics; log={}",
             test_log.display()
         );

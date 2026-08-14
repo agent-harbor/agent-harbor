@@ -3883,11 +3883,15 @@ pub type LocalTaskManager = GenericLocalTaskManager;
 
 #[cfg(test)]
 mod tests {
+    // `cleanup_workspace_with_ah` is exercised only by a `#[cfg(unix)]` test
+    // below, so importing it unconditionally trips `-D unused-imports` elsewhere.
+    #[cfg(unix)]
+    use super::cleanup_workspace_with_ah;
     use super::{
-        PtyLineExtractor, PtyStatusClassifier, cleanup_workspace_with_ah,
-        expand_user_shell_template, log_is_claude_code_completion_summary,
-        log_is_claude_code_status_bar, log_is_user_prompt_line, partial_running_is_stale_artifact,
-        resolve_user_shell, zfs_owned_agent_argv,
+        PtyLineExtractor, PtyStatusClassifier, expand_user_shell_template,
+        log_is_claude_code_completion_summary, log_is_claude_code_status_bar,
+        log_is_user_prompt_line, partial_running_is_stale_artifact, resolve_user_shell,
+        zfs_owned_agent_argv,
     };
     use crate::SessionEvent;
     use crate::agent_executor::AgentExecutor;

@@ -174,3 +174,27 @@ impl FsSnapshotProvider for ZfsProvider {
         ))
     }
 }
+
+/// Non-POSIX counterpart of [`crate::zfs::allocate_zfs_after_intent`].
+///
+/// The real implementation drives `ah-fs-snapshots-daemon`'s privileged client,
+/// which only compiles on unix, so there is nothing to allocate against here.
+/// Fail rather than silently succeed: a caller that reaches this has asked for a
+/// production ZFS workspace on a host with no ZFS, and returning `Ok` would hand
+/// it a workspace that does not exist.
+///
+/// This symbol exists because `ah-cli`'s `agent::workspace` calls it whenever the
+/// `zfs` FEATURE is on, without also gating on `unix` — so omitting it made
+/// `cargo test -p ah-cli` fail to compile on Windows with E0425 (the parent
+/// module exports it only under `all(feature = "zfs", unix)`).
+pub async fn allocate_zfs_after_intent<T, F, Fut>(
+    _store: &ah_local_db::ResourceIntentStore,
+    _plan: &ah_local_db::ResourceIntentPlan,
+    _allocate: F,
+) -> anyhow::Result<(T, ah_local_db::ResourceIntent)>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<(T, String)>>,
+{
+    anyhow::bail!("ZFS workspace allocation is not available on this platform")
+}

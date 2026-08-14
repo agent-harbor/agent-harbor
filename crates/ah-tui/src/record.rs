@@ -6198,22 +6198,23 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             }
         })
         .map(|(_, value)| std::ffi::OsString::from(value));
-    let (spawn_command, spawn_args) =
-        match ah_agents::binary_resolver::node_launch_for_command(&args.command, child_path.as_deref())
-        {
-            Some(launch) => {
-                let (program, mut spawn_args) = launch.program_and_prefix_args();
-                info!(
-                    command = %args.command,
-                    program = %program,
-                    js_entry = %launch.js_entry.display(),
-                    "Recorded command is a launcher shim; spawning its node entry directly"
-                );
-                spawn_args.extend(args.args.iter().cloned());
-                (program, spawn_args)
-            }
-            None => (args.command.clone(), args.args.clone()),
-        };
+    let (spawn_command, spawn_args) = match ah_agents::binary_resolver::node_launch_for_command(
+        &args.command,
+        child_path.as_deref(),
+    ) {
+        Some(launch) => {
+            let (program, mut spawn_args) = launch.program_and_prefix_args();
+            info!(
+                command = %args.command,
+                program = %program,
+                js_entry = %launch.js_entry.display(),
+                "Recorded command is a launcher shim; spawning its node entry directly"
+            );
+            spawn_args.extend(args.args.iter().cloned());
+            (program, spawn_args)
+        }
+        None => (args.command.clone(), args.args.clone()),
+    };
 
     // Spawn command in PTY
     let (mut recorder, rx) = PtyRecorder::spawn(&spawn_command, &spawn_args, pty_config.clone())

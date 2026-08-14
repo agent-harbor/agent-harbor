@@ -32,13 +32,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use ah_fs_snapshots_daemon::client::DaemonClient;
-#[cfg(not(unix))]
-use non_posix_daemon_stub::DaemonClient;
 use ah_fs_snapshots_daemon::types::{
     ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, ZFS_LIFECYCLE_PROPERTY, ZFS_LIFECYCLE_RETAINED_SNAPSHOT,
     ZfsExactResourcePolicy, ZfsResourceIdentity,
 };
 use ah_fs_snapshots_traits::{Error, Result};
+#[cfg(not(unix))]
+use non_posix_daemon_stub::DaemonClient;
 
 use super::{
     CommandRunner, DestroyOutcome, DiscoveredResource, OwnerTags, ProviderHealth,
