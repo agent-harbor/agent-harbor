@@ -20,6 +20,7 @@
 //!
 //! - Tilix documentation: https://gnunn1.github.io/tilix-web/manual/
 
+use std::ffi::OsStr;
 use std::process::{Child, Command, Stdio};
 use tracing::{debug, error, info, instrument, warn};
 
@@ -50,8 +51,12 @@ impl TilixMultiplexer {
     /// Create a new Tilix multiplexer instance
     #[instrument]
     pub fn new() -> Result<Self, MuxError> {
+        Self::new_for_program(OsStr::new("tilix"))
+    }
+
+    fn new_for_program(program: &OsStr) -> Result<Self, MuxError> {
         debug!("Creating new Tilix multiplexer");
-        if !Self::is_available() {
+        if !Self::program_is_available(program) {
             error!("Tilix is not available");
             return Err(MuxError::NotAvailable("Tilix"));
         }
@@ -62,14 +67,22 @@ impl TilixMultiplexer {
     /// Check if tilix is available
     #[instrument]
     pub fn is_available() -> bool {
+        Self::program_is_available(OsStr::new("tilix"))
+    }
+
+    fn program_is_available(program: &OsStr) -> bool {
         debug!("Checking Tilix availability");
-        let available = Command::new("tilix")
+        let available = Command::new(program)
             .arg("--version")
             .output()
             .map(|output| output.status.success())
             .unwrap_or(false);
         debug!("Tilix availability: {}", available);
         available
+    }
+
+    fn instance_program_is_available(&self, program: &OsStr) -> bool {
+        Self::program_is_available(program)
     }
 
     /// Get multiplexer identifier
@@ -111,7 +124,7 @@ impl Multiplexer for TilixMultiplexer {
 
     #[instrument]
     fn is_available(&self) -> bool {
-        Self::is_available()
+        self.instance_program_is_available(OsStr::new("tilix"))
     }
 
     fn version(&self) -> Option<String> {
@@ -448,6 +461,25 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    fn availability_test_log(name: &str) -> std::path::PathBuf {
+        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let log_dir = workspace_root.join("target/test-logs/ah-mux");
+        std::fs::create_dir_all(&log_dir)
+            .unwrap_or_else(|error| panic!("failed to create {}: {error}", log_dir.display()));
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock must be after the Unix epoch")
+            .as_nanos();
+        log_dir.join(format!("{name}-{}-{unique}.log", std::process::id()))
+    }
+
+    fn availability_fixture_programs(
+        log: &std::path::Path,
+    ) -> (&'static OsStr, std::path::PathBuf) {
+        let missing = log.with_extension("missing-command");
+        (OsStr::new(env!("CARGO")), missing)
+    }
+
     /// A GUI test-session child may survive after its spawning CLI returns, but
     /// it must never retain nextest's stdin/stdout/stderr pipes. The shell reads
     /// its own descriptors through procfs and writes the evidence through fd 3,
@@ -514,33 +546,79 @@ mod tests {
     /// Test availability detection
     #[test]
     fn test_availability_detection() {
-        let is_available = TilixMultiplexer::is_available();
-        tracing::info!("Tilix availability: {}", is_available);
+        let log = availability_test_log("tilix-availability-detection");
+        let (available_program, missing_program) = availability_fixture_programs(&log);
+        let available = TilixMultiplexer::program_is_available(available_program);
+        let missing = TilixMultiplexer::program_is_available(missing_program.as_os_str());
+        let available_constructor = TilixMultiplexer::new_for_program(available_program);
+        let missing_constructor = TilixMultiplexer::new_for_program(missing_program.as_os_str());
+        let evidence = format!(
+            "available_program={}\navailable={available}\nmissing_program={}\nmissing={missing}\n\
+             available_constructor_ok={}\nmissing_constructor_not_available={}\n",
+            available_program.to_string_lossy(),
+            missing_program.display(),
+            available_constructor.is_ok(),
+            matches!(missing_constructor, Err(MuxError::NotAvailable("Tilix"))),
+        );
+        std::fs::write(&log, evidence)
+            .unwrap_or_else(|error| panic!("failed to write {}: {error}", log.display()));
+        let size = std::fs::metadata(&log).map(|metadata| metadata.len()).unwrap_or(0);
 
-        // Test that availability is consistent
-        assert_eq!(is_available, TilixMultiplexer::is_available());
-
-        // Test that new() respects availability
-        let result = TilixMultiplexer::new();
-        if is_available {
-            assert!(
-                result.is_ok(),
-                "new() should succeed when tilix is available"
-            );
-        } else {
-            assert!(
-                matches!(result, Err(MuxError::NotAvailable("Tilix"))),
-                "new() should fail with NotAvailable when tilix is not available"
-            );
-        }
+        assert!(
+            available,
+            "an executable with a successful --version must be available; log={} ({size} bytes)",
+            log.display()
+        );
+        assert!(
+            !missing,
+            "a command that cannot be spawned must be unavailable; log={} ({size} bytes)",
+            log.display()
+        );
+        assert!(
+            available_constructor.is_ok(),
+            "construction must accept a successful availability probe; log={} ({size} bytes)",
+            log.display()
+        );
+        assert!(
+            matches!(missing_constructor, Err(MuxError::NotAvailable("Tilix"))),
+            "construction must reject a failed availability probe; log={} ({size} bytes)",
+            log.display()
+        );
     }
 
     /// Test that the instance is_available method matches static method
     #[test]
     fn test_instance_availability_consistency() {
-        if let Ok(mux) = TilixMultiplexer::new() {
-            assert_eq!(mux.is_available(), TilixMultiplexer::is_available());
-        }
+        let log = availability_test_log("tilix-instance-availability-consistency");
+        let (available_program, missing_program) = availability_fixture_programs(&log);
+        let mux = TilixMultiplexer;
+        let static_available = TilixMultiplexer::program_is_available(available_program);
+        let instance_available = mux.instance_program_is_available(available_program);
+        let static_missing = TilixMultiplexer::program_is_available(missing_program.as_os_str());
+        let instance_missing = mux.instance_program_is_available(missing_program.as_os_str());
+        let evidence = format!(
+            "available_program={}\nstatic_available={static_available}\n\
+             instance_available={instance_available}\nmissing_program={}\n\
+             static_missing={static_missing}\ninstance_missing={instance_missing}\n",
+            available_program.to_string_lossy(),
+            missing_program.display(),
+        );
+        std::fs::write(&log, evidence)
+            .unwrap_or_else(|error| panic!("failed to write {}: {error}", log.display()));
+        let size = std::fs::metadata(&log).map(|metadata| metadata.len()).unwrap_or(0);
+
+        assert!(
+            static_available && instance_available,
+            "static and instance probes must accept the same successful command; \
+             log={} ({size} bytes)",
+            log.display()
+        );
+        assert!(
+            !static_missing && !instance_missing,
+            "static and instance probes must reject the same missing command; \
+             log={} ({size} bytes)",
+            log.display()
+        );
     }
 
     /// Test command path wrapping functionality
