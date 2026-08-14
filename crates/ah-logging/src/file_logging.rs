@@ -218,7 +218,7 @@ impl ManagedLog {
         let lock_name = suffixed_name(&file_name, "lock");
         let lock_path = directory.display_path(&lock_name);
         let lock_file = directory
-            .open_private_regular(&lock_name, true)
+            .open_private_lock(&lock_name)
             .with_context(|| format!("opening log lock {}", lock_path.display()))?;
         let managed = Self {
             directory,
@@ -554,10 +554,54 @@ impl ManagedDirectory {
         Ok(file)
     }
 
+    /// Opens the sidecar lock file that serializes rotation and appends across
+    /// processes.
+    ///
+    /// On Unix this is exactly the private append-only open used for the log
+    /// files themselves: `flock(2)`/`fcntl(2)` locking places no requirement on
+    /// the descriptor's access mode, so no separate handle shape is needed.
+    #[cfg(unix)]
+    fn open_private_lock(&self, name: &OsStr) -> io::Result<File> {
+        self.open_private_regular(name, true)
+    }
+
+    /// Windows counterpart of [`Self::open_private_lock`], which must request
+    /// read access that the Unix path does not need.
+    ///
+    /// `fs2::FileExt::lock_exclusive` is `LockFileEx` on Windows, and
+    /// `LockFileEx`/`NtLockFile` validate the handle's granted access mask: the
+    /// handle must carry `FILE_READ_DATA` or `FILE_WRITE_DATA`, otherwise the
+    /// call fails with `STATUS_ACCESS_DENIED` (`ERROR_ACCESS_DENIED`, os error
+    /// 5). Rust maps `OpenOptions::append(true)` without `write(true)` to
+    /// `FILE_GENERIC_WRITE & !FILE_WRITE_DATA`, i.e. `FILE_APPEND_DATA` plus
+    /// attribute rights but neither of the two data rights `LockFileEx`
+    /// accepts, so an append-only lock handle can never be locked. Adding
+    /// `read(true)` supplies `FILE_READ_DATA` while leaving the write side
+    /// append-only, so the handle keeps the same "may only append" property the
+    /// Unix descriptor has.
+    ///
+    /// See <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex>
+    /// ("The file handle must have been created with the `GENERIC_READ` or
+    /// `GENERIC_WRITE` access right").
+    #[cfg(not(unix))]
+    fn open_private_lock(&self, name: &OsStr) -> io::Result<File> {
+        let mut options = OpenOptions::new();
+        options.read(true).append(true).create(true);
+        self.open_validated(name, &options)
+    }
+
     #[cfg(not(unix))]
     fn open_private_regular(&self, name: &OsStr, create: bool) -> io::Result<File> {
+        let mut options = OpenOptions::new();
+        options.append(true).create(create);
+        self.open_validated(name, &options)
+    }
+
+    /// Shared open-then-validate tail for the non-Unix handle constructors.
+    #[cfg(not(unix))]
+    fn open_validated(&self, name: &OsStr, options: &OpenOptions) -> io::Result<File> {
         let path = self.display_path(name);
-        let file = OpenOptions::new().append(true).create(create).open(&path)?;
+        let file = options.open(&path)?;
         if !file.metadata()?.file_type().is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
