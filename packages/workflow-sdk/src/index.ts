@@ -9,6 +9,7 @@ export * from './args.js';
 export * from './ledger.js';
 export * from './milestones.js';
 export * from './naming.js';
+export * from './plan.js';
 export * from './template.js';
 
 export interface WorkflowOptions {
