@@ -1,0 +1,203 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Mirrors the Rust unit tests for feature parsing, provenance and org
+ * serialisation.
+ */
+
+import { describe, expect, it } from 'vitest';
+import {
+  authoritativeProposals,
+  developerFeatures,
+  extractJsonArray,
+  featureFilename,
+  featureToOrg,
+  generateFeatureIndex,
+  mergeFeatures,
+  parseFeatureOrigin,
+  parseFeatures,
+  toKebabCase,
+} from '../src/features.js';
+
+const RESPONSE = `Here is the catalog you asked for:
+
+\`\`\`json
+[
+  {
+    "name": "Offline-first sync",
+    "description": "Edits sync when reconnecting.",
+    "priority": "P0",
+    "complexity": "large",
+    "depends_on": ["Local Storage"],
+    "acceptance_criteria": ["Edits queue offline", "Queue drains on reconnect"],
+    "origin": "developer"
+  },
+  {
+    "name": "Audit Log",
+    "description": "Track who changed what.",
+    "priority": "P2",
+    "complexity": "medium",
+    "origin": "agent",
+    "authoritative_proposal": true
+  }
+]
+\`\`\`
+
+Let me know if you want more.`;
+
+describe('toKebabCase', () => {
+  it('lowercases and hyphenates', () => {
+    expect(toKebabCase('Offline-first sync')).toBe('offline-first-sync');
+    expect(toKebabCase('Audit Log')).toBe('audit-log');
+  });
+
+  it('collapses runs of separators and trims trailing ones', () => {
+    expect(toKebabCase('A -- B!!')).toBe('a-b');
+    expect(toKebabCase('Trailing!!!')).toBe('trailing');
+  });
+
+  it('keeps digits', () => {
+    expect(toKebabCase('OAuth2 login')).toBe('oauth2-login');
+  });
+});
+
+describe('extractJsonArray', () => {
+  it('finds the array inside prose and fences', () => {
+    expect(extractJsonArray(RESPONSE)?.startsWith('[')).toBe(true);
+  });
+
+  it('is not confused by a bracket inside a string value', () => {
+    const json = extractJsonArray('[{"name":"a ] bracket"}] trailing');
+    expect(json).toBe('[{"name":"a ] bracket"}]');
+  });
+
+  it('is not confused by an escaped quote', () => {
+    const json = extractJsonArray(String.raw`[{"name":"say \"hi\" ]"}] tail`);
+    expect(json).toBe(String.raw`[{"name":"say \"hi\" ]"}]`);
+  });
+
+  it('handles nested arrays', () => {
+    expect(extractJsonArray('[[1,2],[3]] tail')).toBe('[[1,2],[3]]');
+  });
+
+  it('returns undefined when there is no array', () => {
+    expect(extractJsonArray('no json here')).toBeUndefined();
+    expect(extractJsonArray('[ unterminated')).toBeUndefined();
+  });
+});
+
+describe('parseFeatures', () => {
+  it('parses every field, with the documented defaults', () => {
+    const features = parseFeatures(RESPONSE);
+    expect(features).toHaveLength(2);
+
+    const [sync, audit] = features;
+    expect(sync.name).toBe('Offline-first sync');
+    expect(sync.priority).toBe('P0');
+    expect(sync.complexity).toBe('large');
+    expect(sync.dependsOn).toEqual(['Local Storage']);
+    expect(sync.acceptanceCriteria).toHaveLength(2);
+    expect(sync.origin).toBe('developer');
+
+    // Absent arrays default empty; absent priority/complexity take P3/medium.
+    expect(audit.dependsOn).toEqual([]);
+    expect(audit.authoritativeProposal).toBe(true);
+  });
+
+  it('defaults priority and complexity when the model omits them', () => {
+    const [feature] = parseFeatures('[{"name":"Bare"}]');
+    expect(feature.priority).toBe('P3');
+    expect(feature.complexity).toBe('medium');
+    expect(feature.origin).toBe('agent');
+    expect(feature.authoritativeProposal).toBe(false);
+  });
+
+  it('never treats an unknown origin as authoritative', () => {
+    expect(parseFeatureOrigin('DEVELOPER')).toBe('developer');
+    expect(parseFeatureOrigin('nonsense')).toBe('agent');
+    expect(parseFeatureOrigin(undefined)).toBe('agent');
+    expect(parseFeatureOrigin(42)).toBe('agent');
+  });
+
+  it('ignores a proposal marker on a developer-origin feature', () => {
+    // An agent may only *propose* additions; a developer feature is already
+    // authoritative, so the marker is meaningless there.
+    const [feature] = parseFeatures(
+      '[{"name":"X","origin":"developer","authoritative_proposal":true}]',
+    );
+    expect(feature.authoritativeProposal).toBe(false);
+  });
+
+  it('skips entries without a name', () => {
+    expect(parseFeatures('[{"description":"orphan"},{"name":"  "},{"name":"Kept"}]')).toHaveLength(
+      1,
+    );
+  });
+
+  it('throws when there is no array to parse', () => {
+    expect(() => parseFeatures('sorry, no json')).toThrow(/Could not find a JSON array/);
+  });
+
+  it('throws on malformed JSON rather than returning nothing', () => {
+    expect(() => parseFeatures('[{"name": }]')).toThrow(/Failed to parse features JSON/);
+  });
+});
+
+describe('provenance selectors', () => {
+  const features = parseFeatures(RESPONSE);
+
+  it('splits the binding half from the proposals', () => {
+    expect(developerFeatures(features).map(f => f.name)).toEqual(['Offline-first sync']);
+    expect(authoritativeProposals(features).map(f => f.name)).toEqual(['Audit Log']);
+  });
+});
+
+describe('featureToOrg', () => {
+  const [sync, audit] = parseFeatures(RESPONSE);
+
+  it('writes the properties drawer and acceptance criteria', () => {
+    const org = featureToOrg(sync);
+    expect(org).toContain('#+TITLE: Offline-first sync');
+    expect(org).toContain(':origin: developer');
+    expect(org).toContain(':priority: P0');
+    expect(org).toContain(':complexity: large');
+    expect(org).toContain(':depends_on: local-storage');
+    expect(org).toContain('- [ ] Edits queue offline');
+  });
+
+  it('emits the proposal marker only for an agent proposal', () => {
+    expect(featureToOrg(audit)).toContain(':authoritative_proposal: true');
+    expect(featureToOrg(sync)).not.toContain(':authoritative_proposal:');
+  });
+
+  it('names the file after the kebab-cased title', () => {
+    expect(featureFilename(sync)).toBe('offline-first-sync.org');
+  });
+});
+
+describe('mergeFeatures', () => {
+  it('keeps the earlier entry when a later pass restates a feature', () => {
+    const first = parseFeatures('[{"name":"Sync","description":"full description"}]');
+    const second = parseFeatures('[{"name":"Sync","description":"thin"},{"name":"New"}]');
+    const merged = mergeFeatures(first, second);
+    expect(merged.map(f => f.name)).toEqual(['Sync', 'New']);
+    expect(merged[0].description).toBe('full description');
+  });
+
+  it('matches on the kebab-cased name, not the raw title', () => {
+    const first = parseFeatures('[{"name":"Audit Log"}]');
+    const second = parseFeatures('[{"name":"audit log"}]');
+    expect(mergeFeatures(first, second)).toHaveLength(1);
+  });
+});
+
+describe('generateFeatureIndex', () => {
+  it('groups by priority and links every feature', () => {
+    const index = generateFeatureIndex('a note app', parseFeatures(RESPONSE));
+    expect(index).toContain('Total features: 2');
+    expect(index).toContain('** P0');
+    expect(index).toContain('** P2');
+    expect(index).toContain('[[file:offline-first-sync.org][Offline-first sync]] (large)');
+  });
+});

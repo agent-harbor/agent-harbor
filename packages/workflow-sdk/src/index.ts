@@ -6,6 +6,7 @@
 import { Command, Option } from 'commander';
 
 export * from './args.js';
+export * from './features.js';
 export * from './ledger.js';
 export * from './milestones.js';
 export * from './naming.js';
