@@ -12,14 +12,27 @@
 //! five different argv contracts, and a loop that had become claude-shaped
 //! would pass a claude-only suite.
 
-use loop_modes_e2e::{LoopModeTest, ah_binary};
+use loop_modes_e2e::{LoopModeTest, ah_binary, daemon_supported};
 
-/// Skip cleanly when `ah` has not been built, rather than failing a developer
-/// who ran this crate's tests directly.
+/// Skip cleanly when this host cannot run the suite, rather than failing a
+/// developer who ran this crate's tests directly.
+///
+/// Two preconditions. `ah` must be built. And the platform must support the
+/// local daemon: every loop reaches providers through `POST /api/v1/ask`, which
+/// is what keeps credentials out of the TypeScript, and the unified daemon is
+/// `#[cfg(unix)]` — on Windows each test would otherwise sit out a two-minute
+/// readiness timeout and report a failure that says nothing about the loops.
 macro_rules! require_ah {
     () => {
         if ah_binary().is_none() {
             eprintln!("skipping: the `ah` binary has not been built");
+            return;
+        }
+        if !daemon_supported() {
+            eprintln!(
+                "skipping: the local daemon the loops ask through is unix-only \
+                 (`daemon::runtime::run_unified_server` is `#[cfg(unix)]`)"
+            );
             return;
         }
     };
@@ -111,9 +124,10 @@ fn drive_spec_new_deep(agent: &str) {
     let index = t.read("specs/demo/Spec-Index.md");
     assert!(index.contains("[PRD.md](PRD.md)"));
 
-    // The handoff into refinement is what makes deep "deep".
+    // The handoff into refinement is what makes deep "deep", and the loop
+    // itself emits it — addressed at the project directory this run wrote.
     assert!(
-        stdout.contains("refinement campaign runs next"),
+        stdout.contains("handing off to the refinement campaign"),
         "deep mode must announce the refinement phase; stdout was:
 {stdout}"
     );

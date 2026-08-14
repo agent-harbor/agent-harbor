@@ -11421,6 +11421,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "loop-modes-e2e"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "which 7.0.3",
+]
+
+[[package]]
 name = "loop9"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

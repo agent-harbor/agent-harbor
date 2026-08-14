@@ -23,35 +23,36 @@ use std::path::{Path, PathBuf};
 /// not catch an argv contract that differs per agent.
 pub const SUPPORTED_AGENTS: &[&str] = &["claude", "codex", "copilot", "gemini", "amp"];
 
-/// The credential each agent's health check looks for.
+/// The unreachable LLM endpoint the harness pins agents at.
 ///
-/// Provider discovery only offers an agent that is both available AND
-/// authenticated, and every agent reads a different variable. Exporting only
-/// `ANTHROPIC_API_KEY` — as the existing spec-writing E2E does — makes `claude`
-/// the sole discoverable agent, so a matrix built that way would silently
-/// degrade to a claude-only suite no matter how many agents it named.
-fn auth_env_for(agent: &str) -> &'static [(&'static str, &'static str)] {
-    match agent {
-        "claude" => &[("ANTHROPIC_API_KEY", "sk-scripted")],
-        "codex" => &[("OPENAI_API_KEY", "sk-scripted")],
-        // Copilot's health check reads GH_TOKEN/GITHUB_TOKEN; the BYOK
-        // provider key alone is not what it probes for.
-        "copilot" => &[
-            ("GH_TOKEN", "ghp-scripted"),
-            ("GITHUB_TOKEN", "ghp-scripted"),
-            ("COPILOT_PROVIDER_API_KEY", "sk-scripted"),
-        ],
-        "gemini" => &[("GEMINI_API_KEY", "sk-scripted")],
-        "amp" => &[("AMP_API_KEY", "sk-scripted")],
-        _ => &[],
-    }
+/// The harness holds no credential for any agent, and must not: in the
+/// production path a deployment stands up an LLM proxy and every agent it
+/// drives is pointed at it through the agent's own base-URL variable, so the
+/// credential is the deployment's. Configuring one here is what makes the
+/// daemon's provider discovery offer a scripted agent at all — and the address
+/// is never dialled, because the scripted agent answers from its scenario file
+/// instead of reaching a model.
+const MOCK_LLM_ENDPOINT: &str = "http://127.0.0.1:1/v1";
+
+/// Whether this platform can run the local daemon the loops ask through.
+///
+/// Every loop reaches providers through `POST /api/v1/ask` on the local
+/// daemon — that is what keeps credentials off the TypeScript side — and
+/// `daemon::runtime::run_unified_server` is `#[cfg(unix)]`. On Windows the
+/// daemon bails at startup and the client sits out its two-minute readiness
+/// timeout, so every test here would report a false failure. Skipping loudly
+/// is honest; the suite runs for real on Linux and macOS.
+pub fn daemon_supported() -> bool {
+    cfg!(unix)
 }
 
-/// A prepared loop-mode test: workspace, scripted agent on PATH, scenario.
+/// A prepared loop-mode test: workspace, scripted agent on PATH, scenario,
+/// and a private daemon.
 pub struct LoopModeTest {
     workspace: PathBuf,
     bin_dir: PathBuf,
     state_dir: PathBuf,
+    ah_home: PathBuf,
     scenario_path: PathBuf,
     trace_path: PathBuf,
     agent: String,
@@ -122,9 +123,11 @@ impl LoopModeTest {
         let workspace = root.path().join("workspace");
         let bin_dir = root.path().join("bin");
         let state_dir = root.path().join("state");
+        let ah_home = root.path().join("ah-home");
         std::fs::create_dir_all(&workspace)?;
         std::fs::create_dir_all(&bin_dir)?;
         std::fs::create_dir_all(&state_dir)?;
+        std::fs::create_dir_all(&ah_home)?;
 
         // Install the scripted agent under the name `ah` will invoke. Copying
         // the real executable (rather than writing a script) is what makes the
@@ -149,6 +152,7 @@ impl LoopModeTest {
             workspace,
             bin_dir,
             state_dir,
+            ah_home,
             scenario_path,
             trace_path,
             agent: agent.to_string(),
@@ -189,12 +193,28 @@ impl LoopModeTest {
             "AH_SCENARIO_TRACE".to_string(),
             self.trace_path.display().to_string(),
         );
-        // Make provider discovery treat THIS agent as authenticated, without
-        // touching the host keychain.
-        for (key, value) in auth_env_for(&self.agent) {
-            env.insert((*key).to_string(), (*value).to_string());
-        }
+        // Pin every agent at a mock LLM endpoint. This is the ONLY credential
+        // configuration the harness performs, and it is not per-agent: the
+        // daemon maps the endpoint onto each CLI's own base-URL variable, the
+        // same way it does for a spawned session. A harness that instead
+        // exported each agent's API key would be testing a credential path
+        // production does not use — and would need a real secret per agent to
+        // do it.
+        env.insert(
+            "AH_DEFAULT_LLM_PROVIDER_URL".to_string(),
+            MOCK_LLM_ENDPOINT.to_string(),
+        );
         env.insert("AH_DISABLE_KEYCHAIN_FALLBACK".to_string(), "1".to_string());
+
+        // A private daemon per test. The loops ask through
+        // `POST /api/v1/ask`, so a daemon is required — and it must be THIS
+        // test's, because it inherits the PATH carrying the scripted agent.
+        // Sharing the host daemon would answer every test from whatever agents
+        // the developer happens to have installed. `AH_HOME` moves the PID
+        // file, the control socket and the rest of the daemon's state together;
+        // overriding only the PID file would leave every test contending for
+        // one socket.
+        env.insert("AH_HOME".to_string(), self.ah_home.display().to_string());
         env
     }
 
@@ -275,5 +295,40 @@ impl LoopModeTest {
 
     pub fn exists(&self, relative: &str) -> bool {
         self.workspace.join(relative).exists()
+    }
+
+    /// The PID of the private daemon this test started, if it started one.
+    fn daemon_pid(&self) -> Option<u32> {
+        let raw = std::fs::read_to_string(self.ah_home.join("server.pid")).ok()?;
+        serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()?
+            .get("pid")?
+            .as_u64()
+            .map(|pid| pid as u32)
+    }
+}
+
+impl Drop for LoopModeTest {
+    /// Stop the private daemon.
+    ///
+    /// It was started detached, so dropping the temp root would otherwise
+    /// leave one daemon per test running against a directory that no longer
+    /// exists — across the full matrix, dozens of them.
+    fn drop(&mut self) {
+        let Some(pid) = self.daemon_pid() else {
+            return;
+        };
+        #[cfg(windows)]
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        #[cfg(not(windows))]
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
 }
