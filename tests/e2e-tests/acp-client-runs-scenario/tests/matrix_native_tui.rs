@@ -91,9 +91,19 @@ fn native_tui_agents() -> [AgentType; 9] {
 
 const NATIVE_TUI_QUESTION_HARNESS_TIMEOUT: Duration = Duration::from_secs(50);
 const NATIVE_TUI_QUESTION_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
-const NATIVE_TUI_SMOKE_MAX_CONCURRENCY: usize = 4;
+// The generic simple-session smoke path relies on a session-file watcher and
+// does not drive agent-specific consent or question dialogs. Those agents have
+// dedicated asserted round trips elsewhere in this binary.
+fn native_tui_simple_smoke_agents() -> [AgentType; 2] {
+    [AgentType::OpenCode, AgentType::Grok]
+}
+
+// Native TUIs share host terminal and user-level state. Running these probes
+// concurrently can prevent otherwise healthy agents from creating the session
+// file that the harness watches.
+const NATIVE_TUI_SMOKE_MAX_CONCURRENCY: usize = 1;
 const NATIVE_TUI_SMOKE_PER_AGENT_CAP: Duration = Duration::from_secs(100);
-const NATIVE_TUI_SMOKE_SINGLE_PROFILE_TIMEOUT: Duration = Duration::from_secs(360);
+const NATIVE_TUI_SMOKE_SINGLE_PROFILE_TIMEOUT: Duration = Duration::from_secs(300);
 const NATIVE_TUI_SMOKE_TIMEOUT_HEADROOM: Duration = Duration::from_secs(30);
 
 fn write_native_tui_test_log(name: &str, content: &str) -> PathBuf {
@@ -1635,8 +1645,10 @@ async fn test_native_tui_multi_agent() -> Result<()> {
     let scenario_path = scenarios_dir().join("basic").join("simple_text_short.yaml");
     skip_if_path_missing!(&scenario_path, "Test scenario file not found");
 
-    // Test each available agent type (excluding MockAgent which doesn't support native TUI)
-    let agent_types = native_tui_agents();
+    // Test every agent supported by the generic simple-session path. Agents
+    // requiring specialized UI interaction are covered by their dedicated
+    // consent/question tests and must not be converted into soft failures here.
+    let agent_types = native_tui_simple_smoke_agents();
 
     let available_agents = agent_types
         .iter()
@@ -1727,27 +1739,24 @@ async fn test_native_tui_multi_agent() -> Result<()> {
         tested_count, failed_count, unavailable_count
     );
 
-    // Test requires at least one agent to be successfully tested.
-    // If all agents are skipped, the test FAILS with an explanatory message
-    // because we cannot verify the pipeline works without actual testing.
-    if tested_count == 0 {
-        if unavailable_count == agent_types.len() {
-            // All agents were skipped - fail with clear message about what's needed
-            anyhow::bail!(
-                "All {} agents were skipped. No actual testing occurred. \
-                At least one of these agent binaries must be available: {:?}. \
-                The test cannot pass without verifying the pipeline works.",
-                unavailable_count,
-                agent_types.iter().map(|a| a.binary_name()).collect::<Vec<_>>()
-            );
-        } else {
-            anyhow::bail!(
-                "No agents were successfully tested (tested={}, failed={}, unavailable={})",
-                tested_count,
-                failed_count,
-                unavailable_count
-            );
-        }
+    if unavailable_count == agent_types.len() {
+        anyhow::bail!(
+            "All {} generic native-TUI smoke agents were unavailable. \
+             At least one of these binaries must be installed: {:?}",
+            unavailable_count,
+            agent_types.iter().map(|a| a.binary_name()).collect::<Vec<_>>()
+        );
+    }
+    if failed_count != 0 {
+        anyhow::bail!(
+            "{} available generic native-TUI smoke agent(s) failed; {} passed. {}",
+            failed_count,
+            tested_count,
+            native_tui_log_hint(&write_native_tui_test_log(
+                "test_native_tui_multi_agent_failures",
+                &outcome_log.join("\n"),
+            ))
+        );
     }
 
     info!(
@@ -2484,7 +2493,7 @@ fn e2e_native_tui_question_human_path_per_agent() -> Result<()> {
 
 #[test]
 fn native_tui_smoke_concurrency_fits_single_profile_timeout() {
-    let agent_count = native_tui_agents().len();
+    let agent_count = native_tui_simple_smoke_agents().len();
     let waves = agent_count.div_ceil(NATIVE_TUI_SMOKE_MAX_CONCURRENCY) as u32;
     let worst_case = NATIVE_TUI_SMOKE_PER_AGENT_CAP * waves + NATIVE_TUI_SMOKE_TIMEOUT_HEADROOM;
     let detail = format!(

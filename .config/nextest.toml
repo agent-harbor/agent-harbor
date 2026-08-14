@@ -301,16 +301,15 @@ test-group = 'agentfs-interpose-singleton'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
-# The native-TUI question matrix (`matrix_native_tui`) drives EACH structured-
-# choice agent (Codex/Claude/Gemini/Qwen/Grok — 5 after RA-Grok) sequentially in
-# one test at a 60s per-agent cap, so the worst case is 60s x 5 + 30s = 330s. This
-# override must grow in lockstep with `NATIVE_TUI_QUESTION_SINGLE_PROFILE_TIMEOUT`
-# in matrix_native_tui.rs (currently 360s). Placed BEFORE the broad
+# The native-TUI matrix drives two generic smoke agents sequentially with a
+# 100s per-agent cap, so the worst case is 100s x 2 + 30s = 230s. This override
+# must grow in lockstep with `NATIVE_TUI_SMOKE_SINGLE_PROFILE_TIMEOUT` in
+# matrix_native_tui.rs (currently 300s). Placed BEFORE the broad
 # broad host-interactive block below because nextest uses the FIRST matching
 # override; it keeps the group/PTY isolation while lifting only this binary's cap.
 filter = 'package(acp-client-runs-scenario) & binary(matrix_native_tui)'
 test-group = 'host-interactive-e2e'
-slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # agentfs-core passthrough-FD tests exercise host file descriptor sharing and
@@ -875,6 +874,14 @@ slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 filter = 'package(ah-cli) & binary(remote_agent_matrix)'
 test-group = 'host-interactive-e2e'
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "15s" }
+
+[[profile.single.overrides]]
+# Keep the focused native-TUI matrix budget aligned with the default profile.
+# This must precede the broad PTY override because nextest uses the first
+# matching slow-timeout.
+filter = 'package(acp-client-runs-scenario) & binary(matrix_native_tui)'
+test-group = 'host-interactive-e2e'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 
 [[profile.single.overrides]]
 # Keep the single profile's resource grouping in sync with the default profile
