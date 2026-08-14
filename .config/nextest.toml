@@ -637,6 +637,7 @@ package(mock-agent) & test(run_smoke_via_just)
 | package(tui-testing) & test(test_cli_client_help)
 | package(ah-logging) & test(/^test_exec_logging_/)
 | package(cargo-test-catalog) & test(/^e2e_/)
+| package(cargo-test-catalog) & binary(cargo_lock_contract)
 '''
 test-group = 'nested-cargo'
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
@@ -795,6 +796,7 @@ package(mock-agent) & test(run_smoke_via_just)
 | package(tui-testing) & test(test_cli_client_help)
 | package(ah-logging) & test(/^test_exec_logging_/)
 | package(cargo-test-catalog) & test(/^e2e_/)
+| package(cargo-test-catalog) & binary(cargo_lock_contract)
 '''
 test-group = 'nested-cargo'
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
