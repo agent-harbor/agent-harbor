@@ -184,12 +184,7 @@ fn io_err(path: impl Into<PathBuf>) -> impl FnOnce(std::io::Error) -> FakeAgentC
 ///
 /// `std::fs::copy` carries the source's permission bits, so the copy is
 /// executable on Unix without a separate `chmod`.
-pub fn install(
-    fixture_exe: &Path,
-    dir: &Path,
-    name: &str,
-    spec: &FakeAgentCli,
-) -> Result<PathBuf> {
+pub fn install(fixture_exe: &Path, dir: &Path, name: &str, spec: &FakeAgentCli) -> Result<PathBuf> {
     if name.contains('.') {
         return Err(FakeAgentCliError::InvalidName(name.to_string()));
     }
@@ -216,8 +211,8 @@ pub fn run_installed() -> Result<()> {
     let exe = std::env::current_exe().map_err(FakeAgentCliError::CurrentExe)?;
     let spec_path = spec_path(&exe);
     let encoded = std::fs::read(&spec_path).map_err(io_err(&spec_path))?;
-    let spec: FakeAgentCli = serde_json::from_slice(&encoded)
-        .map_err(|source| FakeAgentCliError::Spec {
+    let spec: FakeAgentCli =
+        serde_json::from_slice(&encoded).map_err(|source| FakeAgentCliError::Spec {
             path: spec_path,
             source,
         })?;
@@ -334,14 +329,12 @@ mod tests {
         let fixture = dir.path().join("fixture");
         std::fs::write(&fixture, b"not really a binary").expect("write fixture");
 
-        let error = install(
-            &fixture,
-            dir.path(),
-            "agent.v2",
-            &FakeAgentCli::default(),
-        )
-        .expect_err("a dotted name must be rejected");
-        assert!(matches!(error, FakeAgentCliError::InvalidName(_)), "{error}");
+        let error = install(&fixture, dir.path(), "agent.v2", &FakeAgentCli::default())
+            .expect_err("a dotted name must be rejected");
+        assert!(
+            matches!(error, FakeAgentCliError::InvalidName(_)),
+            "{error}"
+        );
     }
 
     /// `install` must round-trip the spec to the path the installed executable
