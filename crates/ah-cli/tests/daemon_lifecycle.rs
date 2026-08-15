@@ -20,8 +20,6 @@
 //! - B6 — `stale_pid_file_is_replaced` and `live_pid_file_is_rejected`
 //! - B7 — `status_reports_running_then_not_running`
 
-#![cfg(unix)]
-
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -156,10 +154,63 @@ async fn wait_for_pid_file_owned_by_current_process(
     ))
 }
 
+// Only the unix-only SIGTERM test asserts on socket-file removal; everywhere
+// else "gone" is asked of the endpoint, not of a path.
+#[cfg(unix)]
 async fn wait_for_path_gone(path: &Path, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if !path.exists() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// Whether the daemon's control endpoint is currently accepting connections.
+///
+/// The two platforms answer this differently and a path check only works on
+/// one of them: a Unix domain socket is a filesystem entry, whereas the
+/// Windows control endpoint is a named pipe with no file at the configured
+/// path. Asking `ah-ipc` to connect is the question both transports actually
+/// answer, and it is a stronger check than `exists()` on either — a stale
+/// socket file left by a crashed daemon exists but does not accept.
+async fn control_endpoint_is_live(path: &Path) -> bool {
+    ah_ipc::connect(path).await.is_ok()
+}
+
+/// Wait until the control endpoint accepts, or the daemon dies trying.
+async fn wait_for_control_endpoint(
+    path: &Path,
+    timeout: Duration,
+    handle: &mut tokio::task::JoinHandle<anyhow::Result<()>>,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if control_endpoint_is_live(path).await {
+            return Ok(());
+        }
+        if handle.is_finished() {
+            let result = handle.await;
+            return Err(format!(
+                "daemon exited before binding its control endpoint: {}",
+                format_daemon_exit(result)
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Err(format!(
+        "control endpoint {} did not accept within {timeout:?}",
+        path.display()
+    ))
+}
+
+/// Wait until the control endpoint stops accepting.
+async fn wait_for_control_endpoint_gone(path: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if !control_endpoint_is_live(path).await {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -212,6 +263,9 @@ async fn pid_file_is_atomic_and_well_formed() {
 }
 
 /// B3: control socket bound at 0o600.
+// B3 is unix-only by construction: the Windows control endpoint is a named
+// pipe, which carries a security descriptor rather than a mode bit.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial]
 async fn control_socket_has_0600_permissions() {
@@ -257,14 +311,9 @@ async fn idle_timeout_exit_cleans_pid_and_socket() {
     )
     .await
     .unwrap_or_else(|err| panic!("{err}"));
-    wait_for_path_or_daemon_exit(
-        &env.control_sock,
-        DAEMON_STARTUP_TIMEOUT,
-        &mut handle,
-        "control socket",
-    )
-    .await
-    .unwrap_or_else(|err| panic!("{err}"));
+    wait_for_control_endpoint(&env.control_sock, DAEMON_STARTUP_TIMEOUT, &mut handle)
+        .await
+        .unwrap_or_else(|err| panic!("{err}"));
 
     // Now wait for the daemon to exit on its own.
     let idle_started = Instant::now();
@@ -291,9 +340,18 @@ async fn idle_timeout_exit_cleans_pid_and_socket() {
         "PID file should be removed: {}",
         env.pid_file.display()
     );
+    // The endpoint must stop accepting, which is the property that matters on
+    // both platforms. On unix the socket file is also unlinked; on Windows the
+    // named pipe simply ceases to exist when its last instance is dropped.
+    assert!(
+        wait_for_control_endpoint_gone(&env.control_sock, Duration::from_secs(2)).await,
+        "control endpoint should stop accepting: {}",
+        env.control_sock.display()
+    );
+    #[cfg(unix)]
     assert!(
         !env.control_sock.exists(),
-        "socket should be removed: {}",
+        "socket file should be unlinked: {}",
         env.control_sock.display()
     );
 }
@@ -303,6 +361,9 @@ async fn idle_timeout_exit_cleans_pid_and_socket() {
 /// The daemon runs in this same process; we send `SIGTERM` to ourselves to
 /// trigger the in-process signal handler. nextest runs each test in its
 /// own process, so SIGTERM cannot leak into other tests.
+// B5 is unix-only: Windows has no SIGTERM. The Windows equivalents (the
+// console control events) are covered by `ShutdownSignals` in the runtime.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial]
 async fn sigterm_triggers_graceful_shutdown() {
@@ -370,10 +431,15 @@ async fn sigterm_triggers_graceful_shutdown() {
 #[serial_test::serial]
 async fn live_pid_file_is_rejected() {
     let env = TestEnv::new();
-    // Use PID 1 (init) — guaranteed to be alive on every Unix box.
+    // A PID that is definitely alive. This used to be hardcoded to 1 ("init —
+    // guaranteed alive on every Unix box"), which on Windows is not a running
+    // process at all: the liveness probe answered "dead", the daemon treated
+    // the seeded file as stale, and started anyway — so the test proved
+    // nothing about the rejection path there. Our own PID is alive on both.
+    let live_pid = std::process::id();
     std::fs::create_dir_all(env.pid_file.parent().unwrap()).unwrap();
     let bogus = DaemonPidFile {
-        pid: 1,
+        pid: live_pid,
         version: "0.0.0-test".into(),
         started_at: chrono::Utc::now().to_rfc3339(),
         control_sock: env.control_sock.clone(),
@@ -395,10 +461,12 @@ async fn live_pid_file_is_rejected() {
         "expected 'already running' in error, got: {msg}"
     );
 
-    // The pre-seeded PID file must remain untouched.
+    // The pre-seeded PID file must remain untouched — a refused start must not
+    // clobber the record of the daemon it deferred to.
     let raw = std::fs::read_to_string(&env.pid_file).expect("PID file still present");
     let parsed: DaemonPidFile = serde_json::from_str(&raw).unwrap();
-    assert_eq!(parsed.pid, 1);
+    assert_eq!(parsed.pid, live_pid);
+    assert_eq!(parsed.version, "0.0.0-test");
 }
 
 /// B6 (b): A pre-existing PID file with a dead PID is unlinked, daemon
