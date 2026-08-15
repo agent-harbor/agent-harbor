@@ -87,12 +87,13 @@ its reasoning: which strategy, which role, what prompt, when to stop.
        │  spawnSession(role, prompt)                      │
        │  pauseSession / resumeSession / stopSession      │
        │  branchSession(moment, prompt)                   │
-       │  ask / queue feedback                            │
+       │  feedback.ask / queue feedback                   │
        │  readMilestoneFile / appendMilestoneEntry        │
        │  writeLoopState / readLoopState                  │
        │  contextFiles.{list,get,put,append,delete}       │
        │  memory.{search,read,write}                      │
        │  channels.notify(category, body)                 │
+       │  ask(prompt, providers, modality)                │
        │  sse.subscribe(sessionId)                        │
        └──────────────────────────────────────────────────┘
                                │
@@ -343,6 +344,67 @@ channel (Slack, Telegram, voice, …) per their notification preferences
 Manager does not pick a channel — the server does, based on user
 presence at send time.
 
+### Asking a model
+
+```
+POST /api/v1/ask
+Body:
+  {
+    "prompt":      string,
+    "service":     string?,   // one chat service
+    "all":         boolean?,  // every online service with a profile
+    "withAgents":  boolean?,
+    "onlyAgents":  boolean?,
+    "include":     string[]?,
+    "exclude":     string[]?,
+    "allowLogin":  boolean?,
+    "model":       string?,
+    "browserProfile": string?,
+    "timeoutSeconds": number?,
+    "stream":      boolean?,
+    "modality":    "instant" | "deep-think" | "deep-research"?,
+    "incognito":   boolean?
+  }
+Returns:
+  { "results": AskProviderResult[], "asksSpent": number, "askLimit": number }
+```
+
+Fans out to the selected providers and returns one record per provider,
+in the shape `ah ask --json` prints. A provider that failed comes back
+as a result carrying `error`; a fan-out where three of four answered is
+a success, so callers can report _which_ provider went down rather than
+just "no answer". A non-2xx means the ask could not be attempted at all.
+
+This is the primitive the [spec](Spec-Writing.md), plan and research
+loops in `ah-lib/` are built on, and the reason they can be overridden
+safely: the caller names providers and a modality, and **nothing else**.
+Provider discovery, browser profiles, login acquisition and the LLM
+endpoint a local agent CLI is pinned at are resolved server-side, so no
+provider credential is ever visible to loop code. The server maps its
+configured `execution.default_llm_provider_url` onto each agent's own
+base-URL environment variable, exactly as it does for a spawned session.
+
+**Not task-scoped**, unlike most of this SDK. An ask belongs to no
+task's workspace, reads no task state and writes none, so it sits at the
+top level beside `GET /sdk` and `POST /manager/notifications` rather
+than under `/tasks/{tid}`. There is consequently no path id to check the
+token against: the endpoint authorizes on the token's validity alone —
+signature, `sdk` scope, tenant, and a non-terminal task. That is stated
+explicitly because `ask` is the one capability that spends real money on
+the caller's behalf.
+
+**Not role-gated**, also unlike `spawnSession` / `channels.notify` /
+`writeLoopState`. Those are gated because a prompt-injected implementer
+could fan out work or spoof the user's channel; `ask` can do neither,
+and reviewers, triage passes and consolidation sub-agents all
+legitimately need it — gating it would only push loop authors into
+laundering asks through a manager session. The spend exposure a role
+gate would have covered is bounded per task instead: every ask is
+counted against its task, `429` once the ceiling is reached, and
+`asksSpent` / `askLimit` come back on every response so a long campaign
+sees the ceiling approaching rather than hitting it mid-round. One
+task's runaway loop never silences another's.
+
 This is the _outbound_ counterpart to a feedback request. Use a
 notification when no response is needed; use feedback when one is.
 
@@ -439,8 +501,20 @@ following orchestration capabilities unless the caller's role ∈
   attempt to append a privileged type gets `role_forbidden` at both the
   supervisor and the API layer.
 
-An implementer/reviewer/coordinator/research session calling any of these
-gets a terminal `role_forbidden` error at **both** layers (the supervisor
+**`ask` is deliberately NOT on that list.** The gate above exists to stop
+a prompt-injected session from acting with the Manager's authority —
+spawning work, spoofing the user's channel, forging loop state or a
+supervisor approval. An ask does none of those: it returns text to its
+caller and mutates nothing. Reviewers, triage passes and consolidation
+sub-agents all legitimately need it, and gating it would only push loop
+authors into laundering asks through a manager session, which is
+strictly worse. What `ask` _can_ do is spend money, so that exposure is
+bounded directly, per task, by the ask ceiling described above rather
+than by role. Adding `ask` to this list later would be a regression, not
+a hardening.
+
+An implementer/reviewer/coordinator/research session calling any of the
+gated capabilities gets a terminal `role_forbidden` error at **both** layers (the supervisor
 drops it before it reaches the API, and the API re-checks so a direct
 call cannot bypass the supervisor). The check is **role-based and
 in-force in M19**, regardless of whether per-sub-session tokens exist yet;
@@ -616,6 +690,7 @@ debugging any REST client.
 | `feedback.*`                       | the [feedback endpoint family](REST-Service/API.md#feedback) | —                                                                |
 | `memory.*`                         | `GET/PUT/POST /api/v1/tasks/{tid}/memory/*`                  | —                                                                |
 | `channels.notify`                  | `POST /api/v1/manager/notifications`                         | server resolves user's active channel                            |
+| `ask`                              | `POST /api/v1/ask`                                           | provider discovery, browser profiles, login, agent LLM endpoint  |
 
 ## Capability discovery
 
@@ -651,7 +726,8 @@ convenience, not the boundary).
     "contextFiles",
     "feedback",
     "memory",
-    "channels.notify"
+    "channels.notify",
+    "ask"
   ],
   "limits": {
     "memoryPerFileBytes": 1048576,

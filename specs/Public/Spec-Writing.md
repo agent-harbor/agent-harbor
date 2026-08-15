@@ -134,10 +134,21 @@ supervisor makes and verifies:
   single-reviewer run is refused for a convergence claim (correlated blind spots
   — see the insights doc). Reviews always run in an isolated session
   (browser `--incognito` temporary chat, or a fresh agent session).
-- **Query modality.** Reviews are `ah ask` invocations and inherit its modality
-  flags — `--deep-research` (default for the deepest passes), `--deep-think`
-  (extended thinking), or a plain session — chosen per campaign or per round.
-  This is orthogonal to reviewer identity: any reviewer can run in any modality.
+- **Query modality.** A review is an **ask**, and inherits the modality
+  vocabulary of `ah ask` — `deep-research` (default for the deepest passes),
+  `deep-think` (extended thinking), or `instant` — chosen per campaign or per
+  round. This is orthogonal to reviewer identity: any reviewer can run in any
+  modality.
+
+  Mechanically the loop calls `sdk.ask()`, which is
+  `POST /api/v1/ask` ([Task-Orchestration-SDK](Task-Orchestration-SDK.md)); the
+  server performs the fan-out. This matters for more than plumbing: reviewer
+  isolation (`incognito`), reviewer selection, and the modality above are the
+  loop's to choose, while **which browser profile is authenticated, whether a
+  login must be re-acquired, and which LLM endpoint a local agent is pinned at
+  are the deployment's** and are never visible to the loop. A campaign
+  therefore carries no provider credential of its own, which is what makes
+  loops safe to override in `ah-lib/`.
 
 ### The refinement ledger (state, resumability, honesty)
 
