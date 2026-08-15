@@ -85,7 +85,7 @@ impl PlanArgs {
     pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
         match self.command {
             Some(PlanCommand::New(args)) => args.run(config, ah_lib).await,
-            Some(PlanCommand::Refine(args)) => args.run(config).await,
+            Some(PlanCommand::Refine(args)) => args.run(config, ah_lib).await,
             Some(PlanCommand::Status(args)) => args.run().await,
             None => self.bare_new.run(config, ah_lib).await,
         }
@@ -1019,8 +1019,8 @@ impl PlanRefineArgs {
 
     /// Execute the `ah plan refine` command by delegating to the shared
     /// spec-refine runtime in the Plan domain.
-    pub async fn run(self, config: &Config) -> Result<()> {
-        self.into_spec_refine().run(config).await
+    pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
+        self.into_spec_refine().run(config, ah_lib).await
     }
 }
 
@@ -1079,7 +1079,7 @@ impl PlanStatusArgs {
 
     /// Execute the `ah plan status` command.
     pub async fn run(self) -> Result<()> {
-        self.to_spec_status().run().await
+        self.to_spec_status().run_native().await
     }
 
     /// Render the coherence-ledger dashboard as a string (test seam).
@@ -1605,7 +1605,7 @@ mod tests {
         // bootstraps the Plan-domain ledger and renders the driver prompt, then
         // returns Ok without contacting any server or launching a supervisor.
         refine
-            .run(&empty_config())
+            .run(&empty_config(), &AhLib::embedded())
             .await
             .expect("dry-run refine should bootstrap the ledger, render the prompt, and return Ok");
 
@@ -1670,7 +1670,7 @@ mod tests {
         // Exercise the bootstrap seam the non-dry-run launch uses (the dry-run
         // path runs the same bootstrap before short-circuiting the supervisor).
         refine
-            .run(&empty_config())
+            .run(&empty_config(), &AhLib::embedded())
             .await
             .expect("plan refine dry-run should bootstrap the ledger");
 

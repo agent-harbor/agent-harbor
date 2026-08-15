@@ -802,6 +802,15 @@ impl Server {
                 "/tasks/:id/events",
                 get(handlers::tasks::stream_task_events),
             )
+            // Mint a task-scoped SDK token. Guarded by NORMAL REST auth and
+            // deliberately absent from the SDK allowlist in `sdk_auth.rs`: a
+            // token scoped to task A must never mint one for task B, and a
+            // minted credential outlives the request that produced it. See
+            // `handlers::sdk::mint_task_sdk_token`.
+            .route(
+                "/tasks/:id/sdk-token",
+                post(handlers::sdk::mint_task_sdk_token),
+            )
             // Manager-facing TaskOrchestrationSDK task subset
             .route(
                 "/tasks/:id/sub-sessions",
@@ -820,6 +829,13 @@ impl Server {
             .route("/tasks/:id/stop", post(handlers::tasks::stop_task))
             // DELETE /tasks/{id} - cancel a task
             .route("/tasks/:id", delete(handlers::tasks::cancel_task))
+            // POST /tasks/{id}/close - record the terminal status a task
+            // reached. Unlike stop/cancel (which fan out over sessions and
+            // never write `tasks.status`), this ends the task row itself — the
+            // only way a task with no sessions, such as one `ah exec` opens for
+            // a workflow run, can ever become terminal. Ending it is what
+            // revokes the task-scoped SDK token; see `handlers::tasks::close_task`.
+            .route("/tasks/:id/close", post(handlers::tasks::close_task))
             // Feedback management (M11: Human Feedback Database & API)
             // POST /tasks/{id}/feedback - create feedback request
             .route(

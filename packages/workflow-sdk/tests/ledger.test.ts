@@ -5,6 +5,7 @@
 
 import { describe, expect, it } from 'vitest';
 import {
+  bundleMatchesGlob,
   convergenceSignals,
   ledgerDirForDomain,
   ledgerFullyConverged,
@@ -92,6 +93,29 @@ describe('parseRefinementLedger', () => {
   it('returns no subsystems for an empty ledger', () => {
     expect(parseRefinementLedger('#+TITLE: empty\n').subsystems).toEqual([]);
   });
+
+  it('drops a milestone that names no subsystem', () => {
+    // Every ledger opens with the bootstrap milestone `ah spec refine` writes.
+    // It tracks no subsystem, so it must not appear as one: it would show as a
+    // permanently-unconverged row and the loops would ask `ah bundle` for a
+    // bundle called "Initial refinement bootstrap".
+    const bootstrapOnly = `* Milestones
+
+** M0: Initial refinement bootstrap
+:PROPERTIES:
+:status: in_progress
+:END:
+
+*** Deliverables
+- [ ] Run the first refinement round
+`;
+    expect(parseRefinementLedger(bootstrapOnly).subsystems).toEqual([]);
+    expect(ledgerFullyConverged(parseRefinementLedger(bootstrapOnly))).toBe(false);
+
+    // A tracked subsystem AFTER the bootstrap milestone still parses.
+    const withBoth = `${bootstrapOnly}\n${ledgerWith([round(1)])}`;
+    expect(parseRefinementLedger(withBoth).subsystems.map(s => s.bundleName)).toEqual(['agentfs']);
+  });
 });
 
 describe('the convergence gate', () => {
@@ -151,5 +175,38 @@ describe('renderLedgerStatus', () => {
     expect(spec).toContain('converged');
     expect(renderLedgerStatus('/tmp/l.org', ledger, 'research')).toContain('FeaturesAdded');
     expect(renderLedgerStatus('/tmp/l.org', ledger, 'plan')).toContain('CoherenceGaps');
+  });
+
+  it('shows a subsystem with no rounds as unmeasured, not as clean', () => {
+    // `0` in the must-fix column would read as "we looked and found nothing" —
+    // the opposite of "nothing has been measured yet", and the difference the
+    // convergence gate turns on.
+    const rendered = renderLedgerStatus(
+      '/tmp/l.org',
+      parseRefinementLedger(ledgerWith([])),
+      'spec',
+    );
+    expect(rendered).toMatch(/agentfs\s+-\s+-\s+-\s+pending/);
+  });
+
+  it('narrows the table to the subsystems a selector names', () => {
+    const ledger = parseRefinementLedger(
+      `${ledgerWith([round(1)])}\n** M2: storage\n   :PROPERTIES:\n   :status: in_progress\n   :subsystem: storage\n   :END:\n`,
+    );
+    expect(renderLedgerStatus('/tmp/l.org', ledger, 'spec')).toContain('storage');
+    expect(renderLedgerStatus('/tmp/l.org', ledger, 'spec', 'agentfs')).not.toContain('storage');
+    expect(renderLedgerStatus('/tmp/l.org', ledger, 'spec', '*')).toContain('storage');
+  });
+});
+
+describe('bundleMatchesGlob', () => {
+  it('matches an exact name, a `*` wildcard, and nothing else', () => {
+    expect(bundleMatchesGlob('agentfs', 'agentfs')).toBe(true);
+    expect(bundleMatchesGlob('agentfs', 'agentfs-core')).toBe(false);
+    expect(bundleMatchesGlob('*', 'anything')).toBe(true);
+    expect(bundleMatchesGlob('agent*', 'agentfs')).toBe(true);
+    expect(bundleMatchesGlob('*fs', 'agentfs')).toBe(true);
+    expect(bundleMatchesGlob('agent*core', 'agentfs-core')).toBe(true);
+    expect(bundleMatchesGlob('agent*core', 'storage')).toBe(false);
   });
 });

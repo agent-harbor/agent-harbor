@@ -144,27 +144,37 @@ fn implement_router_dispatches_on_the_outer_loop_mode() {
         return;
     }
 
-    // Axis A from `Adaptive-Execution-Loops.milestones.org`.
-    let (stdout, _, ok) = run_workflow("implement", &["--loop=rigid"]);
-    assert!(ok);
-    assert!(directive(&stdout).contains("loops/rigid/implement.js"));
-
-    let (stdout, _, ok) = run_workflow("implement", &["--loop=agentic"]);
-    assert!(ok);
-    assert!(directive(&stdout).contains("loops/agentic/implement.js"));
+    // Axis A from `Adaptive-Execution-Loops.milestones.org` line 18-22. All FOUR
+    // modes are implemented: `smart` and `program` used to refuse here, which is
+    // what M10 of `ah-workflow-commands.milestones.org` closed.
+    //
+    // Each mode's script is asserted to EXIST, not merely to be named. A router
+    // that points at a script nobody compiled is the same defect as one that
+    // refuses — the run dies either way — and this is the assertion that keeps
+    // "implemented" from meaning "mentioned".
+    for (mode, expected) in [
+        ("rigid", "loops/rigid/implement.js"),
+        ("smart", "loops/smart/implement.js"),
+        ("agentic", "loops/agentic/implement.js"),
+        ("program", "loops/program/implement.js"),
+    ] {
+        let (stdout, stderr, ok) = run_workflow("implement", &[&format!("--loop={mode}")]);
+        assert!(ok, "`implement --loop={mode}` failed: {stderr}");
+        let line = directive(&stdout);
+        assert!(
+            line.contains(expected),
+            "`--loop={mode}` routed to the wrong loop: {line}"
+        );
+        assert!(
+            loop_script(expected.trim_start_matches("loops/")).exists(),
+            "{mode} names a script that does not exist: {expected}"
+        );
+    }
 
     // rigid is the documented default.
     let (stdout, _, ok) = run_workflow("implement", &[]);
     assert!(ok);
     assert!(directive(&stdout).contains("loops/rigid/implement.js"));
-
-    // An unimplemented mode must say so rather than point at a missing script.
-    let (_, stderr, ok) = run_workflow("implement", &["--loop=smart"]);
-    assert!(!ok, "smart must not claim success");
-    assert!(
-        stderr.contains("not available through the workflow engine"),
-        "smart should explain itself, got: {stderr}"
-    );
 
     let (_, stderr, ok) = run_workflow("implement", &["--loop=nonsense"]);
     assert!(!ok);

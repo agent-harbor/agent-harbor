@@ -18,11 +18,11 @@ Bundle: `{{BUNDLE_PATH}}`
 
 Reviews:
 
-{{REVIEW_PATHS}}
+{{REVIEWS}}
 
 ## Required output
 
-Write `{{OUTPUT_PATH}}`, one entry per finding, in exactly this format:
+Answer with one entry per finding, in exactly this format and nothing else:
 
 ```
 - STATUS: ACCEPT|ALREADY_PRESENT
@@ -33,11 +33,6 @@ Write `{{OUTPUT_PATH}}`, one entry per finding, in exactly this format:
   INSTRUCTION: <design-as-planned update instruction>
 ```
 
-Then write `{{SUMMARY_PATH}}`:
-
-```json
-{ "accepted": <count of ACCEPT entries>, "alreadyPresent": <count of ALREADY_PRESENT entries> }
-```
-
-The `accepted` count is the round's new-must-fix signal and drives the convergence gate, so
-it must match the entries above exactly.
+Do not report a count of your own. The campaign counts the `ACCEPT` entries above, and that
+count is the round's new-must-fix signal driving the convergence gate — a self-reported
+number that disagreed with the entries would corrupt the gate silently.

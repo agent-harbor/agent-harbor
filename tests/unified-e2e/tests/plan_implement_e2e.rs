@@ -669,3 +669,166 @@ async fn plan_implement_rejects_empty_milestones() {
         "Error should mention no milestones found. Got:\nstdout: {stdout}\nstderr: {stderr}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Test 10: every Axis-A loop mode dispatches through the workflow engine
+// ---------------------------------------------------------------------------
+
+/// `ah implement --loop rigid|smart|agentic|program --dry-run` must reach the
+/// Generalized Workflow Engine, run THAT MODE'S loop script, and render THAT
+/// MODE'S driver prompt — without launching anything.
+///
+/// Before M10 of `ah-workflow-commands.milestones.org`, `ah implement` had no
+/// hand-off to the engine at all: `smart` and `program` were driver strategies
+/// with no workflow-engine script behind them, so the loop body — the part an
+/// operator most wants to change — was the part they could not.
+///
+/// Each mode is asserted on something only that mode produces, so a router that
+/// collapsed two modes onto one script would fail here rather than pass by
+/// printing a shared header:
+///   - rigid/smart print the phase line and the implementation prompt;
+///   - agentic prints the supervising-agent playbook;
+///   - program prints the authoring prompt AND names the artifact it persists.
+#[tokio::test]
+async fn plan_implement_every_loop_mode_dry_runs_through_the_workflow_engine() {
+    let ah = require_ah_binary!();
+
+    let workspace = TempDir::new().unwrap();
+    let plan_path = workspace.path().join("plan.milestones.org");
+    std::fs::write(&plan_path, SIMPLE_PLAN).unwrap();
+
+    for (mode, script, marker) in [
+        (
+            "rigid",
+            "loops/rigid/implement.js",
+            "implementation -> coordinator",
+        ),
+        (
+            "smart",
+            "loops/smart/implement.js",
+            "implementation -> coordinator",
+        ),
+        (
+            "agentic",
+            "loops/agentic/implement.js",
+            "You are the supervising agent",
+        ),
+        (
+            "program",
+            "loops/program/implement.js",
+            "Author the loop program (Transparent Mode)",
+        ),
+    ] {
+        let output = std::process::Command::new(&ah)
+            .arg("implement")
+            .arg("--file")
+            .arg(&plan_path)
+            .arg("--loop")
+            .arg(mode)
+            .arg("--dry-run")
+            .current_dir(workspace.path())
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run ah implement --loop {mode}: {e}"));
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        // A workspace with no compiled `ah-lib/dist` cannot route anywhere; say
+        // so once rather than failing four times on a build artifact.
+        assert!(
+            !stderr.contains("Run `just build-loop-driver`"),
+            "the workflow scripts are not compiled; run `just build-loop-driver`"
+        );
+        assert!(
+            output.status.success(),
+            "ah implement --loop {mode} --dry-run failed:\nstdout: {stdout}\nstderr: {stderr}"
+        );
+
+        // It went through the engine, and to this mode's own loop script. The
+        // engine announces the script it yields to, which is what makes the
+        // dispatch observable from outside.
+        let normalized = stdout.replace('\\', "/");
+        assert!(
+            normalized.contains(script),
+            "--loop {mode} did not reach {script}:\n{stdout}"
+        );
+        assert!(
+            stdout.contains(marker),
+            "--loop {mode} did not render its own driver prompt:\n{stdout}"
+        );
+        // The fixed-loop modes preview the plan milestone by milestone. The
+        // agentic campaign has no per-milestone plan to preview — the supervisor
+        // picks the next one itself — so what it must carry instead is the path
+        // to the plan it was pointed at.
+        if mode == "agentic" {
+            assert!(
+                normalized.contains("plan.milestones.org"),
+                "the agentic playbook must name the plan it drives:\n{stdout}"
+            );
+        } else {
+            assert!(stdout.contains("M0"), "--loop {mode} lost M0:\n{stdout}");
+            assert!(stdout.contains("M1"), "--loop {mode} lost M1:\n{stdout}");
+        }
+        assert!(
+            stdout.contains("no agent"),
+            "--loop {mode} must state that nothing was launched:\n{stdout}"
+        );
+    }
+
+    // Nothing was launched, so nothing was written: no supervisor launch
+    // request, no authored program, no per-iteration artifacts. A `--dry-run`
+    // that left a `.ah/` behind would have done work it promised not to.
+    assert!(
+        !workspace.path().join(".ah").exists(),
+        "a dry run must not create .ah/"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 11: the milestone selector is resolved once, in ah-lib
+// ---------------------------------------------------------------------------
+
+/// A selector that names no milestone in the plan must fail, and must fail the
+/// same way for every loop mode.
+///
+/// The selector is resolved by `@agent-harbor/workflow-sdk`'s `selectMilestones`
+/// on the ah-lib side. `ah implement` still reads the plan — to decide whether
+/// there is a campaign at all, and which driver runs it — but it deliberately
+/// does NOT re-validate the selector, because two resolvers can disagree about
+/// which milestones a run covers.
+#[tokio::test]
+async fn plan_implement_rejects_an_unknown_selector_in_every_mode() {
+    let ah = require_ah_binary!();
+
+    let workspace = TempDir::new().unwrap();
+    let plan_path = workspace.path().join("plan.milestones.org");
+    std::fs::write(&plan_path, SIMPLE_PLAN).unwrap();
+
+    for mode in ["rigid", "smart", "program"] {
+        let output = std::process::Command::new(&ah)
+            .arg("implement")
+            .arg("M99")
+            .arg("--file")
+            .arg(&plan_path)
+            .arg("--loop")
+            .arg(mode)
+            .arg("--dry-run")
+            .current_dir(workspace.path())
+            .output()
+            .expect("Failed to run ah implement");
+
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !output.status.success(),
+            "--loop {mode} accepted a milestone that is not in the plan:\n{combined}"
+        );
+        assert!(
+            combined.contains("No such milestone"),
+            "--loop {mode} must name the missing milestone:\n{combined}"
+        );
+    }
+}

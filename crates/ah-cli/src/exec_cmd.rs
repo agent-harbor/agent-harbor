@@ -13,8 +13,18 @@
 //! | `@spawn-script <cmd>`    | Start `<cmd>` in the background and keep going       |
 //! | `@dry-run-prompt [mark]` | Begin a verbatim prompt block (optionally re-marked) |
 //! | `@end-dry-run-prompt`    | End the verbatim prompt block                        |
+//! | `@launch-supervisor <f>` | Launch a supervising agent under the native watchdog |
 //!
 //! Every other line is forwarded to stdout unchanged.
+//!
+//! `@launch-supervisor` is the narrow seam an *agentic* loop uses. The loop owns
+//! the part an operator wants to change — which playbook the supervisor is
+//! given, how its variables are filled in, and which completion contract the
+//! mode implies — and hands the resulting request back here as a JSON file.
+//! Process supervision itself (the shared campaign REST server, the relaunch
+//! watchdog, working-copy isolation, the agent pin and the consent boundary)
+//! stays native and shared with `ah implement`: a supervisor relaunched when it
+//! should not be is a worse bug than a seam with a JSON file in it.
 
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout
 
@@ -86,6 +96,16 @@ struct ExecContext {
     api_url: String,
     sdk_url: String,
     auth_token: String,
+    /// The task-scoped `AhSdkToken` JWT this run's workflow authorizes with.
+    ///
+    /// Distinct from `auth_token`, which is the REST API key. The SDK
+    /// middleware only engages on `Authorization: AhSdkToken <jwt>` carrying
+    /// `sdk` scope and a `taskId` claim, so the API key never authorized an SDK
+    /// call — and against a local daemon it is empty anyway.
+    sdk_token: String,
+    /// The task the workflow run is booked against, so a script that needs the
+    /// id without a round-trip through `GET /sdk` has it.
+    task_id: String,
     /// Roots tried, in order, for a relative script path.
     script_roots: Vec<PathBuf>,
     /// The `ah-lib` directory the compiled workflows were resolved from, passed
@@ -133,15 +153,25 @@ impl ExecContext {
         if !self.sdk_url.is_empty() {
             cmd.env("AH_SDK_BASE_URL", &self.sdk_url);
         }
+        // `AH_API_KEY` is what the REST client wrapper reads. Against a local
+        // daemon there is no API key at all (`AuthMethod::None`), which is
+        // fine — the daemon is not authenticating local callers.
         if !self.auth_token.is_empty() {
-            // `AH_API_KEY` is what the REST client wrapper reads; the
-            // TaskOrchestrationSDK wrapper reads `AH_SDK_TOKEN` (see
-            // `specs/Public/Task-Orchestration-SDK.md` §Language wrappers) and
-            // refuses to construct without it. Loop scripts use both, so export
-            // both — this is the local, fully-trusted context in which the spec
-            // permits a raw bearer.
             cmd.env("AH_API_KEY", &self.auth_token);
-            cmd.env("AH_SDK_TOKEN", &self.auth_token);
+        }
+        // The TaskOrchestrationSDK wrapper reads `AH_SDK_TOKEN` (see
+        // `specs/Public/Task-Orchestration-SDK.md` §Language wrappers) and
+        // refuses to construct without it. This is a *task-scoped SDK token*
+        // minted for this run's task, NOT the REST API key: exporting the API
+        // key here — as this command used to — authorized nothing, because the
+        // SDK middleware only accepts an `AhSdkToken` JWT carrying `sdk` scope
+        // and a `taskId` claim, and left every workflow failing with
+        // `AH_SDK_TOKEN is required` against a local daemon.
+        if !self.sdk_token.is_empty() {
+            cmd.env("AH_SDK_TOKEN", &self.sdk_token);
+        }
+        if !self.task_id.is_empty() {
+            cmd.env("AH_TASK_ID", &self.task_id);
         }
         // The ah-lib asset roots the loop scripts resolve playbooks and prompt
         // templates against, so they neither depend on the process CWD nor
@@ -266,6 +296,8 @@ fn pump(child: &mut Child, ctx: &ExecContext, depth: usize) -> Result<()> {
             run_nested(rest, ctx, depth, /* wait */ true)?;
         } else if let Some(rest) = line.strip_prefix("@spawn-script ") {
             run_nested(rest, ctx, depth, /* wait */ false)?;
+        } else if let Some(rest) = line.strip_prefix("@launch-supervisor ") {
+            launch_supervisor(rest.trim())?;
         } else {
             println!("{line}");
         }
@@ -317,7 +349,362 @@ fn run_nested(directive: &str, ctx: &ExecContext, depth: usize, wait: bool) -> R
     Ok(())
 }
 
+/// When the relaunch watchdog should treat an unclean supervisor exit as a
+/// benign completion rather than a crash to recover from.
+///
+/// This is the per-mode decision `ah spec refine` has always made, moved to
+/// where the mode is chosen. `None` keeps the watchdog PURE crash-resume: the
+/// supervisor decided its own turn was over, so a clean exit ends the campaign
+/// and an unclean one is a crash. `RefinementLedger` is the deterministic stop:
+/// after an unclean exit a converged ledger ends the campaign, and an
+/// unconverged one is relaunched until the mechanical gate flips.
+#[derive(serde::Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+enum CompletionProbe {
+    #[default]
+    None,
+    RefinementLedger {
+        path: PathBuf,
+    },
+}
+
+/// The launch request a loop script writes for `@launch-supervisor`.
+///
+/// Every field is something the *loop* legitimately decides (which agent, which
+/// playbook rendered into which prompt, which completion contract). Nothing here
+/// selects a credential or a transport: the campaign server is resolved on this
+/// side exactly as it is for a native campaign.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SupervisorLaunch {
+    /// The campaign agent to launch as the supervisor.
+    agent: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default = "default_working_copy")]
+    working_copy: ah_fs_snapshots::WorkingCopyMode,
+    #[serde(default)]
+    pin_agent: bool,
+    /// The working copy the supervisor runs in.
+    workspace: PathBuf,
+    /// A short human label for the launch banner.
+    campaign_label: String,
+    /// File holding the rendered driver prompt. A file rather than an inline
+    /// string because a driver playbook is thousands of characters and this
+    /// directive travels on a single line of stdout.
+    prompt_file: PathBuf,
+    #[serde(default)]
+    max_relaunches: u32,
+    /// The EXPLICIT `--auto-answer` set, or absent when the user set none.
+    #[serde(default)]
+    auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
+    #[serde(default)]
+    remote_server: Option<String>,
+    #[serde(default)]
+    completion_probe: CompletionProbe,
+}
+
+fn default_working_copy() -> ah_fs_snapshots::WorkingCopyMode {
+    ah_fs_snapshots::WorkingCopyMode::InPlace
+}
+
+/// Execute a `@launch-supervisor` directive.
+///
+/// Mirrors what the native spec-refinement campaign did inline: ensure a shared
+/// campaign REST server, wire the per-mode completion probe, run the supervisor
+/// under the relaunch watchdog, and tear the server down on every exit path.
+fn launch_supervisor(spec_path: &str) -> Result<()> {
+    let path = Path::new(spec_path.trim_matches('"'));
+    let raw = std::fs::read_to_string(path).with_context(|| {
+        format!(
+            "failed to read the @launch-supervisor request at {}",
+            path.display()
+        )
+    })?;
+    let spec: SupervisorLaunch = serde_json::from_str(&raw)
+        .with_context(|| format!("malformed @launch-supervisor request at {}", path.display()))?;
+    let prompt = std::fs::read_to_string(&spec.prompt_file).with_context(|| {
+        format!(
+            "failed to read the supervisor driver prompt at {}",
+            spec.prompt_file.display()
+        )
+    })?;
+
+    let (campaign_api_url, campaign_server) =
+        crate::implement::ensure_campaign_server(spec.remote_server.as_deref())?;
+
+    let ledger_gate;
+    let is_campaign_complete: Option<&dyn Fn() -> bool> = match &spec.completion_probe {
+        CompletionProbe::None => None,
+        CompletionProbe::RefinementLedger { path } => {
+            let ledger = path.clone();
+            ledger_gate = move || crate::spec::refinement_ledger_fully_converged(&ledger);
+            Some(&ledger_gate)
+        }
+    };
+
+    let result =
+        crate::implement::launch_agentic_supervisor(&crate::implement::AgenticSupervisorLaunch {
+            agent: &spec.agent,
+            model: spec.model.as_deref(),
+            working_copy: spec.working_copy,
+            pin_agent: spec.pin_agent,
+            workspace: &spec.workspace,
+            campaign_label: &spec.campaign_label,
+            campaign_api_url: &campaign_api_url,
+            prompt: &prompt,
+            is_campaign_complete,
+            max_relaunches: spec.max_relaunches,
+            auto_answer: spec.auto_answer.as_deref(),
+        });
+
+    if let Some(mut child) = campaign_server {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    result
+}
+
+/// The `CreateTaskRequest` a workflow run opens its task with.
+///
+/// Deliberately carries **no agents**. `create_task` fans a session out per
+/// `AgentChoice` under the default `native` executor, so an empty `agents` list
+/// is the shape that creates the task row — and therefore something the SDK can
+/// be scoped to — without launching anything. That matters twice over: a
+/// workflow run has no agent to launch (it drives providers through
+/// `POST /api/v1/ask`, which is not a session), and a launched session would
+/// start doing work the operator never asked for.
+///
+/// The prompt records what the run was, so the task reads as a unit of work in
+/// the dashboard rather than an anonymous row.
+fn workflow_task_request(
+    repo_root: &Path,
+    workflow: &str,
+    args: &[String],
+) -> ah_rest_api_contract::CreateTaskRequest {
+    use ah_rest_api_contract::{
+        CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+    };
+
+    let mut prompt = format!("ah exec {workflow}");
+    for arg in args {
+        prompt.push(' ');
+        prompt.push_str(arg);
+    }
+
+    // `create_task` rejects a relative workspace, and `--repo` may well be one
+    // (as may the `.` fallback when the cwd cannot be read). Absolutise by
+    // joining the cwd rather than canonicalising: on Windows `canonicalize`
+    // returns a `\\?\` verbatim path, which the daemon would then store as the
+    // task's workspace and hand to every path join downstream.
+    let workspace = if repo_root.is_absolute() {
+        repo_root.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(repo_root))
+            .unwrap_or_else(|_| repo_root.to_path_buf())
+    };
+
+    CreateTaskRequest {
+        org_id: None,
+        project_id: None,
+        prompt,
+        repo: RepoConfig {
+            mode: RepoMode::None,
+            url: None,
+            branch: None,
+            commit: None,
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: None,
+        workspace_path: Some(workspace.to_string_lossy().to_string()),
+        // The workflow edits the caller's checkout in place; it is the operator's
+        // own working tree, not a snapshot the server manages.
+        working_copy_mode: Some("in_place".to_string()),
+        sandbox: None,
+        secret_shielding: None,
+        sudo: None,
+        agents: Vec::new(),
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output: OutputConfig::default(),
+        task_executor: None,
+        extras: None,
+        manager: None,
+        labels: std::collections::HashMap::from([
+            ("ah.workflow".to_string(), workflow.to_string()),
+            ("ah.origin".to_string(), "ah-exec".to_string()),
+        ]),
+        webhooks: Vec::new(),
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+        task_context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+    }
+}
+
+/// How long to wait for the daemon to accept the task's terminal status.
+///
+/// The run is over by the time this fires, so the only thing left to protect is
+/// the operator's exit. `RestTarget`'s HTTP client carries no timeout of its
+/// own, so a daemon that has gone away mid-run — killed, or shut down under the
+/// workflow — would otherwise hang `ah` on its way out.
+const CLOSE_TASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Ends the task a workflow run opened, on every path out of the run.
+///
+/// The task is not bookkeeping. Opening it mints a manager-scoped SDK token for
+/// it, and `crates/ah-rest-server/src/sdk_auth.rs` only revokes that token when
+/// the task reaches a terminal status — the JWT's own expiry is thirty days
+/// out. So a run that returns without closing its task leaves a live credential
+/// behind for a month, and every `ah spec new` / `ah plan new` / `ah research`
+/// mints another. `specs/Public/Task-Orchestration-SDK.md` says the credential
+/// "expires when the task reaches a terminal status"; this type is what makes
+/// that true. The task row also stops listing as live work.
+///
+/// A guard rather than a call at the end of [`ExecArgs::run`]: the run has
+/// several `?` paths (a nested script that failed, a spawn that could not find
+/// node, a broken stdout pipe), and a fix that only closed the task on the happy
+/// path would leave the credential live in exactly the cases where something has
+/// already gone wrong.
+///
+/// **Not covered:** a killed process (SIGKILL, `taskkill /F`, a power loss).
+/// Nothing in-process runs then, and there is no reaper on the other side to
+/// pick the row up — the `tasks` table carries no owner pid, lease or heartbeat
+/// column, and the only automatic writer of `tasks.status` is the executor's
+/// per-session reconcile, which a session-less workflow task never triggers.
+/// Such a run leaves one non-terminal task whose token stays live until its
+/// 30-day expiry. Closing that hole needs task ownership recorded durably,
+/// which is a schema change and not this fix.
+///
+/// Also not covered, and deliberately: [`ExecArgs::open_workflow_task`] creating
+/// the task and then failing to mint. The guard is installed only once both have
+/// succeeded, so that path leaves a `pending` row behind — but no credential,
+/// because none was ever issued, which is what this type exists to bound.
+struct WorkflowTaskGuard {
+    target: crate::rest_cli::RestTarget,
+    task_id: String,
+    closed: bool,
+}
+
+/// The terminal status a finished workflow run maps to.
+///
+/// `completed` when the workflow script exited 0 and the engine returned Ok;
+/// `failed` for everything else — a non-zero script exit, a nested
+/// `@run-script` that failed, exhausted nesting depth, a spawn error.
+///
+/// `cancelled` is deliberately never produced here. It means "an operator called
+/// this off", which `ah exec` cannot observe: it installs no signal handler, so
+/// an interrupted run does not reach this code at all, and would be
+/// indistinguishable from a crash if it did. Reserving it keeps `cancelled`
+/// meaning something in a task listing. All three are terminal, so the
+/// credential is revoked either way — the choice is about what the row says
+/// afterwards, not about whether the token dies.
+fn terminal_status_for(outcome: &Result<()>) -> ah_rest_api_contract::TaskStatus {
+    if outcome.is_ok() {
+        ah_rest_api_contract::TaskStatus::Completed
+    } else {
+        ah_rest_api_contract::TaskStatus::Failed
+    }
+}
+
+impl WorkflowTaskGuard {
+    /// Record the terminal status the run reached.
+    ///
+    /// Never fails the run: by the time this is called the workflow has already
+    /// done (or failed to do) its work, and turning a successful `ah spec new`
+    /// into a non-zero exit because the daemon stopped answering would report
+    /// the wrong thing. A failure to revoke is loud on stderr instead, because
+    /// it means a live credential was left behind.
+    async fn close(mut self, outcome: &Result<()>) {
+        let status = terminal_status_for(outcome);
+
+        self.closed = true;
+        let request = ah_rest_server::handlers::tasks::CloseTaskRequest { status };
+        let path = format!("/api/v1/tasks/{}/close", self.task_id);
+        let call = self
+            .target
+            .post_json::<ah_rest_server::handlers::tasks::CloseTaskResponse, _>(&path, &request);
+
+        match tokio::time::timeout(CLOSE_TASK_TIMEOUT, call).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => eprintln!(
+                "warning: could not close workflow task {} ({status}): {err:#}\n\
+                 its SDK token stays valid until it expires.",
+                self.task_id
+            ),
+            Err(_elapsed) => eprintln!(
+                "warning: timed out closing workflow task {}; its SDK token stays valid \
+                 until it expires.",
+                self.task_id
+            ),
+        }
+    }
+}
+
+impl Drop for WorkflowTaskGuard {
+    /// Closing is async, so it cannot happen here — this only catches a future
+    /// edit that routes around [`WorkflowTaskGuard::close`], rather than letting
+    /// it fail silently and re-open this defect.
+    fn drop(&mut self) {
+        if !self.closed {
+            eprintln!(
+                "warning: workflow task {} was never closed; its SDK token stays valid \
+                 until it expires.",
+                self.task_id
+            );
+        }
+    }
+}
+
 impl ExecArgs {
+    /// Open the task this workflow run books its work against, and mint the
+    /// task-scoped SDK token the loop scripts authorize with.
+    ///
+    /// Both halves matter. The task is what the ask ceiling counts against and
+    /// what each ask is recorded as a sub-session of; the token is the only
+    /// credential `POST /api/v1/ask` accepts.
+    async fn open_workflow_task(
+        target: &crate::rest_cli::RestTarget,
+        repo_root: &Path,
+        workflow: &str,
+        args: &[String],
+    ) -> Result<(String, String)> {
+        let request = workflow_task_request(repo_root, workflow, args);
+        let created = target
+            .rest_client()
+            .create_task(&request)
+            .await
+            .context("Failed to open a task for this workflow run")?;
+
+        // Minted over normal REST auth. The mint route is deliberately NOT in
+        // the SDK allowlist: a task-scoped token must never be able to mint a
+        // credential for another task.
+        let minted: ah_rest_server::handlers::sdk::MintTaskSdkTokenResponse = target
+            .post_json(
+                &format!("/api/v1/tasks/{}/sdk-token", created.task_id),
+                &serde_json::json!({}),
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to mint an SDK token for workflow task {}",
+                    created.task_id
+                )
+            })?;
+
+        Ok((created.task_id, minted.token))
+    }
+
     pub async fn run(
         &self,
         repo_root: &std::path::Path,
@@ -373,11 +760,18 @@ impl ExecArgs {
         // anything needs one. Only a `--dry-run` that renders a prompt and
         // exits can skip it; making that wait turned a sub-second preview into
         // a two-minute timeout.
-        let (api_url, sdk_url, auth_token) = if self.no_daemon {
-            (String::new(), String::new(), String::new())
+        let mut task_guard: Option<WorkflowTaskGuard> = None;
+        let (api_url, sdk_url, auth_token, sdk_token, task_id) = if self.no_daemon {
+            (
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            )
         } else {
             let target = self.rest.client_or_start_local_daemon(config).await?;
-            let base_url = target.base_url();
+            let base_url = target.base_url().clone();
 
             let mut sdk_url = base_url.clone();
             if !sdk_url.path().ends_with("/api/v1/") && !sdk_url.path().ends_with("/api/v1") {
@@ -389,7 +783,29 @@ impl ExecArgs {
                 ah_rest_client::AuthMethod::Bearer(token) => token.clone(),
                 ah_rest_client::AuthMethod::None => String::new(),
             };
-            (base_url.to_string(), sdk_url.to_string(), auth_token)
+
+            // A workflow run IS a unit of work, so it gets a task, and every
+            // ask and sub-session it makes is booked against that task. This is
+            // also the only way to obtain a credential the SDK accepts: tokens
+            // are task-scoped by construction.
+            let (task_id, sdk_token) =
+                Self::open_workflow_task(&target, repo_root, &self.workflow, &self.args).await?;
+
+            // From here on the run owns a task AND a live credential for it, so
+            // every exit path below has to go through the guard.
+            task_guard = Some(WorkflowTaskGuard {
+                target,
+                task_id: task_id.clone(),
+                closed: false,
+            });
+
+            (
+                base_url.to_string(),
+                sdk_url.to_string(),
+                auth_token,
+                sdk_token,
+                task_id,
+            )
         };
 
         let ctx = ExecContext {
@@ -398,14 +814,31 @@ impl ExecArgs {
             api_url,
             sdk_url,
             auth_token,
+            sdk_token,
+            task_id,
             script_roots,
             ah_lib_root,
             ah_lib_overlay: ah_lib.overlay_path().map(Path::to_path_buf),
             ah_bin: std::env::current_exe().ok(),
         };
 
-        let mut child = ctx.spawn_streaming(&script_path, &self.args)?;
-        pump(&mut child, &ctx, 0)?;
+        // Deliberately NOT `?`-propagated: the task has to be closed before this
+        // function returns, whichever way the run ended. Adding a `?` here — or
+        // anywhere between opening the task and this line — is what put a live
+        // manager-scoped SDK token into a thirty-day orbit the first time.
+        let outcome = Self::run_script(&ctx, &script_path, &self.args).await;
+
+        if let Some(guard) = task_guard {
+            guard.close(&outcome).await;
+        }
+
+        outcome
+    }
+
+    /// Run the workflow script to completion, interpreting its directives.
+    async fn run_script(ctx: &ExecContext, script_path: &Path, args: &[String]) -> Result<()> {
+        let mut child = ctx.spawn_streaming(script_path, args)?;
+        pump(&mut child, ctx, 0)?;
 
         let status = child.wait()?;
         if !status.success() {
@@ -418,7 +851,85 @@ impl ExecArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::split_command_line;
+    use super::{CompletionProbe, SupervisorLaunch, split_command_line};
+
+    /// The `@launch-supervisor` request is a cross-language contract: an ah-lib
+    /// loop writes it and this side acts on it. A field silently defaulting the
+    /// wrong way here would change how a campaign is supervised without anyone
+    /// editing this file, so the shape is pinned by a test.
+    #[test]
+    fn a_launch_request_decodes_the_camel_case_wire_shape() {
+        let spec: SupervisorLaunch = serde_json::from_str(
+            r#"{
+                "agent": "codex",
+                "model": "o5",
+                "workingCopy": "worktree",
+                "pinAgent": true,
+                "workspace": "/repo",
+                "campaignLabel": "project=demo",
+                "promptFile": "/repo/.ah/p.md",
+                "maxRelaunches": 8,
+                "autoAnswer": ["questions", "product-decisions"],
+                "remoteServer": "http://example.invalid:7777",
+                "completionProbe": { "kind": "refinement-ledger", "path": "/repo/l.org" }
+            }"#,
+        )
+        .expect("the launch request decodes");
+
+        assert_eq!(spec.agent, "codex");
+        assert_eq!(spec.model.as_deref(), Some("o5"));
+        assert_eq!(
+            spec.working_copy,
+            ah_fs_snapshots::WorkingCopyMode::Worktree
+        );
+        assert!(spec.pin_agent);
+        assert_eq!(spec.max_relaunches, 8);
+        assert_eq!(
+            spec.auto_answer.as_deref(),
+            Some(
+                [
+                    ah_domain_types::AutoAnswerCategory::Questions,
+                    ah_domain_types::AutoAnswerCategory::ProductDecisions,
+                ]
+                .as_slice()
+            )
+        );
+        assert!(matches!(
+            spec.completion_probe,
+            CompletionProbe::RefinementLedger { .. }
+        ));
+    }
+
+    /// A request that names no completion probe must get NO probe.
+    ///
+    /// This is the agentic contract: the supervisor decided its turn was over,
+    /// so the watchdog is pure crash-resume. Defaulting to the ledger gate here
+    /// would relaunch a supervisor that had already finished — silently, and
+    /// only in production, because the ledger gate is the *other* mode's stop.
+    #[test]
+    fn a_launch_request_without_a_probe_defaults_to_crash_resume_only() {
+        let spec: SupervisorLaunch = serde_json::from_str(
+            r#"{
+                "agent": "claude",
+                "workspace": "/repo",
+                "campaignLabel": "project=demo",
+                "promptFile": "/repo/.ah/p.md"
+            }"#,
+        )
+        .expect("a minimal launch request decodes");
+
+        assert!(matches!(spec.completion_probe, CompletionProbe::None));
+        assert_eq!(
+            spec.max_relaunches, 0,
+            "an unstated relaunch budget must not invent one"
+        );
+        assert_eq!(
+            spec.working_copy,
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            "the campaign default is in-place, as it is for a native campaign"
+        );
+        assert!(spec.auto_answer.is_none());
+    }
 
     #[test]
     fn quoted_text_survives_as_one_argument() {
@@ -458,5 +969,80 @@ mod tests {
     #[test]
     fn empty_line_yields_no_tokens() {
         assert!(split_command_line("   ").is_empty());
+    }
+
+    // The task a workflow run opens exists so the run's asks have something to
+    // be scoped and billed to — not so an agent gets launched. `create_task`
+    // fans a session out per `AgentChoice` under the default `native` executor,
+    // so the empty agent list is load-bearing: adding one here would silently
+    // start an agent session on every `ah spec new`.
+    #[test]
+    fn a_workflow_task_names_no_agent_to_launch() {
+        let request = super::workflow_task_request(
+            std::path::Path::new("/repo"),
+            "spec",
+            &["new".to_string(), "--quick".to_string()],
+        );
+
+        assert!(
+            request.agents.is_empty(),
+            "a workflow run must not launch an agent session"
+        );
+        assert!(
+            request.task_executor.is_none(),
+            "the default (native) executor is the one that launches nothing without agents"
+        );
+        assert!(request.fleet.is_none());
+        // The prompt is what makes the row legible in a dashboard.
+        assert_eq!(request.prompt, "ah exec spec new --quick");
+        assert_eq!(
+            request.labels.get("ah.workflow").map(String::as_str),
+            Some("spec")
+        );
+    }
+
+    // Which terminal status a run maps to. A run that ended badly must not be
+    // filed as `completed` — the row is what an operator reads afterwards — and
+    // neither outcome may be left non-terminal, because a non-terminal task
+    // keeps its 30-day SDK token alive (see `WorkflowTaskGuard`).
+    #[test]
+    fn a_finished_run_maps_onto_a_terminal_status_either_way() {
+        use ah_rest_api_contract::TaskStatus;
+
+        assert_eq!(
+            super::terminal_status_for(&Ok(())),
+            TaskStatus::Completed,
+            "a workflow script that exited 0 completed"
+        );
+        assert_eq!(
+            super::terminal_status_for(&Err(anyhow::anyhow!(
+                "Workflow script failed with status exit code: 1"
+            ))),
+            TaskStatus::Failed,
+            "a run that bailed must not be filed as completed"
+        );
+        // `cancelled` belongs to an operator calling a task off; `ah exec`
+        // installs no signal handler and so can never observe one.
+        for outcome in [Ok(()), Err(anyhow::anyhow!("any failure"))] {
+            assert_ne!(super::terminal_status_for(&outcome), TaskStatus::Cancelled);
+        }
+    }
+
+    // `create_task` rejects a relative workspace outright, and `--repo` may be
+    // one. A 400 here would fail every workflow run with a message about
+    // workspace paths rather than anything the operator did.
+    #[test]
+    fn a_relative_repo_root_becomes_an_absolute_workspace() {
+        let request = super::workflow_task_request(std::path::Path::new("sub/dir"), "plan", &[]);
+        let workspace = request.workspace_path.expect("a workspace path");
+        assert!(
+            std::path::Path::new(&workspace).is_absolute(),
+            "workspace must be absolute, got {workspace}"
+        );
+        assert!(
+            !workspace.starts_with(r"\\?\"),
+            "a verbatim path would be stored and re-joined downstream: {workspace}"
+        );
+        assert!(workspace.replace('\\', "/").ends_with("sub/dir"));
     }
 }

@@ -32,7 +32,8 @@ Read the review pack at `{{BUNDLE_PATH}}`.
 
 ## Required output
 
-Write your review to `{{OUTPUT_PATH}}`.
+Return the review itself as your answer — the findings, then the mandatory external
+dependencies section. The campaign records it; you do not write any file.
 
 Do NOT edit any specification file. Reviewing and applying are separate steps on purpose:
 a reviewer who edits loses the independence that makes the review worth running.

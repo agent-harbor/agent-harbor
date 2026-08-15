@@ -204,6 +204,45 @@ vm-starting-point-contract = { max-threads = 1 }
 # concurrent image builds and container lifecycle calls overwhelming the shared
 # runtime during a workspace-wide test burst.
 devcontainer-image-launch-live = { max-threads = 1 }
+# Every loop-mode E2E case starts its OWN `ah` daemon, and it must: the daemon
+# is what dispatches to a provider, so it has to inherit the PATH carrying that
+# test's scripted agent. Sharing the host daemon would answer every test from
+# whatever agents the developer happens to have installed.
+#
+# The cap was originally 2, for "cold daemons exiting during initialisation
+# before signalling readiness" — read at the time as start-up contention. It was
+# not: the daemon binds a recording-aggregator endpoint whose address comes from
+# `ah_core::task_manager_wire`, not from `AH_HOME`, and two daemons cannot hold
+# one. M11 gave each case its own `AH_SOCKET_DIR` / `AH_TASK_MANAGER_PIPE`, which
+# is what Auto-Daemonization.md already required of any AH_HOME-scoped daemon,
+# and with the control socket (`$AH_HOME/daemon.sock`) and the ACP socket
+# (`--acp-uds $AH_HOME/acp.sock`) already derived from `AH_HOME`, all three
+# per-user endpoints are now per-test.
+#
+# So the collision cause is gone and what is left is ordinary CPU cost. Measured
+# on a 24-core host over five full runs, 98/98 green on every one: at 2 threads
+# 1022s and 1012s; at 6 threads 364s, 369s and 369s. The intermittent nextest
+# LEAK is NOT a function of this number — it appeared on 2 of the five runs (two
+# cases at 2 threads, six at 6) and on none of the other three, which is the same
+# come-and-go the loop-mode suite already had. Raise further only with the same
+# evidence: daemon start-up is still each case's fixed cost, so the return
+# flattens well before core count.
+loop-modes-e2e = { max-threads = 6 }
+
+[[profile.default.overrides]]
+# See the `loop-modes-e2e` group above: a cold daemon plus a full loop is
+# comfortably a 30s test on a debug build, so the default "slow at 30s, dead at
+# 60s" would kill healthy cases. The cap still fails a genuinely wedged loop.
+#
+# The budget is 5 periods rather than 3 because the session-driven modes are
+# whole campaigns: `ah implement --loop smart` runs two iterations of
+# implementation → coordination → two concurrent reviewers → supervisor →
+# Manager heartbeat, each an agent session with its own launch, and
+# `ah spec refine --loop smart` runs four review rounds. Both land around 70-150s
+# on a debug build with the group at two threads.
+filter = 'package(loop-modes-e2e)'
+test-group = 'loop-modes-e2e'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # The production WebUI CSR test executes a real Nix build and validates the

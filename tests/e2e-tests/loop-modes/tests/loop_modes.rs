@@ -26,7 +26,7 @@ macro_rules! require_ah {
                 concat!(module_path!(), "::", line!()),
                 "the `ah` binary has not been built",
             );
-            return;
+            return Default::default();
         }
     };
 }
@@ -34,6 +34,11 @@ macro_rules! require_ah {
 fn setup(agent: &str, scenario: &str) -> LoopModeTest {
     LoopModeTest::new(agent, scenario).expect("prepare loop-mode test")
 }
+
+/// The line `ah spec new --deep` prints when generation ends and the refinement
+/// campaign begins. Both the assertion and the stop condition read it, so the
+/// two can never drift apart.
+const HANDOFF_TO_REFINEMENT: &str = "handing off to the refinement campaign";
 
 // ---------------------------------------------------------------------------
 // ah spec new
@@ -75,6 +80,41 @@ fn drive_spec_new_quick(agent: &str) {
     // Quick "skips refinement entirely" — no index, no deep documents.
     assert!(!t.exists("specs/demo/Spec-Index.md"));
     assert!(!t.exists("specs/demo/PRD.md"));
+
+    // The run must not outlive itself.
+    //
+    // `ah exec` opens a task per workflow run and mints a manager-scoped SDK
+    // token for it. That token's own JWT expiry is THIRTY DAYS out, and the
+    // daemon's only early revocation is `ensure_task_not_terminal` — the task
+    // reaching a terminal status. So a run that ends without closing its task
+    // leaves a live credential behind for a month, and every `ah spec new` /
+    // `ah plan new` / `ah research` mints another;
+    // `specs/Public/Task-Orchestration-SDK.md` promises the opposite. The task
+    // row also keeps listing as live work in the dashboard.
+    //
+    // This is asserted here, on a real end-to-end run, because the property is
+    // about the CLI actually making the call — a server-side test of the close
+    // route would pass just as happily with nothing calling it.
+    let tasks = t.workflow_tasks();
+    assert_eq!(
+        tasks.len(),
+        1,
+        "the run should have opened exactly one workflow task: {tasks:#?}"
+    );
+    let task = &tasks[0];
+    assert!(
+        task.prompt.starts_with("ah exec spec new"),
+        "unexpected workflow task: {task:#?}"
+    );
+    assert_eq!(
+        task.status, "completed",
+        "a workflow run that succeeded must leave its task terminal, not {}",
+        task.status
+    );
+    assert!(
+        !t.sdk_token_is_honoured(&task.id),
+        "the finished run's task still honours SDK tokens; its credential outlives it"
+    );
 }
 
 fn drive_spec_new_deep(agent: &str) {
@@ -83,8 +123,9 @@ fn drive_spec_new_deep(agent: &str) {
 
     // Deep is "generate THEN refine to the convergence gate". Only the first
     // half runs on the seam this harness scripts — the campaign it hands off to
-    // orchestrates sub-sessions through the SDK, and is covered by the
-    // `spec_refine_*` modes. So the child is bounded and generation asserted.
+    // launches a supervising agent, and is covered by the `spec_refine_*`
+    // modes. So the run is stopped at the hand-off line and generation is
+    // asserted; the deadline is the backstop for a run that never gets there.
     let stdout = t.run_ah_bounded(
         &[
             "spec",
@@ -98,6 +139,7 @@ fn drive_spec_new_deep(agent: &str) {
             "Build a task manager with offline-first sync",
         ],
         25,
+        Some(HANDOFF_TO_REFINEMENT),
     );
 
     for file in ["PRD.md", "Architecture.md", "API.md", "Spec-Index.md"] {
@@ -120,7 +162,7 @@ fn drive_spec_new_deep(agent: &str) {
     // The handoff into refinement is what makes deep "deep", and the loop
     // itself emits it — addressed at the project directory this run wrote.
     assert!(
-        stdout.contains("handing off to the refinement campaign"),
+        stdout.contains(HANDOFF_TO_REFINEMENT),
         "deep mode must announce the refinement phase; stdout was:
 {stdout}"
     );
@@ -320,21 +362,28 @@ fn drive_research_halt(agent: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// ah spec refine — scenarios exist, the loops are not wired to ah-lib yet
+// ah spec refine
 // ---------------------------------------------------------------------------
 
-fn drive_spec_refine(agent: &str, loop_mode: &str) {
-    require_ah!();
-    let t = setup(agent, "spec-refine-converges.yaml");
+/// The document the campaign refines, and the one finding the scenario raises
+/// about it. Small on purpose: the campaign's shape is what is under test, not
+/// the size of the corpus.
+const REFINEMENT_SUBJECT: &str =
+    "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n";
 
+fn setup_spec_refine(agent: &str) -> LoopModeTest {
+    let t = setup(agent, "spec-refine-converges.yaml");
     std::fs::create_dir_all(t.workspace().join("specs/demo")).unwrap();
     std::fs::write(
         t.workspace().join("specs/demo/Architecture.md"),
-        "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n",
+        REFINEMENT_SUBJECT,
     )
     .unwrap();
+    t
+}
 
-    t.run_ah_ok(&[
+fn spec_refine_args<'a>(loop_mode: &'a str, reviewers: &'a str) -> Vec<&'a str> {
+    vec![
         "spec",
         "refine",
         "--loop",
@@ -345,25 +394,778 @@ fn drive_spec_refine(agent: &str, loop_mode: &str) {
         "--output-dir",
         "specs",
         "--reviewers",
-        &format!("{agent}:alpha,{agent}:beta"),
+        reviewers,
         "--until-converged",
-    ]);
+    ]
+}
+
+/// A fixed-loop refinement campaign runs to the mechanical convergence gate.
+///
+/// Every step is real: the reviews, the frame challenge and the triages go out
+/// over `ah ask`, the apply step is a spawned agent SESSION that edits the
+/// document in place, the gutting floor and the voice lint run over what it
+/// left, each round is checkpointed into git, and the verdict is re-read from
+/// the durable ledger the native writer produced.
+fn drive_spec_refine_fixed(agent: &str, loop_mode: &str) {
+    require_ah!();
+    let t = setup_spec_refine(agent);
+    let reviewers = format!("{agent}:alpha,{agent}:beta");
+
+    t.run_ah_ok(&spec_refine_args(loop_mode, &reviewers));
 
     let ledger = t.read("specs/.spec-refinement/demo.milestones.org");
     assert!(
         ledger.contains(":convergence_verdict: converged"),
         "the campaign must reach the gate; ledger was:\n{ledger}"
     );
+
+    // The convergence is the GATE's, reached over real rounds — not a verdict
+    // any one round announced. The gate needs two clean rounds from two distinct
+    // reviewers, so a campaign that converged must have recorded the unclean
+    // rounds before them.
+    assert!(
+        ledger.contains(":convergence_verdict: needs_changes"),
+        "convergence must be REACHED, not declared on the first round; ledger was:\n{ledger}"
+    );
+
+    // The apply session actually edited the document, and edited it in place:
+    // the original line survives and the finding's requirement is beside it.
+    let refined = t.read("specs/demo/Architecture.md");
+    assert!(
+        refined.contains("Keep the first release simple."),
+        "the apply step must EDIT the document, not replace it:\n{refined}"
+    );
+    assert!(
+        refined.contains("retry budget"),
+        "the accepted finding must be applied to the document:\n{refined}"
+    );
+
+    // Delivery is `commit` by default, so each applying round is a checkpoint in
+    // the repository rather than an uncommitted edit.
+    let log = std::process::Command::new("git")
+        .args(["log", "--oneline"])
+        .current_dir(t.workspace())
+        .output()
+        .expect("read the workspace's git log");
+    let log = String::from_utf8_lossy(&log.stdout);
+    assert!(
+        log.contains("spec(refine): checkpoint round 1 for full-spec"),
+        "each applying round must be checkpointed; git log was:\n{log}"
+    );
 }
 
 fn drive_spec_refine_rigid(agent: &str) {
-    drive_spec_refine(agent, "rigid");
+    drive_spec_refine_fixed(agent, "rigid");
 }
 fn drive_spec_refine_smart(agent: &str) {
-    drive_spec_refine(agent, "smart");
+    drive_spec_refine_fixed(agent, "smart");
 }
+
+/// `--loop agentic` hands the campaign to a supervising agent, and a clean exit
+/// from that agent ends it.
+///
+/// This mode asserts a different property from the fixed loops, and the reason
+/// is the mode's own definition rather than a gap in the harness. `agentic` has
+/// NO fixed loop and no completion probe: the supervisor reads the suite,
+/// decides every step live, and ends its own turn when it judges the critical
+/// findings exhausted. A scripted stand-in cannot reproduce that judgement, and
+/// one that instead ran the rigid sub-tools until the ledger said `converged`
+/// would report convergence whatever the agentic hand-off did — a test that
+/// cannot fail for the reason it exists.
+///
+/// So what is asserted here is what this mode actually owns end to end:
+///
+/// 1. the canonical playbook reaches the supervising AGENT, rendered with this
+///    campaign's own variables — the hand-off from `ah spec refine` through
+///    `ah exec`, the ah-lib loop, `@launch-supervisor` and the watchdog, all of
+///    it real;
+/// 2. the supervisor's clean exit ENDS the campaign. The watchdog is pure
+///    crash-resume in this mode (`maxRelaunches` is a crash budget, not an
+///    iteration count), so a supervisor that said it was done must not be
+///    launched again.
 fn drive_spec_refine_agentic(agent: &str) {
-    drive_spec_refine(agent, "agentic");
+    require_ah!();
+    let t = setup_spec_refine(agent);
+    let reviewers = format!("{agent}:alpha,{agent}:beta");
+
+    t.run_ah_ok(&spec_refine_args("agentic", &reviewers));
+
+    let trace = t.prompt_trace();
+    assert!(
+        trace.contains("You are the supervising agent for a spec-refinement campaign"),
+        "the campaign must hand the canonical playbook to a supervising agent; prompts seen:\n{trace}"
+    );
+    // Rendered with THIS campaign's variables, not left as a template. The
+    // ledger path is the one the run created, and the project name is the one
+    // the operator asked for.
+    let ledger_path = t.workspace().join("specs/.spec-refinement/demo.milestones.org");
+    assert!(
+        trace.contains("project `demo`"),
+        "the playbook must be rendered with the campaign's project; prompts seen:\n{trace}"
+    );
+    // Separators are normalised on both sides before comparing: the loop
+    // resolves the ledger with `path.resolve`, which on Windows yields a
+    // `\\?\`-prefixed path with backslashes. Which spelling the platform
+    // produced is not the property under test; naming the run's own ledger is.
+    let slashes = |path: &str| path.replace('\\', "/");
+    assert!(
+        slashes(&trace).contains(&slashes(&ledger_path.display().to_string())),
+        "the playbook must name the ledger this run created ({}); prompts seen:\n{trace}",
+        ledger_path.display()
+    );
+    assert!(
+        !trace.contains("${project_name}") && !trace.contains("${milestone_file_path}"),
+        "the playbook reached the agent with placeholders unsubstituted:\n{trace}"
+    );
+
+    // The supervisor ran ONCE. A relaunch would append a second copy of the same
+    // playbook to the trace, which is how a watchdog that ignored a clean exit
+    // would show up here.
+    assert_eq!(
+        trace
+            .matches("You are the supervising agent for a spec-refinement campaign")
+            .count(),
+        1,
+        "a supervisor that ended its turn cleanly must not be relaunched; prompts seen:\n{trace}"
+    );
+
+    // The campaign still bootstrapped its durable ledger before handing over —
+    // the supervisor is given a file that exists, not one it has to invent.
+    assert!(
+        t.exists("specs/.spec-refinement/demo.milestones.org"),
+        "the campaign must create the ledger it hands the supervisor"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ah implement — the milestone status transition
+// ---------------------------------------------------------------------------
+
+/// A plan whose single milestone is already satisfied, so the closure gate would
+/// accept it. What the run is watched for is the transition INTO the work.
+const IMPLEMENT_PLAN: &str = r#"#+TITLE: Probe
+
+* Document
+  :PROPERTIES:
+  :next_steps: Begin M0
+  :last_updated: 2026-08-15
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Observe the milestone status transition
+  :related_specs:
+  :END:
+
+  Context.
+
+* Milestones
+
+** M0: Bootstrap
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [x] Nothing to do
+
+*** Verification
+    - test_name: test_nothing
+      description: nothing to run
+      status: passed
+"#;
+
+/// `ah implement --loop rigid|smart` drives a milestone to closure, through the
+/// real binary, with every phase scripted at the agent seam.
+///
+/// Every phase of `ah implement` is a spawned agent SESSION rather than an
+/// `ah ask` dispatch, so this whole driver exists only because the harness pins
+/// the SESSION seam's agent too. What runs unmodified is everything else: the
+/// engine hand-off, the ah-lib loop body, the prompt rendering, the milestone
+/// writer, the reviewer fan-out and — the part no scenario can talk its way
+/// past — `ah milestone complete`'s integrity gate.
+fn drive_implement_fixed(agent: &str, loop_mode: &str) -> String {
+    require_ah!();
+    let t = setup(agent, "implement-campaign.yaml");
+    std::fs::write(t.workspace().join("plan.milestones.org"), IMPLEMENT_PLAN)
+        .expect("write the plan");
+
+    let (stdout, stderr, ok) = t.run_ah(&[
+        "implement",
+        "--file",
+        "plan.milestones.org",
+        "--loop",
+        loop_mode,
+        "--agent",
+        agent,
+    ]);
+    let trace = t.prompt_trace();
+    assert!(
+        ok,
+        "the campaign must close the milestone:\n{stdout}\n{stderr}\n--- prompts seen ---\n{trace}"
+    );
+
+    assert!(
+        stdout.replace('\\', "/").contains(&format!("loops/{loop_mode}/implement.js")),
+        "`ah implement --loop {loop_mode}` must run ITS OWN loop script; stdout was:\n{stdout}"
+    );
+
+    // Each fixed phase reached the agent, and the reviewers went out as TWO
+    // independent lenses rather than one prompt sent twice.
+    for phase in [
+        "Implement milestone M0",
+        "Coordinate milestone M0",
+        "Review the implementation of milestone M0",
+        "You are the supervisor for milestone M0",
+    ] {
+        assert!(
+            trace.contains(phase),
+            "the {phase:?} phase never reached the agent; prompts seen:\n{trace}"
+        );
+    }
+    assert!(
+        trace.contains("correctness and completeness")
+            && trace.contains("design, risk and maintainability"),
+        "both reviewer lenses must be dispatched; prompts seen:\n{trace}"
+    );
+
+    // The implementation session ran IN the workspace, with the tools to change
+    // it — a phase that only answered would leave nothing behind.
+    assert!(
+        t.exists(".ah/implementer-was-here.txt"),
+        "the implementation session must run in the workspace"
+    );
+
+    // The supervisor's first decision was `CONTINUE`, so the loop went round
+    // again instead of closing on the first pass.
+    assert!(
+        stdout.contains("supervisor: CONTINUE") && stdout.contains("supervisor: COMPLETE"),
+        "the iteration loop must run past a CONTINUE; stdout was:\n{stdout}"
+    );
+
+    // Closure is the GATE's, not the supervisor's: `COMPLETE` is a
+    // recommendation and `ah milestone complete` runs `ah lint` plus the
+    // milestone-check gates before it writes anything.
+    let plan = t.read("plan.milestones.org");
+    assert!(
+        plan.contains(":status: completed"),
+        "the milestone must close through the integrity gate; plan was:\n{plan}"
+    );
+    assert!(
+        stdout.contains("closed through the integrity gate"),
+        "closure must run through `ah milestone complete`; stdout was:\n{stdout}"
+    );
+
+    // A workflow run IS a unit of work, so it gets a task — the thing every ask
+    // and sub-session it makes is booked against — and the run that opened it
+    // must end it, which is what revokes the task-scoped SDK credential.
+    let tasks = t.workflow_tasks();
+    assert_eq!(
+        tasks.len(),
+        1,
+        "the run should have opened exactly one workflow task: {tasks:#?}"
+    );
+    assert!(
+        tasks[0].prompt.starts_with("ah exec implement"),
+        "unexpected workflow task: {:#?}",
+        tasks[0]
+    );
+    // Asserted through the CREDENTIAL rather than through the listed status:
+    // `ensure_task_not_terminal` reads the task's own stored status, which is
+    // what revokes the token, while the list response reconciles a status from
+    // the task's sessions and so reports what those sessions are doing rather
+    // than what the run recorded.
+    assert!(
+        !t.sdk_token_is_honoured(&tasks[0].id),
+        "the finished run's task still honours SDK tokens; its credential outlives it \
+         (listed status was {:?})",
+        tasks[0].status
+    );
+
+    trace
+}
+
+/// `--loop rigid` runs the fixed body with NOTHING injected between iterations.
+///
+/// The absence is asserted, not assumed: it is the whole difference from smart,
+/// and a rigid loop that had grown a Manager would otherwise pass both drivers.
+fn drive_implement_rigid(agent: &str) {
+    // Skipped HERE as well as inside `drive_implement_fixed`: an unbuilt `ah`
+    // makes that helper return an empty trace, and a driver that then asserted
+    // over the empty trace would report a heartbeat regression on a host that
+    // never ran the loop at all.
+    require_ah!();
+    let trace = drive_implement_fixed(agent, "rigid");
+    assert!(
+        !trace.contains("# Milestone Campaign Heartbeat"),
+        "rigid injects nothing between iterations; prompts seen:\n{trace}"
+    );
+}
+
+/// `--loop smart` is the same fixed body plus a Manager heartbeat between
+/// iterations.
+///
+/// The shared body is asserted by `drive_implement_fixed`; what smart adds is
+/// asserted here, over the SAME run, so a heartbeat that stopped firing fails as
+/// itself rather than as "rigid and smart both still pass".
+fn drive_implement_smart(agent: &str) {
+    // See `drive_implement_rigid`: without this, an unbuilt `ah` FAILS the smart
+    // drivers — the empty trace carries no heartbeat — instead of skipping them.
+    require_ah!();
+    let trace = drive_implement_fixed(agent, "smart");
+    assert!(
+        trace.contains("# Milestone Campaign Heartbeat"),
+        "smart must ask the Manager between iterations; prompts seen:\n{trace}"
+    );
+    assert!(
+        !trace.contains("You are the supervising agent for a milestone-implementation campaign"),
+        "smart is a FIXED loop with a Manager, not a supervising-agent campaign; \
+         prompts seen:\n{trace}"
+    );
+}
+
+/// `--loop agentic` hands the campaign to a supervising agent, and a clean exit
+/// from that agent ends it.
+///
+/// The same reasoning as `drive_spec_refine_agentic`: this mode has no fixed
+/// loop, so a scripted stand-in cannot honestly drive the campaign, and one that
+/// closed the milestone with the rigid sub-tools would pass whatever the agentic
+/// hand-off did. What is asserted is the hand-off and the exit contract.
+fn drive_implement_agentic(agent: &str) {
+    require_ah!();
+    let t = setup(agent, "implement-campaign.yaml");
+    std::fs::write(t.workspace().join("plan.milestones.org"), IMPLEMENT_PLAN)
+        .expect("write the plan");
+
+    let (stdout, stderr, ok) = t.run_ah(&[
+        "implement",
+        "--file",
+        "plan.milestones.org",
+        "--loop",
+        "agentic",
+        "--agent",
+        agent,
+    ]);
+    let trace = t.prompt_trace();
+    assert!(ok, "{stdout}\n{stderr}\n--- prompts seen ---\n{trace}");
+
+    assert!(
+        stdout.replace('\\', "/").contains("loops/agentic/implement.js"),
+        "`ah implement --loop agentic` must run its own loop script; stdout was:\n{stdout}"
+    );
+    assert!(
+        trace.contains("You are the supervising agent for a milestone-implementation campaign"),
+        "the campaign must hand the canonical playbook to a supervising agent; prompts seen:\n{trace}"
+    );
+    // Rendered with THIS campaign's variables rather than left as a template.
+    let plan_path = t.workspace().join("plan.milestones.org");
+    let slashes = |path: &str| path.replace('\\', "/");
+    assert!(
+        slashes(&trace).contains(&slashes(&plan_path.display().to_string())),
+        "the playbook must name the plan this run was given ({}); prompts seen:\n{trace}",
+        plan_path.display()
+    );
+    assert!(
+        !trace.contains("${milestone_file_path}") && !trace.contains("${workspace}"),
+        "the playbook reached the agent with placeholders unsubstituted:\n{trace}"
+    );
+    // The supervisor ran ONCE: a watchdog that ignored a clean exit would put a
+    // second copy of the same playbook in the trace.
+    assert_eq!(
+        trace
+            .matches("You are the supervising agent for a milestone-implementation campaign")
+            .count(),
+        1,
+        "a supervisor that ended its turn cleanly must not be relaunched; prompts seen:\n{trace}"
+    );
+}
+
+/// `--loop program` has the Manager AUTHOR the loop, then runs what it wrote.
+///
+/// The authoring turn is a session, so before M11 this mode could only be tested
+/// from a pre-authored artifact — which is still covered, for the environment
+/// contract, by `program_mode_runs_the_authored_loop_with_the_campaign_environment`.
+/// Here the Manager writes the program for real, the loop records its provenance,
+/// and the engine runs it: the whole seam, end to end.
+fn drive_implement_program(agent: &str) {
+    require_ah!();
+    let t = setup(agent, "implement-campaign.yaml");
+    std::fs::write(t.workspace().join("plan.milestones.org"), IMPLEMENT_PLAN)
+        .expect("write the plan");
+
+    let (stdout, stderr, ok) = t.run_ah(&[
+        "implement",
+        "--file",
+        "plan.milestones.org",
+        "--loop",
+        "program",
+        "--agent",
+        agent,
+    ]);
+    let trace = t.prompt_trace();
+    assert!(ok, "{stdout}\n{stderr}\n--- prompts seen ---\n{trace}");
+
+    assert!(
+        trace.contains("# Author the loop program (Transparent Mode)"),
+        "the Manager's authoring turn must reach the agent; prompts seen:\n{trace}"
+    );
+    // The artifact is PERSISTED, not piped — the mode exists so a human can read
+    // what the Manager wrote — and its provenance is recorded before it runs, so
+    // a later run can tell it apart from a file of unknown origin.
+    assert!(
+        t.exists(".ah/task-loop.mjs"),
+        "the authored program must be persisted where a human can read it"
+    );
+    assert!(
+        t.exists(".ah/task-loop.provenance.json"),
+        "the loop must record what it authored, and for which campaign"
+    );
+    assert!(
+        t.read(".ah/task-loop.provenance.json").contains("plan.milestones.org"),
+        "the provenance record must name the campaign the program was authored for"
+    );
+    // Authored, therefore trusted: no `--allow-unverified-program` was passed and
+    // none was needed.
+    assert!(
+        !stdout.contains("running an UNVERIFIED loop program"),
+        "a program this campaign authored must not need accepting:\n{stdout}"
+    );
+
+    // …and then it RAN, as a first-class loop script under the engine.
+    assert!(
+        stdout.contains("---- BEGIN LOOP PROGRAM ----"),
+        "the program that ran must be in the run's own log:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("AUTHORED PROGRAM RUNNING"),
+        "the engine must run the program the Manager authored:\n{stdout}"
+    );
+    let plan = t.read("plan.milestones.org");
+    assert!(
+        plan.contains(":status: completed"),
+        "the authored program must drive the milestone through the closure gate; plan was:\n{plan}"
+    );
+}
+
+/// A campaign that never earns closure FAILS, rather than reporting success over
+/// work that did not happen.
+///
+/// The supervisor here only ever says `CONTINUE`, so the iteration budget runs
+/// out with the milestone still open. Before M11 this property was asserted by
+/// accident — every session failed, so every run failed — which stopped being a
+/// test the moment the sessions started working. It is asserted deliberately now.
+///
+/// Not expanded over the agent matrix: it is a property of the loop's own
+/// bookkeeping, and the per-agent seam is covered by the modes above.
+#[test]
+fn a_milestone_that_never_closes_fails_the_run_and_stays_open() {
+    require_ah!();
+    let t = setup("claude", "implement-never-closes.yaml");
+    std::fs::write(t.workspace().join("plan.milestones.org"), IMPLEMENT_PLAN)
+        .expect("write the plan");
+
+    let (stdout, stderr, ok) = t.run_ah(&[
+        "implement",
+        "--file",
+        "plan.milestones.org",
+        "--loop",
+        "rigid",
+        "--agent",
+        "claude",
+        "--max-retries",
+        "2",
+    ]);
+
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        !ok,
+        "a milestone that did not close must fail the run:\n{combined}"
+    );
+    assert!(
+        combined.contains("did not close after"),
+        "the failure must say what did not happen:\n{combined}"
+    );
+    let plan = t.read("plan.milestones.org");
+    assert!(
+        plan.contains(":status: in_progress") && !plan.contains(":status: completed"),
+        "an unclosed milestone must stay open; plan was:\n{plan}"
+    );
+}
+
+/// A stand-in for what the Manager authors: it only reports the environment it
+/// was handed, which is the part of the contract the engine owes it.
+const AUTHORED_PROGRAM: &str = r#"console.log('AUTHORED PROGRAM RUNNING');
+console.log('ah bin:', process.env.AH_BIN ? 'present' : 'MISSING');
+console.log('sdk token:', process.env.AH_SDK_TOKEN ? 'present' : 'MISSING');
+console.log('task id:', process.env.AH_TASK_ID ? 'present' : 'MISSING');
+console.log('args:', process.argv.slice(2).join(' '));
+"#;
+
+/// A program of unknown provenance is REFUSED rather than run.
+///
+/// `.ah/task-loop.mjs` is an ordinary path in the workspace: a program committed
+/// to the repository, or left behind by a different campaign, sits exactly
+/// there — and `--loop program` runs whatever it finds with this run's live
+/// task-scoped SDK credential. So an artifact the loop cannot show it authored
+/// for THIS campaign does not run until the operator says so.
+///
+/// This is the same pre-authored entry point the environment test uses; the
+/// difference is only whether the operator accepted it, which is the whole
+/// property.
+#[test]
+fn program_mode_refuses_an_artifact_it_did_not_author() {
+    require_ah!();
+    let t = setup("claude", "implement-milestone-status.yaml");
+
+    std::fs::write(t.workspace().join("plan.milestones.org"), IMPLEMENT_PLAN)
+        .expect("write the plan");
+    std::fs::create_dir_all(t.workspace().join(".ah")).expect("create .ah");
+    std::fs::write(t.workspace().join(".ah/task-loop.mjs"), AUTHORED_PROGRAM)
+        .expect("plant a foreign loop program");
+
+    let (stdout, stderr, ok) = t.run_ah(&[
+        "implement",
+        "--file",
+        "plan.milestones.org",
+        "--loop",
+        "program",
+    ]);
+
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        !ok,
+        "a program with no provenance must not run:\n{combined}"
+    );
+    assert!(
+        combined.contains("no provenance record"),
+        "the refusal must say WHY the artifact was not trusted:\n{combined}"
+    );
+    // Refused means refused: the program did not run, so it printed nothing.
+    assert!(
+        !stdout.contains("AUTHORED PROGRAM RUNNING"),
+        "the refused program ran anyway:\n{combined}"
+    );
+}
+
+/// `--loop program` runs the authored loop as a first-class loop script.
+///
+/// The mode's whole shape is "the Manager authors a deterministic program, and
+/// that program then runs". The authoring turn is an agent SESSION this harness
+/// cannot script, so the artifact is pre-authored here and accepted explicitly
+/// with `--allow-unverified-program` — which is the supported way to run a
+/// hand-written program, and the only way to run one this campaign did not
+/// author (see `program_mode_refuses_an_artifact_it_did_not_author`).
+///
+/// What is asserted is the half that has no other coverage: the engine runs the
+/// authored program with the campaign environment already exported. Without
+/// `AH_SDK_TOKEN` / `AH_TASK_ID` an authored program cannot reach the SDK at all,
+/// and without `AH_BIN` it would shell out to whatever `ah` is on PATH — an older
+/// installed one, in the case this variable exists for.
+#[test]
+fn program_mode_runs_the_authored_loop_with_the_campaign_environment() {
+    require_ah!();
+    let t = setup("claude", "implement-milestone-status.yaml");
+
+    std::fs::write(t.workspace().join("plan.milestones.org"), IMPLEMENT_PLAN)
+        .expect("write the plan");
+    std::fs::create_dir_all(t.workspace().join(".ah")).expect("create .ah");
+    std::fs::write(t.workspace().join(".ah/task-loop.mjs"), AUTHORED_PROGRAM)
+        .expect("pre-author the loop program");
+
+    let (stdout, stderr, ok) = t.run_ah(&[
+        "implement",
+        "--file",
+        "plan.milestones.org",
+        "--loop",
+        "program",
+        "--allow-unverified-program",
+    ]);
+
+    assert!(ok, "the authored program run failed:\n{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("running an UNVERIFIED loop program")
+            || stderr.contains("running an UNVERIFIED loop program"),
+        "accepting an unverified program must be stated, not silent:\n{stdout}\n{stderr}"
+    );
+    // Whatever runs is printed first, and printed INDENTED — the engine reads a
+    // loop's stdout for `@`-prefixed directives, so an unindented echo would let
+    // a program's source issue directives before the program ran.
+    assert!(
+        stdout.contains("---- BEGIN LOOP PROGRAM ----"),
+        "the program that ran must be in the run's own log:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("AUTHORED PROGRAM RUNNING"),
+        "the engine must actually run the authored program:\n{stdout}"
+    );
+    for expected in ["ah bin: present", "sdk token: present", "task id: present"] {
+        assert!(
+            stdout.contains(expected),
+            "the authored program was handed an incomplete environment ({expected}):\n{stdout}"
+        );
+    }
+    // The selection the loop resolved travels to the program, so it works on the
+    // milestones the operator asked for rather than re-deciding for itself.
+    assert!(
+        stdout.contains("--milestones=M0"),
+        "the resolved selection must reach the authored program:\n{stdout}"
+    );
+
+    // Still no prompt at the agent-CLI seam: the authoring turn was skipped, and
+    // nothing else in this mode reaches an agent binary.
+    assert!(t.prompt_trace().is_empty(), "{}", t.prompt_trace());
+}
+
+// ---------------------------------------------------------------------------
+// ah design
+// ---------------------------------------------------------------------------
+
+/// The two style directions the design campaign explores.
+///
+/// Two rather than the default four: the campaign runs one session per style
+/// concurrently and then iterates each one, so the count is what the test costs.
+/// Two is the smallest number that still makes it a competition, and the styles
+/// are named explicitly so the scenario can score each concept on its own curve.
+const DESIGN_STYLES: [&str; 2] = ["Minimalist", "Brutalist"];
+
+/// `ah design --loop rigid` explores concepts concurrently, iterates each one to
+/// the score bar, and hands the live previews to the developer.
+///
+/// Every phase is a spawned agent SESSION. The campaign ends at the hand-off
+/// rather than at a finished asset, and deliberately: selection is the
+/// developer's, `sdk.feedback.ask` QUEUES the request rather than blocking on an
+/// answer, and an unattended run therefore stops with the previews on disk. That
+/// end state is asserted, so a loop that started finalizing a concept nobody
+/// chose would fail here.
+fn drive_design_rigid(agent: &str) {
+    require_ah!();
+    let t = setup(agent, "design-logo.yaml");
+
+    let (stdout, stderr, ok) = t.run_ah(&[
+        "design",
+        "--loop",
+        "rigid",
+        "--agent",
+        agent,
+        "--styles",
+        DESIGN_STYLES[0],
+        "--styles",
+        DESIGN_STYLES[1],
+        "--max-rounds",
+        "3",
+        "--score-threshold",
+        "8",
+        "--content-dir",
+        "previews",
+        "logo",
+        "A mark for a task manager",
+    ]);
+    let trace = t.prompt_trace();
+    assert!(ok, "{stdout}\n{stderr}\n--- prompts seen ---\n{trace}");
+
+    // Phase 1 — one exploration per style, and the styles were kept apart: a
+    // loop that sent one prompt twice would put the same direction in both.
+    for style in DESIGN_STYLES {
+        assert!(
+            trace.contains(&format!("Your assigned direction: {style}")),
+            "the {style} direction was never explored; prompts seen:\n{trace}"
+        );
+    }
+    for concept in ["previews/minimalist", "previews/brutalist"] {
+        assert!(
+            t.exists(&format!("{concept}/logo.svg")),
+            "the {concept} exploration must produce the target's required artifacts"
+        );
+        assert!(t.exists(&format!("{concept}/preview.html")));
+        // Phase 2 — the first review scored below the bar, so the concept was
+        // refined and reviewed again rather than shipped at 6/8.
+        assert!(
+            t.exists(&format!("{concept}/refined.txt")),
+            "a concept below the bar must be refined; prompts seen:\n{trace}"
+        );
+        assert!(
+            t.exists(&format!("{concept}/review.json")),
+            "the reviewer must leave its verdict where the loop reads it"
+        );
+    }
+    assert!(
+        stdout.contains("6/8") && stdout.contains("9/8"),
+        "the loop must report each round's score as the reviewer gave it; stdout was:\n{stdout}"
+    );
+
+    // Phase 3 — the previews go to the developer, and the run STOPS there
+    // because nobody answered.
+    assert!(
+        stdout.contains("Presenting concepts to the developer"),
+        "the campaign must deliver through the feedback subsystem; stdout was:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("No concept selected"),
+        "an unattended campaign must stop at the hand-off; stdout was:\n{stdout}"
+    );
+    assert!(
+        !trace.contains("The developer reviewed the concepts and chose"),
+        "finalization must not run for a concept nobody chose; prompts seen:\n{trace}"
+    );
+}
+
+/// `ah design --loop agentic` hands the campaign to a Manager agent.
+///
+/// The same reasoning as the other agentic modes: there is no fixed loop to
+/// script, so what is asserted is the hand-off — the per-target playbook, the
+/// campaign conventions and the target's own skill file, rendered together and
+/// delivered to an agent.
+fn drive_design_agentic(agent: &str) {
+    require_ah!();
+    let t = setup(agent, "design-logo.yaml");
+
+    let (stdout, stderr, ok) = t.run_ah(&[
+        "design",
+        "--loop",
+        "agentic",
+        "--agent",
+        agent,
+        "--content-dir",
+        "previews",
+        "logo",
+        "A mark for a task manager",
+    ]);
+    let trace = t.prompt_trace();
+    assert!(ok, "{stdout}\n{stderr}\n--- prompts seen ---\n{trace}");
+
+    assert!(
+        stdout.replace('\\', "/").contains("loops/agentic/design.js"),
+        "`ah design --loop agentic` must run its own loop script; stdout was:\n{stdout}"
+    );
+    // The playbook is the per-target Manager asset, not an improvised brief.
+    assert!(
+        trace.contains("You are orchestrating a logo design process"),
+        "the campaign must hand the logo playbook to the Manager; prompts seen:\n{trace}"
+    );
+    // …assembled with the campaign conventions the loop owns, and with the
+    // target's own skill file, which is what makes it a LOGO campaign rather
+    // than a generic one.
+    assert!(
+        trace.contains("A mark for a task manager"),
+        "the developer's brief must reach the Manager; prompts seen:\n{trace}"
+    );
+    assert!(
+        trace.contains("Serve previews from `previews/`"),
+        "the campaign conventions must reach the Manager; prompts seen:\n{trace}"
+    );
+    assert!(
+        trace.contains("## Skill: Logo-Design"),
+        "the target's skill file must reach the Manager; prompts seen:\n{trace}"
+    );
+    assert!(
+        !trace.contains("{{PLAYBOOK}}") && !trace.contains("{{BRIEF}}"),
+        "the campaign prompt reached the agent with placeholders unsubstituted:\n{trace}"
+    );
+    assert!(
+        stdout.contains("Design campaign session spawned"),
+        "the Manager must be spawned as a session; stdout was:\n{stdout}"
+    );
 }
 
 // The generated loop-mode × agent matrix.

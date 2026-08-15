@@ -777,7 +777,7 @@ async fn run() -> Result<()> {
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
                     std::env::current_dir().expect("cannot determine current directory")
                 });
-            args.clone().run(&repo_root).await
+            args.clone().run(&repo_root, &config_result.config, &ah_lib).await
         }
     }
 }

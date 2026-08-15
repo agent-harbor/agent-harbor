@@ -41,10 +41,23 @@ specWorkflow.addOption('--rounds <n>', 'Cap the campaign at N rounds per subsyst
 specWorkflow.addOption('--until-converged', 'Run to the convergence gate (default)');
 specWorkflow.addOption('--guidance <text>', 'Operator steering guidance for the campaign');
 specWorkflow.addOption('--work-dir <dir>', 'Directory for bundles, reviews and round artifacts');
+specWorkflow.addOption('--project-dir <dir>', 'Directory the specification documents live in');
+specWorkflow.addOption(
+  '--delivery <mode>',
+  'How applied edits reach you (commit|no-commit|branch|pr)',
+);
+specWorkflow.addOption('--deep-research', 'Dispatch reviews in deep-research modality');
+specWorkflow.addOption('--deep-think', 'Dispatch reviews in deep-think modality (default)');
+specWorkflow.addOption('--instant', 'Dispatch reviews in instant modality');
 specWorkflow.addOption('--ledger-root <dir>', 'Directory holding the refinement ledger');
 specWorkflow.addOption('--agent <name>', 'Campaign agent for the agentic supervisor');
 specWorkflow.addOption('--pin-agent', 'Force the campaign agent for every role');
 specWorkflow.addOption('--workspace <dir>', 'Repository working copy the campaign runs in');
+specWorkflow.addOption('--model <name>', 'Model override for the supervising agent');
+specWorkflow.addOption('--working-copy <mode>', 'Working-copy isolation for the supervisor');
+specWorkflow.addOption('--max-relaunches <n>', 'Relaunch budget for the crash watchdog');
+specWorkflow.addOption('--auto-answer <set>', 'Manager consent boundary for the campaign');
+specWorkflow.addOption('--remote-server <url>', 'Campaign REST server (skips auto-start)');
 specWorkflow.addOption('--dry-run', 'Render the driver prompt and exit');
 specWorkflow.addOption('--json', 'Machine-readable status output');
 
@@ -83,10 +96,20 @@ if (args.rounds) forwarded.push(`--rounds=${args.rounds}`);
 if (args.untilConverged) forwarded.push('--until-converged');
 if (args.guidance) forwarded.push(`--guidance=${args.guidance}`);
 if (args.workDir) forwarded.push(`--work-dir=${args.workDir}`);
+if (args.projectDir) forwarded.push(`--project-dir=${args.projectDir}`);
+if (args.delivery) forwarded.push(`--delivery=${args.delivery}`);
+if (args.deepResearch) forwarded.push('--deep-research');
+if (args.deepThink) forwarded.push('--deep-think');
+if (args.instant) forwarded.push('--instant');
 if (args.ledgerRoot) forwarded.push(`--ledger-root=${args.ledgerRoot}`);
 if (args.agent) forwarded.push(`--agent=${args.agent}`);
 if (args.pinAgent) forwarded.push('--pin-agent');
 if (args.workspace) forwarded.push(`--workspace=${args.workspace}`);
+if (args.model) forwarded.push(`--model=${args.model}`);
+if (args.workingCopy) forwarded.push(`--working-copy=${args.workingCopy}`);
+if (args.maxRelaunches) forwarded.push(`--max-relaunches=${args.maxRelaunches}`);
+if (args.autoAnswer) forwarded.push(`--auto-answer=${args.autoAnswer}`);
+if (args.remoteServer) forwarded.push(`--remote-server=${args.remoteServer}`);
 if (args.dryRun) forwarded.push('--dry-run');
 if (args.json) forwarded.push('--json');
 
@@ -104,6 +127,9 @@ if (action === 'new') {
   } else if (args.loop === 'smart') {
     specWorkflow.emitRunScript('ah-lib/dist/loops/smart/spec-refine.js', forwarded);
   } else {
+    // The supervising-agent campaign. The script reads `--loop` and picks the
+    // watchdog's completion contract from it (see `completionProbeFor`), so a
+    // gate-driven mode routed here keeps its deterministic stop.
     specWorkflow.emitRunScript('ah-lib/dist/loops/agentic/spec-refine.js', forwarded);
   }
 } else if (action === 'consolidate') {

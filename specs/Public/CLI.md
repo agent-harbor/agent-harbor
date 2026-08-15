@@ -3372,7 +3372,8 @@ OPTIONS (refine / consolidate)
   --with-agents / --only-agents  Add / route to local agents (fed the same
                         prompt, told to use web research) as angles
   --deep-research | --deep-think | --instant  Query modality per angle
-                        (default: deep-research). Orthogonal to angle identity.
+                        (default: deep-think — it matches the proven manual review flow, and
+                        deep research is much slower). Orthogonal to angle identity.
   --attach-bundle <NAMES>   Attach named context bundles as query context
   --loop <MODE>         agentic (default) | rigid (weaker deterministic fallback)
   --until-converged     Run to the convergence (completeness) gate (default)
@@ -3442,6 +3443,22 @@ DESCRIPTION
   consolidate Removal/simplification/contradiction-resolution pass only.
   status      Render per-subsystem convergence signals from the ledger.
 
+INTERNAL SUB-TOOLS (hidden from `--help`; not a stable surface)
+  The refinement loop body runs in ah-lib and calls back into `ah` for the three
+  steps that must have exactly one implementation. They are hidden because they
+  are the loop's seam, not an operator's vocabulary, and calling them by hand
+  writes campaign state directly:
+  bundle       Resolve and write the project's refinement bundles, so a campaign
+               started from the CLI and one resumed by a loop refine the same
+               units under the same names.
+  record-round Append one round to the durable ledger. The ONLY writer of that
+               format; it re-derives `:convergence_verdict:` from the four-signal
+               gate, so what a caller supplies is the round's SIGNALS, never its
+               verdict. Supplying false signals by hand is the same as editing
+               the ledger file by hand, which the format has always permitted.
+  checkpoint   Commit one round's applied edits per `--delivery`, including the
+               `no-commit` sentinel.
+
 ARGUMENTS
   DESCRIPTION                Project description (new; optional if --from-features given)
   bundle-glob                Select subsystem bundles by name (refine/consolidate/status)
@@ -3459,8 +3476,17 @@ OPTIONS (refine / consolidate)
   --with-agents / --only-agents  Add / route to local agents (fed the same
                              review prompt, told to use web research) as reviewers
   --deep-research | --deep-think | --instant  Query modality per review
-                             (default: deep-research). Orthogonal to reviewer identity.
-  --loop <MODE>              agentic (default) | rigid (weaker deterministic fallback)
+                             (default: deep-think — it matches the proven manual review flow, and
+                             deep research is much slower). Orthogonal to reviewer identity.
+  --loop <MODE>              agentic (default, a supervising agent drives every step,
+                             and ends its own turn) | smart (the fixed round, with a
+                             mostly-stateless Manager deciding between rounds:
+                             continue, rotate lenses, force a consolidation pass, or
+                             stop) | rigid (the fixed round on a fixed cadence).
+                             In both fixed modes the stop is the mechanical
+                             convergence gate, re-read from the durable ledger after
+                             each round: a Manager `stop` ends the work and never
+                             certifies it.
   --until-converged          Run to the convergence gate (default)
   --rounds <N>               Cap the number of rounds instead
   --sandbox / --working-copy Standard workspace isolation (see `ah implement`);
@@ -3602,6 +3628,24 @@ DESCRIPTION
   then proceeds through that normalized list as if it had come from a single
   inline file.
 
+  Every `--loop` mode runs on the Generalized Workflow Engine: `ah implement`
+  normalizes its flags and hands the campaign to `ah exec implement`, whose
+  router picks the loop script for the mode (`ah-lib/loops/{rigid,smart,
+  agentic,program}/implement.ts`). The loop body — which phases run, in what
+  order, from which prompt template — is therefore an ah-lib asset an operator
+  can override with `--ah-lib` / `--ah-lib-overlay` rather than a compiled-in
+  pipeline. Milestone selection (`M3`, `M3-M5`, bare) is resolved there too, by
+  the workflow SDK, so the selector has exactly one implementation.
+
+  Two argument combinations keep the older native `packages/loop-driver` path,
+  because each names behaviour the engine has no equivalent for:
+  `--milestone-strategy backlog` (Axis B's curated-backlog sub-agent loop,
+  including `auto` resolving to it from a `:complexity: large` milestone), and
+  `--mode transparent`, whose contract is to copy that driver's source into a
+  per-task workspace so it can be edited for the run. `--loop agentic` is never
+  affected by either: it launches a supervising agent and never used the loop
+  driver.
+
 ARGUMENTS
   FILE                  Optional milestone file (or wiki root / split dir) as
                         the FIRST positional. Recognized when the token is a
@@ -3662,6 +3706,20 @@ OPTIONS
   --auto-answer <CATEGORIES>  Categories AH may answer automatically (see `ah task`
                         and Configuration.md). Engine-derived default: `all` under
                         the default agent-harbor engine.
+  --allow-unverified-program  Run a `--loop program` artifact this campaign did
+                        not author. `--loop program` persists the Manager-authored
+                        loop to `.ah/task-loop.mjs` and reuses it on a later run,
+                        which is what makes an operator's edits to it survive. But
+                        that is an ordinary path in the workspace: a program
+                        committed to the repository, or left by another campaign,
+                        sits there too, and running it hands it this run's
+                        task-scoped SDK credential. So an artifact is reused
+                        silently only when the loop authored it for THIS plan and
+                        milestone selection, and is refused otherwise until this
+                        flag accepts it. A hand-edited program is NOT refused —
+                        only reported. Whatever runs is printed first; `--dry-run`
+                        prints the artifact already present and says whether a real
+                        run would reuse or refuse it.
 
 OUTPUT FILES
   Code changes per milestone

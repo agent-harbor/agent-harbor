@@ -79,8 +79,49 @@ rules:
           SUMMARY: No new findings.
           INSTRUCTION: None.
 
+  # The apply step is a spawned agent SESSION, not an `ah ask` dispatch, and its
+  # prompt (ah-lib/workflows/spec-refinement/apply-findings.md) names only the
+  # ACCEPTED-FINDINGS document — the documents to edit are named inside that
+  # file. So the scripted editing agent names the files it writes itself, the
+  # way a real one decides them from the findings.
+  #
+  # Each response keeps every line the previous round left in place and adds the
+  # one the round's finding asked for: the gutting floor refuses an edit that
+  # loses the document, so a scripted apply that re-emitted a stub would fail the
+  # round exactly as a real agent's would.
   - id: apply
     prompt_contains: ['# Apply Specification-Refinement Findings']
+    write_files: true
+    responses:
+      - |
+        <<<FILE specs/demo/Architecture.md>>>
+        # Architecture
+
+        ## Reliability
+
+        - Keep the first release simple.
+        - Retries are bounded by a retry budget of 5 attempts with exponential backoff.
+        <<<END FILE>>>
+      - |
+        <<<FILE specs/demo/Architecture.md>>>
+        # Architecture
+
+        ## Reliability
+
+        - Keep the first release simple.
+        - Retries are bounded by a retry budget of 5 attempts with exponential backoff.
+        - On budget exhaustion the queue enters a terminal state and reports it as `queue_stalled`.
+        <<<END FILE>>>
+
+  # The voice lint re-runs an editing session over any document whose edit reads
+  # as a changelog. Unlike the apply prompt, THIS one names its target file on
+  # its own line, so it is answered by the marker mechanism.
+  #
+  # The scripted edits above are already in design-as-planned voice, so this rule
+  # should not fire. It is here so that if that ever stops being true the round
+  # reports a voice violation rather than dying on an unmatched prompt.
+  - id: voice-repair
+    prompt_contains: ['# Rephrase History-Voice Lines Into Design-as-Planned Voice']
     write_to_target_after: '## Target File (edit this file in place)'
     responses:
       - |
@@ -89,17 +130,60 @@ rules:
         ## Reliability
 
         - Keep the first release simple.
-        - Bound retries with exponential backoff (budget 1).
+        - Retries are bounded by a retry budget of 5 attempts with exponential backoff.
+        - On budget exhaustion the queue enters a terminal state and reports it as `queue_stalled`.
+
+  # `--loop agentic` hands the campaign to a SUPERVISING agent: `ah` renders the
+  # canonical playbook, launches the supervisor under the relaunch watchdog, and
+  # the supervisor decides every step itself.
+  #
+  # The scripted supervisor ends its turn the way the playbook says a real one
+  # does — a summary and a clean exit — and does NOT drive the campaign. That is
+  # deliberate. A scripted stand-in cannot honestly reproduce a live evaluator's
+  # judgement, and one that ran the rigid sub-tools to a converged ledger would
+  # be a test that reported convergence no matter what the agentic hand-off did.
+  # What the agentic test asserts instead is what this mode actually owns: that
+  # the rendered playbook reaches the agent with the campaign's own variables
+  # substituted, and that the supervisor's clean exit ENDS the campaign rather
+  # than being relaunched. See `drive_spec_refine_agentic`.
+  - id: supervisor
+    prompt_contains: ['You are the supervising agent for a spec-refinement campaign']
+    responses:
       - |
-        # Architecture
+        I read the full specification suite, dispatched the independent reviewers for
+        `full-spec`, judged their findings and applied the survivors. The remaining items are
+        low-value or already covered, so the critical findings are exhausted and my turn is
+        done.
 
-        ## Reliability
+  # `--loop smart` adds a Manager heartbeat BETWEEN rounds — a session, like the
+  # apply step, reporting through a file the loop named. The Manager always says
+  # `continue`, so smart runs the same cadence rigid does and the convergence the
+  # test asserts is the mechanical gate's, not the Manager's: the gate has final
+  # say, and a scenario whose Manager could stop the campaign early would let a
+  # regression in that split pass unnoticed.
+  - id: manager-heartbeat
+    prompt_contains: ['# Refinement Campaign Heartbeat']
+    write_files: true
+    capture:
+      OUTPUT: { after: 'Write `', before: '`' }
+    responses:
+      - |
+        <<<FILE {{OUTPUT}}>>>
+        { "action": "continue", "rationale": "The lenses are still working through real findings." }
+        <<<END FILE>>>
 
-        - Keep the first release simple.
-        - Bound retries with exponential backoff (budget 1).
-        - On budget exhaustion the queue enters a terminal state and reports it.
-
+  # Consolidation is a session too, and it reports through a FILE the loop named
+  # in the prompt rather than through stdout — so the path is read back off the
+  # prompt that carries it. Nothing is merged here: the campaign's one document
+  # states each fact once already, and a consolidation pass that invented an edit
+  # would be the regression this pass exists to catch.
   - id: consolidation
     prompt_contains: ['# Specification Consolidation']
+    write_files: true
+    capture:
+      OUTPUT: { after: 'then write `', before: '`' }
     responses:
-      - '{ "contradictionsIntroduced": 0, "notes": ["nothing to merge"] }'
+      - |
+        <<<FILE {{OUTPUT}}>>>
+        { "contradictionsIntroduced": 0, "notes": ["nothing to merge"] }
+        <<<END FILE>>>

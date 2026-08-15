@@ -38,18 +38,26 @@ One round is bundle → review → triage → apply → consolidate; see
 
 | Template                                    | Variables                                                                      |
 | ------------------------------------------- | ------------------------------------------------------------------------------ |
-| `spec-refinement/external-design-review.md` | `REVIEWER_PERSONA`, `BUNDLE_PATH`, `OUTPUT_PATH`, `GUIDANCE`                   |
-| `spec-refinement/frame-challenge.md`        | `BUNDLE_PATH`, `OUTPUT_PATH`                                                   |
-| `spec-refinement/unprimed-triage.md`        | `BUNDLE_PATH`, `REVIEW_PATHS`, `OUTPUT_PATH`, `SUMMARY_PATH`                   |
+| `spec-refinement/external-design-review.md` | `REVIEWER_PERSONA`, `BUNDLE_PATH`, `GUIDANCE`                                  |
+| `spec-refinement/frame-challenge.md`        | `BUNDLE_PATH`                                                                  |
+| `spec-refinement/unprimed-triage.md`        | `BUNDLE_PATH`, `REVIEWS`                                                       |
 | `spec-refinement/apply-findings.md`         | `FINDINGS_PATH`, `GUIDANCE`                                                    |
+| `spec-refinement/voice-repair.md`           | `DOCUMENT_PATH`, `FLAGGED_LINES`                                               |
 | `spec-refinement/consolidation.md`          | `SUBSYSTEM`, `BUNDLE_PATH`, `OUTPUT_PATH`                                      |
 | `spec-refinement/manager-heartbeat.md`      | `PROJECT_NAME`, `SUBSYSTEM`, `ROUND_HISTORY`, `REVIEWER_LENSES`, `OUTPUT_PATH` |
 
-The JSON artifacts these prompts require are not decoration — `unprimed-triage.md`'s
-`accepted` count, `frame-challenge.md`'s `openChallenges` length, and
-`consolidation.md`'s `contradictionsIntroduced` are three of the four signals the
-convergence gate reads. An override that drops one of those output contracts will stall the
-campaign at "no readable result".
+The first three are dispatched as **asks** (`ah ask`, one provider per reviewer, each in its
+own incognito chat), so they RETURN their answer rather than writing a file: a spawned
+sub-session cannot express which provider answers or in which thinking modality, and a
+review that is not isolated to one provider is not an independent perspective. The
+remaining prompts drive editing or supervising SESSIONS and keep their file contracts.
+
+The output contracts are not decoration — `frame-challenge.md`'s `openChallenges` length and
+`consolidation.md`'s `contradictionsIntroduced` are gate signals, and the round's
+new-must-fix count is the number of `STATUS: ACCEPT` entries the campaign itself counts in
+`unprimed-triage.md`'s answer (the prompt deliberately does NOT ask for a self-reported
+total: a number that disagreed with the entries corrupted the gate silently). An override
+that drops one of those output contracts will stall the campaign at "no readable result".
 
 ## Milestone execution (`ah implement --loop=rigid`)
 

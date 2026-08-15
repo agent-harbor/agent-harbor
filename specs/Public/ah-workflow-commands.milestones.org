@@ -2,10 +2,10 @@
 
 * Document
 :PROPERTIES:
-:next_steps: Implement M1 first, then M2-M5 sequentially
-:last_updated: 2026-04-26
-:current_milestone: M7
-:executive_summary: All milestones (M1-M7) complete. Phase-oriented workflow commands (research, spec, plan, implement) implemented and documented. Specs updated with command-to-phase mapping and workflow pipeline.
+:next_steps: M10 next — `ah implement` is the last phase command still running a native loop, and M11 needs both it and a scripted session seam. M12/M13 are an independent Windows-service track and can run alongside. M13 has an open decision to settle before implementation.
+:last_updated: 2026-08-15
+:current_milestone: M10
+:executive_summary: M1-M7 delivered the phase-oriented commands (research, spec, plan, implement). M8-M11 finish moving their loop bodies out of Rust and into overridable ah-lib TypeScript: generation already routes through the workflow engine and asks providers via POST /api/v1/ask, `ah exec` now runs as a task holding that endpoint's task-scoped SDK token (M8), and every `ah spec refine` loop mode plus `ah spec consolidate` and `ah spec status` run the ah-lib loop (M9). `ah implement` still runs a native runtime (M10), and fifteen matrix tests stay ignored until the harness scripts the agent-SESSION seam as well as the agent-CLI one (M11). M12-M13 are a separate track: install Agent Harbor as an OS service — unimplemented on every platform, not just Windows — and, because a service runs as LocalSystem, spawn agent sessions as the requesting user rather than the service account.
 :END:
 
 This milestone plan covers adding phase-oriented workflow commands to the
@@ -228,3 +228,1006 @@ the commands chain together.
 - [ ] All command help text matches implementation
 - [ ] Spec cross-references are consistent
 - [ ] Markdown linting passes
+
+** M8: `ah exec` runs as a task, and an ask is a recorded sub-session
+:PROPERTIES:
+:status: completed
+:depends_on: M7
+:END:
+
+The loops moved into =ah-lib/= and now reach providers through
+=sdk.ask()= → =POST /api/v1/ask=, which keeps every credential on the
+server side. That endpoint authorizes on a task-scoped SDK token, and
+the association is the point: it books the ask's cost against the task.
+
+But =ah exec= has no task. =exec_cmd.rs= exports the REST API key as
+=AH_SDK_TOKEN=, and those are different credentials — the middleware
+wants an =AhSdkToken= JWT carrying =sdk= scope and a =taskId= claim.
+Against a local daemon the API key is empty as well, so the SDK wrapper
+throws =AH_SDK_TOKEN is required= before any call is made. Every loop is
+blocked behind this, and so is every other task-scoped capability the
+refinement campaigns need (=spawnSession=, loop state, milestone
+append).
+
+A workflow run *is* a unit of work, so it becomes a task, and the ask
+becomes a sub-session of that task.
+
+*** Deliverables
+- [X] A trusted local REST caller can mint a task-scoped SDK token for a task it owns
+- [X] The mint route is reachable with normal REST auth and NOT with an SDK token (a task must never mint credentials for another task)
+- [X] =ah exec= creates a task for the workflow run and exports a real =AH_SDK_TOKEN= for it
+- [X] Creating a task for a workflow run does not launch an agent session
+- [X] Each ask is registered as a nested session of its task, the way sub-sessions are, so it appears in =readTaskSessions= and the session tree
+- [X] The ask sub-session records provider, model and duration, so cost is attributable per ask rather than only as a per-task count
+- [X] =AskAccounting= keys off the same task and keeps its ceiling behaviour
+- [X] =ah exec= ENDS the task when the run finishes, on every path out of it, which is what revokes the task-scoped SDK token it was handed
+- [X] A task with no sessions can be given a terminal status at all — =POST /api/v1/tasks/{id}/close=, which SDK tokens cannot reach
+
+*** Verification
+- [X] Integration test: mint a token, POST /ask with it, assert the ask appears in the task's session list with its provider recorded
+- [X] Integration test: an SDK token is REFUSED at the mint route, so the privilege cannot be escalated task-to-task
+- [X] Integration test: =ah exec= against a local daemon reaches a scripted provider end to end — the regression that =AH_SDK_TOKEN is required= was
+- [X] The loop-mode E2E matrix gets past provider dispatch on every supported agent
+- [X] Integration test: closing a task refuses its SDK token afterwards, while =stop= and =DELETE= leave it live; close is idempotent, rejects a non-terminal status, and is refused to an SDK token
+- [X] E2E: a finished =ah spec new= leaves its workflow task =completed= and a freshly minted token for it refused
+
+*** Implementation Notes
+=POST /api/v1/tasks/{id}/sdk-token= mints the credential, guarded by
+normal REST auth. It is refused for SDK tokens by an explicit
+=/sdk-token= arm in =authorize_task_sdk_tail= rather than by the table's
+fallthrough, including for the token's *own* task: a minted credential
+outlives the request, so a token that could refresh itself would survive
+a revocation, and any later loosening of the path-id comparison would
+turn straight into task-to-task escalation.
+
+=ah exec= opens its task with an EMPTY =agents= list under the default
+=native= executor. That is the shape that creates the task row — and so
+something the SDK can be scoped to — while =create_task='s per-=AgentChoice=
+fan-out produces no session, which is what "does not launch an agent
+session" means concretely. A unit test pins the empty list so a future
+author cannot add an agent without noticing.
+
+Each ask writes one session of its task, born =Completed=, carrying
+=sdk.role=ask=, =ask.provider=, =ask.model=, =ask.durationMs= and a
+per-provider =ask.results= breakdown. The write is best-effort: the
+providers have already answered and the money is already spent by the
+time it runs, so a bookkeeping failure is logged rather than allowed to
+discard a result the caller paid for. =AskAccounting= is untouched.
+
+Opening a task obliges the opener to end it. =ensure_task_not_terminal=
+is the ONLY early revocation an SDK token has — the JWT's own expiry is
+=DEFAULT_TOKEN_TTL_SECS=, thirty days — so a run that returned without
+ending its task left a live manager-scoped credential behind for a
+month, and every =ah spec new= minted another;
+=Task-Orchestration-SDK.md= promised the opposite. Nothing on the
+existing task surface could keep that promise: =POST /tasks/{id}/stop=
+and =DELETE /tasks/{id}= fan out over the task's *sessions* and never
+write =tasks.status=, and a workflow task names no agent and so has none
+— both report =unchanged= forever. Hence =POST /tasks/{id}/close=, which
+writes the task's own status. It takes only =completed=, =failed= or
+=cancelled= (anything else is a 400, not a silent no-op), is tenant
+scoped, and is idempotent in the direction that matters: an
+already-terminal task keeps the status it reached, so a retry after a
+dropped response cannot rewrite a =failed= run as =completed=. It is
+absent from =authorize_task_sdk_tail=, so a prompt-injected loop cannot
+close the task it was launched to work on.
+
+On the CLI side a =WorkflowTaskGuard= owns the closing. The run body
+moved into =run_script= and is called WITHOUT =?=, so a nested script
+that failed, a spawn that could not find node or a broken stdout pipe
+all still reach the close; the outcome is re-raised afterwards. The
+close is capped by a five-second =tokio::time::timeout= because
+=RestTarget='s reqwest client carries none of its own, and a failure to
+close warns on stderr rather than changing the exit code — the work is
+already done by then. The terminal-status predicate now lives once, as
+=task_record_status_is_terminal=, shared by =close_task= and
+=ensure_task_not_terminal=: it reads the raw column, which also carries
+=stopped= and =merged= that the public =TaskStatus= enum flattens to
+=pending=.
+
+Two holes stay open deliberately. A killed =ah exec= (SIGKILL,
+=taskkill /F=, power loss) runs nothing in-process, and there is no
+reaper on the other side — =tasks= carries no owner pid, lease or
+heartbeat column, and the only automatic writer of =tasks.status= is the
+executor's per-session reconcile, which a session-less workflow task
+never triggers. So does a mint that fails after =create_task= succeeded,
+which leaves a =pending= row — though no credential, since none was
+issued. Both need task ownership recorded durably, which is a schema
+change.
+
+One adjacent defect had to be fixed for the E2E matrix to be runnable at
+all on Windows. =spawn_detached= set all three stdio slots to =NUL=,
+which is sufficient on Unix but not on Windows, where =CreateProcessW= is
+called with =bInheritHandles = TRUE= and every handle carrying
+=HANDLE_FLAG_INHERIT= is duplicated into the child regardless of
+=STARTUPINFO=. A daemon spawned by an =ah= whose output was being
+captured therefore held the caller's pipe open for its whole lifetime:
+the command completed, wrote its files, and still looked hung. The spawn
+now clears the inherit flag for the duration of the =CreateProcessW= call
+and restores it immediately after, under a mutex: the flags are
+process-global, so two interleaved detached spawns would have one thread's
+restore hand the other's =CreateProcessW= an inheritable pipe again.
+
+*** Key Source Files
+- =crates/ah-cli/src/exec_cmd.rs=
+- =crates/ah-rest-server/src/handlers/sdk.rs=
+- =crates/ah-rest-server/src/sdk_auth.rs=
+- =crates/ah-rest-server/src/ask_service.rs=
+- =crates/ah-daemon/src/spawn.rs=
+- =specs/Public/Task-Orchestration-SDK.md=
+
+** M9: ah spec refine/consolidate/status and ah design through the workflow engine
+:PROPERTIES:
+:status: completed
+:depends_on: M8
+:END:
+
+=ah spec new=, =ah plan new= and =ah research= are thin front-ends over
+=ah-lib= loops. =ah spec refine= was not: =SpecRefineArgs::run= called
+the native Rust runtime, so the refinement campaign — the part an
+operator most wants to change — was the part they could not.
+
+All three refinement loop modes, =ah spec consolidate= and =ah spec
+status= now run the ah-lib loop. The review rounds were the easy half:
+they are just =sdk.ask()=. The judgement calls were the surrounding
+native machinery — the shared campaign REST server, the relaunch
+watchdog, working-copy modes, delivery, and the rigid round's
+guardrails. Each piece has a decision recorded below.
+
+*** Implementation Notes — the seam, as built
+
+**** The supervising-agent campaign
+The hand-off for the agentic campaign is the =@launch-supervisor=
+directive (=crates/ah-cli/src/exec_cmd.rs=). =ah spec refine --loop
+agentic= runs =ah exec spec refine=, and
+=ah-lib/loops/agentic/spec-refine.ts= renders the
+=subagent-spec-refinement.md= playbook and writes a launch request that
+=ah= acts on. The rendered prompt is byte-identical to the one
+=render_spec_refinement_driver_prompt= produced — the two renderings were
+diffed over the same campaign inputs and hash identically, with and
+without =--guidance= — so the campaign the supervisor is given did not
+change, only who decides it.
+
+**** The fixed-loop modes
+=--loop rigid= and =--loop smart= run =ah-lib/loops/rigid/spec-refine.ts=
+and =ah-lib/loops/smart/spec-refine.ts=, which share one round body
+(=ah-lib/loops/refinement.ts=) and differ only in what happens BETWEEN
+rounds: rigid runs the fixed cadence, smart additionally asks a
+mostly-stateless Manager whether to continue, rotate the reviewer lenses,
+force a consolidation pass, or stop.
+
+That is Axis A =smart= as
+=specs/Public/Adaptive-Execution-Loops.milestones.org= (line 19) defines
+it — "fixed loop + a mostly-stateless Manager injecting judgment",
+explicitly distinct from =agentic= ("a live agent session drives every
+step … no fixed loop") — and its M4 deliverable, "run the fixed loop with
+Manager heartbeats supervising it". The two readings of =smart= that used
+to disagree are reconciled in favour of the spec: =smart= is a fixed loop
+with Manager heartbeats, not a supervisor-plus-relaunch campaign.
+
+The property the old reading protected is kept and is now asserted
+against the new implementation: **smart's stop is deterministic — the
+mechanical gate has final say**. A Manager =stop= ends the work and never
+certifies it, and the verdict every mode reports is re-read from the
+durable ledger after the round is written, so no loop can record a
+convergence the four-signal gate does not support
+(=ah-lib/tests/refinement-round.test.ts=,
+=spec::tests::test_loop_smart_routes_to_the_fixed_manager_supervised_loop=).
+
+**** Kept native, and why
+- *The relaunch watchdog* (=implement::launch_agentic_supervisor=).
+  Process supervision, not campaign policy, and it is shared with =ah
+  implement=. What the loop DOES own is the per-mode completion
+  contract, which travels as =completionProbe=: =none= for agentic (the
+  supervisor ends its own turn, so the watchdog is pure crash-resume)
+  and =refinement-ledger= for a gate-driven supervising mode.
+  Re-implementing the relaunch loop in TypeScript would put "relaunch or
+  not" in two places; a supervisor relaunched after it had already
+  finished silently re-does converged work.
+- *The shared campaign REST server* (=implement::ensure_campaign_server=).
+  Resolved on the Rust side of =@launch-supervisor=, exactly as for a
+  native campaign: it is a transport decision (honour =--remote-server=,
+  inherit an ambient campaign server, else start one and tear it down),
+  and a loop that picked its own server would be choosing where campaign
+  state lives.
+- *Working-copy modes* (=ah_fs_snapshots::WorkingCopyMode=). The mode is
+  the loop's to state and it travels in the launch request, but applying
+  it is =build_agentic_launch_args= — the same code path =ah implement=
+  uses. Two implementations of isolation is one too many.
+
+**** The rigid round's six guardrails: the decision per guardrail
+The rigid round is defined as much by its guardrails as by its steps.
+Four are PURE text checks and were PORTED to
+=packages/workflow-sdk/src/guardrails.ts=, where they sit beside the
+ledger reader and the convergence gate — so a loop body an operator
+overrides cannot drop one. Two are effectful and stay NATIVE behind a
+narrow sub-tool the loop calls.
+
+1. *The gutting floor* — PORTED (=assertNotGutted=). It is arithmetic
+   over two strings, and it must run in the same process that just read
+   the file back, immediately after every editing step including each
+   voice-repair pass. A round-trip through a subprocess would buy
+   nothing and would make it skippable. This is the check that exists
+   because a chat model asked to regenerate a long spec returned a
+   two-line summary that destroyed the file; it now fires on the apply
+   step, on every repair pass, and on the consolidation pass.
+2. *The design-as-planned voice lint* — PORTED
+   (=designVoiceViolations= / =lintDesignAsPlannedVoice=). Same reason:
+   pure, and the loop needs the flagged LINES, not just a verdict, to
+   drive the bounded repair pass. Repair is bounded at
+   =MAX_VOICE_REPAIR_PASSES = 2= then fatal, matching the native path,
+   and the lint is FATAL with no repair on the consolidation pass (which
+   rewrites prose wholesale, so a slip is a symptom rather than a stray
+   line). The repair prompt is a new ah-lib asset,
+   =workflows/spec-refinement/voice-repair.md=, so an operator can tune
+   the wording without rebuilding =ah=.
+3. *Contradiction accounting* — PORTED (=parseSourceOfTruthAssignments=,
+   =contradictoryKeys=, =newlyIntroducedContradictions=). Pure, and the
+   loop needs the BEFORE snapshot taken at a moment only it knows (before
+   the round mutates anything) and the AFTER snapshot after
+   consolidation, so the key set has to be a value the loop holds rather
+   than a call it makes twice.
+4. *The on-topic review check* — PORTED (=bundleTopic=,
+   =reviewIsOnTopic=). Pure, and it gates a retry the loop owns: an
+   off-topic reviewer is re-asked once and the round then fails, which
+   is the native behaviour.
+5. *Review modality and isolation* — KEPT NATIVE, reached through
+   =ah ask=. This one forced a change of dispatch: a spawned sub-session
+   (=SpawnSessionRequest=) cannot express WHICH provider answers or in
+   which thinking modality, so review, frame-challenge and triage
+   dispatches moved from =sdk.spawnSession= to =sdk.ask()= — one provider
+   per reviewer, =incognito: true= per dispatch, and the modality
+   forwarded from =--deep-research= / =--deep-think= (the default) /
+   =--instant=. Provider discovery, browser-profile authentication and
+   login acquisition stay entirely server-side, which is the whole point
+   of routing them through the ask endpoint. The templates changed with
+   it: the reviewer, frame-challenge and triage prompts now return their
+   answer instead of writing a file. Triage additionally no longer
+   self-reports a count — the loop counts the =ACCEPT= entries with
+   =parseTriagedFindings=, which is strictly stronger, because a
+   self-reported number that disagreed with the entries corrupted the
+   gate silently.
+6. *Delivery* — SPLIT, deliberately. Creating or switching to the
+   dedicated refinement branch (=prepare_delivery=) and preparing the
+   pull request (=finalize_delivery=) are campaign-level WORKING-COPY
+   operations that happen once, before the first round and after the
+   last; they stay in =SpecRefineArgs::run_fixed_loop_via_engine=, beside
+   =--working-copy=. Only the PER-ROUND commit crosses the seam, as the
+   new =ah spec checkpoint= sub-tool, which honours =--delivery=
+   including the =(no-commit)= sentinel. A loop that ran =git= itself
+   would be a second delivery implementation.
+
+**** Two more native sub-tools the fixed loop calls
+- *=ah spec record-round=* — the durable ledger's ONLY writer. The org
+  format is the convergence gate's substrate: the round block, the
+  re-derived =:convergence_verdict:= / =:status:=, and the progress
+  rollups are all written by =record_round_in_ledger=, and the verdict is
+  recomputed there from the four-signal gate. A loop that emitted the org
+  text itself would be a second writer for a format the native reader,
+  =ah spec status= and the watchdog all depend on. Everything ABOVE the
+  write — which reviewers ran, how many findings survived triage, whether
+  a consolidation pass ran — is the loop's and arrives as arguments.
+- *=ah spec bundle=* — bundle resolution (=resolve_refinement_bundles=).
+  Which units a project refines is a project-configuration question:
+  configured bundles are packed by =ah bundle= and selected by the glob,
+  and a project without them refines a single synthesized =full-spec=
+  pack. Both halves are one native decision, so a campaign started from
+  the CLI and a campaign resumed by a loop work on the same units under
+  the same names — which matters because the ledger is keyed by them.
+
+**** What the routing did change
+Changes visible to an operator, recorded rather than buried:
+- =ah spec status= now prints the engine's =--> Yielding control to rigid
+  script: …= banner ahead of the dashboard, and follows the table with the
+  per-subsystem "why it has not converged" notes the native renderer never
+  emitted. The table itself — columns, widths, the =-= for an unmeasured
+  subsystem, and the selector filter — matches =render_refinement_status=.
+- =parseRefinementLedger= (=packages/workflow-sdk=) drops a milestone
+  with no =:subsystem:= property, which is the rule
+  =parse_subsystem_from_section= has always applied. Before this, every
+  ledger's =M0: Initial refinement bootstrap= parsed as a phantom
+  subsystem with no rounds, so =ledgerFullyConverged= could never return
+  true for a real ledger. The four gate signals in =subsystemHasConverged=
+  are untouched; what changed is which units they are evaluated over, and
+  it changed towards the native reader.
+- A fixed-loop round takes ONE checkpoint commit covering everything the
+  apply step touched, and a second for the consolidation pass — matching
+  the native round's two commits, but with the round's own message
+  naming the round number.
+- The reviewer, frame-challenge and triage prompts return their answer
+  rather than writing an output file (see guardrail 5). The triage prompt
+  no longer asks for a self-reported accepted count.
+- =--include= is NOT forwarded to a refinement round's review dispatches:
+  in a campaign the reviewer roster IS the provider selection, and one
+  reviewer per =ask= is what makes two lenses two independent
+  perspectives. =--exclude= still applies, because "never ask this
+  provider" is a campaign-wide statement. This holds only because EVERY
+  review dispatch is roster-pinned — the frame-challenge lens included. It
+  is a gate signal, the native round asked the resolved reviewers for it,
+  and leaving its provider selection unconstrained would have been the one
+  place =--include= was dropped without the roster taking its job over.
+- The reviewer roster for a campaign started WITHOUT =--reviewers= is
+  resolved natively, by the same =resolve_review_providers= the native
+  round called, and forwarded as =--reviewers=. Two consequences worth
+  naming: "no providers available" now fails the routed campaign with the
+  native message instead of silently becoming a weaker one, and a defaulted
+  roster's two reviewers carry DISTINCT persona lenses (=security=, =sre=)
+  where the native default gave both the domain's single default persona
+  and distinguished them only by model. Both are ≥2 distinct perspectives;
+  the routed one varies on both axes.
+- The loop's own last-resort roster (two personas on one provider) is
+  therefore unreachable from =ah spec refine=. It still exists for a loop
+  invoked by hand as =ah exec spec refine= with no roster, and =that= case
+  now warns, loudly, that its lenses share one model — which is the
+  correlated case the "≥2 independent reviewers" floor exists to defeat.
+  The roster is recorded per round in the ledger's =:reviewers:=, so a
+  convergence claim reached that way stays auditable after the fact.
+- An accepted finding whose =LOCATION= does not resolve to a document under
+  the project directory FAILS the round, before the editing session starts.
+  The gutting floor and the voice lint only run over the documents the
+  round snapshotted before the apply, so an unresolvable location would
+  otherwise hand an editing session a file with no floor underneath it. The
+  native round reads the same file with =read_to_string(…)?= and fails, so
+  this is parity, not a new rule.
+- A standalone =ah spec consolidate= records its ledger round with the
+  resolved reviewer roster, as the native pass does
+  (=providers.iter().map(provider_perspective_key)=). Recording an empty
+  roster would drop the latest round's =:reviewers:= to none and
+  un-converge a converged subsystem, because =cleanIndependentReviewers= is
+  read from the LATEST round.
+
+**** Not routed, and why
+- *=--dry-run=*. Its second half is the per-reviewer × per-bundle
+  dispatch preview, which is enumerable only from native provider
+  discovery (chat-service discovery, browser-engine resolution, the
+  local-agent argv contract). It stays on the Rust side and renders
+  exactly what it did before, for every loop mode.
+- *=--review-only= and =--apply-findings=*. The primed-evaluator
+  sub-tools a supervisor calls: single mechanical steps with their own
+  ledger and guarded-apply contracts, not campaigns. Routing them was not
+  needed to route the campaign and would have changed two contracts the
+  agentic playbook depends on.
+- *Research and Plan refinement* (=ah research refine=, =ah plan
+  refine=, =ah research consolidate= and their =status=). Out of this
+  milestone's scope; they share =SpecRefineArgs= and keep the native
+  campaign end to end.
+
+**** The native refinement runtime is NOT deleted, and cannot be
+The deliverable was "delete it once nothing calls it". It is still
+called, so it stays, and the callers are named here rather than the
+runtime being partially removed:
+- =run_rigid_round= — =--loop rigid= for =--dry-run=, =--review-only= and
+  =--apply-findings= (which reach =run_review_only= and the guarded apply
+  through it), and every Research/Plan rigid round. The smart and agentic
+  dry-runs render through =run_agentic= below; between them, every
+  =--dry-run= is still the native path.
+- =run_agentic= / =render_spec_refinement_driver_prompt= — Spec
+  =--loop smart|agentic= for =--dry-run=, =--review-only= and
+  =--apply-findings=, and Research/Plan agentic and smart campaigns.
+- =run_consolidate_with_query= / =run_consolidation_pass= — =ah research
+  consolidate=.
+- =run_review_only_with_query= and the guarded =apply_findings_with_agent=
+  — =--review-only= and =--apply-findings= on every domain.
+Deleting any of it now would delete behaviour that was not ported.
+Finishing it needs the dry-run preview and the Research/Plan domains
+routed, which are M10/M11-scale pieces of work.
+
+*** Deliverables
+- [X] =ah spec refine --loop rigid|smart|agentic= runs the ah-lib loop, not =run_rigid_round= / =run_agentic=
+- [X] =ah spec consolidate=, =ah spec status= and =ah design= likewise — =design= was already routed (=design_cmd.rs= is a pure flag normaliser over =ah exec design=)
+- [X] =--dry-run= still renders the driver prompt and the per-reviewer dispatch preview without launching anything — it IS the native path
+- [X] Delivery modes, working-copy modes and the relaunch watchdog keep their current behaviour, whichever side of the seam they end up on
+- [X] Every piece deliberately kept native is named in this file with its reason
+- [-] The native refinement runtime is deleted once nothing calls it — it is still called by every =--dry-run=, by =--review-only= / =--apply-findings=, and by the Research and Plan domains, each named above
+
+*** Verification
+- [X] The existing spec-refinement tests pass unchanged or strengthened — none weakened, none ignored. =test_loop_smart_routes_to_supervisor_not_reserved_bail= was RE-POINTED (not deleted) to =test_loop_smart_routes_to_the_fixed_manager_supervised_loop=: both properties it protected — smart is implemented, and smart's stop is the mechanical gate — are asserted against the new implementation, the second jointly with =ah-lib/tests/refinement-round.test.ts=
+- [X] Convergence-gate behaviour is unchanged: two clean rounds from two distinct reviewers, no contradictions introduced, empty frame-challenge lens — the four signals are untouched on both sides, and the routed loops read their verdict back from the ledger the native writer produced (=test_spec_record_round_seam_writes_through_the_gate=)
+- [X] A crash mid-campaign still resumes from the durable ledger — the watchdog is the same code, the ledger is still written by =record_round_in_ledger=, and a fixed-loop round derives its round number from the ledger rather than from loop state, so a resumed campaign continues rather than restarting
+- [X] =--dry-run= output is equivalent to the native path's — it IS the native path
+- [X] The six rigid guardrails are covered by tests on the failure each exists to stop (=packages/workflow-sdk/tests/guardrails.test.ts=, 22 cases — including the incident the gutting floor exists for: a 2500-line specification returned as a two-line summary, and as a heading-only skeleton, both refused, while a real edit that rewrites a third of the document is not) and their inputs are asserted to survive the hand-off (=test_loop_rigid_routes_with_every_guardrail_input=)
+- [X] The apply step is never unguarded: a finding whose =LOCATION= does not resolve fails the round BEFORE the editing session starts, because the gutting floor and the voice lint only run over documents the round snapshotted (=ah-lib/tests/refinement-apply-guard.test.ts=)
+- [X] A routed campaign never falls back to the loop's hard-coded roster: the roster is resolved by native discovery and forwarded, an empty one is refused, and a hand-invoked loop that does reach the fallback warns that its lenses share one model (=test_routed_campaign_never_leaves_the_roster_to_the_loop=, =ah-lib/tests/refinement-roster.test.ts=)
+
+*** Outstanding Tasks
+- [ ] =ah-lib='s =getLedgerPath= reads =--output-dir= as the PROJECT directory and takes its parent, while the native =refinement_ledger_path= is called with the project dir and every CLI caller forwards the projects-*parent* (=specs=) — so re-deriving in ah-lib roots the ledger one directory level too high. Every routed caller sidesteps it by passing =--ledger-root= explicitly (=ah spec refine=, =ah spec consolidate=, =ah spec status=, and the =ah spec new --deep= handoff), but the two derivations should agree so the next caller does not have to remember
+- [ ] The driver playbook has no =${guidance}= placeholder today, so the TS and native renderers agree byte-for-byte (verified by md5 over both rendered prompts). They agree by coincidence in one branch: native substitutes =${guidance}= when the placeholder is present, while the TS loop does not pass =guidance= to =renderTemplate= and would fail =unresolvedPlaceholders= instead. Adding the placeholder to the playbook would break the routed path only.
+- [X] The fifteen =spec_refine_*= E2E tests stay ignored, with the reason narrowed to what actually blocks them. UN-IGNORED IN M11, and the narrowing is what made it possible: the apply step is a session, and a session resolves its agent through =ah_agents::binary_resolver= rather than off =PATH=, so pinning the per-agent override variable reached it. The record of the narrowing follows. Running one under =--run-ignored all= shows the rigid loop reaching the scenario's rules for TWO full rounds — both reviewer lenses, the frame-challenge lens and both un-primed triages appear in the prompt trace, in the new answer-returning form. What fails is the APPLY step, and it fails as =Session <id> failed=: applying findings in place is a spawned agent SESSION — it has to be, or the gutting floor and the voice lint would have nothing to protect — and the harness scripts the agent-CLI seam only, so the apply prompt never appears in the trace at all. Smart adds the Manager heartbeat, agentic the supervisor, both also sessions. Scripting the session seam is M11, and =spec-refine-converges.yaml='s =apply= rule needs updating at the same time: it anchors =write_to_target_after= on the NATIVE apply prompt's =## Target File (edit this file in place)= heading, which the ah-lib =apply-findings.md= does not have (it names the documents through the findings file instead)
+- [ ] The convergence gate counts distinct reviewer KEYS, so =claude:security= and =claude:sre= satisfy "≥2 independent reviewers" as fully as =chatgpt= and =gemini= do. =Spec-Writing.md= treats one model in two framings as the FALLBACK ("different model families where possible, and, failing that…"), so the count is not wrong — but the ledger records only the roster, and nothing downstream distinguishes a two-model convergence from a two-persona one. Routed campaigns no longer produce the correlated case by default (the roster is resolved by native discovery and forwarded) and a hand-invoked loop warns when it does, which is as far as this goes without changing the gate itself; making the DISTINCTION legible would mean recording the roster's provider spread as a signal of its own
+- [ ] Route =--dry-run= and the Research/Plan refinement domains, which is what the native refinement runtime is still there for
+
+*** Key Source Files
+- =crates/ah-cli/src/spec.rs= — the routing, the fixed-loop and supervisor hand-offs, the three loop sub-tools (=ah spec bundle= / =ah spec record-round= / =ah spec checkpoint=) and the retained native runtime
+- =crates/ah-cli/src/exec_cmd.rs= — the =@launch-supervisor= directive
+- =crates/ah-cli/src/design_cmd.rs=
+- =ah-lib/loops/refinement.ts= — the shared round body, and every guardrail applied to it
+- =ah-lib/loops/rigid/spec-refine.ts=, =ah-lib/loops/smart/spec-refine.ts=, =ah-lib/loops/smart/spec-consolidate.ts=, =ah-lib/loops/agentic/spec-refine.ts=
+- =ah-lib/loops/rigid/spec-new.ts= — the =--deep= handoff into the campaign
+- =ah-lib/loops/utils.ts= — =emitLaunchSupervisor= / =writeSupervisorPrompt=
+- =ah-lib/workflows/spec.ts=
+- =ah-lib/workflows/spec-refinement/= — the round's prompt assets, including the new =voice-repair.md=
+- =packages/workflow-sdk/src/ledger.ts= — the shared ledger reader and gate
+- =packages/workflow-sdk/src/guardrails.ts= — the four ported pure guardrails
+
+** M10: ah implement through the workflow engine, every loop mode
+:PROPERTIES:
+:status: partially_completed
+:depends_on: M8
+:END:
+
+=implement.rs= had no hand-off to the engine at all. Today =--loop
+smart= errors and =--loop program= prints a message, so two of the four
+documented modes do not exist. The ah-lib driver prompts are already
+written.
+
+*** Implementation Notes — the seam, as built
+
+**** All four Axis-A modes, and what each one is
+=ah implement= normalises its flags and hands the campaign to =ah exec
+implement=; the router (=ah-lib/workflows/implement.ts=) picks the loop
+script for the mode. The four are Axis A as
+=specs/Public/Adaptive-Execution-Loops.milestones.org= (line 18-22)
+defines it, not four names for one loop:
+
+- *rigid* — dev-hardcoded phases. Implementation → coordination → N
+  independent reviewers in parallel → supervisor, per milestone, with
+  nothing injected between iterations.
+- *smart* — the SAME fixed body plus a mostly-stateless Manager between
+  iterations. It may =continue=, =steer= the next implementer turn,
+  =widen-review=, or =stop=. It may not invent a step, shrink the
+  reviewer roster, or close anything. Both modes share
+  =ah-lib/loops/milestone-execution.ts= and differ only in the hook, which
+  is the same split =ah spec refine= makes between
+  =loops/rigid/spec-refine.ts= and =loops/smart/spec-refine.ts=.
+- *agentic* — renders the canonical playbook
+  (=workflows/subagent-milestone-execution.md=) and hands the launch back
+  through =@launch-supervisor=. No completion probe is wired: the
+  supervisor ends its own turn, so a clean exit ends the campaign and the
+  watchdog stays pure crash-resume — the native contract
+  (=max_relaunches: 0=) unchanged.
+- *program* — a Manager authoring turn writes a self-contained Node
+  program to =.ah/task-loop.mjs=, and the loop hands THAT back to the
+  engine as =@run-script=. The engine then runs it with the task-scoped
+  =AH_SDK_TOKEN=, =AH_SDK_BASE_URL=, =AH_TASK_ID= and =AH_BIN= already
+  exported, which is why the authored program needs no package resolution
+  and no credential of its own. The artifact is persisted rather than
+  piped (M5's "inspectable artifact"), and an existing one is REUSED
+  rather than overwritten — re-authoring every run would discard an
+  operator's edits to the one artifact this mode exists to expose, and
+  would make two runs of the same command two different programs.
+
+**** What stops =program= from running a program nobody here wrote
+Persisting the artifact and reusing it are both deliberate, and together
+they mean the run step reads a FILE rather than a value it just produced.
+=.ah/task-loop.mjs= is an ordinary path in the workspace: a program
+committed to the repository, or left by a previous campaign, sits exactly
+there — and running it hands it this run's live task-scoped credential. So
+authorship is recorded rather than assumed:
+
+- The loop writes =.ah/task-loop.provenance.json= when it authors a
+  program — the campaign (plan path + milestone selection) and the digest
+  as authored. Only the model knobs are left out, because those vary
+  legitimately between runs of the SAME campaign.
+- Silent reuse requires that record to exist and to name THIS campaign.
+  An artifact with no record, or one authored for a different plan or
+  selection, is REFUSED with the reason, until the operator passes
+  =--allow-unverified-program=. That keeps "I wrote this program by hand"
+  working while making "the repository shipped one" a decision somebody
+  took rather than a default.
+- Content drift is deliberately NOT a refusal, only a report: an
+  operator's edits to the artifact are the thing it is persisted for.
+- Whatever runs is printed first, INDENTED. The indent is not cosmetic —
+  =exec_cmd.rs= reads a loop's stdout for =@run-script= /
+  =@launch-supervisor=, so echoing a program at column zero would let the
+  TEXT of a program issue engine directives before the program ran.
+- =--dry-run= prints the artifact already present, and says whether a real
+  run would reuse or refuse it. That is the path on which the program can
+  be read before it is ever handed a credential.
+
+The rules live in =ah-lib/loops/program/artifact.ts= rather than in the
+loop script, because a loop script runs on import and nothing inside one
+is reachable from a test — the same split =smart/implement-decision.ts=
+makes.
+
+What this is NOT: the record is a plain JSON file beside the artifact, so
+anything that can write =.ah/task-loop.mjs= can write a record for it too.
+What it buys is that the record has to name the plan's ABSOLUTE path,
+which a program shipped inside a repository cannot know — so the realistic
+attack (commit a loop program, wait for someone to run =--loop program=)
+stops, while a determined local writer is not the threat this bounds. The
+credential-scoping half of the problem is the =AH_API_KEY= entry under
+Outstanding Tasks.
+
+**** Kept native, and why
+Two argument combinations keep the native =packages/loop-driver= path.
+Both are about behaviour with no ah-lib equivalent rather than about the
+loop mode, and routing either would run a DIFFERENT campaign under the
+same flags:
+
+- *Axis B =--milestone-strategy backlog== (explicit, or =auto= resolving
+  to it from a =:complexity: large= first selected milestone). That is
+  the loop driver's =CUSTOM= strategy — the ralph-like sub-agent loop that
+  treats the milestone file itself as the backlog — and it has no port.
+  Routing it would silently downgrade a large milestone to the
+  single-implementer loop.
+- *=--mode transparent==, whose contract is "copy the loop driver's
+  SOURCE into a per-task workspace so it can be edited for this run". The
+  thing it copies is that package. The engine's analogues are
+  =--ah-lib-overlay= (override a prompt) and =--loop program= (have the
+  Manager author the loop); neither is the same mechanism.
+
+=--loop agentic= is exempt from both: it launches a supervising agent and
+never used the loop driver at all. =ImplementArgs::run_agentic= was
+DELETED rather than kept, because everything it did still runs — =ah
+exec='s =@launch-supervisor= resolves onto =ensure_campaign_server= and
+=launch_agentic_supervisor=, the same two native functions it called and
+the same two =ah spec refine --loop agentic= shares.
+=render_agentic_driver_prompt= is retained, and marked, as the reference
+rendering the routed loop has to match.
+
+**** Milestone status, and who is allowed to write it
+=ah-lib/specs/Milestones-Files.md= refuses a hand-edited =:status:
+completed= because it is a claim nothing verified. Closure therefore goes
+through =ah milestone complete=, which runs =ah lint= plus the
+=ah milestone check= gates and only then flips the status; a refusal is
+the loop's signal to keep working, never to force it. That is asserted,
+not assumed (=ah-lib/tests/implement-loop.test.ts=).
+
+The =planned → in_progress= transition is deliberately NOT gated —
+starting work is not a claim about work — and is written through
+=@agent-harbor/milestones-file='s =setMilestoneStatusInFile=, the shared
+writer the whole toolchain uses, rather than through org text assembled in
+the loop. It is written BEFORE the first implementer turn, so a campaign
+in flight is legible rather than reported only afterwards.
+
+Every transition is additionally recorded through the SDK
+(=sdk.appendMilestoneEntry=): =milestone_started= when the milestone
+opens, =supervisor_decision= per review round, and =milestone_completed=
+only AFTER the gate accepted, so the audit log cannot claim a closure the
+gate refused. The writes are best-effort and warn rather than fail — they
+are records of work that has already happened. Note the SDK exposes no
+status-TRANSITION route at all (=POST /tasks/{id}/milestones/append= is
+append-only, and the server's entry lands as an =*** SDK Entry= subsection
+that =ah lint= reports as a warning, not an error, so it does not block
+closure); making the transition itself an SDK call would be a REST surface
+change.
+
+**** A parser invariant that had to be relaxed, in one direction only
+=parseStatusFileFromPath= required =* Document= and =* Introduction=, so
+routing =--dry-run= would have made =ah implement= start rejecting plans
+it had always accepted. The right answer is not to enforce document
+structure from an execution loop: =ah lint= owns it, and =ah milestone
+complete= runs =ah lint= before anything closes. So the requirement became
+an OPTION (=ParseStatusFileOptions.requireProseSections=), defaulting to
+=true= — unchanged for everything that WRITES a plan — and the implement
+loop is the one caller that sets it =false=. The milestones themselves are
+still parsed strictly, and a file with no =* Milestones= section is still
+an error either way.
+
+The relaxation has to be taken ONCE, at the entry point. The =smart= loop's
+Manager heartbeat re-reads the plan between iterations, and it originally
+re-read it STRICTLY: a campaign would start on a plan the loop had already
+accepted, spend a full implement → review iteration, and only then die on a
+missing =* Introduction=. That re-read now goes through
+=readOutstandingWork= in =smart/implement-decision.ts=, which parses with
+the same option the entry point used and is regression-tested against a
+fixture that has neither prose section.
+
+Note what relaxing this does NOT buy: a plan missing =* Introduction= can
+still never be CLOSED, because =ah milestone complete='s first gate is
+=ah lint= and =ah lint= reports the missing section as an error. So the
+mode is "start on it, report honestly that it cannot close" rather than
+"fail before doing any work" — which is the friendlier failure of the two
+only if the operator reads the closure refusal.
+
+**** What the routing changed, visibly
+- A =--dry-run= now renders the mode's OWN driver prompt as well as the
+  execution plan: rigid/smart show the implementation prompt, agentic the
+  supervising-agent playbook, program the authoring prompt AND the
+  implementation prompt its program is expected to send. The header, the
+  per-milestone step listing, the deliverables and the verification
+  criteria all match what =print_dry_run= printed, so the preview is a
+  superset rather than a replacement.
+- =--dry-run= runs WITHOUT a daemon (=ExecArgs::without_daemon=): it
+  renders and exits, so making it wait on a daemon it never calls would
+  turn a sub-second preview into a two-minute timeout.
+- The dry-run prompt banner is now labelled per mode.
+  =emitDryRunPrompt= takes a label, because the engine's default banner
+  names an AGENTIC DRIVER PROMPT and an operator tuning the rigid
+  implementation template would otherwise be told they were looking at a
+  supervisor playbook.
+- The consent boundary is forwarded EXPLICITLY or not at all. An agentic
+  campaign exports whatever arrives as =AH_AUTO_ANSWER= for every inner
+  =ah implement=, so forwarding the engine-resolved default (=all=) when
+  the operator set nothing would clobber each inner command's own
+  config-file =[manager] auto-answer= — the asymmetry
+  =AgenticSupervisorLaunch::auto_answer= records, kept.
+- An unknown selector is now reported by ah-lib (=No such milestone(s) in
+  the plan: m99=) instead of by Rust (=Milestone M99 not found in file=).
+  The Rust =select_milestones= is no longer consulted on a routed run; it
+  survives as the retained native driver's selector and as the Axis-B
+  =auto= complexity probe, and that probe deliberately swallows a bad
+  selector rather than propagating it — otherwise the same typo would
+  produce two different diagnostics depending on whether some milestone in
+  the plan happened to be annotated =large=.
+
+*** Deliverables
+- [X] =ah implement --loop rigid|smart|agentic|program= all dispatch through =ah exec implement= — with the two combinations named under "Kept native, and why", neither of which is a loop mode
+- [X] =--loop smart= and =--loop program= are implemented rather than refused
+- [X] Milestone selection (=M3=, =M3-M5=, bare) is resolved in ah-lib, not duplicated in Rust — every routed run resolves it with =selectMilestones=; the Rust duplicate is not unreferenced (the retained native driver and the Axis-B complexity probe still use it) so it was not deleted
+- [X] Milestone status transitions and =appendMilestoneEntry= go through the SDK — =appendMilestoneEntry= literally; closure through =ah milestone complete=, which is the only writer of =completed=; =in_progress= through the shared =milestones-file= writer, because the SDK has no status-transition route
+- [X] =--dry-run= renders the driver prompt for every mode — for every =--loop= mode; the retained native backlog path keeps its own preview
+
+*** Verification
+- [X] =plan_implement_e2e= passes, strengthened rather than weakened — 9 tests to 11. The two are ADDITIONS (=plan_implement_every_loop_mode_dry_runs_through_the_workflow_engine=, =plan_implement_rejects_an_unknown_selector_in_every_mode=); not one pre-existing assertion was edited, deleted or relaxed
+- [X] A scenario-driven E2E covers each of the four modes — DELIVERED BY M11 (=implement-campaign.yaml=, =loop_mode_implement_{rigid,smart,agentic,program}_*=). What follows is the record of why it was deferred here, and it was measured rather than assumed: EVERY phase of EVERY implement mode is a spawned agent SESSION, and =tests/e2e-tests/loop-modes/= scripts the agent-CLI seam only, so a run under it produces an EMPTY prompt trace. That emptiness is now asserted by =implement_routes_through_the_engine_and_opens_the_milestone=, so the claim stops being true the moment the seam changes. Writing per-mode scenario rules today would be writing fiction — nothing has ever matched one — so they belong with M11's session-seam work. M11 found the missing piece: a spawned session resolves its agent through =ah_agents::binary_resolver=, which reads a per-agent override variable and the user's own bin directories BEFORE =PATH= — so the seam was scriptable all along, through the same production override an operator uses to pin an agent CLI. What IS covered end to end: every mode's =--dry-run= through the real binary (=plan_implement_every_loop_mode_dry_runs_through_the_workflow_engine=, which asserts each mode reaches its OWN loop script and renders its OWN prompt), and =program='s authored-loop hand-off on a real run (=program_mode_runs_the_authored_loop_with_the_campaign_environment= — the engine runs =.ah/task-loop.mjs= with =AH_SDK_TOKEN=, =AH_TASK_ID= and =AH_BIN= exported, from a pre-authored artifact accepted with =--allow-unverified-program=, since the authoring turn is itself a session), plus the refusal of an artifact of unknown provenance (=program_mode_refuses_an_artifact_it_did_not_author=). The other seam worth naming: the implement phases run through =sdk.spawnSession=, whereas =ah spec refine='s reviewers run through =askOne= — which is exactly why the refine modes ARE scriptable here and the implement modes are not. Moving the implement reviewers onto the =ah ask= path would make them scriptable, but it is a change to what a review IS (a session with a workspace that writes =review-N.json=, versus a one-shot text ask), so it belongs with M11's decision rather than being smuggled in here — M11 decided NOT to, and records why
+- [X] Milestone status advances planned → in_progress → completed against a scripted agent — DELIVERED BY M11: =drive_implement_fixed= runs a milestone from =planned= through =in_progress= to =completed= against the scripted agent, on a real run, and the closure goes through =ah milestone complete='s integrity gate. What follows is the record of the partial coverage this milestone left. =planned → in_progress= WAS asserted here on a real run through the real binary (=implement_routes_through_the_engine_and_opens_the_milestone=, replaced by the per-mode drivers in M11); =→ completed= is asserted against the loop in =ah-lib/tests/implement-loop.test.ts= and against the real gate in =plan_implement_e2e=, but not end-to-end "against a scripted agent", for the reason above
+
+*** Outstanding Tasks
+- [ ] Port Axis B's curated-backlog inner strategy to ah-lib so
+  =--milestone-strategy backlog= (and =auto= over a =:complexity: large=
+  milestone) can route too. Until then =packages/loop-driver='s =CUSTOM=
+  strategy is reachable only through the retained native path, and that
+  path also owns =--mode transparent= and its own =--dry-run= preview
+- [X] The four implement modes have no scenario files and no matrix
+  entries. Done in M11: =implement-campaign.yaml= drives all four, and the
+  reason they were unwritable here — "no implement prompt reaches the
+  agent-CLI seam" — turned out to be about the SESSION seam's agent
+  resolution rather than about the loop. The test that owned the finding
+  said so the moment it stopped being true, exactly as intended
+- [ ] =GET /api/v1/tasks= reports a workflow task's status reconciled from
+  its SESSIONS, so an =ah implement= run that ended =failed= can still
+  list as =running= while its sessions are settling. The stored status is
+  correct — the SDK token is refused, which is the property that matters
+  and the one the E2E asserts — but the listing and the row disagree for a
+  task that has sessions, which no previous workflow task did
+- [ ] =--milestone-strategy= is otherwise unhonoured by the routed loops:
+  it travels and is printed, and =single=/=auto→single= is what the fixed
+  body does, but nothing else reads it
+- [ ] The engine hands every loop script =AH_API_KEY= alongside the
+  task-scoped =AH_SDK_TOKEN= (=ExecContext::node_command=). For the
+  repo-authored loops that is unremarkable; for =--loop program= it means
+  an authored program is handed the REST credential too, which is broader
+  than the task scope this milestone's notes and
+  =workflows/milestone-execution/program-authoring.md= both describe. It is
+  empty against a local daemon (=AuthMethod::None=), so the gap is a remote
+  one. Narrowing it means giving =@run-script= a per-directive environment
+  rather than the one every loop shares — an engine change, not an
+  =ah implement= one, so it is recorded here rather than done here
+
+*** Key Source Files
+- =crates/ah-cli/src/implement.rs= — the routing (=stays_on_the_native_driver=, =engine_args=, =run_via_engine=) and the retained native driver
+- =ah-lib/workflows/implement.ts= — the four-way router
+- =ah-lib/loops/milestone-execution.ts= — the shared fixed-loop body, the status transitions and the SDK entries
+- =ah-lib/loops/rigid/implement.ts=, =ah-lib/loops/smart/implement.ts=, =ah-lib/loops/smart/implement-decision.ts=, =ah-lib/loops/agentic/implement.ts=, =ah-lib/loops/program/implement.ts=, =ah-lib/loops/program/artifact.ts=
+- =ah-lib/workflows/milestone-execution/= — the phase prompts, plus the new =manager-heartbeat.md= and =program-authoring.md=
+- =js-libs/milestones-file/src/parser.ts= — =ParseStatusFileOptions=
+- =tests/unified-e2e/tests/plan_implement_e2e.rs=, =ah-lib/tests/implement-loop.test.ts=, =tests/e2e-tests/loop-modes/tests/loop_modes.rs=
+
+** M11: loop-mode by agent matrix complete, with no ignored tests
+:PROPERTIES:
+:status: completed
+:depends_on: M9 M10
+:END:
+
+The matrix drives every loop mode through the real =ah= binary once per
+supported agent CLI, with only the agent scripted. Fifteen tests were
+ignored because the refinement campaign's apply step is a spawned agent
+SESSION and the harness scripted the agent-CLI seam only; the implement
+and design modes had no scenarios at all, for the same reason.
+
+The session seam turned out to be scriptable, and scripting it is what
+this milestone did. Everything else here follows from that: fourteen
+loop modes now run end to end against a scripted agent, and the four
+defects the first real runs found are fixed rather than worked around.
+
+*** Implementation Notes — the seam, as built
+
+**** Why a spawned session ignored the scripted agent
+An =ah ask= dispatch shells out to an agent CLI by NAME
+(=parallel_query::agent_cli_invocation=), so putting the shim first on
+=PATH= is enough for every review, triage and frame-challenge the
+refinement loop sends. A spawned SESSION does not: the daemon resolves
+the session's agent through
+=ah_agents::binary_resolver::resolve_preferred_binary=, which consults
+the per-agent override variable first and the user's own =~/.local/bin=,
+=~/.cargo/bin=, … BEFORE =PATH=.
+
+So a session never saw the shim. It ran the DEVELOPER'S REAL agent, with
+the developer's real credentials, in the test's workspace — observed
+doing real work there (a genuine Claude edit to the fixture
+=Architecture.md=, and a native session transcript under the test's
+=AH_HOME=). That is the one thing a hermetic test must never allow, and
+it was not visible from the test's own output, because the harness only
+records what the shim sees and the shim was never invoked.
+
+The fix is the production override, not a test hook:
+=LoopModeTest::env= exports =AH_{CLAUDE,CODEX,COPILOT,GEMINI,AMP}_BINARY=
+pointed at a neutrally-named copy of the shim. All five, not just the
+agent under test: a sub-session that names no agent gets the daemon's
+default (=handlers::sdk::default_agent= — Claude), so pinning only the
+agent on PATH would still leave the default unpinned. The two seams stay
+independent, which is what keeps the per-agent expansion meaningful:
+=ah ask= still resolves by name off PATH, so the five different argv
+contracts are still exercised, and a session inherits its agent from the
+task's first session — which under =ah spec refine= is the ask's, so the
+matrix drives each agent's SESSION launcher too.
+
+Three further fences make the launch self-contained rather than
+credentialed: a per-test =AH_SOCKET_DIR= / =AH_TASK_MANAGER_PIPE= (the
+daemon binds a recording-aggregator endpoint that =AH_HOME= does not
+cover, and two daemons cannot hold one), an explicit endpoint plus a
+PLACEHOLDER key in each agent family's own variables (the same shape
+=ah agent start= uses for a custom =--llm-api=, which stops =ah-agents=
+copying the developer's real agent home into the session home — for
+CLAUDE, the default agent and the one that leaked; the first Outstanding
+Task records that codex has no equivalent gate), and a
+git repository in the workspace, because a refinement campaign's default
+delivery is =commit= and every applying round runs =ah spec checkpoint=.
+
+**** What the first real runs found, and what was fixed
+Every one of these was invisible before, because no loop had ever had a
+session complete. All four are production defects, not harness gaps.
+
+1. *A workflow task closed itself the moment its first sub-session
+   finished.* =TaskExecutor::reconcile_parent_task_after_session_terminal=
+   derives a task's status from its sessions. A workflow task has no
+   session of its own — =ah exec= opens it deliberately agent-less and
+   closes it on the way out — so the first apply session completing made
+   "all sessions terminal" true and marked the task =completed=, which
+   revoked the loop's SDK token mid-campaign. =ah spec refine --loop
+   rigid= died between round 1 and round 2 with "SDK token expired
+   because task is terminal". =final_task_status_from_session_records=
+   now returns =None= when every session is an SDK sub-session, and a
+   task that launched a session of its own is unaffected
+   (=executor.rs=, two unit tests).
+2. *The SDK's event stream never released its socket.* =subscribeEvents=
+   released the reader's LOCK but did not CANCEL the body, so a consumer
+   that broke out on a terminal event left the HTTP connection open. Node
+   holds an open socket as a live handle: =ah spec refine --loop rigid=
+   did all its work, printed "All selected subsystems converged." and
+   then hung forever on six dangling streams. Now cancelled
+   (=js-libs/sdk/src/index.ts=, =js-libs/sdk/tests/sdk.test.ts=).
+3. *Concurrent sessions could not both launch.* The native session-file
+   recorder takes an exclusive lease per =(agent home, workspace)= so two
+   watchers cannot mis-attribute a new transcript. The lease is right; the
+   CALL SITE read contention as fatal and failed the agent launch. Since
+   every sub-session of one campaign shares an agent and an in-place
+   workspace, the second of =ah implement='s two concurrent reviewers —
+   the "N independent reviewers in parallel" that IS rigid mode — died
+   before it started and took the campaign with it. Contention now
+   degrades to "run without native ingestion", which is the remedy the
+   lease needs (a recorder that does not watch cannot mis-attribute);
+   every other failure is still fatal
+   (=ah-tui/src/record.rs::prepare_native_session_lease=, two unit tests).
+4. *The agentic design loop returned before its campaign started.*
+   =loops/agentic/design.ts= called =sdk.spawnSession= and returned. The
+   Manager session IS that mode's work, so the run ended underneath it —
+   =ah exec= closed the task, revoking the credential the Manager needs to
+   spawn its own implementation agents, and reported success over a
+   campaign that had not begun. It now uses the shared =runSession=, like
+   every other loop.
+
+**** The reviewers-on-=ah ask= question, decided
+M10 recorded an alternative it deliberately did not take: move
+=ah implement='s reviewers off =sdk.spawnSession= onto the =ah ask= path,
+which would have made them scriptable. It is NOT taken, and the first
+reason is that it is no longer a trade: the session seam is scriptable as
+it stands, so nothing about testing forces the question.
+
+The rest is about what a review IS. A reviewer session is booked as a
+session on the task — it has the =reviewer= role, it appears in the
+session tree, and its lifetime is visible to =ah session=. An ask is not
+a session and none of that is true of it. A reviewer writes
+=review-N.json= at a path the LOOP chose, which the supervisor phase then
+reads; an ask returns a string. And asks are metered against the task's
+own ceiling (=asksSpent= / =askLimit=), so making every reviewer an ask
+would spend a campaign's ask budget on its own reviews. Each of those is
+a behaviour change dressed as a refactor, and none of them buys anything
+now.
+
+**** What the agentic modes assert, and why it is not convergence
+=spec refine --loop agentic=, =implement --loop agentic= and
+=design --loop agentic= are asserted differently from the fixed loops, and
+the reason is the mode's own definition rather than a gap in the harness.
+These modes have NO fixed loop: a supervising agent reads the state,
+decides every step live, and ends its own turn. A scripted stand-in
+cannot reproduce that judgement, and one that instead drove the campaign
+with the rigid sub-tools until the ledger said =converged= would report
+convergence whatever the agentic hand-off did — a test that cannot fail
+for the reason it exists.
+
+So each agentic test asserts what its mode actually owns: the canonical
+playbook reaches the AGENT, rendered with this campaign's own variables
+and with no placeholder left in it, and the supervisor's clean exit ENDS
+the campaign — asserted by counting the playbook in the prompt trace,
+because a watchdog that ignored a clean exit would put a second copy
+there. The fixed modes carry the end-to-end outcome assertions: the
+refinement gate's =converged= verdict read back from the durable ledger,
+and a milestone closed through =ah milestone complete=.
+
+*** Deliverables
+- [X] All fifteen =spec_refine_{rigid,smart,agentic}= by agent tests un-ignored and passing
+- [X] Scenario files for the four implement modes and the two design modes — =implement-campaign.yaml= (rigid, smart, agentic and program), =implement-never-closes.yaml= and =design-logo.yaml= (rigid and agentic)
+- [X] Zero ignore attributes in the crate — =build.rs= has no unwired mode left, and there is no =#[ignore]= anywhere in =tests/e2e-tests/loop-modes/=
+- [X] The suite runs on Linux, macOS and Windows — nothing added here is platform-conditional: the agent pins, the socket isolation, the git init and the scripted editing agent are the same code on every host, and the one Windows-only detail (the task-manager named pipe) is set alongside the POSIX =AH_SOCKET_DIR= rather than instead of it
+
+*** Verification
+- [X] =cargo nextest run -p loop-modes-e2e= reports zero skipped on a host where =ah= is built
+- [X] A deliberately broken loop body fails the matrix
+- [X] No test asserts less than it did before this milestone
+
+*** Outstanding Tasks
+- [ ] The placeholder-key fence is CLAUDE's only. =claude.rs= gates the
+  credential projection on an explicit auth input
+  (=has_auth_env_override= over =ANTHROPIC_API_KEY= and its siblings), so
+  the placeholder key genuinely stops =prepare_session_claude_home=
+  copying the developer's real =~/.claude= into the session home — and
+  stops =promote_session_credentials_to_real_home= writing back into it.
+  =codex.rs= has NO such gate: =prepare_session_codex_home= is handed
+  =config.copy_credentials= directly, and on the environment-fallback path
+  that is =self.llm_api.is_none()= — true for this harness, which pins the
+  endpoint through variables rather than =--llm-api=. So every =codex=
+  matrix case still copies the developer's =~/.codex= into its temporary
+  session home. Nothing READS it (the binary pin means the launched
+  process is the scripted shim), so this leaks no credential off the
+  machine, but the fence is one agent wide where the text above reads as
+  five. Closing it means giving codex — and gemini, copilot and amp —
+  claude's auth-override check
+- [ ] =final_task_status_from_session_records= keys "this session does not
+  decide the task" on =role.is_some()=, which is BROADER than "SDK
+  sub-session". Two other things carry a role: the executor startup anchor
+  (=handlers::tasks= writes =sdk.role: startup=) and any task created with
+  a =role= / =sdk.role= LABEL (=session_role_from_labels= over the create
+  request). A task whose only sessions are those no longer auto-closes.
+  Nothing in the suites regressed on it, and the workflow-task case this
+  milestone fixed is unaffected either way — =ah exec='s
+  =WorkflowTaskGuard= closes on every path out, with a =Drop= warning if
+  it ever does not — but the predicate should name the SDK roles it means
+  rather than "has a role at all"
+- [ ] A concurrent agent session runs WITHOUT native session-file
+  ingestion, and nothing above the recorder says so. The lease is per
+  =(agent home, workspace)=, and every sub-session of one campaign shares
+  both — the isolated home is per-AGENT (=AH_HOME/agents/<agent>=), not
+  per session — so the second of =ah implement='s two concurrent reviewers
+  always loses the race and its transcript is not ingested. Making the
+  launch survive that is what this milestone fixed; making both sessions
+  ingestible needs per-session native session roots (=CLAUDE_CONFIG_DIR=
+  and its siblings), which also relocates the credential projection, so it
+  is a recording-subsystem change rather than a loop one. The degradation
+  is logged at =warn= on the daemon side and is invisible in the session's
+  own event stream
+- [ ] The agentic modes' campaign OUTCOME is unasserted end to end, by the
+  reasoning under "What the agentic modes assert". Closing that honestly
+  needs a stand-in that can drive =ah= sub-commands rather than answer one
+  prompt — a scripted agent with a command surface, which is a different
+  instrument from this one and would need its own guard against becoming a
+  shell script that tests nothing
+- [ ] =ah design --loop rigid= ends at the feedback hand-off in an
+  unattended run, so its finalization phase has no coverage.
+  =sdk.feedback.ask= queues the request rather than blocking, and nothing
+  in the harness can answer one; a scripted DEVELOPER — a way to pre-seed
+  a feedback response — would cover finalization for design and any other
+  loop that asks
+- [ ] nextest intermittently reports =LEAK= for a handful of loop-mode
+  cases — five on one full run, none on the next. The harness kills its
+  daemon by pid on =Drop= and tree-kills a bounded run, but a campaign's
+  grandchildren can outlive both. It does not fail a run and did not
+  before this milestone; it is recorded because the session-driven modes
+  make it more likely
+- [X] The matrix is now ~17 minutes wall-clock at two threads
+  (=98 tests run: 98 passed, 0 skipped=, 1013s), against ~3.5 minutes
+  before. The cap exists because each case starts its own daemon; raising
+  it needs daemon start-up to stop being the scaling limit, not a bigger
+  number. RESOLVED on verification: the reason for the cap was the SHARED
+  endpoint, not start-up cost, and this milestone's own
+  =AH_SOCKET_DIR= / =AH_TASK_MANAGER_PIPE= isolation removed it — the
+  control socket (=$AH_HOME/daemon.sock=) and the ACP socket
+  (=--acp-uds $AH_HOME/acp.sock=) were already =AH_HOME=-derived, so all
+  three per-user endpoints are now per-test. Measured on a 24-core host
+  over five full runs, 98/98 green on every one: =max-threads = 2= took
+  1022s and 1012s; 6 took 364s, 369s and 369s. The group is now 6. Going
+  higher needs the same measurement rather than a guess — daemon start-up
+  is still each case's fixed cost, so the return flattens well short of
+  the core count. The =LEAK= below is independent of this number: it
+  appeared on two of the five runs (two cases at 2 threads, six at 6) and
+  on none of the other three
+
+*** Key Source Files
+- =tests/e2e-tests/loop-modes/src/lib.rs= — the agent pins for both seams, the per-test IPC isolation, the placeholder LLM endpoint, the workspace repository
+- =tests/e2e-tests/loop-modes/src/scenario.rs= — =write_files= file blocks and prompt =capture=
+- =tests/e2e-tests/loop-modes/src/bin/scripted_agent.rs= — the scripted agent, now an EDITING agent as well as an answering one
+- =tests/e2e-tests/loop-modes/scenarios/= — =spec-refine-converges.yaml=, =implement-campaign.yaml=, =implement-never-closes.yaml=, =design-logo.yaml=
+- =crates/ah-rest-server/src/executor.rs= — =final_task_status_from_session_records=
+- =crates/ah-tui/src/record.rs= — =prepare_native_session_lease=
+- =js-libs/sdk/src/index.ts= — =subscribeEvents=
+- =ah-lib/loops/agentic/design.ts=
+
+** M12: install Agent Harbor as a Windows service
+:PROPERTIES:
+:status: planned
+:depends_on:
+:END:
+
+=ah enroll install --remote-server <url> --bootstrap-token <tok>=
+already enrolls a machine as an executor against a server, and it
+already works on Windows: =ah enroll list= runs, and =ah server
+enrollment-agent= starts and stays up, because the control socket goes
+through =ah-ipc= (Unix socket or named pipe) and the unix-only parts are
+permission hardening with =cfg(not(unix))= fallbacks.
+
+What is missing is the OS-service integration, and it is missing on
+*every* platform, not only Windows: =ah enroll daemon
+enable|disable|status|restart= are four =TODO(M9)= print statements.
+Separately =WindowsScmActivator::activate= is an explicit
+"not yet implemented" stub while the systemd and launchd activators are
+real — that is the on-demand executor-activation path, and without it
+the dispatcher surfaces =503 executor_unreachable=.
+
+*** Deliverables
+- [ ] =ah enroll daemon enable= registers and starts the service (SCM on Windows, systemd on Linux, launchd on macOS)
+- [ ] =ah enroll daemon disable=, =status= and =restart= likewise
+- [ ] The daemon runs under the SCM service control dispatcher, reporting start, stop and pending status
+- [ ] An SCM stop request drains the daemon the way a console control event does
+- [ ] =WindowsScmActivator::activate= starts the executor service instead of returning "not yet implemented"
+- [ ] Service install is idempotent, and removal leaves no registry residue
+
+*** Verification
+- [ ] E2E: install the service, confirm it reaches RUNNING, stop it, confirm it reaches STOPPED and cleaned up its PID file
+- [ ] E2E: with the service running, an executor dispatch that would have returned =503 executor_unreachable= succeeds
+- [ ] The suite skips cleanly, and loudly, where it needs privileges CI does not grant
+
+*** Key Source Files
+- =crates/ah-cli/src/enroll/mod.rs=
+- =crates/ah-cli/src/server/service_activator.rs=
+- =crates/ah-cli/src/daemon/runtime.rs=
+- =specs/Public/Executor-Enrollment.md=
+
+** M13: spawn agent sessions as the requesting user, not the service account
+:PROPERTIES:
+:status: planned
+:depends_on: M12
+:END:
+
+A Windows service runs as LocalSystem. Without this milestone every
+agent session spawned by a service-hosted Agent Harbor would run as
+SYSTEM: full machine privilege, and the wrong identity for the workspace
+repositories it is meant to edit.
+
+The Unix answer exists — =ah server drop-privs-exec= does
+=setgroups=, =setgid=, =setuid=, fixes =HOME=, =USER=, =LOGNAME= and
+=SHELL= from the passwd entry, then executes the real binary. It is a
+wrapper subcommand rather than a pre-exec hook because =portable_pty=
+installs its own and Rust's does not chain. The module is =cfg(unix)=
+and has no Windows counterpart.
+
+The Windows shape is materially different: there is no fork and exec, so
+it is =CreateProcessAsUserW= with a primary token, obtained either from
+=LogonUser= (needs credentials) or by duplicating the token of the
+requesting user's existing session (=WTSQueryUserToken=, needs
+=SE_TCB_NAME=). The profile must also be loaded (=LoadUserProfile=) or
+the home-directory equivalents point at the wrong hive.
+
+*Open decision, to settle before implementing:* which identity wins —
+the authenticated principal on the REST request, or the owner of the
+workspace path? They can differ, and the answer decides the
+token-acquisition strategy.
+
+*** Deliverables
+- [ ] The identity source is decided and written down here before any code is written
+- [ ] A session spawned by the service runs as the resolved user, never as LocalSystem
+- [ ] The user's profile is loaded, so agent state lands in their home rather than the service account's
+- [ ] A workspace path the resolved user cannot read fails closed, with a diagnostic naming the user and the path
+- [ ] The identity source is documented, and configurable if both are legitimate
+- [ ] The Unix path keeps behaving exactly as it does today
+
+*** Verification
+- [ ] E2E: a session spawned via the service writes a file owned by the requesting user, not by SYSTEM
+- [ ] E2E: a session whose resolved user cannot read the workspace fails with the diagnostic rather than succeeding with elevated rights
+- [ ] Negative test: no code path spawns an agent with the service token
+
+*** Key Source Files
+- =crates/ah-cli/src/server/drop_privs_exec.rs=
+- =crates/ah-cli/src/server/mod.rs=
+- =crates/ah-agents/src/session.rs=
+- =specs/Public/Executor-Enrollment.md=

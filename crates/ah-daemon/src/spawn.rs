@@ -79,7 +79,90 @@ pub fn spawn_detached(
         .stderr(stderr)
         .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
 
-    cmd.spawn().context("spawning detached daemon child")
+    // Setting all three stdio slots to NUL is enough on Unix, where the
+    // redirect closes fds 0/1/2 and every other descriptor is CLOEXEC. It is
+    // NOT enough on Windows: `CreateProcessW` is called with
+    // `bInheritHandles = TRUE` (std must, to hand the child its stdio), so
+    // EVERY handle the parent holds with `HANDLE_FLAG_INHERIT` set is
+    // duplicated into the child regardless of what STARTUPINFO says.
+    //
+    // When `ah` is launched with its output captured — `Command::output()`, a
+    // shell pipeline, a CI runner — the parent's stdout and stderr ARE such
+    // handles. The daemon then holds the read end open for its whole lifetime,
+    // so the capturing caller blocks on EOF long after `ah` itself exited: the
+    // command succeeds, produces its files, and still appears to hang. That is
+    // what made the loop-mode E2E matrix time out on Windows while the same
+    // command redirected to a file finished in seconds.
+    //
+    // Clearing the inherit flag for the duration of the spawn is the narrow
+    // fix. It is restored immediately afterwards so later children of this
+    // process (agent CLIs, node loop scripts) still inherit the console.
+    with_std_handles_uninheritable(|| cmd.spawn()).context("spawning detached daemon child")
+}
+
+/// Serializes the clear/spawn/restore window below.
+///
+/// The flags being flipped are process-global, so two threads running this
+/// concurrently would interleave as clear-A, clear-B, restore-A, restore-B —
+/// and A's restore would hand B's `CreateProcessW` an inheritable pipe again,
+/// resurrecting exactly the hang this is here to prevent. The critical section
+/// is three handle-flag calls plus one `CreateProcessW`, so serializing it
+/// costs nothing that matters; the race it removes is silent when it fires.
+#[cfg(windows)]
+static STD_HANDLE_INHERIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Run `spawn` with this process's std handles temporarily non-inheritable.
+///
+/// Scoped to the spawn itself so nothing else loses console inheritance, and
+/// serialized by [`STD_HANDLE_INHERIT_LOCK`] so a concurrent detached spawn on
+/// another thread cannot restore the flag while this one is still spawning.
+#[cfg(windows)]
+fn with_std_handles_uninheritable<T>(spawn: impl FnOnce() -> T) -> T {
+    use windows_sys::Win32::Foundation::{
+        GetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    // A poisoned lock must not turn into an unsynchronized flag flip: the
+    // guarded state is a pair of Win32 flags this function always leaves
+    // consistent, so recovering the guard is the correct handling.
+    let _guard = STD_HANDLE_INHERIT_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let mut restore = Vec::with_capacity(3);
+    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: plain Win32 handle-flag queries on this process's own std
+        // handles. Every failure path is treated as "leave it alone".
+        unsafe {
+            let handle = GetStdHandle(id);
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                continue;
+            }
+            let mut flags = 0u32;
+            if GetHandleInformation(handle, &mut flags) == 0 {
+                continue;
+            }
+            if flags & HANDLE_FLAG_INHERIT == 0 {
+                continue;
+            }
+            if SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) != 0 {
+                restore.push(handle);
+            }
+        }
+    }
+
+    let spawned = spawn();
+
+    for handle in restore {
+        // SAFETY: restoring a flag this function just cleared on a handle it
+        // just validated.
+        unsafe {
+            SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        }
+    }
+
+    spawned
 }
 
 #[cfg(not(any(unix, windows)))]

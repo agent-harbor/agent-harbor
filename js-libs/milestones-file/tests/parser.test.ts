@@ -846,4 +846,42 @@ describe('milestone utilities', () => {
       expect(isMilestoneReady(milestone)).toBe(false);
     });
   });
+
+  describe('requireProseSections', () => {
+    const MILESTONES_ONLY = `#+TITLE: Milestones Only
+
+* Milestones
+
+** M0: Bootstrap
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Do the thing
+`;
+
+    it('rejects a plan with no prose sections by default', () => {
+      // The default is the right answer for anything that WRITES a plan: a file
+      // missing them is malformed and should be reported before it is committed.
+      expect(() => parseStatusFile(MILESTONES_ONLY)).toThrow(/Missing \* Document section/);
+    });
+
+    it('parses the milestones when the caller only needs them', () => {
+      // An execution loop deciding what to work on next must not enforce document
+      // structure — `ah lint` does that, and `ah milestone complete` runs it before
+      // anything closes.
+      const parsed = parseStatusFile(MILESTONES_ONLY, { requireProseSections: false });
+      expect(parsed.milestones.map(m => m.id)).toEqual(['M0']);
+      expect(parsed.document.currentMilestone).toBe('M0');
+      expect(parsed.introduction.initiativeGoals).toBe('');
+    });
+
+    it('still refuses a file with no milestones at all', () => {
+      // Relaxing the prose sections must not relax the part that makes it a plan.
+      expect(() =>
+        parseStatusFile('#+TITLE: Empty\n\n* Document\n', { requireProseSections: false }),
+      ).toThrow(/Missing \* Milestones section/);
+    });
+  });
 });

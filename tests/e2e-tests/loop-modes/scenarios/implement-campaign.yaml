@@ -1,0 +1,159 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# One milestone driven to closure by `ah implement`, in every loop mode.
+#
+# Every phase here is a spawned agent SESSION rather than an `ah ask` dispatch,
+# which is why this scenario could not be written before M11: sessions resolve
+# their agent through `ah-agents`' binary resolver, not off PATH, so until the
+# harness pinned that resolver at the scripted binary no implement prompt ever
+# reached a rule.
+#
+# The campaign runs TWO iterations on purpose. The supervisor says `CONTINUE`
+# first and `COMPLETE` second, so:
+#
+#   * the iteration loop is exercised rather than short-circuited on the first
+#     pass, and
+#   * `--loop smart`'s Manager heartbeat — which only runs after an iteration
+#     that did NOT close the milestone — actually fires, which is the one thing
+#     that makes smart different from rigid.
+#
+# Nothing here closes the milestone: `COMPLETE` is a recommendation, and
+# `ah milestone complete` runs `ah lint` plus the milestone-check gates
+# afterwards. A scenario cannot talk its way past that gate, which is the point.
+
+meta:
+  name: implement-campaign
+  description: one milestone through implementation, review and supervision to the closure gate
+  modes: [implement-rigid, implement-smart, implement-agentic, implement-program]
+
+rules:
+  # The implementer works in the repository. It writes a marker rather than
+  # returning prose so the test can tell an implementation session that RAN in
+  # the workspace from one that merely answered.
+  - id: implementation
+    prompt_contains: ['Implement milestone M0']
+    write_files: true
+    responses:
+      - |
+        <<<FILE .ah/implementer-was-here.txt>>>
+        M0 implemented by the scripted implementer.
+        <<<END FILE>>>
+
+  - id: coordination
+    prompt_contains: ['Coordinate milestone M0']
+    responses:
+      - |
+        Every deliverable for M0 is done and ticked. I ran the milestone's verification
+        criteria and they pass. Nothing is outstanding.
+
+  # Two reviewers run CONCURRENTLY, one per lens, each writing its own report to
+  # a path the loop chose. Splitting the rule by lens is what proves both lenses
+  # were actually dispatched rather than one prompt sent twice.
+  - id: review-correctness
+    prompt_contains: ['Review the implementation of milestone M0', 'correctness and completeness']
+    write_files: true
+    capture:
+      OUTPUT: { after: 'Write `', before: '`' }
+    responses:
+      - |
+        <<<FILE {{OUTPUT}}>>>
+        { "blocking": [], "notes": ["The deliverable is met and the verification criterion passes."] }
+        <<<END FILE>>>
+
+  - id: review-design
+    prompt_contains:
+      ['Review the implementation of milestone M0', 'design, risk and maintainability']
+    write_files: true
+    capture:
+      OUTPUT: { after: 'Write `', before: '`' }
+    responses:
+      - |
+        <<<FILE {{OUTPUT}}>>>
+        { "blocking": [], "notes": ["Nothing here carries design risk worth holding the milestone for."] }
+        <<<END FILE>>>
+
+  # `CONTINUE` then `COMPLETE`; see the header for why the first iteration does
+  # not close.
+  - id: supervision
+    prompt_contains: ['You are the supervisor for milestone M0']
+    write_files: true
+    capture:
+      OUTPUT: { after: 'Write `', before: '`' }
+    responses:
+      - |
+        <<<FILE {{OUTPUT}}>>>
+        { "action": "CONTINUE", "rationale": "The reviews are clean but the implementer should confirm the criterion once more." }
+        <<<END FILE>>>
+      - |
+        <<<FILE {{OUTPUT}}>>>
+        { "action": "COMPLETE", "rationale": "Both reviewers are clean and the deliverable is met." }
+        <<<END FILE>>>
+
+  # `--loop smart` only: the Manager between iterations. It says `continue`, so
+  # smart runs the same fixed body rigid does and the closure the test asserts is
+  # the gate's rather than the Manager's.
+  - id: manager-heartbeat
+    prompt_contains: ['# Milestone Campaign Heartbeat']
+    write_files: true
+    capture:
+      OUTPUT: { after: 'Write `', before: '`' }
+    responses:
+      - |
+        <<<FILE {{OUTPUT}}>>>
+        { "action": "continue", "reviewers": 2, "rationale": "The loop is making real progress on the outstanding criterion." }
+        <<<END FILE>>>
+
+  # `--loop agentic` only: the canonical playbook handed to a supervising agent
+  # that drives the campaign itself. As with `spec refine --loop agentic`, the
+  # scripted supervisor ends its turn rather than driving a campaign it cannot
+  # honestly drive; the agentic test asserts the hand-off and the exit contract.
+  # See `drive_implement_agentic`.
+  - id: agentic-supervisor
+    prompt_contains: ['You are the supervising agent for a milestone-implementation campaign']
+    responses:
+      - |
+        I drove M0 through `ah implement` as a user would: the implementer made the
+        deliverable true, the reviewers confirmed it, and `ah milestone complete` accepted
+        it. Nothing is left open, so my turn is done.
+
+  # `--loop program` only: the Manager's authoring turn. What it writes is a real
+  # Node ESM program — the engine runs it with `node` and reads its stdout for
+  # directives — and it drives the milestone the way the prompt says a program
+  # must: through `ah`, using `AH_BIN`, never by hand-editing the status.
+  - id: program-authoring
+    prompt_contains: ['# Author the loop program (Transparent Mode)']
+    write_files: true
+    capture:
+      OUTPUT: { after: "program to:\n\n```\n", before: "\n```" }
+    responses:
+      - |
+        <<<FILE {{OUTPUT}}>>>
+        // Authored by the Manager for this campaign.
+        import { spawnSync } from 'node:child_process';
+
+        const args = Object.fromEntries(
+          process.argv.slice(2).map(arg => {
+            const eq = arg.indexOf('=');
+            return eq < 0 ? [arg.replace(/^--/, ''), ''] : [arg.slice(2, eq), arg.slice(eq + 1)];
+          }),
+        );
+
+        console.log('AUTHORED PROGRAM RUNNING');
+        for (const id of args.milestones.split(',')) {
+          const done = spawnSync(process.env.AH_BIN, ['milestone', 'complete', id, args.file], {
+            encoding: 'utf8',
+          });
+          process.stdout.write(
+            (done.stdout ?? '')
+              .split('\n')
+              .map(line => `  ${line}`)
+              .join('\n'),
+          );
+          if (done.status !== 0) {
+            console.error(`the closure gate refused ${id}: ${done.stderr ?? ''}`);
+            process.exit(1);
+          }
+          console.log(`closed ${id} through the integrity gate`);
+        }
+        <<<END FILE>>>

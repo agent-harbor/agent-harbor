@@ -5,82 +5,86 @@
  * `ah spec consolidate` — the consolidation-only pass (`Spec-Writing.md`
  * §"Consolidation is not optional"). No new requirements are added: the pass
  * removes redundancy, establishes a single source of truth per concept, and
- * resolves contradictions. A pass that *introduces* a contradiction is a
- * regression and is reported as one.
+ * resolves contradictions.
+ *
+ * A pass that *introduces* a contradiction is a regression and is reported as
+ * one — and it is reported from the MECHANICAL reading of the documents, not
+ * from the pass's own self-report, so a pass that quietly left one key assigned
+ * two values cannot hide it.
+ *
+ * The standalone pass is a full campaign step, not a side effect: it records a
+ * dedicated round in the durable ledger (the `consolidation_passes` counter is
+ * what tells the convergence gate a subsystem has been consolidated), it holds
+ * every rewritten document to the design-as-planned voice lint and the gutting
+ * floor, and it commits per `--delivery`. Skipping any of the three would make
+ * `ah spec consolidate` and the in-loop consolidation cadence mean different
+ * things.
  */
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { parseRefinementLedger } from '@agent-harbor/workflow-sdk';
+import { bundleTopic } from '@agent-harbor/workflow-sdk';
+import { flagList, goalOf, parseArgs, runLoop } from '../utils.js';
 import {
-  flagList,
-  flagString,
-  ledgerPathFromArgs,
-  parseArgs,
-  renderWorkflowTemplate,
-  runLoop,
-  runSession,
-} from '../utils.js';
-import { bundleSubsystem } from '../refinement.js';
-
-function selectSubsystems(explicit: string[], ledgerPath: string, fallback: string): string[] {
-  if (explicit.length > 0) return explicit;
-  if (fs.existsSync(ledgerPath)) {
-    const names = parseRefinementLedger(fs.readFileSync(ledgerPath, 'utf8')).subsystems.map(
-      subsystem => subsystem.bundleName,
-    );
-    if (names.length > 0) return names;
-  }
-  return [fallback];
-}
+  bundleSubsystem,
+  campaignContextFromArgs,
+  recordRound,
+  resolveBundles,
+  resolveReviewers,
+  runConsolidationPass,
+} from '../refinement.js';
 
 async function executeConsolidate(): Promise<void> {
   const args = parseArgs();
-  const projectName = flagString(args, 'project-name', 'unknown');
-  const ledgerPath = ledgerPathFromArgs(args, 'spec');
-  const workDir = path.resolve(
-    flagString(args, 'work-dir', path.join('.ah', 'spec-refinement', projectName)),
-  );
+  const ctx = campaignContextFromArgs(args, 'spec');
+  // The pass records a round, and a round's `:reviewers:` is what the gate's
+  // "≥2 clean independent reviewers" signal is read from. Recording an EMPTY
+  // roster would silently un-converge a converged subsystem the moment someone
+  // ran a standalone consolidation, so the roster is resolved exactly as a
+  // refine round resolves it — which is what the native pass records too
+  // (`providers.iter().map(provider_perspective_key)`).
+  const reviewerKeys = resolveReviewers(args).map(reviewer => reviewer.key);
 
-  const subsystems = selectSubsystems(flagList(args, 'bundles'), ledgerPath, projectName);
-  console.log(`Consolidating ${subsystems.length} subsystem(s) for ${projectName}`);
+  // A consolidation pass runs over EVERY subsystem the project resolves to,
+  // converged or not: convergence is a statement about review findings, and a
+  // converged subsystem can still carry redundancy worth collapsing.
+  const explicit = flagList(args, 'bundles');
+  const subsystems =
+    explicit.length > 0
+      ? explicit
+      : await resolveBundles(ctx, goalOf(args) || undefined, path.join(ctx.workDir, 'bundles'));
+  console.log(`Consolidating ${subsystems.length} subsystem(s) for ${ctx.projectName}`);
+  console.log(`  ledger:   ${ctx.ledgerPath}`);
+  console.log(`  delivery: ${ctx.delivery}`);
 
   let regressions = 0;
 
   for (const bundleName of subsystems) {
-    const roundDir = path.join(workDir, bundleName, 'consolidate');
-    const bundlePath = path.join(roundDir, `${bundleName}.md`);
-    const reportPath = path.posix.join(roundDir.split(path.sep).join('/'), 'consolidation.json');
+    const roundDir = path.join(ctx.workDir, bundleName, 'consolidate');
+    const bundlePath = await bundleSubsystem(ctx, bundleName, roundDir);
+    const topic = bundleTopic(bundleName, fs.readFileSync(bundlePath, 'utf8'));
 
-    await bundleSubsystem(bundleName, bundlePath);
+    const outcome = await runConsolidationPass(ctx, bundleName, bundlePath, topic, roundDir);
+    regressions += outcome.contradictionsIntroduced;
+    console.log(`  ${bundleName}: ${outcome.contradictionsIntroduced} contradiction(s) introduced`);
+    for (const note of outcome.notes) console.log(`    - ${note}`);
 
-    await runSession(`consolidate ${bundleName}`, {
-      role: 'implementation',
-      prompt: renderWorkflowTemplate('spec-refinement/consolidation.md', {
-        SUBSYSTEM: bundleName,
-        BUNDLE_PATH: bundlePath,
-        OUTPUT_PATH: reportPath,
-      }),
-      metadata: { projectName, subsystem: bundleName, phase: 'consolidate' },
+    // Record the pass as its own ledger round. `ah spec consolidate` is a
+    // campaign invocation in its own right, so the durable marker is a round
+    // whose `consolidation_passes` is 1 and whose review signals are empty —
+    // exactly what the native standalone pass writes.
+    await recordRound(ctx, bundleName, {
+      bundleFile: bundlePath,
+      roundNumber: 0, // re-derived by the ledger writer from the existing rounds
+      reviewers: reviewerKeys,
+      newMustFixCount: 0,
+      contradictionsIntroduced: outcome.contradictionsIntroduced,
+      frameChallengeOpenCount: 0,
+      roundsSinceNewMustFix: 0,
+      consolidationPasses: 1,
+      convergenceVerdict: 'pending',
+      ...(outcome.checkpointCommit ? { checkpointCommit: outcome.checkpointCommit } : {}),
     });
-
-    const reportFile = path.join(roundDir, 'consolidation.json');
-    if (fs.existsSync(reportFile)) {
-      try {
-        const report = JSON.parse(fs.readFileSync(reportFile, 'utf8')) as {
-          contradictionsIntroduced?: number;
-          notes?: string[];
-        };
-        const introduced = Number(report.contradictionsIntroduced ?? 0);
-        regressions += introduced;
-        console.log(`  ${bundleName}: ${introduced} contradiction(s) introduced`);
-        for (const note of report.notes ?? []) console.log(`    - ${note}`);
-      } catch {
-        console.warn(`  !! ${bundleName}: consolidation report was not valid JSON`);
-      }
-    } else {
-      console.warn(`  !! ${bundleName}: no consolidation report written`);
-    }
   }
 
   if (regressions > 0) {

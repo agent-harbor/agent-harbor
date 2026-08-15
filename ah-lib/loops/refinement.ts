@@ -8,7 +8,7 @@
  *
  *   1. Bundle      — `ah bundle <subsystem>` emits the review pack.
  *   2. Review      — ≥2 independent reviewers, distinct persona lenses, each in
- *                    its own fresh session, on the open-ended design-review
+ *                    its own fresh incognito chat, on the open-ended design-review
  *                    prompt; plus a frame-challenge lens (gate signal 3).
  *   3. Triage      — an *un-primed* sub-agent dedups each finding against the
  *                    current spec, never told what proportion to expect.
@@ -19,26 +19,93 @@
  *   6. Ledger+gate — record the round's signals and evaluate the normative
  *                    four-signal convergence gate.
  *
- * Round state lives in the campaign's loop state — "the Manager's own
- * scratchpad: the iteration counter, the chosen execution strategy, the last
- * reviewer set" (`Task-Orchestration-SDK.md`) — and each round is additionally
- * recorded as a durable `manager_note` milestone entry.
+ * ## The guardrails, and which side of the seam each lives on
+ *
+ * A round is not just its steps: it is the checks that stand between a
+ * well-meaning model and a destroyed specification. Every one of them is
+ * applied here.
+ *
+ * - **Review modality and isolation** — each reviewer is dispatched through
+ *   `ah ask` with `incognito: true` and its OWN provider, so two lenses are two
+ *   genuinely independent perspectives in two fresh chats rather than one model
+ *   talking to itself. A spawned sub-session cannot express "which provider" or
+ *   "which thinking modality" at all, which is why review dispatch is `ask()`.
+ * - **On-topic reviews** (`reviewIsOnTopic`) — a reviewer that wandered onto a
+ *   different subsystem is re-asked once, then the round fails rather than
+ *   feeding the gate evidence about the wrong thing.
+ * - **The gutting floor** (`assertNotGutted`) and the **design-as-planned voice
+ *   lint** (`designVoiceViolations`) — applied to every document the apply and
+ *   consolidation steps touch. The voice lint drives a BOUNDED repair pass
+ *   before it becomes fatal, so one changelog slip does not discard an
+ *   otherwise-complete round.
+ * - **Contradiction accounting** (`contradictoryKeys`) — the single-source-of-
+ *   truth key set is snapshotted before the round and after it, and only keys
+ *   that became contradictory BECAUSE of this round are charged to it.
+ * - **Delivery** — the per-round checkpoint is `ah spec checkpoint`, which
+ *   honours `--delivery` (including the `no-commit` sentinel). Branch creation
+ *   and pull-request preparation are campaign-level working-copy operations and
+ *   stay with the `ah spec refine` front-end.
+ * - **The durable ledger** — written by `ah spec record-round`. The org format
+ *   is the convergence gate's substrate and has exactly one writer.
  */
 
 import * as fs from 'fs';
 import * as path from 'path';
 import { sdk } from '@agent-harbor/sdk';
 import {
+  assertNotGutted,
+  bundleTopic,
+  contradictoryKeys,
   convergenceSignals,
+  designVoiceViolations,
+  lintDesignAsPlannedVoice,
+  newlyIntroducedContradictions,
+  parseRefinementLedger,
+  parseTriagedFindings,
+  reviewIsOnTopic,
   subsystemHasConverged,
+  type BundleTopic,
   type LedgerRound,
   type LedgerSubsystem,
   type RefinementDomain,
+  type TriagedFinding,
 } from '@agent-harbor/workflow-sdk';
-import { renderWorkflowTemplate, runSession, runSessionsConcurrently } from './utils.js';
-import { runAh } from './ask.js';
+import {
+  flagBool,
+  flagList,
+  flagOptional,
+  flagString,
+  ledgerPathFromArgs,
+  renderWorkflowTemplate,
+  runSession,
+  type ParsedArgs,
+  type SupervisorCompletionProbe,
+} from './utils.js';
+import { askOne, runAh, type AskOptions } from './ask.js';
 
 export { runAh };
+
+/**
+ * What the relaunch watchdog treats as "done" for a supervising-agent campaign.
+ *
+ * The whole difference between `--loop agentic` and a gate-driven supervising
+ * campaign lives here, which is why it is a named function rather than a
+ * condition inline in the launch request:
+ *
+ * - `agentic` trusts the supervisor's own turn-end, so there is NO probe: after
+ *   an unclean exit the watchdog resumes a crash, and nothing else. Wiring the
+ *   ledger gate here would relaunch a supervisor that had already decided the
+ *   critical findings were exhausted.
+ * - a gate-driven mode makes the mechanical convergence gate the deterministic
+ *   stop, so the ledger probe is wired and an unclean exit is relaunched until
+ *   the gate flips.
+ */
+export function completionProbeFor(
+  loopMode: string,
+  ledgerPath: string,
+): SupervisorCompletionProbe {
+  return loopMode === 'smart' ? { kind: 'refinement-ledger', path: ledgerPath } : { kind: 'none' };
+}
 
 /** Consolidation cadence: a consolidation pass every N rounds, and before any
  *  convergence claim (`Spec-Writing.md` §"Consolidation is not optional"). */
@@ -49,6 +116,29 @@ export const MIN_INDEPENDENT_REVIEWERS = 2;
 
 /** Default persona lenses when `--reviewers` is not given. */
 export const DEFAULT_REVIEWER_LENSES = ['security', 'sre', 'cost'];
+
+/**
+ * Last-resort roster when nothing else names one.
+ *
+ * It is deliberately NOT what a campaign started from `ah spec refine` uses: the
+ * CLI resolves the roster from real provider discovery and forwards it as
+ * `--reviewers`, so two reviewers are two MODELS. This fallback only applies to
+ * a loop invoked by hand (`ah exec spec refine` with no roster), where no
+ * discovery has happened, and it is two personas on ONE provider — which
+ * `resolveReviewers` warns about, loudly, because that is the correlated case
+ * the ≥2 floor exists to defeat.
+ */
+export const FALLBACK_REVIEWER_PROVIDER = 'claude';
+
+/**
+ * How many times the apply path asks for history-voice lines to be rephrased
+ * before failing the round. Two is enough for a cooperative agent; more just
+ * burns tokens on a model that will not comply.
+ */
+export const MAX_VOICE_REPAIR_PASSES = 2;
+
+/** How many times an off-topic reviewer is re-asked before the round fails. */
+const MAX_REVIEW_ATTEMPTS = 2;
 
 export interface Reviewer {
   /** Provider or agent name, e.g. `chatgpt`, `gemini`, `claude`. */
@@ -72,18 +162,46 @@ export function parseReviewers(specs: string[]): Reviewer[] {
 }
 
 /**
- * Step 1 — pack the subsystem into a single review submission.
+ * Step 1 — pack the subsystems into review submissions, and name them.
  *
- * Refinement operates over named bundles produced by `ah bundle`; it never
- * shells out to a packer directly.
+ * `ah spec bundle` is the refinement round's bundle resolution: configured
+ * bundles are packed by `ah bundle` (selected by the glob when one is given),
+ * and a project with no configured bundles falls back to a single synthesized
+ * `full-spec` pack over its documents. Both halves are one native decision, so
+ * a campaign started from the CLI and a campaign resumed by a loop refine the
+ * same units under the same names.
+ *
+ * Returns the bundle names written into `outDir` as `<name>.md`.
  */
-export async function bundleSubsystem(bundleName: string, outPath: string): Promise<string> {
-  fs.mkdirSync(path.dirname(outPath), { recursive: true });
-  await runAh(['bundle', bundleName, '--out', outPath]);
-  if (!fs.existsSync(outPath)) {
-    throw new Error(`ah bundle ${bundleName} did not produce ${outPath}`);
+export async function resolveBundles(
+  ctx: CampaignContext,
+  bundleGlob: string | undefined,
+  outDir: string,
+): Promise<string[]> {
+  fs.mkdirSync(outDir, { recursive: true });
+  const args = ['spec', 'bundle', `--project-dir=${ctx.projectDir}`, `--out-dir=${outDir}`];
+  if (bundleGlob) args.push(bundleGlob);
+  const stdout = await runAh(args);
+  const line = stdout.trim().split('\n').pop() ?? '[]';
+  const names = JSON.parse(line) as string[];
+  if (names.length === 0) {
+    throw new Error(`\`ah spec bundle\` resolved no subsystems for ${ctx.projectDir}`);
   }
-  return outPath;
+  return names;
+}
+
+/** Pack ONE named subsystem into `outDir`, returning the bundle's path. */
+export async function bundleSubsystem(
+  ctx: CampaignContext,
+  bundleName: string,
+  outDir: string,
+): Promise<string> {
+  await resolveBundles(ctx, bundleName, outDir);
+  const bundlePath = path.join(outDir, `${bundleName}.md`);
+  if (!fs.existsSync(bundlePath)) {
+    throw new Error(`\`ah spec bundle ${bundleName}\` did not produce ${bundlePath}`);
+  }
+  return bundlePath;
 }
 
 /** Render optional operator guidance as a prompt section, or nothing. */
@@ -91,236 +209,666 @@ export function guidanceSection(guidance: string): string {
   return guidance.trim().length > 0 ? `## Operator guidance\n\n${guidance.trim()}\n` : '';
 }
 
-function reviewOutputPath(bundlePath: string, reviewerKey: string): string {
-  const slug = reviewerKey.replace(/[^a-zA-Z0-9]+/g, '-');
-  return path.posix.join(path.dirname(bundlePath).split(path.sep).join('/'), `review-${slug}.md`);
+function reviewerSlug(reviewerKey: string): string {
+  return reviewerKey.replace(/[^a-zA-Z0-9]+/g, '-');
 }
 
-/** Read a JSON artifact a session was asked to write, tolerating its absence. */
-function readJsonArtifact<T>(artifactPath: string): T | undefined {
-  if (!fs.existsSync(artifactPath)) return undefined;
+/** The campaign-wide context every round runs in. */
+export interface CampaignContext {
+  projectName: string;
+  /** Directory the specification documents themselves live in. */
+  projectDir: string;
+  /** The durable refinement ledger this campaign records into. */
+  ledgerPath: string;
+  /** Where bundles, reviews and round artifacts are written. */
+  workDir: string;
+  domain: RefinementDomain;
+  guidance: string;
+  /** `commit | no-commit | branch | pr` — how applied edits reach the operator. */
+  delivery: string;
+  /** Provider selection and thinking modality for every review dispatch. */
+  ask: AskOptions;
+}
+
+/**
+ * Build the campaign context every round runs in from the loop's arguments.
+ *
+ * `--include` is deliberately NOT forwarded to the review dispatches: in a
+ * refinement campaign the reviewer roster IS the provider selection, and one
+ * reviewer per `ask` is what makes two lenses two independent perspectives.
+ * `--exclude` still applies, because "never ask this provider" is a campaign-wide
+ * statement rather than a per-reviewer one.
+ */
+export function campaignContextFromArgs(
+  args: ParsedArgs,
+  domain: RefinementDomain,
+): CampaignContext {
+  const projectName = flagString(args, 'project-name', 'unknown');
+  const outputDir = flagString(args, 'output-dir', 'specs');
+  const projectDir = path.resolve(
+    flagString(args, 'project-dir', path.join(outputDir, projectName)),
+  );
+  const modality: AskOptions['modality'] = flagBool(args, 'instant')
+    ? 'instant'
+    : flagBool(args, 'deep-research')
+      ? 'deep-research'
+      : 'deep-think';
+
+  const ask: AskOptions = {
+    withAgents: flagBool(args, 'with-agents'),
+    onlyAgents: flagBool(args, 'only-agents'),
+    allowLogin: flagBool(args, 'allow-login'),
+    exclude: flagList(args, 'exclude'),
+    modality,
+  };
+  const browserProfile = flagOptional(args, 'browser-profile');
+  if (browserProfile) ask.browserProfile = browserProfile;
+  const timeout = flagOptional(args, 'timeout');
+  if (timeout) ask.timeoutSeconds = Number(timeout);
+
+  return {
+    projectName,
+    projectDir,
+    ledgerPath: path.resolve(ledgerPathFromArgs(args, domain)),
+    workDir: path.resolve(
+      flagString(args, 'work-dir', path.join('.ah', `${domain}-refinement`, projectName)),
+    ),
+    domain,
+    guidance: flagString(args, 'guidance', ''),
+    delivery: flagString(args, 'delivery', 'commit'),
+    ask,
+  };
+}
+
+/**
+ * The distinct PROVIDERS a roster spans — the axis correlated blind spots run
+ * along.
+ *
+ * The convergence gate counts distinct reviewer *keys*, so `claude:security` and
+ * `claude:sre` satisfy it. `Spec-Writing.md` §"Reviewer diversity and isolation"
+ * treats that as the FALLBACK ("different model families where possible, and,
+ * failing that, the same model run with different framings"), never the default,
+ * so the loop has to be able to tell the two apart.
+ */
+export function distinctProviders(reviewers: Reviewer[]): Set<string> {
+  return new Set(reviewers.map(reviewer => reviewer.provider));
+}
+
+/**
+ * The reviewer roster.
+ *
+ * `--reviewers` is the roster whenever it is given, and a campaign started from
+ * `ah spec refine` always gives one: the CLI resolves it from real provider
+ * discovery (`resolve_review_providers`) and forwards it, so the default is
+ * discovery-backed rather than hard-coded. Only a loop invoked by hand with no
+ * roster reaches {@link FALLBACK_REVIEWER_PROVIDER}, and that case is warned
+ * about rather than passed off as equivalent.
+ */
+export function resolveReviewers(args: ParsedArgs): Reviewer[] {
+  const specs = flagList(args, 'reviewers');
+  const reviewers = parseReviewers(
+    specs.length > 0
+      ? specs
+      : DEFAULT_REVIEWER_LENSES.slice(0, MIN_INDEPENDENT_REVIEWERS).map(
+          lens => `${FALLBACK_REVIEWER_PROVIDER}:${lens}`,
+        ),
+  );
+  if (reviewers.length < MIN_INDEPENDENT_REVIEWERS) {
+    throw new Error(
+      `A convergence claim needs at least ${MIN_INDEPENDENT_REVIEWERS} independent reviewers ` +
+        `(correlated blind spots); got ${reviewers.length}. Pass --reviewers provider[:persona],…`,
+    );
+  }
+  warnIfCorrelatedRoster(reviewers, specs.length === 0);
+  return reviewers;
+}
+
+/**
+ * Say so, loudly, when a roster's "independent" perspectives all come from one
+ * model.
+ *
+ * The gate counts them as two, and the spec permits it as a fallback, so this
+ * cannot be an error without refusing a documented configuration. What it must
+ * not be is silent: a convergence claim reached from two personas on one model
+ * is weaker evidence than one reached from two models, and the operator is the
+ * only one who can decide whether that is good enough. The roster itself is
+ * recorded per round in the durable ledger (`:reviewers:`), so the claim stays
+ * auditable after the fact.
+ */
+export function warnIfCorrelatedRoster(reviewers: Reviewer[], defaulted: boolean): void {
+  const providers = distinctProviders(reviewers);
+  if (providers.size >= MIN_INDEPENDENT_REVIEWERS) return;
+  console.warn(
+    `  !! reviewer roster ${reviewers.map(r => r.key).join(', ')} spans ${providers.size} ` +
+      'provider(s): these lenses share one model, so a convergence reached from them measures ' +
+      'only that model\'s blind spots — which is the correlation the ">=2 independent reviewers" ' +
+      'floor exists to defeat. The roster is recorded per round in the ledger, so the claim is ' +
+      `auditable.${defaulted ? ' Pass --reviewers provider-a,provider-b to use two models.' : ''}`,
+  );
+}
+
+/** The current contradictory-key set for the documents a bundle names. */
+export function subsystemContradictoryKeys(projectDir: string, topic: BundleTopic): Set<string> {
+  const documents: string[] = [];
+  for (const file of topic.files) {
+    const docPath = path.join(projectDir, file);
+    if (fs.existsSync(docPath)) documents.push(fs.readFileSync(docPath, 'utf8'));
+  }
+  return contradictoryKeys(documents);
+}
+
+/**
+ * Snapshot the on-disk text of every document named.
+ *
+ * `required` is what the APPLY path passes, and it is a guardrail rather than
+ * bookkeeping: the gutting floor and the voice lint only run over documents that
+ * are in this snapshot, so a finding whose `LOCATION` does not resolve would
+ * otherwise be applied with no floor under it at all. The native round reads the
+ * same file with `read_to_string(…)?` and fails, so this fails too.
+ *
+ * A bundle's own file list is NOT required — a pack may legitimately name a
+ * primer document that lives outside the project directory.
+ */
+function snapshotDocuments(
+  projectDir: string,
+  files: Iterable<string>,
+  required = false,
+): Map<string, string> {
+  const snapshot = new Map<string, string>();
+  for (const file of files) {
+    const docPath = path.join(projectDir, file);
+    if (fs.existsSync(docPath)) {
+      snapshot.set(file, fs.readFileSync(docPath, 'utf8'));
+    } else if (required) {
+      throw new Error(
+        `an accepted finding names ${file}, which does not exist under ${projectDir} — ` +
+          'refusing to apply a round whose edits the gutting floor and the voice lint ' +
+          'could not be held against',
+      );
+    }
+  }
+  return snapshot;
+}
+
+/**
+ * Dispatch one reviewer, re-asking once if it reviewed a different subsystem.
+ *
+ * The reviewer's provider is pinned per reviewer and the chat is incognito, so
+ * two lenses are two independent perspectives rather than one conversation
+ * asked twice.
+ */
+async function dispatchReview(
+  ctx: CampaignContext,
+  reviewer: Reviewer,
+  bundlePath: string,
+  topic: BundleTopic,
+  roundDir: string,
+): Promise<string> {
+  const prompt = renderWorkflowTemplate('spec-refinement/external-design-review.md', {
+    REVIEWER_PERSONA: reviewer.persona,
+    BUNDLE_PATH: bundlePath,
+    GUIDANCE: guidanceSection(ctx.guidance),
+  });
+
+  for (let attempt = 1; attempt <= MAX_REVIEW_ATTEMPTS; attempt++) {
+    const result = await askOne(prompt, `the ${reviewer.key} review of ${topic.bundleName}`, {
+      ...ctx.ask,
+      include: [reviewer.provider],
+      incognito: true,
+    });
+    const content = result.content ?? '';
+    const suffix = attempt === 1 ? '' : `.attempt-${attempt}`;
+    fs.writeFileSync(
+      path.join(roundDir, `review-${reviewerSlug(reviewer.key)}${suffix}.md`),
+      content,
+    );
+    if (reviewIsOnTopic(content, topic)) return content;
+    fs.writeFileSync(
+      path.join(roundDir, `review-${reviewerSlug(reviewer.key)}${suffix}.rejected.md`),
+      content,
+    );
+    console.warn(`  !! ${reviewer.key} reviewed a different subsystem; re-asking`);
+  }
+
+  throw new Error(
+    `reviewer ${reviewer.key} produced off-topic output for bundle ${topic.bundleName} ` +
+      `${MAX_REVIEW_ATTEMPTS} times`,
+  );
+}
+
+/** Ask the un-primed triage to judge ONE reviewer's findings against the bundle. */
+async function dispatchTriage(
+  ctx: CampaignContext,
+  reviewer: Reviewer,
+  bundlePath: string,
+  review: string,
+  roundDir: string,
+): Promise<TriagedFinding[]> {
+  const prompt = renderWorkflowTemplate('spec-refinement/unprimed-triage.md', {
+    BUNDLE_PATH: bundlePath,
+    REVIEWS: review,
+  });
+  const result = await askOne(prompt, `the triage of ${reviewer.key}'s findings`, {
+    ...ctx.ask,
+    include: [reviewer.provider],
+    incognito: true,
+  });
+  const content = result.content ?? '';
+  fs.writeFileSync(path.join(roundDir, `triage-${reviewerSlug(reviewer.key)}.md`), content);
+  return parseTriagedFindings(content);
+}
+
+/**
+ * The frame-challenge lens — gate signal 3.
+ *
+ * Dispatched to the ROSTER, not to whatever the server would select by default:
+ * the native round asked the resolved reviewers, and an open frame challenge is
+ * a gate signal, so which model produced it is part of the campaign's evidence
+ * rather than an implementation detail. Leaving the selection unconstrained
+ * would also be the one place `--include` was silently dropped without the
+ * roster taking its job over.
+ */
+async function dispatchFrameChallenge(
+  ctx: CampaignContext,
+  reviewers: Reviewer[],
+  bundlePath: string,
+  roundDir: string,
+): Promise<number> {
+  const prompt = renderWorkflowTemplate('spec-refinement/frame-challenge.md', {
+    BUNDLE_PATH: bundlePath,
+  });
+  const result = await askOne(prompt, 'the frame-challenge lens', {
+    ...ctx.ask,
+    include: Array.from(distinctProviders(reviewers)),
+    incognito: true,
+  });
+  const content = result.content ?? '';
+  fs.writeFileSync(path.join(roundDir, 'frame-challenge.json'), content);
+  const match = content.match(/\{[\s\S]*\}/);
+  if (!match) return 0;
   try {
-    return JSON.parse(fs.readFileSync(artifactPath, 'utf8')) as T;
+    const parsed = JSON.parse(match[0]) as { openChallenges?: unknown[] };
+    return Array.isArray(parsed.openChallenges) ? parsed.openChallenges.length : 0;
   } catch {
-    return undefined;
+    return 0;
   }
 }
 
+/**
+ * Hold every document an editing step touched to the gutting floor and the
+ * design-as-planned voice lint, repairing voice slips in a bounded loop.
+ *
+ * `repair` renders the repair prompt for one document; when it is absent the
+ * lint is fatal on the first violation (the consolidation pass, which has no
+ * repair step of its own).
+ */
+async function enforceEditGuardrails(
+  ctx: CampaignContext,
+  before: Map<string, string>,
+  repair: ((documentPath: string, flagged: string) => Promise<void>) | undefined,
+  roundLabel: string,
+): Promise<string[]> {
+  const touched: string[] = [];
+  for (const [file, original] of before) {
+    const docPath = path.join(ctx.projectDir, file);
+    let updated = fs.existsSync(docPath) ? fs.readFileSync(docPath, 'utf8') : '';
+    // The floor is defensive, not the primary protection — the primary
+    // protection is that the step EDITS in place rather than re-emitting the
+    // document. This catches the case where it re-emitted it anyway.
+    assertNotGutted(docPath, original, updated);
+
+    for (let pass = 0; pass <= MAX_VOICE_REPAIR_PASSES; pass++) {
+      const violations = designVoiceViolations(original, updated);
+      if (violations.length === 0) break;
+      if (!repair) {
+        lintDesignAsPlannedVoice(original, updated);
+      }
+      if (pass === MAX_VOICE_REPAIR_PASSES) {
+        const first = violations[0]!;
+        throw new Error(
+          `design-as-planned voice violation persisted after ${MAX_VOICE_REPAIR_PASSES} ` +
+            `repair pass(es) in ${roundLabel}: banned history marker ` +
+            `${JSON.stringify(first.marker)} in added line ${JSON.stringify(first.line)}`,
+        );
+      }
+      const flagged = violations
+        .map(v => `- ${JSON.stringify(v.line)}  (history wording: ${JSON.stringify(v.marker)})`)
+        .join('\n');
+      await repair!(file, flagged);
+      updated = fs.existsSync(docPath) ? fs.readFileSync(docPath, 'utf8') : '';
+      // A repair pass edits in place too, so hold it to the same floor.
+      assertNotGutted(docPath, original, updated);
+    }
+
+    if (updated !== original) touched.push(docPath);
+  }
+  return touched;
+}
+
+/** Commit a round's applied edits through the delivery-aware native seam. */
+async function checkpoint(
+  ctx: CampaignContext,
+  message: string,
+  touched: string[],
+): Promise<string | undefined> {
+  if (touched.length === 0) return undefined;
+  const stdout = await runAh([
+    'spec',
+    'checkpoint',
+    `--project-dir=${ctx.projectDir}`,
+    `--message=${message}`,
+    `--delivery=${ctx.delivery}`,
+    ...touched,
+  ]);
+  const sha = stdout.trim().split('\n').pop()?.trim();
+  return sha && sha.length > 0 ? sha : undefined;
+}
+
 export interface RoundOptions {
-  projectName: string;
   bundleName: string;
   roundNumber: number;
   reviewers: Reviewer[];
-  guidance: string;
-  workDir: string;
-  domain: RefinementDomain;
   consolidate: boolean;
 }
 
 /** Run one full refinement round and return the signals it produced. */
-export async function runRefinementRound(options: RoundOptions): Promise<LedgerRound> {
-  const { bundleName, roundNumber, reviewers, guidance } = options;
-  const roundDir = path.join(options.workDir, bundleName, `round-${roundNumber}`);
-  const bundlePath = path.join(roundDir, `${bundleName}.md`);
-  const posixRoundDir = roundDir.split(path.sep).join('/');
+export async function runRefinementRound(
+  ctx: CampaignContext,
+  options: RoundOptions,
+): Promise<LedgerRound & { bundleFile: string }> {
+  const { bundleName, roundNumber, reviewers } = options;
+  const roundDir = path.join(ctx.workDir, bundleName, `round-${roundNumber}`);
 
   console.log(`Round ${roundNumber} for subsystem ${bundleName}`);
 
-  // 1. Bundle.
-  await bundleSubsystem(bundleName, bundlePath);
+  // 1. Bundle — re-packed every round, so each review sees what the previous
+  //    round's apply actually left on disk.
+  const bundlePath = await bundleSubsystem(ctx, bundleName, roundDir);
+  const bundleContent = fs.readFileSync(bundlePath, 'utf8');
+  const topic = bundleTopic(bundleName, bundleContent);
 
-  // 2. Review — independent reviewers in isolated sessions, plus the
-  //    frame-challenge lens that gate signal 3 is read from.
-  const frameChallengePath = path.posix.join(posixRoundDir, 'frame-challenge.json');
-  await runSessionsConcurrently([
-    ...reviewers.map(reviewer => ({
-      label: `review ${bundleName} as ${reviewer.key}`,
-      request: {
-        role: 'reviewer' as const,
-        prompt: renderWorkflowTemplate('spec-refinement/external-design-review.md', {
-          REVIEWER_PERSONA: reviewer.persona,
-          BUNDLE_PATH: bundlePath,
-          OUTPUT_PATH: reviewOutputPath(bundlePath, reviewer.key),
-          GUIDANCE: guidanceSection(guidance),
-        }),
-        metadata: {
-          subsystem: bundleName,
-          reviewer: reviewer.key,
-          phase: 'review',
-          round: roundNumber,
-        },
-      },
+  // Single-source-of-truth snapshot BEFORE this round mutates anything, so any
+  // newly contradictory key can be attributed to this round and not to history.
+  const contradictionsBefore = subsystemContradictoryKeys(ctx.projectDir, topic);
+
+  // 2. Review — independent reviewers, each pinned to its own provider in its
+  //    own incognito chat, plus the frame-challenge lens gate signal 3 reads.
+  const reviewResults = await Promise.all(
+    reviewers.map(async reviewer => ({
+      reviewer,
+      content: await dispatchReview(ctx, reviewer, bundlePath, topic, roundDir),
     })),
-    {
-      label: `frame-challenge ${bundleName}`,
-      request: {
-        role: 'reviewer' as const,
-        prompt: renderWorkflowTemplate('spec-refinement/frame-challenge.md', {
-          BUNDLE_PATH: bundlePath,
-          OUTPUT_PATH: frameChallengePath,
-        }),
-        metadata: {
-          subsystem: bundleName,
-          reviewer: 'frame-challenge',
-          phase: 'frame-challenge',
-          round: roundNumber,
-        },
-      },
-    },
-  ]);
-
-  const frame = readJsonArtifact<{ openChallenges?: unknown[] }>(
-    path.join(roundDir, 'frame-challenge.json'),
   );
-  const frameChallengeOpenCount = Array.isArray(frame?.openChallenges)
-    ? frame.openChallenges.length
-    : 0;
+  const frameChallengeOpenCount = await dispatchFrameChallenge(
+    ctx,
+    reviewers,
+    bundlePath,
+    roundDir,
+  );
 
-  // 3. Triage — un-primed dedup against the current spec.
-  const triagePath = path.posix.join(posixRoundDir, 'triage.md');
-  await runSession(`triage ${bundleName}`, {
-    role: 'coordinator',
-    prompt: renderWorkflowTemplate('spec-refinement/unprimed-triage.md', {
-      BUNDLE_PATH: bundlePath,
-      REVIEW_PATHS: reviewers
-        .map(reviewer => `- \`${reviewOutputPath(bundlePath, reviewer.key)}\``)
-        .join('\n'),
-      OUTPUT_PATH: triagePath,
-      SUMMARY_PATH: triagePath.replace(/\.md$/, '.json'),
-    }),
-    metadata: { subsystem: bundleName, phase: 'triage', round: roundNumber },
-  });
+  // 3. Triage — un-primed dedup against the current spec, per reviewer, so a
+  //    CLEAN reviewer is a reviewer whose own findings were all already covered.
+  const findings: TriagedFinding[] = [];
+  const cleanReviewers = new Set<string>();
+  for (const { reviewer, content } of reviewResults) {
+    const accepted = await dispatchTriage(ctx, reviewer, bundlePath, content, roundDir);
+    if (accepted.length === 0) cleanReviewers.add(reviewer.key);
+    else findings.push(...accepted);
+  }
 
-  const triage = readJsonArtifact<{ accepted?: number }>(path.join(roundDir, 'triage.json'));
-  const newMustFixCount = Number(triage?.accepted ?? 0);
+  if (findings.length === 0 && cleanReviewers.size < MIN_INDEPENDENT_REVIEWERS) {
+    throw new Error(
+      `refinement round for ${bundleName} is not convergence-eligible: need at least ` +
+        `${MIN_INDEPENDENT_REVIEWERS} distinct reviewers, got ${cleanReviewers.size}`,
+    );
+  }
 
-  // 4. Apply — only when triage actually accepted something.
-  if (newMustFixCount > 0) {
-    await runSession(`apply ${newMustFixCount} finding(s) to ${bundleName}`, {
+  // 4. Apply — an in-place editing session, then the guardrails.
+  let checkpointCommit: string | undefined;
+  if (findings.length > 0) {
+    const findingsPath = path.join(roundDir, 'accepted-findings.md');
+    fs.writeFileSync(findingsPath, renderFindings(findings));
+    const before = snapshotDocuments(
+      ctx.projectDir,
+      new Set(findings.map(finding => finding.location)),
+      true,
+    );
+
+    await runSession(`apply ${findings.length} finding(s) to ${bundleName}`, {
       role: 'implementation',
       prompt: renderWorkflowTemplate('spec-refinement/apply-findings.md', {
-        FINDINGS_PATH: triagePath,
-        GUIDANCE: guidanceSection(guidance),
+        FINDINGS_PATH: findingsPath,
+        GUIDANCE: guidanceSection(ctx.guidance),
       }),
       metadata: { subsystem: bundleName, phase: 'apply', round: roundNumber },
     });
+
+    const touched = await enforceEditGuardrails(
+      ctx,
+      before,
+      async (file, flagged) => {
+        await runSession(`repair design voice in ${file}`, {
+          role: 'implementation',
+          prompt: renderWorkflowTemplate('spec-refinement/voice-repair.md', {
+            DOCUMENT_PATH: file,
+            FLAGGED_LINES: flagged,
+          }),
+          metadata: { subsystem: bundleName, phase: 'voice-repair', round: roundNumber },
+        });
+      },
+      `${bundleName} round ${roundNumber}`,
+    );
+    checkpointCommit = await checkpoint(
+      ctx,
+      `spec(refine): checkpoint round ${roundNumber} for ${bundleName}`,
+      touched,
+    );
   } else {
     console.log('  -> no genuinely-new findings; nothing to apply');
   }
 
   // 5. Consolidate — every N rounds and before any convergence claim.
-  let contradictionsIntroduced = 0;
   let consolidationPasses = 0;
   if (options.consolidate) {
-    const consolidatePath = path.posix.join(posixRoundDir, 'consolidation.json');
-    await runSession(`consolidate ${bundleName}`, {
-      role: 'implementation',
-      prompt: renderWorkflowTemplate('spec-refinement/consolidation.md', {
-        SUBSYSTEM: bundleName,
-        BUNDLE_PATH: bundlePath,
-        OUTPUT_PATH: consolidatePath,
-      }),
-      metadata: { subsystem: bundleName, phase: 'consolidate', round: roundNumber },
-    });
+    await runConsolidationPass(ctx, bundleName, bundlePath, topic, roundDir);
     consolidationPasses = 1;
-    const consolidation = readJsonArtifact<{ contradictionsIntroduced?: number }>(
-      path.join(roundDir, 'consolidation.json'),
-    );
-    contradictionsIntroduced = Number(consolidation?.contradictionsIntroduced ?? 0);
   }
 
+  const contradictionsAfter = subsystemContradictoryKeys(ctx.projectDir, topic);
+
   return {
+    bundleFile: bundlePath,
     roundNumber,
     reviewers: reviewers.map(reviewer => reviewer.key),
-    newMustFixCount,
-    contradictionsIntroduced,
+    newMustFixCount: findings.length,
+    contradictionsIntroduced: newlyIntroducedContradictions(
+      contradictionsBefore,
+      contradictionsAfter,
+    ),
     frameChallengeOpenCount,
-    roundsSinceNewMustFix: 0, // filled in by the campaign from history
+    roundsSinceNewMustFix: 0, // re-derived by the ledger writer
     consolidationPasses,
     convergenceVerdict: 'pending',
+    ...(checkpointCommit ? { checkpointCommit } : {}),
   };
 }
 
-/** Campaign state persisted between (stateless) supervisor invocations. */
-export interface CampaignState {
-  version: 1;
-  domain: RefinementDomain;
-  project: string;
-  subsystems: Record<string, LedgerRound[]>;
-}
-
-function emptyState(project: string, domain: RefinementDomain): CampaignState {
-  return { version: 1, domain, project, subsystems: {} };
-}
-
-/** Read the campaign's loop state, falling back to a fresh campaign. */
-export async function readCampaignState(
-  project: string,
-  domain: RefinementDomain,
-): Promise<{ state: CampaignState; etag: string }> {
-  try {
-    const { stateJson, etag } = await sdk.readLoopState();
-    const state = stateJson as Partial<CampaignState> | null;
-    if (state && state.version === 1 && state.project === project) {
-      return { state: state as CampaignState, etag };
-    }
-    return { state: emptyState(project, domain), etag };
-  } catch (err) {
-    // A campaign that cannot read its scratchpad starts over rather than
-    // refusing to run — but say so, because losing the round history silently
-    // would make an unconverged subsystem look brand new.
-    console.warn(
-      `  !! could not read the campaign loop state (starting a fresh campaign): ${(err as Error).message}`,
-    );
-    return { state: emptyState(project, domain), etag: '' };
-  }
+/** The accepted findings, as the apply step's input document. */
+function renderFindings(findings: TriagedFinding[]): string {
+  return findings
+    .map(finding =>
+      [
+        `- STATUS: ACCEPT`,
+        `  SEVERITY: ${finding.severity}`,
+        `  LOCATION: ${finding.location}`,
+        `  SECTION: ${finding.section}`,
+        `  SUMMARY: ${finding.summary}`,
+        `  INSTRUCTION: ${finding.instruction}`,
+      ].join('\n'),
+    )
+    .join('\n');
 }
 
 /**
- * Record a completed round: derive its `rounds_since_new_must_fix` and verdict
- * from history, persist the campaign scratchpad, and append the durable
- * manager note that makes the round auditable.
+ * One consolidation pass over a subsystem: collapse redundancy, establish a
+ * single source of truth, resolve contradictions.
+ *
+ * The voice lint is FATAL here rather than repaired: consolidation rewrites
+ * prose wholesale, so a history-voice slip is a symptom of the pass narrating
+ * its own edits, not a stray line worth repairing.
+ */
+export async function runConsolidationPass(
+  ctx: CampaignContext,
+  bundleName: string,
+  bundlePath: string,
+  topic: BundleTopic,
+  roundDir: string,
+): Promise<{ contradictionsIntroduced: number; checkpointCommit?: string; notes: string[] }> {
+  const before = snapshotDocuments(ctx.projectDir, topic.files);
+  const contradictionsBefore = subsystemContradictoryKeys(ctx.projectDir, topic);
+  const reportPath = path.posix.join(roundDir.split(path.sep).join('/'), 'consolidation.json');
+
+  const result = await runSession(`consolidate ${bundleName}`, {
+    role: 'implementation',
+    prompt: renderWorkflowTemplate('spec-refinement/consolidation.md', {
+      SUBSYSTEM: bundleName,
+      BUNDLE_PATH: bundlePath,
+      OUTPUT_PATH: reportPath,
+    }),
+    metadata: { projectName: ctx.projectName, subsystem: bundleName, phase: 'consolidate' },
+  });
+  void result;
+
+  const touched = await enforceEditGuardrails(
+    ctx,
+    before,
+    undefined,
+    `the ${bundleName} consolidation pass`,
+  );
+  const checkpointCommit = await checkpoint(
+    ctx,
+    `spec(consolidate): collapse redundancy for ${bundleName}`,
+    touched,
+  );
+
+  let reported = 0;
+  const notes: string[] = [];
+  const reportFile = path.join(roundDir, 'consolidation.json');
+  if (fs.existsSync(reportFile)) {
+    try {
+      const report = JSON.parse(fs.readFileSync(reportFile, 'utf8')) as {
+        contradictionsIntroduced?: number;
+        notes?: string[];
+      };
+      reported = Number(report.contradictionsIntroduced ?? 0);
+      notes.push(...(report.notes ?? []));
+    } catch {
+      console.warn(`  !! ${bundleName}: consolidation report was not valid JSON`);
+    }
+  }
+
+  // The mechanical reading wins over the self-report: a pass that says it
+  // introduced nothing while leaving a key assigned two values still did.
+  const measured = newlyIntroducedContradictions(
+    contradictionsBefore,
+    subsystemContradictoryKeys(ctx.projectDir, topic),
+  );
+  return {
+    contradictionsIntroduced: Math.max(measured, reported),
+    ...(checkpointCommit ? { checkpointCommit } : {}),
+    notes,
+  };
+}
+
+/**
+ * Record a completed round in the DURABLE ledger and read the gate's verdict
+ * back from it.
+ *
+ * The ledger is authoritative on purpose: the round's `rounds_since_new_must_fix`
+ * streak, its `:convergence_verdict:` and the subsystem's status are all
+ * re-derived by the native writer from the four-signal gate, so no loop — and no
+ * Manager inside one — can record a convergence the ledger does not support.
+ * The campaign scratchpad and the audit entry are written afterwards and are
+ * best-effort: losing them costs visibility, not correctness.
  */
 export async function recordRound(
-  state: CampaignState,
-  etag: string,
+  ctx: CampaignContext,
   bundleName: string,
-  round: LedgerRound,
-): Promise<{ subsystem: LedgerSubsystem; etag: string }> {
-  const history = state.subsystems[bundleName] ?? [];
-  const previous = history.at(-1);
-  round.roundsSinceNewMustFix =
-    round.newMustFixCount > 0 ? 0 : (previous?.roundsSinceNewMustFix ?? 0) + 1;
+  round: LedgerRound & { bundleFile: string },
+): Promise<LedgerSubsystem> {
+  const args = [
+    'spec',
+    'record-round',
+    `--ledger=${ctx.ledgerPath}`,
+    `--bundle=${bundleName}`,
+    `--bundle-file=${round.bundleFile}`,
+    `--reviewers=${round.reviewers.join(',')}`,
+    `--new-must-fix=${round.newMustFixCount}`,
+    `--contradictions-introduced=${round.contradictionsIntroduced}`,
+    `--frame-challenges=${round.frameChallengeOpenCount}`,
+    `--consolidation-passes=${round.consolidationPasses}`,
+  ];
+  if (round.checkpointCommit) args.push(`--checkpoint-commit=${round.checkpointCommit}`);
+  await runAh(args);
 
-  const subsystem: LedgerSubsystem = {
-    milestoneId: bundleName,
-    bundleName,
-    status: 'in_progress',
-    rounds: [...history, round],
-  };
-  round.convergenceVerdict = subsystemHasConverged(subsystem) ? 'converged' : 'pending';
-  subsystem.status = round.convergenceVerdict === 'converged' ? 'completed' : 'in_progress';
-  state.subsystems[bundleName] = subsystem.rounds;
-
-  let nextEtag = etag;
-  try {
-    const written = await sdk.writeLoopState(state, etag);
-    nextEtag = written.etag;
-  } catch (err) {
-    console.warn(`  !! could not persist loop state: ${(err as Error).message}`);
+  const subsystem = readSubsystem(ctx.ledgerPath, bundleName);
+  if (!subsystem) {
+    throw new Error(
+      `\`ah spec record-round\` did not leave a ${bundleName} subsystem in ${ctx.ledgerPath}`,
+    );
   }
+  round.roundsSinceNewMustFix = subsystem.rounds.at(-1)?.roundsSinceNewMustFix ?? 0;
+  round.convergenceVerdict = subsystemHasConverged(subsystem) ? 'converged' : 'pending';
 
   try {
     await sdk.appendMilestoneEntry({
       type: round.convergenceVerdict === 'converged' ? 'milestone_completed' : 'manager_note',
-      milestoneId: bundleName,
+      milestoneId: subsystem.milestoneId,
       payload: { ...round, signals: convergenceSignals(subsystem) },
     });
   } catch (err) {
-    console.warn(`  !! could not append the ledger entry: ${(err as Error).message}`);
+    console.warn(`  !! could not append the campaign audit entry: ${(err as Error).message}`);
   }
 
-  return { subsystem, etag: nextEtag };
+  return subsystem;
+}
+
+/** Read one subsystem's recorded history straight from the durable ledger. */
+export function readSubsystem(ledgerPath: string, bundleName: string): LedgerSubsystem | undefined {
+  if (!fs.existsSync(ledgerPath)) return undefined;
+  return parseRefinementLedger(fs.readFileSync(ledgerPath, 'utf8')).subsystems.find(
+    subsystem => subsystem.bundleName === bundleName,
+  );
+}
+
+/**
+ * The subsystems a campaign should work on.
+ *
+ * `--bundles` when given, otherwise every unit the project's bundle
+ * configuration resolves to — minus the ones the durable ledger already
+ * records as converged. Deriving the candidate set from the bundles rather than
+ * from the ledger is what lets a FIRST round happen: a freshly bootstrapped
+ * ledger has no subsystem milestones yet, and a campaign that read only the
+ * ledger would decide it had nothing to do.
+ */
+export async function selectSubsystems(
+  ctx: CampaignContext,
+  explicit: string[],
+  bundleGlob?: string,
+): Promise<string[]> {
+  const names =
+    explicit.length > 0
+      ? explicit
+      : await resolveBundles(ctx, bundleGlob, path.join(ctx.workDir, 'bundles'));
+
+  const converged = new Set<string>();
+  if (fs.existsSync(ctx.ledgerPath)) {
+    for (const subsystem of parseRefinementLedger(fs.readFileSync(ctx.ledgerPath, 'utf8'))
+      .subsystems) {
+      if (subsystemHasConverged(subsystem)) converged.add(subsystem.bundleName);
+    }
+  }
+  return names.filter(name => !converged.has(name));
 }
 
 /** One-line summary of a round for the campaign log. */

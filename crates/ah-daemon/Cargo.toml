@@ -77,5 +77,9 @@ libc = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.60", features = [
   "Win32_Foundation",
+  # `GetStdHandle`, so the detached daemon spawn can clear HANDLE_FLAG_INHERIT
+  # on this process's std handles and stop the daemon from holding a capturing
+  # caller's pipe open for its whole lifetime. See `spawn::spawn_detached`.
+  "Win32_System_Console",
   "Win32_System_Threading",
 ] }

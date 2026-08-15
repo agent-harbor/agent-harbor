@@ -60,6 +60,44 @@ describe('TaskOrchestrationSDK', () => {
       LoopStateConflict,
     );
   });
+
+  it('closes the event stream when the consumer stops reading', async () => {
+    // A consumer breaks out of `subscribeEvents` as soon as its session reports
+    // a terminal event. If the body is not cancelled the socket stays open, and
+    // a loop that spawned several sessions never exits — it finishes its work
+    // and then hangs on live handles.
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          new TextEncoder().encode('data: {"type":"turn_complete","final":true}\n\n'),
+        );
+        // Never closed: an event stream stays open until one side ends it,
+        // which is exactly the condition the cancel exists for.
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+
+    const sdk = new TaskOrchestrationSDK({
+      baseUrl: 'http://localhost:3001/api/v1',
+      token: 'token-1',
+      taskId: 'task-1',
+      fetch: (async () =>
+        new Response(body, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        })) as unknown as typeof fetch,
+    });
+
+    for await (const event of sdk.subscribeEvents('session-1')) {
+      expect(event).toMatchObject({ type: 'turn_complete', final: true });
+      break;
+    }
+
+    expect(cancelled).toBe(true);
+  });
 });
 
 function json(body: unknown, status = 200): Response {

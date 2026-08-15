@@ -28,6 +28,11 @@ const AGENTS: &[&str] = &["claude", "codex", "copilot", "gemini", "amp"];
 /// today. An unwired mode still gets a scenario and a generated test, marked
 /// `#[ignore]` with the reason, so the coverage gap is visible in the test list
 /// rather than implicit in its absence.
+///
+/// EVERY mode is wired today, so the matrix emits no ignored test at all. The
+/// branch is kept for the next mode that lands ahead of its seam — declaring the
+/// gap is strictly better than leaving the mode out of the list — and `main`
+/// refuses to generate an unwired mode that does not say what blocks it.
 struct Mode {
     /// Test-name fragment.
     ident: &'static str,
@@ -90,21 +95,56 @@ const MODES: &[Mode] = &[
     Mode {
         ident: "spec_refine_rigid",
         driver: "drive_spec_refine_rigid",
-        wired: false,
-        blocked_on: "`ah spec refine` still runs the native Rust runtime; the ah-lib \
-                     rigid loop is only reachable through `ah exec`",
+        wired: true,
+        blocked_on: "",
     },
     Mode {
         ident: "spec_refine_smart",
         driver: "drive_spec_refine_smart",
-        wired: false,
-        blocked_on: "`ah spec refine --loop smart` still runs the native Rust runtime",
+        wired: true,
+        blocked_on: "",
     },
     Mode {
         ident: "spec_refine_agentic",
         driver: "drive_spec_refine_agentic",
-        wired: false,
-        blocked_on: "`ah spec refine --loop agentic` still runs the native Rust runtime",
+        wired: true,
+        blocked_on: "",
+    },
+    Mode {
+        ident: "implement_rigid",
+        driver: "drive_implement_rigid",
+        wired: true,
+        blocked_on: "",
+    },
+    Mode {
+        ident: "implement_smart",
+        driver: "drive_implement_smart",
+        wired: true,
+        blocked_on: "",
+    },
+    Mode {
+        ident: "implement_agentic",
+        driver: "drive_implement_agentic",
+        wired: true,
+        blocked_on: "",
+    },
+    Mode {
+        ident: "implement_program",
+        driver: "drive_implement_program",
+        wired: true,
+        blocked_on: "",
+    },
+    Mode {
+        ident: "design_rigid",
+        driver: "drive_design_rigid",
+        wired: true,
+        blocked_on: "",
+    },
+    Mode {
+        ident: "design_agentic",
+        driver: "drive_design_agentic",
+        wired: true,
+        blocked_on: "",
     },
 ];
 
@@ -125,6 +165,12 @@ fn main() {
                     mode.ident, agent_ident, mode.driver, agent
                 );
             } else {
+                assert!(
+                    !mode.blocked_on.is_empty(),
+                    "mode `{}` is unwired without saying what blocks it; an ignored test whose \
+                     reason is blank is a coverage gap nobody can act on",
+                    mode.ident
+                );
                 let _ = writeln!(
                     out,
                     "#[test]\n#[ignore = \"{}\"]\nfn loop_mode_{}_{}() {{\n    {}(\"{}\");\n}}\n",

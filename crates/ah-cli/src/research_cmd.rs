@@ -79,7 +79,7 @@ impl ResearchArgs {
     pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
         match self.command {
             Some(ResearchCommand::New(args)) => args.run(config, ah_lib).await,
-            Some(ResearchCommand::Refine(args)) => args.run(config).await,
+            Some(ResearchCommand::Refine(args)) => args.run(config, ah_lib).await,
             Some(ResearchCommand::Consolidate(args)) => args.run(config).await,
             Some(ResearchCommand::Status(args)) => args.run().await,
             None => self.discover.run(config, ah_lib).await,
@@ -256,8 +256,8 @@ impl ResearchRefineArgs {
         }
     }
 
-    pub async fn run(self, config: &Config) -> Result<()> {
-        self.into_spec_refine().run(config).await
+    pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
+        self.into_spec_refine().run(config, ah_lib).await
     }
 }
 
@@ -309,7 +309,9 @@ impl ResearchConsolidateArgs {
             only_agents: self.only_agents,
             domain: RefinementDomain::Research,
         }
-        .run(config)
+        // Research consolidation has not been ported to the workflow engine, so
+        // it runs the native pass directly rather than through the Spec routing.
+        .run_native(config)
         .await
     }
 }
@@ -344,7 +346,7 @@ impl ResearchStatusArgs {
     }
 
     pub async fn run(self) -> Result<()> {
-        self.to_spec_status().run().await
+        self.to_spec_status().run_native().await
     }
 
     /// Render the coverage-ledger dashboard as a string (test seam).

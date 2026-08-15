@@ -117,6 +117,13 @@ function orgNumber(section: string, key: string): number {
  *
  * `** <id>: <bundle>` opens a subsystem; `**** Round <n>` opens a round inside
  * it. Anything else is prose the gate does not depend on.
+ *
+ * A milestone WITHOUT a `:subsystem:` property is not a tracked unit and is
+ * dropped. Every ledger opens with an `M0: Initial refinement bootstrap`
+ * milestone that has no subsystem, and treating it as one would put a
+ * permanently-unconverged phantom in the status dashboard and hand the
+ * refinement loops a "subsystem" there is no bundle for. This is the same rule
+ * the native ledger reader applies.
  */
 export function parseRefinementLedger(content: string): RefinementLedger {
   const subsystems: LedgerSubsystem[] = [];
@@ -134,7 +141,15 @@ export function parseRefinementLedger(content: string): RefinementLedger {
     const section = block.join('\n');
     if (blockKind === 'subsystem') {
       current.status = orgProperty(section, 'status') ?? 'planned';
-      current.bundleName = orgProperty(section, 'subsystem') ?? current.bundleName;
+      const bundleName = orgProperty(section, 'subsystem');
+      if (bundleName === undefined) {
+        subsystems.splice(subsystems.indexOf(current), 1);
+        current = undefined;
+        block = [];
+        blockKind = undefined;
+        return;
+      }
+      current.bundleName = bundleName;
     } else {
       const reviewers = (orgProperty(section, 'reviewers') ?? '')
         .split(',')
@@ -240,11 +255,33 @@ export function pendingSubsystems(ledger: RefinementLedger): LedgerSubsystem[] {
   return ledger.subsystems.filter(subsystem => !subsystemHasConverged(subsystem));
 }
 
-/** Render the `ah spec status` dashboard for a parsed ledger. */
+/**
+ * Whether a subsystem selector matches a bundle name.
+ *
+ * The dashboard's selector vocabulary is deliberately tiny — an exact name, or
+ * one `*` standing for any run of characters — because it exists to narrow a
+ * ledger view, not to be a second glob dialect.
+ */
+export function bundleMatchesGlob(glob: string, bundleName: string): boolean {
+  if (glob === '*') return true;
+  const star = glob.indexOf('*');
+  if (star === -1) return bundleName === glob;
+  const prefix = glob.slice(0, star);
+  const suffix = glob.slice(star + 1);
+  return bundleName.startsWith(prefix) && bundleName.endsWith(suffix);
+}
+
+/**
+ * Render the `ah spec status` dashboard for a parsed ledger.
+ *
+ * A subsystem with no rounds shows `-`, not `0`: nothing has been measured yet,
+ * and a zero would read as "measured, and clean" — the opposite of the truth.
+ */
 export function renderLedgerStatus(
   ledgerPath: string,
   ledger: RefinementLedger,
   domain: RefinementDomain,
+  bundleGlob?: string,
 ): string {
   const { newColumn, sinceColumn, verdictColumn } = ledgerVocabulary(domain);
   const lines = [
@@ -261,16 +298,22 @@ export function renderLedgerStatus(
     '-'.repeat(115),
   ];
 
-  for (const subsystem of ledger.subsystems) {
+  const selected =
+    bundleGlob === undefined
+      ? ledger.subsystems
+      : ledger.subsystems.filter(subsystem => bundleMatchesGlob(bundleGlob, subsystem.bundleName));
+
+  for (const subsystem of selected) {
     const latest = subsystem.rounds.at(-1);
+    const cell = (value: number | undefined): string => (value === undefined ? '-' : String(value));
     lines.push(
       [
         subsystem.milestoneId.padEnd(8),
         subsystem.status.padEnd(12),
         subsystem.bundleName.padEnd(20),
-        String(latest?.newMustFixCount ?? 0).padEnd(14),
-        String(latest?.contradictionsIntroduced ?? 0).padEnd(18),
-        String(latest?.roundsSinceNewMustFix ?? 0).padEnd(24),
+        cell(latest?.newMustFixCount).padEnd(14),
+        cell(latest?.contradictionsIntroduced).padEnd(18),
+        cell(latest?.roundsSinceNewMustFix).padEnd(24),
         subsystemHasConverged(subsystem) ? 'converged' : (latest?.convergenceVerdict ?? 'pending'),
       ].join(' '),
     );

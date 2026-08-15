@@ -621,9 +621,31 @@ function extractLinkPaths(node: OrgaNode): string[] {
 // =============================================================================
 
 /**
+ * Options shared by {@link parseStatusFile} and {@link parseStatusFileFromPath}.
+ */
+export interface ParseStatusFileOptions {
+  /**
+   * Require the narrative sections `* Document` and `* Introduction`.
+   *
+   * Defaults to `true`, which is the right answer for anything that WRITES a
+   * plan: a plan missing them is malformed and should be reported before it is
+   * committed to. A consumer that only needs the milestones — an execution loop
+   * deciding what to work on next — can set this to `false`, because refusing to
+   * run over a missing prose heading enforces document structure from the wrong
+   * place. Structure is `ah lint`'s job, and `ah milestone complete` runs it
+   * before any milestone is closed, so nothing is skipped by relaxing it here.
+   *
+   * The milestones themselves are still parsed strictly, and a file with no
+   * `* Milestones` section is still an error under either setting.
+   */
+  requireProseSections?: boolean;
+}
+
+/**
  * Parses milestone Org content into structured data.
  *
  * @param content - Raw content of the milestone file
+ * @param options - See {@link ParseStatusFileOptions}
  * @returns Parsed milestone file structure
  * @throws StatusFileParseError if parsing fails
  *
@@ -634,7 +656,7 @@ function extractLinkPaths(node: OrgaNode): string[] {
  * console.log(statusFile.milestones);
  * ```
  */
-export function parseStatusFile(content: string): StatusFile {
+export function parseStatusFile(content: string, options: ParseStatusFileOptions = {}): StatusFile {
   const { title, topLevelSections } = parseDocument(content);
   const documentSection = findSectionByHeadline(topLevelSections, 'Document');
   const introductionSection = findSectionByHeadline(topLevelSections, 'Introduction');
@@ -651,10 +673,11 @@ export function parseStatusFile(content: string): StatusFile {
     milestoneGroupsSection,
   );
 
-  if (!documentSection && !milestoneContentSection) {
+  const requireProseSections = options.requireProseSections ?? true;
+  if (requireProseSections && !documentSection && !milestoneContentSection) {
     throw new StatusFileParseError('Missing * Document section');
   }
-  if (!introductionSection && !milestoneContentSection) {
+  if (requireProseSections && !introductionSection && !milestoneContentSection) {
     throw new StatusFileParseError('Missing * Introduction section');
   }
 
@@ -1095,14 +1118,17 @@ function parseReferencesSection(section: OrgaSection): string[] {
  * const statusFile = await parseStatusFileFromPath('./project.milestones.org');
  * ```
  */
-export async function parseStatusFileFromPath(filePath: string): Promise<StatusFile> {
+export async function parseStatusFileFromPath(
+  filePath: string,
+  options: ParseStatusFileOptions = {},
+): Promise<StatusFile> {
   const stat = await fs.stat(filePath);
   if (stat.isDirectory()) {
     return parseSplitMilestoneDirectory(filePath);
   }
 
   const content = await fs.readFile(filePath, 'utf-8');
-  const statusFile = parseStatusFile(content);
+  const statusFile = parseStatusFile(content, options);
 
   const rootPath = path.resolve(filePath);
   const { topLevelSections } = parseDocument(content);

@@ -18,7 +18,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { deriveProjectName } from '@agent-harbor/workflow-sdk';
+import { deriveProjectName, ledgerDirForDomain } from '@agent-harbor/workflow-sdk';
 import {
   emitDryRunPrompt,
   emitRunScript,
@@ -188,9 +188,17 @@ export async function executeLoop(deps: LoopDeps = defaultDeps, argv?: string[])
   // directory this run actually wrote rather than a project name re-derived by
   // a second caller from the same description.
   console.log('Generation complete; handing off to the refinement campaign.');
+  // The ledger root travels explicitly. `getLedgerPath` reads `--output-dir` as
+  // the PROJECT directory and takes its parent, but what this loop forwards is
+  // the projects-parent (`specs`), so re-deriving there would root the campaign
+  // one level too high — at `<repo>/.spec-refinement/` rather than the
+  // `specs/.spec-refinement/` that `ah spec refine` and `ah spec status` read.
+  // A campaign that writes a ledger nobody later reads is worse than a verbose
+  // handoff.
   emitRunScript('ah-lib/dist/loops/agentic/spec-refine.js', [
     `--project-name=${projectName}`,
     `--output-dir=${outputDir}`,
+    `--ledger-root=${path.resolve(outputDir, ledgerDirForDomain('spec'))}`,
     '--until-converged',
   ]);
 }
