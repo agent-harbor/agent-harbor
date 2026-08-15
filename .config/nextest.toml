@@ -204,6 +204,25 @@ vm-starting-point-contract = { max-threads = 1 }
 # concurrent image builds and container lifecycle calls overwhelming the shared
 # runtime during a workspace-wide test burst.
 devcontainer-image-launch-live = { max-threads = 1 }
+# Every loop-mode E2E case starts its OWN `ah` daemon, and it must: the daemon
+# is what dispatches to a provider, so it has to inherit the PATH carrying that
+# test's scripted agent. Sharing the host daemon would answer every test from
+# whatever agents the developer happens to have installed.
+#
+# That makes daemon startup — not the loop — the scaling limit. Launching the
+# whole 44-case matrix at once puts a dozen cold daemons through migrations and
+# discovery simultaneously, and they start exiting during initialisation before
+# signalling readiness. Capping concurrency here is the fix; the whole matrix
+# runs green in ~3.5 minutes at 2, and every failure that remains is a real one.
+loop-modes-e2e = { max-threads = 2 }
+
+[[profile.default.overrides]]
+# See the `loop-modes-e2e` group above: a cold daemon plus a full loop is
+# comfortably a 30s test on a debug build, so the default "slow at 30s, dead at
+# 60s" would kill healthy cases. The cap still fails a genuinely wedged loop.
+filter = 'package(loop-modes-e2e)'
+test-group = 'loop-modes-e2e'
+slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # The production WebUI CSR test executes a real Nix build and validates the
