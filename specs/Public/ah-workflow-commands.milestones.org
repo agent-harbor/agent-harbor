@@ -231,7 +231,7 @@ the commands chain together.
 
 ** M8: `ah exec` runs as a task, and an ask is a recorded sub-session
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: M7
 :END:
 
@@ -253,25 +253,62 @@ A workflow run *is* a unit of work, so it becomes a task, and the ask
 becomes a sub-session of that task.
 
 *** Deliverables
-- [ ] A trusted local REST caller can mint a task-scoped SDK token for a task it owns
-- [ ] The mint route is reachable with normal REST auth and NOT with an SDK token (a task must never mint credentials for another task)
-- [ ] =ah exec= creates a task for the workflow run and exports a real =AH_SDK_TOKEN= for it
-- [ ] Creating a task for a workflow run does not launch an agent session
-- [ ] Each ask is registered as a nested session of its task, the way sub-sessions are, so it appears in =readTaskSessions= and the session tree
-- [ ] The ask sub-session records provider, model and duration, so cost is attributable per ask rather than only as a per-task count
-- [ ] =AskAccounting= keys off the same task and keeps its ceiling behaviour
+- [X] A trusted local REST caller can mint a task-scoped SDK token for a task it owns
+- [X] The mint route is reachable with normal REST auth and NOT with an SDK token (a task must never mint credentials for another task)
+- [X] =ah exec= creates a task for the workflow run and exports a real =AH_SDK_TOKEN= for it
+- [X] Creating a task for a workflow run does not launch an agent session
+- [X] Each ask is registered as a nested session of its task, the way sub-sessions are, so it appears in =readTaskSessions= and the session tree
+- [X] The ask sub-session records provider, model and duration, so cost is attributable per ask rather than only as a per-task count
+- [X] =AskAccounting= keys off the same task and keeps its ceiling behaviour
 
 *** Verification
-- [ ] Integration test: mint a token, POST /ask with it, assert the ask appears in the task's session list with its provider recorded
-- [ ] Integration test: an SDK token is REFUSED at the mint route, so the privilege cannot be escalated task-to-task
-- [ ] Integration test: =ah exec= against a local daemon reaches a scripted provider end to end — the regression that =AH_SDK_TOKEN is required= was
-- [ ] The loop-mode E2E matrix gets past provider dispatch on every supported agent
+- [X] Integration test: mint a token, POST /ask with it, assert the ask appears in the task's session list with its provider recorded
+- [X] Integration test: an SDK token is REFUSED at the mint route, so the privilege cannot be escalated task-to-task
+- [X] Integration test: =ah exec= against a local daemon reaches a scripted provider end to end — the regression that =AH_SDK_TOKEN is required= was
+- [X] The loop-mode E2E matrix gets past provider dispatch on every supported agent
+
+*** Implementation Notes
+=POST /api/v1/tasks/{id}/sdk-token= mints the credential, guarded by
+normal REST auth. It is refused for SDK tokens by an explicit
+=/sdk-token= arm in =authorize_task_sdk_tail= rather than by the table's
+fallthrough, including for the token's *own* task: a minted credential
+outlives the request, so a token that could refresh itself would survive
+a revocation, and any later loosening of the path-id comparison would
+turn straight into task-to-task escalation.
+
+=ah exec= opens its task with an EMPTY =agents= list under the default
+=native= executor. That is the shape that creates the task row — and so
+something the SDK can be scoped to — while =create_task='s per-=AgentChoice=
+fan-out produces no session, which is what "does not launch an agent
+session" means concretely. A unit test pins the empty list so a future
+author cannot add an agent without noticing.
+
+Each ask writes one session of its task, born =Completed=, carrying
+=sdk.role=ask=, =ask.provider=, =ask.model=, =ask.durationMs= and a
+per-provider =ask.results= breakdown. The write is best-effort: the
+providers have already answered and the money is already spent by the
+time it runs, so a bookkeeping failure is logged rather than allowed to
+discard a result the caller paid for. =AskAccounting= is untouched.
+
+One adjacent defect had to be fixed for the E2E matrix to be runnable at
+all on Windows. =spawn_detached= set all three stdio slots to =NUL=,
+which is sufficient on Unix but not on Windows, where =CreateProcessW= is
+called with =bInheritHandles = TRUE= and every handle carrying
+=HANDLE_FLAG_INHERIT= is duplicated into the child regardless of
+=STARTUPINFO=. A daemon spawned by an =ah= whose output was being
+captured therefore held the caller's pipe open for its whole lifetime:
+the command completed, wrote its files, and still looked hung. The spawn
+now clears the inherit flag for the duration of the =CreateProcessW= call
+and restores it immediately after, under a mutex: the flags are
+process-global, so two interleaved detached spawns would have one thread's
+restore hand the other's =CreateProcessW= an inheritable pipe again.
 
 *** Key Source Files
 - =crates/ah-cli/src/exec_cmd.rs=
 - =crates/ah-rest-server/src/handlers/sdk.rs=
 - =crates/ah-rest-server/src/sdk_auth.rs=
 - =crates/ah-rest-server/src/ask_service.rs=
+- =crates/ah-daemon/src/spawn.rs=
 - =specs/Public/Task-Orchestration-SDK.md=
 
 ** M9: ah spec refine/consolidate/status and ah design through the workflow engine
