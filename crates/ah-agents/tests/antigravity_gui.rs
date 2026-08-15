@@ -10,42 +10,51 @@
 //! requirement: this suite is the CI baseline.
 
 use ah_agents::antigravity_gui::{AntigravityGuiAgent, DiscoveryResult, conversation_is_complete};
+use ah_agents::fake_agent_cli::{FakeAgentCli, FakeAppendLog, FakeLogValue};
 use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 
 /// Write a fake `agentapi` that echoes a canned response and logs its
 /// invocation, so tests can assert on what the launcher actually sent.
+///
+/// The fake is a native executable (a copy of the `fake_agent_cli` fixture
+/// binary driven by a JSON spec), not a `#!/bin/sh` script: a shebang script is
+/// not a runnable image on Windows, where `CreateProcessW` rejects it with
+/// "%1 is not a valid Win32 application". The spec below reproduces the shell
+/// fake it replaces byte for byte — `echo "ARGS: $@"` and the three handshake
+/// variables appended per invocation, then the response replayed through a
+/// `cat <<'EOF'` heredoc.
 fn write_fake_agentapi(dir: &Path, response: &str) -> PathBuf {
-    let path = dir.join("agentapi");
-    let log = dir.join("invocations.log");
-
-    // Named `agentapi` (not `agy`), so the launcher passes the command through
-    // directly rather than prefixing the `agentapi` subcommand.
-    let script = format!(
-        r#"#!/bin/sh
-{{
-  echo "ARGS: $@"
-  echo "LS_ADDRESS: $ANTIGRAVITY_LS_ADDRESS"
-  echo "CSRF: $ANTIGRAVITY_CSRF_TOKEN"
-  echo "PROJECT: $ANTIGRAVITY_PROJECT_ID"
-}} >> "{log}"
-cat <<'RESPONSE_EOF'
-{response}
-RESPONSE_EOF
-"#,
-        log = log.display(),
-        response = response
-    );
-
-    std::fs::write(&path, script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).unwrap();
-    }
-    path
+    ah_agents::fake_agent_cli::install(
+        Path::new(env!("CARGO_BIN_EXE_fake_agent_cli")),
+        dir,
+        // Named `agentapi` (not `agy`), so the launcher passes the command through
+        // directly rather than prefixing the `agentapi` subcommand.
+        "agentapi",
+        &FakeAgentCli {
+            append_log: Some(FakeAppendLog::new(
+                dir.join("invocations.log"),
+                vec![
+                    ("ARGS", FakeLogValue::Argv),
+                    (
+                        "LS_ADDRESS",
+                        FakeLogValue::Env("ANTIGRAVITY_LS_ADDRESS".to_string()),
+                    ),
+                    (
+                        "CSRF",
+                        FakeLogValue::Env("ANTIGRAVITY_CSRF_TOKEN".to_string()),
+                    ),
+                    (
+                        "PROJECT",
+                        FakeLogValue::Env("ANTIGRAVITY_PROJECT_ID".to_string()),
+                    ),
+                ],
+            )),
+            stdout: response.to_string(),
+            ..FakeAgentCli::default()
+        },
+    )
+    .expect("install the fake agentapi")
 }
 
 fn read_log(dir: &Path) -> String {

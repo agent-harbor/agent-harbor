@@ -8,6 +8,7 @@
 //! Cursor integration and needs no Cursor installation or login.
 
 use ah_agents::cursor::CursorAgent;
+use ah_agents::fake_agent_cli::FakeAgentCli;
 use ah_agents::{AgentEvent, AgentExecutor, AgentLaunchConfig};
 use ah_domain_types::{AgentOutputConfig, OutputFormat};
 use std::ffi::{OsStr, OsString};
@@ -20,25 +21,28 @@ fn fixture(name: &str) -> String {
 }
 
 /// Write a fake `cursor-agent` that logs its argv and replays a fixture.
+///
+/// The fake is a native executable (a copy of the `fake_agent_cli` fixture
+/// binary driven by a JSON spec), not a `#!/bin/sh` script: a shebang script is
+/// not a runnable image on Windows, where `CreateProcessW` rejects it with
+/// "%1 is not a valid Win32 application". The spec below reproduces the shell
+/// fake it replaces byte for byte — `printf '%s\n' "$@" > argv.log`,
+/// `pwd > cwd.log`, and the fixture replayed through a `cat <<'EOF'` heredoc —
+/// except that the working directory is recorded in OS-native form, which is
+/// the only shape the assertion below can compare against on Windows.
 fn write_fake_cursor_agent(dir: &Path, stdout_fixture: &str) -> PathBuf {
-    let path = dir.join("cursor-agent");
-    let log = dir.join("argv.log");
-    let cwd_log = dir.join("cwd.log");
-    let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{log}\"\npwd > \"{cwd_log}\"\ncat <<'FIXTURE_EOF'\n{body}\nFIXTURE_EOF\n",
-        log = log.display(),
-        cwd_log = cwd_log.display(),
-        body = stdout_fixture,
-    );
-    std::fs::write(&path, script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).unwrap();
-    }
-    path
+    ah_agents::fake_agent_cli::install(
+        Path::new(env!("CARGO_BIN_EXE_fake_agent_cli")),
+        dir,
+        "cursor-agent",
+        &FakeAgentCli {
+            argv_log: Some(dir.join("argv.log")),
+            cwd_log: Some(dir.join("cwd.log")),
+            stdout: stdout_fixture.to_string(),
+            ..FakeAgentCli::default()
+        },
+    )
+    .expect("install the fake cursor-agent")
 }
 
 /// Serial environment guard for the binary-resolver override used below.
