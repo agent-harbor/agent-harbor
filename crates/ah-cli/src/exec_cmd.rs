@@ -86,6 +86,16 @@ struct ExecContext {
     api_url: String,
     sdk_url: String,
     auth_token: String,
+    /// The task-scoped `AhSdkToken` JWT this run's workflow authorizes with.
+    ///
+    /// Distinct from `auth_token`, which is the REST API key. The SDK
+    /// middleware only engages on `Authorization: AhSdkToken <jwt>` carrying
+    /// `sdk` scope and a `taskId` claim, so the API key never authorized an SDK
+    /// call — and against a local daemon it is empty anyway.
+    sdk_token: String,
+    /// The task the workflow run is booked against, so a script that needs the
+    /// id without a round-trip through `GET /sdk` has it.
+    task_id: String,
     /// Roots tried, in order, for a relative script path.
     script_roots: Vec<PathBuf>,
     /// The `ah-lib` directory the compiled workflows were resolved from, passed
@@ -133,15 +143,25 @@ impl ExecContext {
         if !self.sdk_url.is_empty() {
             cmd.env("AH_SDK_BASE_URL", &self.sdk_url);
         }
+        // `AH_API_KEY` is what the REST client wrapper reads. Against a local
+        // daemon there is no API key at all (`AuthMethod::None`), which is
+        // fine — the daemon is not authenticating local callers.
         if !self.auth_token.is_empty() {
-            // `AH_API_KEY` is what the REST client wrapper reads; the
-            // TaskOrchestrationSDK wrapper reads `AH_SDK_TOKEN` (see
-            // `specs/Public/Task-Orchestration-SDK.md` §Language wrappers) and
-            // refuses to construct without it. Loop scripts use both, so export
-            // both — this is the local, fully-trusted context in which the spec
-            // permits a raw bearer.
             cmd.env("AH_API_KEY", &self.auth_token);
-            cmd.env("AH_SDK_TOKEN", &self.auth_token);
+        }
+        // The TaskOrchestrationSDK wrapper reads `AH_SDK_TOKEN` (see
+        // `specs/Public/Task-Orchestration-SDK.md` §Language wrappers) and
+        // refuses to construct without it. This is a *task-scoped SDK token*
+        // minted for this run's task, NOT the REST API key: exporting the API
+        // key here — as this command used to — authorized nothing, because the
+        // SDK middleware only accepts an `AhSdkToken` JWT carrying `sdk` scope
+        // and a `taskId` claim, and left every workflow failing with
+        // `AH_SDK_TOKEN is required` against a local daemon.
+        if !self.sdk_token.is_empty() {
+            cmd.env("AH_SDK_TOKEN", &self.sdk_token);
+        }
+        if !self.task_id.is_empty() {
+            cmd.env("AH_TASK_ID", &self.task_id);
         }
         // The ah-lib asset roots the loop scripts resolve playbooks and prompt
         // templates against, so they neither depend on the process CWD nor
@@ -317,7 +337,131 @@ fn run_nested(directive: &str, ctx: &ExecContext, depth: usize, wait: bool) -> R
     Ok(())
 }
 
+/// The `CreateTaskRequest` a workflow run opens its task with.
+///
+/// Deliberately carries **no agents**. `create_task` fans a session out per
+/// `AgentChoice` under the default `native` executor, so an empty `agents` list
+/// is the shape that creates the task row — and therefore something the SDK can
+/// be scoped to — without launching anything. That matters twice over: a
+/// workflow run has no agent to launch (it drives providers through
+/// `POST /api/v1/ask`, which is not a session), and a launched session would
+/// start doing work the operator never asked for.
+///
+/// The prompt records what the run was, so the task reads as a unit of work in
+/// the dashboard rather than an anonymous row.
+fn workflow_task_request(
+    repo_root: &Path,
+    workflow: &str,
+    args: &[String],
+) -> ah_rest_api_contract::CreateTaskRequest {
+    use ah_rest_api_contract::{
+        CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+    };
+
+    let mut prompt = format!("ah exec {workflow}");
+    for arg in args {
+        prompt.push(' ');
+        prompt.push_str(arg);
+    }
+
+    // `create_task` rejects a relative workspace, and `--repo` may well be one
+    // (as may the `.` fallback when the cwd cannot be read). Absolutise by
+    // joining the cwd rather than canonicalising: on Windows `canonicalize`
+    // returns a `\\?\` verbatim path, which the daemon would then store as the
+    // task's workspace and hand to every path join downstream.
+    let workspace = if repo_root.is_absolute() {
+        repo_root.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(repo_root))
+            .unwrap_or_else(|_| repo_root.to_path_buf())
+    };
+
+    CreateTaskRequest {
+        org_id: None,
+        project_id: None,
+        prompt,
+        repo: RepoConfig {
+            mode: RepoMode::None,
+            url: None,
+            branch: None,
+            commit: None,
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: None,
+        workspace_path: Some(workspace.to_string_lossy().to_string()),
+        // The workflow edits the caller's checkout in place; it is the operator's
+        // own working tree, not a snapshot the server manages.
+        working_copy_mode: Some("in_place".to_string()),
+        sandbox: None,
+        secret_shielding: None,
+        sudo: None,
+        agents: Vec::new(),
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output: OutputConfig::default(),
+        task_executor: None,
+        extras: None,
+        manager: None,
+        labels: std::collections::HashMap::from([
+            ("ah.workflow".to_string(), workflow.to_string()),
+            ("ah.origin".to_string(), "ah-exec".to_string()),
+        ]),
+        webhooks: Vec::new(),
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+        task_context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+    }
+}
+
 impl ExecArgs {
+    /// Open the task this workflow run books its work against, and mint the
+    /// task-scoped SDK token the loop scripts authorize with.
+    ///
+    /// Both halves matter. The task is what the ask ceiling counts against and
+    /// what each ask is recorded as a sub-session of; the token is the only
+    /// credential `POST /api/v1/ask` accepts.
+    async fn open_workflow_task(
+        target: &crate::rest_cli::RestTarget,
+        repo_root: &Path,
+        workflow: &str,
+        args: &[String],
+    ) -> Result<(String, String)> {
+        let request = workflow_task_request(repo_root, workflow, args);
+        let created = target
+            .rest_client()
+            .create_task(&request)
+            .await
+            .context("Failed to open a task for this workflow run")?;
+
+        // Minted over normal REST auth. The mint route is deliberately NOT in
+        // the SDK allowlist: a task-scoped token must never be able to mint a
+        // credential for another task.
+        let minted: ah_rest_server::handlers::sdk::MintTaskSdkTokenResponse = target
+            .post_json(
+                &format!("/api/v1/tasks/{}/sdk-token", created.task_id),
+                &serde_json::json!({}),
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to mint an SDK token for workflow task {}",
+                    created.task_id
+                )
+            })?;
+
+        Ok((created.task_id, minted.token))
+    }
+
     pub async fn run(
         &self,
         repo_root: &std::path::Path,
@@ -373,8 +517,14 @@ impl ExecArgs {
         // anything needs one. Only a `--dry-run` that renders a prompt and
         // exits can skip it; making that wait turned a sub-second preview into
         // a two-minute timeout.
-        let (api_url, sdk_url, auth_token) = if self.no_daemon {
-            (String::new(), String::new(), String::new())
+        let (api_url, sdk_url, auth_token, sdk_token, task_id) = if self.no_daemon {
+            (
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            )
         } else {
             let target = self.rest.client_or_start_local_daemon(config).await?;
             let base_url = target.base_url();
@@ -389,7 +539,21 @@ impl ExecArgs {
                 ah_rest_client::AuthMethod::Bearer(token) => token.clone(),
                 ah_rest_client::AuthMethod::None => String::new(),
             };
-            (base_url.to_string(), sdk_url.to_string(), auth_token)
+
+            // A workflow run IS a unit of work, so it gets a task, and every
+            // ask and sub-session it makes is booked against that task. This is
+            // also the only way to obtain a credential the SDK accepts: tokens
+            // are task-scoped by construction.
+            let (task_id, sdk_token) =
+                Self::open_workflow_task(&target, repo_root, &self.workflow, &self.args).await?;
+
+            (
+                base_url.to_string(),
+                sdk_url.to_string(),
+                auth_token,
+                sdk_token,
+                task_id,
+            )
         };
 
         let ctx = ExecContext {
@@ -398,6 +562,8 @@ impl ExecArgs {
             api_url,
             sdk_url,
             auth_token,
+            sdk_token,
+            task_id,
             script_roots,
             ah_lib_root,
             ah_lib_overlay: ah_lib.overlay_path().map(Path::to_path_buf),
@@ -458,5 +624,53 @@ mod tests {
     #[test]
     fn empty_line_yields_no_tokens() {
         assert!(split_command_line("   ").is_empty());
+    }
+
+    // The task a workflow run opens exists so the run's asks have something to
+    // be scoped and billed to — not so an agent gets launched. `create_task`
+    // fans a session out per `AgentChoice` under the default `native` executor,
+    // so the empty agent list is load-bearing: adding one here would silently
+    // start an agent session on every `ah spec new`.
+    #[test]
+    fn a_workflow_task_names_no_agent_to_launch() {
+        let request = super::workflow_task_request(
+            std::path::Path::new("/repo"),
+            "spec",
+            &["new".to_string(), "--quick".to_string()],
+        );
+
+        assert!(
+            request.agents.is_empty(),
+            "a workflow run must not launch an agent session"
+        );
+        assert!(
+            request.task_executor.is_none(),
+            "the default (native) executor is the one that launches nothing without agents"
+        );
+        assert!(request.fleet.is_none());
+        // The prompt is what makes the row legible in a dashboard.
+        assert_eq!(request.prompt, "ah exec spec new --quick");
+        assert_eq!(
+            request.labels.get("ah.workflow").map(String::as_str),
+            Some("spec")
+        );
+    }
+
+    // `create_task` rejects a relative workspace outright, and `--repo` may be
+    // one. A 400 here would fail every workflow run with a message about
+    // workspace paths rather than anything the operator did.
+    #[test]
+    fn a_relative_repo_root_becomes_an_absolute_workspace() {
+        let request = super::workflow_task_request(std::path::Path::new("sub/dir"), "plan", &[]);
+        let workspace = request.workspace_path.expect("a workspace path");
+        assert!(
+            std::path::Path::new(&workspace).is_absolute(),
+            "workspace must be absolute, got {workspace}"
+        );
+        assert!(
+            !workspace.starts_with(r"\\?\"),
+            "a verbatim path would be stored and re-joined downstream: {workspace}"
+        );
+        assert!(workspace.replace('\\', "/").ends_with("sub/dir"));
     }
 }
