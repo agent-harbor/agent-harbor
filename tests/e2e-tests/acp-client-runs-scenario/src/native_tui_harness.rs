@@ -3338,8 +3338,24 @@ impl NativeTuiHarness {
 
         let mut writer_guard = self.pty_writer.lock().unwrap();
         if let Some(ref mut writer) = *writer_guard {
-            // Write the input followed by Enter
-            writeln!(writer, "{}", input).context("Failed to write to PTY")?;
+            if matches!(self.agent_type, AgentType::Goose) {
+                // Goose 1.28's rustyline editor defaults Ctrl+J (LF) to
+                // `Cmd::Newline`; terminal Enter is CR. `writeln!` therefore
+                // left the prompt parked in Goose's multiline composer while
+                // its already-created SQLite session remained message-free.
+                // Write terminal Enter immediately after the prompt: both are
+                // ordinary bytes in the same PTY input stream, so no timing
+                // boundary is needed between them.
+                // https://github.com/block/goose/blob/v1.28.0/crates/goose-cli/src/session/input.rs
+                writer
+                    .write_all(input.as_bytes())
+                    .context("Failed to write Goose prompt to PTY")?;
+                writer.write_all(b"\r").context("Failed to submit Goose prompt to PTY")?;
+            } else {
+                // Preserve the established input convention for other agents;
+                // their native composers are outside this Goose-specific fix.
+                writeln!(writer, "{}", input).context("Failed to write to PTY")?;
+            }
             writer.flush().context("Failed to flush PTY")?;
             debug!("Sent input to PTY: {}", input);
             Ok(())

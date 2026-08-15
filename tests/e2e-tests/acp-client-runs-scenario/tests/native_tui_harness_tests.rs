@@ -47,6 +47,61 @@ struct PersistentTestLog {
     path: PathBuf,
 }
 
+#[derive(Debug, PartialEq)]
+struct GooseDatabaseState {
+    session_ids: Vec<String>,
+    messages: Vec<(String, String, serde_json::Value)>,
+}
+
+fn read_goose_database_state(database: &std::path::Path) -> Result<Option<GooseDatabaseState>> {
+    if !database.is_file() {
+        return Ok(None);
+    }
+
+    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("open Goose database {}", database.display()))?;
+    let mut session_statement = connection
+        .prepare("SELECT id FROM sessions ORDER BY created_at, id")
+        .context("prepare Goose session query")?;
+    let session_ids = session_statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .context("query Goose sessions")?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .context("read Goose session rows")?;
+    drop(session_statement);
+
+    let mut message_statement = connection
+        .prepare(
+            "SELECT session_id, role, content_json FROM messages \
+             ORDER BY created_timestamp, id",
+        )
+        .context("prepare Goose message query")?;
+    let stored_messages = message_statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .context("query Goose messages")?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .context("read Goose message rows")?;
+    let messages = stored_messages
+        .into_iter()
+        .map(|(session_id, role, content_json)| {
+            let content = serde_json::from_str(&content_json)
+                .with_context(|| format!("parse Goose {role} message content_json"))?;
+            Ok((session_id, role, content))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok(Some(GooseDatabaseState {
+        session_ids,
+        messages,
+    }))
+}
+
 impl PersistentTestLog {
     fn new(test_name: &str) -> Result<Self> {
         let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -276,6 +331,109 @@ async fn test_native_tui_harness_builder_configuration() -> Result<()> {
     assert!(harness.last_stop_reason().is_none());
 
     info!("Test completed successfully");
+    Ok(())
+}
+
+/// Exercise the same aggregate-default `NativeTuiHarness::send_prompt` route:
+/// direct PTY on Unix and the required recorder fallback on Windows. A created
+/// `sessions.db` is not enough: the real packaged Goose must accept the terminal
+/// submission, persist both messages, and project its assistant message through
+/// the live watcher.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_goose_direct_pty_send_prompt_projects_session_events() -> Result<()> {
+    let log = PersistentTestLog::new("live-goose-direct-pty-send-prompt-projects-events")?;
+    let temp = TempDir::new().context("create isolated direct-PTY Goose workspace")?;
+    let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+    let database = goose_sessions_db_path_under_path_root(&goose_isolated_path_root(temp.path()));
+    log.append(format!(
+        "workspace={}\nscenario={}\ndatabase={}",
+        temp.path().display(),
+        scenario_path.display(),
+        database.display()
+    ))?;
+    anyhow::ensure!(
+        scenario_path.is_file(),
+        "live Goose scenario is missing; {}",
+        log.failure_hint()
+    );
+
+    // Deliberately retain the builder defaults for recorder/auto-answer. This
+    // is the aggregate smoke path: a real PTY writer drives Goose directly on
+    // Unix, while Windows takes the harness's required recorder fallback.
+    // `send_prompt` returns only events projected by the session-file watcher.
+    let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
+        .agent_type(AgentType::Goose)
+        .working_dir(temp.path().to_path_buf())
+        .timeout(Duration::from_secs(60))
+        .idle_timeout(Duration::from_secs(8))
+        .build()
+        .await
+        .with_context(|| format!("build direct-PTY Goose harness; {}", log.failure_hint()))?;
+    anyhow::ensure!(
+        harness.is_using_recorder() == cfg!(windows),
+        "aggregate-default Goose routing changed: recorder={}, windows={}; {}",
+        harness.is_using_recorder(),
+        cfg!(windows),
+        log.failure_hint()
+    );
+
+    let drive_result =
+        tokio::time::timeout(Duration::from_secs(90), harness.send_prompt("What is 2+2?")).await;
+    let database_state_before_cleanup = read_goose_database_state(&database);
+    let evidence_log_result = log.append(format!(
+        "database_state_before_cleanup={database_state_before_cleanup:#?}\n\
+         drive_result={drive_result:#?}"
+    ));
+    let cleanup_result = harness.cleanup().await;
+    let cleanup_log_result = log.append(format!("cleanup_result={cleanup_result:#?}"));
+    evidence_log_result?;
+    cleanup_log_result?;
+    let events = drive_result
+        .with_context(|| {
+            format!(
+                "direct-PTY Goose drive exceeded 90s; {}",
+                log.failure_hint()
+            )
+        })?
+        .with_context(|| format!("direct-PTY Goose drive failed; {}", log.failure_hint()))?;
+    cleanup_result.with_context(|| format!("clean up direct-PTY Goose; {}", log.failure_hint()))?;
+    let database_state_before_cleanup = database_state_before_cleanup
+        .with_context(|| format!("inspect direct-PTY Goose database; {}", log.failure_hint()))?;
+
+    let persisted_exact_pair = match database_state_before_cleanup.as_ref() {
+        Some(state) if state.session_ids.len() == 1 => {
+            let session_id = &state.session_ids[0];
+            state.messages
+                == vec![
+                    (
+                        session_id.clone(),
+                        "user".to_string(),
+                        serde_json::json!([{ "type": "text", "text": "What is 2+2?" }]),
+                    ),
+                    (
+                        session_id.clone(),
+                        "assistant".to_string(),
+                        serde_json::json!([{ "type": "text", "text": "The answer is 4." }]),
+                    ),
+                ]
+        }
+        _ => false,
+    };
+    anyhow::ensure!(
+        persisted_exact_pair,
+        "packaged Goose did not persist exactly one session with the exact ordered \
+         direct-PTY user/assistant pair: {database_state_before_cleanup:#?}; {}",
+        log.failure_hint()
+    );
+    anyhow::ensure!(
+        matches!(
+            events.as_slice(),
+            [TestEvent::Text { content, .. }] if content == "The answer is 4."
+        ),
+        "direct-PTY Goose returned incorrect projected session events: {events:#?}; {}",
+        log.failure_hint()
+    );
+    log.append(format!("events={events:#?}\nresult=ok"))?;
     Ok(())
 }
 
