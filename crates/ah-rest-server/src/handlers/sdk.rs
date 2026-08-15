@@ -189,6 +189,70 @@ pub async fn discover_sdk(
     }))
 }
 
+/// The credential `POST /api/v1/tasks/{id}/sdk-token` hands back.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MintTaskSdkTokenResponse {
+    /// The value to send as `Authorization: AhSdkToken <token>`.
+    pub token: String,
+    /// The task the token is scoped to — echoed so a caller that minted for a
+    /// task id it computed cannot silently use a token for a different one.
+    pub task_id: String,
+    /// The `AH_SDK_BASE_URL` a wrapper should pair with the token, when this
+    /// server knows its own reachable address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+}
+
+/// `POST /api/v1/tasks/{id}/sdk-token` — mint a task-scoped SDK token.
+///
+/// The SDK's whole authorization model is "a token names one task", so
+/// something has to turn REST authority into that token. Before this route the
+/// only minter was the session-launch path, which meant a trusted local caller
+/// with a task but no agent session — `ah exec` running a workflow — had no way
+/// to obtain a credential at all, and exported the REST API key under
+/// `AH_SDK_TOKEN` instead. Those are different credentials: the SDK middleware
+/// wants an `AhSdkToken` JWT carrying `sdk` scope and a `taskId` claim, so the
+/// substitution never authorized anything, and against a local daemon
+/// (`AuthMethod::None`) the API key is empty as well.
+///
+/// **Authorization.** Normal REST auth, and deliberately NOT the SDK
+/// allowlist — see the `/sdk-token` arm in [`crate::sdk_auth`]. A token scoped
+/// to task A must not be able to mint one for task B, and minting returns a
+/// credential that outlives the request, so the caller has to hold real REST
+/// authority rather than a derived task credential.
+///
+/// The task is looked up through the caller's tenant first, so minting for a
+/// task another tenant owns is a 404 rather than a token.
+pub async fn mint_task_sdk_token(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+) -> ServerResult<(StatusCode, Json<MintTaskSdkTokenResponse>)> {
+    // Tenant-scoped lookup: a task this tenant does not own is TaskNotFound,
+    // never a minted credential.
+    let _task = task_record(&state, &tenant_ctx, &task_id).await?;
+    // The team hint rides from the TASK's own scope, not the caller's active
+    // team selection — the token authorizes work on this task, so the task is
+    // the authority on which team owns it.
+    let owning_team = task_team_scope(&state, &tenant_ctx, &task_id).await?;
+
+    let token = state.sdk_tokens.mint_manager_token_for_scope(
+        &task_id,
+        Some(tenant_ctx.org_id().as_ref()),
+        owning_team.as_ref().map(TeamId::as_str),
+    )?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(MintTaskSdkTokenResponse {
+            token,
+            task_id,
+            base_url: crate::sdk_auth::sdk_base_url_for_state(&state),
+        }),
+    ))
+}
+
 pub async fn spawn_sub_session(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(sdk): Extension<SdkAuthContext>,
@@ -703,12 +767,20 @@ pub async fn send_notification(
 /// all legitimately need it, and gating it would only push loop authors into
 /// laundering asks through a manager session. The spend exposure is bounded by
 /// [`crate::ask_service::AskAccounting`] instead.
+/// **Accounting.** The ask is charged to the token's task by
+/// [`crate::ask_service::AskAccounting`] *and* recorded as a nested session of
+/// it by [`record_ask_session`]. The counter alone answers "how many asks has
+/// this task made"; the session answers "which provider, which model, how long"
+/// — the questions a per-task total cannot, and the ones cost attribution needs.
 pub async fn ask(
     // Optional so a caller that presents no SDK token is told to authenticate
     // rather than tripping axum's missing-extension rejection, which surfaces
     // as an opaque 500. Ask is an SDK capability: spend is accounted against
     // the token's task, so there is no meaningful unauthenticated form of it.
     sdk: Option<Extension<SdkAuthContext>>,
+    // Present whenever an SDK token authorized the request — the middleware
+    // inserts it alongside `SdkAuthContext`. Optional for the same reason.
+    tenant_ctx: Option<Extension<TenantContext>>,
     State(state): State<AppState>,
     Json(request): Json<crate::ask_service::AskRequest>,
 ) -> ServerResult<Json<AskResponse>> {
@@ -736,7 +808,33 @@ pub async fn ask(
     // no profile authenticated. `Internal` would flatten all of those to
     // "Internal server error" and strand the loop author with nothing to act
     // on, so the cause is reported.
+    let started_at = chrono::Utc::now();
+    let clock = std::time::Instant::now();
     let results = state.ask_service.ask(&request).await.map_err(ServerError::ServiceUnavailable)?;
+    let elapsed_ms = clock.elapsed().as_millis() as u64;
+
+    // Book the ask against its task as a nested session. Best-effort by
+    // design: the providers have already answered and the money is already
+    // spent, so failing the response over a bookkeeping write would throw away
+    // a result the caller paid for. The failure is logged loudly instead.
+    let tenant_ctx = tenant_ctx.map(|Extension(ctx)| ctx).unwrap_or_default();
+    if let Err(err) = record_ask_session(
+        &state,
+        &tenant_ctx,
+        &sdk.task_id,
+        &request,
+        &results,
+        started_at,
+        elapsed_ms,
+    )
+    .await
+    {
+        tracing::warn!(
+            task_id = %sdk.task_id,
+            error = %err,
+            "failed to record the ask as a sub-session; the answer is still returned"
+        );
+    }
 
     Ok(Json(AskResponse {
         results,
@@ -744,6 +842,211 @@ pub async fn ask(
         ask_limit: state.ask_accounting.limit(),
     }))
 }
+
+/// Register one ask as a nested session of its task.
+///
+/// `AskAccounting` counts asks per task, which bounds a runaway loop but makes
+/// every ask look alike. Cost does not: a `--deep-research` round against four
+/// browser providers and an `--instant` one against a local CLI differ by
+/// orders of magnitude. Recording the ask as a session — the same shape
+/// [`spawn_sub_session`] creates, carrying provider, model and duration — makes
+/// the spend attributable per ask, and makes asks visible in `readTaskSessions`
+/// and the session tree beside the sub-sessions the loop spawned.
+///
+/// The session is born terminal: an ask is a completed round-trip by the time
+/// it is recorded, not a process to supervise. A `Completed` status event is
+/// emitted so `GET /tasks/:id/sessions`, which reconciles status from the event
+/// log, agrees.
+#[allow(clippy::too_many_arguments)]
+async fn record_ask_session(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    request: &crate::ask_service::AskRequest,
+    results: &[crate::ask_service::AskProviderResult],
+    started_at: chrono::DateTime<chrono::Utc>,
+    elapsed_ms: u64,
+) -> ServerResult<String> {
+    let task = task_record(state, tenant_ctx, task_id).await?;
+    let owning_team = task_team_scope(state, tenant_ctx, task_id).await?;
+    let existing = task_sessions(state, tenant_ctx, task_id).await?;
+    // Only real sessions make a usable template; another ask's record would
+    // propagate its own synthesised shape forward.
+    let template = existing.iter().find(|session| {
+        session.task.labels.get("sdk.role").map(String::as_str) != Some(ASK_SESSION_ROLE)
+    });
+
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let ended_at = started_at + chrono::Duration::milliseconds(elapsed_ms as i64);
+    let workspace_path = task
+        .workspace_path
+        .clone()
+        .or_else(|| template.map(|session| session.workspace.mount_path.clone()))
+        .unwrap_or_else(|| ".".to_string());
+
+    // The fan-out's own vocabulary, so an operator reading the labels sees the
+    // `ah ask` flags they would have typed.
+    let mut labels = HashMap::new();
+    labels.insert("sdk.role".to_string(), ASK_SESSION_ROLE.to_string());
+    labels.insert(
+        "ask.modality".to_string(),
+        serde_json::to_value(request.modality)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_else(|| "deep-research".to_string()),
+    );
+    labels.insert("ask.durationMs".to_string(), elapsed_ms.to_string());
+    labels.insert("ask.providerCount".to_string(), results.len().to_string());
+    labels.insert(
+        "ask.provider".to_string(),
+        results
+            .iter()
+            .map(|result| result.provider.as_str())
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    labels.insert(
+        "ask.model".to_string(),
+        results
+            .iter()
+            .map(|result| result.model.as_deref().unwrap_or("unknown"))
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    // A fan-out bills per provider, so the per-provider breakdown is kept
+    // alongside the summary: the joined labels answer "what did this ask use",
+    // this answers "what did each leg of it cost".
+    if let Ok(breakdown) = serde_json::to_string(
+        &results
+            .iter()
+            .map(|result| {
+                serde_json::json!({
+                    "provider": result.provider,
+                    "model": result.model,
+                    "durationMs": result.duration_ms,
+                    "error": result.error,
+                })
+            })
+            .collect::<Vec<_>>(),
+    ) {
+        labels.insert("ask.results".to_string(), breakdown);
+    }
+
+    // Attribute the session to the provider that answered where that provider
+    // is an agent this deployment knows. A chat service (`chatgpt`, `gemini-web`)
+    // is not an `AgentSoftware`, so those keep the template's agent and are
+    // identified by the `ask.provider` label instead — the label is the
+    // authority, the agent field only a convenience for existing session views.
+    let mut agent = template.map(|session| session.agent.clone()).unwrap_or_else(default_agent);
+    if let Some(first) = results.first() {
+        if let Ok(software) = first.provider.parse::<AgentSoftware>() {
+            agent.agent = AgentSoftwareBuild {
+                software,
+                version: "latest".to_string(),
+            };
+        }
+        if let Some(model) = first.model.clone().filter(|model| !model.trim().is_empty()) {
+            agent.model = model;
+        }
+        agent.display_name = Some(first.provider.clone());
+    }
+
+    let session = Session {
+        id: session_id.clone(),
+        org_id: Some(tenant_ctx.org_id().as_ref().to_string()),
+        project_id: template.and_then(|session| session.project_id.clone()),
+        task: TaskInfo {
+            prompt: request.prompt.clone(),
+            attachments: HashMap::new(),
+            labels: labels.clone(),
+        },
+        agent,
+        runtime: template.map(|session| session.runtime.clone()).unwrap_or_else(default_runtime),
+        workspace: WorkspaceInfo {
+            snapshot_provider: template
+                .map(|session| session.workspace.snapshot_provider.clone())
+                .unwrap_or_else(|| "in_place".to_string()),
+            snapshot_preference: template
+                .map(|session| session.workspace.snapshot_preference.clone())
+                .unwrap_or_default(),
+            mount_path: workspace_path.clone(),
+            host: template.and_then(|session| session.workspace.host.clone()),
+            devcontainer_details: template
+                .and_then(|session| session.workspace.devcontainer_details.clone()),
+        },
+        vcs: template.map(|session| session.vcs.clone()).unwrap_or_else(|| VcsInfo {
+            repo_url: None,
+            branch: None,
+            commit: None,
+        }),
+        sandbox: None,
+        llm_provider: None,
+        status: SessionStatus::Completed,
+        created_at: started_at,
+        updated_at: ended_at,
+        started_at: Some(started_at),
+        ended_at: Some(ended_at),
+        parent_session_ids: Vec::new(),
+        continues_from: None,
+        forked_from: None,
+        agentfs_branch_id: None,
+        base_snapshot: None,
+        starting_point_selection: None,
+        starting_point_fallback_reason: None,
+        head_snapshot: None,
+        links: SessionLinks {
+            self_link: format!("/api/v1/sessions/{session_id}"),
+            events: format!("/api/v1/sessions/{session_id}/events"),
+            logs: format!("/api/v1/sessions/{session_id}/logs"),
+        },
+    };
+
+    let launch_params = TaskLaunchParamsRecord {
+        id: 0,
+        session_id: session_id.clone(),
+        prompt: request.prompt.clone(),
+        repo_url: session.vcs.repo_url.clone(),
+        branch: session.vcs.branch.clone(),
+        commit: session.vcs.commit.clone(),
+        delivery: None,
+        instances: Some(1),
+        labels: Some(serde_json::to_string(&labels).unwrap_or_default()),
+        browser_automation: 1,
+        browser_profile: request.browser_profile.clone(),
+        chatgpt_username: None,
+        codex_workspace: Some(workspace_path),
+    };
+
+    let internal = InternalSession {
+        session,
+        logs: Vec::new(),
+        events: vec![ah_rest_api_contract::SessionEvent::status(
+            SessionStatus::Completed,
+            ended_at.timestamp_millis() as u64,
+        )],
+        observed_timeline: None,
+        fleet_assignment: None,
+    };
+    state
+        .session_store
+        .insert_session_for_team(
+            internal,
+            Some(task_id.to_string()),
+            Some(launch_params),
+            owning_team.as_ref(),
+        )
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to record ask session: {err}")))?;
+
+    Ok(session_id)
+}
+
+/// The `sdk.role` an ask's session carries.
+///
+/// Deliberately outside [`validate_sub_session_role`]'s set: those are roles a
+/// loop may ASK for when spawning, and no caller spawns an ask session — the
+/// server writes it after the fact.
+const ASK_SESSION_ROLE: &str = "ask";
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

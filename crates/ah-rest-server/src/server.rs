@@ -802,6 +802,15 @@ impl Server {
                 "/tasks/:id/events",
                 get(handlers::tasks::stream_task_events),
             )
+            // Mint a task-scoped SDK token. Guarded by NORMAL REST auth and
+            // deliberately absent from the SDK allowlist in `sdk_auth.rs`: a
+            // token scoped to task A must never mint one for task B, and a
+            // minted credential outlives the request that produced it. See
+            // `handlers::sdk::mint_task_sdk_token`.
+            .route(
+                "/tasks/:id/sdk-token",
+                post(handlers::sdk::mint_task_sdk_token),
+            )
             // Manager-facing TaskOrchestrationSDK task subset
             .route(
                 "/tasks/:id/sub-sessions",

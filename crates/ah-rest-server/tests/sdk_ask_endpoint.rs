@@ -98,6 +98,28 @@ async fn start_server(
 }
 
 async fn create_task(server: &RunningServer, workspace: &Path) -> anyhow::Result<String> {
+    create_task_with_agents(server, workspace, one_claude_agent()).await
+}
+
+fn one_claude_agent() -> Vec<AgentChoice> {
+    vec![AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Claude,
+            version: "latest".to_string(),
+        },
+        model: "sonnet".to_string(),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: Some("Claude Sonnet".to_string()),
+        acp_stdio_launch_command: None,
+    }]
+}
+
+async fn create_task_with_agents(
+    server: &RunningServer,
+    workspace: &Path,
+    agents: Vec<AgentChoice>,
+) -> anyhow::Result<String> {
     std::fs::create_dir_all(workspace)?;
     let request = CreateTaskRequest {
         org_id: None,
@@ -120,17 +142,7 @@ async fn create_task(server: &RunningServer, workspace: &Path) -> anyhow::Result
         sandbox: None,
         secret_shielding: None,
         sudo: None,
-        agents: vec![AgentChoice {
-            agent: AgentSoftwareBuild {
-                software: AgentSoftware::Claude,
-                version: "latest".to_string(),
-            },
-            model: "sonnet".to_string(),
-            count: 1,
-            settings: HashMap::new(),
-            display_name: Some("Claude Sonnet".to_string()),
-            acp_stdio_launch_command: None,
-        }],
+        agents,
         llm_provider: None,
         statistics: None,
         delivery: None,
@@ -151,6 +163,36 @@ async fn create_task(server: &RunningServer, workspace: &Path) -> anyhow::Result
     let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
     let created: CreateTaskResponse = client.create_task(&request).await?;
     Ok(created.task_id)
+}
+
+/// Mint a task-scoped SDK token the way a trusted local caller does — over
+/// `POST /api/v1/tasks/{id}/sdk-token` with normal REST auth, not by reaching
+/// into the issuer. That is the path `ah exec` takes, so it is the path the
+/// tests exercise.
+async fn mint_over_rest(
+    http: &Client,
+    server: &RunningServer,
+    task_id: &str,
+) -> anyhow::Result<reqwest::Response> {
+    Ok(http
+        .post(server.api_url(&format!("/tasks/{task_id}/sdk-token")))
+        .json(&json!({}))
+        .send()
+        .await?)
+}
+
+async fn task_sessions(
+    http: &Client,
+    server: &RunningServer,
+    task_id: &str,
+) -> anyhow::Result<Vec<Value>> {
+    let body: Value = http
+        .get(server.api_url(&format!("/tasks/{task_id}/sessions")))
+        .send()
+        .await?
+        .json()
+        .await?;
+    Ok(body["sessions"].as_array().cloned().unwrap_or_default())
 }
 
 async fn ask(
@@ -330,6 +372,16 @@ async fn ask_is_bounded_per_task_rather_than_gated_by_role() -> anyhow::Result<(
         "the refusal must name the ceiling: {detail}"
     );
 
+    // A refused ask reached no provider, so it cost nothing and there is
+    // nothing to attribute: it must leave no session behind either. Only the
+    // two asks that were actually charged and answered are recorded.
+    let http_sessions = task_sessions(&http, &server, &first).await?;
+    assert_eq!(
+        http_sessions.iter().filter(|session| session["role"] == "ask").count(),
+        2,
+        "an ask refused at the ceiling must not be recorded as one: {http_sessions:#?}"
+    );
+
     // One runaway campaign must not silence every other task on the daemon.
     let second_token = server.mint_sdk_token(&second);
     let status = ask(&http, &server, &second_token, json!({"prompt": "hi"})).await?.status();
@@ -361,6 +413,242 @@ async fn a_server_without_an_ask_engine_says_so() -> anyhow::Result<()> {
     assert!(
         detail.contains("no ask engine is configured"),
         "the failure must name its cause: {detail}"
+    );
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_minted_token_asks_and_the_ask_lands_in_the_task_s_session_list() -> anyhow::Result<()> {
+    // The whole of M8 in one path: a trusted local caller mints a task-scoped
+    // token over REST, asks with it, and the ask shows up as a session of that
+    // task carrying which provider answered. Without the last step an ask is
+    // only a number in a per-task counter, and cost cannot be attributed to
+    // anything smaller than the campaign.
+    let temp = tempfile::tempdir()?;
+    let engine = StubAskService::answering("the answer");
+    let installed = Arc::clone(&engine);
+    let server = start_server(temp.path(), move |state| {
+        state.ask_service = installed;
+    })
+    .await?;
+    let task_id = create_task(&server, &temp.path().join("workspace")).await?;
+    let http = Client::new();
+
+    let minted = mint_over_rest(&http, &server, &task_id).await?;
+    assert_eq!(minted.status(), StatusCode::CREATED);
+    let minted: Value = minted.json().await?;
+    assert_eq!(
+        minted["taskId"], task_id,
+        "the response must name the task it scoped the token to"
+    );
+    let token = minted["token"].as_str().expect("a token").to_string();
+
+    let before = task_sessions(&http, &server, &task_id).await?.len();
+
+    let response = ask(
+        &http,
+        &server,
+        &token,
+        json!({"prompt": "Draft the architecture document", "service": "chatgpt"}),
+    )
+    .await?;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "a token minted over REST must authorize an ask"
+    );
+    assert_eq!(response.json::<Value>().await?["asksSpent"], 1);
+
+    let sessions = task_sessions(&http, &server, &task_id).await?;
+    assert_eq!(
+        sessions.len(),
+        before + 1,
+        "the ask must add exactly one session to its task: {sessions:#?}"
+    );
+    let recorded = sessions
+        .iter()
+        .find(|session| session["role"] == "ask")
+        .unwrap_or_else(|| panic!("no ask session among {sessions:#?}"));
+
+    // Provider, model and duration are the three facts a per-task count cannot
+    // give you, and the three that make the spend attributable per ask.
+    assert_eq!(recorded["labels"]["ask.provider"], "chatgpt");
+    assert_eq!(recorded["labels"]["ask.model"], "stub-model");
+    assert!(
+        recorded["labels"]["ask.durationMs"]
+            .as_str()
+            .expect("a duration")
+            .parse::<u64>()
+            .is_ok(),
+        "duration must be recorded as a number: {recorded:#?}"
+    );
+    // The prompt is on the session too, so an operator reading the tree can see
+    // what was asked without correlating logs.
+    assert_eq!(recorded["prompt"], "Draft the architecture document");
+    assert_eq!(recorded["status"], "completed");
+
+    // A second ask is a second session: asks are recorded individually, not
+    // folded into one running total per task.
+    ask(&http, &server, &token, json!({"prompt": "and again"})).await?;
+    let sessions = task_sessions(&http, &server, &task_id).await?;
+    assert_eq!(
+        sessions.iter().filter(|session| session["role"] == "ask").count(),
+        2,
+        "each ask gets its own session: {sessions:#?}"
+    );
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_sdk_token_cannot_mint_an_sdk_token() -> anyhow::Result<()> {
+    // The escalation this refusal exists to prevent: a token scoped to task A
+    // minting one for task B would let any compromised loop reach every other
+    // task on the daemon. Minting stays behind real REST auth, so the mint
+    // route is deliberately absent from the SDK allowlist — including for the
+    // token's OWN task, because a minted credential outlives the request and
+    // would otherwise let a revoked loop refresh itself indefinitely.
+    let temp = tempfile::tempdir()?;
+    let engine = StubAskService::answering("answer");
+    let installed = Arc::clone(&engine);
+    let server = start_server(temp.path(), move |state| {
+        state.ask_service = installed;
+    })
+    .await?;
+
+    let first = create_task(&server, &temp.path().join("ws-one")).await?;
+    let second = create_task(&server, &temp.path().join("ws-two")).await?;
+    let http = Client::new();
+
+    let first_token = server.mint_sdk_token(&first);
+    for target in [&second, &first] {
+        let status = http
+            .post(server.api_url(&format!("/tasks/{target}/sdk-token")))
+            .header("Authorization", format!("AhSdkToken {first_token}"))
+            .json(&json!({}))
+            .send()
+            .await?
+            .status();
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "an SDK token must not mint for task {target}"
+        );
+    }
+
+    // The same token still reaches the capabilities it IS entitled to, so the
+    // refusal is specific to minting rather than a token that stopped working.
+    let status = ask(&http, &server, &first_token, json!({"prompt": "hi"})).await?.status();
+    assert_eq!(status, StatusCode::OK);
+
+    // And a REST caller mints for both tasks without trouble — the route is not
+    // simply broken.
+    for target in [&first, &second] {
+        assert_eq!(
+            mint_over_rest(&http, &server, target).await?.status(),
+            StatusCode::CREATED
+        );
+    }
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_task_opened_for_a_workflow_run_launches_no_agent_session() -> anyhow::Result<()> {
+    // `ah exec` needs a task so that its asks have something to be scoped and
+    // billed to. It does NOT need an agent: a workflow drives providers through
+    // `POST /api/v1/ask`, which is not a session, and a launched agent would
+    // start doing work nobody asked for. An empty `agents` list is the shape
+    // that creates the task row without launching anything — this pins that,
+    // because a future change to the default executor could silently start
+    // spawning a session per workflow run.
+    let temp = tempfile::tempdir()?;
+    let engine = StubAskService::answering("answer");
+    let installed = Arc::clone(&engine);
+    let server = start_server(temp.path(), move |state| {
+        state.ask_service = installed;
+    })
+    .await?;
+
+    let task_id =
+        create_task_with_agents(&server, &temp.path().join("workflow-ws"), Vec::new()).await?;
+    let http = Client::new();
+
+    assert!(
+        task_sessions(&http, &server, &task_id).await?.is_empty(),
+        "opening a workflow task must not launch an agent session"
+    );
+
+    // It is nonetheless a task in every way the SDK needs: mintable, askable,
+    // and the ask lands on it.
+    let minted: Value = mint_over_rest(&http, &server, &task_id).await?.json().await?;
+    let token = minted["token"].as_str().expect("a token");
+    assert_eq!(
+        ask(&http, &server, token, json!({"prompt": "hi"})).await?.status(),
+        StatusCode::OK
+    );
+
+    let sessions = task_sessions(&http, &server, &task_id).await?;
+    assert_eq!(sessions.len(), 1, "only the ask: {sessions:#?}");
+    assert_eq!(sessions[0]["role"], "ask");
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_ask_is_still_charged_but_leaves_no_session() -> anyhow::Result<()> {
+    // An ask that could not be attempted reached no provider and cost nothing,
+    // so there is no spend to attribute and no session to record. The per-task
+    // counter still moves, because the ceiling exists to bound a runaway loop
+    // and a loop failing in a tight retry is exactly that.
+    let temp = tempfile::tempdir()?;
+    let engine = StubAskService::failing("every provider is offline");
+    let installed = Arc::clone(&engine);
+    let server = start_server(temp.path(), move |state| {
+        state.ask_service = installed;
+    })
+    .await?;
+    let task_id = create_task(&server, &temp.path().join("workspace")).await?;
+    let http = Client::new();
+    let minted: Value = mint_over_rest(&http, &server, &task_id).await?.json().await?;
+    let token = minted["token"].as_str().expect("a token");
+
+    let before = task_sessions(&http, &server, &task_id).await?.len();
+    assert_eq!(
+        ask(&http, &server, token, json!({"prompt": "hi"})).await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        task_sessions(&http, &server, &task_id).await?.len(),
+        before,
+        "an ask that never reached a provider must not be recorded as one"
+    );
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn minting_for_an_unknown_task_hands_back_no_credential() -> anyhow::Result<()> {
+    // The mint route is the one place REST authority becomes a task-scoped
+    // credential. It must therefore refuse to invent a scope: a token for a
+    // task that does not exist would be a token whose `ensure_task_not_terminal`
+    // check has nothing to check.
+    let temp = tempfile::tempdir()?;
+    let server = start_server(temp.path(), |_state| {}).await?;
+    let http = Client::new();
+
+    let response = mint_over_rest(&http, &server, "00000000-dead-beef-0000-000000000000").await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = response.text().await?;
+    assert!(
+        !body.contains("eyJ"),
+        "a refusal must not carry a JWT: {body}"
     );
 
     server.stop().await;

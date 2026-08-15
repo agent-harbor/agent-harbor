@@ -364,6 +364,25 @@ fn authorize_task_sdk_tail(method: &Method, tail: &str) -> Result<(), ServerErro
     match tail {
         "" => allow_method(method, &[Method::GET]),
         "/sessions" => allow_method(method, &[Method::GET]),
+        // `POST /tasks/:id/sdk-token` MINTS an SDK token. It is the one task
+        // route that must never be reachable with one.
+        //
+        // The path-id check above only proves the token names the same task the
+        // path does; it says nothing about what the route then does. Minting is
+        // different in kind: a credential handed back to the caller outlives the
+        // request. If the allowlist ever grew an `/sdk-token` arm — even one
+        // scoped to the token's own task — a compromised loop could refresh its
+        // credential indefinitely past the point an operator revoked the task,
+        // and any future relaxation of the path check (a wildcard, a
+        // `starts_with`, an admin escape hatch) would turn directly into
+        // task-to-task escalation. Only a caller holding real REST auth mints.
+        //
+        // Spelled out with its own refusal rather than left to the `_`
+        // fallthrough so this is a reason a future author has to delete, not an
+        // omission they can fill in.
+        "/sdk-token" => Err(ServerError::Forbidden(
+            "an SDK token cannot mint SDK tokens; minting requires REST authentication".to_string(),
+        )),
         "/sub-sessions" => allow_method(method, &[Method::POST]),
         "/loop-state" => allow_method(method, &[Method::GET, Method::PUT]),
         "/milestones" => allow_method(method, &[Method::GET]),
@@ -515,6 +534,34 @@ mod tests {
         assert!(authorize_unscoped_sdk_path(&Method::POST, "/tasks/t-1/sub-sessions").is_none());
         assert!(parse_task_path("/ask").is_none());
         assert!(parse_session_path("/ask").is_none());
+    }
+
+    // The mint route is the credential factory. An SDK token reaching it — even
+    // one naming the very task in the path — could refresh itself past a
+    // revocation, and any future loosening of the path-id comparison would
+    // become task-to-task privilege escalation. It must be refused for every
+    // method, and the refusal must not depend on the `_` fallthrough.
+    #[test]
+    fn an_sdk_token_can_never_reach_the_mint_route() {
+        for method in [
+            Method::POST,
+            Method::GET,
+            Method::PUT,
+            Method::DELETE,
+            Method::PATCH,
+        ] {
+            let err = authorize_task_sdk_tail(&method, "/sdk-token")
+                .expect_err("an SDK token must never mint an SDK token");
+            assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
+        }
+
+        // And it is not an unscoped route either: no path shape lets a token
+        // skip the task comparison on the way to minting.
+        assert!(authorize_unscoped_sdk_path(&Method::POST, "/tasks/t-1/sdk-token").is_none());
+        assert_eq!(
+            parse_task_path("/tasks/t-1/sdk-token"),
+            Some(("t-1", "/sdk-token"))
+        );
     }
 
     #[test]
