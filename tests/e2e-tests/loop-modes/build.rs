@@ -1,3 +1,7 @@
+// `println!` is how a build script emits cargo directives, so stdout is the
+// REQUIRED channel here — same allow the other build scripts in this repo
+// carry (e.g. crates/ah-cli/build.rs).
+#![allow(clippy::disallowed_methods)]
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 //

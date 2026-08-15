@@ -19,7 +19,13 @@ use loop_modes_e2e::{LoopModeTest, ah_binary};
 macro_rules! require_ah {
     () => {
         if ah_binary().is_none() {
-            eprintln!("skipping: the `ah` binary has not been built");
+            // Recorded, not printed: `eprintln!` is disallowed here (see
+            // specs/Public/Logging-Guidelines.md) precisely because a skip that
+            // only reaches stderr is invisible to `just test-results`.
+            ci_skip_tracker::record_skipped_test(
+                concat!(module_path!(), "::", line!()),
+                "the `ah` binary has not been built",
+            );
             return;
         }
     };

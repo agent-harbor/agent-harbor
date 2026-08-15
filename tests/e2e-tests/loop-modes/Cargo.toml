@@ -20,6 +20,9 @@ path = "src/bin/scripted_agent.rs"
 
 [dependencies]
 anyhow = { workspace = true }
+# Skips are RECORDED rather than printed: `just test-results` reports them, so a
+# suite that quietly skips everything cannot masquerade as a passing run.
+ci-skip-tracker = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 # The harness reads the private daemon's PID file so it can stop the daemon it
 # started; a leaked daemon per test would outlive the whole suite.

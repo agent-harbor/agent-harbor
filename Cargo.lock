@@ -11425,6 +11425,7 @@ name = "loop-modes-e2e"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ci-skip-tracker",
  "serde",
  "serde_json",
  "serde_yaml",

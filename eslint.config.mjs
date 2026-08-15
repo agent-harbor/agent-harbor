@@ -132,6 +132,12 @@ export default defineConfig(
           // output yet. Keep lint strict without making it depend on a prior
           // build by falling back to the corresponding source entry points.
           fallback: {
+            '@agent-harbor/sdk$': [
+              fileURLToPath(new URL('./js-libs/sdk/src/index.ts', import.meta.url)),
+            ],
+            '@agent-harbor/workflow-sdk$': [
+              fileURLToPath(new URL('./packages/workflow-sdk/src/index.ts', import.meta.url)),
+            ],
             '@agent-harbor/milestones-file$': [
               fileURLToPath(new URL('./js-libs/milestones-file/src/index.ts', import.meta.url)),
             ],

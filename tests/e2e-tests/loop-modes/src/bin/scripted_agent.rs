@@ -1,3 +1,7 @@
+// This binary impersonates a third-party agent CLI, whose interface IS stdout —
+// the harness reads what it prints. The disallowed-print lint targets library
+// and production paths, not a stand-in whose whole contract is its output.
+#![allow(clippy::disallowed_methods)]
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
@@ -21,7 +25,7 @@
 
 use loop_modes_e2e::scenario::{Scenario, line_after_marker};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Extract the prompt from the argv of whichever agent we are impersonating.
 ///
@@ -40,7 +44,7 @@ fn prompt_from_args(args: &[String]) -> Option<String> {
     args.last().cloned()
 }
 
-fn bump(state_dir: &PathBuf, id: &str) -> usize {
+fn bump(state_dir: &Path, id: &str) -> usize {
     let safe: String =
         id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     let counter = state_dir.join(format!("{safe}.turn"));
