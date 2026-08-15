@@ -277,11 +277,19 @@ export function runLoop(name: string, fn: () => Promise<void> | void): void {
   }
 }
 
-/** Emit a block the workflow engine prints verbatim (used by `--dry-run`). */
-export function emitDryRunPrompt(prompt: string): void {
-  console.log('@dry-run-prompt');
+/**
+ * Emit a block the workflow engine prints verbatim (used by `--dry-run`).
+ *
+ * The engine's default banner names an AGENTIC DRIVER PROMPT, which is right for
+ * a supervising campaign and wrong for every other mode. A loop that renders
+ * something else says so by passing its own label — a preview that mislabels
+ * which prompt it is showing is worse than no preview, because an operator tunes
+ * the wrong template.
+ */
+export function emitDryRunPrompt(prompt: string, label?: string): void {
+  console.log(label ? `@dry-run-prompt ---- BEGIN ${label} ----` : '@dry-run-prompt');
   console.log(prompt);
-  console.log('@end-dry-run-prompt');
+  console.log(label ? `@end-dry-run-prompt ---- END ${label} ----` : '@end-dry-run-prompt');
 }
 
 /**

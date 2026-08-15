@@ -651,31 +651,258 @@ routed, which are M10/M11-scale pieces of work.
 
 ** M10: ah implement through the workflow engine, every loop mode
 :PROPERTIES:
-:status: planned
+:status: partially_completed
 :depends_on: M8
 :END:
 
-=implement.rs= has no hand-off to the engine at all. Today =--loop
+=implement.rs= had no hand-off to the engine at all. Today =--loop
 smart= errors and =--loop program= prints a message, so two of the four
 documented modes do not exist. The ah-lib driver prompts are already
 written.
 
+*** Implementation Notes — the seam, as built
+
+**** All four Axis-A modes, and what each one is
+=ah implement= normalises its flags and hands the campaign to =ah exec
+implement=; the router (=ah-lib/workflows/implement.ts=) picks the loop
+script for the mode. The four are Axis A as
+=specs/Public/Adaptive-Execution-Loops.milestones.org= (line 18-22)
+defines it, not four names for one loop:
+
+- *rigid* — dev-hardcoded phases. Implementation → coordination → N
+  independent reviewers in parallel → supervisor, per milestone, with
+  nothing injected between iterations.
+- *smart* — the SAME fixed body plus a mostly-stateless Manager between
+  iterations. It may =continue=, =steer= the next implementer turn,
+  =widen-review=, or =stop=. It may not invent a step, shrink the
+  reviewer roster, or close anything. Both modes share
+  =ah-lib/loops/milestone-execution.ts= and differ only in the hook, which
+  is the same split =ah spec refine= makes between
+  =loops/rigid/spec-refine.ts= and =loops/smart/spec-refine.ts=.
+- *agentic* — renders the canonical playbook
+  (=workflows/subagent-milestone-execution.md=) and hands the launch back
+  through =@launch-supervisor=. No completion probe is wired: the
+  supervisor ends its own turn, so a clean exit ends the campaign and the
+  watchdog stays pure crash-resume — the native contract
+  (=max_relaunches: 0=) unchanged.
+- *program* — a Manager authoring turn writes a self-contained Node
+  program to =.ah/task-loop.mjs=, and the loop hands THAT back to the
+  engine as =@run-script=. The engine then runs it with the task-scoped
+  =AH_SDK_TOKEN=, =AH_SDK_BASE_URL=, =AH_TASK_ID= and =AH_BIN= already
+  exported, which is why the authored program needs no package resolution
+  and no credential of its own. The artifact is persisted rather than
+  piped (M5's "inspectable artifact"), and an existing one is REUSED
+  rather than overwritten — re-authoring every run would discard an
+  operator's edits to the one artifact this mode exists to expose, and
+  would make two runs of the same command two different programs.
+
+**** What stops =program= from running a program nobody here wrote
+Persisting the artifact and reusing it are both deliberate, and together
+they mean the run step reads a FILE rather than a value it just produced.
+=.ah/task-loop.mjs= is an ordinary path in the workspace: a program
+committed to the repository, or left by a previous campaign, sits exactly
+there — and running it hands it this run's live task-scoped credential. So
+authorship is recorded rather than assumed:
+
+- The loop writes =.ah/task-loop.provenance.json= when it authors a
+  program — the campaign (plan path + milestone selection) and the digest
+  as authored. Only the model knobs are left out, because those vary
+  legitimately between runs of the SAME campaign.
+- Silent reuse requires that record to exist and to name THIS campaign.
+  An artifact with no record, or one authored for a different plan or
+  selection, is REFUSED with the reason, until the operator passes
+  =--allow-unverified-program=. That keeps "I wrote this program by hand"
+  working while making "the repository shipped one" a decision somebody
+  took rather than a default.
+- Content drift is deliberately NOT a refusal, only a report: an
+  operator's edits to the artifact are the thing it is persisted for.
+- Whatever runs is printed first, INDENTED. The indent is not cosmetic —
+  =exec_cmd.rs= reads a loop's stdout for =@run-script= /
+  =@launch-supervisor=, so echoing a program at column zero would let the
+  TEXT of a program issue engine directives before the program ran.
+- =--dry-run= prints the artifact already present, and says whether a real
+  run would reuse or refuse it. That is the path on which the program can
+  be read before it is ever handed a credential.
+
+The rules live in =ah-lib/loops/program/artifact.ts= rather than in the
+loop script, because a loop script runs on import and nothing inside one
+is reachable from a test — the same split =smart/implement-decision.ts=
+makes.
+
+What this is NOT: the record is a plain JSON file beside the artifact, so
+anything that can write =.ah/task-loop.mjs= can write a record for it too.
+What it buys is that the record has to name the plan's ABSOLUTE path,
+which a program shipped inside a repository cannot know — so the realistic
+attack (commit a loop program, wait for someone to run =--loop program=)
+stops, while a determined local writer is not the threat this bounds. The
+credential-scoping half of the problem is the =AH_API_KEY= entry under
+Outstanding Tasks.
+
+**** Kept native, and why
+Two argument combinations keep the native =packages/loop-driver= path.
+Both are about behaviour with no ah-lib equivalent rather than about the
+loop mode, and routing either would run a DIFFERENT campaign under the
+same flags:
+
+- *Axis B =--milestone-strategy backlog== (explicit, or =auto= resolving
+  to it from a =:complexity: large= first selected milestone). That is
+  the loop driver's =CUSTOM= strategy — the ralph-like sub-agent loop that
+  treats the milestone file itself as the backlog — and it has no port.
+  Routing it would silently downgrade a large milestone to the
+  single-implementer loop.
+- *=--mode transparent==, whose contract is "copy the loop driver's
+  SOURCE into a per-task workspace so it can be edited for this run". The
+  thing it copies is that package. The engine's analogues are
+  =--ah-lib-overlay= (override a prompt) and =--loop program= (have the
+  Manager author the loop); neither is the same mechanism.
+
+=--loop agentic= is exempt from both: it launches a supervising agent and
+never used the loop driver at all. =ImplementArgs::run_agentic= was
+DELETED rather than kept, because everything it did still runs — =ah
+exec='s =@launch-supervisor= resolves onto =ensure_campaign_server= and
+=launch_agentic_supervisor=, the same two native functions it called and
+the same two =ah spec refine --loop agentic= shares.
+=render_agentic_driver_prompt= is retained, and marked, as the reference
+rendering the routed loop has to match.
+
+**** Milestone status, and who is allowed to write it
+=ah-lib/specs/Milestones-Files.md= refuses a hand-edited =:status:
+completed= because it is a claim nothing verified. Closure therefore goes
+through =ah milestone complete=, which runs =ah lint= plus the
+=ah milestone check= gates and only then flips the status; a refusal is
+the loop's signal to keep working, never to force it. That is asserted,
+not assumed (=ah-lib/tests/implement-loop.test.ts=).
+
+The =planned → in_progress= transition is deliberately NOT gated —
+starting work is not a claim about work — and is written through
+=@agent-harbor/milestones-file='s =setMilestoneStatusInFile=, the shared
+writer the whole toolchain uses, rather than through org text assembled in
+the loop. It is written BEFORE the first implementer turn, so a campaign
+in flight is legible rather than reported only afterwards.
+
+Every transition is additionally recorded through the SDK
+(=sdk.appendMilestoneEntry=): =milestone_started= when the milestone
+opens, =supervisor_decision= per review round, and =milestone_completed=
+only AFTER the gate accepted, so the audit log cannot claim a closure the
+gate refused. The writes are best-effort and warn rather than fail — they
+are records of work that has already happened. Note the SDK exposes no
+status-TRANSITION route at all (=POST /tasks/{id}/milestones/append= is
+append-only, and the server's entry lands as an =*** SDK Entry= subsection
+that =ah lint= reports as a warning, not an error, so it does not block
+closure); making the transition itself an SDK call would be a REST surface
+change.
+
+**** A parser invariant that had to be relaxed, in one direction only
+=parseStatusFileFromPath= required =* Document= and =* Introduction=, so
+routing =--dry-run= would have made =ah implement= start rejecting plans
+it had always accepted. The right answer is not to enforce document
+structure from an execution loop: =ah lint= owns it, and =ah milestone
+complete= runs =ah lint= before anything closes. So the requirement became
+an OPTION (=ParseStatusFileOptions.requireProseSections=), defaulting to
+=true= — unchanged for everything that WRITES a plan — and the implement
+loop is the one caller that sets it =false=. The milestones themselves are
+still parsed strictly, and a file with no =* Milestones= section is still
+an error either way.
+
+The relaxation has to be taken ONCE, at the entry point. The =smart= loop's
+Manager heartbeat re-reads the plan between iterations, and it originally
+re-read it STRICTLY: a campaign would start on a plan the loop had already
+accepted, spend a full implement → review iteration, and only then die on a
+missing =* Introduction=. That re-read now goes through
+=readOutstandingWork= in =smart/implement-decision.ts=, which parses with
+the same option the entry point used and is regression-tested against a
+fixture that has neither prose section.
+
+Note what relaxing this does NOT buy: a plan missing =* Introduction= can
+still never be CLOSED, because =ah milestone complete='s first gate is
+=ah lint= and =ah lint= reports the missing section as an error. So the
+mode is "start on it, report honestly that it cannot close" rather than
+"fail before doing any work" — which is the friendlier failure of the two
+only if the operator reads the closure refusal.
+
+**** What the routing changed, visibly
+- A =--dry-run= now renders the mode's OWN driver prompt as well as the
+  execution plan: rigid/smart show the implementation prompt, agentic the
+  supervising-agent playbook, program the authoring prompt AND the
+  implementation prompt its program is expected to send. The header, the
+  per-milestone step listing, the deliverables and the verification
+  criteria all match what =print_dry_run= printed, so the preview is a
+  superset rather than a replacement.
+- =--dry-run= runs WITHOUT a daemon (=ExecArgs::without_daemon=): it
+  renders and exits, so making it wait on a daemon it never calls would
+  turn a sub-second preview into a two-minute timeout.
+- The dry-run prompt banner is now labelled per mode.
+  =emitDryRunPrompt= takes a label, because the engine's default banner
+  names an AGENTIC DRIVER PROMPT and an operator tuning the rigid
+  implementation template would otherwise be told they were looking at a
+  supervisor playbook.
+- The consent boundary is forwarded EXPLICITLY or not at all. An agentic
+  campaign exports whatever arrives as =AH_AUTO_ANSWER= for every inner
+  =ah implement=, so forwarding the engine-resolved default (=all=) when
+  the operator set nothing would clobber each inner command's own
+  config-file =[manager] auto-answer= — the asymmetry
+  =AgenticSupervisorLaunch::auto_answer= records, kept.
+- An unknown selector is now reported by ah-lib (=No such milestone(s) in
+  the plan: m99=) instead of by Rust (=Milestone M99 not found in file=).
+  The Rust =select_milestones= is no longer consulted on a routed run; it
+  survives as the retained native driver's selector and as the Axis-B
+  =auto= complexity probe, and that probe deliberately swallows a bad
+  selector rather than propagating it — otherwise the same typo would
+  produce two different diagnostics depending on whether some milestone in
+  the plan happened to be annotated =large=.
+
 *** Deliverables
-- [ ] =ah implement --loop rigid|smart|agentic|program= all dispatch through =ah exec implement=
-- [ ] =--loop smart= and =--loop program= are implemented rather than refused
-- [ ] Milestone selection (=M3=, =M3-M5=, bare) is resolved in ah-lib, not duplicated in Rust
-- [ ] Milestone status transitions and =appendMilestoneEntry= go through the SDK
-- [ ] =--dry-run= renders the driver prompt for every mode
+- [X] =ah implement --loop rigid|smart|agentic|program= all dispatch through =ah exec implement= — with the two combinations named under "Kept native, and why", neither of which is a loop mode
+- [X] =--loop smart= and =--loop program= are implemented rather than refused
+- [X] Milestone selection (=M3=, =M3-M5=, bare) is resolved in ah-lib, not duplicated in Rust — every routed run resolves it with =selectMilestones=; the Rust duplicate is not unreferenced (the retained native driver and the Axis-B complexity probe still use it) so it was not deleted
+- [X] Milestone status transitions and =appendMilestoneEntry= go through the SDK — =appendMilestoneEntry= literally; closure through =ah milestone complete=, which is the only writer of =completed=; =in_progress= through the shared =milestones-file= writer, because the SDK has no status-transition route
+- [X] =--dry-run= renders the driver prompt for every mode — for every =--loop= mode; the retained native backlog path keeps its own preview
 
 *** Verification
-- [ ] =plan_implement_e2e= passes, strengthened rather than weakened
-- [ ] A scenario-driven E2E covers each of the four modes
-- [ ] Milestone status advances planned → in_progress → completed against a scripted agent
+- [X] =plan_implement_e2e= passes, strengthened rather than weakened — 9 tests to 11. The two are ADDITIONS (=plan_implement_every_loop_mode_dry_runs_through_the_workflow_engine=, =plan_implement_rejects_an_unknown_selector_in_every_mode=); not one pre-existing assertion was edited, deleted or relaxed
+- [-] A scenario-driven E2E covers each of the four modes — it cannot exist yet, and the reason is measured rather than assumed: EVERY phase of EVERY implement mode is a spawned agent SESSION, and =tests/e2e-tests/loop-modes/= scripts the agent-CLI seam only, so a run under it produces an EMPTY prompt trace. That emptiness is now asserted by =implement_routes_through_the_engine_and_opens_the_milestone=, so the claim stops being true the moment the seam changes. Writing per-mode scenario rules today would be writing fiction — nothing has ever matched one — so they belong with M11's session-seam work. What IS covered end to end: every mode's =--dry-run= through the real binary (=plan_implement_every_loop_mode_dry_runs_through_the_workflow_engine=, which asserts each mode reaches its OWN loop script and renders its OWN prompt), and =program='s authored-loop hand-off on a real run (=program_mode_runs_the_authored_loop_with_the_campaign_environment= — the engine runs =.ah/task-loop.mjs= with =AH_SDK_TOKEN=, =AH_TASK_ID= and =AH_BIN= exported, from a pre-authored artifact accepted with =--allow-unverified-program=, since the authoring turn is itself a session), plus the refusal of an artifact of unknown provenance (=program_mode_refuses_an_artifact_it_did_not_author=). The other seam worth naming: the implement phases run through =sdk.spawnSession=, whereas =ah spec refine='s reviewers run through =askOne= — which is exactly why the refine modes ARE scriptable here and the implement modes are not. Moving the implement reviewers onto the =ah ask= path would make them scriptable, but it is a change to what a review IS (a session with a workspace that writes =review-N.json=, versus a one-shot text ask), so it belongs with M11's decision rather than being smuggled in here
+- [-] Milestone status advances planned → in_progress → completed against a scripted agent — =planned → in_progress= IS asserted on a real run through the real binary (=implement_routes_through_the_engine_and_opens_the_milestone=); =→ completed= is asserted against the loop in =ah-lib/tests/implement-loop.test.ts= and against the real gate in =plan_implement_e2e=, but not end-to-end "against a scripted agent", for the reason above
+
+*** Outstanding Tasks
+- [ ] Port Axis B's curated-backlog inner strategy to ah-lib so
+  =--milestone-strategy backlog= (and =auto= over a =:complexity: large=
+  milestone) can route too. Until then =packages/loop-driver='s =CUSTOM=
+  strategy is reachable only through the retained native path, and that
+  path also owns =--mode transparent= and its own =--dry-run= preview
+- [ ] The four implement modes have no scenario files and no matrix
+  entries. They are M11's deliverable and were deliberately not written
+  here: with no implement prompt reaching the agent-CLI seam, their rules
+  would be guesses. =implement-milestone-status.yaml= records the finding
+  (it has no rules, and says why) and the test that owns it fails if a
+  prompt ever does arrive
+- [ ] =GET /api/v1/tasks= reports a workflow task's status reconciled from
+  its SESSIONS, so an =ah implement= run that ended =failed= can still
+  list as =running= while its sessions are settling. The stored status is
+  correct — the SDK token is refused, which is the property that matters
+  and the one the E2E asserts — but the listing and the row disagree for a
+  task that has sessions, which no previous workflow task did
+- [ ] =--milestone-strategy= is otherwise unhonoured by the routed loops:
+  it travels and is printed, and =single=/=auto→single= is what the fixed
+  body does, but nothing else reads it
+- [ ] The engine hands every loop script =AH_API_KEY= alongside the
+  task-scoped =AH_SDK_TOKEN= (=ExecContext::node_command=). For the
+  repo-authored loops that is unremarkable; for =--loop program= it means
+  an authored program is handed the REST credential too, which is broader
+  than the task scope this milestone's notes and
+  =workflows/milestone-execution/program-authoring.md= both describe. It is
+  empty against a local daemon (=AuthMethod::None=), so the gap is a remote
+  one. Narrowing it means giving =@run-script= a per-directive environment
+  rather than the one every loop shares — an engine change, not an
+  =ah implement= one, so it is recorded here rather than done here
 
 *** Key Source Files
-- =crates/ah-cli/src/implement.rs=
-- =ah-lib/loops/rigid/implement.ts=, =ah-lib/loops/agentic/implement.ts=
-- =ah-lib/workflows/implement.ts=
+- =crates/ah-cli/src/implement.rs= — the routing (=stays_on_the_native_driver=, =engine_args=, =run_via_engine=) and the retained native driver
+- =ah-lib/workflows/implement.ts= — the four-way router
+- =ah-lib/loops/milestone-execution.ts= — the shared fixed-loop body, the status transitions and the SDK entries
+- =ah-lib/loops/rigid/implement.ts=, =ah-lib/loops/smart/implement.ts=, =ah-lib/loops/smart/implement-decision.ts=, =ah-lib/loops/agentic/implement.ts=, =ah-lib/loops/program/implement.ts=, =ah-lib/loops/program/artifact.ts=
+- =ah-lib/workflows/milestone-execution/= — the phase prompts, plus the new =manager-heartbeat.md= and =program-authoring.md=
+- =js-libs/milestones-file/src/parser.ts= — =ParseStatusFileOptions=
+- =tests/unified-e2e/tests/plan_implement_e2e.rs=, =ah-lib/tests/implement-loop.test.ts=, =tests/e2e-tests/loop-modes/tests/loop_modes.rs=
 
 ** M11: loop-mode by agent matrix complete, with no ignored tests
 :PROPERTIES:

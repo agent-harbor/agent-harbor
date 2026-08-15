@@ -98,11 +98,15 @@ pub struct ImplementArgs {
 
     /// Outer-loop mode (Axis A): rigid|smart|agentic|program.
     ///
-    /// `rigid` (default) preserves today's hardcoded implementation→review loop.
-    /// `agentic` launches the configured `--agent` with the agentic driver prompt
-    /// (`ah-lib/workflows/subagent-milestone-execution.md`), which drives the
-    /// whole campaign via `ah` commands. `smart`/`program` are not yet
-    /// implemented (M4/M5) and report a clear error.
+    /// All four run on the Generalized Workflow Engine, each on its own ah-lib
+    /// loop script. `rigid` (default) runs the hardcoded
+    /// implementation→coordination→review→supervision phases with nothing
+    /// injected between iterations; `smart` runs the same body plus a Manager
+    /// heartbeat between them; `agentic` renders
+    /// `ah-lib/workflows/subagent-milestone-execution.md` and launches a
+    /// supervising agent that drives the campaign via `ah` commands; `program`
+    /// has the Manager author a deterministic loop program that the engine then
+    /// runs (see `--allow-unverified-program`).
     #[arg(long = "loop", value_enum, default_value = "rigid")]
     pub loop_mode: LoopMode,
 
@@ -205,6 +209,20 @@ pub struct ImplementArgs {
         value_name = "SET"
     )]
     pub auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
+
+    /// Run a `--loop program` artifact this campaign did not author.
+    ///
+    /// `--loop program` persists the Manager-authored loop to
+    /// `.ah/task-loop.mjs` and reuses it on a later run, which is what makes an
+    /// operator's edits to it survive. But that path is an ordinary file in the
+    /// workspace: a program committed to the repository, or left by another
+    /// campaign, sits there too — and running it hands it this run's task-scoped
+    /// SDK credential. The loop therefore reuses an artifact silently only when
+    /// it authored it for THIS plan and milestone selection, and refuses
+    /// otherwise until this flag says the operator accepted it. The program is
+    /// printed before it runs either way.
+    #[arg(long)]
+    pub allow_unverified_program: bool,
 }
 
 impl ImplementArgs {
@@ -266,7 +284,12 @@ impl ImplementArgs {
         self.guidance = self.brief.take();
     }
 
-    pub async fn run(mut self, repo_root: &Path) -> anyhow::Result<()> {
+    pub async fn run(
+        mut self,
+        repo_root: &Path,
+        config: &crate::config::Config,
+        ah_lib: &ah_lib_loader::AhLib,
+    ) -> anyhow::Result<()> {
         // 0. Reconcile positionals with the documented
         //    `ah implement <file> [<milestone>] ["<guidance>"]` calling form.
         //    The agentic driver prompt and CLI docs spell inner spawns as
@@ -282,7 +305,12 @@ impl ImplementArgs {
         // `ah implement` cannot escape the operator's pin.
         self.agent = effective_agent(&self.agent);
 
-        // 1. Resolve and read the milestones file
+        // 1. Resolve and read the milestones file.
+        //
+        // Reading it here is NOT the milestone selection — that is resolved once,
+        // in ah-lib, by `selectMilestones`. What this establishes is that the
+        // file exists and names milestones at all, which decides whether there is
+        // a campaign to route, and which of the two drivers below runs it.
         let path = resolve_file(&self.file, repo_root)?;
         let all_milestones = milestone::parse_milestones_from_file(&path)?;
 
@@ -290,27 +318,163 @@ impl ImplementArgs {
             anyhow::bail!("No milestones found in {}", path.display());
         }
 
-        // Outer-loop dispatch (Axis A). `rigid` keeps the legacy TS-driver path
-        // below; the other modes branch out here.
-        match self.loop_mode {
-            LoopMode::Rigid => {}
-            LoopMode::Agentic => {
-                return self.run_agentic(&path, repo_root);
-            }
-            LoopMode::Smart => {
-                // M4: fixed PLANNING loop supervised by Manager heartbeats.
-                // Delegates to the TypeScript loop driver with --strategy SMART,
-                // which runs SmartLoopStrategy (PlanningStrategy + Manager
-                // heartbeat after each implementation phase).
-            }
-            LoopMode::Program => {
-                // M5: Manager-authored loop program — delegates to the TypeScript
-                // driver with --strategy PROGRAM, exactly like SMART.
-            }
+        // Every Axis-A loop mode runs on the Generalized Workflow Engine, except
+        // for the two argument combinations named by `stays_on_the_native_driver`.
+        if !self.stays_on_the_native_driver(&all_milestones) {
+            return self.run_via_engine(&path, repo_root, config, ah_lib).await;
         }
 
+        self.run_native_loop_driver(&path, repo_root, &all_milestones)
+    }
+
+    /// Whether this invocation keeps the native `packages/loop-driver` path
+    /// instead of routing through `ah exec implement`.
+    ///
+    /// Two combinations do, and both are about behaviour that has no ah-lib
+    /// equivalent rather than about the loop mode:
+    ///
+    /// - **The curated-backlog inner strategy** (Axis B `--milestone-strategy
+    ///   backlog`, or `auto` resolving to it from a `:complexity: large`
+    ///   milestone). That is `packages/loop-driver`'s `CUSTOM` strategy — the
+    ///   ralph-like sub-agent loop that treats the milestone file itself as the
+    ///   backlog — and it has not been ported. Routing it would silently
+    ///   downgrade a large milestone to the single-implementer loop, which is a
+    ///   different campaign wearing the same flag.
+    /// - **`--mode transparent`**, whose contract is "copy the loop driver's
+    ///   source into a per-task workspace so it can be edited for this run". The
+    ///   thing it copies is that package. The engine's analogues are
+    ///   `--ah-lib-overlay` (override a prompt) and `--loop program` (have the
+    ///   Manager author the loop), and neither is the same mechanism.
+    ///
+    /// `--loop agentic` never used the loop driver — it launches a supervising
+    /// agent — so it is never held back by either.
+    fn stays_on_the_native_driver(&self, all_milestones: &[Milestone]) -> bool {
+        if matches!(self.loop_mode, LoopMode::Agentic) {
+            return false;
+        }
+        self.mode == "transparent" || self.resolved_strategy_is_backlog(all_milestones)
+    }
+
+    /// Resolve Axis B to a concrete inner strategy.
+    ///
+    /// `auto` reads the FIRST selected milestone's `:complexity:`, matching
+    /// `build_loop_driver_args`. A selector that names nothing resolves to
+    /// `single` rather than erroring: an invalid selector is ah-lib's to report,
+    /// with its own message, and failing here would give the same typo two
+    /// different diagnostics depending on the plan's complexity annotations.
+    fn resolved_strategy_is_backlog(&self, all_milestones: &[Milestone]) -> bool {
+        match self.milestone_strategy {
+            MilestoneStrategy::Single => false,
+            MilestoneStrategy::Backlog => true,
+            MilestoneStrategy::Auto => {
+                select_milestones(all_milestones, self.milestones.as_deref())
+                    .ok()
+                    .and_then(|selected| selected.first().map(|m| m.complexity == "large"))
+                    .unwrap_or(false)
+            }
+        }
+    }
+
+    /// Hand the campaign to `ah exec implement`.
+    ///
+    /// Only flag normalisation happens here. Which loop script each mode runs,
+    /// which milestones the selector names, which prompt each phase sends and
+    /// what a `--dry-run` prints are the loop's decisions; this side forwards the
+    /// knobs verbatim so the loop can hand the launch back through
+    /// `@launch-supervisor` (agentic) or `@run-script` (program), and process
+    /// supervision stays native.
+    ///
+    /// A `--dry-run` runs WITHOUT a daemon. It renders prompts and exits, so
+    /// nothing it does reaches the SDK, and making a sub-second preview wait on a
+    /// daemon it never calls is the regression `ExecArgs::without_daemon` exists
+    /// to prevent.
+    async fn run_via_engine(
+        &self,
+        milestones_path: &Path,
+        repo_root: &Path,
+        config: &crate::config::Config,
+        ah_lib: &ah_lib_loader::AhLib,
+    ) -> anyhow::Result<()> {
+        let args = self.engine_args(milestones_path, repo_root);
+        let exec = if self.dry_run {
+            crate::exec_cmd::ExecArgs::without_daemon("implement", args)
+        } else {
+            crate::exec_cmd::ExecArgs::for_workflow("implement", args)
+        };
+        exec.run(repo_root, config, ah_lib).await
+    }
+
+    /// The `ah exec implement` argument vector for this invocation.
+    ///
+    /// Every value is one the router declares, so an unknown option — which
+    /// commander rejects outright — is a hard failure at run time rather than a
+    /// warning. `crates/ah-cli/tests/workflow_engine.rs` pins that agreement.
+    fn engine_args(&self, milestones_path: &Path, repo_root: &Path) -> Vec<String> {
+        let mut args = vec![
+            format!("--file={}", milestones_path.display()),
+            format!("--loop={}", self.loop_mode.as_str()),
+            format!("--milestone-strategy={}", self.milestone_strategy.as_str()),
+            format!("--agent={}", self.agent),
+            format!("--working-copy={}", self.working_copy.as_str()),
+            format!("--mode={}", self.mode),
+            format!("--timeout={}", self.timeout),
+            format!("--workspace={}", repo_root.display()),
+        ];
+        if let Some(milestones) = &self.milestones {
+            args.push(format!("--milestones={milestones}"));
+        }
+        if let Some(guidance) = &self.guidance {
+            args.push(format!("--guidance={guidance}"));
+        }
+        if let Some(model) = &self.model {
+            args.push(format!("--model={model}"));
+        }
+        if let Some(max_retries) = self.max_retries {
+            args.push(format!("--max-retries={max_retries}"));
+        }
+        if let Some(remote) = &self.remote_server {
+            args.push(format!("--remote-server={remote}"));
+        }
+        if self.pin_agent {
+            args.push("--pin-agent".to_string());
+        }
+        if self.dry_run {
+            args.push("--dry-run".to_string());
+        }
+        if self.no_sandbox {
+            args.push("--no-sandbox".to_string());
+        }
+        if self.non_interactive {
+            args.push("--non-interactive".to_string());
+        }
+        if self.allow_unverified_program {
+            args.push("--allow-unverified-program".to_string());
+        }
+        // The EXPLICIT consent boundary, not the engine-resolved default. An
+        // agentic campaign exports whatever arrives here as `AH_AUTO_ANSWER` for
+        // every inner `ah implement` it spawns, so forwarding the resolved `all`
+        // when the operator set nothing would clobber each inner command's own
+        // config-file `[manager] auto-answer` — the same reasoning
+        // `AgenticSupervisorLaunch::auto_answer` records.
+        if let Some(categories) = &self.auto_answer {
+            let joined = categories.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(",");
+            if !joined.is_empty() {
+                args.push(format!("--auto-answer={joined}"));
+            }
+        }
+        args
+    }
+
+    /// The native `packages/loop-driver` campaign, kept for the two combinations
+    /// [`Self::stays_on_the_native_driver`] names.
+    fn run_native_loop_driver(
+        self,
+        path: &Path,
+        repo_root: &Path,
+        all_milestones: &[Milestone],
+    ) -> anyhow::Result<()> {
         // 2. Determine which milestones to run (validates the selector)
-        let selected = select_milestones(&all_milestones, self.milestones.as_deref())?;
+        let selected = select_milestones(all_milestones, self.milestones.as_deref())?;
 
         if selected.is_empty() {
             println!("No pending milestones to implement.");
@@ -321,7 +485,7 @@ impl ImplementArgs {
         if self.dry_run {
             return print_dry_run(
                 &selected,
-                &path,
+                path,
                 &self.agent,
                 self.model.as_deref(),
                 self.working_copy,
@@ -355,7 +519,7 @@ impl ImplementArgs {
 
         let result = match self.mode.as_str() {
             "opaque" => self.invoke_loop_driver(
-                &path,
+                path,
                 self.milestones.as_deref(),
                 &api_url,
                 first_milestone_id,
@@ -369,7 +533,7 @@ impl ImplementArgs {
                 );
                 self.invoke_loop_driver_from(
                     &workspace_dir,
-                    &path,
+                    path,
                     self.milestones.as_deref(),
                     &api_url,
                     first_milestone_id,
@@ -390,89 +554,14 @@ impl ImplementArgs {
         result
     }
 
-    /// `--loop=agentic`: launch the configured `--agent` with the agentic driver
-    /// prompt, pointed at the milestone file. The spawned agent drives the whole
-    /// campaign via `ah` commands (see
-    /// `ah-lib/workflows/subagent-milestone-execution.md`).
-    ///
-    /// Execution is in-place, no-sandbox — the supervising agent operates on the
-    /// real working copy, exactly as the driver prompt states.
-    fn run_agentic(&self, milestones_path: &Path, repo_root: &Path) -> anyhow::Result<()> {
-        let workspace = repo_root.canonicalize().unwrap_or_else(|_| repo_root.to_path_buf());
-        let milestone_abs =
-            milestones_path.canonicalize().unwrap_or_else(|_| milestones_path.to_path_buf());
-
-        let prompt = render_agentic_driver_prompt(
-            repo_root,
-            &milestone_abs,
-            &workspace,
-            &self.agent,
-            self.pin_agent,
-        )?;
-
-        if self.dry_run {
-            println!("=== Dry Run: agentic outer loop ===\n");
-            println!("Outer loop mode: agentic");
-            println!("Milestone strategy: {}", self.milestone_strategy.as_str());
-            println!("Milestones file: {}", milestone_abs.display());
-            println!("Workspace: {}", workspace.display());
-            println!("Supervising agent: {}", self.agent);
-            if let Some(m) = self.model.as_deref() {
-                println!("Model: {m}");
-            }
-            println!(
-                "Execution: in-place, no-sandbox (working-copy={}, no_sandbox={})",
-                self.working_copy.as_str(),
-                self.no_sandbox
-            );
-            println!("\n--- BEGIN AGENTIC DRIVER PROMPT ---\n");
-            println!("{prompt}");
-            println!("\n--- END AGENTIC DRIVER PROMPT ---");
-            println!("\n=== End of dry run (no agent was launched) ===");
-            return Ok(());
-        }
-
-        // Ensure a dedicated campaign REST server exists and export its URL to
-        // the supervisor as `AH_REMOTE_SERVER`. Without this, the supervisor's
-        // monitoring commands (`ah session list/show/logs/prompt/stop`,
-        // `ah task`) — and every inner `ah implement` it spawns — fall back to
-        // the ambient local daemon (default port 3001), which may be a foreign
-        // or stale daemon that knows nothing about this campaign's sessions (and
-        // whose sessions surface the `/tmp/workspace` placeholder). Pointing the
-        // whole `ah` surface at one shared campaign server makes the supervisor
-        // able to observe the implementers it launches, all with the correct
-        // in-place `workspace_path`. `ensure_server` honors `--remote-server`
-        // first, so an operator-supplied server is respected; otherwise we
-        // auto-start one and own its lifetime for the campaign's duration.
-        let (campaign_api_url, campaign_server) = self.ensure_server()?;
-
-        // Delegate the prompt-file write, server env wiring, PATH prepend, and
-        // relaunch-watchdog loop to the shared supervisor launcher, which is also
-        // reused by `ah spec refine --loop agentic`.
-        let result = launch_agentic_supervisor(&AgenticSupervisorLaunch {
-            agent: &self.agent,
-            model: self.model.as_deref(),
-            working_copy: self.working_copy,
-            pin_agent: self.pin_agent,
-            workspace: &workspace,
-            campaign_label: &format!("milestones={}", milestone_abs.display()),
-            campaign_api_url: &campaign_api_url,
-            prompt: &prompt,
-            // The milestone campaign has no external ledger-based completion
-            // probe here, so a single supervisor run is authoritative.
-            is_campaign_complete: None,
-            max_relaunches: 0,
-            auto_answer: self.auto_answer.as_deref(),
-        });
-
-        // Tear down the campaign server we own (if any) regardless of outcome.
-        if let Some(mut child) = campaign_server {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-
-        result
-    }
+    // `--loop=agentic` is now rendered and launched by
+    // `ah-lib/loops/agentic/implement.ts`, which hands the launch back through
+    // `@launch-supervisor`. What used to live here — the campaign REST server,
+    // the prompt file, the PATH/agent-pin wiring and the relaunch watchdog —
+    // still runs, natively and unchanged: `crates/ah-cli/src/exec_cmd.rs`
+    // resolves the directive onto `ensure_campaign_server` and
+    // `launch_agentic_supervisor`, the same two functions the native campaign
+    // called and the same two `ah spec refine --loop agentic` shares.
 
     /// Invoke the loop driver from its installed / repo-relative location (opaque mode).
     fn invoke_loop_driver(
@@ -1341,6 +1430,13 @@ fn print_dry_run(
 /// `${milestone_file_path}` and `${workspace}`. Rendering the shared workflow
 /// file (rather than hardcoding the prompt here) keeps the driver prompt
 /// canonical and editable, per M1's deliverables.
+///
+/// Retained as the REFERENCE rendering after `--loop agentic` moved to
+/// `ah-lib/loops/agentic/implement.ts`: it is the definition of what the routed
+/// loop has to produce, and `agentic_loop_flags_and_dispatch` asserts against it.
+/// Nothing in the CLI calls it, which is why the allow is here rather than
+/// somewhere the compiler could not see the difference.
+#[allow(dead_code)]
 fn render_agentic_driver_prompt(
     repo_root: &Path,
     milestone_file_path: &Path,
@@ -2922,6 +3018,7 @@ mod tests {
             max_retries: None,
             timeout: 7_200_000,
             auto_answer: None,
+            allow_unverified_program: false,
         };
 
         let (url, child) = args.ensure_server().unwrap();
@@ -3597,6 +3694,7 @@ mod tests {
             max_retries: None,
             timeout: 7_200_000,
             auto_answer: None,
+            allow_unverified_program: false,
         }
     }
 
@@ -3789,5 +3887,267 @@ mod tests {
         assert_eq!(url, "http://explicit.example:8080");
         assert!(child.is_none());
         std::env::remove_var(CAMPAIGN_SERVER_ENV);
+    }
+
+    // -----------------------------------------------------------------------
+    // Routing to the workflow engine (M10)
+    // -----------------------------------------------------------------------
+
+    /// The milestone plan the routing tests reason about: two ordinary
+    /// milestones and one annotated `:complexity: large`, which is what makes
+    /// Axis B's `auto` resolve to the curated-backlog inner strategy.
+    const ROUTING_ORG: &str = r#"#+TITLE: Routing
+
+* Milestones
+
+** M0: Small
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] a
+
+** M1: Large
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] b
+
+** M2: Also small
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] c
+"#;
+
+    /// Every Axis-A loop mode routes through `ah exec implement`.
+    ///
+    /// This is the property M10 exists for: before it, `implement.rs` had no
+    /// hand-off to the engine at all, so the loop body — the part an operator
+    /// most wants to change — was the part they could not.
+    #[test]
+    fn every_loop_mode_routes_to_the_workflow_engine() {
+        let milestones = parse_milestones(ROUTING_ORG);
+        for mode in [
+            LoopMode::Rigid,
+            LoopMode::Smart,
+            LoopMode::Agentic,
+            LoopMode::Program,
+        ] {
+            let mut args = args_with_positionals(Some("M0"), None, DEFAULT_MILESTONE_FILE);
+            args.loop_mode = mode;
+            assert!(
+                !args.stays_on_the_native_driver(&milestones),
+                "--loop {} must run on the workflow engine",
+                mode.as_str()
+            );
+            assert!(
+                args.engine_args(Path::new("/repo/plan.milestones.org"), Path::new("/repo"))
+                    .contains(&format!("--loop={}", mode.as_str())),
+                "the mode has to travel with the run: the loop banners it, and the \
+                 Manager is told what it is supervising"
+            );
+        }
+    }
+
+    /// The two argument combinations that keep the native `packages/loop-driver`
+    /// path, and the reason each one does.
+    ///
+    /// Both are about behaviour with no ah-lib equivalent, not about the loop
+    /// mode: routing either would silently run a DIFFERENT campaign under the
+    /// same flags.
+    #[test]
+    fn the_native_driver_keeps_only_the_backlog_strategy_and_transparent_mode() {
+        let milestones = parse_milestones(ROUTING_ORG);
+
+        // Axis B `backlog`, stated explicitly.
+        let mut backlog = args_with_positionals(Some("M0"), None, DEFAULT_MILESTONE_FILE);
+        backlog.milestone_strategy = MilestoneStrategy::Backlog;
+        assert!(backlog.stays_on_the_native_driver(&milestones));
+
+        // Axis B `auto` resolving to backlog off the FIRST selected milestone's
+        // `:complexity:` — the same resolution `build_loop_driver_args` makes.
+        let mut auto_large = args_with_positionals(Some("M1"), None, DEFAULT_MILESTONE_FILE);
+        auto_large.milestone_strategy = MilestoneStrategy::Auto;
+        assert!(
+            auto_large.stays_on_the_native_driver(&milestones),
+            "a `:complexity: large` milestone resolves auto to backlog"
+        );
+
+        // ... and only the FIRST selected one decides it.
+        let mut auto_range = args_with_positionals(Some("M0-M2"), None, DEFAULT_MILESTONE_FILE);
+        auto_range.milestone_strategy = MilestoneStrategy::Auto;
+        assert!(
+            !auto_range.stays_on_the_native_driver(&milestones),
+            "M0 leads the range, so auto resolves to single and the run routes"
+        );
+
+        // `--mode transparent` copies the loop driver's SOURCE for editing;
+        // there is nothing for the engine to copy.
+        let mut transparent = args_with_positionals(Some("M0"), None, DEFAULT_MILESTONE_FILE);
+        transparent.mode = "transparent".to_string();
+        assert!(transparent.stays_on_the_native_driver(&milestones));
+
+        // Neither carve-out reaches `--loop agentic`: that campaign launches a
+        // supervising agent and never used the loop driver at all.
+        let mut agentic_backlog = args_with_positionals(Some("M0"), None, DEFAULT_MILESTONE_FILE);
+        agentic_backlog.loop_mode = LoopMode::Agentic;
+        agentic_backlog.milestone_strategy = MilestoneStrategy::Backlog;
+        assert!(!agentic_backlog.stays_on_the_native_driver(&milestones));
+
+        let mut agentic_transparent =
+            args_with_positionals(Some("M0"), None, DEFAULT_MILESTONE_FILE);
+        agentic_transparent.loop_mode = LoopMode::Agentic;
+        agentic_transparent.mode = "transparent".to_string();
+        assert!(!agentic_transparent.stays_on_the_native_driver(&milestones));
+    }
+
+    /// An unresolvable selector must not change WHICH driver runs.
+    ///
+    /// Selection is ah-lib's, and it reports a typo with its own message. If the
+    /// `auto` probe here propagated the error instead of resolving to `single`,
+    /// the same typo would produce two different diagnostics depending on
+    /// whether some milestone in the plan happened to be annotated `large`.
+    #[test]
+    fn an_unknown_selector_does_not_decide_the_driver() {
+        let milestones = parse_milestones(ROUTING_ORG);
+        let mut args = args_with_positionals(Some("M99"), None, DEFAULT_MILESTONE_FILE);
+        args.milestone_strategy = MilestoneStrategy::Auto;
+        assert!(!args.stays_on_the_native_driver(&milestones));
+    }
+
+    /// Every flag the engine hand-off forwards is one the router declares.
+    ///
+    /// Commander rejects an unknown option outright, so a flag added here and
+    /// not to `ah-lib/workflows/implement.ts` is a hard run-time failure;
+    /// `crates/ah-cli/tests/workflow_engine.rs` pins the other half of that
+    /// agreement by running the router over this exact set.
+    #[test]
+    fn the_engine_hand_off_forwards_the_operator_knobs() {
+        let mut args = args_with_positionals(Some("M1-M2"), Some("focus on the gate"), "p.org");
+        args.loop_mode = LoopMode::Smart;
+        args.milestone_strategy = MilestoneStrategy::Single;
+        args.agent = "codex".to_string();
+        args.model = Some("o5".to_string());
+        args.working_copy = ah_fs_snapshots::WorkingCopyMode::Worktree;
+        args.pin_agent = true;
+        args.no_sandbox = true;
+        args.non_interactive = true;
+        args.max_retries = Some(3);
+        args.remote_server = Some("http://campaign.invalid:7777".to_string());
+
+        let forwarded = args.engine_args(Path::new("/repo/p.org"), Path::new("/repo"));
+        for expected in [
+            "--file=/repo/p.org",
+            "--loop=smart",
+            "--milestone-strategy=single",
+            "--agent=codex",
+            "--model=o5",
+            "--working-copy=worktree",
+            "--milestones=M1-M2",
+            "--guidance=focus on the gate",
+            "--max-retries=3",
+            "--remote-server=http://campaign.invalid:7777",
+            "--pin-agent",
+            "--no-sandbox",
+            "--non-interactive",
+            "--timeout=7200000",
+            "--workspace=/repo",
+        ] {
+            assert!(
+                forwarded.iter().any(|a| a == expected),
+                "the hand-off dropped {expected}: {forwarded:?}"
+            );
+        }
+    }
+
+    /// The consent boundary travels EXPLICITLY or not at all.
+    ///
+    /// An agentic campaign exports whatever arrives as `AH_AUTO_ANSWER` for every
+    /// inner `ah implement` it spawns. Forwarding the engine-resolved default
+    /// (`all`, for `ah implement`) when the operator set nothing would clobber
+    /// each inner command's own config-file `[manager] auto-answer` — the
+    /// asymmetry `AgenticSupervisorLaunch::auto_answer` records, kept here.
+    #[test]
+    fn an_unstated_consent_boundary_is_not_invented_for_the_engine() {
+        use ah_domain_types::AutoAnswerCategory;
+
+        let unset = args_with_positionals(None, None, "p.org");
+        assert!(
+            !unset
+                .engine_args(Path::new("/repo/p.org"), Path::new("/repo"))
+                .iter()
+                .any(|a| a.starts_with("--auto-answer")),
+            "an unset boundary must not become the resolved default on the wire"
+        );
+        // ... even though the resolved default IS `all` for this command.
+        assert!(!unset.resolved_auto_answer().is_empty());
+
+        let mut stated = args_with_positionals(None, None, "p.org");
+        stated.auto_answer = Some(vec![
+            AutoAnswerCategory::Questions,
+            AutoAnswerCategory::ProductDecisions,
+        ]);
+        assert!(
+            stated
+                .engine_args(Path::new("/repo/p.org"), Path::new("/repo"))
+                .contains(&"--auto-answer=questions,product-decisions".to_string()),
+            "an explicit boundary must travel verbatim"
+        );
+    }
+
+    /// Accepting an unvouched-for loop program travels, and only when stated.
+    ///
+    /// `--loop program` runs `.ah/task-loop.mjs` with this run's task-scoped SDK
+    /// credential, and that path holds whatever the workspace holds — a program
+    /// committed to the repository, or left by another campaign. The loop refuses
+    /// an artifact it cannot show it authored for this campaign, so the operator's
+    /// acceptance has to reach it; and an operator who said nothing must not have
+    /// acceptance invented for them.
+    #[test]
+    fn accepting_an_unverified_loop_program_travels_only_when_stated() {
+        let mut silent = args_with_positionals(None, None, "p.org");
+        silent.loop_mode = LoopMode::Program;
+        assert!(
+            !silent
+                .engine_args(Path::new("/repo/p.org"), Path::new("/repo"))
+                .iter()
+                .any(|a| a == "--allow-unverified-program"),
+            "an unstated acceptance must not be invented on the wire"
+        );
+
+        let mut stated = args_with_positionals(None, None, "p.org");
+        stated.loop_mode = LoopMode::Program;
+        stated.allow_unverified_program = true;
+        assert!(
+            stated
+                .engine_args(Path::new("/repo/p.org"), Path::new("/repo"))
+                .contains(&"--allow-unverified-program".to_string())
+        );
+    }
+
+    /// `--dry-run` must never reach the daemon.
+    ///
+    /// It renders prompts and exits, so a daemon it never calls is a two-minute
+    /// timeout bolted onto a sub-second preview — the regression
+    /// `ExecArgs::without_daemon` exists to prevent. Asserted on the constructed
+    /// invocation rather than by timing it.
+    #[test]
+    fn a_dry_run_is_handed_to_the_engine_without_a_daemon() {
+        let mut args = args_with_positionals(None, None, "p.org");
+        args.dry_run = true;
+        let forwarded = args.engine_args(Path::new("/repo/p.org"), Path::new("/repo"));
+        assert!(forwarded.contains(&"--dry-run".to_string()));
+        assert!(crate::exec_cmd::ExecArgs::without_daemon("implement", forwarded).no_daemon);
+        assert!(
+            !crate::exec_cmd::ExecArgs::for_workflow("implement", Vec::new()).no_daemon,
+            "a real run still needs the daemon: every phase is an SDK call"
+        );
     }
 }

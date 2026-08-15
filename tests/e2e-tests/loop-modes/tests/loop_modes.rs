@@ -408,5 +408,255 @@ fn drive_spec_refine_agentic(agent: &str) {
     drive_spec_refine(agent, "agentic");
 }
 
+// ---------------------------------------------------------------------------
+// ah implement — the milestone status transition
+// ---------------------------------------------------------------------------
+
+/// A plan whose single milestone is already satisfied, so the closure gate would
+/// accept it. What the run is watched for is the transition INTO the work.
+const IMPLEMENT_PLAN: &str = r#"#+TITLE: Probe
+
+* Document
+  :PROPERTIES:
+  :next_steps: Begin M0
+  :last_updated: 2026-08-15
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Observe the milestone status transition
+  :related_specs:
+  :END:
+
+  Context.
+
+* Milestones
+
+** M0: Bootstrap
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [x] Nothing to do
+
+*** Verification
+    - test_name: test_nothing
+      description: nothing to run
+      status: passed
+"#;
+
+/// `ah implement` routes through the workflow engine, opens a workflow task, and
+/// moves the milestone from `planned` to `in_progress` before the first
+/// implementer turn — on a real run, through the real binary.
+///
+/// It also PINS the reason the four implement modes have no scripted-agent
+/// scenario: every phase of every mode is a spawned agent SESSION, and this
+/// harness scripts the agent-CLI seam only, so the prompt trace comes back
+/// empty. That emptiness is asserted rather than assumed, so if the session seam
+/// ever starts arriving here, this test says so instead of quietly agreeing.
+///
+/// Not expanded over the agent matrix, deliberately: no prompt reaches an agent,
+/// so five copies would assert the same thing five times. When M11 scripts the
+/// session seam, the per-mode scenarios join the generated matrix and this test
+/// is what tells them apart.
+#[test]
+fn implement_routes_through_the_engine_and_opens_the_milestone() {
+    require_ah!();
+    let t = setup("claude", "implement-milestone-status.yaml");
+
+    std::fs::write(t.workspace().join("plan.milestones.org"), IMPLEMENT_PLAN)
+        .expect("write the plan");
+
+    // Run to completion rather than stopping at a marker: the run has to END for
+    // its workflow task to be closed, and stopping it with a tree kill would take
+    // the private daemon with it — leaving nothing to ask about the task.
+    let (stdout, stderr, ok) = t.run_ah(&[
+        "implement",
+        "--file",
+        "plan.milestones.org",
+        "--loop",
+        "rigid",
+        "--agent",
+        "claude",
+    ]);
+
+    assert!(
+        stdout.replace('\\', "/").contains("loops/rigid/implement.js"),
+        "`ah implement` must run on the workflow engine; stdout was:\n{stdout}"
+    );
+    // The phases are agent SESSIONS, and this harness does not script that seam,
+    // so they fail — and the run must SAY it failed. A loop that reported success
+    // over sessions that never ran would make the plan lie.
+    assert!(
+        !ok,
+        "a run whose sessions all failed must not report success:\n{stdout}\n{stderr}"
+    );
+
+    let plan = t.read("plan.milestones.org");
+    assert!(
+        plan.contains(":status: in_progress"),
+        "the loop must open the milestone before working on it; plan was:\n{plan}"
+    );
+
+    // A workflow run IS a unit of work, so it gets a task — the thing every ask
+    // and sub-session it makes is booked against.
+    let tasks = t.workflow_tasks();
+    assert_eq!(
+        tasks.len(),
+        1,
+        "the run should have opened exactly one workflow task: {tasks:#?}"
+    );
+    assert!(
+        tasks[0].prompt.starts_with("ah exec implement"),
+        "unexpected workflow task: {:#?}",
+        tasks[0]
+    );
+    // Opening a task obliges the opener to end it, on EVERY path out — including
+    // this one, where the run failed. Asserted through the CREDENTIAL rather than
+    // through the listed status: `ensure_task_not_terminal` reads the task's own
+    // stored status, which is what revokes the token, while the list response
+    // reconciles a status from the task's sessions and so reports what those
+    // sessions are doing rather than what the run recorded.
+    assert!(
+        !t.sdk_token_is_honoured(&tasks[0].id),
+        "the finished run's task still honours SDK tokens; its credential outlives it \
+         (listed status was {:?})",
+        tasks[0].status
+    );
+
+    assert!(
+        t.prompt_trace().is_empty(),
+        "an implement phase reached the agent-CLI seam; the scenario for it is no \
+         longer hypothetical and belongs in the generated matrix:\n{}",
+        t.prompt_trace()
+    );
+}
+
+/// A stand-in for what the Manager authors: it only reports the environment it
+/// was handed, which is the part of the contract the engine owes it.
+const AUTHORED_PROGRAM: &str = r#"console.log('AUTHORED PROGRAM RUNNING');
+console.log('ah bin:', process.env.AH_BIN ? 'present' : 'MISSING');
+console.log('sdk token:', process.env.AH_SDK_TOKEN ? 'present' : 'MISSING');
+console.log('task id:', process.env.AH_TASK_ID ? 'present' : 'MISSING');
+console.log('args:', process.argv.slice(2).join(' '));
+"#;
+
+/// A program of unknown provenance is REFUSED rather than run.
+///
+/// `.ah/task-loop.mjs` is an ordinary path in the workspace: a program committed
+/// to the repository, or left behind by a different campaign, sits exactly
+/// there — and `--loop program` runs whatever it finds with this run's live
+/// task-scoped SDK credential. So an artifact the loop cannot show it authored
+/// for THIS campaign does not run until the operator says so.
+///
+/// This is the same pre-authored entry point the environment test uses; the
+/// difference is only whether the operator accepted it, which is the whole
+/// property.
+#[test]
+fn program_mode_refuses_an_artifact_it_did_not_author() {
+    require_ah!();
+    let t = setup("claude", "implement-milestone-status.yaml");
+
+    std::fs::write(t.workspace().join("plan.milestones.org"), IMPLEMENT_PLAN)
+        .expect("write the plan");
+    std::fs::create_dir_all(t.workspace().join(".ah")).expect("create .ah");
+    std::fs::write(t.workspace().join(".ah/task-loop.mjs"), AUTHORED_PROGRAM)
+        .expect("plant a foreign loop program");
+
+    let (stdout, stderr, ok) = t.run_ah(&[
+        "implement",
+        "--file",
+        "plan.milestones.org",
+        "--loop",
+        "program",
+    ]);
+
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        !ok,
+        "a program with no provenance must not run:\n{combined}"
+    );
+    assert!(
+        combined.contains("no provenance record"),
+        "the refusal must say WHY the artifact was not trusted:\n{combined}"
+    );
+    // Refused means refused: the program did not run, so it printed nothing.
+    assert!(
+        !stdout.contains("AUTHORED PROGRAM RUNNING"),
+        "the refused program ran anyway:\n{combined}"
+    );
+}
+
+/// `--loop program` runs the authored loop as a first-class loop script.
+///
+/// The mode's whole shape is "the Manager authors a deterministic program, and
+/// that program then runs". The authoring turn is an agent SESSION this harness
+/// cannot script, so the artifact is pre-authored here and accepted explicitly
+/// with `--allow-unverified-program` — which is the supported way to run a
+/// hand-written program, and the only way to run one this campaign did not
+/// author (see `program_mode_refuses_an_artifact_it_did_not_author`).
+///
+/// What is asserted is the half that has no other coverage: the engine runs the
+/// authored program with the campaign environment already exported. Without
+/// `AH_SDK_TOKEN` / `AH_TASK_ID` an authored program cannot reach the SDK at all,
+/// and without `AH_BIN` it would shell out to whatever `ah` is on PATH — an older
+/// installed one, in the case this variable exists for.
+#[test]
+fn program_mode_runs_the_authored_loop_with_the_campaign_environment() {
+    require_ah!();
+    let t = setup("claude", "implement-milestone-status.yaml");
+
+    std::fs::write(t.workspace().join("plan.milestones.org"), IMPLEMENT_PLAN)
+        .expect("write the plan");
+    std::fs::create_dir_all(t.workspace().join(".ah")).expect("create .ah");
+    std::fs::write(t.workspace().join(".ah/task-loop.mjs"), AUTHORED_PROGRAM)
+        .expect("pre-author the loop program");
+
+    let (stdout, stderr, ok) = t.run_ah(&[
+        "implement",
+        "--file",
+        "plan.milestones.org",
+        "--loop",
+        "program",
+        "--allow-unverified-program",
+    ]);
+
+    assert!(ok, "the authored program run failed:\n{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("running an UNVERIFIED loop program")
+            || stderr.contains("running an UNVERIFIED loop program"),
+        "accepting an unverified program must be stated, not silent:\n{stdout}\n{stderr}"
+    );
+    // Whatever runs is printed first, and printed INDENTED — the engine reads a
+    // loop's stdout for `@`-prefixed directives, so an unindented echo would let
+    // a program's source issue directives before the program ran.
+    assert!(
+        stdout.contains("---- BEGIN LOOP PROGRAM ----"),
+        "the program that ran must be in the run's own log:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("AUTHORED PROGRAM RUNNING"),
+        "the engine must actually run the authored program:\n{stdout}"
+    );
+    for expected in ["ah bin: present", "sdk token: present", "task id: present"] {
+        assert!(
+            stdout.contains(expected),
+            "the authored program was handed an incomplete environment ({expected}):\n{stdout}"
+        );
+    }
+    // The selection the loop resolved travels to the program, so it works on the
+    // milestones the operator asked for rather than re-deciding for itself.
+    assert!(
+        stdout.contains("--milestones=M0"),
+        "the resolved selection must reach the authored program:\n{stdout}"
+    );
+
+    // Still no prompt at the agent-CLI seam: the authoring turn was skipped, and
+    // nothing else in this mode reaches an agent binary.
+    assert!(t.prompt_trace().is_empty(), "{}", t.prompt_trace());
+}
+
 // The generated loop-mode × agent matrix.
 include!(concat!(env!("OUT_DIR"), "/loop_mode_matrix.rs"));

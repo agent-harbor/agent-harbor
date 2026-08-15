@@ -43,6 +43,15 @@ implementWorkflow.addOption('--remote-server <url>', 'Remote REST API server URL
 implementWorkflow.addOption('--max-retries <n>', 'Max implement/review iterations per milestone');
 implementWorkflow.addOption('--timeout <ms>', 'Per-session timeout in milliseconds');
 implementWorkflow.addOption('--auto-answer <set>', 'Manager consent boundary');
+implementWorkflow.addOption('--workspace <dir>', 'Working copy the campaign runs in');
+implementWorkflow.addOption(
+  '--max-relaunches <n>',
+  'Relaunches an agentic supervisor gets after an unclean exit',
+);
+implementWorkflow.addOption(
+  '--allow-unverified-program',
+  'Run a `--loop program` artifact this campaign did not author',
+);
 
 // Main Execution
 const args = implementWorkflow.parse(process.argv);
@@ -68,26 +77,34 @@ if (args.remoteServer) forwarded.push(`--remote-server=${args.remoteServer}`);
 if (args.maxRetries) forwarded.push(`--max-retries=${args.maxRetries}`);
 if (args.timeout) forwarded.push(`--timeout=${args.timeout}`);
 if (args.autoAnswer) forwarded.push(`--auto-answer=${args.autoAnswer}`);
+if (args.reviewers) forwarded.push(`--reviewers=${args.reviewers}`);
+if (args.workDir) forwarded.push(`--work-dir=${args.workDir}`);
+if (args.workspace) forwarded.push(`--workspace=${args.workspace}`);
+if (args.maxRelaunches) forwarded.push(`--max-relaunches=${args.maxRelaunches}`);
+if (args.allowUnverifiedProgram) forwarded.push('--allow-unverified-program');
+// The loop mode is part of a loop's own context — the banner it prints, and what
+// the Manager is told it is supervising — so it travels rather than being
+// inferred from which script happened to be started.
+forwarded.push(`--loop=${loopMode}`);
 
-// Switch on loop mode and emit the corresponding @run-script directive
-if (loopMode === 'rigid') {
-  implementWorkflow.emitRunScript('ah-lib/dist/loops/rigid/implement.js', forwarded);
-} else if (loopMode === 'agentic') {
-  implementWorkflow.emitRunScript('ah-lib/dist/loops/agentic/implement.js', forwarded);
-} else if (loopMode === 'smart') {
-  // M4: the SMART outer loop is driven by the TypeScript loop driver
-  // (`packages/loop-driver`, `--strategy SMART`), which `ah implement` invokes
-  // natively. There is no workflow-engine script for it yet.
-  console.error(
-    'The smart outer loop is not available through the workflow engine yet; ' +
-      'run `ah implement --loop=smart` instead.',
-  );
-  process.exit(1);
-} else if (loopMode === 'program') {
-  console.log(
-    'Please author a custom deterministic loop script to .ah/task-loop.ts, then we will execute it.',
-  );
-} else {
+// Switch on loop mode and emit the corresponding @run-script directive.
+//
+// Axis A of `specs/Public/Adaptive-Execution-Loops.milestones.org` (line 18-22).
+// All four modes are implemented here: `rigid` and `smart` share one fixed body
+// and differ in what the Manager injects between iterations, `agentic` renders
+// the driver playbook and hands the launch back through `@launch-supervisor`,
+// and `program` has the Manager author a deterministic loop that the engine then
+// runs as a script in its own right.
+const LOOP_SCRIPTS: Record<string, string> = {
+  rigid: 'ah-lib/dist/loops/rigid/implement.js',
+  smart: 'ah-lib/dist/loops/smart/implement.js',
+  agentic: 'ah-lib/dist/loops/agentic/implement.js',
+  program: 'ah-lib/dist/loops/program/implement.js',
+};
+
+const script = LOOP_SCRIPTS[loopMode];
+if (!script) {
   console.error(`Unknown loop mode: ${loopMode} (expected rigid|smart|agentic|program)`);
   process.exit(1);
 }
+implementWorkflow.emitRunScript(script, forwarded);

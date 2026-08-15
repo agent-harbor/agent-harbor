@@ -3628,6 +3628,24 @@ DESCRIPTION
   then proceeds through that normalized list as if it had come from a single
   inline file.
 
+  Every `--loop` mode runs on the Generalized Workflow Engine: `ah implement`
+  normalizes its flags and hands the campaign to `ah exec implement`, whose
+  router picks the loop script for the mode (`ah-lib/loops/{rigid,smart,
+  agentic,program}/implement.ts`). The loop body — which phases run, in what
+  order, from which prompt template — is therefore an ah-lib asset an operator
+  can override with `--ah-lib` / `--ah-lib-overlay` rather than a compiled-in
+  pipeline. Milestone selection (`M3`, `M3-M5`, bare) is resolved there too, by
+  the workflow SDK, so the selector has exactly one implementation.
+
+  Two argument combinations keep the older native `packages/loop-driver` path,
+  because each names behaviour the engine has no equivalent for:
+  `--milestone-strategy backlog` (Axis B's curated-backlog sub-agent loop,
+  including `auto` resolving to it from a `:complexity: large` milestone), and
+  `--mode transparent`, whose contract is to copy that driver's source into a
+  per-task workspace so it can be edited for the run. `--loop agentic` is never
+  affected by either: it launches a supervising agent and never used the loop
+  driver.
+
 ARGUMENTS
   FILE                  Optional milestone file (or wiki root / split dir) as
                         the FIRST positional. Recognized when the token is a
@@ -3688,6 +3706,20 @@ OPTIONS
   --auto-answer <CATEGORIES>  Categories AH may answer automatically (see `ah task`
                         and Configuration.md). Engine-derived default: `all` under
                         the default agent-harbor engine.
+  --allow-unverified-program  Run a `--loop program` artifact this campaign did
+                        not author. `--loop program` persists the Manager-authored
+                        loop to `.ah/task-loop.mjs` and reuses it on a later run,
+                        which is what makes an operator's edits to it survive. But
+                        that is an ordinary path in the workspace: a program
+                        committed to the repository, or left by another campaign,
+                        sits there too, and running it hands it this run's
+                        task-scoped SDK credential. So an artifact is reused
+                        silently only when the loop authored it for THIS plan and
+                        milestone selection, and is refused otherwise until this
+                        flag accepts it. A hand-edited program is NOT refused —
+                        only reported. Whatever runs is printed first; `--dry-run`
+                        prints the artifact already present and says whether a real
+                        run would reuse or refuse it.
 
 OUTPUT FILES
   Code changes per milestone

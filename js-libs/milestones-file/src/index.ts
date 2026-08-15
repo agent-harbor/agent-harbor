@@ -53,6 +53,7 @@ export type {
 export { StatusFileParseError } from './types.js';
 
 // Re-export parser functions
+export type { ParseStatusFileOptions } from './parser.js';
 export {
   parseStatusFile,
   parseStatusFileFromPath,
