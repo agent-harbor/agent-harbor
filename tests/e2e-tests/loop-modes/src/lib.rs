@@ -34,6 +34,65 @@ pub const SUPPORTED_AGENTS: &[&str] = &["claude", "codex", "copilot", "gemini", 
 /// instead of reaching a model.
 const MOCK_LLM_ENDPOINT: &str = "http://127.0.0.1:1/v1";
 
+/// Extract the prompt from the argv of whichever agent the shim is standing in
+/// for.
+///
+/// There are two callers with different argv contracts, and BOTH reach this
+/// binary:
+///
+/// - a one-shot `ah ask` dispatch (`parallel_query::agent_cli_invocation`) —
+///   `claude --print <p>` · `codex exec <p>` · `copilot --prompt <p> …` ·
+///   `gemini --prompt <p>` · `amp --prompt <p>`;
+/// - a spawned SESSION (`crates/ah-agents/src/<agent>.rs`) — `claude --print`
+///   with the prompt on stdin · `codex exec … -` on stdin · `copilot --prompt
+///   <p> …` · `gemini` on stdin · `amp --execute <p> … --dangerously-allow-all`.
+///
+/// The stdin forms are handled by the caller (stdin wins when it is not empty);
+/// this covers the argv forms.
+///
+/// A flag's value is taken only when it does not itself look like a flag. That
+/// is not defensiveness: `amp --execute <p> --dangerously-allow-all` puts a flag
+/// AFTER the prompt, and `claude --print` puts nothing after it at all, so a
+/// blind "next argument" (or "last argument") answered `--dangerously-allow-all`
+/// to the scenario and the run failed with an unmatched prompt rather than a
+/// legible message.
+pub fn prompt_from_agent_argv(args: &[String]) -> Option<String> {
+    let is_flag = |arg: &String| arg.starts_with('-');
+    for (i, arg) in args.iter().enumerate() {
+        // Gemini's interactive form carries the prompt inside the flag.
+        if let Some(inline) = arg.strip_prefix("--prompt-interactive=") {
+            return Some(inline.to_string());
+        }
+        if matches!(
+            arg.as_str(),
+            "--print" | "--prompt" | "--execute" | "-x" | "exec"
+        ) {
+            if let Some(next) = args.get(i + 1).filter(|next| !is_flag(next)) {
+                return Some(next.clone());
+            }
+        }
+    }
+    args.last().filter(|last| !is_flag(last)).cloned()
+}
+
+/// The stand-in credential paired with [`MOCK_LLM_ENDPOINT`].
+///
+/// Not a secret and not a redaction of one: an endpoint that is a local mock
+/// still has to be given a key, or the agent CLI refuses to start. This is the
+/// same placeholder `ah agent start` supplies for a custom `--llm-api`
+/// (`CUSTOM_LLM_API_PLACEHOLDER_KEY`).
+const PLACEHOLDER_LLM_API_KEY: &str = "loop-modes-e2e-placeholder";
+
+/// The environment variable `ah-agents` reads before it resolves `agent` any
+/// other way (`binary_resolver::resolve_preferred_binary`).
+///
+/// This is the production override an operator uses to pin an agent CLI, not a
+/// test hook. Every agent in [`SUPPORTED_AGENTS`] has one:
+/// `crates/ah-agents/src/{claude,codex,copilot,gemini,amp}.rs`.
+pub fn agent_binary_override_var(agent: &str) -> String {
+    format!("AH_{}_BINARY", agent.to_ascii_uppercase().replace('-', "_"))
+}
+
 /// A task an `ah exec` workflow run opened on the private daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowTask {
@@ -49,6 +108,12 @@ pub struct WorkflowTask {
 pub struct LoopModeTest {
     workspace: PathBuf,
     bin_dir: PathBuf,
+    /// The scripted agent under a neutral name, for pinning the session seam.
+    session_shim: PathBuf,
+    /// This test's own IPC endpoint directory.
+    socket_dir: PathBuf,
+    /// A per-test suffix for the IPC endpoints that are not path-based.
+    ipc_id: String,
     state_dir: PathBuf,
     ah_home: PathBuf,
     scenario_path: PathBuf,
@@ -111,6 +176,31 @@ pub fn scenarios_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scenarios")
 }
 
+/// Make `workspace` a git repository with a deterministic identity.
+fn init_git_repo(workspace: &Path) -> Result<()> {
+    let git = |args: &[&str]| -> Result<()> {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(workspace)
+            .output()
+            .with_context(|| format!("running `git {}`", args.join(" ")))?;
+        anyhow::ensure!(
+            output.status.success(),
+            "`git {}` failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+    // `--initial-branch` rather than the host's `init.defaultBranch`, so the
+    // branch a `--delivery branch` campaign forks from is the same everywhere.
+    git(&["init", "--initial-branch", "main"])?;
+    git(&["config", "user.email", "loop-modes@example.invalid"])?;
+    git(&["config", "user.name", "Loop Modes E2E"])?;
+    git(&["config", "commit.gpgsign", "false"])?;
+    Ok(())
+}
+
 /// Kill a process and every process it started.
 ///
 /// A campaign spawns a supervising agent and a REST server of its own, and both
@@ -150,10 +240,19 @@ impl LoopModeTest {
         let bin_dir = root.path().join("bin");
         let state_dir = root.path().join("state");
         let ah_home = root.path().join("ah-home");
+        let socket_dir = root.path().join("sockets");
         std::fs::create_dir_all(&workspace)?;
         std::fs::create_dir_all(&bin_dir)?;
         std::fs::create_dir_all(&state_dir)?;
         std::fs::create_dir_all(&ah_home)?;
+        std::fs::create_dir_all(&socket_dir)?;
+        // A per-test identity for the IPC endpoints AH_HOME does NOT cover.
+        // Derived from the temp root's own name, which is already unique.
+        let ipc_id = root
+            .path()
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| std::process::id().to_string());
 
         // Install the scripted agent under the name `ah` will invoke. Copying
         // the real executable (rather than writing a script) is what makes the
@@ -161,6 +260,24 @@ impl LoopModeTest {
         let exe_suffix = std::env::consts::EXE_SUFFIX;
         std::fs::copy(&shim, bin_dir.join(format!("{agent}{exe_suffix}")))
             .with_context(|| format!("install scripted {agent}"))?;
+        // A second copy under a neutral name, for the SESSION seam. Sessions do
+        // not resolve their agent off PATH (see `env`), so they are pinned by
+        // path instead — and the pin has to name a file that exists whichever
+        // agent this test installed on PATH.
+        let session_shim = bin_dir.join(format!("scripted-agent{exe_suffix}"));
+        std::fs::copy(&shim, &session_shim).context("install the session-seam scripted agent")?;
+
+        // The workspace is a git repository, because a real one is.
+        //
+        // A refinement campaign's default delivery is `commit`: every round that
+        // applies findings runs `ah spec checkpoint`, which stages and commits
+        // the documents it touched. Outside a repository that step fails with
+        // `not a git repository` and takes the round with it — so a workspace
+        // that is not a repository cannot run the mode this suite exists to
+        // cover. The identity is set locally rather than relied on from the
+        // developer's global config, and signing is off: a host configured to
+        // sign every commit would otherwise block the checkpoint on a key.
+        init_git_repo(&workspace)?;
 
         let scenario_path = scenarios_dir().join(scenario_file);
         anyhow::ensure!(
@@ -177,6 +294,9 @@ impl LoopModeTest {
         Ok(Self {
             workspace,
             bin_dir,
+            session_shim,
+            socket_dir,
+            ipc_id,
             state_dir,
             ah_home,
             scenario_path,
@@ -232,6 +352,75 @@ impl LoopModeTest {
         );
         env.insert("AH_DISABLE_KEYCHAIN_FALLBACK".to_string(), "1".to_string());
 
+        // Pin the SESSION seam's agent to the same scripted binary.
+        //
+        // A loop reaches an agent two ways. `sdk.ask()` shells out to an agent
+        // CLI by NAME (`parallel_query::agent_cli_invocation`), which is why
+        // putting the shim on PATH is enough for every review, triage and
+        // frame-challenge dispatch. `sdk.spawnSession()` does not: the daemon
+        // launches the session's agent through
+        // `ah_agents::binary_resolver::resolve_preferred_binary`, which consults
+        // the per-agent override variable FIRST and the user's own
+        // `~/.local/bin`, `~/bin`, … BEFORE PATH. So a spawned session ignored
+        // the shim entirely and ran the developer's real, credentialed agent —
+        // observed doing real work in this workspace, which is the one thing a
+        // hermetic test must never allow.
+        //
+        // These variables are the production override (`ah_core::agent_binary`),
+        // not a test hook, and they are set for EVERY supported agent rather
+        // than for the one under test: a sub-session that names no agent falls
+        // back to the daemon's default (`claude`), so pinning only the agent on
+        // PATH would still leave the default unpinned.
+        for agent in SUPPORTED_AGENTS {
+            env.insert(
+                agent_binary_override_var(agent),
+                self.session_shim.display().to_string(),
+            );
+        }
+
+        // Stand in for the deployment's LLM proxy at the SESSION seam too.
+        //
+        // Before launching a non-interactive session, `ah-agents` refuses to
+        // start an agent it has no credential for — and, absent one, COPIES the
+        // developer's real agent home into the session's isolated home
+        // (`prepare_session_claude_home`). Both halves of that are wrong here:
+        // the copy is what let a spawned session authenticate as the developer,
+        // and the refusal is what stops a hermetic run from starting at all.
+        //
+        // An explicit endpoint plus a placeholder key is the SAME shape a
+        // deployment uses (`ah agent start --llm-api …`, whose
+        // `CUSTOM_LLM_API_PLACEHOLDER_KEY` exists for exactly this case: an
+        // endpoint that is a local mock rather than a provider). It carries no
+        // secret, it is never dialled — the scripted agent answers from its
+        // scenario file — and for Claude it makes the launch self-contained, so
+        // no real home is consulted and no real credential can be reached.
+        //
+        // Anthropic's pair is the one that matters today: a sub-session that
+        // names no agent gets the daemon's default, which is Claude
+        // (`handlers::sdk::default_agent`). The others are set alongside it so
+        // that a loop which does name its agent is covered by the same fence
+        // rather than quietly falling back to the developer's credentials.
+        //
+        // The fence is NOT uniform, and the difference is worth knowing before
+        // trusting it: only `claude.rs` consults these variables when deciding
+        // whether to project credentials (`has_auth_env_override` gating
+        // `prepare_session_claude_home`). `codex.rs` hands
+        // `prepare_session_codex_home` the launcher's `copy_credentials` flag
+        // unconditionally, so a `codex` case still copies the developer's
+        // `~/.codex` into its temporary session home. Nothing reads it — the
+        // binary pin above means the process that launches is this shim — so it
+        // reaches no network, but the AGENT PIN, not this, is what makes the
+        // non-Claude cases hermetic. Recorded as an Outstanding Task in
+        // specs/Public/ah-workflow-commands.milestones.org (M11).
+        for (endpoint_var, key_var) in [
+            ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY"),
+            ("OPENAI_BASE_URL", "OPENAI_API_KEY"),
+            ("GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"),
+        ] {
+            env.insert(endpoint_var.to_string(), MOCK_LLM_ENDPOINT.to_string());
+            env.insert(key_var.to_string(), PLACEHOLDER_LLM_API_KEY.to_string());
+        }
+
         // A private daemon per test. The loops ask through
         // `POST /api/v1/ask`, so a daemon is required — and it must be THIS
         // test's, because it inherits the PATH carrying the scripted agent.
@@ -241,6 +430,29 @@ impl LoopModeTest {
         // overriding only the PID file would leave every test contending for
         // one socket.
         env.insert("AH_HOME".to_string(), self.ah_home.display().to_string());
+
+        // …and this test's own IPC endpoints, which `AH_HOME` does NOT cover.
+        //
+        // The daemon binds a recording-aggregator endpoint at start-up whose
+        // address comes from `ah_core::task_manager_wire`, not from `AH_HOME`:
+        // a per-USER path under `$XDG_RUNTIME_DIR`/`$TMPDIR` on Unix and the
+        // fixed named pipe `\\.\pipe\agent-harbor-task-manager` on Windows. Two
+        // daemons cannot hold one of those at once, so a second test starting
+        // while the first still had its daemon up died with "daemon exited
+        // during initialisation before signalling readiness" — with the real
+        // reason nowhere in the test's own output.
+        //
+        // Both variables are the documented test/deployment overrides
+        // (`AH_SOCKET_DIR`, `AH_TASK_MANAGER_PIPE`), and both are set on every
+        // platform so the isolation does not depend on which one this host uses.
+        env.insert(
+            "AH_SOCKET_DIR".to_string(),
+            self.socket_dir.display().to_string(),
+        );
+        env.insert(
+            "AH_TASK_MANAGER_PIPE".to_string(),
+            format!(r"\\.\pipe\agent-harbor-task-manager-{}", self.ipc_id),
+        );
         env
     }
 
@@ -472,5 +684,73 @@ impl Drop for LoopModeTest {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    /// Each supported agent's ARGV contract, in both the forms that reach the
+    /// scripted binary — the `ah ask` dispatch and the spawned session.
+    ///
+    /// These are transcribed from `parallel_query::agent_cli_invocation` and
+    /// `crates/ah-agents/src/<agent>.rs`. A contract that changes without this
+    /// list changing shows up as a scenario whose rules stop matching, which is
+    /// far harder to read than a failing assertion here.
+    #[test]
+    fn every_supported_agents_argv_yields_its_prompt() {
+        // `ah ask`.
+        assert_eq!(
+            prompt_from_agent_argv(&argv(&["--print", "QUESTION"])).as_deref(),
+            Some("QUESTION")
+        );
+        assert_eq!(
+            prompt_from_agent_argv(&argv(&["exec", "QUESTION"])).as_deref(),
+            Some("QUESTION")
+        );
+        assert_eq!(
+            prompt_from_agent_argv(&argv(&[
+                "--prompt",
+                "QUESTION",
+                "--allow-all-tools",
+                "--stream",
+                "off"
+            ]))
+            .as_deref(),
+            Some("QUESTION")
+        );
+
+        // A spawned session. Amp puts a FLAG after the prompt, and Claude puts
+        // nothing after `--print` at all (the prompt arrives on stdin).
+        assert_eq!(
+            prompt_from_agent_argv(&argv(&["--execute", "QUESTION", "--dangerously-allow-all"]))
+                .as_deref(),
+            Some("QUESTION")
+        );
+        assert_eq!(prompt_from_agent_argv(&argv(&["--print"])), None);
+        assert_eq!(
+            prompt_from_agent_argv(&argv(&["exec", "-c", "sandbox=none", "-"])),
+            None,
+            "codex's session form passes the prompt on stdin; `-` is not it"
+        );
+        assert_eq!(
+            prompt_from_agent_argv(&argv(&["--prompt-interactive=QUESTION"])).as_deref(),
+            Some("QUESTION")
+        );
+    }
+
+    /// The per-agent binary override this harness pins the session seam with.
+    #[test]
+    fn every_supported_agent_has_a_binary_override_variable() {
+        assert_eq!(agent_binary_override_var("claude"), "AH_CLAUDE_BINARY");
+        assert_eq!(agent_binary_override_var("codex"), "AH_CODEX_BINARY");
+        assert_eq!(agent_binary_override_var("copilot"), "AH_COPILOT_BINARY");
+        assert_eq!(agent_binary_override_var("gemini"), "AH_GEMINI_BINARY");
+        assert_eq!(agent_binary_override_var("amp"), "AH_AMP_BINARY");
     }
 }

@@ -415,7 +415,22 @@ export class TaskOrchestrationSDK {
         }
       }
     } finally {
-      reader.releaseLock();
+      // CANCEL, not merely release the lock.
+      //
+      // A consumer stops reading this stream the moment its session reports a
+      // terminal event — `waitForSession` breaks out of the `for await` — which
+      // runs this `finally`. Releasing the lock detaches the reader but leaves
+      // the response body, and therefore the HTTP connection, open. Node keeps
+      // an open socket as a live handle, so a loop that spawned six sessions
+      // held six sockets that nothing would ever close and the process never
+      // exited: `ah spec refine --loop rigid` did all its work, printed
+      // "All selected subsystems converged." and then hung forever. Cancelling
+      // closes the body and releases the lock as part of doing so.
+      //
+      // Swallowing the rejection is deliberate: a stream that already errored
+      // (a daemon that went away mid-run) rejects here, and the caller's own
+      // failure is the one worth reporting.
+      await reader.cancel().catch(() => {});
     }
   }
 

@@ -529,12 +529,39 @@ fn session_record_status_is_terminal(status: &str) -> bool {
     matches!(status, "completed" | "failed" | "cancelled" | "stopped")
 }
 
+/// The status a task takes from its own sessions, or `None` when its sessions
+/// do not decide it.
+///
+/// A task's sessions decide its fate only when the TASK launched them. A session
+/// spawned through the SDK (`POST /tasks/{id}/sub-sessions`) is a *sub*-session
+/// of a manager that is still running, and the manager ends the task itself —
+/// `ah exec` closes the task it opened on every path out, which is what revokes
+/// the task-scoped SDK token.
+///
+/// So a task whose sessions are ALL sub-sessions has nothing here to derive a
+/// status from, and saying otherwise is actively wrong: an `ah spec refine`
+/// campaign spawns one apply session per round, and reading the first one's
+/// completion as the task's completion revoked the loop's credential in the gap
+/// between two rounds — the loop then failed on its next SDK call with "SDK
+/// token expired because task is terminal", one round into a campaign it was
+/// running correctly. `ah exec`'s own note that "the only automatic writer of
+/// `tasks.status` is the executor's per-session reconcile, which a session-less
+/// workflow task never triggers" was true only while no loop had ever spawned a
+/// session.
+///
+/// A task that launched a session of its own is unaffected: that session has no
+/// SDK role, so the reconcile still runs and still counts every sub-session's
+/// status alongside it.
 fn final_task_status_from_session_records(sessions: &[SessionRecord]) -> Option<&'static str> {
     if sessions.is_empty()
         || sessions
             .iter()
             .any(|session| !session_record_status_is_terminal(&session.status))
     {
+        return None;
+    }
+
+    if sessions.iter().all(|session| session.role.is_some()) {
         return None;
     }
 
@@ -7194,6 +7221,87 @@ mod tests {
     use tokio::sync::{Notify, oneshot};
     use tokio::time::{sleep, timeout};
     use url::Url;
+
+    /// A session record with only the fields the reconcile reads.
+    fn session_record_with(status: &str, role: Option<&str>) -> SessionRecord {
+        SessionRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            task_id: Some("task-1".to_string()),
+            role: role.map(ToOwned::to_owned),
+            project_id: None,
+            repo_id: None,
+            workspace_id: None,
+            agent_id: None,
+            runtime_id: None,
+            multiplexer_kind: None,
+            mux_session: None,
+            mux_window: None,
+            pane_left: None,
+            pane_right: None,
+            pid_agent: None,
+            status: status.to_string(),
+            log_path: None,
+            workspace_path: None,
+            started_at: String::new(),
+            ended_at: None,
+            agent_config: None,
+            runtime_config: None,
+            parent_session_ids: None,
+            continues_from: None,
+            forked_from_session_id: None,
+            forked_from_moment_id: None,
+            forked_from_snapshot_id: None,
+            agentfs_branch_id: None,
+            base_snapshot_id: None,
+            head_snapshot_id: None,
+            starting_point_selection_kind: None,
+            starting_point_artifact_identity: None,
+            starting_point_fallback_reason: None,
+        }
+    }
+
+    /// A finished SDK sub-session must not close the task that spawned it.
+    ///
+    /// The task is a workflow run's: `ah exec` opened it, holds its SDK token,
+    /// and closes it on the way out. Reconciling it terminal here revokes that
+    /// token mid-run — an `ah spec refine` campaign that spawns one apply session
+    /// per round died between round 1 and round 2 with "SDK token expired because
+    /// task is terminal".
+    #[test]
+    fn a_task_whose_sessions_are_all_sdk_sub_sessions_is_not_closed_by_them() {
+        let sub_sessions = vec![
+            session_record_with("completed", Some("implementation")),
+            session_record_with("completed", Some("reviewer")),
+        ];
+        assert_eq!(final_task_status_from_session_records(&sub_sessions), None);
+    }
+
+    /// A task that launched a session of its own still reconciles from it, and
+    /// still counts the sub-sessions beside it.
+    #[test]
+    fn a_task_with_a_session_of_its_own_still_reconciles_from_all_of_them() {
+        let own_only = vec![session_record_with("completed", None)];
+        assert_eq!(
+            final_task_status_from_session_records(&own_only),
+            Some("completed")
+        );
+
+        let with_failed_sub_session = vec![
+            session_record_with("completed", None),
+            session_record_with("failed", Some("reviewer")),
+        ];
+        assert_eq!(
+            final_task_status_from_session_records(&with_failed_sub_session),
+            Some("failed")
+        );
+
+        // A sub-session still running keeps the task open, as before.
+        let still_working = vec![
+            session_record_with("completed", None),
+            session_record_with("running", Some("implementation")),
+        ];
+        assert_eq!(final_task_status_from_session_records(&still_working), None);
+    }
 
     struct M19FailureLog(PathBuf);
 

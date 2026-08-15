@@ -1,0 +1,119 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# `ah design --target logo`, in both loop modes.
+#
+# The rigid campaign is: explore each style CONCURRENTLY, then per concept
+# review → refine → review until the score reaches the bar, then hand the live
+# previews to the developer through the feedback subsystem.
+#
+# The two styles get their own review rules rather than sharing one, so each
+# concept walks its own score curve — 6, then 9 — instead of the second concept
+# inheriting the first one's exhausted turn counter and being scored "already
+# good" on its first look. That is also what proves the loop reviews each
+# concept separately rather than sending one prompt per round.
+#
+# Nothing here selects a winner. Selection is the DEVELOPER's, and
+# `sdk.feedback.ask` queues the request rather than blocking on an answer, so an
+# unattended campaign ends at the hand-off with the previews on disk. The
+# finalization phase therefore does not run, and the test says so rather than
+# pretending a choice was made.
+
+meta:
+  name: design-logo
+  description: two logo concepts explored, reviewed and refined to the score bar
+  modes: [design-rigid, design-agentic]
+
+rules:
+  # Phase 1 — concurrent exploration, one session per style direction.
+  - id: explore-minimalist
+    prompt_contains: ['exploring concurrent, deliberately different', 'Minimalist']
+    write_files: true
+    capture:
+      CONCEPT: { after: 'Write ONLY inside `', before: '/`' }
+    responses:
+      - |
+        <<<FILE {{CONCEPT}}/logo.svg>>>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Mark">
+          <rect width="64" height="64" fill="#0f172a"/>
+          <circle cx="32" cy="32" r="14" fill="none" stroke="#f8fafc" stroke-width="4"/>
+        </svg>
+        <<<END FILE>>>
+        <<<FILE {{CONCEPT}}/preview.html>>>
+        <main><h1>Minimalist</h1><img src="logo.svg" width="128" height="128" alt="Mark"></main>
+        <<<END FILE>>>
+
+  - id: explore-brutalist
+    prompt_contains: ['exploring concurrent, deliberately different', 'Brutalist']
+    write_files: true
+    capture:
+      CONCEPT: { after: 'Write ONLY inside `', before: '/`' }
+    responses:
+      - |
+        <<<FILE {{CONCEPT}}/logo.svg>>>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Slab">
+          <rect width="64" height="64" fill="#fde047"/>
+          <rect x="10" y="10" width="44" height="44" fill="#111111"/>
+        </svg>
+        <<<END FILE>>>
+        <<<FILE {{CONCEPT}}/preview.html>>>
+        <main><h1>BRUTALIST</h1><img src="logo.svg" width="128" height="128" alt="Slab"></main>
+        <<<END FILE>>>
+
+  # Phase 2 — screenshot-driven visual iteration. Round 1 is below the bar and
+  # carries findings; round 2, after the refinement, clears it.
+  - id: review-minimalist
+    prompt_contains: ['You are a visual design reviewer', 'Minimalist']
+    write_files: true
+    capture:
+      OUTPUT: { after: 'Write `', before: '`' }
+    responses:
+      - |
+        <<<FILE {{OUTPUT}}>>>
+        { "score": 6, "findings": ["The mark loses its counter at 16px.", "Stroke weight is uneven against the frame."] }
+        <<<END FILE>>>
+      - |
+        <<<FILE {{OUTPUT}}>>>
+        { "score": 9, "findings": [] }
+        <<<END FILE>>>
+
+  - id: review-brutalist
+    prompt_contains: ['You are a visual design reviewer', 'Brutalist']
+    write_files: true
+    capture:
+      OUTPUT: { after: 'Write `', before: '`' }
+    responses:
+      - |
+        <<<FILE {{OUTPUT}}>>>
+        { "score": 6, "findings": ["Contrast between the slab and the field is below AA at small sizes."] }
+        <<<END FILE>>>
+      - |
+        <<<FILE {{OUTPUT}}>>>
+        { "score": 9, "findings": [] }
+        <<<END FILE>>>
+
+  # The refinement acts on the findings in the concept's own directory, which is
+  # what the next review reads. Writing the marker file beside the artifact is
+  # how the test tells a refinement that RAN from one that only answered.
+  - id: refine
+    prompt_contains: ['in response to a visual', 'review']
+    write_files: true
+    capture:
+      CONCEPT: { after: 'concept in `', before: '/`' }
+    responses:
+      - |
+        <<<FILE {{CONCEPT}}/refined.txt>>>
+        Acted on every finding: the counter is opened up and the contrast raised.
+        <<<END FILE>>>
+
+  # `--loop agentic`: the Manager playbook, handed to a supervising agent that
+  # runs the campaign itself. As with the other agentic modes, the scripted
+  # supervisor ends its turn rather than driving a campaign it cannot honestly
+  # drive; the test asserts the hand-off. See `drive_design_agentic`.
+  - id: agentic-campaign
+    prompt_contains: ['# Design Logo', 'You are orchestrating a logo design process']
+    responses:
+      - |
+        I spawned one implementation agent per direction, reviewed the rendered previews,
+        iterated until each concept held up at small sizes, and handed the developer the live
+        previews to choose from. My turn is done.

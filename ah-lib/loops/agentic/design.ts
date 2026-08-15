@@ -13,7 +13,6 @@
  * hands the whole thing to one supervisor session that owns the campaign.
  */
 
-import { sdk } from '@agent-harbor/sdk';
 import {
   emitDryRunPrompt,
   flagBool,
@@ -25,6 +24,7 @@ import {
   readAhLibAsset,
   renderWorkflowTemplate,
   runLoop,
+  runSession,
 } from '../utils.js';
 import { designTarget } from '../design-targets.js';
 
@@ -68,7 +68,15 @@ async function executeLoop(): Promise<void> {
     return;
   }
 
-  const session = await sdk.spawnSession({
+  // WAIT for the campaign, rather than spawning it and returning.
+  //
+  // The Manager session IS this loop's work: it owns the exploration, the visual
+  // iteration and the hand-off to the developer. A loop that returned as soon as
+  // the session was created would end the workflow run underneath it — `ah exec`
+  // closes the task it opened on every path out, and closing the task revokes the
+  // task-scoped SDK credential the Manager needs to spawn its own implementation
+  // agents. The run would report success over a campaign that had not started.
+  const session = await runSession('design campaign', {
     role: 'supervisor',
     prompt: campaignPrompt,
     metadata: { target, loopMode: 'agentic', flags: args.flags },

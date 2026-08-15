@@ -23,26 +23,10 @@
 //!   `AH_SCENARIO_STATE`  a directory for per-rule turn counters (required)
 //!   `AH_SCENARIO_TRACE`  optional: append every prompt seen, for diagnosis
 
-use loop_modes_e2e::scenario::{Scenario, line_after_marker};
+use loop_modes_e2e::prompt_from_agent_argv;
+use loop_modes_e2e::scenario::{Scenario, line_after_marker, parse_file_blocks};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-
-/// Extract the prompt from the argv of whichever agent we are impersonating.
-///
-/// `claude --print <p>` · `codex exec <p>` · `copilot --prompt <p> …` ·
-/// `gemini --prompt <p>` · `amp --prompt <p>`. Taking the value after the
-/// flag — and falling back to the last argument — covers all five without the
-/// shim needing to know which name it was invoked under.
-fn prompt_from_args(args: &[String]) -> Option<String> {
-    for (i, arg) in args.iter().enumerate() {
-        if matches!(arg.as_str(), "--print" | "--prompt" | "exec") {
-            if let Some(next) = args.get(i + 1) {
-                return Some(next.clone());
-            }
-        }
-    }
-    args.last().cloned()
-}
 
 fn bump(state_dir: &Path, id: &str) -> usize {
     let safe: String =
@@ -70,7 +54,7 @@ fn main() {
     let mut stdin_prompt = String::new();
     let _ = std::io::stdin().read_to_string(&mut stdin_prompt);
     let prompt = if stdin_prompt.trim().is_empty() {
-        prompt_from_args(&args).unwrap_or_default()
+        prompt_from_agent_argv(&args).unwrap_or_default()
     } else {
         stdin_prompt
     };
@@ -103,7 +87,40 @@ fn main() {
     };
 
     let turn = bump(&state_dir, &rule.id);
-    let response = rule.response_for(turn).to_string();
+    let response = rule.resolved_response(turn, &prompt).unwrap_or_else(|e| {
+        eprintln!("scripted agent: {e}");
+        std::process::exit(2);
+    });
+
+    if rule.write_files {
+        let blocks = parse_file_blocks(&response).unwrap_or_else(|e| {
+            eprintln!(
+                "scripted agent: rule `{}` is not a set of file blocks: {e}",
+                rule.id
+            );
+            std::process::exit(2);
+        });
+        for block in &blocks {
+            // Relative paths resolve against the working directory, which is the
+            // session's workspace — the same place a real editing agent's tools
+            // would resolve them.
+            let path = PathBuf::from(&block.path);
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&path, &block.content).unwrap_or_else(|e| {
+                eprintln!("scripted agent: cannot write {}: {e}", block.path);
+                std::process::exit(2);
+            });
+        }
+        // An editing agent still reports what it did; the loops that read an
+        // apply session's transcript get a sentence rather than silence.
+        println!(
+            "Applied the requested edits to {}.",
+            blocks.iter().map(|b| b.path.as_str()).collect::<Vec<_>>().join(", ")
+        );
+        return;
+    }
 
     if let Some(marker) = &rule.write_to_target_after {
         let Some(target) = line_after_marker(&prompt, marker) else {

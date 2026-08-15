@@ -561,6 +561,50 @@ fn expected_native_session_workspace(repo: Option<&str>) -> Result<PathBuf> {
         .context("resolve expected native-session workspace")
 }
 
+/// Take the native-session ownership lease, or run the session WITHOUT native
+/// ingestion when another recorder already holds it.
+///
+/// The lease exists to stop MISATTRIBUTION: an agent's native session files live
+/// in a per-agent home, and two recorders watching the same `(home, workspace)`
+/// pair cannot tell which new transcript belongs to which of them
+/// (`prepare_recorder_session_watcher`). Declining to ingest is the whole remedy
+/// the lease needs — a recorder that does not watch cannot mis-attribute
+/// anything — but this call site read the contention as fatal and failed the
+/// agent launch outright.
+///
+/// That made a documented mode impossible to run. `ah implement --loop rigid`
+/// fans its reviewers out CONCURRENTLY, by design ("N independent reviewers in
+/// parallel"), and every sub-session of one campaign gets the same agent and the
+/// same in-place workspace — so the second reviewer to start died with
+/// "native session home … is already being recorded for workspace …" before it
+/// ever launched, and took the campaign with it. The session that loses the race
+/// now records through the PTY like any other and simply carries no native
+/// session-file ingestion.
+///
+/// Only CONTENTION degrades. Every other failure — a root that cannot be
+/// created, a home that changed while the lease was being taken — is still
+/// fatal, because those are states in which the recording would be wrong rather
+/// than merely thinner.
+fn prepare_native_session_lease(
+    agent_type: &ah_core::observed_events::AgentType,
+    env: &[(String, String)],
+    workspace: &std::path::Path,
+) -> Result<Option<ah_agents::NativeSessionWatchPlan>> {
+    match ah_agents::prepare_recorder_session_watcher(agent_type, env, workspace) {
+        Ok(plan) => Ok(Some(plan)),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            tracing::warn!(
+                workspace = %workspace.display(),
+                error = %error,
+                "another recorder holds this agent home's lease for this workspace; \
+                 running without native session-file ingestion"
+            );
+            Ok(None)
+        }
+        Err(error) => Err(error).context("prepare isolated native session-file watcher"),
+    }
+}
+
 /// Lower one watcher-parsed [`SessionFileEvent`] into the durable contract
 /// [`SessionEvent`] the recorder persists as a `RecAgentEvent` payload, plus the
 /// fusion routing metadata (`event_kind_tag`, correlation `tool_use_id`, and
@@ -4641,14 +4685,11 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
     };
     let watcher_plan = match recorder_watcher_agent_type.as_ref().filter(|_| session_watcher_active)
     {
-        Some(agent_type) => Some(
-            ah_agents::prepare_recorder_session_watcher(
-                agent_type,
-                &watcher_env,
-                &expected_native_session_workspace(args.repo.as_deref())?,
-            )
-            .context("prepare isolated native session-file watcher")?,
-        ),
+        Some(agent_type) => prepare_native_session_lease(
+            agent_type,
+            &watcher_env,
+            &expected_native_session_workspace(args.repo.as_deref())?,
+        )?,
         None => None,
     };
     let passthrough_session_id = args.session_id.clone();
@@ -6153,14 +6194,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     let session_watcher_env = pty_config.env_vars.clone();
     let session_watcher_plan =
         match recorder_watcher_agent_type.as_ref().filter(|_| session_watcher_active) {
-            Some(agent_type) => Some(
-                ah_agents::prepare_recorder_session_watcher(
-                    agent_type,
-                    &session_watcher_env,
-                    &expected_native_session_workspace(args.repo.as_deref())?,
-                )
-                .context("prepare isolated native session-file watcher")?,
-            ),
+            Some(agent_type) => prepare_native_session_lease(
+                agent_type,
+                &session_watcher_env,
+                &expected_native_session_workspace(args.repo.as_deref())?,
+            )?,
             None => None,
         };
 
@@ -11937,5 +11975,75 @@ mod fm1_recorder_fusion_tests {
             event_fusion_full,
             "passthrough AHR monitoring capabilities must report event_fusion=full when watcher active"
         );
+    }
+}
+
+#[cfg(test)]
+mod native_session_lease_tests {
+    //! The native-session ownership lease degrades on contention instead of
+    //! failing the launch.
+
+    use super::prepare_native_session_lease;
+    use ah_core::observed_events::AgentType;
+
+    fn claude_env(home: &std::path::Path) -> Vec<(String, String)> {
+        vec![(
+            "CLAUDE_CONFIG_DIR".to_string(),
+            home.to_string_lossy().into_owned(),
+        )]
+    }
+
+    /// Two concurrent recorders on one agent home and one workspace: the first
+    /// takes the lease, the second runs WITHOUT native ingestion.
+    ///
+    /// `ah implement --loop rigid` fans its reviewers out concurrently into the
+    /// same in-place workspace with the same agent, so this is its normal shape,
+    /// not an edge case. Failing the second launch failed the whole campaign.
+    #[test]
+    fn a_contended_lease_runs_without_ingestion_rather_than_failing_the_launch() {
+        let temp = tempfile::TempDir::new().expect("create lease fixture");
+        let workspace = temp.path().join("workspace");
+        let home = temp.path().join("claude-home");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+        std::fs::create_dir_all(&home).expect("create home");
+        let env = claude_env(&home);
+
+        let first = prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace)
+            .expect("the first recorder takes the lease");
+        assert!(first.is_some(), "the first recorder must ingest natively");
+
+        let second = prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace)
+            .expect("a contended lease must not fail the launch");
+        assert!(
+            second.is_none(),
+            "the second recorder must decline to ingest rather than mis-attribute"
+        );
+
+        // Releasing the first lease lets the next recorder ingest again, so the
+        // degradation is per-launch and not sticky.
+        drop(first);
+        let third = prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace)
+            .expect("an uncontended lease is still taken");
+        assert!(third.is_some());
+    }
+
+    /// A different workspace is a different lease, so the common case — two
+    /// campaigns in two checkouts — still ingests on both sides.
+    #[test]
+    fn a_different_workspace_is_a_different_lease() {
+        let temp = tempfile::TempDir::new().expect("create lease fixture");
+        let home = temp.path().join("claude-home");
+        std::fs::create_dir_all(&home).expect("create home");
+        let env = claude_env(&home);
+
+        let mut plans = Vec::new();
+        for name in ["one", "two"] {
+            let workspace = temp.path().join(name);
+            std::fs::create_dir_all(&workspace).expect("create workspace");
+            let plan = prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace)
+                .expect("independent workspaces do not contend");
+            assert!(plan.is_some(), "{name} must ingest natively");
+            plans.push(plan);
+        }
     }
 }

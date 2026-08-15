@@ -1,32 +1,24 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# `ah implement`: the milestone status transition, observed on a real run.
+# `--loop program` with the artifact already on disk.
 #
-# This scenario has NO RULES, and that is the finding it records rather than an
-# omission. Every phase of `ah implement` — implementation, coordination, the
-# reviewers, the supervisor, the smart loop's Manager heartbeat, the agentic
-# supervisor, the program mode's authoring turn — is a spawned agent SESSION,
-# and this harness scripts the agent-CLI seam only (`ah ask --only-agents`
-# shelling out to an agent binary). So not one implement prompt reaches a rule:
-# a run under this harness produces an EMPTY prompt trace, which the test that
-# owns this file asserts, so the claim stays honest if the seam ever changes.
+# This scenario has NO RULES, and that is the property the two tests that use it
+# assert rather than an omission: both PRE-AUTHOR `.ah/task-loop.mjs`, so the
+# Manager's authoring turn is skipped and nothing in the run reaches an agent at
+# all. One test then checks that an artifact of unknown provenance is REFUSED,
+# and the other that an artifact accepted with `--allow-unverified-program` is
+# run with the campaign environment exported. Both assert the empty prompt trace,
+# so a run that started talking to an agent would say so instead of quietly
+# passing.
 #
-# What is still observable without the seam is everything the loop does around
-# the sessions, and that is what the test covers: `ah implement` routes through
-# `ah exec implement`, opens a workflow task, and moves the milestone from
-# `planned` to `in_progress` before the first implementer turn. The `-> completed`
-# half is the closure gate's, exercised against the real `ah milestone complete`
-# in `tests/unified-e2e/tests/plan_implement_e2e.rs` and against the loop in
-# `ah-lib/tests/implement-loop.test.ts`.
-#
-# Scripting the session seam is M11 of `ah-workflow-commands.milestones.org`;
-# the per-mode scenarios belong with it, because until then their rules would be
-# guesses that nothing has ever matched.
+# The authoring turn itself IS scripted now — it is a spawned agent session like
+# every other implement phase — and it is covered end to end by
+# `implement-campaign.yaml` and `loop_mode_implement_program_*`.
 
 meta:
   name: implement-milestone-status
-  description: the milestone status transition, with no prompt reaching the agent-CLI seam
-  modes: [implement-rigid, implement-smart, implement-agentic, implement-program]
+  description: a pre-authored `--loop program` artifact, with no prompt reaching an agent
+  modes: [implement-program]
 
 rules: []

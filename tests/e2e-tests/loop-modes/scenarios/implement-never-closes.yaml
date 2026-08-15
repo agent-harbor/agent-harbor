@@ -1,0 +1,56 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# A campaign that never earns closure.
+#
+# Identical to `implement-campaign.yaml` except that the supervisor never says
+# `COMPLETE`. The run must exhaust its iteration budget and FAIL, leaving the
+# milestone open — a loop that reported success over a milestone it did not
+# close would make the plan lie, and the plan is what every later decision reads.
+#
+# This exists as its own scenario rather than as a later turn of the shared one
+# because "the supervisor eventually says COMPLETE" and "the supervisor never
+# does" are different campaigns, and a turn counter that had to produce both
+# would make each one depend on how many times the other had run.
+
+meta:
+  name: implement-never-closes
+  description: a supervisor that never recommends closure, so the run must fail
+  modes: [implement-rigid]
+
+rules:
+  - id: implementation
+    prompt_contains: ['Implement milestone M0']
+    responses:
+      - |
+        I looked at M0 and could not make its verification criterion true. Reporting rather
+        than claiming it: the criterion is still outstanding.
+
+  - id: coordination
+    prompt_contains: ['Coordinate milestone M0']
+    responses:
+      - |
+        The deliverable is not done and the verification criterion did not run. Nothing here
+        is ready to close.
+
+  - id: review
+    prompt_contains: ['Review the implementation of milestone M0']
+    write_files: true
+    capture:
+      OUTPUT: { after: 'Write `', before: '`' }
+    responses:
+      - |
+        <<<FILE {{OUTPUT}}>>>
+        { "blocking": ["The milestone's verification criterion has not been run."], "notes": [] }
+        <<<END FILE>>>
+
+  - id: supervision
+    prompt_contains: ['You are the supervisor for milestone M0']
+    write_files: true
+    capture:
+      OUTPUT: { after: 'Write `', before: '`' }
+    responses:
+      - |
+        <<<FILE {{OUTPUT}}>>>
+        { "action": "CONTINUE", "rationale": "There is blocking work left; the implementer goes again." }
+        <<<END FILE>>>
