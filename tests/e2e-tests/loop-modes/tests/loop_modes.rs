@@ -75,6 +75,41 @@ fn drive_spec_new_quick(agent: &str) {
     // Quick "skips refinement entirely" — no index, no deep documents.
     assert!(!t.exists("specs/demo/Spec-Index.md"));
     assert!(!t.exists("specs/demo/PRD.md"));
+
+    // The run must not outlive itself.
+    //
+    // `ah exec` opens a task per workflow run and mints a manager-scoped SDK
+    // token for it. That token's own JWT expiry is THIRTY DAYS out, and the
+    // daemon's only early revocation is `ensure_task_not_terminal` — the task
+    // reaching a terminal status. So a run that ends without closing its task
+    // leaves a live credential behind for a month, and every `ah spec new` /
+    // `ah plan new` / `ah research` mints another;
+    // `specs/Public/Task-Orchestration-SDK.md` promises the opposite. The task
+    // row also keeps listing as live work in the dashboard.
+    //
+    // This is asserted here, on a real end-to-end run, because the property is
+    // about the CLI actually making the call — a server-side test of the close
+    // route would pass just as happily with nothing calling it.
+    let tasks = t.workflow_tasks();
+    assert_eq!(
+        tasks.len(),
+        1,
+        "the run should have opened exactly one workflow task: {tasks:#?}"
+    );
+    let task = &tasks[0];
+    assert!(
+        task.prompt.starts_with("ah exec spec new"),
+        "unexpected workflow task: {task:#?}"
+    );
+    assert_eq!(
+        task.status, "completed",
+        "a workflow run that succeeded must leave its task terminal, not {}",
+        task.status
+    );
+    assert!(
+        !t.sdk_token_is_honoured(&task.id),
+        "the finished run's task still honours SDK tokens; its credential outlives it"
+    );
 }
 
 fn drive_spec_new_deep(agent: &str) {

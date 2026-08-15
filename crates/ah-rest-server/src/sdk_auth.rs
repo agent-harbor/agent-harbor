@@ -273,7 +273,16 @@ fn sdk_tenant_context(claims: &SdkTokenClaims) -> Result<TenantContext, ServerEr
     }
 }
 
-async fn ensure_task_not_terminal(
+/// Refuse an SDK token whose task has ended.
+///
+/// This is the *only* early revocation an SDK token has: the JWT's own `exp` is
+/// [`DEFAULT_TOKEN_TTL_SECS`] — thirty days — away, so until the task reaches a
+/// terminal status the credential is live regardless of whether the work it was
+/// minted for finished seconds after it was issued. That makes
+/// `POST /tasks/{id}/close` (see [`crate::handlers::tasks::close_task`]) the
+/// counterpart of the mint route rather than a nicety: whoever opens a task must
+/// end it, or the credential outlives the run by a month.
+pub(crate) async fn ensure_task_not_terminal(
     state: &AppState,
     tenant_ctx: &TenantContext,
     task_id: &str,
@@ -289,10 +298,7 @@ async fn ensure_task_not_terminal(
         ));
     };
 
-    if matches!(
-        task.status.as_str(),
-        "completed" | "failed" | "cancelled" | "stopped" | "merged"
-    ) {
+    if crate::handlers::tasks::task_record_status_is_terminal(&task.status) {
         return Err(ServerError::Forbidden(
             "SDK token expired because task is terminal".to_string(),
         ));
@@ -562,6 +568,29 @@ mod tests {
             parse_task_path("/tasks/t-1/sdk-token"),
             Some(("t-1", "/sdk-token"))
         );
+    }
+
+    // `POST /tasks/{id}/close` ends a task, and ending a task is what revokes
+    // every SDK token scoped to it. A loop holding such a token must not be able
+    // to reach it: a prompt-injected implementer could otherwise close the task
+    // it was launched to work on, cutting off the supervisor's own credential
+    // and abandoning the work while the run still reports success. Only the
+    // process that owns the run — which holds real REST auth — closes.
+    #[test]
+    fn an_sdk_token_can_never_close_its_own_task() {
+        for method in [
+            Method::POST,
+            Method::GET,
+            Method::PUT,
+            Method::DELETE,
+            Method::PATCH,
+        ] {
+            let err = authorize_task_sdk_tail(&method, "/close")
+                .expect_err("an SDK token must never close its task");
+            assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
+        }
+        // Nor by any path shape that would skip the task-id comparison.
+        assert!(authorize_unscoped_sdk_path(&Method::POST, "/tasks/t-1/close").is_none());
     }
 
     #[test]

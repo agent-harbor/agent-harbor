@@ -260,12 +260,16 @@ becomes a sub-session of that task.
 - [X] Each ask is registered as a nested session of its task, the way sub-sessions are, so it appears in =readTaskSessions= and the session tree
 - [X] The ask sub-session records provider, model and duration, so cost is attributable per ask rather than only as a per-task count
 - [X] =AskAccounting= keys off the same task and keeps its ceiling behaviour
+- [X] =ah exec= ENDS the task when the run finishes, on every path out of it, which is what revokes the task-scoped SDK token it was handed
+- [X] A task with no sessions can be given a terminal status at all — =POST /api/v1/tasks/{id}/close=, which SDK tokens cannot reach
 
 *** Verification
 - [X] Integration test: mint a token, POST /ask with it, assert the ask appears in the task's session list with its provider recorded
 - [X] Integration test: an SDK token is REFUSED at the mint route, so the privilege cannot be escalated task-to-task
 - [X] Integration test: =ah exec= against a local daemon reaches a scripted provider end to end — the regression that =AH_SDK_TOKEN is required= was
 - [X] The loop-mode E2E matrix gets past provider dispatch on every supported agent
+- [X] Integration test: closing a task refuses its SDK token afterwards, while =stop= and =DELETE= leave it live; close is idempotent, rejects a non-terminal status, and is refused to an SDK token
+- [X] E2E: a finished =ah spec new= leaves its workflow task =completed= and a freshly minted token for it refused
 
 *** Implementation Notes
 =POST /api/v1/tasks/{id}/sdk-token= mints the credential, guarded by
@@ -289,6 +293,47 @@ per-provider =ask.results= breakdown. The write is best-effort: the
 providers have already answered and the money is already spent by the
 time it runs, so a bookkeeping failure is logged rather than allowed to
 discard a result the caller paid for. =AskAccounting= is untouched.
+
+Opening a task obliges the opener to end it. =ensure_task_not_terminal=
+is the ONLY early revocation an SDK token has — the JWT's own expiry is
+=DEFAULT_TOKEN_TTL_SECS=, thirty days — so a run that returned without
+ending its task left a live manager-scoped credential behind for a
+month, and every =ah spec new= minted another;
+=Task-Orchestration-SDK.md= promised the opposite. Nothing on the
+existing task surface could keep that promise: =POST /tasks/{id}/stop=
+and =DELETE /tasks/{id}= fan out over the task's *sessions* and never
+write =tasks.status=, and a workflow task names no agent and so has none
+— both report =unchanged= forever. Hence =POST /tasks/{id}/close=, which
+writes the task's own status. It takes only =completed=, =failed= or
+=cancelled= (anything else is a 400, not a silent no-op), is tenant
+scoped, and is idempotent in the direction that matters: an
+already-terminal task keeps the status it reached, so a retry after a
+dropped response cannot rewrite a =failed= run as =completed=. It is
+absent from =authorize_task_sdk_tail=, so a prompt-injected loop cannot
+close the task it was launched to work on.
+
+On the CLI side a =WorkflowTaskGuard= owns the closing. The run body
+moved into =run_script= and is called WITHOUT =?=, so a nested script
+that failed, a spawn that could not find node or a broken stdout pipe
+all still reach the close; the outcome is re-raised afterwards. The
+close is capped by a five-second =tokio::time::timeout= because
+=RestTarget='s reqwest client carries none of its own, and a failure to
+close warns on stderr rather than changing the exit code — the work is
+already done by then. The terminal-status predicate now lives once, as
+=task_record_status_is_terminal=, shared by =close_task= and
+=ensure_task_not_terminal=: it reads the raw column, which also carries
+=stopped= and =merged= that the public =TaskStatus= enum flattens to
+=pending=.
+
+Two holes stay open deliberately. A killed =ah exec= (SIGKILL,
+=taskkill /F=, power loss) runs nothing in-process, and there is no
+reaper on the other side — =tasks= carries no owner pid, lease or
+heartbeat column, and the only automatic writer of =tasks.status= is the
+executor's per-session reconcile, which a session-less workflow task
+never triggers. So does a mint that fails after =create_task= succeeded,
+which leaves a =pending= row — though no credential, since none was
+issued. Both need task ownership recorded durably, which is a schema
+change.
 
 One adjacent defect had to be fixed for the E2E matrix to be runnable at
 all on Windows. =spawn_detached= set all three stdio slots to =NUL=,

@@ -829,6 +829,13 @@ impl Server {
             .route("/tasks/:id/stop", post(handlers::tasks::stop_task))
             // DELETE /tasks/{id} - cancel a task
             .route("/tasks/:id", delete(handlers::tasks::cancel_task))
+            // POST /tasks/{id}/close - record the terminal status a task
+            // reached. Unlike stop/cancel (which fan out over sessions and
+            // never write `tasks.status`), this ends the task row itself — the
+            // only way a task with no sessions, such as one `ah exec` opens for
+            // a workflow run, can ever become terminal. Ending it is what
+            // revokes the task-scoped SDK token; see `handlers::tasks::close_task`.
+            .route("/tasks/:id/close", post(handlers::tasks::close_task))
             // Feedback management (M11: Human Feedback Database & API)
             // POST /tasks/{id}/feedback - create feedback request
             .route(

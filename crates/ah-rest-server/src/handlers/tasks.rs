@@ -2657,6 +2657,27 @@ fn task_status_is_terminal(status: ah_rest_api_contract::TaskStatus) -> bool {
     )
 }
 
+/// Whether a **stored** task status is terminal.
+///
+/// Distinct from [`task_status_is_terminal`], which takes the narrower public
+/// [`ah_rest_api_contract::TaskStatus`]: the `tasks.status` column also carries
+/// `stopped` and `merged`, which that enum has no variants for and which
+/// [`task_status_from_record`] therefore flattens into `pending`. Anything
+/// deciding *lifecycle* — above all
+/// [`crate::sdk_auth::ensure_task_not_terminal`], which revokes a task-scoped
+/// SDK credential the moment its task ends — must read the raw column, or a
+/// stopped task's credential would keep working.
+///
+/// One definition, used by both the revocation check and
+/// [`close_task`], so the two can never drift into a state where the CLI
+/// believes it closed a task but the credential is still honoured.
+pub(crate) fn task_record_status_is_terminal(status: &str) -> bool {
+    matches!(
+        status,
+        "completed" | "failed" | "cancelled" | "stopped" | "merged"
+    )
+}
+
 fn session_status_keeps_task_active(status: &SessionStatus) -> bool {
     matches!(
         status,
@@ -3394,6 +3415,117 @@ pub async fn cancel_task(
     Path(task_id): Path<String>,
 ) -> ServerResult<(StatusCode, Json<TaskControlResponse>)> {
     task_lifecycle_fanout(tenant_ctx, state, task_id, TaskLifecycleOperation::Cancel).await
+}
+
+/// Body of `POST /api/v1/tasks/{id}/close`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloseTaskRequest {
+    /// The terminal status the task reached. Only `completed`, `failed` and
+    /// `cancelled` are accepted; anything else is a 400 rather than a silent
+    /// no-op, because the caller's whole reason for calling is to end the task.
+    pub status: ah_rest_api_contract::TaskStatus,
+}
+
+/// Result of `POST /api/v1/tasks/{id}/close`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloseTaskResponse {
+    pub id: String,
+    /// The status the task now holds — the requested one, or the terminal
+    /// status it had already reached.
+    pub status: ah_rest_api_contract::TaskStatus,
+    /// Whether this call is what ended the task. `false` on a repeat call.
+    pub changed: bool,
+}
+
+/// Close a task that the caller itself ran to completion.
+///
+/// POST /api/v1/tasks/{task_id}/close
+///
+/// **Why this is not `stop`/`cancel`.** Those two fan out over the task's
+/// *sessions* — they ask a running agent to wind down — and deliberately never
+/// write `tasks.status`; a task with no sessions is `unchanged` by both. That is
+/// exactly the shape of a task opened by `ah exec` for a workflow run: it names
+/// no agent, so it has no session to stop, and neither route could ever end it.
+///
+/// Ending it matters for two reasons, one of them a credential lifetime.
+/// `specs/Public/Task-Orchestration-SDK.md` promises that a task-scoped SDK
+/// token "expires when the task reaches a terminal status", and
+/// [`crate::sdk_auth::ensure_task_not_terminal`] is the code that keeps that
+/// promise — it is the *only* early revocation there is, since the JWT's own
+/// `exp` is thirty days out. A run that never ends its task therefore leaves a
+/// live manager-scoped credential behind for a month. Second, a non-terminal
+/// task row lists and renders as live work forever.
+///
+/// **Authorization.** Normal REST auth. Deliberately absent from the SDK
+/// allowlist in [`crate::sdk_auth::authorize_task_sdk_tail`]: the caller here is
+/// the process that *owns* the run, and a task credential that could terminate
+/// its own task would let a prompt-injected loop end the work it was supposed to
+/// do. It is tenant-scoped like every other task route, so closing another
+/// tenant's task is a 404.
+///
+/// Idempotent: a task that is already terminal keeps the status it reached and
+/// reports `changed: false`, so a retry after a dropped response cannot rewrite
+/// a `failed` run as `completed`.
+pub async fn close_task(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    Json(request): Json<CloseTaskRequest>,
+) -> ServerResult<(StatusCode, Json<CloseTaskResponse>)> {
+    use ah_rest_api_contract::TaskStatus;
+
+    let terminal = match request.status {
+        TaskStatus::Completed => "completed",
+        TaskStatus::Failed => "failed",
+        TaskStatus::Cancelled => "cancelled",
+        other => {
+            return Err(ServerError::BadRequest(format!(
+                "close requires a terminal status (completed, failed or cancelled), got '{other}'"
+            )));
+        }
+    };
+
+    let task_store = TaskStore::for_database(state.db.as_ref(), &tenant_ctx);
+    let task = task_store
+        .get(&TaskId(task_id.clone()))
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to look up task: {e}")))?
+        .ok_or_else(|| ServerError::TaskNotFound(task_id.clone()))?;
+
+    if task_record_status_is_terminal(&task.status) {
+        return Ok((
+            StatusCode::OK,
+            Json(CloseTaskResponse {
+                id: task_id,
+                status: task_status_from_record(&task.status),
+                changed: false,
+            }),
+        ));
+    }
+
+    task_store
+        .update(
+            &TaskId(task_id.clone()),
+            &UpdateTaskParams {
+                status: Some(terminal.to_string()),
+                workspace_path: None,
+            },
+        )
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to close task: {e}")))?;
+
+    tracing::info!(task_id = %task_id, status = terminal, "closed task");
+
+    Ok((
+        StatusCode::OK,
+        Json(CloseTaskResponse {
+            id: task_id,
+            status: request.status,
+            changed: true,
+        }),
+    ))
 }
 
 /// Get sessions for a task - STUB

@@ -423,6 +423,120 @@ fn workflow_task_request(
     }
 }
 
+/// How long to wait for the daemon to accept the task's terminal status.
+///
+/// The run is over by the time this fires, so the only thing left to protect is
+/// the operator's exit. `RestTarget`'s HTTP client carries no timeout of its
+/// own, so a daemon that has gone away mid-run — killed, or shut down under the
+/// workflow — would otherwise hang `ah` on its way out.
+const CLOSE_TASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Ends the task a workflow run opened, on every path out of the run.
+///
+/// The task is not bookkeeping. Opening it mints a manager-scoped SDK token for
+/// it, and `crates/ah-rest-server/src/sdk_auth.rs` only revokes that token when
+/// the task reaches a terminal status — the JWT's own expiry is thirty days
+/// out. So a run that returns without closing its task leaves a live credential
+/// behind for a month, and every `ah spec new` / `ah plan new` / `ah research`
+/// mints another. `specs/Public/Task-Orchestration-SDK.md` says the credential
+/// "expires when the task reaches a terminal status"; this type is what makes
+/// that true. The task row also stops listing as live work.
+///
+/// A guard rather than a call at the end of [`ExecArgs::run`]: the run has
+/// several `?` paths (a nested script that failed, a spawn that could not find
+/// node, a broken stdout pipe), and a fix that only closed the task on the happy
+/// path would leave the credential live in exactly the cases where something has
+/// already gone wrong.
+///
+/// **Not covered:** a killed process (SIGKILL, `taskkill /F`, a power loss).
+/// Nothing in-process runs then, and there is no reaper on the other side to
+/// pick the row up — the `tasks` table carries no owner pid, lease or heartbeat
+/// column, and the only automatic writer of `tasks.status` is the executor's
+/// per-session reconcile, which a session-less workflow task never triggers.
+/// Such a run leaves one non-terminal task whose token stays live until its
+/// 30-day expiry. Closing that hole needs task ownership recorded durably,
+/// which is a schema change and not this fix.
+///
+/// Also not covered, and deliberately: [`ExecArgs::open_workflow_task`] creating
+/// the task and then failing to mint. The guard is installed only once both have
+/// succeeded, so that path leaves a `pending` row behind — but no credential,
+/// because none was ever issued, which is what this type exists to bound.
+struct WorkflowTaskGuard {
+    target: crate::rest_cli::RestTarget,
+    task_id: String,
+    closed: bool,
+}
+
+/// The terminal status a finished workflow run maps to.
+///
+/// `completed` when the workflow script exited 0 and the engine returned Ok;
+/// `failed` for everything else — a non-zero script exit, a nested
+/// `@run-script` that failed, exhausted nesting depth, a spawn error.
+///
+/// `cancelled` is deliberately never produced here. It means "an operator called
+/// this off", which `ah exec` cannot observe: it installs no signal handler, so
+/// an interrupted run does not reach this code at all, and would be
+/// indistinguishable from a crash if it did. Reserving it keeps `cancelled`
+/// meaning something in a task listing. All three are terminal, so the
+/// credential is revoked either way — the choice is about what the row says
+/// afterwards, not about whether the token dies.
+fn terminal_status_for(outcome: &Result<()>) -> ah_rest_api_contract::TaskStatus {
+    if outcome.is_ok() {
+        ah_rest_api_contract::TaskStatus::Completed
+    } else {
+        ah_rest_api_contract::TaskStatus::Failed
+    }
+}
+
+impl WorkflowTaskGuard {
+    /// Record the terminal status the run reached.
+    ///
+    /// Never fails the run: by the time this is called the workflow has already
+    /// done (or failed to do) its work, and turning a successful `ah spec new`
+    /// into a non-zero exit because the daemon stopped answering would report
+    /// the wrong thing. A failure to revoke is loud on stderr instead, because
+    /// it means a live credential was left behind.
+    async fn close(mut self, outcome: &Result<()>) {
+        let status = terminal_status_for(outcome);
+
+        self.closed = true;
+        let request = ah_rest_server::handlers::tasks::CloseTaskRequest { status };
+        let path = format!("/api/v1/tasks/{}/close", self.task_id);
+        let call = self
+            .target
+            .post_json::<ah_rest_server::handlers::tasks::CloseTaskResponse, _>(&path, &request);
+
+        match tokio::time::timeout(CLOSE_TASK_TIMEOUT, call).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => eprintln!(
+                "warning: could not close workflow task {} ({status}): {err:#}\n\
+                 its SDK token stays valid until it expires.",
+                self.task_id
+            ),
+            Err(_elapsed) => eprintln!(
+                "warning: timed out closing workflow task {}; its SDK token stays valid \
+                 until it expires.",
+                self.task_id
+            ),
+        }
+    }
+}
+
+impl Drop for WorkflowTaskGuard {
+    /// Closing is async, so it cannot happen here — this only catches a future
+    /// edit that routes around [`WorkflowTaskGuard::close`], rather than letting
+    /// it fail silently and re-open this defect.
+    fn drop(&mut self) {
+        if !self.closed {
+            eprintln!(
+                "warning: workflow task {} was never closed; its SDK token stays valid \
+                 until it expires.",
+                self.task_id
+            );
+        }
+    }
+}
+
 impl ExecArgs {
     /// Open the task this workflow run books its work against, and mint the
     /// task-scoped SDK token the loop scripts authorize with.
@@ -517,6 +631,7 @@ impl ExecArgs {
         // anything needs one. Only a `--dry-run` that renders a prompt and
         // exits can skip it; making that wait turned a sub-second preview into
         // a two-minute timeout.
+        let mut task_guard: Option<WorkflowTaskGuard> = None;
         let (api_url, sdk_url, auth_token, sdk_token, task_id) = if self.no_daemon {
             (
                 String::new(),
@@ -527,7 +642,7 @@ impl ExecArgs {
             )
         } else {
             let target = self.rest.client_or_start_local_daemon(config).await?;
-            let base_url = target.base_url();
+            let base_url = target.base_url().clone();
 
             let mut sdk_url = base_url.clone();
             if !sdk_url.path().ends_with("/api/v1/") && !sdk_url.path().ends_with("/api/v1") {
@@ -546,6 +661,14 @@ impl ExecArgs {
             // are task-scoped by construction.
             let (task_id, sdk_token) =
                 Self::open_workflow_task(&target, repo_root, &self.workflow, &self.args).await?;
+
+            // From here on the run owns a task AND a live credential for it, so
+            // every exit path below has to go through the guard.
+            task_guard = Some(WorkflowTaskGuard {
+                target,
+                task_id: task_id.clone(),
+                closed: false,
+            });
 
             (
                 base_url.to_string(),
@@ -570,8 +693,23 @@ impl ExecArgs {
             ah_bin: std::env::current_exe().ok(),
         };
 
-        let mut child = ctx.spawn_streaming(&script_path, &self.args)?;
-        pump(&mut child, &ctx, 0)?;
+        // Deliberately NOT `?`-propagated: the task has to be closed before this
+        // function returns, whichever way the run ended. Adding a `?` here — or
+        // anywhere between opening the task and this line — is what put a live
+        // manager-scoped SDK token into a thirty-day orbit the first time.
+        let outcome = Self::run_script(&ctx, &script_path, &self.args).await;
+
+        if let Some(guard) = task_guard {
+            guard.close(&outcome).await;
+        }
+
+        outcome
+    }
+
+    /// Run the workflow script to completion, interpreting its directives.
+    async fn run_script(ctx: &ExecContext, script_path: &Path, args: &[String]) -> Result<()> {
+        let mut child = ctx.spawn_streaming(script_path, args)?;
+        pump(&mut child, ctx, 0)?;
 
         let status = child.wait()?;
         if !status.success() {
@@ -654,6 +792,33 @@ mod tests {
             request.labels.get("ah.workflow").map(String::as_str),
             Some("spec")
         );
+    }
+
+    // Which terminal status a run maps to. A run that ended badly must not be
+    // filed as `completed` — the row is what an operator reads afterwards — and
+    // neither outcome may be left non-terminal, because a non-terminal task
+    // keeps its 30-day SDK token alive (see `WorkflowTaskGuard`).
+    #[test]
+    fn a_finished_run_maps_onto_a_terminal_status_either_way() {
+        use ah_rest_api_contract::TaskStatus;
+
+        assert_eq!(
+            super::terminal_status_for(&Ok(())),
+            TaskStatus::Completed,
+            "a workflow script that exited 0 completed"
+        );
+        assert_eq!(
+            super::terminal_status_for(&Err(anyhow::anyhow!(
+                "Workflow script failed with status exit code: 1"
+            ))),
+            TaskStatus::Failed,
+            "a run that bailed must not be filed as completed"
+        );
+        // `cancelled` belongs to an operator calling a task off; `ah exec`
+        // installs no signal handler and so can never observe one.
+        for outcome in [Ok(()), Err(anyhow::anyhow!("any failure"))] {
+            assert_ne!(super::terminal_status_for(&outcome), TaskStatus::Cancelled);
+        }
     }
 
     // `create_task` rejects a relative workspace outright, and `--repo` may be

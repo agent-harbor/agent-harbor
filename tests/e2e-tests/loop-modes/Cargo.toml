@@ -29,4 +29,9 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 tempfile = { workspace = true }
+# The harness asks the private daemon what the run left behind — above all
+# whether the task an `ah exec` workflow opened reached a terminal status, which
+# is what revokes the task-scoped SDK token it was handed. `ureq` rather than
+# `reqwest`: this harness is synchronous and carries no tokio runtime.
+ureq = { workspace = true }
 which = { workspace = true }

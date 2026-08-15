@@ -601,6 +601,121 @@ async fn a_task_opened_for_a_workflow_run_launches_no_agent_session() -> anyhow:
 }
 
 #[tokio::test]
+async fn closing_a_workflow_task_revokes_the_credential_it_was_opened_with() -> anyhow::Result<()> {
+    // The counterpart of minting. A task-scoped SDK token's JWT expiry is thirty
+    // days out, so `ensure_task_not_terminal` — the task reaching a terminal
+    // status — is its ONLY early revocation, and
+    // `specs/Public/Task-Orchestration-SDK.md` promises the credential "expires
+    // when the task reaches a terminal status".
+    //
+    // Nothing else on the task surface can keep that promise for a workflow run.
+    // `POST /tasks/{id}/stop` and `DELETE /tasks/{id}` fan out over the task's
+    // *sessions*; a workflow task has none, so both report `unchanged` and leave
+    // `tasks.status` exactly where it was. That is asserted here alongside the
+    // fix, because "just call stop" is the obvious wrong repair.
+    let temp = tempfile::tempdir()?;
+    let engine = StubAskService::answering("answer");
+    let installed = Arc::clone(&engine);
+    let server = start_server(temp.path(), move |state| {
+        state.ask_service = installed;
+    })
+    .await?;
+
+    let task_id =
+        create_task_with_agents(&server, &temp.path().join("workflow-ws"), Vec::new()).await?;
+    let http = Client::new();
+    let minted: Value = mint_over_rest(&http, &server, &task_id).await?.json().await?;
+    let token = minted["token"].as_str().expect("a token").to_string();
+
+    // The credential works while the run is under way.
+    assert_eq!(
+        ask(&http, &server, &token, json!({"prompt": "hi"})).await?.status(),
+        StatusCode::OK
+    );
+
+    // Neither session-fan-out route ends the task, so neither revokes anything.
+    for response in [
+        http.post(server.api_url(&format!("/tasks/{task_id}/stop"))).send().await?,
+        http.delete(server.api_url(&format!("/tasks/{task_id}"))).send().await?,
+    ] {
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = response.json().await?;
+        assert_eq!(body["status"], "unchanged", "body was {body:#?}");
+    }
+    assert_eq!(
+        ask(&http, &server, &token, json!({"prompt": "still here"})).await?.status(),
+        StatusCode::OK,
+        "stop/cancel touch sessions only; a workflow task has none to end"
+    );
+
+    // Closing does end it.
+    let closed = http
+        .post(server.api_url(&format!("/tasks/{task_id}/close")))
+        .json(&json!({"status": "completed"}))
+        .send()
+        .await?;
+    assert_eq!(closed.status(), StatusCode::OK);
+    let closed: Value = closed.json().await?;
+    assert_eq!(closed["status"], "completed");
+    assert_eq!(closed["changed"], true);
+
+    // And the credential is dead — on the unscoped ask route and on discovery
+    // alike, i.e. in the middleware rather than in one handler.
+    let refused = ask(&http, &server, &token, json!({"prompt": "after the run"})).await?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert!(
+        refused.text().await?.contains("terminal"),
+        "the refusal must name the reason"
+    );
+    assert_eq!(
+        http.get(server.api_url("/sdk"))
+            .header("Authorization", format!("AhSdkToken {token}"))
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Idempotent, and a retry cannot rewrite the outcome: a dropped response
+    // followed by a retry must not turn a `failed` run into a `completed` one.
+    let again: Value = http
+        .post(server.api_url(&format!("/tasks/{task_id}/close")))
+        .json(&json!({"status": "failed"}))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(again["status"], "completed");
+    assert_eq!(again["changed"], false);
+
+    // A non-terminal status is a 400, not a silent no-op that would leave the
+    // caller believing it had revoked something.
+    assert_eq!(
+        http.post(server.api_url(&format!("/tasks/{task_id}/close")))
+            .json(&json!({"status": "running"}))
+            .send()
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // An SDK token must never reach the route: a prompt-injected loop closing
+    // its own task would abandon the work while the run still reported success.
+    assert_eq!(
+        http.post(server.api_url(&format!("/tasks/{task_id}/close")))
+            .header("Authorization", format!("AhSdkToken {token}"))
+            .json(&json!({"status": "completed"}))
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_failed_ask_is_still_charged_but_leaves_no_session() -> anyhow::Result<()> {
     // An ask that could not be attempted reached no provider and cost nothing,
     // so there is no spend to attribute and no session to record. The per-task

@@ -34,6 +34,16 @@ pub const SUPPORTED_AGENTS: &[&str] = &["claude", "codex", "copilot", "gemini", 
 /// instead of reaching a model.
 const MOCK_LLM_ENDPOINT: &str = "http://127.0.0.1:1/v1";
 
+/// A task an `ah exec` workflow run opened on the private daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowTask {
+    pub id: String,
+    /// The task row's status, as the REST list reports it.
+    pub status: String,
+    /// The `ah exec <workflow> <args...>` line the run recorded.
+    pub prompt: String,
+}
+
 /// A prepared loop-mode test: workspace, scripted agent on PATH, scenario,
 /// and a private daemon.
 pub struct LoopModeTest {
@@ -283,6 +293,86 @@ impl LoopModeTest {
 
     pub fn exists(&self, relative: &str) -> bool {
         self.workspace.join(relative).exists()
+    }
+
+    /// The REST base URL the private daemon advertises in its PID file.
+    ///
+    /// `0.0.0.0` is a bind address, not a destination, so it is dialled as
+    /// loopback — the daemon is this test's own and lives on this machine.
+    fn daemon_rest_base_url(&self) -> Option<String> {
+        let raw = std::fs::read_to_string(self.ah_home.join("server.pid")).ok()?;
+        let pid: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let rest = pid.get("rest")?;
+        let host = match rest.get("host")?.as_str()? {
+            "0.0.0.0" | "" => "127.0.0.1",
+            host => host,
+        };
+        let port = rest.get("port")?.as_u64().filter(|port| *port != 0)?;
+        Some(format!("http://{host}:{port}"))
+    }
+
+    fn rest_url(&self, path: &str) -> String {
+        let base = self
+            .daemon_rest_base_url()
+            .expect("the private daemon advertises a REST endpoint in its PID file");
+        format!("{base}/api/v1{path}")
+    }
+
+    /// The tasks this test's runs opened through `ah exec`.
+    ///
+    /// Identified by the prompt `ah exec` records them under, so a task some
+    /// other part of the run created is not mistaken for one.
+    pub fn workflow_tasks(&self) -> Vec<WorkflowTask> {
+        let body: serde_json::Value = ureq::get(&self.rest_url("/tasks"))
+            .call()
+            .expect("list the daemon's tasks")
+            .into_json()
+            .expect("task list is JSON");
+
+        body["tasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|task| {
+                let prompt = task["prompt"].as_str()?;
+                if !prompt.starts_with("ah exec ") {
+                    return None;
+                }
+                Some(WorkflowTask {
+                    id: task["id"].as_str()?.to_string(),
+                    status: task["status"].as_str()?.to_string(),
+                    prompt: prompt.to_string(),
+                })
+            })
+            .collect()
+    }
+
+    /// Whether the daemon still honours a task-scoped SDK token for `task_id`.
+    ///
+    /// Mints one the way `ah exec` does — over `POST /tasks/{id}/sdk-token` with
+    /// normal REST auth — and puts it to the cheapest SDK route there is. The
+    /// answer is decided in the SDK middleware, before any handler runs: a token
+    /// whose task has reached a terminal status is refused with 403. Minting
+    /// afresh rather than reusing the run's own token is deliberate — the point
+    /// is that the *task* is what revokes, so a brand-new credential must be
+    /// just as dead as the one the run held.
+    pub fn sdk_token_is_honoured(&self, task_id: &str) -> bool {
+        let minted: serde_json::Value =
+            ureq::post(&self.rest_url(&format!("/tasks/{task_id}/sdk-token")))
+                .send_json(serde_json::json!({}))
+                .expect("mint a task-scoped SDK token")
+                .into_json()
+                .expect("mint response is JSON");
+        let token = minted["token"].as_str().expect("a minted token");
+
+        match ureq::get(&self.rest_url("/sdk"))
+            .set("Authorization", &format!("AhSdkToken {token}"))
+            .call()
+        {
+            Ok(_) => true,
+            Err(ureq::Error::Status(403, _)) => false,
+            Err(err) => panic!("unexpected reply to an SDK-token probe: {err}"),
+        }
     }
 
     /// The PID of the private daemon this test started, if it started one.

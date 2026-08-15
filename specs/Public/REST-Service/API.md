@@ -1251,6 +1251,36 @@ Idempotency: pausing an already-paused task or stopping an already-stopped one r
 
 Response `404 Not Found` when the task does not exist. Response `502 Bad Gateway` when the per-session fan-out encountered transport errors for at least one session; the body still includes the partial result.
 
+#### Close a Task
+
+- `POST /api/v1/tasks/{id}/close`
+
+Records the terminal status a task reached. Unlike pause/resume/stop/cancel above, this does **not** fan out over sessions — it writes the task's own status, and is the only way a task with no sessions can become terminal.
+
+That case is not hypothetical: `ah exec` opens a task per workflow run and the run names no agent, so it has no session for `stop`/`DELETE` to act on and both would report `unchanged` forever. Ending the task is what revokes every task-scoped SDK token minted for it (see [Task-Orchestration-SDK.md](../Task-Orchestration-SDK.md) — "expires when the task reaches a terminal status"); a token's own JWT expiry is thirty days out, so a run that never closes its task leaves a live manager-scoped credential behind for a month.
+
+Request:
+
+```json
+{ "status": "completed" }
+```
+
+`status` must be `completed`, `failed` or `cancelled`; any other value is `400 Bad Request` rather than a silent no-op, because the caller's whole purpose is to end the task. `cancelled` means an operator called the work off; a process reporting its own outcome uses `completed` or `failed`.
+
+Response `200 OK`:
+
+```json
+{
+  "id": "01HVZ6K9T1N8S6M3V3Q3F0X5A1",
+  "status": "completed",
+  "changed": true
+}
+```
+
+Idempotent: a task that is already terminal keeps the status it reached and reports `changed: false`, so a retry after a dropped response cannot rewrite a `failed` run as `completed`. Response `404 Not Found` when the task does not exist or belongs to another tenant.
+
+**Authorization.** Normal REST authentication, and deliberately **not** part of the SDK allowlist: a task-scoped SDK token must not be able to terminate its own task, or a prompt-injected loop could revoke its supervisor's credential and abandon the work while the run still reported success.
+
 #### Send Prompt to Existing Session
 
 - `POST /api/v1/sessions/{id}/prompt`
