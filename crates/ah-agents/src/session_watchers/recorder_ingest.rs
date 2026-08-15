@@ -28,7 +28,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use ah_core::agent_paths::{
-    goose_data_home_env_var, goose_sessions_dir, goose_sessions_dir_under_data_home,
+    GOOSE_PATH_ROOT_ENV_VAR, goose_data_home_env_var, goose_sessions_dir,
+    goose_sessions_dir_under_data_home, goose_sessions_dir_under_path_root,
 };
 use ah_core::observed_events::AgentType;
 use fs2::FileExt as _;
@@ -414,23 +415,34 @@ fn native_session_watch_roots(agent: &AgentType, env: &[(String, String)]) -> Ve
             }
         }
         AgentType::Goose => {
-            // Goose's session store is PLATFORM-SPECIFIC: it resolves its data
-            // dir through `etcetera`, whose Windows strategy anchors on
-            // `%APPDATA%` and ignores `XDG_DATA_HOME` entirely. Watching the XDG
-            // path on Windows observes a directory goose never writes, so every
-            // root here goes through the shared derivation in
-            // `ah_core::agent_paths` — including which env var carries the
-            // platform's data-home root.
-            if let Some(data_home) =
-                child_env_lookup(env, goose_data_home_env_var()).map(PathBuf::from)
+            // Goose 1.28 checks GOOSE_PATH_ROOT before its platform strategy.
+            // Honour an explicit child override first; otherwise derive the
+            // platform-specific etcetera root (XDG data on unix, roaming
+            // APPDATA on Windows). Watching lower-precedence roots when an
+            // explicit path root exists would miss the real store and could
+            // ingest unrelated state.
+            if let Some(path_root) =
+                child_env_lookup(env, GOOSE_PATH_ROOT_ENV_VAR).map(PathBuf::from)
             {
                 push(
                     &mut roots,
-                    Some(goose_sessions_dir_under_data_home(&data_home)),
+                    Some(goose_sessions_dir_under_path_root(&path_root)),
                 );
-            } else if let Some(home) = explicit_child_home(env) {
-                push(&mut roots, Some(goose_sessions_dir(&home)));
+            } else {
+                if let Some(data_home) =
+                    child_env_lookup(env, goose_data_home_env_var()).map(PathBuf::from)
+                {
+                    push(
+                        &mut roots,
+                        Some(goose_sessions_dir_under_data_home(&data_home)),
+                    );
+                } else if let Some(home) = explicit_child_home(env) {
+                    push(&mut roots, Some(goose_sessions_dir(&home)));
+                }
             }
+            // `ah goose` wrappers provision their native home below an explicit
+            // AH_HOME and remove GOOSE_PATH_ROOT in GooseAgent::prepare_launch.
+            // Retain that second explicit producer root when present.
             push(
                 &mut roots,
                 explicit_ah_managed_native_home(agent, env).map(|h| goose_sessions_dir(&h)),
@@ -510,7 +522,12 @@ fn is_native_session_file(path: &Path, agent: &AgentType) -> bool {
     let path_str = path.to_string_lossy().replace('\\', "/");
     match agent {
         AgentType::ClaudeCode => path.extension().is_some_and(|ext| ext == "jsonl"),
-        AgentType::Goose => path.extension().is_some_and(|ext| ext == "jsonl" || ext == "db"),
+        AgentType::Goose => {
+            path.extension().is_some_and(|ext| ext == "jsonl")
+                || path
+                    .file_name()
+                    .is_some_and(|name| name == ah_core::agent_paths::GOOSE_SESSIONS_DB_FILE)
+        }
         AgentType::Codex => {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 return false;
@@ -1508,7 +1525,10 @@ fn is_opencode_sqlite_store(path: &Path, agent: &AgentType) -> bool {
 }
 
 fn is_goose_sqlite_store(path: &Path, agent: &AgentType) -> bool {
-    matches!(agent, AgentType::Goose) && path.extension().is_some_and(|ext| ext == "db")
+    matches!(agent, AgentType::Goose)
+        && path
+            .file_name()
+            .is_some_and(|name| name == ah_core::agent_paths::GOOSE_SESSIONS_DB_FILE)
 }
 
 fn is_shared_sqlite_store(path: &Path, agent: &AgentType) -> bool {
@@ -2012,7 +2032,7 @@ fn make_watcher(
     Some(match agent {
         AgentType::ClaudeCode => Box::new(ClaudeCodeSessionWatcher::new(path)),
         AgentType::Codex => Box::new(CodexSessionWatcher::new(path)),
-        AgentType::Goose if path.extension().is_some_and(|ext| ext == "db") => {
+        AgentType::Goose if is_goose_sqlite_store(&path, agent) => {
             Box::new(GooseSessionWatcher::new_pinned(path, session_id.to_owned()))
         }
         AgentType::Goose => Box::new(GooseSessionWatcher::new(path)),
@@ -2743,6 +2763,27 @@ mod tests {
         anyhow::ensure!(
             normalized.ends_with(expected_tail),
             "goose session store {normalized} does not end with {expected_tail}; {}",
+            log.failure_hint()
+        );
+
+        let explicit_path_root = PathBuf::from("/launch/isolated-goose-root");
+        let explicit_roots = native_session_watch_roots(
+            &AgentType::Goose,
+            &env(&[
+                (GOOSE_PATH_ROOT_ENV_VAR, "/launch/isolated-goose-root"),
+                ("HOME", "/developer/home-that-must-not-win"),
+                ("XDG_DATA_HOME", "/developer/xdg-that-must-not-win"),
+                ("APPDATA", "/developer/appdata-that-must-not-win"),
+            ]),
+        );
+        let expected_explicit = goose_sessions_dir_under_path_root(&explicit_path_root);
+        log.append(format!(
+            "explicit_path_root={} explicit_roots={explicit_roots:?}",
+            explicit_path_root.display()
+        ))?;
+        anyhow::ensure!(
+            explicit_roots == vec![expected_explicit],
+            "GOOSE_PATH_ROOT did not take exclusive precedence over lower state roots: {explicit_roots:?}; {}",
             log.failure_hint()
         );
 

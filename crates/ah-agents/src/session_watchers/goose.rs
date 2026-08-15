@@ -8,20 +8,22 @@
 //!
 //! # Session File Location
 //!
-//! Goose session files are stored in goose's PLATFORM-SPECIFIC sessions
+//! Goose session state is stored in goose's PLATFORM-SPECIFIC sessions
 //! directory (see [`ah_core::agent_paths::goose_sessions_dir`], which documents
 //! goose's own `etcetera` resolution):
 //! ```text
-//! unix:    ~/.local/share/goose/sessions/YYYYMMDD_HHMMSS.jsonl
-//! Windows: %APPDATA%\Block\goose\data\sessions\YYYYMMDD_HHMMSS.jsonl
+//! unix:    ~/.local/share/goose/sessions/sessions.db
+//! Windows: %APPDATA%\Block\goose\data\sessions\sessions.db
 //! ```
 //!
-//! The filename includes the session start timestamp.
+//! Goose 1.28 uses one shared SQLite database in WAL mode. Legacy releases'
+//! per-session `YYYYMMDD_HHMMSS.jsonl` transcripts remain supported.
 //!
 //! # Entry Format
 //!
-//! The first line is a header with session metadata (working_dir, model, provider,
-//! session_id, etc.). Subsequent lines are messages with role and content blocks.
+//! SQLite sessions are selected by id and read from the structured `sessions`
+//! and `messages` tables. In legacy JSONL, the first line is a metadata header
+//! and subsequent lines are role/content messages.
 //!
 //! # Usage
 //!
@@ -29,8 +31,8 @@
 //! use ah_agents::session_watchers::GooseSessionWatcher;
 //! use std::path::PathBuf;
 //!
-//! let path = PathBuf::from("/home/user/.local/share/goose/sessions/20250115_120000.jsonl");
-//! let mut watcher = GooseSessionWatcher::new(path);
+//! let path = PathBuf::from("/home/user/.local/share/goose/sessions/sessions.db");
+//! let mut watcher = GooseSessionWatcher::new_pinned(path, "20260815_1".to_string());
 //!
 //! let mut rx = watcher.start(true).await?;
 //! while let Some(event) = rx.recv().await {
@@ -38,7 +40,7 @@
 //! }
 //! ```
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -46,6 +48,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use ah_core::observed_events::AgentType;
 use async_trait::async_trait;
 use rusqlite::{Connection, OpenFlags};
+use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::sync::mpsc;
@@ -62,14 +66,14 @@ use crate::goose::{GooseContentBlock, GooseHeader, GooseMessage};
 
 /// Goose session file watcher.
 ///
-/// This watcher monitors a Goose session file (JSONL format) and emits
-/// [`SessionFileEvent`]s as new entries are written by Goose.
+/// This watcher monitors a current Goose SQLite store or a legacy JSONL
+/// transcript and emits [`SessionFileEvent`]s as entries are written.
 ///
 /// # Implementation Details
 ///
-/// Like other watchers, this uses polling-based file monitoring. The watcher
-/// tracks whether the header has been read (first line) to distinguish between
-/// header and message entries.
+/// Like other watchers, this uses polling. SQLite readers are pinned to a
+/// launch-owned session id when used by recorder ingestion; JSONL readers track
+/// whether the first metadata/header line has been consumed.
 #[derive(Debug)]
 pub struct GooseSessionWatcher {
     /// Path to the session file being watched
@@ -91,6 +95,67 @@ struct GooseSqliteWatchState {
     running: Arc<AtomicBool>,
     events_seen: Arc<AtomicU64>,
     caught_up: Arc<AtomicBool>,
+}
+
+/// Result envelope used by Goose's serialized tool request/response blocks.
+/// This mirrors `conversation::tool_result_serde` in Goose 1.28.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+enum GooseStoredResult<T> {
+    Success { value: T },
+    Error { error: String },
+}
+
+#[derive(Debug, Deserialize)]
+struct GooseStoredToolCall {
+    name: String,
+    #[serde(default)]
+    arguments: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum GooseStoredToolResponse {
+    Current {
+        #[serde(default)]
+        content: Vec<serde_json::Value>,
+        #[serde(default, rename = "isError")]
+        is_error: Option<bool>,
+    },
+    /// Goose 1.28 still accepts and can import the pre-CallToolResult shape,
+    /// whose successful value is the content array itself.
+    Legacy(Vec<serde_json::Value>),
+}
+
+/// Structured subset of Goose 1.28's `MessageContent` enum. Unknown variants
+/// remain forward-compatible and are ignored without scraping their JSON text.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+enum GooseStoredContentBlock {
+    Text {
+        text: String,
+    },
+    ToolRequest {
+        id: String,
+        #[serde(rename = "toolCall")]
+        tool_call: GooseStoredResult<GooseStoredToolCall>,
+    },
+    ToolResponse {
+        id: String,
+        #[serde(rename = "toolResult")]
+        tool_result: GooseStoredResult<GooseStoredToolResponse>,
+    },
+    Thinking {
+        thinking: String,
+    },
+    Reasoning {
+        text: String,
+    },
+    SystemNotification {
+        msg: String,
+    },
+    #[serde(other)]
+    Unsupported,
 }
 
 impl GooseSessionWatcher {
@@ -292,13 +357,11 @@ impl GooseSessionWatcher {
     /// Tool-response messages carry the `user` role in the DB, but we classify
     /// by block type first so they surface as `ToolResult`, not `UserMessage`.
     fn sqlite_content_block_to_entry(
-        block: &serde_json::Value,
+        block: GooseStoredContentBlock,
         role: &str,
     ) -> Option<SessionEntryType> {
-        match block.get("type").and_then(|t| t.as_str()).unwrap_or_default() {
-            "text" => {
-                let text =
-                    block.get("text").and_then(|t| t.as_str()).unwrap_or_default().to_string();
+        match block {
+            GooseStoredContentBlock::Text { text } => {
                 if role == "user" {
                     Some(SessionEntryType::UserMessage { content: text })
                 } else {
@@ -308,67 +371,119 @@ impl GooseSessionWatcher {
                     })
                 }
             }
-            "toolRequest" => {
-                let id = block.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-                let call = block.get("toolCall");
-                let value = call.and_then(|c| c.get("value")).or(call);
-                let tool_name = value
-                    .and_then(|v| v.get("name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let args = value
-                    .and_then(|v| v.get("arguments"))
-                    .cloned()
-                    .unwrap_or(serde_json::json!({}));
-                Some(SessionEntryType::ToolUse {
-                    tool_name,
+            GooseStoredContentBlock::ToolRequest { id, tool_call } => match tool_call {
+                GooseStoredResult::Success { value } => Some(SessionEntryType::ToolUse {
+                    tool_name: value.name,
                     tool_id: Some(id),
-                    args,
-                })
-            }
-            "toolResponse" => {
-                let id = block.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-                let result = block.get("toolResult");
-                let status = result.and_then(|r| r.get("status")).and_then(|v| v.as_str());
-                let is_error_flag = result
-                    .and_then(|r| r.get("value"))
-                    .and_then(|v| v.get("isError"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let is_error = matches!(status, Some("error")) || is_error_flag;
-                let content =
-                    result.and_then(|r| r.get("value")).map(|v| v.to_string()).unwrap_or_default();
-                Some(SessionEntryType::ToolResult {
+                    args: value.arguments.unwrap_or_else(|| serde_json::json!({})),
+                }),
+                GooseStoredResult::Error { error } => Some(SessionEntryType::Unknown {
+                    description: format!("Goose tool request {id} failed to deserialize: {error}"),
+                }),
+            },
+            GooseStoredContentBlock::ToolResponse { id, tool_result } => match tool_result {
+                GooseStoredResult::Success { value } => {
+                    let (content, is_error) = match value {
+                        GooseStoredToolResponse::Current { content, is_error } => {
+                            (content, is_error.unwrap_or(false))
+                        }
+                        GooseStoredToolResponse::Legacy(content) => (content, false),
+                    };
+                    Some(SessionEntryType::ToolResult {
+                        tool_id: id,
+                        content: Self::render_tool_response_content(&content),
+                        is_error,
+                    })
+                }
+                GooseStoredResult::Error { error } => Some(SessionEntryType::ToolResult {
                     tool_id: id,
-                    content,
-                    is_error,
+                    content: error,
+                    is_error: true,
+                }),
+            },
+            GooseStoredContentBlock::Thinking { thinking }
+            | GooseStoredContentBlock::Reasoning { text: thinking } => {
+                Some(SessionEntryType::AgentMessage {
+                    content: thinking,
+                    is_thinking: true,
                 })
             }
-            _ => None,
+            GooseStoredContentBlock::SystemNotification { msg } => {
+                Some(SessionEntryType::AgentMessage {
+                    content: msg,
+                    is_thinking: false,
+                })
+            }
+            GooseStoredContentBlock::Unsupported => None,
         }
     }
 
-    /// Read the most recently updated session's messages from a Goose SQLite
-    /// `sessions.db`, emitting only blocks not seen in a previous poll.
+    fn render_tool_response_content(content: &[serde_json::Value]) -> String {
+        content
+            .iter()
+            .map(|item| {
+                item.get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| item.to_string())
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Stable logical identity for one stored content block.
+    ///
+    /// Goose can replace a conversation by deleting and reinserting every
+    /// message row. SQLite row ids therefore are not durable deduplication
+    /// keys: using them replays the whole pre-compaction conversation. Hash the
+    /// serialized logical block plus its message-local position instead, and pair it with
+    /// an occurrence ordinal so two genuinely identical messages created in
+    /// the same second remain distinct.
+    fn sqlite_block_fingerprint(
+        role: &str,
+        created_timestamp: i64,
+        block_json: &str,
+        block_index: usize,
+    ) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        for bytes in [
+            role.as_bytes(),
+            &created_timestamp.to_le_bytes(),
+            block_json.as_bytes(),
+            &block_index.to_le_bytes(),
+        ] {
+            hasher.update(bytes.len().to_le_bytes());
+            hasher.update(bytes);
+        }
+        hasher.finalize().into()
+    }
+
+    /// Read one selected session's messages from a Goose SQLite `sessions.db`,
+    /// emitting only logical blocks not seen in a previous poll.
+    ///
+    /// An explicitly pinned id is preserved. A generic watcher selects the most
+    /// recently updated session once, then pins that id for its remaining life.
     fn read_latest_sqlite_events(
         db_path: &Path,
-        pinned_session_id: Option<&str>,
-        seen_blocks: &mut HashSet<String>,
+        selected_session_id: &mut Option<String>,
+        seen_blocks: &mut HashSet<([u8; 32], usize)>,
         start_from_end: bool,
         event_index: &mut u64,
     ) -> SessionWatcherResult<Vec<SessionFileEvent>> {
         let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
 
-        let session_id = match pinned_session_id {
-            Some(session_id) => session_id.to_owned(),
+        let session_id = match selected_session_id.as_ref() {
+            Some(session_id) => session_id.clone(),
             None => match conn.query_row(
                 "SELECT id FROM sessions ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 1",
                 [],
                 |row| row.get::<_, String>(0),
             ) {
-                Ok(id) => id,
+                Ok(id) => {
+                    *selected_session_id = Some(id.clone());
+                    id
+                }
                 Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(Vec::new()),
                 Err(e) => return Err(SessionWatcherError::Io(std::io::Error::other(e))),
             },
@@ -376,7 +491,7 @@ impl GooseSessionWatcher {
 
         let mut stmt = conn
             .prepare(
-                "SELECT id, role, content_json FROM messages \
+                "SELECT role, content_json, created_timestamp FROM messages \
                  WHERE session_id = ?1 \
                  ORDER BY created_timestamp, id",
             )
@@ -386,40 +501,80 @@ impl GooseSessionWatcher {
             .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
 
         let mut events = Vec::new();
+        let mut fingerprint_occurrences = HashMap::<[u8; 32], usize>::new();
         while let Some(row) =
             rows.next().map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?
         {
-            let message_row_id: i64 =
-                row.get(0).map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
             let role: String =
-                row.get(1).map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+                row.get(0).map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
             let content_json: String =
+                row.get(1).map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+            let created_timestamp: i64 =
                 row.get(2).map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
-            let blocks: serde_json::Value = serde_json::from_str(&content_json).map_err(|e| {
-                SessionWatcherError::JsonParse {
-                    offset: *event_index,
-                    message: format!("Failed to parse Goose SQLite content_json: {e}"),
+            let raw_blocks: Vec<serde_json::Value> = match serde_json::from_str(&content_json) {
+                Ok(blocks) => blocks,
+                Err(error) => {
+                    let fingerprint = Self::sqlite_block_fingerprint(
+                        &role,
+                        created_timestamp,
+                        &content_json,
+                        usize::MAX,
+                    );
+                    let occurrence = fingerprint_occurrences.entry(fingerprint).or_default();
+                    let block_key = (fingerprint, *occurrence);
+                    *occurrence = occurrence.saturating_add(1);
+                    if seen_blocks.insert(block_key) && !start_from_end {
+                        let mut event = SessionFileEvent::new(
+                            format!("goose-sqlite-{}", Uuid::new_v4()),
+                            SessionEntryType::Unknown {
+                                description: format!(
+                                    "Malformed Goose SQLite content_json in session {session_id}: {error}"
+                                ),
+                            },
+                            *event_index,
+                            AgentType::Goose,
+                        );
+                        event.raw_json = Some(content_json);
+                        events.push(event);
+                        *event_index += 1;
+                    }
+                    continue;
                 }
-            })?;
-            let Some(array) = blocks.as_array() else {
-                continue;
             };
-            for (block_idx, block) in array.iter().enumerate() {
-                let block_key = format!("{message_row_id}:{block_idx}");
+            for (block_idx, raw_block) in raw_blocks.into_iter().enumerate() {
+                let raw_block_json = raw_block.to_string();
+                let fingerprint = Self::sqlite_block_fingerprint(
+                    &role,
+                    created_timestamp,
+                    &raw_block_json,
+                    block_idx,
+                );
+                let occurrence = fingerprint_occurrences.entry(fingerprint).or_default();
+                let block_key = (fingerprint, *occurrence);
+                *occurrence = occurrence.saturating_add(1);
                 if !seen_blocks.insert(block_key) {
                     continue;
                 }
                 if start_from_end {
                     continue;
                 }
-                if let Some(entry_type) = Self::sqlite_content_block_to_entry(block, &role) {
+                let entry_type = match serde_json::from_value::<GooseStoredContentBlock>(raw_block)
+                {
+                    Ok(block) => Self::sqlite_content_block_to_entry(block, &role),
+                    Err(error) => Some(SessionEntryType::Unknown {
+                        description: format!(
+                            "Malformed Goose SQLite content block in session {session_id}: {error}"
+                        ),
+                    }),
+                };
+                if let Some(entry_type) = entry_type {
                     let mut event = SessionFileEvent::new(
                         format!("goose-sqlite-{}", Uuid::new_v4()),
                         entry_type,
                         *event_index,
                         AgentType::Goose,
                     );
-                    event.raw_json = Some(block.to_string());
+                    event.raw_json = Some(raw_block_json);
                     events.push(event);
                     *event_index += 1;
                 }
@@ -433,13 +588,13 @@ impl GooseSessionWatcher {
     /// blocks as [`SessionFileEvent`]s. Mirrors the OpenCode SQLite watch loop.
     async fn watch_loop_sqlite(
         db_path: PathBuf,
-        pinned_session_id: Option<String>,
+        mut selected_session_id: Option<String>,
         state: GooseSqliteWatchState,
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
         start_from_end: bool,
     ) {
-        let mut seen_blocks: HashSet<String> = HashSet::new();
+        let mut seen_blocks: HashSet<([u8; 32], usize)> = HashSet::new();
         let mut event_index = state.events_seen.load(Ordering::Relaxed);
         let mut first_read = true;
 
@@ -460,7 +615,7 @@ impl GooseSessionWatcher {
             state.caught_up.store(false, Ordering::Relaxed);
             match Self::read_latest_sqlite_events(
                 &db_path,
-                pinned_session_id.as_deref(),
+                &mut selected_session_id,
                 &mut seen_blocks,
                 skip_existing,
                 &mut event_index,
@@ -753,10 +908,48 @@ impl SessionFileWatcher for GooseSessionWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
     use tempfile::TempDir;
     use tokio::fs;
     use tokio::io::AsyncWriteExt;
     use tokio::time::{Duration, timeout};
+
+    struct GooseWatcherTestLog {
+        path: PathBuf,
+    }
+
+    impl GooseWatcherTestLog {
+        fn new(test_name: &str) -> anyhow::Result<Self> {
+            let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target/test-logs/goose-session-watcher");
+            std::fs::create_dir_all(&directory)
+                .with_context(|| format!("create test log directory {}", directory.display()))?;
+            let path = directory.join(format!(
+                "{test_name}-{}-{}.log",
+                std::process::id(),
+                Uuid::new_v4()
+            ));
+            std::fs::write(&path, format!("test={test_name}\n"))
+                .with_context(|| format!("initialize test log {}", path.display()))?;
+            Ok(Self { path })
+        }
+
+        fn append(&self, content: impl AsRef<str>) -> anyhow::Result<()> {
+            use std::io::Write as _;
+
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&self.path)
+                .with_context(|| format!("open test log {}", self.path.display()))?;
+            writeln!(file, "{}", content.as_ref())
+                .with_context(|| format!("append test log {}", self.path.display()))
+        }
+
+        fn failure_hint(&self) -> String {
+            let size = std::fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+            format!("log={} ({size} bytes)", self.path.display())
+        }
+    }
 
     /// Helper to create a Goose header.
     fn make_header(session_id: &str) -> String {
@@ -1097,20 +1290,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_sqlite_watcher_pins_session_across_concurrent_updates() {
-        let temp_dir = TempDir::new().expect("create Goose SQLite fixture");
+    async fn test_sqlite_watcher_pins_session_across_concurrent_updates() -> anyhow::Result<()> {
+        let log = GooseWatcherTestLog::new("sqlite-pinning-and-compaction-deduplication")?;
+        let temp_dir = TempDir::new()
+            .with_context(|| format!("create Goose SQLite fixture; {}", log.failure_hint()))?;
         let db_path = temp_dir.path().join("sessions.db");
-        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target/test-logs/goose-session-watcher");
-        std::fs::create_dir_all(&log_dir).expect("create Goose watcher log directory");
-        let log_path = log_dir.join(format!(
-            "sqlite-pinning-{}-{}.log",
-            std::process::id(),
-            Uuid::new_v4()
-        ));
-        std::fs::write(&log_path, "test=sqlite-pinning\n").expect("initialize Goose watcher log");
 
-        let conn = Connection::open(&db_path).expect("create Goose database");
+        let conn = Connection::open(&db_path)
+            .with_context(|| format!("create Goose database; {}", log.failure_hint()))?;
         conn.execute_batch(
             "CREATE TABLE sessions (\
                  id TEXT PRIMARY KEY, working_dir TEXT NOT NULL, \
@@ -1121,14 +1308,14 @@ mod tests {
                  content_json TEXT NOT NULL, created_timestamp INTEGER NOT NULL\
              );",
         )
-        .expect("create Goose schema");
+        .with_context(|| format!("create Goose schema; {}", log.failure_hint()))?;
         conn.execute(
             "INSERT INTO sessions (id, working_dir, created_at, updated_at) \
              VALUES ('target', '/workspace', '2026-08-01 12:00:00', '2026-08-01 12:00:00'), \
                     ('foreign', '/foreign', '2026-08-01 12:00:01', '2026-08-01 12:00:02')",
             [],
         )
-        .expect("insert Goose sessions");
+        .with_context(|| format!("insert Goose sessions; {}", log.failure_hint()))?;
         conn.execute(
             "INSERT INTO messages (id, session_id, role, content_json, created_timestamp) \
              VALUES (1, 'target', 'assistant', ?1, 1), \
@@ -1138,20 +1325,23 @@ mod tests {
                 r#"[{"type":"text","text":"FOREIGN_INITIAL"}]"#,
             ],
         )
-        .expect("insert initial Goose messages");
+        .with_context(|| format!("insert initial Goose messages; {}", log.failure_hint()))?;
 
         let mut watcher = GooseSessionWatcher::new_pinned(db_path, "target".to_string());
-        let mut rx = watcher.start(false).await.expect("start pinned Goose watcher");
+        let mut rx = watcher
+            .start(false)
+            .await
+            .with_context(|| format!("start pinned Goose watcher; {}", log.failure_hint()))?;
         let first = timeout(Duration::from_secs(2), rx.recv())
             .await
-            .expect("target initial event timeout")
-            .expect("Goose watcher closed");
+            .with_context(|| format!("target initial event timeout; {}", log.failure_hint()))?
+            .with_context(|| format!("Goose watcher closed; {}", log.failure_hint()))?;
 
         conn.execute(
             "UPDATE sessions SET updated_at = '2026-08-01 12:00:03' WHERE id = 'foreign'",
             [],
         )
-        .expect("make foreign session newest");
+        .with_context(|| format!("make foreign session newest; {}", log.failure_hint()))?;
         conn.execute(
             "INSERT INTO messages (id, session_id, role, content_json, created_timestamp) \
              VALUES (3, 'foreign', 'assistant', ?1, 3), \
@@ -1161,34 +1351,373 @@ mod tests {
                 r#"[{"type":"text","text":"TARGET_APPENDED"}]"#,
             ],
         )
-        .expect("insert concurrent Goose updates");
+        .with_context(|| format!("insert concurrent Goose updates; {}", log.failure_hint()))?;
         let second = timeout(Duration::from_secs(2), rx.recv())
             .await
-            .expect("target appended event timeout")
-            .expect("Goose watcher closed");
+            .with_context(|| format!("target appended event timeout; {}", log.failure_hint()))?
+            .with_context(|| format!("Goose watcher closed; {}", log.failure_hint()))?;
         timeout(Duration::from_secs(2), async {
             while !watcher.is_caught_up() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
-        .expect("pinned Goose watcher did not report caught up");
-        watcher.stop().await.expect("stop pinned Goose watcher");
+        .with_context(|| {
+            format!(
+                "pinned Goose watcher did not report caught up; {}",
+                log.failure_hint()
+            )
+        })?;
+
+        // Goose's replace_conversation path deletes and reinserts the complete
+        // conversation during compaction. New SQLite row ids must not replay
+        // the already-forwarded logical blocks; only the genuinely new block
+        // is eligible after replacement.
+        conn.execute("DELETE FROM messages WHERE session_id = 'target'", [])
+            .with_context(|| {
+                format!(
+                    "delete target rows for compaction replacement; {}",
+                    log.failure_hint()
+                )
+            })?;
+        conn.execute(
+            "INSERT INTO messages (id, session_id, role, content_json, created_timestamp) \
+             VALUES (5, 'target', 'assistant', ?1, 1), \
+                    (6, 'target', 'assistant', ?2, 4), \
+                    (7, 'target', 'assistant', ?3, 5)",
+            rusqlite::params![
+                r#"[{"type":"text","text":"TARGET_INITIAL"}]"#,
+                r#"[{"type":"text","text":"TARGET_APPENDED"}]"#,
+                r#"[{"type":"text","text":"TARGET_AFTER_COMPACTION"}]"#,
+            ],
+        )
+        .with_context(|| {
+            format!(
+                "replace compacted Goose conversation; {}",
+                log.failure_hint()
+            )
+        })?;
+        let third = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .with_context(|| {
+                format!(
+                    "post-compaction target event timeout; {}",
+                    log.failure_hint()
+                )
+            })?
+            .with_context(|| {
+                format!(
+                    "Goose watcher closed after compaction; {}",
+                    log.failure_hint()
+                )
+            })?;
+        watcher
+            .stop()
+            .await
+            .with_context(|| format!("stop pinned Goose watcher; {}", log.failure_hint()))?;
 
         let rendered = format!(
-            "first={first:?}\nsecond={second:?}\ncaught_up={}\n",
+            "first={first:?}\nsecond={second:?}\nthird={third:?}\ncaught_up={}\n",
             watcher.is_caught_up()
         );
-        std::fs::write(&log_path, &rendered).expect("write Goose watcher log");
-        assert!(
+        log.append(&rendered)?;
+        anyhow::ensure!(
             rendered.contains("TARGET_INITIAL") && rendered.contains("TARGET_APPENDED"),
-            "pinned target events were not preserved; log={}",
-            log_path.display()
+            "pinned target events were not preserved; {}",
+            log.failure_hint()
         );
-        assert!(
+        anyhow::ensure!(
             !rendered.contains("FOREIGN"),
-            "a newer foreign Goose session took over the pinned watcher; log={}",
-            log_path.display()
+            "a newer foreign Goose session took over the pinned watcher; {}",
+            log.failure_hint()
         );
+        anyhow::ensure!(
+            matches!(
+                third.entry_type,
+                SessionEntryType::AgentMessage { ref content, .. }
+                    if content == "TARGET_AFTER_COMPACTION"
+            ),
+            "compaction replayed an already-seen Goose block: {third:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Goose 1.28 writes all sessions to `sessions.db` with WAL journaling.
+    /// Prove the public path inference selects the SQLite watcher and that the
+    /// watcher reads both committed WAL rows and later appends without relying
+    /// on the removed per-session JSONL format.
+    #[tokio::test]
+    async fn test_goose_128_wal_store_is_discovered_and_captured() -> anyhow::Result<()> {
+        let log = GooseWatcherTestLog::new("goose-1.28-wal-discovery-capture")?;
+        let temp = TempDir::new().context("create Goose 1.28 fixture")?;
+        let sessions_dir = ah_core::agent_paths::goose_sessions_dir(temp.path());
+        std::fs::create_dir_all(&sessions_dir).with_context(|| {
+            format!(
+                "create isolated Goose sessions directory; {}",
+                log.failure_hint()
+            )
+        })?;
+        let database = sessions_dir.join(ah_core::agent_paths::GOOSE_SESSIONS_DB_FILE);
+        let connection = Connection::open(&database)
+            .with_context(|| format!("create sessions.db; {}", log.failure_hint()))?;
+        let journal_mode = connection
+            .query_row("PRAGMA journal_mode = WAL", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .with_context(|| format!("enable Goose WAL mode; {}", log.failure_hint()))?;
+        log.append(format!(
+            "database={}\njournal_mode={journal_mode}",
+            database.display()
+        ))?;
+        anyhow::ensure!(
+            journal_mode.eq_ignore_ascii_case("wal"),
+            "Goose fixture did not enter WAL mode: {journal_mode}; {}",
+            log.failure_hint()
+        );
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_version (\
+                     version INTEGER PRIMARY KEY, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP\
+                 );\
+                 INSERT INTO schema_version (version) VALUES (8);\
+                 CREATE TABLE sessions (\
+                     id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', \
+                     description TEXT NOT NULL DEFAULT '', user_set_name BOOLEAN DEFAULT FALSE, \
+                     session_type TEXT NOT NULL DEFAULT 'user', working_dir TEXT NOT NULL, \
+                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, \
+                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, extension_data TEXT DEFAULT '{}', \
+                     total_tokens INTEGER, input_tokens INTEGER, output_tokens INTEGER, \
+                     accumulated_total_tokens INTEGER, accumulated_input_tokens INTEGER, \
+                     accumulated_output_tokens INTEGER, schedule_id TEXT, recipe_json TEXT, \
+                     user_recipe_values_json TEXT, provider_name TEXT, model_config_json TEXT, \
+                     goose_mode TEXT NOT NULL DEFAULT 'auto'\
+                 );\
+                 CREATE TABLE messages (\
+                     id INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT, \
+                     session_id TEXT NOT NULL REFERENCES sessions(id), role TEXT NOT NULL, \
+                     content_json TEXT NOT NULL, created_timestamp INTEGER NOT NULL, \
+                     timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP, tokens INTEGER, metadata_json TEXT\
+                 );",
+            )
+            .with_context(|| format!("create Goose 1.28 schema; {}", log.failure_hint()))?;
+        connection
+            .execute(
+                "INSERT INTO sessions (id, working_dir) VALUES (?1, ?2)",
+                rusqlite::params!["20260815_1", temp.path().to_string_lossy()],
+            )
+            .with_context(|| format!("insert Goose session; {}", log.failure_hint()))?;
+
+        let insert_message = |role: &str, timestamp: i64, content: serde_json::Value| {
+            connection.execute(
+                "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp) \
+                 VALUES (?1, '20260815_1', ?2, ?3, ?4)",
+                rusqlite::params![
+                    format!("msg-{timestamp}"),
+                    role,
+                    content.to_string(),
+                    timestamp
+                ],
+            )
+        };
+        insert_message(
+            "user",
+            1,
+            serde_json::json!([{"type":"text","text":"What is 2+2?"}]),
+        )
+        .with_context(|| format!("insert user message; {}", log.failure_hint()))?;
+        insert_message(
+            "assistant",
+            2,
+            serde_json::json!([
+                {"type":"reasoning","text":"Add the two integers."},
+                {"type":"toolRequest","id":"malformed-call","toolCall":{
+                    "status":"success","value":{"arguments":{"command":"missing name"}}
+                }},
+                {"type":"futureContent","payload":{"must":"be ignored"}},
+                {"type":"text","text":"The answer is 4."},
+                {"type":"toolRequest","id":"call-1","toolCall":{
+                    "status":"success","value":{"name":"developer__shell","arguments":{"command":"printf 4"}}
+                }}
+            ]),
+        )
+        .with_context(|| format!("insert assistant message; {}", log.failure_hint()))?;
+        connection
+            .execute(
+                "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp) \
+                 VALUES ('malformed-message', '20260815_1', 'assistant', 'not-json', 3)",
+                [],
+            )
+            .with_context(|| {
+                format!(
+                    "insert malformed Goose content_json; {}",
+                    log.failure_hint()
+                )
+            })?;
+        insert_message(
+            "user",
+            4,
+            serde_json::json!([
+                {"type":"toolResponse","id":"call-1","toolResult":{
+                    "status":"success","value":{"content":[{"type":"text","text":"4"}],"isError":null}
+                }},
+                {"type":"toolResponse","id":"legacy-call","toolResult":{
+                    "status":"success","value":[{"type":"text","text":"legacy output"}]
+                }}
+            ]),
+        )
+        .with_context(|| format!("insert tool result; {}", log.failure_hint()))?;
+
+        let wal_path = database.with_file_name("sessions.db-wal");
+        anyhow::ensure!(
+            wal_path.is_file(),
+            "Goose fixture did not retain its WAL sidecar; {}",
+            log.failure_hint()
+        );
+        let (mut watcher, agent_type) = crate::session_watchers::create_watcher_for_path(&database)
+            .await
+            .with_context(|| {
+                format!(
+                    "public watcher inference rejected sessions.db; {}",
+                    log.failure_hint()
+                )
+            })?;
+        anyhow::ensure!(
+            agent_type == AgentType::Goose,
+            "sessions.db inferred as {agent_type:?}; {}",
+            log.failure_hint()
+        );
+        let explicit_root_database = temp.path().join("explicit-root/data/sessions/sessions.db");
+        let unrelated_database = temp.path().join("unrelated/sessions.db");
+        anyhow::ensure!(
+            crate::session_watchers::infer_agent_type_from_path(&explicit_root_database)
+                == AgentType::Goose,
+            "valid GOOSE_PATH_ROOT sessions.db was not inferred as Goose: {}; {}",
+            explicit_root_database.display(),
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            matches!(
+                crate::session_watchers::infer_agent_type_from_path(&unrelated_database),
+                AgentType::Unknown(_)
+            ),
+            "arbitrary sessions.db was inferred as Goose: {}; {}",
+            unrelated_database.display(),
+            log.failure_hint()
+        );
+        let mut receiver = watcher
+            .start(false)
+            .await
+            .with_context(|| format!("start Goose SQLite watcher; {}", log.failure_hint()))?;
+
+        let mut events = Vec::new();
+        while events.len() < 8 {
+            events.push(
+                timeout(Duration::from_secs(2), receiver.recv())
+                    .await
+                    .with_context(|| format!("wait for WAL event; {}", log.failure_hint()))?
+                    .with_context(|| format!("Goose watcher closed; {}", log.failure_hint()))?,
+            );
+        }
+        connection
+            .execute(
+                "INSERT INTO sessions (id, working_dir, created_at, updated_at) \
+                 VALUES ('foreign-session', '/foreign', \
+                         datetime('now'), datetime('now', '+1 minute'))",
+                [],
+            )
+            .with_context(|| {
+                format!("insert concurrent foreign session; {}", log.failure_hint())
+            })?;
+        connection
+            .execute(
+                "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp) \
+                 VALUES ('foreign-message', 'foreign-session', 'assistant', ?1, 4)",
+                [r#"[{"type":"text","text":"FOREIGN_SESSION_LEAK"}]"#],
+            )
+            .with_context(|| format!("insert concurrent foreign message; {}", log.failure_hint()))?;
+        insert_message(
+            "assistant",
+            5,
+            serde_json::json!([{"type":"text","text":"Captured after the first WAL scan."}]),
+        )
+        .with_context(|| format!("append live WAL message; {}", log.failure_hint()))?;
+        events.push(
+            timeout(Duration::from_secs(2), receiver.recv())
+                .await
+                .with_context(|| format!("wait for appended WAL event; {}", log.failure_hint()))?
+                .with_context(|| {
+                    format!("Goose watcher closed after append; {}", log.failure_hint())
+                })?,
+        );
+        watcher
+            .stop()
+            .await
+            .with_context(|| format!("stop Goose watcher; {}", log.failure_hint()))?;
+
+        let rendered = format!(
+            "database={}\nwal={}\nevents={events:#?}",
+            database.display(),
+            wal_path.display()
+        );
+        log.append(&rendered)?;
+        anyhow::ensure!(
+            events
+                .iter()
+                .filter(|event| matches!(&event.entry_type, SessionEntryType::Unknown { .. }))
+                .count()
+                == 2,
+            "malformed Goose row/block content was not isolated while later events continued; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            !rendered.contains("FOREIGN_SESSION_LEAK"),
+            "generic Goose watcher switched away from its initially selected session; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            events.iter().any(|event| matches!(
+                &event.entry_type,
+                SessionEntryType::UserMessage { content } if content == "What is 2+2?"
+            )),
+            "Goose user request was not captured; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            events.iter().any(|event| matches!(
+                &event.entry_type,
+                SessionEntryType::AgentMessage { content, is_thinking: false }
+                    if content == "The answer is 4."
+            )),
+            "Goose assistant response was not captured; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            events.iter().any(|event| matches!(
+                &event.entry_type,
+                SessionEntryType::ToolResult { content, is_error: false, .. } if content == "4"
+            )),
+            "Goose structured tool response was not captured; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            events.iter().any(|event| matches!(
+                &event.entry_type,
+                SessionEntryType::ToolResult { content, is_error: false, .. }
+                    if content == "legacy output"
+            )),
+            "Goose legacy-import tool response was not captured; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            events.iter().any(|event| event
+                .message_content()
+                .is_some_and(|content| content == "Captured after the first WAL scan.")),
+            "Goose watcher did not observe a live WAL append; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
     }
 }

@@ -37,7 +37,7 @@
 //! |-------+----------------------|
 //! | Claude Code | `~/.claude/projects/<encoded-path>/<session-id>.jsonl` |
 //! | Codex | `~/.codex/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl` |
-//! | Goose | `<goose sessions dir>/YYYYMMDD_HHMMSS.jsonl` (platform-specific: `~/.local/share/goose/sessions` on unix, `%APPDATA%\Block\goose\data\sessions` on Windows — see `ah_core::agent_paths`) |
+//! | Goose | `<goose sessions dir>/sessions.db` (current, shared SQLite/WAL) or legacy `YYYYMMDD_HHMMSS.jsonl` (platform-specific directory; see `ah_core::agent_paths`) |
 //! | Grok Build | `~/.grok/sessions/<encoded-cwd>/<session-uuid>/chat_history.jsonl` |
 //! | OpenCode 1.1.x | `~/.local/share/opencode/storage/session/{projectID}/ses_*.json` |
 //!
@@ -462,7 +462,7 @@ pub trait SessionFileWatcher: Send + Sync {
 /// assert_eq!(infer_agent_type_from_path(path), AgentType::Codex);
 ///
 /// // Goose session file
-/// let path = Path::new("/home/user/.local/share/goose/sessions/20250115_143022.jsonl");
+/// let path = Path::new("/home/user/.local/share/goose/sessions/sessions.db");
 /// assert_eq!(infer_agent_type_from_path(path), AgentType::Goose);
 /// ```
 pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
@@ -496,21 +496,40 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
         return AgentType::Codex;
     }
 
-    // Goose legacy per-session files, whose directory is platform-specific:
-    //   unix:    ~/.local/share/goose/sessions/YYYYMMDD_HHMMSS.jsonl
-    //   Windows: %APPDATA%\Block\goose\data\sessions\YYYYMMDD_HHMMSS.jsonl
+    // Goose's current shared SQLite store and legacy per-session files, whose
+    // directory is platform-specific:
+    //   unix:    ~/.local/share/goose/sessions/{sessions.db,*.jsonl}
+    //   Windows: %APPDATA%\Block\goose\data\sessions\{sessions.db,*.jsonl}
     // Classification runs on paths that may have been produced on ANOTHER
     // platform (e.g. inspecting a captured session tree), so accept both
     // layouts regardless of the host. See `ah_core::agent_paths` for goose's
     // own `etcetera` resolution.
-    if path_str.ends_with(".jsonl")
-        && [
-            ah_core::agent_paths::GOOSE_POSIX_DATA_DIR_SUFFIX,
-            ah_core::agent_paths::GOOSE_WINDOWS_DATA_DIR_SUFFIX,
-        ]
-        .iter()
-        .any(|data_dir| path_str.contains(&format!("{data_dir}/sessions/")))
-    {
+    let file_name = path.file_name().and_then(|name| name.to_str());
+    let is_goose_session_file = file_name.is_some_and(|name| {
+        name == ah_core::agent_paths::GOOSE_SESSIONS_DB_FILE || name.ends_with(".jsonl")
+    });
+    let is_platform_goose_layout = [
+        ah_core::agent_paths::GOOSE_POSIX_DATA_DIR_SUFFIX,
+        ah_core::agent_paths::GOOSE_WINDOWS_DATA_DIR_SUFFIX,
+    ]
+    .iter()
+    .any(|data_dir| path_str.contains(&format!("{data_dir}/sessions/")));
+    // With an explicit GOOSE_PATH_ROOT, Goose uses
+    // `<arbitrary-root>/data/sessions/sessions.db`. The arbitrary prefix makes
+    // suffix classification impossible, so recognize only the exact database
+    // filename and exact `data/sessions` leaves. Do not broaden legacy JSONL or
+    // arbitrary `.db` inference.
+    let is_explicit_path_root_database = file_name
+        == Some(ah_core::agent_paths::GOOSE_SESSIONS_DB_FILE)
+        && path.parent().and_then(Path::file_name).and_then(|name| name.to_str())
+            == Some("sessions")
+        && path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            == Some("data");
+    if is_goose_session_file && (is_platform_goose_layout || is_explicit_path_root_database) {
         return AgentType::Goose;
     }
 

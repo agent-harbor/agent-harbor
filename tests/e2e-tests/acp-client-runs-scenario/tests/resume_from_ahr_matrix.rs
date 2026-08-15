@@ -56,6 +56,7 @@ use ah_agents::qwen_session::QwenSessionWriter;
 use ah_core::{
     AgentSessionWriter, AgentType as CoreAgentType, ObservedEvent, ObservedEventKind,
     ObservedEventTimeline, SessionMetadata, ToolResult as AhToolResult,
+    agent_paths::{GOOSE_PATH_ROOT_ENV_VAR, goose_isolated_home_env},
     prepare_gemini_session_path,
 };
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
@@ -2953,7 +2954,7 @@ fn assert_goose_db_contains_required_history(db_path: &Path) {
 /// `<home>/AppData/Roaming/Block/goose/data/sessions/sessions.db`, the
 /// `etcetera` Windows-strategy layout the real goose binary reads (author
 /// `Block`, app `goose`, `data` subdir) once `APPDATA` is redirected into
-/// `home` — see [`goose_appdata_dir`].
+/// `home` through the shared isolated Goose environment.
 ///
 /// This delegates to the SINGLE shared derivation used by the launcher
 /// (`GooseAgent`), the recorder's native watch roots and the session forker, so
@@ -2961,12 +2962,6 @@ fn assert_goose_db_contains_required_history(db_path: &Path) {
 /// against.
 fn goose_sessions_db_path(home: &Path) -> PathBuf {
     ah_core::agent_paths::goose_sessions_db_path(home)
-}
-
-/// The roaming `APPDATA` directory inside an isolated `home` (Windows only).
-#[cfg(windows)]
-fn goose_appdata_dir(home: &Path) -> PathBuf {
-    home.join("AppData").join("Roaming")
 }
 
 /// SW1 fallback entry point: resolve `goose` via `which::which` when
@@ -3114,12 +3109,6 @@ async fn run_resume_from_ahr_goose_impl(
     // OPENAI_HOST; OPENAI_BASE_PATH supplies the `/v1/chat/completions` suffix.
     let base_host = format!("http://127.0.0.1:{}", proxy.port());
     let base_url = format!("{base_host}/v1/chat/completions");
-    let xdg_data = resume_home.join(".local").join("share");
-    let xdg_config = resume_home.join(".config");
-    let xdg_state = resume_home.join(".local").join("state");
-    std::fs::create_dir_all(&xdg_config)?;
-    std::fs::create_dir_all(&xdg_state)?;
-
     let mut cmd = tokio::process::Command::new(&launch.program);
     cmd.args(&launch.prefix_args);
     cmd.arg("run")
@@ -3135,11 +3124,6 @@ async fn run_resume_from_ahr_goose_impl(
         .arg("test-model")
         .arg("--text")
         .arg("Continue from where you left off")
-        .env("HOME", &resume_home)
-        .env("USERPROFILE", &resume_home)
-        .env("XDG_DATA_HOME", &xdg_data)
-        .env("XDG_CONFIG_HOME", &xdg_config)
-        .env("XDG_STATE_HOME", &xdg_state)
         .env("GOOSE_PROVIDER", "openai")
         .env("GOOSE_MODEL", "test-model")
         .env("GOOSE_MODE", "auto")
@@ -3151,14 +3135,12 @@ async fn run_resume_from_ahr_goose_impl(
         .current_dir(&project_dir)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-
-    // On Windows goose resolves its data dir from APPDATA (etcetera Windows
-    // strategy), IGNORING XDG_DATA_HOME. Redirect APPDATA/LOCALAPPDATA into the
-    // isolated home so `--resume` reads the synthesized sessions.db we wrote to
-    // `goose_sessions_db_path` rather than the real user's store.
-    #[cfg(windows)]
-    cmd.env("APPDATA", goose_appdata_dir(&resume_home))
-        .env("LOCALAPPDATA", resume_home.join("AppData").join("Local"));
+    for (key, value) in goose_isolated_home_env(&resume_home) {
+        cmd.env(key, value);
+    }
+    // Goose 1.28 resolves this before HOME, XDG, or APPDATA. Never allow an
+    // inherited developer override to redirect a synthetic resume launch.
+    cmd.env_remove(GOOSE_PATH_ROOT_ENV_VAR);
 
     tracing::info!(
         "Launching: {} run --resume --session-id {} ...",

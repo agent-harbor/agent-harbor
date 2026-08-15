@@ -12,6 +12,7 @@ use crate::agent_handle::AgentHandle;
 use crate::agent_types::AgentType;
 use crate::config_gen;
 use crate::workspace_binaries;
+use ah_core::agent_paths::{GOOSE_PATH_ROOT_ENV_VAR, goose_isolated_home_env};
 use anyhow::{Context, Result};
 
 /// Minimal `config.toml` for non-interactive Grok synthetic HOME launches (M7).
@@ -121,6 +122,18 @@ impl AgentLauncher {
         }
 
         Ok(())
+    }
+
+    /// Keep every Goose path resolver inside this launcher's per-test root.
+    ///
+    /// Current Goose gives `GOOSE_PATH_ROOT` precedence over HOME and XDG, so
+    /// inherited developer state must be explicitly removed as well as replacing
+    /// all platform-specific home/data roots.
+    fn configure_goose_process_dirs(&self, cmd: &mut Command) {
+        for (key, value) in goose_isolated_home_env(&self.working_dir) {
+            cmd.env(key, value);
+        }
+        cmd.env_remove(GOOSE_PATH_ROOT_ENV_VAR);
     }
 
     /// Get a list of all available agent types
@@ -505,12 +518,8 @@ impl AgentLauncher {
         cmd.env("GOOSE_PROVIDER", "openai")
             .env("GOOSE_MODEL", "gpt-4o")
             .env("OPENAI_HOST", &host)
-            .env("OPENAI_API_KEY", &api_key)
-            // Goose resolves its config/data dirs from `HOME` on Unix and
-            // `USERPROFILE` on Windows; set both so the agent's state stays
-            // isolated in the per-test working directory.
-            .env("HOME", &self.working_dir)
-            .env("USERPROFILE", &self.working_dir);
+            .env("OPENAI_API_KEY", &api_key);
+        self.configure_goose_process_dirs(&mut cmd);
 
         // Set stdio for ACP communication
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -852,16 +861,14 @@ impl AgentLauncher {
             cmd.arg(arg);
         }
 
-        // Set environment variables for Goose's OpenAI provider and session file.
-        // HOME / USERPROFILE isolate Goose's config/data dirs in the per-test
-        // directory (Goose resolves them from `USERPROFILE` on Windows).
+        // Set provider/session variables, then enforce the complete isolated
+        // platform directory set below.
         cmd.env("GOOSE_PROVIDER", "openai")
             .env("GOOSE_MODEL", "gpt-4o")
             .env("OPENAI_HOST", &host)
             .env("OPENAI_API_KEY", &api_key)
-            .env("GOOSE_SESSION_FILE", session_file_path)
-            .env("HOME", &self.working_dir)
-            .env("USERPROFILE", &self.working_dir);
+            .env("GOOSE_SESSION_FILE", session_file_path);
+        self.configure_goose_process_dirs(&mut cmd);
 
         // Set stdio for ACP communication
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());

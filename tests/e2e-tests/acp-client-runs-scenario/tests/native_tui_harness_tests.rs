@@ -30,12 +30,53 @@
 
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::native_tui_harness::NativeTuiHarnessBuilder;
-use acp_client_runs_scenario::test_harness::TestHarness;
-use anyhow::Result;
+use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness};
+use ah_core::agent_paths::{goose_isolated_path_root, goose_sessions_db_path_under_path_root};
+use ah_rest_api_contract::SessionEvent;
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OpenFlags};
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::TempDir;
 use tracing::info;
+use uuid::Uuid;
+
+struct PersistentTestLog {
+    path: PathBuf,
+}
+
+impl PersistentTestLog {
+    fn new(test_name: &str) -> Result<Self> {
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-logs/native-tui-goose-live");
+        std::fs::create_dir_all(&directory)
+            .with_context(|| format!("create test log directory {}", directory.display()))?;
+        let path = directory.join(format!(
+            "{test_name}-{}-{}.log",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::write(&path, format!("test={test_name}\n"))
+            .with_context(|| format!("initialize test log {}", path.display()))?;
+        Ok(Self { path })
+    }
+
+    fn append(&self, content: impl AsRef<str>) -> Result<()> {
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&self.path)
+            .with_context(|| format!("open test log {}", self.path.display()))?;
+        writeln!(file, "{}", content.as_ref())
+            .with_context(|| format!("append test log {}", self.path.display()))
+    }
+
+    fn failure_hint(&self) -> String {
+        let size = std::fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+        format!("log={} ({size} bytes)", self.path.display())
+    }
+}
 
 /// Initialize logging for tests
 fn init_logging() {
@@ -235,6 +276,145 @@ async fn test_native_tui_harness_builder_configuration() -> Result<()> {
     assert!(harness.last_stop_reason().is_none());
 
     info!("Test completed successfully");
+    Ok(())
+}
+
+/// Run the packaged Goose through its real native TUI and production recorder.
+/// The test must obtain its response from the current SQLite store, while the
+/// recorder independently discovers that same store and persists the user
+/// request into the resulting AHR agent-event stream.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_goose_sqlite_session_is_captured_in_ahr() -> Result<()> {
+    let log = PersistentTestLog::new("live-goose-sqlite-session-is-captured-in-ahr")?;
+    let temp = TempDir::new().context("create isolated live Goose workspace")?;
+    let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+    let ahr_path = temp.path().join("goose-live.ahr");
+    let database = goose_sessions_db_path_under_path_root(&goose_isolated_path_root(temp.path()));
+    let wal_path = database.with_file_name("sessions.db-wal");
+    log.append(format!(
+        "workspace={}\nscenario={}\ndatabase={}\nahr={}",
+        temp.path().display(),
+        scenario_path.display(),
+        database.display(),
+        ahr_path.display()
+    ))?;
+    anyhow::ensure!(
+        scenario_path.is_file(),
+        "live Goose scenario is missing; {}",
+        log.failure_hint()
+    );
+
+    let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
+        .agent_type(AgentType::Goose)
+        .working_dir(temp.path().to_path_buf())
+        .timeout(Duration::from_secs(60))
+        .idle_timeout(Duration::from_secs(8))
+        .use_recorder(true)
+        .ahr_output_file(&ahr_path)
+        .build()
+        .await
+        .with_context(|| format!("build live Goose harness; {}", log.failure_hint()))?;
+
+    let drive_result =
+        tokio::time::timeout(Duration::from_secs(90), harness.send_prompt("What is 2+2?")).await;
+    let database_present_before_cleanup = database.is_file();
+    let wal_present_before_cleanup = wal_path.is_file();
+    log.append(format!(
+        "database_present_before_cleanup={database_present_before_cleanup}\n\
+         wal_present_before_cleanup={wal_present_before_cleanup}\n\
+         drive_result={drive_result:#?}"
+    ))?;
+    let cleanup_result = harness.cleanup().await;
+    let events = drive_result
+        .with_context(|| format!("live Goose drive exceeded 90s; {}", log.failure_hint()))?
+        .with_context(|| format!("live Goose drive failed; {}", log.failure_hint()))?;
+    cleanup_result.with_context(|| format!("clean up live Goose; {}", log.failure_hint()))?;
+
+    anyhow::ensure!(
+        database_present_before_cleanup && database.is_file(),
+        "packaged Goose did not create isolated sessions.db; {}",
+        log.failure_hint()
+    );
+    anyhow::ensure!(
+        wal_present_before_cleanup,
+        "packaged Goose never exposed its sessions.db WAL while live; {}",
+        log.failure_hint()
+    );
+    anyhow::ensure!(
+        events.iter().any(|event| matches!(
+            event,
+            TestEvent::Text { content, .. } if content == "The answer is 4."
+        )),
+        "native watcher did not capture Goose's exact assistant response; {}",
+        log.failure_hint()
+    );
+
+    let connection = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("open packaged Goose sessions.db; {}", log.failure_hint()))?;
+    let schema_version = connection
+        .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .with_context(|| format!("read Goose schema version; {}", log.failure_hint()))?;
+    let session_count = connection
+        .query_row("SELECT COUNT(*) FROM sessions", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .with_context(|| format!("count Goose sessions; {}", log.failure_hint()))?;
+    let message_count = connection
+        .query_row("SELECT COUNT(*) FROM messages", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .with_context(|| format!("count Goose messages; {}", log.failure_hint()))?;
+    anyhow::ensure!(
+        schema_version >= 8 && session_count == 1 && message_count >= 2,
+        "unexpected packaged Goose SQLite state: schema={schema_version} sessions={session_count} messages={message_count}; {}",
+        log.failure_hint()
+    );
+
+    let mut reader = ah_recorder::AhrReader::new(&ahr_path)
+        .with_context(|| format!("open live Goose AHR; {}", log.failure_hint()))?;
+    let ahr_events = reader
+        .read_all_events()
+        .with_context(|| format!("read live Goose AHR; {}", log.failure_hint()))?;
+    let mut recorded_session_events = Vec::new();
+    for event in &ahr_events {
+        if let ah_recorder::AhrEvent::AgentEvent { payload, .. } = event {
+            recorded_session_events.push(
+                serde_json::from_slice::<SessionEvent>(payload).with_context(|| {
+                    format!("parse live Goose AHR agent event; {}", log.failure_hint())
+                })?,
+            );
+        }
+    }
+    // The recorder emits orchestration metadata through the same AHR envelope.
+    // Exclude that control plane while requiring the native Goose projection to
+    // contain exactly the request and response, with no extra agent events.
+    let recorded_agent_events = recorded_session_events
+        .iter()
+        .filter(|event| !matches!(event, SessionEvent::Orchestration(_)))
+        .collect::<Vec<_>>();
+    log.append(format!(
+        "schema_version={schema_version}\nsession_count={session_count}\n\
+         message_count={message_count}\nevents={events:#?}\n\
+         ahr_events={ahr_events:#?}\nrecorded_session_events={recorded_session_events:#?}\n\
+         recorded_agent_events={recorded_agent_events:#?}"
+    ))?;
+    anyhow::ensure!(
+        recorded_agent_events.len() == 2
+            && matches!(
+                recorded_agent_events[0],
+                SessionEvent::UserInput(input) if input.content == b"What is 2+2?"
+            )
+            && matches!(
+                recorded_agent_events[1],
+                SessionEvent::Thought(entry)
+                    if entry.thought == b"The answer is 4." && entry.reasoning.is_none()
+            ),
+        "Goose AHR native agent events were not the exact ordered request/response pair: {recorded_agent_events:#?}; {}",
+        log.failure_hint()
+    );
+    log.append("result=ok")?;
     Ok(())
 }
 

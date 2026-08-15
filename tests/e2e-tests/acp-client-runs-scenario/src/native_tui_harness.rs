@@ -205,6 +205,10 @@ use ah_agents::output_matchers::{AgentOutputMatcher, get_matcher_for_agent};
 use ah_agents::session_watchers::{
     SessionEntryType, SessionFileEvent, SessionFileWatcher, create_watcher_for_path,
 };
+use ah_core::agent_paths::{
+    GOOSE_PATH_ROOT_ENV_VAR, GOOSE_SESSIONS_DB_FILE, goose_isolated_home_env,
+    goose_isolated_path_root, goose_sessions_dir_under_path_root,
+};
 use ah_scenario_format::Scenario;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -494,6 +498,35 @@ fn codex_trust_config_contents(working_dir: &Path) -> Result<String> {
     let mut root = toml::map::Map::new();
     root.insert("projects".to_string(), toml::Value::Table(projects));
     toml::to_string(&toml::Value::Table(root)).context("serialize codex trust config")
+}
+
+/// Render the complete isolated Goose environment as leading shell assignments.
+///
+/// The recorder parses these assignments and forwards them through its
+/// cross-platform `--env` contract. In particular, replacing GOOSE_PATH_ROOT
+/// with a launch-local root avoids the non-portable `env -u` executable wrapper
+/// while still overriding any inherited developer value.
+fn goose_isolated_shell_prefix(home: &Path) -> String {
+    let mut environment = goose_isolated_home_env(home);
+    environment.push((GOOSE_PATH_ROOT_ENV_VAR, goose_isolated_path_root(home)));
+    environment
+        .into_iter()
+        .map(|(key, value)| {
+            format!(
+                "{key}={}",
+                shell_escape::escape(value.to_string_lossy().into_owned().into())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Canonical recorder identity, deliberately independent of executable aliases
+/// such as `goose-local`, `codex-acp`, or `claude-agent-acp`.
+fn canonical_recorder_agent_software(agent: AgentType) -> Option<String> {
+    ah_domain_types::AgentSoftware::try_from(agent)
+        .ok()
+        .map(|software| software.cli_arg().to_owned())
 }
 
 /// Pre-write GitHub Copilot CLI config under `<home>/.copilot` so real copilot
@@ -1573,7 +1606,13 @@ impl NativeTuiHarness {
             headless: true, // Always headless for automated tests
             cols: Some(self.rec_cols),
             rows: Some(self.rec_rows),
-            agent_software: Some(self.agent_type.binary_name().to_string()),
+            // Recorder-side native session ingestion dispatches on the stable
+            // software identity, never on whichever executable alias happened
+            // to resolve on this host. Goose commonly launches through
+            // `goose-local`, which is not an AgentSoftware name; labeling that
+            // alias disabled its sessions.db watcher and degraded the AHR to PTY
+            // bytes only.
+            agent_software: canonical_recorder_agent_software(self.agent_type),
             native_tui_auto_answer: self.native_tui_auto_answer,
             no_monitoring,
             env_vars,
@@ -1798,12 +1837,24 @@ impl NativeTuiHarness {
                 }
             }
             AgentType::Goose => {
-                // Goose native mode
+                // Goose native mode. HOME alone is insufficient: etcetera
+                // honors ambient XDG/APPDATA values, and Goose 1.28 gives
+                // GOOSE_PATH_ROOT even higher precedence. Mirror the production
+                // Goose launcher so the live harness can never touch developer
+                // session state.
                 let host = format!("http://localhost:{proxy_port}");
                 cmd.env("GOOSE_PROVIDER", "openai");
                 cmd.env("GOOSE_MODEL", "gpt-4o");
                 cmd.env("OPENAI_HOST", &host);
                 cmd.env("OPENAI_API_KEY", "test-session");
+                cmd.env("GOOSE_TELEMETRY_OFF", "1");
+                for (key, value) in goose_isolated_home_env(&self.working_dir) {
+                    cmd.env(key, value);
+                }
+                cmd.env(
+                    GOOSE_PATH_ROOT_ENV_VAR,
+                    goose_isolated_path_root(&self.working_dir),
+                );
             }
             AgentType::Grok => {
                 // Grok native TUI mode with isolated state and local proxy auth.
@@ -2167,6 +2218,7 @@ impl NativeTuiHarness {
                 // native path (no recorder) goose keeps its default mode so the
                 // session completes without a dialog.
                 let host = format!("http://localhost:{proxy_port}");
+                let isolated_environment = goose_isolated_shell_prefix(&self.working_dir);
                 if self.use_recorder && self.native_tui_auto_answer {
                     // RA-Goose consent round-trip. First-hand from goose 1.28.0
                     // (goose-cli/src/session/mod.rs): the on-screen cliclack
@@ -2204,7 +2256,6 @@ impl NativeTuiHarness {
                         .unwrap()
                         .clone()
                         .unwrap_or_else(|| "Proceed with the task.".to_string());
-                    let home_str = self.working_dir.to_string_lossy().to_string();
                     // GOOSE_TELEMETRY_OFF=1 is LOAD-BEARING. Verified first-hand under
                     // a PTY: on a FRESH HOME (every test uses a fresh working dir),
                     // `goose run --interactive` FIRST renders an opt-in telemetry
@@ -2219,18 +2270,18 @@ impl NativeTuiHarness {
                     // "Goose would like to call the above tool, do you allow?" cliclack
                     // select renders for the recorder pipe to answer "Allow".
                     Ok(format!(
-                        "GOOSE_MODE=approve GOOSE_TELEMETRY_OFF=1 AH_CMDTRACE_LOG=0 \
+                        "{isolated_environment} GOOSE_MODE=approve GOOSE_TELEMETRY_OFF=1 AH_CMDTRACE_LOG=0 \
                          GOOSE_PROVIDER=openai GOOSE_MODEL=gpt-4o OPENAI_HOST={host} \
-                         OPENAI_API_KEY=test-session HOME={home} \
-                         {bin} run --interactive --text {prompt}",
+                         OPENAI_API_KEY=test-session {bin} run --interactive --text {prompt}",
                         host = shell_escape::escape(host.into()),
-                        home = shell_escape::escape(home_str.into()),
                         bin = self.agent_launch_words(self.agent_type.binary_name()),
                         prompt = shell_escape::escape(prompt.into()),
                     ))
                 } else {
                     Ok(format!(
-                        "GOOSE_PROVIDER=openai GOOSE_MODEL=gpt-4o OPENAI_HOST={} OPENAI_API_KEY=test-session {}",
+                        "{isolated_environment} GOOSE_TELEMETRY_OFF=1 GOOSE_PROVIDER=openai \
+                         GOOSE_MODEL=gpt-4o OPENAI_HOST={} OPENAI_API_KEY=test-session \
+                         {}",
                         shell_escape::escape(host.into()),
                         self.agent_launch_words(self.agent_type.binary_name())
                     ))
@@ -2909,7 +2960,7 @@ impl NativeTuiHarness {
     /// - OpenCode 1.1.x: `ses_*.json` in `{projectID}/` subdirectories
     /// - ClaudeCode: `*.jsonl`
     /// - Codex: `*.rollout.jsonl`
-    /// - Goose: `*.jsonl` (with YYYYMMDD_HHMMSS prefix)
+    /// - Goose 1.28+: `sessions.db`; legacy Goose: `*.jsonl`
     ///
     /// # OpenCode Subdirectory Search
     ///
@@ -3066,8 +3117,9 @@ impl NativeTuiHarness {
                     || file_name.ends_with(".rollout.jsonl")
             }
             AgentType::Goose => {
-                // Goose: *.jsonl (typically with YYYYMMDD_HHMMSS prefix)
-                file_name.ends_with(".jsonl")
+                // Goose 1.28 writes one shared SQLite/WAL store. Retain the
+                // per-session JSONL importer surface for older installations.
+                file_name == GOOSE_SESSIONS_DB_FILE || file_name.ends_with(".jsonl")
             }
             AgentType::Grok => {
                 // Grok: chat_history.jsonl under ~/.grok/sessions/<encoded-cwd>/<uuid>/
@@ -3129,7 +3181,8 @@ impl NativeTuiHarness {
     /// - OpenCode 1.1.x: `~/.local/share/opencode/storage/session/` (multi-directory structure)
     /// - ClaudeCode: `~/.claude/projects/<encoded-path>/`
     /// - Codex: `~/.codex/sessions/YYYY/MM/DD/`
-    /// - Goose: `~/.local/share/goose/sessions/`
+    /// - Goose: isolated `<working-dir>/.local/share/goose/sessions/` on unix
+    ///   (platform-equivalent path on Windows)
     ///
     /// # OpenCode 1.1.x Storage Format
     ///
@@ -3144,8 +3197,6 @@ impl NativeTuiHarness {
     ///
     /// See `crates/ah-agents/src/session_watchers/mod.rs` for session file patterns.
     fn get_session_directory(&self) -> Result<PathBuf> {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-
         let path = match self.agent_type {
             AgentType::OpenCode => self.working_dir.join(".local/share/opencode"),
             AgentType::ClaudeCode => {
@@ -3186,7 +3237,7 @@ impl NativeTuiHarness {
                 // `%APPDATA%\Block\goose\data\sessions` on Windows) — derive it
                 // from the single shared helper the launcher and the recorder
                 // watch roots use. See `ah_core::agent_paths`.
-                ah_core::agent_paths::goose_sessions_dir(Path::new(&home))
+                goose_sessions_dir_under_path_root(&goose_isolated_path_root(&self.working_dir))
             }
             AgentType::Grok => {
                 // Grok: ~/.grok/sessions/<url-encoded-cwd>/<session-uuid>/
@@ -5527,6 +5578,134 @@ mod tests {
             "shell assignments after the Codex executable were misclassified as environment: {environment:?}; {}",
             log.failure_hint()
         );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// The direct PTY child, recorder shell child, watcher discovery, and
+    /// session-directory calculation must all agree on one isolated Goose
+    /// state tree. This catches both host XDG leakage and regressions back to
+    /// the legacy-only `*.jsonl` matcher.
+    #[tokio::test]
+    async fn goose_native_tui_uses_isolated_sqlite_session_store() -> Result<()> {
+        let log = NativeTuiTestLog::new("goose_native_tui_uses_isolated_sqlite_session_store")?;
+        let temp_dir = TempDir::new().context("create isolated Goose workspace")?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Goose)
+            .working_dir(temp_dir.path().to_path_buf())
+            .proxy_port(12_350)
+            .build()
+            .await
+            .with_context(|| format!("build Goose harness; {}", log.failure_hint()))?;
+
+        let direct = harness
+            .build_agent_command()
+            .with_context(|| format!("build direct Goose command; {}", log.failure_hint()))?;
+        let expected_environment = goose_isolated_home_env(temp_dir.path());
+        for (key, expected) in &expected_environment {
+            anyhow::ensure!(
+                direct.get_env(key) == Some(expected.as_os_str()),
+                "direct Goose command retained a host value for {key}: {:?}; {}",
+                direct.get_env(key),
+                log.failure_hint()
+            );
+        }
+        let expected_path_root = goose_isolated_path_root(temp_dir.path());
+        anyhow::ensure!(
+            direct.get_env(GOOSE_PATH_ROOT_ENV_VAR) == Some(expected_path_root.as_os_str()),
+            "direct Goose command did not override GOOSE_PATH_ROOT: {:?}; {}",
+            direct.get_env(GOOSE_PATH_ROOT_ENV_VAR),
+            log.failure_hint()
+        );
+
+        let recorder_command = harness
+            .build_agent_command_string()
+            .with_context(|| format!("build recorder Goose command; {}", log.failure_hint()))?;
+        let (recorder_environment, recorder_argv) =
+            crate::recorder_handle::split_recorder_command(&recorder_command)
+                .with_context(|| format!("parse recorder Goose command; {}", log.failure_hint()))?;
+        let recorder_environment =
+            recorder_environment.into_iter().collect::<std::collections::HashMap<_, _>>();
+        for (key, expected) in &expected_environment {
+            anyhow::ensure!(
+                recorder_environment.get(*key).map(String::as_str)
+                    == Some(expected.to_string_lossy().as_ref()),
+                "recorder Goose command retained a host value for {key}: {:?}; {}",
+                recorder_environment.get(*key),
+                log.failure_hint()
+            );
+        }
+        anyhow::ensure!(
+            recorder_environment.get(GOOSE_PATH_ROOT_ENV_VAR).map(String::as_str)
+                == Some(expected_path_root.to_string_lossy().as_ref()),
+            "recorder Goose child did not override GOOSE_PATH_ROOT: {:?}; {}",
+            recorder_environment.get(GOOSE_PATH_ROOT_ENV_VAR),
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            recorder_argv.first().map(String::as_str) == Some(AgentType::Goose.binary_name())
+                && !recorder_argv.iter().any(|argument| argument == "env"),
+            "recorder Goose argv retained a platform-specific env wrapper: {recorder_argv:?}; {}",
+            log.failure_hint()
+        );
+
+        let expected_sessions = goose_sessions_dir_under_path_root(&expected_path_root);
+        let actual_sessions = harness
+            .get_session_directory()
+            .with_context(|| format!("resolve Goose session directory; {}", log.failure_hint()))?;
+        anyhow::ensure!(
+            actual_sessions == expected_sessions,
+            "Goose watcher escaped isolated state: expected={} actual={}; {}",
+            expected_sessions.display(),
+            actual_sessions.display(),
+            log.failure_hint()
+        );
+        let database = actual_sessions.join(GOOSE_SESSIONS_DB_FILE);
+        anyhow::ensure!(
+            harness.matches_session_file_pattern(&database),
+            "native-TUI discovery rejected Goose sessions.db; {}",
+            log.failure_hint()
+        );
+        let (_, inferred) = create_watcher_for_path(&database)
+            .await
+            .with_context(|| format!("create Goose SQLite watcher; {}", log.failure_hint()))?;
+        anyhow::ensure!(
+            inferred == ah_core::observed_events::AgentType::Goose,
+            "generic watcher inferred sessions.db as {inferred:?}; {}",
+            log.failure_hint()
+        );
+
+        for agent in [
+            AgentType::OpenCode,
+            AgentType::Codex,
+            AgentType::ClaudeCode,
+            AgentType::Goose,
+            AgentType::Grok,
+            AgentType::Gemini,
+            AgentType::Qwen,
+            AgentType::Copilot,
+            AgentType::Amp,
+            AgentType::Cursor,
+            AgentType::AntiGravity,
+        ] {
+            let expected = ah_domain_types::AgentSoftware::try_from(agent)
+                .map_err(anyhow::Error::msg)?
+                .cli_arg();
+            anyhow::ensure!(
+                canonical_recorder_agent_software(agent).as_deref() == Some(expected),
+                "recorder identity followed an executable/proxy alias for {agent:?}; {}",
+                log.failure_hint()
+            );
+        }
+
+        log.append(format!(
+            "direct_environment={expected_environment:#?}\n\
+             recorder_command={recorder_command}\n\
+             recorder_argv={recorder_argv:?}\n\
+             sessions_db={}",
+            database.display()
+        ))?;
         log.append("result=ok")?;
         Ok(())
     }

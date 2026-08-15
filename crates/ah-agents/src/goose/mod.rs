@@ -89,7 +89,10 @@ use crate::traits::{
     AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
 };
 use crate::{binary_resolver, binary_resolver::ResolvedBinarySource};
-use ah_core::agent_paths::{goose_data_dir, goose_logs_dir, goose_sessions_dir};
+use ah_core::agent_paths::{
+    GOOSE_PATH_ROOT_ENV_VAR, goose_data_dir, goose_isolated_home_env, goose_logs_dir,
+    goose_sessions_dir,
+};
 use ah_domain_types::OutputFormat;
 use async_trait::async_trait;
 use regex::Regex;
@@ -412,28 +415,6 @@ impl AgentExecutor for GooseAgent {
         let model = Self::model(&config, provider.as_deref());
 
         let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
-        cmd.env("HOME", &config.home_dir);
-        cmd.env("USERPROFILE", &config.home_dir);
-        cmd.env("XDG_CONFIG_HOME", config.home_dir.join(".config"));
-        cmd.env("XDG_DATA_HOME", config.home_dir.join(".local/share"));
-        cmd.env("XDG_STATE_HOME", config.home_dir.join(".local/state"));
-        // On Windows goose resolves its config/data/state dirs through the
-        // `etcetera` WINDOWS strategy, which reads APPDATA / LOCALAPPDATA and
-        // IGNORES the XDG_* vars set above. Without these two the isolated home
-        // is a no-op for goose: it writes its session store to the invoking
-        // user's real `%APPDATA%\Block\goose\data\sessions\sessions.db`,
-        // contaminating (and being contaminated by) whatever is already there.
-        // The resume matrix already had to redirect these by hand — see
-        // `goose_sessions_db_path` in tests/e2e-tests/acp-client-runs-scenario/
-        // tests/resume_from_ahr_matrix.rs — which is the layout this mirrors.
-        #[cfg(windows)]
-        {
-            cmd.env("APPDATA", config.home_dir.join("AppData").join("Roaming"));
-            cmd.env(
-                "LOCALAPPDATA",
-                config.home_dir.join("AppData").join("Local"),
-            );
-        }
         cmd.env("AH_AGENT_WORKING_DIR", &config.working_dir);
         cmd.env("GOOSE_WORKING_DIR", &config.working_dir);
         cmd.env(
@@ -467,6 +448,16 @@ impl AgentExecutor for GooseAgent {
         for (key, value) in &config.env_vars {
             cmd.env(key, value);
         }
+
+        // State isolation is an invariant of `AgentLaunchConfig::home_dir`, not
+        // an optional caller hint. Apply it after generic overrides so an
+        // inherited or forwarded XDG/APPDATA value cannot redirect Goose back
+        // into the developer's profile. Goose 1.28 checks GOOSE_PATH_ROOT before
+        // every one of these variables, so it must be removed as well.
+        for (key, value) in goose_isolated_home_env(&config.home_dir) {
+            cmd.env(key, value);
+        }
+        cmd.env_remove(GOOSE_PATH_ROOT_ENV_VAR);
 
         if non_interactive || !prompt.trim().is_empty() {
             cmd.arg("run");
@@ -624,6 +615,7 @@ mod tests {
     use ah_domain_types::{AgentOutputConfig, AgentUiStyle};
     use std::collections::HashMap;
     use tempfile::TempDir;
+    use uuid::Uuid;
 
     fn test_config(home: &Path, work: &Path) -> AgentLaunchConfig {
         AgentLaunchConfig {
@@ -667,6 +659,24 @@ mod tests {
                 ))
             })
             .collect()
+    }
+
+    fn write_test_log(test_name: &str, content: &str) -> PathBuf {
+        let log_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-logs/goose-launch");
+        std::fs::create_dir_all(&log_dir).expect("create Goose launch test log directory");
+        let path = log_dir.join(format!(
+            "{test_name}-{}-{}.log",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::write(&path, content).expect("write Goose launch test log");
+        path
+    }
+
+    fn test_log_hint(path: &Path) -> String {
+        let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+        format!("log={} ({size} bytes)", path.display())
     }
 
     #[test]
@@ -769,42 +779,61 @@ mod tests {
         assert!(envs.values().all(|value| value != "ah-proxy-managed"));
     }
 
-    /// REGRESSION (Windows): goose resolves its config/data/state dirs through
-    /// `etcetera`'s WINDOWS strategy, which reads APPDATA / LOCALAPPDATA and
-    /// ignores the XDG_* vars. Publishing only XDG_* made the isolated home a
-    /// no-op for goose: it wrote `sessions.db` into the invoking user's real
-    /// `%APPDATA%\Block\goose\data\sessions\`, contaminating the developer's
-    /// store and leaving the per-version record matrix unable to find any
-    /// native session file.
-    #[cfg(windows)]
+    /// REGRESSION: Goose 1.28 prefers `GOOSE_PATH_ROOT`, then resolves its
+    /// platform directories from XDG on unix or APPDATA on Windows. Any one of
+    /// those inherited host values could bypass an isolated `HOME` and mutate
+    /// the developer's real `sessions.db`.
     #[tokio::test]
-    async fn test_goose_prepare_launch_isolates_windows_appdata() {
+    async fn test_goose_prepare_launch_isolates_every_state_root() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
         let agent = GooseAgent::new();
+        let mut config = test_config(home.path(), work.path());
+        config.env_vars = [
+            "HOME",
+            "USERPROFILE",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+            "APPDATA",
+            "LOCALAPPDATA",
+            GOOSE_PATH_ROOT_ENV_VAR,
+        ]
+        .into_iter()
+        .map(|key| (key.to_string(), format!("/developer/state/{key}")))
+        .collect();
 
-        let cmd = agent.prepare_launch(test_config(home.path(), work.path())).await.unwrap();
-        let envs: std::collections::HashMap<String, String> = cmd
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let envs = command_envs(&cmd);
+        let expected = goose_isolated_home_env(home.path())
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.to_string_lossy().into_owned()))
+            .collect::<HashMap<_, _>>();
+        let removed_path_root = cmd
             .as_std()
             .get_envs()
-            .filter_map(|(key, value)| {
-                value.map(|value| {
-                    (
-                        key.to_string_lossy().to_string(),
-                        value.to_string_lossy().to_string(),
-                    )
-                })
-            })
-            .collect();
-
-        assert_eq!(
-            envs.get("APPDATA").map(String::as_str),
-            Some(home.path().join("AppData").join("Roaming").to_str().unwrap()),
-            "goose's Windows data dir must be redirected into the isolated home"
+            .any(|(key, value)| key == GOOSE_PATH_ROOT_ENV_VAR && value.is_none());
+        let log_path = write_test_log(
+            "isolates-every-state-root",
+            &format!(
+                "home={}\nexpected={expected:#?}\nactual={envs:#?}\n\
+                 goose_path_root_removed={removed_path_root}\n",
+                home.path().display()
+            ),
         );
-        assert_eq!(
-            envs.get("LOCALAPPDATA").map(String::as_str),
-            Some(home.path().join("AppData").join("Local").to_str().unwrap()),
+        let hint = test_log_hint(&log_path);
+
+        for (key, expected_value) in expected {
+            assert_eq!(
+                envs.get(&key),
+                Some(&expected_value),
+                "Goose launch retained a host override for {key}; {hint}"
+            );
+        }
+        assert!(
+            removed_path_root,
+            "Goose's highest-precedence path override was not removed; {hint}"
         );
     }
 
