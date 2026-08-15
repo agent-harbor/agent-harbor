@@ -23,7 +23,7 @@ Read the review pack at `{{BUNDLE_PATH}}`.
 
 ## Required output
 
-Write `{{OUTPUT_PATH}}` — a JSON object and nothing else. Do NOT edit any specification file:
+Answer with a JSON object and nothing else. Do NOT edit any specification file:
 
 ```json
 { "openChallenges": ["<a framing question the design has not answered>", "..."] }

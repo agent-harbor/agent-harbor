@@ -91,22 +91,26 @@ const MODES: &[Mode] = &[
         ident: "spec_refine_rigid",
         driver: "drive_spec_refine_rigid",
         wired: false,
-        blocked_on: "`ah spec refine --loop rigid` still runs the native Rust round: the \
-                     ah-lib rigid loop does not yet carry delivery modes, the \
-                     design-as-planned voice lint, the gutting floor or the on-topic \
-                     review filter, so routing it would be a silent regression (M9)",
+        blocked_on: "`ah spec refine --loop rigid` now runs the ah-lib rigid loop, and its \
+                     review, frame-challenge and triage dispatches DO reach this scenario's \
+                     rules — two full rounds of them appear in the prompt trace. What it \
+                     cannot finish here is the APPLY step: applying findings in place is a \
+                     spawned agent SESSION (it has to be, or the gutting floor and the voice \
+                     lint would have nothing to protect), and this harness scripts the \
+                     agent-CLI seam only, so the apply prompt reaches no rule and the run \
+                     ends at `Session <id> failed`. Un-ignoring this also needs the `apply` \
+                     rule re-anchored: `write_to_target_after` names the NATIVE prompt's \
+                     `## Target File` heading, which the ah-lib prompt does not have (M11)",
     },
     Mode {
         ident: "spec_refine_smart",
         driver: "drive_spec_refine_smart",
         wired: false,
-        blocked_on: "`ah spec refine --loop smart` still runs the NATIVE campaign: the \
-                     workflow router maps `smart` to a fixed-round Manager-heartbeat loop, \
-                     a different stop condition from the supervisor-plus-relaunch-until- \
-                     converged campaign the mode means today, so the two definitions must \
-                     be reconciled first (M9). Either way the campaign is driven by a \
-                     supervisor SESSION and this scenario scripts the agent-CLI seam only \
-                     — the driver prompt matches no rule (M11)",
+        blocked_on: "`ah spec refine --loop smart` now runs the ah-lib smart loop — the \
+                     fixed round with a Manager heartbeat between rounds. Blocked here for \
+                     the same reason as rigid, plus the heartbeat itself: the apply step and \
+                     the Manager heartbeat are both spawned agent SESSIONS and this scenario \
+                     scripts the agent-CLI seam only (M11)",
     },
     Mode {
         ident: "spec_refine_agentic",

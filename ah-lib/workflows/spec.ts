@@ -41,6 +41,14 @@ specWorkflow.addOption('--rounds <n>', 'Cap the campaign at N rounds per subsyst
 specWorkflow.addOption('--until-converged', 'Run to the convergence gate (default)');
 specWorkflow.addOption('--guidance <text>', 'Operator steering guidance for the campaign');
 specWorkflow.addOption('--work-dir <dir>', 'Directory for bundles, reviews and round artifacts');
+specWorkflow.addOption('--project-dir <dir>', 'Directory the specification documents live in');
+specWorkflow.addOption(
+  '--delivery <mode>',
+  'How applied edits reach you (commit|no-commit|branch|pr)',
+);
+specWorkflow.addOption('--deep-research', 'Dispatch reviews in deep-research modality');
+specWorkflow.addOption('--deep-think', 'Dispatch reviews in deep-think modality (default)');
+specWorkflow.addOption('--instant', 'Dispatch reviews in instant modality');
 specWorkflow.addOption('--ledger-root <dir>', 'Directory holding the refinement ledger');
 specWorkflow.addOption('--agent <name>', 'Campaign agent for the agentic supervisor');
 specWorkflow.addOption('--pin-agent', 'Force the campaign agent for every role');
@@ -88,6 +96,11 @@ if (args.rounds) forwarded.push(`--rounds=${args.rounds}`);
 if (args.untilConverged) forwarded.push('--until-converged');
 if (args.guidance) forwarded.push(`--guidance=${args.guidance}`);
 if (args.workDir) forwarded.push(`--work-dir=${args.workDir}`);
+if (args.projectDir) forwarded.push(`--project-dir=${args.projectDir}`);
+if (args.delivery) forwarded.push(`--delivery=${args.delivery}`);
+if (args.deepResearch) forwarded.push('--deep-research');
+if (args.deepThink) forwarded.push('--deep-think');
+if (args.instant) forwarded.push('--instant');
 if (args.ledgerRoot) forwarded.push(`--ledger-root=${args.ledgerRoot}`);
 if (args.agent) forwarded.push(`--agent=${args.agent}`);
 if (args.pinAgent) forwarded.push('--pin-agent');

@@ -3372,7 +3372,8 @@ OPTIONS (refine / consolidate)
   --with-agents / --only-agents  Add / route to local agents (fed the same
                         prompt, told to use web research) as angles
   --deep-research | --deep-think | --instant  Query modality per angle
-                        (default: deep-research). Orthogonal to angle identity.
+                        (default: deep-think — it matches the proven manual review flow, and
+                        deep research is much slower). Orthogonal to angle identity.
   --attach-bundle <NAMES>   Attach named context bundles as query context
   --loop <MODE>         agentic (default) | rigid (weaker deterministic fallback)
   --until-converged     Run to the convergence (completeness) gate (default)
@@ -3442,6 +3443,22 @@ DESCRIPTION
   consolidate Removal/simplification/contradiction-resolution pass only.
   status      Render per-subsystem convergence signals from the ledger.
 
+INTERNAL SUB-TOOLS (hidden from `--help`; not a stable surface)
+  The refinement loop body runs in ah-lib and calls back into `ah` for the three
+  steps that must have exactly one implementation. They are hidden because they
+  are the loop's seam, not an operator's vocabulary, and calling them by hand
+  writes campaign state directly:
+  bundle       Resolve and write the project's refinement bundles, so a campaign
+               started from the CLI and one resumed by a loop refine the same
+               units under the same names.
+  record-round Append one round to the durable ledger. The ONLY writer of that
+               format; it re-derives `:convergence_verdict:` from the four-signal
+               gate, so what a caller supplies is the round's SIGNALS, never its
+               verdict. Supplying false signals by hand is the same as editing
+               the ledger file by hand, which the format has always permitted.
+  checkpoint   Commit one round's applied edits per `--delivery`, including the
+               `no-commit` sentinel.
+
 ARGUMENTS
   DESCRIPTION                Project description (new; optional if --from-features given)
   bundle-glob                Select subsystem bundles by name (refine/consolidate/status)
@@ -3459,8 +3476,17 @@ OPTIONS (refine / consolidate)
   --with-agents / --only-agents  Add / route to local agents (fed the same
                              review prompt, told to use web research) as reviewers
   --deep-research | --deep-think | --instant  Query modality per review
-                             (default: deep-research). Orthogonal to reviewer identity.
-  --loop <MODE>              agentic (default) | rigid (weaker deterministic fallback)
+                             (default: deep-think — it matches the proven manual review flow, and
+                             deep research is much slower). Orthogonal to reviewer identity.
+  --loop <MODE>              agentic (default, a supervising agent drives every step,
+                             and ends its own turn) | smart (the fixed round, with a
+                             mostly-stateless Manager deciding between rounds:
+                             continue, rotate lenses, force a consolidation pass, or
+                             stop) | rigid (the fixed round on a fixed cadence).
+                             In both fixed modes the stop is the mechanical
+                             convergence gate, re-read from the durable ledger after
+                             each round: a Manager `stop` ends the work and never
+                             certifies it.
   --until-converged          Run to the convergence gate (default)
   --rounds <N>               Cap the number of rounds instead
   --sandbox / --working-copy Standard workspace isolation (see `ah implement`);

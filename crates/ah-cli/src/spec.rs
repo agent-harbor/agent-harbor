@@ -69,6 +69,12 @@ pub enum SpecCommand {
     Consolidate(SpecConsolidateArgs),
     /// Render the spec refinement ledger status dashboard.
     Status(SpecStatusArgs),
+    /// Resolve and write the refinement bundles for a project (loop sub-tool).
+    Bundle(SpecBundleArgs),
+    /// Record one refinement round in the durable ledger (loop sub-tool).
+    RecordRound(SpecRecordRoundArgs),
+    /// Commit one round's applied edits per the delivery mode (loop sub-tool).
+    Checkpoint(SpecCheckpointArgs),
 }
 
 impl SpecArgs {
@@ -77,8 +83,11 @@ impl SpecArgs {
         match self.command {
             Some(SpecCommand::New(args)) => args.run(config, ah_lib).await,
             Some(SpecCommand::Refine(args)) => args.run(config, ah_lib).await,
-            Some(SpecCommand::Consolidate(args)) => args.run(config).await,
+            Some(SpecCommand::Consolidate(args)) => args.run(config, ah_lib).await,
             Some(SpecCommand::Status(args)) => args.run(config, ah_lib).await,
+            Some(SpecCommand::Bundle(args)) => args.run(config),
+            Some(SpecCommand::RecordRound(args)) => args.run(),
+            Some(SpecCommand::Checkpoint(args)) => args.run(),
             None => self.bare_new.run(config, ah_lib).await,
         }
     }
@@ -422,7 +431,118 @@ pub struct SpecConsolidateArgs {
 }
 
 impl SpecConsolidateArgs {
-    pub async fn run(self, config: &Config) -> Result<()> {
+    /// Execute `ah spec consolidate`.
+    ///
+    /// In the Spec domain the pass runs as the ah-lib `spec-consolidate` loop.
+    /// It is a full campaign step there, not a side effect: it records a
+    /// dedicated round in the durable ledger (the `consolidation_passes` counter
+    /// is what tells the convergence gate a subsystem has been consolidated), it
+    /// holds every rewritten document to the design-as-planned voice lint and
+    /// the gutting floor, and it commits per the delivery mode — the three
+    /// things the native `run_consolidation_pass` does and the earlier TypeScript
+    /// pass did not. Research and Plan consolidation stay native, because their
+    /// campaigns have not been ported.
+    pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
+        if matches!(self.domain, RefinementDomain::Spec) {
+            return self.run_via_engine(config, ah_lib).await;
+        }
+        self.run_native(config).await
+    }
+
+    async fn run_via_engine(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
+        let project_name = self.project_name.clone().ok_or_else(|| {
+            anyhow::anyhow!(
+                "`ah spec consolidate` requires --project-name so it can locate the spec suite \
+                 and refinement ledger."
+            )
+        })?;
+        let project_dir = self.output_dir.join(&project_name);
+        if !project_dir.exists() {
+            anyhow::bail!("Spec directory does not exist: {}", project_dir.display());
+        }
+        let refine_args = self.to_refine_args(&project_name);
+        let roster = refine_args
+            .resolve_forwarded_reviewer_roster("`ah spec consolidate`", config)
+            .await?;
+        let ledger_path = refine_args.bootstrap_refinement(&project_dir, None).await?;
+        let ledger_abs = ledger_path.canonicalize().unwrap_or_else(|_| ledger_path.clone());
+        let ledger_root = ledger_abs.parent().ok_or_else(|| {
+            anyhow::anyhow!("invalid refinement ledger path: {}", ledger_abs.display())
+        })?;
+        let project_abs = project_dir.canonicalize().unwrap_or_else(|_| project_dir.clone());
+        let repo_root = infer_refinement_repo_root(&project_dir)?;
+
+        let mut args = vec!["consolidate".to_string()];
+        args.push(format!("--project-name={project_name}"));
+        args.push(format!(
+            "--output-dir={}",
+            self.output_dir.to_string_lossy()
+        ));
+        args.push(format!("--project-dir={}", project_abs.to_string_lossy()));
+        args.push(format!("--ledger-root={}", ledger_root.to_string_lossy()));
+        // A standalone consolidation commits its collapse, exactly as the
+        // in-loop cadence does.
+        args.push(format!("--delivery={}", DeliveryMode::Commit.label()));
+        // A consolidation pass is mechanical collapse, not open-ended design
+        // thought, so it runs instant — matching the native pass.
+        args.push("--instant".to_string());
+        // The pass records a ledger ROUND, and a round's `:reviewers:` is what
+        // the gate's "≥2 clean independent reviewers" signal is read from, so the
+        // roster is resolved the same way a refine round resolves it (the native
+        // pass records `providers.iter().map(provider_perspective_key)` for the
+        // same reason). Recording an empty roster would un-converge a converged
+        // subsystem the moment someone ran a standalone consolidation.
+        args.push(format!("--reviewers={}", roster.join(",")));
+        if self.with_agents {
+            args.push("--with-agents".to_string());
+        }
+        if self.only_agents {
+            args.push("--only-agents".to_string());
+        }
+        if let Some(glob) = &self.bundle_glob {
+            args.push(glob.clone());
+        }
+
+        crate::exec_cmd::ExecArgs::for_workflow("spec", args)
+            .run(&repo_root, config, ah_lib)
+            .await
+    }
+
+    /// The shared [`SpecRefineArgs`] this command's bootstrap and native pass
+    /// run through, so the standalone command records into the same ledger and
+    /// picks reviewers the same way as a refine round.
+    fn to_refine_args(&self, project_name: &str) -> SpecRefineArgs {
+        SpecRefineArgs {
+            bundle_glob: self.bundle_glob.clone(),
+            loop_mode: self.loop_mode,
+            agent: "claude".to_string(),
+            pin_agent: false,
+            model: None,
+            working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
+            delivery: DeliveryMode::Commit,
+            delivery_branch_suffix: None,
+            remote_server: None,
+            dry_run: false,
+            output_dir: self.output_dir.clone(),
+            project_name: Some(project_name.to_string()),
+            browser: None,
+            guidance: None,
+            reviewers: self.reviewers.clone(),
+            with_agents: self.with_agents,
+            only_agents: self.only_agents,
+            deep_research: false,
+            deep_think: false,
+            instant: true,
+            until_converged: false,
+            rounds: Some(1),
+            review_only: false,
+            apply_findings: None,
+            auto_answer: None,
+            domain: self.domain,
+        }
+    }
+
+    pub(crate) async fn run_native(self, config: &Config) -> Result<()> {
         let project_name = self.project_name.clone().ok_or_else(|| {
             anyhow::anyhow!(
                 "`ah spec consolidate` requires --project-name so it can locate the spec suite \
@@ -438,34 +558,7 @@ impl SpecConsolidateArgs {
         // command records into the same durable ledger and picks reviewers the
         // same way. A consolidation-only run reuses `--loop smart` as the driver;
         // `rigid` runs the mechanical pass directly (both call the same core).
-        let refine_args = SpecRefineArgs {
-            bundle_glob: self.bundle_glob.clone(),
-            loop_mode: self.loop_mode,
-            agent: "claude".to_string(),
-            pin_agent: false,
-            model: None,
-            working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
-            delivery: DeliveryMode::Commit,
-            delivery_branch_suffix: None,
-            remote_server: None,
-            dry_run: false,
-            output_dir: self.output_dir.clone(),
-            project_name: Some(project_name.clone()),
-            browser: None,
-            guidance: None,
-            reviewers: self.reviewers.clone(),
-            with_agents: self.with_agents,
-            only_agents: self.only_agents,
-            deep_research: false,
-            deep_think: false,
-            instant: true,
-            until_converged: false,
-            rounds: Some(1),
-            review_only: false,
-            apply_findings: None,
-            auto_answer: None,
-            domain: self.domain,
-        };
+        let refine_args = self.to_refine_args(&project_name);
         let ledger_path = refine_args.bootstrap_refinement(&project_dir, None).await?;
 
         let ask_config = config.ask().cloned().unwrap_or_default();
@@ -550,6 +643,210 @@ pub struct SpecStatusArgs {
     /// `.feature-discovery` coverage ledger.
     #[arg(skip)]
     pub(crate) domain: RefinementDomain,
+}
+
+/// Arguments for `ah spec bundle` — the refinement loop's bundle-resolution
+/// sub-tool.
+///
+/// Which units a project refines is a project-configuration question, not a loop
+/// question: a repository with configured bundles refines those (packed by
+/// `ah bundle`, selected by the glob), and a repository without them refines a
+/// single synthesized `full-spec` pack over the project's documents. Both halves
+/// are [`resolve_refinement_bundles`], so a campaign started from the CLI and a
+/// campaign resumed by a loop work on the same units under the same names — and
+/// the ledger they both write is keyed by those names.
+#[derive(Args, Clone)]
+#[command(
+    hide = true,
+    about = "Resolve and write the refinement bundles for a project"
+)]
+pub struct SpecBundleArgs {
+    /// Directory the project's specification documents live in.
+    #[arg(long, value_name = "DIR")]
+    pub project_dir: PathBuf,
+
+    /// Directory each resolved bundle is written to as `<name>.md`.
+    #[arg(long, value_name = "DIR")]
+    pub out_dir: PathBuf,
+
+    /// Optional bundle selector.
+    #[arg(value_name = "BUNDLE_GLOB")]
+    pub bundle_glob: Option<String>,
+}
+
+impl SpecBundleArgs {
+    pub fn run(self, config: &Config) -> Result<()> {
+        let bundles = config.bundles().cloned().unwrap_or_default();
+        let selected =
+            resolve_refinement_bundles(self.bundle_glob.as_deref(), &bundles, &self.project_dir)?;
+        std::fs::create_dir_all(&self.out_dir).with_context(|| {
+            format!(
+                "Failed to create bundle directory {}",
+                self.out_dir.display()
+            )
+        })?;
+        let mut names = Vec::new();
+        for (name, content) in &selected {
+            let path = self.out_dir.join(format!("{name}.md"));
+            std::fs::write(&path, content)
+                .with_context(|| format!("Failed to write {}", path.display()))?;
+            names.push(name.clone());
+        }
+        // The names travel as JSON on the last stdout line: a loop needs the
+        // resolved set, and a bundle name is free-form enough that a plain
+        // newline list would be ambiguous.
+        println!("{}", serde_json::to_string(&names)?);
+        Ok(())
+    }
+}
+
+/// Arguments for `ah spec record-round` — the refinement loop's ledger-write
+/// sub-tool.
+///
+/// The durable ledger's on-disk shape is the convergence gate's substrate: the
+/// round block, the subsystem's re-derived `:convergence_verdict:`/`:status:`,
+/// and the progress rollups are all written by one function
+/// ([`record_round_in_ledger`]). A loop that emitted the org text itself would
+/// be a second writer for a format the native reader, `ah spec status` and the
+/// gate all depend on, so the write stays here and the loop calls it. Everything
+/// ABOVE the write — which reviewers ran, how many findings survived triage,
+/// whether a consolidation pass ran — is the loop's to decide and arrives as
+/// arguments.
+#[derive(Args, Clone)]
+#[command(
+    hide = true,
+    about = "Record one refinement round in the durable ledger"
+)]
+pub struct SpecRecordRoundArgs {
+    /// Path to the refinement ledger to append to.
+    #[arg(long, value_name = "PATH")]
+    pub ledger: PathBuf,
+
+    /// Subsystem bundle the round covered.
+    #[arg(long, value_name = "NAME")]
+    pub bundle: String,
+
+    /// Packed bundle content, used to seed the subsystem milestone the first
+    /// time a bundle is recorded. Absent is fine for a resumed subsystem.
+    #[arg(long, value_name = "PATH")]
+    pub bundle_file: Option<PathBuf>,
+
+    /// Distinct reviewer perspective keys that produced the round.
+    #[arg(long, value_delimiter = ',', value_name = "KEYS")]
+    pub reviewers: Vec<String>,
+
+    /// Findings the un-primed triage accepted as genuinely new.
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    pub new_must_fix: usize,
+
+    /// Single-source-of-truth keys this round made contradictory.
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    pub contradictions_introduced: usize,
+
+    /// Open frame challenges the round's frame-challenge lens left standing.
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    pub frame_challenges: usize,
+
+    /// Consolidation passes folded into the round.
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    pub consolidation_passes: usize,
+
+    /// Commit the round checkpointed at, if any.
+    #[arg(long, value_name = "SHA")]
+    pub checkpoint_commit: Option<String>,
+
+    /// Summary line for one accepted finding (repeatable).
+    #[arg(long = "accepted", value_name = "SUMMARY")]
+    pub accepted: Vec<String>,
+}
+
+impl SpecRecordRoundArgs {
+    pub fn run(self) -> Result<()> {
+        let bundle_content = match &self.bundle_file {
+            Some(path) => std::fs::read_to_string(path)
+                .with_context(|| format!("Failed to read bundle file {}", path.display()))?,
+            None => String::new(),
+        };
+        // The verdict written here is a placeholder: `refresh_subsystem_progress`
+        // re-derives it from the four-signal gate over the whole subsystem
+        // section, so a loop cannot record a convergence the ledger does not
+        // support.
+        record_round_in_ledger(
+            &self.ledger,
+            &self.bundle,
+            &bundle_content,
+            &LedgerRoundRecord {
+                reviewers: self.reviewers.clone(),
+                new_must_fix_count: self.new_must_fix,
+                contradictions_introduced: self.contradictions_introduced,
+                frame_challenge_open_count: self.frame_challenges,
+                consolidation_passes: self.consolidation_passes,
+                convergence_verdict: "needs_changes".to_string(),
+                checkpoint_commit: self.checkpoint_commit.clone(),
+                accepted_summaries: self.accepted.clone(),
+            },
+        )?;
+        // Report the gate's own reading back, so the loop never has to guess
+        // whether the round it just recorded closed the subsystem.
+        let converged = subsystem_is_converged(&self.ledger, &self.bundle)?;
+        println!(
+            "{}",
+            if converged {
+                "converged"
+            } else {
+                "needs_changes"
+            }
+        );
+        Ok(())
+    }
+}
+
+/// Arguments for `ah spec checkpoint` — the refinement loop's delivery-aware
+/// commit sub-tool.
+///
+/// `--delivery` governs *how applied edits reach the operator*, and the campaign
+/// front-end has already prepared the working copy for it (creating/switching to
+/// the dedicated branch for `branch`/`pr`). What is left per round is the commit
+/// itself, which stays native because it is the same git contract every other
+/// campaign surface uses and because `no-commit` must record the
+/// [`NO_COMMIT_CHECKPOINT_SENTINEL`] rather than a sha.
+#[derive(Args, Clone)]
+#[command(
+    hide = true,
+    about = "Commit one refinement round's applied edits per the delivery mode"
+)]
+pub struct SpecCheckpointArgs {
+    /// Repository/working directory the commit is made in.
+    #[arg(long, value_name = "DIR")]
+    pub project_dir: PathBuf,
+
+    /// Commit message.
+    #[arg(long, value_name = "TEXT")]
+    pub message: String,
+
+    /// Delivery policy for the applied edits.
+    #[arg(long, value_enum, default_value_t = DeliveryMode::Commit)]
+    pub delivery: DeliveryMode,
+
+    /// Files the round touched.
+    #[arg(value_name = "PATH")]
+    pub paths: Vec<PathBuf>,
+}
+
+impl SpecCheckpointArgs {
+    pub fn run(self) -> Result<()> {
+        if self.delivery == DeliveryMode::NoCommit {
+            println!("{NO_COMMIT_CHECKPOINT_SENTINEL}");
+            return Ok(());
+        }
+        if self.paths.is_empty() {
+            anyhow::bail!("`ah spec checkpoint` needs at least one path to commit");
+        }
+        let refs: Vec<&Path> = self.paths.iter().map(PathBuf::as_path).collect();
+        let sha = default_git_commit(&self.project_dir, &self.message, &refs)?;
+        println!("{sha}");
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -792,37 +1089,79 @@ impl SpecRefineArgs {
         })?;
         let project_dir = self.output_dir.join(&project_name);
         let ledger_path = self.bootstrap_refinement(&project_dir, None).await?;
+
+        // Which `ah spec refine` surfaces run through the workflow engine.
+        //
+        // Everything the Spec domain drives as a CAMPAIGN routes: the loop body
+        // is the part an operator most wants to change, and all three modes now
+        // have an ah-lib loop that carries the round's guardrails (see
+        // `ah-lib/loops/refinement.ts`). What deliberately stays native is
+        // narrower than the mode:
+        //
+        // - `--dry-run`, whose second half is the per-reviewer × per-bundle
+        //   dispatch preview — enumerable only from native provider discovery.
+        // - `--review-only` / `--apply-findings`, the primed-evaluator sub-tools
+        //   a supervisor calls. They are single mechanical steps with their own
+        //   ledger and apply contracts, not campaigns.
+        // - Research and Plan refinement, which share `SpecRefineArgs` but have
+        //   not been ported and must not silently change meaning.
+        let routed = matches!(self.domain, RefinementDomain::Spec)
+            && !self.dry_run
+            && !self.review_only
+            && self.apply_findings.is_none();
+
+        if routed {
+            return match self.loop_mode {
+                // The supervising-agent campaign: the loop renders the driver
+                // playbook and hands the launch back through `@launch-supervisor`.
+                SpecRefineLoopMode::Agentic => {
+                    self.run_supervisor_campaign_via_engine(config, ah_lib, &ledger_path).await
+                }
+                // The two FIXED-loop modes. `smart` is the fixed loop with a
+                // Manager heartbeat between rounds, per Axis A in
+                // `specs/Public/Adaptive-Execution-Loops.milestones.org` ("fixed
+                // loop + a mostly-stateless Manager injecting judgment",
+                // explicitly distinct from `agentic`'s "no fixed loop"), and its
+                // M4 deliverable, "run the fixed loop with Manager heartbeats
+                // supervising it". Both share the same round and the same
+                // guardrails; only the between-round judgement differs.
+                SpecRefineLoopMode::Rigid | SpecRefineLoopMode::Smart => {
+                    self.run_fixed_loop_via_engine(config, ah_lib, &project_dir, &ledger_path).await
+                }
+            };
+        }
+
         match self.loop_mode {
             SpecRefineLoopMode::Rigid => {
                 self.run_rigid_round(config, &project_dir, &ledger_path).await
             }
             SpecRefineLoopMode::Agentic | SpecRefineLoopMode::Smart => {
-                // Both drive the same supervising-agent campaign. The ONLY
-                // difference is the relaunch watchdog's completion probe, chosen
-                // per mode by `agentic_completion_probe`: Agentic trusts the
-                // supervisor's natural turn-end (pure crash-resume, `None`),
-                // while Smart hands it the ledger convergence gate so the
-                // supervisor is relaunched until the ledger converges — the
-                // DETERMINISTIC smart-loop stop.
+                // The NATIVE supervising-agent campaign, reached only by the
+                // surfaces the block above did not route. Both modes arrive here
+                // together because the native campaign is the same one for both;
+                // the only difference is the relaunch watchdog's completion
+                // probe, chosen per mode by `agentic_completion_probe`: Agentic
+                // trusts the supervisor's natural turn-end (pure crash-resume,
+                // `None`), while Smart hands it the ledger convergence gate so
+                // the supervisor is relaunched until the ledger converges.
                 //
-                // `--loop agentic` in the Spec domain is driven by the ah-lib
-                // loop: it renders the driver playbook and emits
-                // `@launch-supervisor`, which runs the supervisor under the SAME
-                // native watchdog (see [`crate::exec_cmd`]).
+                // What still reaches it, and why:
                 //
-                // Three cases deliberately stay on this side:
+                // - `--dry-run` for both modes, whose second half is the
+                //   per-reviewer × per-bundle dispatch preview — enumerable only
+                //   from native provider discovery.
+                // - `--review-only` / `--apply-findings`, the primed-evaluator
+                //   sub-tools, which are single mechanical steps rather than
+                //   campaigns.
+                // - Research and Plan refinement, which share `SpecRefineArgs`
+                //   but have not been ported and must not silently change
+                //   meaning.
                 //
-                // - `--dry-run`, whose second half is the per-reviewer ×
-                //   per-bundle dispatch preview — enumerable only from native
-                //   provider discovery.
-                // - Research and Plan refinement, which have not been ported.
-                // - `--loop smart`. The workflow router maps `smart` to
-                //   `ah-lib/loops/smart/spec-refine.ts`, a fixed-round loop with
-                //   a Manager heartbeat — a DIFFERENT stop condition from the
-                //   supervisor-plus-relaunch-until-converged campaign `--loop
-                //   smart` means here. Routing it would silently change what the
-                //   mode stops on, so the two definitions have to be reconciled
-                //   before the hand-off is safe.
+                // A routed Spec campaign never gets here: `agentic` goes to
+                // `run_supervisor_campaign_via_engine` and `smart` — which is the
+                // fixed loop with a Manager heartbeat, not a
+                // supervisor-plus-relaunch campaign — goes to
+                // `run_fixed_loop_via_engine`.
                 let routed = matches!(self.domain, RefinementDomain::Spec)
                     && matches!(self.loop_mode, SpecRefineLoopMode::Agentic)
                     && !self.dry_run;
@@ -851,6 +1190,164 @@ impl SpecRefineArgs {
         crate::exec_cmd::ExecArgs::for_workflow("spec", args)
             .run(&repo_root, config, ah_lib)
             .await
+    }
+
+    /// Hand a FIXED-loop campaign (`--loop rigid` / `--loop smart`) to
+    /// `ah exec spec refine`.
+    ///
+    /// Delivery brackets the run rather than travelling into it. Creating or
+    /// switching to the dedicated refinement branch and preparing the pull
+    /// request are campaign-level WORKING-COPY operations — they happen once,
+    /// before the first round and after the last — so they stay here beside
+    /// `--working-copy`, and only the per-round commit crosses the seam (as
+    /// `--delivery`, which `ah spec checkpoint` honours).
+    async fn run_fixed_loop_via_engine(
+        &self,
+        config: &Config,
+        ah_lib: &AhLib,
+        project_dir: &Path,
+        ledger_path: &Path,
+    ) -> Result<()> {
+        let roster = self.resolve_forwarded_reviewer_roster("`ah spec refine`", config).await?;
+        let delivery_branch = self.prepare_delivery(project_dir)?;
+        let (repo_root, args) = self.fixed_loop_exec_args(project_dir, ledger_path, &roster)?;
+        let result = crate::exec_cmd::ExecArgs::for_workflow("spec", args)
+            .run(&repo_root, config, ah_lib)
+            .await;
+        self.finalize_delivery(project_dir, delivery_branch.as_deref());
+        result
+    }
+
+    /// The reviewer roster a routed campaign is handed, resolved HERE rather
+    /// than defaulted inside the loop.
+    ///
+    /// The roster is the round's evidence and the thing the convergence gate
+    /// counts, and `specs/Public/Spec-Writing.md` refuses a convergence claim
+    /// from correlated reviewers — "different model families where possible,
+    /// and, failing that, the same model run with different framings". Provider
+    /// discovery is what tells the two apart, it is a server-side decision, and
+    /// it already lives here as `resolve_review_providers`. A loop left to
+    /// default the roster on its own has no discovery to consult, so it would
+    /// fall back to two personas on one hard-coded provider — passing the gate's
+    /// count while quietly being the correlated case the count exists to defeat.
+    ///
+    /// So the discovered roster travels as `--reviewers`, exactly as an explicit
+    /// one does, and "no providers available" fails here with the same message
+    /// the native round gives rather than silently becoming a weaker campaign.
+    async fn resolve_forwarded_reviewer_roster(
+        &self,
+        command: &str,
+        config: &Config,
+    ) -> Result<Vec<String>> {
+        if let Some(reviewers) = &self.reviewers {
+            return Ok(reviewers.clone());
+        }
+
+        let ask_config = config.ask().cloned().unwrap_or_default();
+        let chat_services =
+            provider_discovery::discover_chat_services(ask_config.browser_profile.as_deref());
+        let agents = if self.with_agents || self.only_agents {
+            provider_discovery::discover_agents(
+                provider_discovery::AgentAuthPolicy::RequireLocalCredentials,
+            )
+            .await
+        } else {
+            Vec::new()
+        };
+        let providers = self.resolve_review_providers(
+            chat_services,
+            agents,
+            &ask_config.service_preference_or_default(),
+            &ask_config.agent_preference_or_default(),
+        )?;
+        if providers.is_empty() {
+            anyhow::bail!("No available providers found for {command}.");
+        }
+        Ok(providers
+            .into_iter()
+            .map(|reviewer| reviewer.distinct_perspective_key)
+            .collect())
+    }
+
+    /// The `ah exec spec refine …` invocation a fixed-loop campaign runs as.
+    ///
+    /// Split out for the same reason as the supervisor's: what this forwards IS
+    /// the contract between the two sides. A reviewer roster, a modality or a
+    /// delivery mode silently dropped here is a campaign that quietly refines
+    /// with different evidence, a different depth of thought, or a different
+    /// destination for its edits than the operator asked for.
+    fn fixed_loop_exec_args(
+        &self,
+        project_dir: &Path,
+        ledger_path: &Path,
+        reviewers: &[String],
+    ) -> Result<(PathBuf, Vec<String>)> {
+        let project_name = self
+            .project_name
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("missing project name for the refinement campaign"))?;
+        let repo_root = infer_refinement_repo_root(project_dir)?;
+        let project_abs = project_dir.canonicalize().unwrap_or_else(|_| project_dir.to_path_buf());
+        let ledger_abs = ledger_path.canonicalize().unwrap_or_else(|_| ledger_path.to_path_buf());
+        // The ledger root travels explicitly rather than being re-derived from
+        // `--output-dir`: this side has already created the file, and the two
+        // derivations must not be allowed to disagree about which ledger the
+        // campaign resumes.
+        let ledger_root = ledger_abs.parent().ok_or_else(|| {
+            anyhow::anyhow!("invalid refinement ledger path: {}", ledger_abs.display())
+        })?;
+
+        let mut args = vec!["refine".to_string()];
+        args.push(format!("--loop={}", self.loop_mode.label()));
+        args.push(format!("--project-name={project_name}"));
+        args.push(format!(
+            "--output-dir={}",
+            self.output_dir.to_string_lossy()
+        ));
+        args.push(format!("--project-dir={}", project_abs.to_string_lossy()));
+        args.push(format!("--ledger-root={}", ledger_root.to_string_lossy()));
+        args.push(format!("--delivery={}", self.delivery.label()));
+
+        // Always forwarded, never left to the loop's own default: see
+        // `resolve_forwarded_reviewer_roster`.
+        if reviewers.is_empty() {
+            anyhow::bail!(
+                "a refinement campaign needs a reviewer roster; none was given and none was \
+                 discovered"
+            );
+        }
+        args.push(format!("--reviewers={}", reviewers.join(",")));
+        if self.with_agents {
+            args.push("--with-agents".to_string());
+        }
+        if self.only_agents {
+            args.push("--only-agents".to_string());
+        }
+        // The review modality is the reviewer's depth of thought, and a campaign
+        // run at a different depth is a different campaign.
+        if self.deep_research {
+            args.push("--deep-research".to_string());
+        }
+        if self.deep_think {
+            args.push("--deep-think".to_string());
+        }
+        if self.instant {
+            args.push("--instant".to_string());
+        }
+        if let Some(rounds) = self.rounds {
+            args.push(format!("--rounds={rounds}"));
+        }
+        if self.until_converged {
+            args.push("--until-converged".to_string());
+        }
+        if let Some(guidance) = &self.guidance {
+            args.push(format!("--guidance={guidance}"));
+        }
+        if let Some(glob) = &self.bundle_glob {
+            args.push(glob.clone());
+        }
+
+        Ok((repo_root, args))
     }
 
     /// The `ah exec spec …` invocation the supervising-agent campaign runs as,
@@ -8473,42 +8970,295 @@ write-off transition.\n";
         assert!(rendered.contains("demo"), "project name substituted");
     }
 
-    /// M4: `--loop smart` must NO LONGER bail "reserved and not implemented". The
-    /// dispatch in `SpecRefineArgs::run` routes Smart to the SAME supervising-agent
-    /// path as Agentic (`run_agentic`), where `agentic_completion_probe(Smart)`
-    /// hands the ledger convergence gate to the relaunch watchdog for the
-    /// deterministic smart-loop stop. We drive the dispatch in `--dry-run` (which
-    /// launches no supervisor) and assert the result is NOT the reserved bail: it
-    /// either succeeds (rendering the driver prompt when the workflow file is
-    /// resolvable) or fails for an UNRELATED reason (e.g. the workflow file is not
-    /// present under the test's git root) — never with the removed reserved error.
+    /// M4/M9: `--loop smart` must NO LONGER bail "reserved and not implemented",
+    /// and its stop must stay DETERMINISTIC.
+    ///
+    /// Smart is Axis A `smart` — "fixed loop + a mostly-stateless Manager
+    /// injecting judgment" (`specs/Public/Adaptive-Execution-Loops.milestones.org`
+    /// line 19), whose M4 deliverable is "run the fixed loop with Manager
+    /// heartbeats supervising it". It therefore routes to the ah-lib smart loop,
+    /// NOT to the supervising-agent campaign, which is `agentic`'s shape ("a live
+    /// agent session drives every step … no fixed loop").
+    ///
+    /// Two properties are pinned here, and they are the two the removed reserved
+    /// bail used to stand in for:
+    ///
+    /// 1. Smart is IMPLEMENTED — the dispatch produces a real loop invocation and
+    ///    never the reserved error.
+    /// 2. Smart's stop is the MECHANICAL GATE, not an agent's judgement: the
+    ///    invocation carries the durable ledger the four-signal gate is evaluated
+    ///    over, so the loop reads its verdict from the ledger rather than
+    ///    deciding for itself. The gate's authority over the loop — a Manager
+    ///    cannot declare a victory the ledger does not support — is pinned on the
+    ///    loop side by `ah-lib/tests/refinement-round.test.ts`.
     #[tokio::test]
-    async fn test_loop_smart_routes_to_supervisor_not_reserved_bail() {
+    async fn test_loop_smart_routes_to_the_fixed_manager_supervised_loop() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
-        let _project_dir = seed_refine_project(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
 
         let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
         args.loop_mode = SpecRefineLoopMode::Smart;
-        args.dry_run = true;
 
+        let ledger_path = args
+            .bootstrap_refinement(&project_dir, Some(&tmp.path().join(".spec-refinement")))
+            .await
+            .unwrap();
+
+        // (1) Implemented: the dispatch builds a real `ah exec spec refine`
+        //     invocation for the fixed loop, which the workflow router maps onto
+        //     `ah-lib/dist/loops/smart/spec-refine.js`.
+        let roster = args.reviewers.clone().unwrap();
+        let (_, exec_args) =
+            args.fixed_loop_exec_args(&project_dir, &ledger_path, &roster).unwrap();
+        assert_eq!(exec_args[0], "refine");
+        assert!(
+            exec_args.contains(&"--loop=smart".to_string()),
+            "smart must reach the loop AS smart, so the router picks the smart script: {exec_args:?}"
+        );
+
+        // (2) Deterministic stop: the invocation names the durable ledger, which
+        //     is the substrate the four-signal gate is evaluated over. Without it
+        //     the loop would have nothing authoritative to stop on.
+        let ledger_abs = ledger_path.canonicalize().unwrap_or_else(|_| ledger_path.clone());
+        let ledger_root = ledger_abs.parent().unwrap().to_string_lossy().to_string();
+        assert!(
+            exec_args.contains(&format!("--ledger-root={ledger_root}")),
+            "smart must be handed the ledger its stop is decided by: {exec_args:?}"
+        );
+        // The reviewer roster and the delivery mode are the round's evidence and
+        // its destination; a campaign that lost either is a different campaign.
+        assert!(
+            exec_args.contains(&"--reviewers=mock:security,mock:sre".to_string()),
+            "the reviewer roster must survive the hand-off: {exec_args:?}"
+        );
+        assert!(
+            exec_args.iter().any(|arg| arg.starts_with("--delivery=")),
+            "the delivery mode must survive the hand-off: {exec_args:?}"
+        );
+
+        // (3) And the reserved bail is gone from every smart surface, including
+        //     the `--dry-run` one that still renders natively.
+        let mut dry = args.clone();
+        dry.dry_run = true;
         let empty_config: Config = serde_json::from_value(serde_json::json!({}))
             .expect("empty CLI config should deserialize");
-
-        let result = args.run(&empty_config, &AhLib::embedded()).await;
-        if let Err(err) = &result {
-            let msg = err.to_string();
+        if let Err(err) = dry.run(&empty_config, &AhLib::embedded()).await {
             assert!(
-                !msg.contains("reserved and not implemented"),
-                "`--loop smart` must not bail as reserved; got: {msg}"
+                !err.to_string().contains("reserved and not implemented"),
+                "`--loop smart` must not bail as reserved; got: {err}"
             );
         }
-        // The per-mode probe is the DETERMINISTIC-stop wiring: Smart hands the
-        // ledger convergence gate to the watchdog (Some), Agentic does not (None).
-        let always: &dyn Fn() -> bool = &|| true;
+    }
+
+    /// M9: `--loop rigid` routes to the ah-lib rigid loop, and every guardrail
+    /// input the round needs survives the hand-off.
+    ///
+    /// The rigid round is defined as much by its guardrails as by its steps, and
+    /// each of them is driven by something forwarded here: the reviewer roster
+    /// (review isolation — one provider per reviewer), the review modality (how
+    /// deeply each reviewer thinks), the delivery mode (where the round's commit
+    /// lands, including the `no-commit` sentinel), the project directory (what the
+    /// gutting floor, the voice lint and the contradiction checker read) and the
+    /// ledger root (what the gate is evaluated over). A flag dropped here is a
+    /// guardrail that silently stops applying.
+    #[tokio::test]
+    async fn test_loop_rigid_routes_with_every_guardrail_input() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        args.loop_mode = SpecRefineLoopMode::Rigid;
+        args.delivery = DeliveryMode::NoCommit;
+        args.instant = true;
+        args.deep_think = false;
+        args.only_agents = true;
+        args.rounds = Some(3);
+
+        let ledger_path = args
+            .bootstrap_refinement(&project_dir, Some(&tmp.path().join(".spec-refinement")))
+            .await
+            .unwrap();
+        let roster = args.reviewers.clone().unwrap();
+        let (repo_root, exec_args) =
+            args.fixed_loop_exec_args(&project_dir, &ledger_path, &roster).unwrap();
+
         assert!(
-            agentic_completion_probe(SpecRefineLoopMode::Smart, always).is_some(),
-            "smart must wire the ledger convergence gate as the completion probe"
+            repo_root.exists(),
+            "the loop runs in the campaign's repository root"
+        );
+        assert_eq!(exec_args[0], "refine");
+        assert!(
+            exec_args.contains(&"--loop=rigid".to_string()),
+            "{exec_args:?}"
+        );
+        assert!(
+            exec_args.contains(&"--reviewers=mock:security,mock:sre".to_string()),
+            "review isolation needs the roster: {exec_args:?}"
+        );
+        assert!(
+            exec_args.contains(&"--instant".to_string())
+                && !exec_args.contains(&"--deep-think".to_string()),
+            "the review modality must be the one asked for: {exec_args:?}"
+        );
+        assert!(
+            exec_args.contains(&"--delivery=no-commit".to_string()),
+            "delivery must survive: {exec_args:?}"
+        );
+        assert!(
+            exec_args.contains(&"--only-agents".to_string()),
+            "provider selection must survive: {exec_args:?}"
+        );
+        assert!(
+            exec_args.contains(&"--rounds=3".to_string()),
+            "{exec_args:?}"
+        );
+        let project_abs = project_dir.canonicalize().unwrap_or_else(|_| project_dir.clone());
+        assert!(
+            exec_args.contains(&format!("--project-dir={}", project_abs.to_string_lossy())),
+            "the guardrails read the project's documents, so the loop must be told where they are: {exec_args:?}"
+        );
+        let ledger_abs = ledger_path.canonicalize().unwrap_or_else(|_| ledger_path.clone());
+        let ledger_root = ledger_abs.parent().unwrap().to_string_lossy().to_string();
+        assert!(
+            exec_args.contains(&format!("--ledger-root={ledger_root}")),
+            "the gate needs its ledger: {exec_args:?}"
+        );
+    }
+
+    /// M9: a routed campaign is ALWAYS handed an explicit reviewer roster.
+    ///
+    /// The roster is the round's evidence and the thing the four-signal gate
+    /// counts, and `Spec-Writing.md` refuses a convergence claim from correlated
+    /// reviewers. Provider discovery is what distinguishes "two model families"
+    /// from "one model wearing two hats", it is a native decision, and it is made
+    /// HERE — so the loop never falls back to its own hard-coded default and
+    /// quietly turns a two-model campaign into a two-persona one.
+    #[tokio::test]
+    async fn test_routed_campaign_never_leaves_the_roster_to_the_loop() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+
+        let args = test_refine_args(tmp.path(), vec!["chatgpt:security", "gemini:sre"]);
+        let ledger_path = args
+            .bootstrap_refinement(&project_dir, Some(&tmp.path().join(".spec-refinement")))
+            .await
+            .unwrap();
+
+        // An empty roster is refused rather than forwarded: the loop's own
+        // fallback must be unreachable from a routed campaign.
+        let err = args.fixed_loop_exec_args(&project_dir, &ledger_path, &[]).unwrap_err();
+        assert!(
+            err.to_string().contains("needs a reviewer roster"),
+            "an empty roster must fail loudly, not default inside the loop; got: {err}"
+        );
+
+        // A discovered roster travels exactly as an explicit one does.
+        let discovered = vec!["chatgpt".to_string(), "gemini".to_string()];
+        let (_, exec_args) =
+            args.fixed_loop_exec_args(&project_dir, &ledger_path, &discovered).unwrap();
+        assert!(
+            exec_args.contains(&"--reviewers=chatgpt,gemini".to_string()),
+            "the discovered roster must reach the loop: {exec_args:?}"
+        );
+
+        // And an explicit `--reviewers` short-circuits discovery entirely.
+        let empty_config: Config = serde_json::from_value(serde_json::json!({}))
+            .expect("empty CLI config should deserialize");
+        let roster = args
+            .resolve_forwarded_reviewer_roster("`ah spec refine`", &empty_config)
+            .await
+            .unwrap();
+        assert_eq!(
+            roster,
+            vec!["chatgpt:security".to_string(), "gemini:sre".to_string()]
+        );
+    }
+
+    /// M9: `ah spec checkpoint` is the loop's delivery seam, so it must honour
+    /// `--delivery no-commit` by recording the sentinel instead of a commit —
+    /// otherwise a routed round would commit work an operator asked to review
+    /// first.
+    #[test]
+    fn test_spec_checkpoint_honours_the_no_commit_delivery_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let doc = tmp.path().join("Architecture.md");
+        std::fs::write(&doc, "# Architecture\n").unwrap();
+
+        SpecCheckpointArgs {
+            project_dir: tmp.path().to_path_buf(),
+            message: "spec(refine): checkpoint".to_string(),
+            delivery: DeliveryMode::NoCommit,
+            paths: vec![doc.clone()],
+        }
+        .run()
+        .expect("no-commit checkpoint");
+
+        // Nothing was committed: the file is still untracked/dirty.
+        let status = std::process::Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&status.stdout).contains("Architecture.md"),
+            "no-commit must leave the edit in the working tree"
+        );
+    }
+
+    /// M9: `ah spec record-round` is the loop's ledger seam. It must write the
+    /// round through the SAME writer the native round uses and re-derive the
+    /// verdict from the four-signal gate — a loop cannot record a convergence the
+    /// ledger does not support.
+    #[tokio::test]
+    async fn test_spec_record_round_seam_writes_through_the_gate() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        let args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        let ledger_path = args
+            .bootstrap_refinement(&project_dir, Some(&tmp.path().join(".spec-refinement")))
+            .await
+            .unwrap();
+
+        let bundle_file = tmp.path().join("full-spec.md");
+        std::fs::write(&bundle_file, "# File: Architecture.md\n\nbody\n").unwrap();
+
+        let record = |must_fix: usize| SpecRecordRoundArgs {
+            ledger: ledger_path.clone(),
+            bundle: "full-spec".to_string(),
+            bundle_file: Some(bundle_file.clone()),
+            reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
+            new_must_fix: must_fix,
+            contradictions_introduced: 0,
+            frame_challenges: 0,
+            consolidation_passes: 1,
+            checkpoint_commit: None,
+            accepted: Vec::new(),
+        };
+
+        // One dirty round then one clean round: NOT two clean rounds, so the gate
+        // must stay shut.
+        record(2).run().unwrap();
+        record(0).run().unwrap();
+        assert!(
+            !subsystem_is_converged(&ledger_path, "full-spec").unwrap(),
+            "one clean round is not two; the gate must not open"
+        );
+
+        // The second consecutive clean round from the same two distinct
+        // perspectives satisfies every signal.
+        record(0).run().unwrap();
+        assert!(
+            subsystem_is_converged(&ledger_path, "full-spec").unwrap(),
+            "two consecutive clean rounds from two distinct reviewers converge"
+        );
+        assert!(
+            refinement_ledger_fully_converged(&ledger_path),
+            "the seam's rounds drive the same ledger gate the watchdog reads"
         );
     }
 

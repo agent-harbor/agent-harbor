@@ -362,7 +362,7 @@ fn drive_research_halt(agent: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// ah spec refine — scenarios exist, the loops are not wired to ah-lib yet
+// ah spec refine — routed to ah-lib; blocked on the scripted agent-SESSION seam
 // ---------------------------------------------------------------------------
 
 fn drive_spec_refine(agent: &str, loop_mode: &str) {

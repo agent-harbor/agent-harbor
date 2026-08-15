@@ -309,7 +309,9 @@ impl ResearchConsolidateArgs {
             only_agents: self.only_agents,
             domain: RefinementDomain::Research,
         }
-        .run(config)
+        // Research consolidation has not been ported to the workflow engine, so
+        // it runs the native pass directly rather than through the Spec routing.
+        .run_native(config)
         .await
     }
 }
