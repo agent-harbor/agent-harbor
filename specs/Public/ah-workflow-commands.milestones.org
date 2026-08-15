@@ -2,10 +2,10 @@
 
 * Document
 :PROPERTIES:
-:next_steps: Implement M1 first, then M2-M5 sequentially
-:last_updated: 2026-04-26
-:current_milestone: M7
-:executive_summary: All milestones (M1-M7) complete. Phase-oriented workflow commands (research, spec, plan, implement) implemented and documented. Specs updated with command-to-phase mapping and workflow pipeline.
+:next_steps: M8 first — it unblocks M9, M10 and M11. M12/M13 are an independent Windows-service track and can run alongside. M13 has an open decision to settle before implementation.
+:last_updated: 2026-08-15
+:current_milestone: M8
+:executive_summary: M1-M7 delivered the phase-oriented commands (research, spec, plan, implement). M8-M11 finish moving their loop bodies out of Rust and into overridable ah-lib TypeScript: generation already routes through the workflow engine and asks providers via POST /api/v1/ask, but `ah exec` has no task and so cannot hold the task-scoped SDK token that endpoint needs (M8), `ah spec refine` and `ah implement` still run native runtimes (M9, M10), and fifteen matrix tests stay ignored until they do (M11). M12-M13 are a separate track: install Agent Harbor as an OS service — unimplemented on every platform, not just Windows — and, because a service runs as LocalSystem, spawn agent sessions as the requesting user rather than the service account.
 :END:
 
 This milestone plan covers adding phase-oriented workflow commands to the
@@ -228,3 +228,231 @@ the commands chain together.
 - [ ] All command help text matches implementation
 - [ ] Spec cross-references are consistent
 - [ ] Markdown linting passes
+
+** M8: `ah exec` runs as a task, and an ask is a recorded sub-session
+:PROPERTIES:
+:status: planned
+:depends_on: M7
+:END:
+
+The loops moved into =ah-lib/= and now reach providers through
+=sdk.ask()= → =POST /api/v1/ask=, which keeps every credential on the
+server side. That endpoint authorizes on a task-scoped SDK token, and
+the association is the point: it books the ask's cost against the task.
+
+But =ah exec= has no task. =exec_cmd.rs= exports the REST API key as
+=AH_SDK_TOKEN=, and those are different credentials — the middleware
+wants an =AhSdkToken= JWT carrying =sdk= scope and a =taskId= claim.
+Against a local daemon the API key is empty as well, so the SDK wrapper
+throws =AH_SDK_TOKEN is required= before any call is made. Every loop is
+blocked behind this, and so is every other task-scoped capability the
+refinement campaigns need (=spawnSession=, loop state, milestone
+append).
+
+A workflow run *is* a unit of work, so it becomes a task, and the ask
+becomes a sub-session of that task.
+
+*** Deliverables
+- [ ] A trusted local REST caller can mint a task-scoped SDK token for a task it owns
+- [ ] The mint route is reachable with normal REST auth and NOT with an SDK token (a task must never mint credentials for another task)
+- [ ] =ah exec= creates a task for the workflow run and exports a real =AH_SDK_TOKEN= for it
+- [ ] Creating a task for a workflow run does not launch an agent session
+- [ ] Each ask is registered as a nested session of its task, the way sub-sessions are, so it appears in =readTaskSessions= and the session tree
+- [ ] The ask sub-session records provider, model and duration, so cost is attributable per ask rather than only as a per-task count
+- [ ] =AskAccounting= keys off the same task and keeps its ceiling behaviour
+
+*** Verification
+- [ ] Integration test: mint a token, POST /ask with it, assert the ask appears in the task's session list with its provider recorded
+- [ ] Integration test: an SDK token is REFUSED at the mint route, so the privilege cannot be escalated task-to-task
+- [ ] Integration test: =ah exec= against a local daemon reaches a scripted provider end to end — the regression that =AH_SDK_TOKEN is required= was
+- [ ] The loop-mode E2E matrix gets past provider dispatch on every supported agent
+
+*** Key Source Files
+- =crates/ah-cli/src/exec_cmd.rs=
+- =crates/ah-rest-server/src/handlers/sdk.rs=
+- =crates/ah-rest-server/src/sdk_auth.rs=
+- =crates/ah-rest-server/src/ask_service.rs=
+- =specs/Public/Task-Orchestration-SDK.md=
+
+** M9: ah spec refine/consolidate/status and ah design through the workflow engine
+:PROPERTIES:
+:status: planned
+:depends_on: M8
+:END:
+
+=ah spec new=, =ah plan new= and =ah research= are thin front-ends over
+=ah-lib= loops. =ah spec refine= is not: =SpecRefineArgs::run= still
+calls the native Rust runtime, so the refinement campaign — the part an
+operator most wants to change — is the part they cannot. The ah-lib
+loops and the =ah exec spec <action>= router already exist and dispatch
+correctly; what is missing is the hand-off.
+
+The review rounds are the easy half: they are now just =sdk.ask()=. The
+judgement call is the surrounding native machinery the smart and agentic
+paths carry — the shared campaign REST server, the relaunch watchdog
+(pure crash-resume for agentic, relaunch-until-converged for smart),
+working-copy modes and delivery. Each piece needs a decision: move it to
+TypeScript, or keep it native behind a narrower seam the loop calls.
+Record the decision per piece; do not port the watchdog by reflex.
+
+*** Deliverables
+- [ ] =ah spec refine --loop rigid|smart|agentic= runs the ah-lib loop, not =run_rigid_round= / =run_agentic=
+- [ ] =ah spec consolidate=, =ah spec status= and =ah design= likewise
+- [ ] =--dry-run= still renders the driver prompt and the per-reviewer dispatch preview without launching anything
+- [ ] Delivery modes, working-copy modes and the relaunch watchdog keep their current behaviour, whichever side of the seam they end up on
+- [ ] Every piece deliberately kept native is named in this file with its reason
+- [ ] The native refinement runtime is deleted once nothing calls it
+
+*** Verification
+- [ ] The existing spec-refinement tests pass unchanged or strengthened — none weakened, none ignored
+- [ ] Convergence-gate behaviour is unchanged: two clean rounds from two distinct reviewers, no contradictions introduced, empty frame-challenge lens
+- [ ] A crash mid-campaign still resumes from the durable ledger
+- [ ] =--dry-run= output is equivalent to the native path's
+
+*** Key Source Files
+- =crates/ah-cli/src/spec.rs=
+- =crates/ah-cli/src/design_cmd.rs=
+- =ah-lib/loops/rigid/spec-refine.ts=, =ah-lib/loops/smart/=, =ah-lib/loops/agentic/=
+- =ah-lib/workflows/spec.ts=
+
+** M10: ah implement through the workflow engine, every loop mode
+:PROPERTIES:
+:status: planned
+:depends_on: M8
+:END:
+
+=implement.rs= has no hand-off to the engine at all. Today =--loop
+smart= errors and =--loop program= prints a message, so two of the four
+documented modes do not exist. The ah-lib driver prompts are already
+written.
+
+*** Deliverables
+- [ ] =ah implement --loop rigid|smart|agentic|program= all dispatch through =ah exec implement=
+- [ ] =--loop smart= and =--loop program= are implemented rather than refused
+- [ ] Milestone selection (=M3=, =M3-M5=, bare) is resolved in ah-lib, not duplicated in Rust
+- [ ] Milestone status transitions and =appendMilestoneEntry= go through the SDK
+- [ ] =--dry-run= renders the driver prompt for every mode
+
+*** Verification
+- [ ] =plan_implement_e2e= passes, strengthened rather than weakened
+- [ ] A scenario-driven E2E covers each of the four modes
+- [ ] Milestone status advances planned → in_progress → completed against a scripted agent
+
+*** Key Source Files
+- =crates/ah-cli/src/implement.rs=
+- =ah-lib/loops/rigid/implement.ts=, =ah-lib/loops/agentic/implement.ts=
+- =ah-lib/workflows/implement.ts=
+
+** M11: loop-mode by agent matrix complete, with no ignored tests
+:PROPERTIES:
+:status: planned
+:depends_on: M9 M10
+:END:
+
+The matrix drives every loop mode through the real =ah= binary once per
+supported agent CLI, with only the agent scripted. Fifteen tests are
+still ignored because =ah spec refine= ran the native runtime, and the
+implement and design modes have no scenarios yet.
+
+*** Deliverables
+- [ ] All fifteen =spec_refine_{rigid,smart,agentic}= by agent tests un-ignored and passing
+- [ ] Scenario files for the four implement modes and the two design modes
+- [ ] Zero ignore attributes in the crate
+- [ ] The suite runs on Linux, macOS and Windows
+
+*** Verification
+- [ ] =cargo nextest run -p loop-modes-e2e= reports zero skipped on a host where =ah= is built
+- [ ] A deliberately broken loop body fails the matrix — the tests are load-bearing, not vacuous
+- [ ] No test asserts less than it did before this milestone
+
+*** Key Source Files
+- =tests/e2e-tests/loop-modes/=
+
+** M12: install Agent Harbor as a Windows service
+:PROPERTIES:
+:status: planned
+:depends_on:
+:END:
+
+=ah enroll install --remote-server <url> --bootstrap-token <tok>=
+already enrolls a machine as an executor against a server, and it
+already works on Windows: =ah enroll list= runs, and =ah server
+enrollment-agent= starts and stays up, because the control socket goes
+through =ah-ipc= (Unix socket or named pipe) and the unix-only parts are
+permission hardening with =cfg(not(unix))= fallbacks.
+
+What is missing is the OS-service integration, and it is missing on
+*every* platform, not only Windows: =ah enroll daemon
+enable|disable|status|restart= are four =TODO(M9)= print statements.
+Separately =WindowsScmActivator::activate= is an explicit
+"not yet implemented" stub while the systemd and launchd activators are
+real — that is the on-demand executor-activation path, and without it
+the dispatcher surfaces =503 executor_unreachable=.
+
+*** Deliverables
+- [ ] =ah enroll daemon enable= registers and starts the service (SCM on Windows, systemd on Linux, launchd on macOS)
+- [ ] =ah enroll daemon disable=, =status= and =restart= likewise
+- [ ] The daemon runs under the SCM service control dispatcher, reporting start, stop and pending status
+- [ ] An SCM stop request drains the daemon the way a console control event does
+- [ ] =WindowsScmActivator::activate= starts the executor service instead of returning "not yet implemented"
+- [ ] Service install is idempotent, and removal leaves no registry residue
+
+*** Verification
+- [ ] E2E: install the service, confirm it reaches RUNNING, stop it, confirm it reaches STOPPED and cleaned up its PID file
+- [ ] E2E: with the service running, an executor dispatch that would have returned =503 executor_unreachable= succeeds
+- [ ] The suite skips cleanly, and loudly, where it needs privileges CI does not grant
+
+*** Key Source Files
+- =crates/ah-cli/src/enroll/mod.rs=
+- =crates/ah-cli/src/server/service_activator.rs=
+- =crates/ah-cli/src/daemon/runtime.rs=
+- =specs/Public/Executor-Enrollment.md=
+
+** M13: spawn agent sessions as the requesting user, not the service account
+:PROPERTIES:
+:status: planned
+:depends_on: M12
+:END:
+
+A Windows service runs as LocalSystem. Without this milestone every
+agent session spawned by a service-hosted Agent Harbor would run as
+SYSTEM: full machine privilege, and the wrong identity for the workspace
+repositories it is meant to edit.
+
+The Unix answer exists — =ah server drop-privs-exec= does
+=setgroups=, =setgid=, =setuid=, fixes =HOME=, =USER=, =LOGNAME= and
+=SHELL= from the passwd entry, then executes the real binary. It is a
+wrapper subcommand rather than a pre-exec hook because =portable_pty=
+installs its own and Rust's does not chain. The module is =cfg(unix)=
+and has no Windows counterpart.
+
+The Windows shape is materially different: there is no fork and exec, so
+it is =CreateProcessAsUserW= with a primary token, obtained either from
+=LogonUser= (needs credentials) or by duplicating the token of the
+requesting user's existing session (=WTSQueryUserToken=, needs
+=SE_TCB_NAME=). The profile must also be loaded (=LoadUserProfile=) or
+the home-directory equivalents point at the wrong hive.
+
+*Open decision, to settle before implementing:* which identity wins —
+the authenticated principal on the REST request, or the owner of the
+workspace path? They can differ, and the answer decides the
+token-acquisition strategy.
+
+*** Deliverables
+- [ ] The identity source is decided and written down here before any code is written
+- [ ] A session spawned by the service runs as the resolved user, never as LocalSystem
+- [ ] The user's profile is loaded, so agent state lands in their home rather than the service account's
+- [ ] A workspace path the resolved user cannot read fails closed, with a diagnostic naming the user and the path
+- [ ] The identity source is documented, and configurable if both are legitimate
+- [ ] The Unix path keeps behaving exactly as it does today
+
+*** Verification
+- [ ] E2E: a session spawned via the service writes a file owned by the requesting user, not by SYSTEM
+- [ ] E2E: a session whose resolved user cannot read the workspace fails with the diagnostic rather than succeeding with elevated rights
+- [ ] Negative test: no code path spawns an agent with the service token
+
+*** Key Source Files
+- =crates/ah-cli/src/server/drop_privs_exec.rs=
+- =crates/ah-cli/src/server/mod.rs=
+- =crates/ah-agents/src/session.rs=
+- =specs/Public/Executor-Enrollment.md=
