@@ -2,9 +2,9 @@
 
 * Document
 :PROPERTIES:
-:next_steps: M10 next — `ah implement` is the last phase command still running a native loop, and M11 needs both it and a scripted session seam. M12/M13 are an independent Windows-service track and can run alongside. M13 has an open decision to settle before implementation.
+:next_steps: M14 next — the E2E suite must mock only the LLM provider, never the agent; M11 scripted the agent instead, which leaves the real argv contract untested and makes the per-agent matrix five copies of one shim. Then M12 (OS service install — unimplemented on every platform, not just Windows) and M13 (identity resolution now decided: configuration, then local requesting user, then inferred from the workspace).
 :last_updated: 2026-08-15
-:current_milestone: M10
+:current_milestone: M14
 :executive_summary: M1-M7 delivered the phase-oriented commands (research, spec, plan, implement). M8-M11 finish moving their loop bodies out of Rust and into overridable ah-lib TypeScript: generation already routes through the workflow engine and asks providers via POST /api/v1/ask, `ah exec` now runs as a task holding that endpoint's task-scoped SDK token (M8), and every `ah spec refine` loop mode plus `ah spec consolidate` and `ah spec status` run the ah-lib loop (M9). `ah implement` still runs a native runtime (M10), and fifteen matrix tests stay ignored until the harness scripts the agent-SESSION seam as well as the agent-CLI one (M11). M12-M13 are a separate track: install Agent Harbor as an OS service — unimplemented on every platform, not just Windows — and, because a service runs as LocalSystem, spawn agent sessions as the requesting user rather than the service account.
 :END:
 
@@ -1208,13 +1208,34 @@ requesting user's existing session (=WTSQueryUserToken=, needs
 =SE_TCB_NAME=). The profile must also be loaded (=LoadUserProfile=) or
 the home-directory equivalents point at the wrong hive.
 
-*Open decision, to settle before implementing:* which identity wins —
-the authenticated principal on the REST request, or the owner of the
-workspace path? They can differ, and the answer decides the
-token-acquisition strategy.
+*Identity resolution — decided.* Three sources, in strict precedence:
+
+1. *Configuration.* Most deployments will pin the identity explicitly,
+   so the configuration system is the first and most authoritative
+   source — settable system-wide or narrowed to a specific
+   workspace/repo, resolved through the normal layer precedence in
+   [[file:Configuration.md][Configuration.md]]. An explicit setting always wins; nothing below
+   is consulted when one is present.
+2. *The requesting user, when the request is local.* Absent
+   configuration this is the least ambiguous answer: the person asking
+   is identifiable on this machine, so run as them. On Windows this is
+   the token-duplication path (=WTSQueryUserToken=, requires
+   =SE_TCB_NAME=), which needs no stored credential.
+3. *Inferred from the repo/workspace, when the requester is remote.* A
+   remote principal has no local token to duplicate, so the owner of
+   the workspace is the best available guess — and it is a guess, so it
+   must be logged as one, and it must fail closed rather than silently
+   fall back to the service account.
+
+The three are ordered by decreasing certainty, and each step down should
+be visible in the session record so an operator can tell which one
+applied.
 
 *** Deliverables
-- [ ] The identity source is decided and written down here before any code is written
+- [X] The identity source is decided and written down here before any code is written
+- [ ] Configuration key(s) for the identity, honouring system-wide and workspace/repo scope with the documented layer precedence
+- [ ] Local requests resolve to the requesting user without a stored credential
+- [ ] Remote requests infer from the repo/workspace, log the inference as an inference, and fail closed when it cannot be made
 - [ ] A session spawned by the service runs as the resolved user, never as LocalSystem
 - [ ] The user's profile is loaded, so agent state lands in their home rather than the service account's
 - [ ] A workspace path the resolved user cannot read fails closed, with a diagnostic naming the user and the path
@@ -1231,3 +1252,69 @@ token-acquisition strategy.
 - =crates/ah-cli/src/server/mod.rs=
 - =crates/ah-agents/src/session.rs=
 - =specs/Public/Executor-Enrollment.md=
+
+** M14: every E2E test mocks the LLM provider, never the agent
+:PROPERTIES:
+:status: planned
+:depends_on: M11
+:END:
+
+*Policy, stated so it is not re-litigated:* no test may reach a real
+cloud LLM service. The only thing a test mocks is the **LLM API
+provider** — either by overriding the relevant configuration option or
+by injecting Agent Harbor's own LLM API proxy MITM-style. Everything
+below that seam is the real thing: the real agent binary, the real
+argv contract, the real session files, the real launcher. Any E2E case
+can be expressed this way, because a scenario file can simulate an
+arbitrary upstream response.
+
+M11 did not follow that policy. It scripted the **agent** instead:
+`tests/e2e-tests/loop-modes/src/bin/scripted_agent.rs` is copied onto
+=PATH= (and now onto the per-agent =AH_*_BINARY= overrides) under each
+agent's name and answers prompts from a scenario file. Two things are
+wrong with it.
+
+First, it stands *above* the seam the policy names, so everything the
+real agent does — its argv contract, how it reads a prompt, the session
+files it writes, how the launcher resolves and drives it — is untested.
+
+Second, it makes the per-agent matrix an illusion. The stated reason
+that matrix exists is that "the five supported agents have five
+different argv contracts, and a loop that had become claude-shaped
+would pass a claude-only suite". But every one of the five names is a
+copy of the *same* shim binary, so all five cases exercise identical
+behaviour. The matrix has five times the wall-clock and one agent's
+worth of coverage.
+
+The reference implementation already exists and should be reused rather
+than reinvented:
+`tests/e2e-tests/acp-client-runs-scenario/tests/agent_session_capture_matrix.rs`
+runs the real =claude=, =codex=, =opencode= and =grok= binaries against
+=LlmMockServer= — a real `llm-api-proxy test-server` loaded with a
+scenario YAML, parameterised per agent by `api_style`
+(=anthropic= / =openai=) and `proxy_agent_type`. The proxy also accepts
+`--scenario-define KEY=VAL` symbols and logs every request, which is a
+strictly better assertion surface than a prompt trace: a test can assert
+on what the agent actually *sent upstream*.
+
+*** Deliverables
+- [ ] The loop-mode matrix drives the real agent binary for every agent it names, with the LLM provider mocked by `llm-api-proxy test-server`
+- [ ] `scripted_agent.rs` and the =AH_*_BINARY= pinning it required are deleted, not left as a second path
+- [ ] Scenario files express the upstream LLM responses, per agent API style, rather than agent stdout
+- [ ] A case skips — loudly, through `ci-skip-tracker` — when the agent binary it names is not installed, and never silently degrades to a stand-in
+- [ ] An audit of every other E2E suite in the repo confirms none reaches a real provider; any that does is converted or recorded here
+- [ ] No test can reach a real provider even by misconfiguration: an absent or unset proxy override fails the test rather than falling through to the real endpoint
+
+*** Verification
+- [ ] With the network unreachable to real provider endpoints, the whole E2E suite still passes
+- [ ] No file appears under any real agent home (e.g. =~/.claude/projects/=) during a full run — the check that caught M11's hermeticity hole
+- [ ] The request log shows each agent sending its own API dialect, proving the five cases are genuinely five agents
+- [ ] A deliberately broken loop body still fails the matrix
+- [ ] No test asserts less than it did before this milestone
+
+*** Key Source Files
+- =tests/e2e-tests/loop-modes/=
+- =tests/e2e-tests/acp-client-runs-scenario/tests/agent_session_capture_matrix.rs= (reference)
+- =tests/ide-e2e/harness/src/harness/llm_mock.rs= (reference)
+- =crates/llm-api-proxy/=
+- =crates/ah-scenario-format/=
