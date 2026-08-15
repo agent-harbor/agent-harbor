@@ -1010,7 +1010,33 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     if std::env::var("AH_REQUEST_CAPTURE_ACTIVE").ok().as_deref() == Some("1") {
         return None;
     }
-    if !(cfg!(target_os = "macos") || cfg!(target_os = "linux")) {
+    // Transparent capture needs two things from the host: a way to redirect the
+    // agent's outbound connects at the MITM listener, and a PROCESS-SCOPED way to
+    // make the agent trust the per-session MITM CA (the spec forbids installing a
+    // global root — see specs/Public/LLM-Request-Capture.md "Process-Scoped Trust
+    // Injection").
+    //
+    // Both exist on macOS, Linux AND Windows for the environment-based redirect
+    // families:
+    //   * Node clients: `NODE_OPTIONS` connect shim + `NODE_EXTRA_CA_CERTS`.
+    //   * Explicit-HTTP-proxy clients (AntiGravity's static Go frontend, Grok,
+    //     Codex): `HTTPS_PROXY`/`ALL_PROXY` child env
+    //     (`append_raw_mitm_proxy_child_env`) + `SSL_CERT_FILE`/`CURL_CA_BUNDLE`.
+    // All of those are plain environment variables and are not Unix-specific.
+    // Verified first-hand on Windows 11 against agy 1.1.13: `llm-api-proxy
+    // raw-tls-mitm-launch --inject-curl-ca` plus the `HTTPS_PROXY={mitm_addr}`
+    // child-env templates intercepts and DECRYPTS every
+    // `daily-cloudcode-pa.googleapis.com/v1internal:*` exchange the CLI makes.
+    //
+    // What is genuinely Unix-only is the NATIVE preload connect shim
+    // (`LD_PRELOAD`/`DYLD_INSERT_LIBRARIES`). That requirement fails closed on its
+    // own a few lines below: `find_native_command_trace_shim_for_proxy` only
+    // matches `libah_command_trace_shim*.{so,dylib}`, so on a host without one the
+    // `?` returns `None` here and the caller degrades to an unwrapped launch
+    // exactly as before. Agents that redirect WITHOUT the native preload (the
+    // Node-connect-shim set, which is also the set AntiGravity belongs to) are the
+    // only ones that newly gain capture on Windows.
+    if !(cfg!(target_os = "macos") || cfg!(target_os = "linux") || cfg!(target_os = "windows")) {
         return None;
     }
 
@@ -3058,7 +3084,14 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    // Deliberately NOT `#[cfg(unix)]`: AntiGravity is redirected purely through
+    // environment (Node connect shim + `HTTPS_PROXY` child env + `SSL_CERT_FILE`
+    // CA injection), none of which is Unix-specific, and the native preload shim
+    // is explicitly NOT selected for it. This is the regression guard for the
+    // Windows arm of the platform gate in
+    // `wrap_command_with_transparent_request_capture_backend`: without it,
+    // `ah agent start --agent agy` on Windows silently launches agy UNWRAPPED
+    // against the real Cloud Code endpoints with the host's real credentials.
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_routes_antigravity_through_connect_proxy() {
@@ -3119,11 +3152,12 @@ mod tests {
         }
     }
 
-    // wrap_command_with_transparent_request_capture short-circuits to
-    // `None` on non-Unix targets (see L446-448 — only macOS/Linux are
-    // wired today), so the `.expect("wrapper should be configured")`
-    // assertion below would panic on Windows.  Mirror the cfg gate the
-    // surrounding tests in this module already use.
+    // Claude is redirected with the NATIVE preload connect shim
+    // (`LD_PRELOAD`/`DYLD_INSERT_LIBRARIES`). That redirect family is only wired
+    // on macOS/Linux — the launcher's shim discovery deliberately matches just
+    // `libah_command_trace_shim*.{so,dylib}` — so this wrapper-shape assertion
+    // stays scoped to those platforms, like the rest of the preload-family
+    // assertions in this module.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial(env)]
