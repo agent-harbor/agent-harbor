@@ -9,6 +9,7 @@
 
 import * as fs from 'fs';
 import {
+  bundleMatchesGlob,
   convergenceSignals,
   parseRefinementLedger,
   renderLedgerStatus,
@@ -52,10 +53,19 @@ function executeStatus(): void {
     return;
   }
 
-  console.log(renderLedgerStatus(ledgerPath, ledger, domain));
+  // The optional positional is the subsystem selector, exactly as the native
+  // dashboard reads it: it narrows the table, and the per-subsystem "why it has
+  // not converged" notes below it, to the bundles it names.
+  const bundleGlob = args.positional[0];
+  console.log(renderLedgerStatus(ledgerPath, ledger, domain, bundleGlob));
+
+  const selected =
+    bundleGlob === undefined
+      ? ledger.subsystems
+      : ledger.subsystems.filter(subsystem => bundleMatchesGlob(bundleGlob, subsystem.bundleName));
 
   // The four gate signals, spelled out for the subsystems that have not passed.
-  for (const subsystem of ledger.subsystems) {
+  for (const subsystem of selected) {
     if (subsystemHasConverged(subsystem)) continue;
     const signals = convergenceSignals(subsystem);
     if (!signals) {

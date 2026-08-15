@@ -35,6 +35,11 @@ fn setup(agent: &str, scenario: &str) -> LoopModeTest {
     LoopModeTest::new(agent, scenario).expect("prepare loop-mode test")
 }
 
+/// The line `ah spec new --deep` prints when generation ends and the refinement
+/// campaign begins. Both the assertion and the stop condition read it, so the
+/// two can never drift apart.
+const HANDOFF_TO_REFINEMENT: &str = "handing off to the refinement campaign";
+
 // ---------------------------------------------------------------------------
 // ah spec new
 // ---------------------------------------------------------------------------
@@ -118,8 +123,9 @@ fn drive_spec_new_deep(agent: &str) {
 
     // Deep is "generate THEN refine to the convergence gate". Only the first
     // half runs on the seam this harness scripts — the campaign it hands off to
-    // orchestrates sub-sessions through the SDK, and is covered by the
-    // `spec_refine_*` modes. So the child is bounded and generation asserted.
+    // launches a supervising agent, and is covered by the `spec_refine_*`
+    // modes. So the run is stopped at the hand-off line and generation is
+    // asserted; the deadline is the backstop for a run that never gets there.
     let stdout = t.run_ah_bounded(
         &[
             "spec",
@@ -133,6 +139,7 @@ fn drive_spec_new_deep(agent: &str) {
             "Build a task manager with offline-first sync",
         ],
         25,
+        Some(HANDOFF_TO_REFINEMENT),
     );
 
     for file in ["PRD.md", "Architecture.md", "API.md", "Spec-Index.md"] {
@@ -155,7 +162,7 @@ fn drive_spec_new_deep(agent: &str) {
     // The handoff into refinement is what makes deep "deep", and the loop
     // itself emits it — addressed at the project directory this run wrote.
     assert!(
-        stdout.contains("handing off to the refinement campaign"),
+        stdout.contains(HANDOFF_TO_REFINEMENT),
         "deep mode must announce the refinement phase; stdout was:
 {stdout}"
     );

@@ -111,6 +111,34 @@ pub fn scenarios_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scenarios")
 }
 
+/// Kill a process and every process it started.
+///
+/// A campaign spawns a supervising agent and a REST server of its own, and both
+/// outlive a plain kill of the process that launched them.
+fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    let _ = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    #[cfg(not(windows))]
+    {
+        // The daemon and the campaign processes are detached into their own
+        // process group, so the group id is the child's pid.
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &format!("-{pid}")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let _ = std::process::Command::new("pkill")
+            .args(["-TERM", "-P", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
 impl LoopModeTest {
     /// Prepare a workspace with `agent` scripted from `scenario`.
     pub fn new(agent: &str, scenario_file: &str) -> Result<Self> {
@@ -231,15 +259,26 @@ impl LoopModeTest {
         )
     }
 
-    /// Run `ah <args>`, killing it after `seconds`.
+    /// Run `ah <args>` and stop it — and everything it started — as soon as
+    /// `stop_after` appears on stdout, or after `seconds`, whichever is first.
     ///
-    /// Some modes hand off to a phase this harness does not script — `ah spec
-    /// new --deep` chains into a refinement campaign that runs on the SDK
-    /// seam, not the agent-CLI seam. The generation half is still worth
-    /// asserting, so the child is bounded and whatever it produced first is
-    /// returned.
-    pub fn run_ah_bounded(&self, args: &[&str], seconds: u64) -> String {
-        use std::io::Read as _;
+    /// Some modes hand off to a phase this harness does not script: `ah spec
+    /// new --deep` chains into a refinement campaign, which launches a
+    /// supervising agent under a relaunch watchdog and a campaign REST server
+    /// beside it. The generation half is still worth asserting, so the run is
+    /// stopped at the hand-off and whatever it produced first is returned.
+    ///
+    /// Stopping at the marker rather than only at the deadline matters: a
+    /// campaign left running for the rest of the bound competes with the
+    /// concurrently-running test for the host's daemon-spawn capacity, and it is
+    /// the OTHER test whose cold daemon then dies during initialisation.
+    ///
+    /// The stop is a TREE kill, not a process kill. Killing only the direct
+    /// child leaves the campaign's own processes running against a temp
+    /// directory that is about to vanish, still holding the `ah` binary.
+    pub fn run_ah_bounded(&self, args: &[&str], seconds: u64, stop_after: Option<&str>) -> String {
+        use std::io::{BufRead, BufReader};
+        use std::sync::{Arc, Mutex};
 
         let mut command = std::process::Command::new(&self.ah);
         command
@@ -252,11 +291,36 @@ impl LoopModeTest {
         }
         let mut child = command.spawn().expect("spawn ah");
 
+        // Drain stdout on its own thread. A child whose pipe fills stops making
+        // progress, which would turn "bounded" into "deadlocked".
+        let collected = Arc::new(Mutex::new(String::new()));
+        let seen_marker = Arc::new(Mutex::new(false));
+        let reader_handle = child.stdout.take().map(|out| {
+            let collected = Arc::clone(&collected);
+            let seen_marker = Arc::clone(&seen_marker);
+            let marker = stop_after.map(str::to_string);
+            std::thread::spawn(move || {
+                for line in BufReader::new(out).lines().map_while(Result::ok) {
+                    if let Some(marker) = &marker {
+                        if line.contains(marker.as_str()) {
+                            *seen_marker.lock().expect("marker lock") = true;
+                        }
+                    }
+                    let mut buffer = collected.lock().expect("stdout lock");
+                    buffer.push_str(&line);
+                    buffer.push('\n');
+                }
+            })
+        });
+
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
         loop {
+            let stop_now =
+                *seen_marker.lock().expect("marker lock") || std::time::Instant::now() >= deadline;
             match child.try_wait() {
                 Ok(Some(_)) => break,
-                Ok(None) if std::time::Instant::now() >= deadline => {
+                Ok(None) if stop_now => {
+                    kill_process_tree(child.id());
                     let _ = child.kill();
                     let _ = child.wait();
                     break;
@@ -266,10 +330,10 @@ impl LoopModeTest {
             }
         }
 
-        let mut stdout = String::new();
-        if let Some(mut out) = child.stdout.take() {
-            let _ = out.read_to_string(&mut stdout);
+        if let Some(handle) = reader_handle {
+            let _ = handle.join();
         }
+        let stdout = collected.lock().expect("stdout lock").clone();
         stdout
     }
 

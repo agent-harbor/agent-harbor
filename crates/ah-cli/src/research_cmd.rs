@@ -79,7 +79,7 @@ impl ResearchArgs {
     pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
         match self.command {
             Some(ResearchCommand::New(args)) => args.run(config, ah_lib).await,
-            Some(ResearchCommand::Refine(args)) => args.run(config).await,
+            Some(ResearchCommand::Refine(args)) => args.run(config, ah_lib).await,
             Some(ResearchCommand::Consolidate(args)) => args.run(config).await,
             Some(ResearchCommand::Status(args)) => args.run().await,
             None => self.discover.run(config, ah_lib).await,
@@ -256,8 +256,8 @@ impl ResearchRefineArgs {
         }
     }
 
-    pub async fn run(self, config: &Config) -> Result<()> {
-        self.into_spec_refine().run(config).await
+    pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
+        self.into_spec_refine().run(config, ah_lib).await
     }
 }
 
@@ -344,7 +344,7 @@ impl ResearchStatusArgs {
     }
 
     pub async fn run(self) -> Result<()> {
-        self.to_spec_status().run().await
+        self.to_spec_status().run_native().await
     }
 
     /// Render the coverage-ledger dashboard as a string (test seam).

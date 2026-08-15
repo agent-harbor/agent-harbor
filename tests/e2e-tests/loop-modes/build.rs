@@ -91,20 +91,31 @@ const MODES: &[Mode] = &[
         ident: "spec_refine_rigid",
         driver: "drive_spec_refine_rigid",
         wired: false,
-        blocked_on: "`ah spec refine` still runs the native Rust runtime; the ah-lib \
-                     rigid loop is only reachable through `ah exec`",
+        blocked_on: "`ah spec refine --loop rigid` still runs the native Rust round: the \
+                     ah-lib rigid loop does not yet carry delivery modes, the \
+                     design-as-planned voice lint, the gutting floor or the on-topic \
+                     review filter, so routing it would be a silent regression (M9)",
     },
     Mode {
         ident: "spec_refine_smart",
         driver: "drive_spec_refine_smart",
         wired: false,
-        blocked_on: "`ah spec refine --loop smart` still runs the native Rust runtime",
+        blocked_on: "`ah spec refine --loop smart` still runs the NATIVE campaign: the \
+                     workflow router maps `smart` to a fixed-round Manager-heartbeat loop, \
+                     a different stop condition from the supervisor-plus-relaunch-until- \
+                     converged campaign the mode means today, so the two definitions must \
+                     be reconciled first (M9). Either way the campaign is driven by a \
+                     supervisor SESSION and this scenario scripts the agent-CLI seam only \
+                     — the driver prompt matches no rule (M11)",
     },
     Mode {
         ident: "spec_refine_agentic",
         driver: "drive_spec_refine_agentic",
         wired: false,
-        blocked_on: "`ah spec refine --loop agentic` still runs the native Rust runtime",
+        blocked_on: "`ah spec refine --loop agentic` now runs the ah-lib supervising-agent \
+                     loop, but the campaign is driven by a supervisor SESSION and this \
+                     scenario scripts the agent-CLI seam only — the driver prompt matches \
+                     no rule (M11)",
     },
 ];
 

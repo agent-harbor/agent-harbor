@@ -13,8 +13,18 @@
 //! | `@spawn-script <cmd>`    | Start `<cmd>` in the background and keep going       |
 //! | `@dry-run-prompt [mark]` | Begin a verbatim prompt block (optionally re-marked) |
 //! | `@end-dry-run-prompt`    | End the verbatim prompt block                        |
+//! | `@launch-supervisor <f>` | Launch a supervising agent under the native watchdog |
 //!
 //! Every other line is forwarded to stdout unchanged.
+//!
+//! `@launch-supervisor` is the narrow seam an *agentic* loop uses. The loop owns
+//! the part an operator wants to change — which playbook the supervisor is
+//! given, how its variables are filled in, and which completion contract the
+//! mode implies — and hands the resulting request back here as a JSON file.
+//! Process supervision itself (the shared campaign REST server, the relaunch
+//! watchdog, working-copy isolation, the agent pin and the consent boundary)
+//! stays native and shared with `ah implement`: a supervisor relaunched when it
+//! should not be is a worse bug than a seam with a JSON file in it.
 
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout
 
@@ -286,6 +296,8 @@ fn pump(child: &mut Child, ctx: &ExecContext, depth: usize) -> Result<()> {
             run_nested(rest, ctx, depth, /* wait */ true)?;
         } else if let Some(rest) = line.strip_prefix("@spawn-script ") {
             run_nested(rest, ctx, depth, /* wait */ false)?;
+        } else if let Some(rest) = line.strip_prefix("@launch-supervisor ") {
+            launch_supervisor(rest.trim())?;
         } else {
             println!("{line}");
         }
@@ -335,6 +347,123 @@ fn run_nested(directive: &str, ctx: &ExecContext, depth: usize, wait: bool) -> R
         );
     }
     Ok(())
+}
+
+/// When the relaunch watchdog should treat an unclean supervisor exit as a
+/// benign completion rather than a crash to recover from.
+///
+/// This is the per-mode decision `ah spec refine` has always made, moved to
+/// where the mode is chosen. `None` keeps the watchdog PURE crash-resume: the
+/// supervisor decided its own turn was over, so a clean exit ends the campaign
+/// and an unclean one is a crash. `RefinementLedger` is the deterministic stop:
+/// after an unclean exit a converged ledger ends the campaign, and an
+/// unconverged one is relaunched until the mechanical gate flips.
+#[derive(serde::Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+enum CompletionProbe {
+    #[default]
+    None,
+    RefinementLedger {
+        path: PathBuf,
+    },
+}
+
+/// The launch request a loop script writes for `@launch-supervisor`.
+///
+/// Every field is something the *loop* legitimately decides (which agent, which
+/// playbook rendered into which prompt, which completion contract). Nothing here
+/// selects a credential or a transport: the campaign server is resolved on this
+/// side exactly as it is for a native campaign.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SupervisorLaunch {
+    /// The campaign agent to launch as the supervisor.
+    agent: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default = "default_working_copy")]
+    working_copy: ah_fs_snapshots::WorkingCopyMode,
+    #[serde(default)]
+    pin_agent: bool,
+    /// The working copy the supervisor runs in.
+    workspace: PathBuf,
+    /// A short human label for the launch banner.
+    campaign_label: String,
+    /// File holding the rendered driver prompt. A file rather than an inline
+    /// string because a driver playbook is thousands of characters and this
+    /// directive travels on a single line of stdout.
+    prompt_file: PathBuf,
+    #[serde(default)]
+    max_relaunches: u32,
+    /// The EXPLICIT `--auto-answer` set, or absent when the user set none.
+    #[serde(default)]
+    auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
+    #[serde(default)]
+    remote_server: Option<String>,
+    #[serde(default)]
+    completion_probe: CompletionProbe,
+}
+
+fn default_working_copy() -> ah_fs_snapshots::WorkingCopyMode {
+    ah_fs_snapshots::WorkingCopyMode::InPlace
+}
+
+/// Execute a `@launch-supervisor` directive.
+///
+/// Mirrors what the native spec-refinement campaign did inline: ensure a shared
+/// campaign REST server, wire the per-mode completion probe, run the supervisor
+/// under the relaunch watchdog, and tear the server down on every exit path.
+fn launch_supervisor(spec_path: &str) -> Result<()> {
+    let path = Path::new(spec_path.trim_matches('"'));
+    let raw = std::fs::read_to_string(path).with_context(|| {
+        format!(
+            "failed to read the @launch-supervisor request at {}",
+            path.display()
+        )
+    })?;
+    let spec: SupervisorLaunch = serde_json::from_str(&raw)
+        .with_context(|| format!("malformed @launch-supervisor request at {}", path.display()))?;
+    let prompt = std::fs::read_to_string(&spec.prompt_file).with_context(|| {
+        format!(
+            "failed to read the supervisor driver prompt at {}",
+            spec.prompt_file.display()
+        )
+    })?;
+
+    let (campaign_api_url, campaign_server) =
+        crate::implement::ensure_campaign_server(spec.remote_server.as_deref())?;
+
+    let ledger_gate;
+    let is_campaign_complete: Option<&dyn Fn() -> bool> = match &spec.completion_probe {
+        CompletionProbe::None => None,
+        CompletionProbe::RefinementLedger { path } => {
+            let ledger = path.clone();
+            ledger_gate = move || crate::spec::refinement_ledger_fully_converged(&ledger);
+            Some(&ledger_gate)
+        }
+    };
+
+    let result =
+        crate::implement::launch_agentic_supervisor(&crate::implement::AgenticSupervisorLaunch {
+            agent: &spec.agent,
+            model: spec.model.as_deref(),
+            working_copy: spec.working_copy,
+            pin_agent: spec.pin_agent,
+            workspace: &spec.workspace,
+            campaign_label: &spec.campaign_label,
+            campaign_api_url: &campaign_api_url,
+            prompt: &prompt,
+            is_campaign_complete,
+            max_relaunches: spec.max_relaunches,
+            auto_answer: spec.auto_answer.as_deref(),
+        });
+
+    if let Some(mut child) = campaign_server {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    result
 }
 
 /// The `CreateTaskRequest` a workflow run opens its task with.
@@ -722,7 +851,85 @@ impl ExecArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::split_command_line;
+    use super::{CompletionProbe, SupervisorLaunch, split_command_line};
+
+    /// The `@launch-supervisor` request is a cross-language contract: an ah-lib
+    /// loop writes it and this side acts on it. A field silently defaulting the
+    /// wrong way here would change how a campaign is supervised without anyone
+    /// editing this file, so the shape is pinned by a test.
+    #[test]
+    fn a_launch_request_decodes_the_camel_case_wire_shape() {
+        let spec: SupervisorLaunch = serde_json::from_str(
+            r#"{
+                "agent": "codex",
+                "model": "o5",
+                "workingCopy": "worktree",
+                "pinAgent": true,
+                "workspace": "/repo",
+                "campaignLabel": "project=demo",
+                "promptFile": "/repo/.ah/p.md",
+                "maxRelaunches": 8,
+                "autoAnswer": ["questions", "product-decisions"],
+                "remoteServer": "http://example.invalid:7777",
+                "completionProbe": { "kind": "refinement-ledger", "path": "/repo/l.org" }
+            }"#,
+        )
+        .expect("the launch request decodes");
+
+        assert_eq!(spec.agent, "codex");
+        assert_eq!(spec.model.as_deref(), Some("o5"));
+        assert_eq!(
+            spec.working_copy,
+            ah_fs_snapshots::WorkingCopyMode::Worktree
+        );
+        assert!(spec.pin_agent);
+        assert_eq!(spec.max_relaunches, 8);
+        assert_eq!(
+            spec.auto_answer.as_deref(),
+            Some(
+                [
+                    ah_domain_types::AutoAnswerCategory::Questions,
+                    ah_domain_types::AutoAnswerCategory::ProductDecisions,
+                ]
+                .as_slice()
+            )
+        );
+        assert!(matches!(
+            spec.completion_probe,
+            CompletionProbe::RefinementLedger { .. }
+        ));
+    }
+
+    /// A request that names no completion probe must get NO probe.
+    ///
+    /// This is the agentic contract: the supervisor decided its turn was over,
+    /// so the watchdog is pure crash-resume. Defaulting to the ledger gate here
+    /// would relaunch a supervisor that had already finished — silently, and
+    /// only in production, because the ledger gate is the *other* mode's stop.
+    #[test]
+    fn a_launch_request_without_a_probe_defaults_to_crash_resume_only() {
+        let spec: SupervisorLaunch = serde_json::from_str(
+            r#"{
+                "agent": "claude",
+                "workspace": "/repo",
+                "campaignLabel": "project=demo",
+                "promptFile": "/repo/.ah/p.md"
+            }"#,
+        )
+        .expect("a minimal launch request decodes");
+
+        assert!(matches!(spec.completion_probe, CompletionProbe::None));
+        assert_eq!(
+            spec.max_relaunches, 0,
+            "an unstated relaunch budget must not invent one"
+        );
+        assert_eq!(
+            spec.working_copy,
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            "the campaign default is in-place, as it is for a native campaign"
+        );
+        assert!(spec.auto_answer.is_none());
+    }
 
     #[test]
     fn quoted_text_survives_as_one_argument() {

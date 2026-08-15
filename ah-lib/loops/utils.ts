@@ -296,3 +296,56 @@ export function emitDryRunPrompt(prompt: string): void {
 export function emitRunScript(scriptPath: string, args: string[] = []): void {
   console.log(`@run-script ${[scriptPath, ...args.map(quoteArg)].join(' ')}`);
 }
+
+/** When the relaunch watchdog may treat an unclean supervisor exit as done. */
+export type SupervisorCompletionProbe =
+  | { kind: 'none' }
+  | { kind: 'refinement-ledger'; path: string };
+
+/** The launch request `@launch-supervisor` carries. */
+export interface SupervisorLaunchRequest {
+  agent: string;
+  model?: string;
+  workingCopy?: string;
+  pinAgent?: boolean;
+  workspace: string;
+  campaignLabel: string;
+  promptFile: string;
+  maxRelaunches?: number;
+  autoAnswer?: string[];
+  remoteServer?: string;
+  completionProbe?: SupervisorCompletionProbe;
+}
+
+/**
+ * Hand a rendered driver prompt back to `ah` to be run as a supervising agent.
+ *
+ * The loop owns the campaign's *contract*: which playbook the supervisor gets,
+ * how its variables are filled in, and — through `completionProbe` — what the
+ * mode means by "done". `ah` owns process supervision: the shared campaign REST
+ * server, working-copy isolation, the agent pin, the consent boundary, and the
+ * relaunch watchdog that resumes a crashed supervisor off the durable ledger.
+ *
+ * The split is deliberate. Re-implementing the watchdog here would put the
+ * decision "relaunch or not" in two places, and a supervisor relaunched when it
+ * should not be silently burns a campaign's budget re-doing converged work.
+ *
+ * The request travels as a file because the directive is one line of stdout and
+ * a driver playbook is thousands of characters.
+ */
+export function emitLaunchSupervisor(request: SupervisorLaunchRequest): void {
+  const dir = path.join(request.workspace, '.ah');
+  fs.mkdirSync(dir, { recursive: true });
+  const requestFile = path.join(dir, `supervisor-launch.${process.pid}.json`);
+  fs.writeFileSync(requestFile, JSON.stringify(request, null, 2));
+  console.log(`@launch-supervisor ${requestFile}`);
+}
+
+/** Write a driver prompt where the supervisor launch can pick it up. */
+export function writeSupervisorPrompt(workspace: string, prompt: string): string {
+  const dir = path.join(workspace, '.ah');
+  fs.mkdirSync(dir, { recursive: true });
+  const promptFile = path.join(dir, `supervisor-launch.${process.pid}.prompt.md`);
+  fs.writeFileSync(promptFile, prompt);
+  return promptFile;
+}

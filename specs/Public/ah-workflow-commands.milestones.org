@@ -358,7 +358,7 @@ restore hand the other's =CreateProcessW= an inheritable pipe again.
 
 ** M9: ah spec refine/consolidate/status and ah design through the workflow engine
 :PROPERTIES:
-:status: planned
+:status: partially_completed
 :depends_on: M8
 :END:
 
@@ -377,25 +377,129 @@ working-copy modes and delivery. Each piece needs a decision: move it to
 TypeScript, or keep it native behind a narrower seam the loop calls.
 Record the decision per piece; do not port the watchdog by reflex.
 
+*** Implementation Notes — the seam, as built
+
+The hand-off for the agentic campaign is the new =@launch-supervisor=
+directive (=crates/ah-cli/src/exec_cmd.rs=). =ah spec refine --loop
+agentic= now runs =ah exec spec refine=, and
+=ah-lib/loops/agentic/spec-refine.ts= renders the
+=subagent-spec-refinement.md= playbook and writes a launch request that
+=ah= acts on. The rendered prompt is byte-identical to the one
+=render_spec_refinement_driver_prompt= produced — the two renderings were
+diffed over the same campaign inputs and hash identically, with and
+without =--guidance= — so the campaign the supervisor is given did not
+change, only who decides it.
+
+**** Kept native, and why
+- *The relaunch watchdog* (=implement::launch_agentic_supervisor=).
+  Process supervision, not campaign policy, and it is shared with =ah
+  implement=. What the loop DOES own is the per-mode completion
+  contract, which is the whole difference between the two modes and now
+  travels as =completionProbe=: =none= for agentic (the supervisor ends
+  its own turn, so the watchdog is pure crash-resume) and
+  =refinement-ledger= for a gate-driven mode (relaunch until the
+  mechanical gate flips). Re-implementing the relaunch loop in
+  TypeScript would put "relaunch or not" in two places; a supervisor
+  relaunched after it had already finished silently re-does converged
+  work.
+- *The shared campaign REST server* (=implement::ensure_campaign_server=).
+  Resolved on the Rust side of =@launch-supervisor=, exactly as for a
+  native campaign: it is a transport decision (honour =--remote-server=,
+  inherit an ambient campaign server, else start one and tear it down),
+  and a loop that picked its own server would be choosing where campaign
+  state lives.
+- *Working-copy modes* (=ah_fs_snapshots::WorkingCopyMode=). The mode is
+  the loop's to state and it travels in the launch request, but applying
+  it is =build_agentic_launch_args= — the same code path =ah implement=
+  uses. Two implementations of isolation is one too many.
+- *Delivery modes*. Delivery is applied by the RIGID round
+  (=prepare_delivery= / =finalize_delivery= / =default_git_commit= /
+  =ensure_delivery_branch= / =prepare_pull_request=), which is still
+  native (below), so delivery did not move and did not change.
+
+**** What the routing did change
+Two changes are visible to an operator and are not "behaviour preserved",
+so they are recorded rather than buried:
+- =ah spec status= now prints the engine's =--> Yielding control to rigid
+  script: …= banner ahead of the dashboard, and follows the table with the
+  per-subsystem "why it has not converged" notes the native renderer never
+  emitted. The table itself — columns, widths, the =-= for an unmeasured
+  subsystem, and the selector filter — matches =render_refinement_status=.
+- =parseRefinementLedger= (=packages/workflow-sdk=) now drops a milestone
+  with no =:subsystem:= property, which is the rule
+  =parse_subsystem_from_section= has always applied. Before this, every
+  ledger's =M0: Initial refinement bootstrap= parsed as a phantom
+  subsystem with no rounds, so =ledgerFullyConverged= could never return
+  true for a real ledger. The four gate signals in
+  =subsystemHasConverged= are untouched; what changed is which units they
+  are evaluated over, and it changed towards the native reader.
+
+**** Not routed, and why
+- *=--loop rigid=* still runs =run_rigid_round=.
+  =ah-lib/loops/rigid/spec-refine.ts= carries the round's shape but none
+  of the guardrails the native round applies: delivery modes, the
+  design-as-planned voice lint (=lint_design_as_planned_voice=), the
+  gutting floor that stops an editing agent replacing a 2500-line spec
+  with a summary, the on-topic review filter (=review_is_on_topic=),
+  contradiction accounting (=subsystem_contradictory_keys=) and review
+  modality/isolation. Routing it would have been a silent regression on
+  every one of those.
+- *=--loop smart=*. The router maps =smart= to
+  =ah-lib/loops/smart/spec-refine.ts=, a fixed-round loop with a Manager
+  heartbeat — a different stop condition from the
+  supervisor-plus-relaunch-until-converged campaign =--loop smart= means
+  in =ah spec refine= today (and which
+  =test_loop_smart_routes_to_supervisor_not_reserved_bail= pins). The
+  two definitions have to be reconciled before the hand-off is safe, so
+  smart keeps the native campaign. The loop-side plumbing for it exists
+  and is tested (=completionProbeFor('smart', …)=).
+- *=ah spec consolidate=*. =ah-lib/loops/smart/spec-consolidate.ts= runs
+  a consolidation session but never records the pass in the durable
+  ledger (native =run_consolidation_pass= writes a round with
+  =consolidation_passes: 1= through =record_round_in_ledger=; the refine
+  loop's inline pass folds it with =fold_consolidation_into_last_round=),
+  never runs the voice lint (=lint_design_as_planned_voice=), and never
+  commits. Routing it would lose all three.
+- *=--dry-run=*. Its second half is the per-reviewer × per-bundle
+  dispatch preview, which is enumerable only from native provider
+  discovery (chat-service discovery, browser-engine resolution, the
+  local-agent argv contract). It stays on the Rust side and renders
+  exactly what it did before.
+- *Research and Plan refinement* (=ah research refine=, =ah plan
+  refine=, and their =status=). Out of this milestone's scope; they
+  share =SpecRefineArgs= and keep the native campaign end to end.
+
 *** Deliverables
-- [ ] =ah spec refine --loop rigid|smart|agentic= runs the ah-lib loop, not =run_rigid_round= / =run_agentic=
-- [ ] =ah spec consolidate=, =ah spec status= and =ah design= likewise
-- [ ] =--dry-run= still renders the driver prompt and the per-reviewer dispatch preview without launching anything
-- [ ] Delivery modes, working-copy modes and the relaunch watchdog keep their current behaviour, whichever side of the seam they end up on
-- [ ] Every piece deliberately kept native is named in this file with its reason
-- [ ] The native refinement runtime is deleted once nothing calls it
+- [-] =ah spec refine --loop rigid|smart|agentic= runs the ah-lib loop, not =run_rigid_round= / =run_agentic= — agentic only; rigid and smart are named above with their reasons
+- [-] =ah spec consolidate=, =ah spec status= and =ah design= likewise — =status= routed, =design= already routed (=design_cmd.rs= is a pure flag normaliser over =ah exec design=), =consolidate= named above
+- [X] =--dry-run= still renders the driver prompt and the per-reviewer dispatch preview without launching anything
+- [X] Delivery modes, working-copy modes and the relaunch watchdog keep their current behaviour, whichever side of the seam they end up on
+- [X] Every piece deliberately kept native is named in this file with its reason
+- [ ] The native refinement runtime is deleted once nothing calls it — it is still called by =--loop rigid=, =--loop smart=, =ah spec consolidate=, every =--dry-run=, and the Research/Plan domains
 
 *** Verification
-- [ ] The existing spec-refinement tests pass unchanged or strengthened — none weakened, none ignored
-- [ ] Convergence-gate behaviour is unchanged: two clean rounds from two distinct reviewers, no contradictions introduced, empty frame-challenge lens
-- [ ] A crash mid-campaign still resumes from the durable ledger
-- [ ] =--dry-run= output is equivalent to the native path's
+- [X] The existing spec-refinement tests pass unchanged or strengthened — none weakened, none ignored
+- [X] Convergence-gate behaviour is unchanged: two clean rounds from two distinct reviewers, no contradictions introduced, empty frame-challenge lens — the four signals are untouched on both sides; the ledger READER was brought to parity with the native one (see "What the routing did change")
+- [X] A crash mid-campaign still resumes from the durable ledger — the watchdog is the same code, and the ledger it resumes from is still written by the native round
+- [X] =--dry-run= output is equivalent to the native path's — it IS the native path
+
+*** Outstanding Tasks
+- [ ] Port the rigid round's guardrails (delivery, voice lint, gutting floor, on-topic filter, contradiction accounting) so =--loop rigid= can route
+- [ ] Reconcile the two meanings of =smart= for =ah spec refine=, then route it
+- [ ] Give =ah-lib/loops/smart/spec-consolidate.ts= ledger folding and delivery, then route =ah spec consolidate=
+- [ ] =ah-lib='s =getLedgerPath= reads =--output-dir= as the PROJECT directory and takes its parent, while the native =refinement_ledger_path= is called with the project dir and every CLI caller forwards the projects-*parent* (=specs=) — so re-deriving in ah-lib roots the ledger one directory level too high. Every routed caller now sidesteps it by passing =--ledger-root= explicitly (=ah spec refine=, =ah spec status=, and the =ah spec new --deep= handoff), but the two derivations should agree so the next caller does not have to remember
+- [ ] The driver playbook has no =${guidance}= placeholder today, so the TS and native renderers agree byte-for-byte (verified by md5 over both rendered prompts). They agree by coincidence in one branch: native substitutes =${guidance}= when the placeholder is present, while the TS loop does not pass =guidance= to =renderTemplate= and would fail =unresolvedPlaceholders= instead. Adding the placeholder to the playbook would break the routed path only.
+- [ ] The fifteen =spec_refine_*= E2E tests stay ignored: the scenario scripts the agent-CLI seam, and a supervising-agent campaign drives a supervisor session (M11)
 
 *** Key Source Files
 - =crates/ah-cli/src/spec.rs=
+- =crates/ah-cli/src/exec_cmd.rs=
 - =crates/ah-cli/src/design_cmd.rs=
 - =ah-lib/loops/rigid/spec-refine.ts=, =ah-lib/loops/smart/=, =ah-lib/loops/agentic/=
+- =ah-lib/loops/rigid/spec-new.ts= — the =--deep= handoff into the campaign
+- =ah-lib/loops/utils.ts= — =emitLaunchSupervisor= / =writeSupervisorPrompt=
 - =ah-lib/workflows/spec.ts=
+- =packages/workflow-sdk/src/ledger.ts= — the shared ledger reader and gate
 
 ** M10: ah implement through the workflow engine, every loop mode
 :PROPERTIES:

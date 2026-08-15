@@ -76,9 +76,9 @@ impl SpecArgs {
     pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
         match self.command {
             Some(SpecCommand::New(args)) => args.run(config, ah_lib).await,
-            Some(SpecCommand::Refine(args)) => args.run(config).await,
+            Some(SpecCommand::Refine(args)) => args.run(config, ah_lib).await,
             Some(SpecCommand::Consolidate(args)) => args.run(config).await,
-            Some(SpecCommand::Status(args)) => args.run().await,
+            Some(SpecCommand::Status(args)) => args.run(config, ah_lib).await,
             None => self.bare_new.run(config, ah_lib).await,
         }
     }
@@ -783,7 +783,7 @@ impl SpecNewArgs {
 }
 
 impl SpecRefineArgs {
-    pub async fn run(self, config: &Config) -> Result<()> {
+    pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
         let project_name = self.project_name.clone().ok_or_else(|| {
             anyhow::anyhow!(
                 "`ah spec refine` currently requires --project-name so it can create or resume \
@@ -803,11 +803,118 @@ impl SpecRefineArgs {
                 // supervisor's natural turn-end (pure crash-resume, `None`),
                 // while Smart hands it the ledger convergence gate so the
                 // supervisor is relaunched until the ledger converges — the
-                // DETERMINISTIC smart-loop stop. `run_agentic` reads
-                // `self.loop_mode` to wire the right probe.
-                self.run_agentic(config, &project_dir, &ledger_path).await
+                // DETERMINISTIC smart-loop stop.
+                //
+                // `--loop agentic` in the Spec domain is driven by the ah-lib
+                // loop: it renders the driver playbook and emits
+                // `@launch-supervisor`, which runs the supervisor under the SAME
+                // native watchdog (see [`crate::exec_cmd`]).
+                //
+                // Three cases deliberately stay on this side:
+                //
+                // - `--dry-run`, whose second half is the per-reviewer ×
+                //   per-bundle dispatch preview — enumerable only from native
+                //   provider discovery.
+                // - Research and Plan refinement, which have not been ported.
+                // - `--loop smart`. The workflow router maps `smart` to
+                //   `ah-lib/loops/smart/spec-refine.ts`, a fixed-round loop with
+                //   a Manager heartbeat — a DIFFERENT stop condition from the
+                //   supervisor-plus-relaunch-until-converged campaign `--loop
+                //   smart` means here. Routing it would silently change what the
+                //   mode stops on, so the two definitions have to be reconciled
+                //   before the hand-off is safe.
+                let routed = matches!(self.domain, RefinementDomain::Spec)
+                    && matches!(self.loop_mode, SpecRefineLoopMode::Agentic)
+                    && !self.dry_run;
+                if !routed {
+                    return self.run_agentic(config, &project_dir, &ledger_path).await;
+                }
+                self.run_supervisor_campaign_via_engine(config, ah_lib, &ledger_path).await
             }
         }
+    }
+
+    /// Hand the supervising-agent campaign to `ah exec spec refine`.
+    ///
+    /// Only flag normalisation happens here. Which playbook the supervisor is
+    /// given, how its variables are substituted and which completion contract
+    /// the mode implies are the loop's decisions; the launch knobs are forwarded
+    /// verbatim so the loop can hand them straight back through
+    /// `@launch-supervisor`, and process supervision stays native.
+    async fn run_supervisor_campaign_via_engine(
+        &self,
+        config: &Config,
+        ah_lib: &AhLib,
+        ledger_path: &Path,
+    ) -> Result<()> {
+        let (repo_root, args) = self.supervisor_campaign_exec_args(ledger_path)?;
+        crate::exec_cmd::ExecArgs::for_workflow("spec", args)
+            .run(&repo_root, config, ah_lib)
+            .await
+    }
+
+    /// The `ah exec spec …` invocation the supervising-agent campaign runs as,
+    /// plus the repository root it runs in.
+    ///
+    /// Split out so the hand-off can be asserted without a daemon, a node
+    /// interpreter, or an agent: what this function forwards IS the contract
+    /// between the two sides, and a flag silently dropped here is a campaign
+    /// that quietly runs with different isolation, a different consent boundary
+    /// or a different ledger than the operator asked for.
+    fn supervisor_campaign_exec_args(&self, ledger_path: &Path) -> Result<(PathBuf, Vec<String>)> {
+        let project_name = self
+            .project_name
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("missing project name for the refinement campaign"))?;
+        let project_dir = self.output_dir.join(&project_name);
+        let repo_root = infer_refinement_repo_root(&project_dir)?;
+        let workspace = repo_root.canonicalize().unwrap_or_else(|_| repo_root.clone());
+        let ledger_abs = ledger_path.canonicalize().unwrap_or_else(|_| ledger_path.to_path_buf());
+        // The ledger root travels explicitly rather than being re-derived from
+        // `--output-dir`: this side has already created the file, and the two
+        // derivations must not be allowed to disagree about which ledger the
+        // campaign resumes.
+        let ledger_root = ledger_abs.parent().ok_or_else(|| {
+            anyhow::anyhow!("invalid refinement ledger path: {}", ledger_abs.display())
+        })?;
+
+        let mut args = vec!["refine".to_string()];
+        args.push(format!("--loop={}", self.loop_mode.label()));
+        args.push(format!("--project-name={project_name}"));
+        args.push(format!(
+            "--output-dir={}",
+            self.output_dir.to_string_lossy()
+        ));
+        args.push(format!("--ledger-root={}", ledger_root.to_string_lossy()));
+        args.push(format!("--workspace={}", workspace.to_string_lossy()));
+        args.push(format!("--agent={}", self.agent));
+        if self.pin_agent {
+            args.push("--pin-agent".to_string());
+        }
+        if let Some(model) = &self.model {
+            args.push(format!("--model={model}"));
+        }
+        args.push(format!("--working-copy={}", self.working_copy.as_str()));
+        args.push(format!("--max-relaunches={SPEC_REFINE_MAX_RELAUNCHES}"));
+        if let Some(remote) = &self.remote_server {
+            args.push(format!("--remote-server={remote}"));
+        }
+        // The EXPLICIT set only: an unset boundary must let every inner command
+        // resolve through its own precedence chain rather than being clobbered.
+        if let Some(categories) = &self.auto_answer {
+            let joined = categories.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(",");
+            if !joined.is_empty() {
+                args.push(format!("--auto-answer={joined}"));
+            }
+        }
+        if let Some(guidance) = &self.guidance {
+            args.push(format!("--guidance={guidance}"));
+        }
+        if let Some(glob) = &self.bundle_glob {
+            args.push(glob.clone());
+        }
+
+        Ok((repo_root, args))
     }
 
     /// `--loop agentic` (default) AND `--loop smart`: reuse the `ah implement`
@@ -2435,7 +2542,54 @@ fn elide_bundle_body(review_prompt: &str, bundle_content: &str) -> String {
 }
 
 impl SpecStatusArgs {
-    pub async fn run(self) -> Result<()> {
+    /// Render the ledger dashboard.
+    ///
+    /// In the Spec domain this is the ah-lib `spec-status` loop: it reads the
+    /// same ledger with the same parser and gate, and an operator who has
+    /// overridden the dashboard gets their version. It runs WITHOUT a daemon —
+    /// the loop reads a file and never reaches the SDK, and making a
+    /// sub-second dashboard wait on a daemon it never calls would be a
+    /// two-minute regression. Research and Plan status stay native, because
+    /// their campaigns have not been ported and the two renderings must not be
+    /// allowed to drift apart per-domain.
+    pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
+        if !matches!(self.domain, RefinementDomain::Spec) {
+            return self.run_native().await;
+        }
+
+        let project_name = self.project_name.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "`ah spec status` requires --project-name so it can locate the refinement ledger."
+            )
+        })?;
+        let project_dir = self.output_dir.join(project_name);
+        let ledger_path = refinement_ledger_path(project_name, &project_dir, None, self.domain);
+        let ledger_root = ledger_path.parent().ok_or_else(|| {
+            anyhow::anyhow!("invalid refinement ledger path: {}", ledger_path.display())
+        })?;
+
+        let mut args = vec!["status".to_string()];
+        args.push(format!("--project-name={project_name}"));
+        args.push(format!(
+            "--output-dir={}",
+            self.output_dir.to_string_lossy()
+        ));
+        args.push(format!("--ledger-root={}", ledger_root.to_string_lossy()));
+        if let Some(glob) = &self.bundle_glob {
+            args.push(glob.clone());
+        }
+
+        let repo_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        crate::exec_cmd::ExecArgs::without_daemon("spec", args)
+            .run(&repo_root, config, ah_lib)
+            .await
+    }
+
+    /// Render the dashboard from the native renderer.
+    ///
+    /// The entry point for the Research and Plan domains, whose refinement
+    /// campaigns are still native: one ledger, one renderer.
+    pub(crate) async fn run_native(self) -> Result<()> {
         println!("{}", self.render_status_dashboard()?);
         Ok(())
     }
@@ -8341,7 +8495,7 @@ write-off transition.\n";
         let empty_config: Config = serde_json::from_value(serde_json::json!({}))
             .expect("empty CLI config should deserialize");
 
-        let result = args.run(&empty_config).await;
+        let result = args.run(&empty_config, &AhLib::embedded()).await;
         if let Err(err) = &result {
             let msg = err.to_string();
             assert!(
@@ -8519,7 +8673,7 @@ write-off transition.\n";
         refine.dry_run = true;
         let empty_config: Config = serde_json::from_value(serde_json::json!({}))
             .expect("empty CLI config should deserialize");
-        if let Err(err) = refine.run(&empty_config).await {
+        if let Err(err) = refine.run(&empty_config, &AhLib::embedded()).await {
             assert!(
                 !err.to_string().contains("reserved and not implemented"),
                 "consolidate's Smart default must not hit the reserved bail; got: {err}"
@@ -8978,6 +9132,120 @@ write-off transition.\n";
             non_interactive: true,
             agent_llm_endpoint: None,
         }
+    }
+
+    /// M9: the supervising-agent campaign hands off to `ah exec spec refine`,
+    /// and every knob that governs HOW the supervisor is supervised travels
+    /// with it. A dropped flag here is not a cosmetic loss — the campaign would
+    /// run with different working-copy isolation, a different consent boundary,
+    /// or against a ledger the front-end did not create.
+    #[test]
+    fn test_supervisor_campaign_handoff_forwards_every_launch_knob() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        seed_refine_project(tmp.path());
+
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        args.loop_mode = SpecRefineLoopMode::Smart;
+        args.agent = "codex".to_string();
+        args.pin_agent = true;
+        args.model = Some("o5".to_string());
+        args.working_copy = ah_fs_snapshots::WorkingCopyMode::Worktree;
+        args.remote_server = Some("http://example.invalid:7777".to_string());
+        args.auto_answer = Some(vec![ah_domain_types::AutoAnswerCategory::Questions]);
+        args.guidance = Some("focus on the storage seam".to_string());
+
+        let ledger_path = tmp.path().join("specs/.spec-refinement/demo.milestones.org");
+        std::fs::create_dir_all(ledger_path.parent().unwrap()).unwrap();
+        std::fs::write(&ledger_path, "#+TITLE: ledger\n").unwrap();
+
+        let (_repo_root, exec_args) = args.supervisor_campaign_exec_args(&ledger_path).unwrap();
+
+        assert_eq!(exec_args.first().map(String::as_str), Some("refine"));
+        // The MODE travels rather than being hard-coded, because the mode is the
+        // whole difference between pure crash-resume and
+        // relaunch-until-converged. (`run` only routes `agentic` today; the
+        // builder itself is mode-agnostic, which is what this pins.)
+        assert!(
+            exec_args.contains(&"--loop=smart".to_string()),
+            "{exec_args:?}"
+        );
+        assert!(
+            exec_args.contains(&"--agent=codex".to_string()),
+            "{exec_args:?}"
+        );
+        assert!(
+            exec_args.contains(&"--pin-agent".to_string()),
+            "{exec_args:?}"
+        );
+        assert!(
+            exec_args.contains(&"--model=o5".to_string()),
+            "{exec_args:?}"
+        );
+        assert!(
+            exec_args.contains(&"--working-copy=worktree".to_string()),
+            "{exec_args:?}"
+        );
+        assert!(
+            exec_args.contains(&format!("--max-relaunches={SPEC_REFINE_MAX_RELAUNCHES}")),
+            "the relaunch budget must not silently become the loop's own default: {exec_args:?}"
+        );
+        assert!(
+            exec_args.contains(&"--remote-server=http://example.invalid:7777".to_string()),
+            "{exec_args:?}"
+        );
+        assert!(
+            exec_args.contains(&"--auto-answer=questions".to_string()),
+            "{exec_args:?}"
+        );
+        assert!(
+            exec_args.contains(&"--guidance=focus on the storage seam".to_string()),
+            "{exec_args:?}"
+        );
+        // The ledger this side already created travels explicitly, so the two
+        // path derivations can never disagree about which campaign is resumed.
+        // (`ah-lib`'s own `--output-dir` → ledger derivation differs from the
+        // native one by a directory level, which is exactly why this is not left
+        // to be re-derived on the far side.)
+        let ledger_root = ledger_path
+            .canonicalize()
+            .unwrap_or_else(|_| ledger_path.clone())
+            .parent()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert!(
+            exec_args.contains(&format!("--ledger-root={ledger_root}")),
+            "{exec_args:?}"
+        );
+    }
+
+    /// An unset `--auto-answer` must stay unset across the seam: forwarding the
+    /// engine-resolved default would clobber every inner command's own
+    /// `[manager] auto-answer` precedence chain.
+    #[test]
+    fn test_supervisor_campaign_handoff_omits_an_unset_consent_boundary() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        seed_refine_project(tmp.path());
+
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        args.loop_mode = SpecRefineLoopMode::Agentic;
+        args.auto_answer = None;
+
+        let ledger_path = tmp.path().join("specs/.spec-refinement/demo.milestones.org");
+        std::fs::create_dir_all(ledger_path.parent().unwrap()).unwrap();
+        std::fs::write(&ledger_path, "#+TITLE: ledger\n").unwrap();
+
+        let (_repo_root, exec_args) = args.supervisor_campaign_exec_args(&ledger_path).unwrap();
+        assert!(
+            !exec_args.iter().any(|arg| arg.starts_with("--auto-answer")),
+            "an unset consent boundary must not be materialised: {exec_args:?}"
+        );
+        assert!(
+            exec_args.contains(&"--loop=agentic".to_string()),
+            "{exec_args:?}"
+        );
     }
 
     fn test_refine_args(root: &Path, reviewers: Vec<&str>) -> SpecRefineArgs {

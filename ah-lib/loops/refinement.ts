@@ -35,10 +35,37 @@ import {
   type LedgerSubsystem,
   type RefinementDomain,
 } from '@agent-harbor/workflow-sdk';
-import { renderWorkflowTemplate, runSession, runSessionsConcurrently } from './utils.js';
+import {
+  renderWorkflowTemplate,
+  runSession,
+  runSessionsConcurrently,
+  type SupervisorCompletionProbe,
+} from './utils.js';
 import { runAh } from './ask.js';
 
 export { runAh };
+
+/**
+ * What the relaunch watchdog treats as "done" for a supervising-agent campaign.
+ *
+ * The whole difference between `--loop agentic` and `--loop smart` lives here,
+ * which is why it is a named function rather than a condition inline in the
+ * launch request:
+ *
+ * - `agentic` trusts the supervisor's own turn-end, so there is NO probe: after
+ *   an unclean exit the watchdog resumes a crash, and nothing else. Wiring the
+ *   ledger gate here would relaunch a supervisor that had already decided the
+ *   critical findings were exhausted.
+ * - `smart` makes the mechanical convergence gate the deterministic stop, so
+ *   the ledger probe is wired and an unclean exit is relaunched until the gate
+ *   flips.
+ */
+export function completionProbeFor(
+  loopMode: string,
+  ledgerPath: string,
+): SupervisorCompletionProbe {
+  return loopMode === 'smart' ? { kind: 'refinement-ledger', path: ledgerPath } : { kind: 'none' };
+}
 
 /** Consolidation cadence: a consolidation pass every N rounds, and before any
  *  convergence claim (`Spec-Writing.md` §"Consolidation is not optional"). */
