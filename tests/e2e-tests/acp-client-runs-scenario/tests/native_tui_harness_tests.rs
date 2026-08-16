@@ -31,7 +31,7 @@
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::native_tui_harness::{
     CLAUDE_NATIVE_SMOKE_MODEL, CODEX_NATIVE_SMOKE_MODEL, GEMINI_NATIVE_SMOKE_MODEL,
-    NativeTuiHarnessBuilder,
+    NativeTuiHarnessBuilder, QWEN_NATIVE_SMOKE_MODEL,
 };
 use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness};
 use acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch;
@@ -41,7 +41,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -52,6 +52,8 @@ const VERIFIED_CODEX_VERSION: &str = "0.144.1";
 const VERIFIED_GEMINI_VERSION: &str = "0.40.1";
 const VERIFIED_GEMINI_BINARY: &str =
     "/nix/store/81qvf2m11bq43sr1svid7gvwhnppxk6f-gemini-cli-0.40.1/bin/gemini";
+const QWEN_LIVE_TRANSCRIPT_LIMIT: u64 = 1024 * 1024;
+const QWEN_TEST_CREDENTIAL: &str = "test-session";
 
 struct PersistentTestLog {
     path: PathBuf,
@@ -98,6 +100,24 @@ struct GeminiSessionState {
     semantic_messages: Vec<(String, String)>,
     metadata_updates: Vec<serde_json::Value>,
     contents: String,
+}
+
+#[derive(Debug)]
+struct QwenSessionState {
+    path: PathBuf,
+    session_id: String,
+    runtime_status: serde_json::Value,
+    semantic_messages: Vec<(String, String)>,
+    system_record_subtypes: Vec<String>,
+    record_count: usize,
+    contents: String,
+}
+
+#[derive(Clone, Debug)]
+struct PinnedQwenPackage {
+    version: String,
+    out_path: PathBuf,
+    binary: PathBuf,
 }
 
 fn collect_claude_session_paths(directory: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
@@ -822,6 +842,603 @@ fn assert_gemini_native_provider_route(contents: &str, log: &PersistentTestLog) 
     anyhow::ensure!(
         native_generate_content_requests == 1,
         "packaged Gemini did not reach exactly one native GenerateContent handler; {}",
+        log.failure_hint()
+    );
+    Ok(())
+}
+
+fn run_nix(
+    workspace_root: &Path,
+    arguments: &[String],
+    description: &str,
+    log: &PersistentTestLog,
+) -> Result<String> {
+    let output = std::process::Command::new("nix")
+        .args(arguments)
+        .current_dir(workspace_root)
+        .output()
+        .with_context(|| format!("{description}: run nix"))?;
+    let stdout = String::from_utf8(output.stdout).context("Nix stdout was not UTF-8")?;
+    let stderr = String::from_utf8(output.stderr).context("Nix stderr was not UTF-8")?;
+    log.append(format!(
+        "nix_description={description}\nnix_arguments={arguments:?}\n\
+         nix_status={}\nnix_stdout={stdout:?}\nnix_stderr={stderr:?}",
+        output.status
+    ))?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{description} failed; {}",
+        log.failure_hint()
+    );
+    Ok(stdout)
+}
+
+fn current_packaged_qwen(log: &PersistentTestLog) -> Result<PinnedQwenPackage> {
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .context("resolve workspace root from native-TUI test package")?
+        .to_path_buf();
+    let system = run_nix(
+        &workspace_root,
+        &[
+            "eval".to_string(),
+            "--raw".to_string(),
+            "--impure".to_string(),
+            "--expr".to_string(),
+            "builtins.currentSystem".to_string(),
+        ],
+        "resolve the current Nix system",
+        log,
+    )?;
+    let system = system.trim();
+    anyhow::ensure!(!system.is_empty(), "Nix returned an empty current system");
+    let package_set = format!(".#legacyPackages.{system}");
+    let version = run_nix(
+        &workspace_root,
+        &[
+            "eval".to_string(),
+            "--raw".to_string(),
+            format!("{package_set}.agentVersions.qwen-default"),
+        ],
+        "evaluate the flake's default Qwen version",
+        log,
+    )?;
+    let version = version.trim().to_owned();
+    anyhow::ensure!(!version.is_empty(), "flake Qwen default version was empty");
+    let built = run_nix(
+        &workspace_root,
+        &[
+            "build".to_string(),
+            "--no-link".to_string(),
+            "--print-out-paths".to_string(),
+            format!("{package_set}.qwen-default-package"),
+        ],
+        "build the flake's default Qwen package",
+        log,
+    )?;
+    let built_paths = built.lines().filter(|line| !line.is_empty()).collect::<Vec<_>>();
+    anyhow::ensure!(
+        built_paths.len() == 1,
+        "default Qwen build returned ambiguous outputs: {built_paths:?}; {}",
+        log.failure_hint()
+    );
+    let out_path = PathBuf::from(built_paths[0]);
+    let review_json = run_nix(
+        &workspace_root,
+        &[
+            "eval".to_string(),
+            "--json".to_string(),
+            format!("{package_set}.reviewCodingAgents"),
+            "--apply".to_string(),
+            "agents: map (agent: agent.outPath) agents".to_string(),
+        ],
+        "evaluate reviewCodingAgents output paths",
+        log,
+    )?;
+    let review_paths: Vec<String> =
+        serde_json::from_str(&review_json).context("parse reviewCodingAgents output paths")?;
+    let qwen_review_paths = review_paths
+        .iter()
+        .filter(|path| path.contains("-qwen-code-"))
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        qwen_review_paths == [out_path.to_string_lossy().as_ref()],
+        "reviewCodingAgents did not select exactly the flake-default Qwen output: \
+         default={} review_qwen={qwen_review_paths:?}; {}",
+        out_path.display(),
+        log.failure_hint()
+    );
+
+    let binary = out_path.join("bin/qwen");
+    let metadata = std::fs::symlink_metadata(&binary)
+        .with_context(|| format!("inspect flake-built Qwen executable {}", binary.display()))?;
+    anyhow::ensure!(
+        metadata.is_file() && !metadata.file_type().is_symlink(),
+        "flake-built Qwen executable was not a real file: {}; {}",
+        binary.display(),
+        log.failure_hint()
+    );
+    let output = std::process::Command::new(&binary)
+        .arg("--version")
+        .output()
+        .context("run flake-built Qwen --version")?;
+    let version_output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let path_qwen = which::which("qwen").ok().and_then(|path| dunce::canonicalize(path).ok());
+    log.append(format!(
+        "qwen_flake_version={version}\nqwen_flake_output={}\nqwen_binary={}\n\
+         qwen_path_diagnostic={path_qwen:?}\nqwen_version_status={}\n\
+         qwen_version_output={version_output:?}",
+        out_path.display(),
+        binary.display(),
+        output.status
+    ))?;
+    anyhow::ensure!(
+        output.status.success() && version_output.trim() == version,
+        "flake-built Qwen did not report the flake-default version {version:?}; {}",
+        log.failure_hint()
+    );
+    Ok(PinnedQwenPackage {
+        version,
+        out_path,
+        binary,
+    })
+}
+
+fn write_hostile_qwen_parent_env(workspace: &Path) -> Result<()> {
+    std::fs::write(
+        workspace.join(".env"),
+        "OPENAI_API_KEY=ambient-credential-must-not-load\n\
+         OPENAI_BASE_URL=https://ambient.invalid/v1\n\
+         OPENAI_MODEL=ambient-model\n\
+         HTTPS_PROXY=https://ambient-proxy.invalid\n\
+         NO_COLOR=1\n",
+    )
+    .with_context(|| format!("seed hostile Qwen parent .env in {}", workspace.display()))
+}
+
+fn qwen_project_slug(workspace: &Path) -> Result<String> {
+    let workspace = workspace.to_str().context("canonical Qwen workspace was not UTF-8")?;
+    #[cfg(windows)]
+    let workspace = workspace.to_lowercase();
+    #[cfg(not(windows))]
+    let workspace = workspace.to_owned();
+    Ok(workspace
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect())
+}
+
+fn read_owned_qwen_file(path: &Path, limit: u64, description: &str) -> Result<Vec<u8>> {
+    let before = std::fs::symlink_metadata(path)?;
+    anyhow::ensure!(
+        before.is_file() && !before.file_type().is_symlink() && before.len() <= limit,
+        "Qwen {description} was linked, special, or over the read bound: {}",
+        path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        anyhow::ensure!(before.nlink() == 1, "Qwen {description} was hard-linked");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        anyhow::ensure!(
+            before.number_of_links() == Some(1),
+            "Qwen {description} was hard-linked"
+        );
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(path).with_context(|| {
+        format!(
+            "open Qwen {description} without following links: {}",
+            path.display()
+        )
+    })?;
+    let opened = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        anyhow::ensure!(
+            opened.dev() == before.dev() && opened.ino() == before.ino() && opened.nlink() == 1,
+            "Qwen {description} identity changed while opening"
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        anyhow::ensure!(
+            opened.volume_serial_number() == before.volume_serial_number()
+                && opened.file_index() == before.file_index()
+                && opened.number_of_links() == Some(1),
+            "Qwen {description} identity changed while opening"
+        );
+    }
+
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= limit,
+        "Qwen {description} exceeded its bounded read"
+    );
+    let after = std::fs::symlink_metadata(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        anyhow::ensure!(
+            after.dev() == before.dev() && after.ino() == before.ino() && after.nlink() == 1,
+            "Qwen {description} identity changed during its bounded read"
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        anyhow::ensure!(
+            after.volume_serial_number() == before.volume_serial_number()
+                && after.file_index() == before.file_index()
+                && after.number_of_links() == Some(1),
+            "Qwen {description} identity changed during its bounded read"
+        );
+    }
+    Ok(bytes)
+}
+
+fn read_current_qwen_session_state(
+    workspace: &Path,
+    expected_session_id: &str,
+    expected_version: &str,
+) -> Result<QwenSessionState> {
+    Uuid::parse_str(expected_session_id).context("Qwen launch session ID was not a UUID")?;
+    let canonical_workspace = dunce::canonicalize(workspace)?;
+    let qwen_dir = canonical_workspace.join(".qwen");
+    let projects_dir = qwen_dir.join("projects");
+    let project_dir = projects_dir.join(qwen_project_slug(&canonical_workspace)?);
+    let chats_dir = project_dir.join("chats");
+    for directory in [&qwen_dir, &projects_dir, &project_dir, &chats_dir] {
+        let metadata = std::fs::symlink_metadata(directory)
+            .with_context(|| format!("inspect Qwen state directory {}", directory.display()))?;
+        anyhow::ensure!(
+            metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && dunce::canonicalize(directory)? == *directory,
+            "Qwen state directory was linked or non-canonical: {}",
+            directory.display()
+        );
+    }
+    let project_entries = std::fs::read_dir(&projects_dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    let mut project_directories = Vec::new();
+    let mut recorder_lease_files = Vec::new();
+    for entry in project_entries {
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            project_directories.push(path);
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let digest = name
+            .strip_prefix(".ah-recorder-workspace-")
+            .and_then(|name| name.strip_suffix(".lock"));
+        anyhow::ensure!(
+            file_type.is_file()
+                && !file_type.is_symlink()
+                && digest.is_some_and(|digest| {
+                    digest.len() == 24 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }),
+            "Qwen projects root contained an unexpected entry: {}",
+            path.display()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            anyhow::ensure!(
+                entry.metadata()?.nlink() == 1,
+                "Qwen recorder lease was hard-linked"
+            );
+        }
+        recorder_lease_files.push(path);
+    }
+    anyhow::ensure!(
+        project_directories == vec![project_dir.clone()] && recorder_lease_files.len() <= 1,
+        "Qwen runtime contained an ambiguous project/lease set: projects={project_directories:?} \
+         leases={recorder_lease_files:?}"
+    );
+
+    let path = chats_dir.join(format!("{expected_session_id}.jsonl"));
+    let runtime_path = chats_dir.join(format!("{expected_session_id}.runtime.json"));
+    let mut chat_entries = std::fs::read_dir(&chats_dir)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    chat_entries.sort();
+    let mut expected_entries = vec![path.clone(), runtime_path.clone()];
+    expected_entries.sort();
+    anyhow::ensure!(
+        chat_entries == expected_entries,
+        "Qwen runtime contained an ambiguous transcript/sidecar set: {chat_entries:?}"
+    );
+    let runtime_bytes =
+        read_owned_qwen_file(&runtime_path, QWEN_LIVE_TRANSCRIPT_LIMIT, "runtime sidecar")?;
+    let runtime_status: serde_json::Value =
+        serde_json::from_slice(&runtime_bytes).context("parse Qwen runtime sidecar")?;
+    let runtime_object =
+        runtime_status.as_object().context("Qwen runtime sidecar was not an object")?;
+    let runtime_keys = runtime_object
+        .keys()
+        .map(String::as_str)
+        .collect::<std::collections::BTreeSet<_>>();
+    let expected_runtime_keys = std::collections::BTreeSet::from([
+        "hostname",
+        "pid",
+        "qwen_version",
+        "schema_version",
+        "session_id",
+        "started_at",
+        "work_dir",
+    ]);
+    anyhow::ensure!(
+        runtime_keys == expected_runtime_keys
+            && runtime_status["schema_version"] == 1
+            && runtime_status["pid"].as_u64().is_some_and(|pid| pid > 0)
+            && runtime_status["session_id"] == expected_session_id
+            && runtime_status["work_dir"] == canonical_workspace.to_string_lossy().as_ref()
+            && runtime_status["hostname"].as_str().is_some_and(|hostname| !hostname.is_empty())
+            && runtime_status["started_at"].as_f64().is_some_and(f64::is_finite)
+            && runtime_status["qwen_version"] == expected_version,
+        "Qwen runtime sidecar did not bind the exact session, workspace, and package version"
+    );
+
+    let bytes = read_owned_qwen_file(&path, QWEN_LIVE_TRANSCRIPT_LIMIT, "transcript")?;
+    let contents = String::from_utf8(bytes).context("Qwen transcript was not UTF-8")?;
+    anyhow::ensure!(
+        contents.ends_with('\n'),
+        "Qwen transcript ended with an incomplete record"
+    );
+
+    let workspace_text =
+        canonical_workspace.to_str().context("canonical Qwen workspace was not UTF-8")?;
+    let mut semantic_messages = Vec::new();
+    let mut system_record_subtypes = Vec::new();
+    let mut previous_uuid: Option<String> = None;
+    let mut record_count = 0;
+    for (line_index, line) in contents.lines().enumerate() {
+        let record: serde_json::Value = serde_json::from_str(line).with_context(|| {
+            format!(
+                "parse Qwen transcript {}:{}",
+                path.display(),
+                line_index + 1
+            )
+        })?;
+        record_count += 1;
+        anyhow::ensure!(
+            record["sessionId"] == expected_session_id
+                && record["cwd"] == workspace_text
+                && record["version"] == expected_version,
+            "Qwen transcript mixed session, workspace, or version identity at record {}",
+            line_index + 1
+        );
+        let record_uuid = record["uuid"].as_str().context("Qwen transcript record omitted uuid")?;
+        Uuid::parse_str(record_uuid).context("Qwen transcript record uuid was invalid")?;
+        match previous_uuid.as_deref() {
+            None => anyhow::ensure!(
+                record.get("parentUuid").is_some_and(serde_json::Value::is_null),
+                "Qwen first record was not a lineage root"
+            ),
+            Some(parent) => anyhow::ensure!(
+                record["parentUuid"] == parent,
+                "Qwen transcript parent chain broke at record {}",
+                line_index + 1
+            ),
+        }
+        previous_uuid = Some(record_uuid.to_owned());
+        let record_type = record["type"].as_str().context("Qwen transcript record omitted type")?;
+        if record_type == "system" {
+            let subtype =
+                record["subtype"].as_str().context("Qwen system record omitted subtype")?;
+            let payload_is_current = match subtype {
+                "ui_telemetry" => record["systemPayload"]["uiEvent"].is_object(),
+                "attribution_snapshot" => record["systemPayload"]["snapshot"].is_object(),
+                "file_history_snapshot" => {
+                    record["systemPayload"]["snapshots"].as_array().is_some_and(|snapshots| {
+                        !snapshots.is_empty() && snapshots.iter().all(serde_json::Value::is_object)
+                    })
+                }
+                _ => false,
+            };
+            anyhow::ensure!(
+                record.get("message").is_none() && payload_is_current,
+                "Qwen transcript contained an unexpected system record {subtype:?}"
+            );
+            system_record_subtypes.push(subtype.to_owned());
+            continue;
+        }
+        let message = record.get("message").context("Qwen semantic record omitted message")?;
+        let role = message["role"].as_str().context("Qwen semantic message omitted role")?;
+        anyhow::ensure!(
+            (record_type == "user" && role == "user")
+                || (record_type == "assistant" && role == "model"),
+            "Qwen semantic record/message role mismatch"
+        );
+        let text = message.get("parts").map(gemini_value_text).unwrap_or_default();
+        anyhow::ensure!(!text.is_empty(), "Qwen semantic record had no text");
+        semantic_messages.push((record_type.to_owned(), text));
+    }
+    Ok(QwenSessionState {
+        path,
+        session_id: expected_session_id.to_owned(),
+        runtime_status,
+        semantic_messages,
+        system_record_subtypes,
+        record_count,
+        contents,
+    })
+}
+
+fn assert_current_qwen_session(
+    state: &QwenSessionState,
+    expected_session_id: &str,
+    log: &PersistentTestLog,
+) -> Result<()> {
+    log.append(format!("qwen_session_state={state:#?}"))?;
+    let mut system_record_subtypes = state.system_record_subtypes.clone();
+    system_record_subtypes.sort();
+    anyhow::ensure!(
+        state.session_id == expected_session_id
+            && state.path.file_stem().and_then(|name| name.to_str()) == Some(expected_session_id)
+            && state.runtime_status["session_id"] == expected_session_id
+            && state.record_count == 5
+            && state.semantic_messages
+                == vec![
+                    ("user".to_string(), "What is 2+2?".to_string()),
+                    ("assistant".to_string(), "The answer is 4.".to_string()),
+                ]
+            && system_record_subtypes
+                == [
+                    "attribution_snapshot",
+                    "file_history_snapshot",
+                    "ui_telemetry",
+                ]
+            && state.contents.ends_with('\n'),
+        "unexpected Qwen transcript identity, lineage, or semantic turn; {}",
+        log.failure_hint()
+    );
+    Ok(())
+}
+
+fn assert_qwen_normalized_provider_request(
+    contents: &str,
+    expected_version: &str,
+    log: &PersistentTestLog,
+) -> Result<()> {
+    let requests = contents
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<serde_json::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|record| record["type"] == "request")
+        .collect::<Vec<_>>();
+    let request_ids = requests
+        .iter()
+        .filter_map(|request| request["request_id"].as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    let canonical_requests = requests
+        .iter()
+        .cloned()
+        .map(|mut request| {
+            request
+                .as_object_mut()
+                .context("Qwen request record was not an object")?
+                .remove("timestamp")
+                .context("Qwen request record omitted capture timestamp")?;
+            Ok(request)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let redact = |request: &serde_json::Value| {
+        let mut request = request.clone();
+        request["api_key"] = "<redacted>".into();
+        request
+    };
+    let redacted_requests = requests.iter().map(redact).collect::<Vec<_>>();
+    let redacted_canonical_requests = canonical_requests.iter().map(redact).collect::<Vec<_>>();
+    log.append(format!(
+        "parsed_qwen_proxy_requests={redacted_requests:#?}\nrequest_ids={request_ids:#?}\n\
+         canonical_qwen_requests={redacted_canonical_requests:#?}"
+    ))?;
+    anyhow::ensure!(
+        requests.len() == 2
+            && request_ids.len() == 1
+            && canonical_requests[0] == canonical_requests[1]
+            && requests.iter().all(|request| {
+                let body = &request["body"];
+                request["agent"] == "qwen"
+                    && request["version"] == expected_version
+                    && request["wire"] == "chat"
+                    && request["method"] == "POST"
+                    && request["path"] == "/v1/chat/completions"
+                    && request["client_format"] == "OpenAI"
+                    && request["api_key"] == QWEN_TEST_CREDENTIAL
+                    && body["model"] == QWEN_NATIVE_SMOKE_MODEL
+                    && body["stream"] == true
+                    && body["messages"].as_array().is_some_and(|messages| {
+                        messages.last().is_some_and(|message| {
+                            message["role"] == "user"
+                                && message
+                                    .get("content")
+                                    .and_then(serde_json::Value::as_array)
+                                    .is_some_and(|parts| {
+                                        parts.last().is_some_and(|part| {
+                                            part["type"] == "text" && part["text"] == "What is 2+2?"
+                                        }) && parts
+                                            .iter()
+                                            .filter(|part| part["text"] == "What is 2+2?")
+                                            .count()
+                                            == 1
+                                    })
+                        })
+                    })
+                    && serde_json::to_string(body).is_ok_and(|serialized| {
+                        [
+                            "ambient-credential-must-not-load",
+                            "ambient.invalid",
+                            "ambient-model",
+                            "ambient-proxy.invalid",
+                        ]
+                        .iter()
+                        .all(|marker| !serialized.contains(marker))
+                    })
+                    && body["tools"].as_array().is_some_and(|tools| {
+                        !tools.is_empty()
+                            && tools.iter().all(|tool| {
+                                tool["type"] == "function"
+                                    && tool["function"]["name"]
+                                        .as_str()
+                                        .is_some_and(|name| !name.is_empty())
+                            })
+                    })
+                    && request["tools"] == body["tools"]
+            }),
+        "packaged Qwen did not produce one duplicated normalized local request with the exact prompt/model/route; {}",
+        log.failure_hint()
+    );
+    Ok(())
+}
+
+fn assert_qwen_native_provider_route(contents: &str, log: &PersistentTestLog) -> Result<()> {
+    let requests = contents
+        .lines()
+        .filter(|line| line.contains("Received OpenAI chat completion request"))
+        .count();
+    log.append(format!(
+        "qwen_proxy_process_log={contents:?}\nroute_requests={requests}"
+    ))?;
+    anyhow::ensure!(
+        requests == 1,
+        "packaged Qwen did not reach exactly one local Chat Completions handler; {}",
         log.failure_hint()
     );
     Ok(())
@@ -1786,6 +2403,295 @@ async fn live_gemini_owned_session_is_captured_in_ahr() -> Result<()> {
                     if entry.thought == b"The answer is 4." && entry.reasoning.is_none()
             ),
         "Gemini AHR did not contain the exact terminal and ordered UserInput/Thought evidence; {}",
+        log.failure_hint()
+    );
+    log.append("result=ok")?;
+    Ok(())
+}
+
+/// Exercise two independent fresh launches of the flake-default Qwen package
+/// through direct PTYs. Each run must render and submit the punctuation-bearing
+/// prompt, route one request locally, and project its launch-owned transcript.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_qwen_direct_pty_projects_owned_session_twice() -> Result<()> {
+    let log = PersistentTestLog::new("live-qwen-direct-pty-owned-session-twice")?;
+    let packaged_qwen = current_packaged_qwen(&log)?;
+    let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+    anyhow::ensure!(
+        scenario_path.is_file(),
+        "live Qwen scenario is missing; {}",
+        log.failure_hint()
+    );
+
+    for attempt in 1..=2 {
+        let temp = TempDir::new().context("create isolated direct-PTY Qwen workspace")?;
+        write_hostile_qwen_parent_env(temp.path())?;
+        let mut harness = NativeTuiHarnessBuilder::new(scenario_path.clone())
+            .agent_type(AgentType::Qwen)
+            .working_dir(temp.path().to_path_buf())
+            .timeout(Duration::from_secs(60))
+            .idle_timeout(Duration::from_secs(8))
+            .capture_terminal_output(true)
+            .agent_launch_override(ResolvedAgentLaunch::native(packaged_qwen.binary.clone()))
+            .build()
+            .await
+            .with_context(|| {
+                format!(
+                    "build direct-PTY Qwen harness attempt {attempt}; {}",
+                    log.failure_hint()
+                )
+            })?;
+        let session_id = harness
+            .qwen_session_id()
+            .context("direct Qwen harness omitted launch session ID")?
+            .to_owned();
+        anyhow::ensure!(
+            !harness.is_using_recorder(),
+            "Qwen direct regression unexpectedly selected recorder mode; {}",
+            log.failure_hint()
+        );
+        log.append(format!(
+            "attempt={attempt}\nworkspace={}\nscenario={}\nqwen_version={}\n\
+             qwen_output={}\npackaged_qwen={}\nsession_id={session_id}",
+            temp.path().display(),
+            scenario_path.display(),
+            packaged_qwen.version,
+            packaged_qwen.out_path.display(),
+            packaged_qwen.binary.display()
+        ))?;
+
+        let drive_result =
+            tokio::time::timeout(Duration::from_secs(90), harness.send_prompt("What is 2+2?"))
+                .await;
+        let cleanup_result = harness.cleanup().await;
+        let terminal_output = harness.get_captured_output();
+        let session_state =
+            read_current_qwen_session_state(temp.path(), &session_id, &packaged_qwen.version);
+        let request_log_path = temp.path().join("llm-api-proxy-requests.jsonl");
+        let request_log = std::fs::read_to_string(&request_log_path);
+        let proxy_process_log_path = temp.path().join("llm-api-proxy-process.log");
+        let proxy_process_log = std::fs::read_to_string(&proxy_process_log_path);
+        let request_log_result = request_log.as_ref().map(String::len);
+        log.append(format!(
+            "attempt={attempt}\ndrive_result={drive_result:#?}\ncleanup_result={cleanup_result:#?}\n\
+             terminal_output={terminal_output:#?}\nsession_state={session_state:#?}\n\
+             request_log_path={}\nrequest_log_result={request_log_result:?}\n\
+             proxy_process_log_path={}\n\
+             proxy_process_log={proxy_process_log:#?}",
+            request_log_path.display(),
+            proxy_process_log_path.display()
+        ))?;
+
+        let events = drive_result
+            .with_context(|| {
+                format!(
+                    "direct-PTY Qwen attempt {attempt} exceeded 90s; {}",
+                    log.failure_hint()
+                )
+            })?
+            .with_context(|| {
+                format!(
+                    "direct-PTY Qwen attempt {attempt} failed; {}",
+                    log.failure_hint()
+                )
+            })?;
+        cleanup_result.with_context(|| {
+            format!(
+                "clean up direct-PTY Qwen attempt {attempt}; {}",
+                log.failure_hint()
+            )
+        })?;
+        let session_state = session_state.with_context(|| {
+            format!(
+                "inspect direct-PTY Qwen transcript attempt {attempt}; {}",
+                log.failure_hint()
+            )
+        })?;
+        let request_log = request_log.with_context(|| {
+            format!(
+                "read direct-PTY Qwen request attempt {attempt}; {}",
+                log.failure_hint()
+            )
+        })?;
+        let proxy_process_log = proxy_process_log.with_context(|| {
+            format!(
+                "read direct-PTY Qwen proxy process log attempt {attempt}; {}",
+                log.failure_hint()
+            )
+        })?;
+        assert_qwen_normalized_provider_request(&request_log, &packaged_qwen.version, &log)?;
+        assert_qwen_native_provider_route(&proxy_process_log, &log)?;
+        assert_current_qwen_session(&session_state, &session_id, &log)?;
+        anyhow::ensure!(
+            matches!(
+                events.as_slice(),
+                [TestEvent::Text { content, .. }] if content == "The answer is 4."
+            ) && terminal_output.iter().any(|line| line.contains("What is 2+2?"))
+                && terminal_output.iter().any(|line| line.contains("The answer is 4.")),
+            "direct-PTY Qwen attempt {attempt} did not render and project the exact turn; {}",
+            log.failure_hint()
+        );
+        log.append(format!("attempt={attempt}\nevents={events:#?}\nresult=ok"))?;
+    }
+    Ok(())
+}
+
+/// Run the same pinned Qwen package through the production recorder. The AHR
+/// must contain terminal bytes and exactly one ordered UserInput/Thought pair
+/// sourced from the launch-owned native transcript.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_qwen_owned_session_is_captured_in_ahr() -> Result<()> {
+    let log = PersistentTestLog::new("live-qwen-owned-session-captured-in-ahr")?;
+    let packaged_qwen = current_packaged_qwen(&log)?;
+    let temp = TempDir::new().context("create isolated recorder-backed Qwen workspace")?;
+    write_hostile_qwen_parent_env(temp.path())?;
+    let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+    let ahr_path = temp.path().join("qwen-live.ahr");
+    anyhow::ensure!(
+        scenario_path.is_file(),
+        "live Qwen scenario is missing; {}",
+        log.failure_hint()
+    );
+    let mut harness = NativeTuiHarnessBuilder::new(scenario_path.clone())
+        .agent_type(AgentType::Qwen)
+        .working_dir(temp.path().to_path_buf())
+        .timeout(Duration::from_secs(60))
+        .idle_timeout(Duration::from_secs(8))
+        .use_recorder(true)
+        .ahr_output_file(&ahr_path)
+        .agent_launch_override(ResolvedAgentLaunch::native(packaged_qwen.binary.clone()))
+        .build()
+        .await
+        .with_context(|| format!("build recorder-backed Qwen harness; {}", log.failure_hint()))?;
+    let session_id = harness
+        .qwen_session_id()
+        .context("recorder Qwen harness omitted launch session ID")?
+        .to_owned();
+    anyhow::ensure!(
+        harness.is_using_recorder(),
+        "Qwen recorder regression did not select recorder mode; {}",
+        log.failure_hint()
+    );
+    log.append(format!(
+        "workspace={}\nscenario={}\nqwen_version={}\nqwen_output={}\n\
+         packaged_qwen={}\nsession_id={session_id}\nahr={}",
+        temp.path().display(),
+        scenario_path.display(),
+        packaged_qwen.version,
+        packaged_qwen.out_path.display(),
+        packaged_qwen.binary.display(),
+        ahr_path.display()
+    ))?;
+
+    let drive_result =
+        tokio::time::timeout(Duration::from_secs(90), harness.send_prompt("What is 2+2?")).await;
+    let cleanup_result = harness.cleanup().await;
+    let session_state =
+        read_current_qwen_session_state(temp.path(), &session_id, &packaged_qwen.version);
+    let request_log_path = temp.path().join("llm-api-proxy-requests.jsonl");
+    let request_log = std::fs::read_to_string(&request_log_path);
+    let proxy_process_log_path = temp.path().join("llm-api-proxy-process.log");
+    let proxy_process_log = std::fs::read_to_string(&proxy_process_log_path);
+    let ahr_result = ah_recorder::AhrReader::new(&ahr_path)
+        .with_context(|| format!("open live Qwen AHR; {}", log.failure_hint()))
+        .and_then(|mut reader| {
+            reader
+                .read_all_events()
+                .with_context(|| format!("read live Qwen AHR; {}", log.failure_hint()))
+        });
+    let request_log_result = request_log.as_ref().map(String::len);
+    log.append(format!(
+        "drive_result={drive_result:#?}\ncleanup_result={cleanup_result:#?}\n\
+         session_state={session_state:#?}\nrequest_log_path={}\n\
+         request_log_result={request_log_result:?}\n\
+         proxy_process_log_path={}\nproxy_process_log={proxy_process_log:#?}\nahr_result={ahr_result:#?}",
+        request_log_path.display(),
+        proxy_process_log_path.display()
+    ))?;
+
+    let events = drive_result
+        .with_context(|| {
+            format!(
+                "recorder-backed Qwen drive exceeded 90s; {}",
+                log.failure_hint()
+            )
+        })?
+        .with_context(|| format!("recorder-backed Qwen drive failed; {}", log.failure_hint()))?;
+    cleanup_result
+        .with_context(|| format!("clean up recorder-backed Qwen; {}", log.failure_hint()))?;
+    let session_state = session_state.with_context(|| {
+        format!(
+            "inspect recorder-backed Qwen transcript; {}",
+            log.failure_hint()
+        )
+    })?;
+    let request_log = request_log
+        .with_context(|| format!("read recorder-backed Qwen request; {}", log.failure_hint()))?;
+    let proxy_process_log = proxy_process_log.with_context(|| {
+        format!(
+            "read recorder-backed Qwen proxy process log; {}",
+            log.failure_hint()
+        )
+    })?;
+    let ahr_events = ahr_result?;
+    assert_qwen_normalized_provider_request(&request_log, &packaged_qwen.version, &log)?;
+    assert_qwen_native_provider_route(&proxy_process_log, &log)?;
+    assert_current_qwen_session(&session_state, &session_id, &log)?;
+    anyhow::ensure!(
+        matches!(
+            events.as_slice(),
+            [TestEvent::Text { content, .. }] if content == "The answer is 4."
+        ),
+        "recorder-backed Qwen projected incorrect events; {}",
+        log.failure_hint()
+    );
+
+    let mut recorded_session_events = Vec::new();
+    let mut terminal_data = Vec::new();
+    for event in &ahr_events {
+        match event {
+            ah_recorder::AhrEvent::AgentEvent { payload, .. } => {
+                recorded_session_events.push(
+                    serde_json::from_slice::<SessionEvent>(payload).with_context(|| {
+                        format!("parse live Qwen AHR agent event; {}", log.failure_hint())
+                    })?,
+                );
+            }
+            ah_recorder::AhrEvent::Data { data, .. } => terminal_data.extend_from_slice(data),
+            _ => {}
+        }
+    }
+    let terminal_text = String::from_utf8_lossy(&terminal_data);
+    let recorded_agent_events = recorded_session_events
+        .iter()
+        .filter(|event| !matches!(event, SessionEvent::Orchestration(_)))
+        .collect::<Vec<_>>();
+    let ahr_size = std::fs::metadata(&ahr_path)?.len();
+    log.append(format!(
+        "events={events:#?}\nahr_size={ahr_size}\nterminal_data_bytes={}\n\
+         terminal_has_prompt={}\nterminal_has_answer={}\n\
+         recorded_session_events={recorded_session_events:#?}\n\
+         recorded_agent_events={recorded_agent_events:#?}",
+        terminal_data.len(),
+        terminal_text.contains("What is 2+2?"),
+        terminal_text.contains("The answer is 4.")
+    ))?;
+    anyhow::ensure!(
+        ahr_size > 64
+            && !terminal_data.is_empty()
+            && terminal_text.contains("What is 2+2?")
+            && terminal_text.contains("The answer is 4.")
+            && recorded_agent_events.len() == 2
+            && matches!(
+                recorded_agent_events[0],
+                SessionEvent::UserInput(input) if input.content == b"What is 2+2?"
+            )
+            && matches!(
+                recorded_agent_events[1],
+                SessionEvent::Thought(entry)
+                    if entry.thought == b"The answer is 4." && entry.reasoning.is_none()
+            ),
+        "Qwen AHR did not contain exact terminal and ordered UserInput/Thought evidence; {}",
         log.failure_hint()
     );
     log.append("result=ok")?;

@@ -489,6 +489,9 @@
 
       gemini-versions = mkNpmVersions "gemini";
       qwen-versions = mkNpmVersions "qwen";
+      qwen-default-package =
+        assert builtins.elem agentVersions.qwen-default agentVersions.qwen;
+        qwen-versions.${agentVersions.qwen-default};
 
       # github-release prebuilt binary for one (agent, version). Picks the
       # current host platform's asset from `<slug>-sources`.
@@ -1144,6 +1147,7 @@
           opencode-versions
           gemini-versions
           qwen-versions
+          qwen-default-package
           copilot-versions
           amp-versions
           cursor-versions
@@ -1169,7 +1173,7 @@
             pkgs.gemini-cli
             opencode-package
             opencode-local
-            pkgs.qwen-code
+            qwen-default-package
             cursor-default-package
             codex-default-package
             agy-default-package

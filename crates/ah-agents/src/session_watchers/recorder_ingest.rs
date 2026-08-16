@@ -40,7 +40,7 @@ use tracing::{debug, info, warn};
 use crate::session_watchers::{
     AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher,
     CopilotSessionWatcher, GeminiSessionWatcher, GooseSessionWatcher, GrokSessionWatcher,
-    OpenCodeSessionWatcher, SessionFileEvent, SessionFileWatcher,
+    OpenCodeSessionWatcher, QwenSessionWatcher, SessionFileEvent, SessionFileWatcher,
 };
 
 /// Poll interval while waiting for the agent's native session file to appear.
@@ -298,6 +298,7 @@ pub fn agent_has_recorder_session_watcher(agent: &AgentType) -> bool {
             | AgentType::OpenCode
             | AgentType::Grok
             | AgentType::Gemini
+            | AgentType::Qwen
             | AgentType::Copilot
             | AgentType::AntiGravity
     )
@@ -348,6 +349,7 @@ fn ah_managed_native_home(agent: &AgentType, env: &[(String, String)]) -> Option
         AgentType::OpenCode => "opencode",
         AgentType::Grok => "grok",
         AgentType::Gemini => "gemini",
+        AgentType::Qwen => "qwen",
         AgentType::Copilot => "copilot",
         AgentType::AntiGravity => "agy",
         _ => return None,
@@ -372,6 +374,7 @@ fn explicit_ah_managed_native_home(agent: &AgentType, env: &[(String, String)]) 
         AgentType::OpenCode => "opencode",
         AgentType::Grok => "grok",
         AgentType::Gemini => "gemini",
+        AgentType::Qwen => "qwen",
         AgentType::Copilot => "copilot",
         AgentType::AntiGravity => "agy",
         _ => return None,
@@ -527,6 +530,30 @@ fn native_session_watch_roots(agent: &AgentType, env: &[(String, String)]) -> Ve
                 );
             }
         }
+        AgentType::Qwen => {
+            // Qwen treats QWEN_RUNTIME_DIR as the runtime output base itself;
+            // QWEN_HOME is the lower-precedence config/runtime base and likewise
+            // does not append `.qwen`. Session transcripts live below
+            // projects/<cwd-slug>/chats.
+            if let Some(runtime_dir) = child_env_lookup(env, "QWEN_RUNTIME_DIR").map(PathBuf::from)
+            {
+                push(&mut roots, Some(runtime_dir.join("projects")));
+            } else if let Some(qwen_home) = child_env_lookup(env, "QWEN_HOME").map(PathBuf::from) {
+                push(&mut roots, Some(qwen_home.join("projects")));
+            } else if let Some(home) = explicit_child_home(env) {
+                push(&mut roots, Some(home.join(".qwen/projects")));
+            }
+            push(
+                &mut roots,
+                explicit_ah_managed_native_home(agent, env).map(|home| home.join(".qwen/projects")),
+            );
+            if roots.is_empty() {
+                push(
+                    &mut roots,
+                    ah_managed_native_home(agent, env).map(|home| home.join(".qwen/projects")),
+                );
+            }
+        }
         AgentType::Copilot => {
             // Copilot 1.0.40 resolves all session state below COPILOT_HOME,
             // falling back to `<os.homedir()>/.copilot`. XDG_STATE_HOME and
@@ -607,6 +634,15 @@ fn is_native_session_file(path: &Path, agent: &AgentType) -> bool {
             name.starts_with("session-")
                 && name.ends_with(".jsonl")
                 && path.parent().and_then(Path::file_name).is_some_and(|name| name == "chats")
+        }
+        AgentType::Qwen => {
+            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                return false;
+            };
+            path.extension().is_some_and(|extension| extension == "jsonl")
+                && path.parent().and_then(Path::file_name).is_some_and(|name| name == "chats")
+                && uuid::Uuid::parse_str(stem)
+                    .is_ok_and(|session_id| session_id.to_string() == stem)
         }
         AgentType::Copilot => {
             path.file_name().is_some_and(|name| name == "events.jsonl")
@@ -1183,6 +1219,113 @@ fn native_path_is_canonical(path: &Path) -> bool {
 
     #[cfg(not(windows))]
     false
+}
+
+/// Derive the per-workspace directory name used by Qwen Code 0.19.9.
+///
+/// Qwen replaces every non-ASCII-alphanumeric character in the absolute cwd
+/// with `-`; JavaScript's full Unicode lower-casing runs first on Windows.
+fn qwen_project_slug_text(cwd: &str, windows: bool) -> String {
+    let cwd = if windows {
+        cwd.to_lowercase()
+    } else {
+        cwd.to_owned()
+    };
+    cwd.chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn qwen_project_slug(cwd: &Path) -> Option<String> {
+    cwd.to_str().map(|cwd| qwen_project_slug_text(cwd, cfg!(windows)))
+}
+
+/// Read Qwen's first user record as an immutable ownership declaration.
+///
+/// The launch-created transcript path and first complete JSONL record repeat
+/// the session UUID, while the record's cwd independently determines the
+/// project directory. Requiring all of those fields prevents a fresh but
+/// unrelated JSONL under a shared Qwen home from being attributed to this
+/// recorder launch.
+fn declared_qwen_metadata(path: &Path) -> NativeSessionFileMetadata {
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return NativeSessionFileMetadata::default();
+    };
+    let Some(session_id) = file_name.strip_suffix(".jsonl") else {
+        return NativeSessionFileMetadata::default();
+    };
+    let Ok(parsed_session_id) = uuid::Uuid::parse_str(session_id) else {
+        return NativeSessionFileMetadata::default();
+    };
+    if parsed_session_id.to_string() != session_id {
+        return NativeSessionFileMetadata::default();
+    }
+
+    let Some(chats_dir) = path.parent() else {
+        return NativeSessionFileMetadata::default();
+    };
+    let Some(project_dir) = chats_dir.parent() else {
+        return NativeSessionFileMetadata::default();
+    };
+    let Some(projects_dir) = project_dir.parent() else {
+        return NativeSessionFileMetadata::default();
+    };
+    if chats_dir.file_name().and_then(|name| name.to_str()) != Some("chats")
+        || projects_dir.file_name().and_then(|name| name.to_str()) != Some("projects")
+        || !native_path_is_canonical(chats_dir)
+        || !native_path_is_canonical(project_dir)
+        || !native_path_is_canonical(projects_dir)
+    {
+        return NativeSessionFileMetadata::default();
+    }
+
+    let Some(record) = read_first_stable_native_jsonl_record(path) else {
+        return NativeSessionFileMetadata::default();
+    };
+    let Some(cwd) = record
+        .get("cwd")
+        .and_then(serde_json::Value::as_str)
+        .filter(|cwd| !cwd.trim().is_empty())
+        .map(PathBuf::from)
+    else {
+        return NativeSessionFileMetadata::default();
+    };
+    let valid_record = record.get("type").and_then(serde_json::Value::as_str) == Some("user")
+        && record.get("parentUuid").is_some_and(serde_json::Value::is_null)
+        && record.get("sessionId").and_then(serde_json::Value::as_str) == Some(session_id)
+        && record
+            .get("uuid")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| uuid::Uuid::parse_str(value).ok())
+            .is_some()
+        && record
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|version| !version.trim().is_empty())
+        && json_path(&record, &["message", "role"]).and_then(serde_json::Value::as_str)
+            == Some("user")
+        && json_path(&record, &["message", "parts"])
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|parts| !parts.is_empty())
+        && project_dir.file_name().and_then(|name| name.to_str())
+            == qwen_project_slug(&cwd).as_deref();
+    if !valid_record {
+        return NativeSessionFileMetadata::default();
+    }
+
+    NativeSessionFileMetadata {
+        session_id: Some(session_id.to_owned()),
+        cwd: Some(cwd),
+        session_started_at: declared_json_timestamp(&record),
+        parent_session_id: None,
+        is_subagent: false,
+    }
 }
 
 /// Read Gemini's immutable ownership chain for one current auto-session.
@@ -2100,6 +2243,7 @@ fn native_session_file_declared_metadata(
         AgentType::OpenCode => declared_opencode_metadata(path),
         AgentType::Grok => declared_grok_metadata(path),
         AgentType::Gemini => declared_gemini_metadata(path),
+        AgentType::Qwen => declared_qwen_metadata(path),
         AgentType::Copilot => declared_copilot_metadata(path),
         AgentType::ClaudeCode | AgentType::Codex | AgentType::Goose => {
             declared_jsonl_metadata(path, agent)
@@ -2444,6 +2588,7 @@ fn make_watcher(
         )),
         AgentType::Grok => Box::new(GrokSessionWatcher::new(path)),
         AgentType::Gemini => Box::new(GeminiSessionWatcher::new(path)),
+        AgentType::Qwen => Box::new(QwenSessionWatcher::new(path)),
         AgentType::Copilot => Box::new(CopilotSessionWatcher::new(path)),
         AgentType::AntiGravity => Box::new(AntiGravitySessionWatcher::new(path)),
         _ => return None,
@@ -3142,6 +3287,89 @@ mod tests {
         Ok(session_path)
     }
 
+    fn write_qwen_session(
+        runtime_dir: &Path,
+        workspace: &Path,
+        session_id: uuid::Uuid,
+        user: &str,
+        assistant: &str,
+    ) -> Result<PathBuf> {
+        let workspace = workspace.canonicalize().context("canonicalize Qwen fixture workspace")?;
+        let slug = qwen_project_slug(&workspace).context("derive Qwen fixture project slug")?;
+        let chats_dir = runtime_dir.join("projects").join(slug).join("chats");
+        std::fs::create_dir_all(&chats_dir).context("create Qwen fixture chats")?;
+        let session_path = chats_dir.join(format!("{session_id}.jsonl"));
+        let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let user_uuid = uuid::Uuid::new_v4();
+        let telemetry_uuid = uuid::Uuid::new_v4();
+        let attribution_uuid = uuid::Uuid::new_v4();
+        let file_history_uuid = uuid::Uuid::new_v4();
+        let records = [
+            serde_json::json!({
+                "uuid": user_uuid,
+                "parentUuid": null,
+                "sessionId": session_id,
+                "timestamp": timestamp,
+                "type": "user",
+                "cwd": workspace,
+                "version": "0.19.9",
+                "message": {"role": "user", "parts": [{"text": user}]}
+            }),
+            serde_json::json!({
+                "uuid": telemetry_uuid,
+                "parentUuid": user_uuid,
+                "sessionId": session_id,
+                "timestamp": timestamp,
+                "type": "system",
+                "subtype": "ui_telemetry",
+                "cwd": workspace,
+                "version": "0.19.9",
+                "systemPayload": {"uiEvent": {"type": "submit"}}
+            }),
+            serde_json::json!({
+                "uuid": attribution_uuid,
+                "parentUuid": telemetry_uuid,
+                "sessionId": session_id,
+                "timestamp": timestamp,
+                "type": "system",
+                "subtype": "attribution_snapshot",
+                "cwd": workspace,
+                "version": "0.19.9",
+                "systemPayload": {"snapshot": {"promptCount": 1}}
+            }),
+            serde_json::json!({
+                "uuid": file_history_uuid,
+                "parentUuid": attribution_uuid,
+                "sessionId": session_id,
+                "timestamp": timestamp,
+                "type": "system",
+                "subtype": "file_history_snapshot",
+                "cwd": workspace,
+                "version": "0.19.9",
+                "systemPayload": {"snapshots": [{"id": "initial"}]}
+            }),
+            serde_json::json!({
+                "uuid": uuid::Uuid::new_v4(),
+                "parentUuid": file_history_uuid,
+                "sessionId": session_id,
+                "timestamp": timestamp,
+                "type": "assistant",
+                "cwd": workspace,
+                "version": "0.19.9",
+                "model": "qwen3.5-plus",
+                "message": {"role": "model", "parts": [{"text": assistant}]}
+            }),
+        ];
+        let contents = records
+            .into_iter()
+            .map(|record| record.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&session_path, contents).context("write Qwen fixture session")?;
+        Ok(session_path)
+    }
+
     fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
     }
@@ -3449,6 +3677,278 @@ mod tests {
     }
 
     #[test]
+    fn qwen_runtime_override_and_metadata_bind_exact_session_workspace() -> Result<()> {
+        let log = RecorderIngestTestLog::new("qwen-runtime-and-ownership-metadata")?;
+        let roots = native_session_watch_roots(
+            &AgentType::Qwen,
+            &env(&[
+                ("QWEN_RUNTIME_DIR", "/launch/qwen-runtime"),
+                ("HOME", "/launch/home-that-must-not-win"),
+                ("USERPROFILE", r"C:\Users\that-must-not-win"),
+            ]),
+        );
+        let qwen_home_roots = native_session_watch_roots(
+            &AgentType::Qwen,
+            &env(&[
+                ("QWEN_HOME", "/launch/qwen-home"),
+                ("HOME", "/launch/home-that-must-not-win"),
+            ]),
+        );
+        let temp = tempfile::TempDir::new().context("create Qwen metadata fixture")?;
+        let workspace = temp.path().join("workspace.with-punctuation");
+        let foreign_workspace = temp.path().join("foreign-workspace");
+        let runtime = temp.path().join("runtime");
+        std::fs::create_dir(&workspace).context("create Qwen fixture workspace")?;
+        std::fs::create_dir(&foreign_workspace).context("create foreign Qwen workspace")?;
+        let session_id = uuid::Uuid::new_v4();
+        let session = write_qwen_session(
+            &runtime,
+            &workspace,
+            session_id,
+            "Qwen prompt: punctuation !?[]{}",
+            "Qwen exact answer.",
+        )?;
+        let launch_started_at = SystemTime::now()
+            .checked_sub(Duration::from_secs(1))
+            .context("construct Qwen launch boundary")?;
+        let owned = native_session_file_matching_metadata(
+            &session,
+            &AgentType::Qwen,
+            &workspace,
+            launch_started_at,
+        );
+        let foreign = native_session_file_matching_metadata(
+            &session,
+            &AgentType::Qwen,
+            &foreign_workspace,
+            launch_started_at,
+        );
+        let uppercase_name = session.with_file_name(format!(
+            "{}.jsonl",
+            session_id.to_string().to_ascii_uppercase()
+        ));
+        log.append(format!(
+            "roots={roots:?}\nqwen_home_roots={qwen_home_roots:?}\nsession={}\nowned={owned:?}\nforeign={foreign:?}\nuppercase={}",
+            session.display(),
+            uppercase_name.display()
+        ))?;
+        anyhow::ensure!(
+            roots == vec![PathBuf::from("/launch/qwen-runtime/projects")],
+            "QWEN_RUNTIME_DIR did not take exclusive runtime-base precedence: {roots:?}; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            qwen_home_roots == vec![PathBuf::from("/launch/qwen-home/projects")]
+                && qwen_project_slug_text(r"C:\Work\Kelvin", true) == "c--work-kelvin"
+                && agent_has_recorder_session_watcher(&AgentType::Qwen)
+                && is_native_session_file(&session, &AgentType::Qwen)
+                && !is_native_session_file(&uppercase_name, &AgentType::Qwen)
+                && owned.as_ref().and_then(|metadata| metadata.session_id.as_deref())
+                    == Some(session_id.to_string().as_str())
+                && owned.as_ref().and_then(|metadata| metadata.cwd.as_deref())
+                    == Some(workspace.canonicalize()?.as_path())
+                && foreign.is_none(),
+            "Qwen ownership did not bind the canonical path, session UUID, cwd, and start time; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn qwen_metadata_rejects_links_special_files_and_source_replacement() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::symlink;
+
+        let log = RecorderIngestTestLog::new("qwen-source-identity-rejection")?;
+        let temp = tempfile::TempDir::new().context("create Qwen source fixture")?;
+        let workspace = temp.path().join("workspace");
+        let runtime = temp.path().join("runtime");
+        std::fs::create_dir(&workspace).context("create Qwen source workspace")?;
+        let session_id = uuid::Uuid::new_v4();
+        let session = write_qwen_session(
+            &runtime,
+            &workspace,
+            session_id,
+            "owned prompt",
+            "owned answer",
+        )?;
+        let launch_started_at = SystemTime::now()
+            .checked_sub(Duration::from_secs(1))
+            .context("construct Qwen source launch boundary")?;
+        let matches = |path: &Path| {
+            native_session_file_matches_launch_filters(
+                path,
+                &AgentType::Qwen,
+                &workspace,
+                launch_started_at,
+            )
+        };
+        anyhow::ensure!(
+            matches(&session),
+            "valid Qwen fixture was rejected; {}",
+            log.failure_hint()
+        );
+        let source_proof = native_session_file_source_proof(
+            &session,
+            &AgentType::Qwen,
+            &workspace,
+            launch_started_at,
+        )
+        .context("capture Qwen source proof")?;
+
+        let hard_link = temp.path().join("qwen-session-hard-link");
+        std::fs::hard_link(&session, &hard_link).context("create Qwen session hard link")?;
+        let hard_link_rejected = !matches(&session);
+        std::fs::remove_file(&hard_link).context("remove Qwen session hard link")?;
+
+        let original = std::fs::read(&session).context("read Qwen source")?;
+        let external = temp.path().join("external-qwen-session.jsonl");
+        std::fs::write(&external, &original).context("write external Qwen source")?;
+        std::fs::remove_file(&session).context("remove Qwen source before symlink")?;
+        symlink(&external, &session).context("link Qwen source")?;
+        let symlink_rejected = !matches(&session);
+        std::fs::remove_file(&session).context("remove linked Qwen source")?;
+
+        let replacement = session.with_extension("replacement");
+        std::fs::write(&replacement, &original).context("write Qwen replacement")?;
+        std::fs::rename(&replacement, &session).context("install Qwen replacement")?;
+        let replacement_still_valid = matches(&session);
+        let pinned_identity_rejected =
+            !source_proof.still_matches(&session, &AgentType::Qwen, &workspace, launch_started_at);
+
+        let fifo_id = uuid::Uuid::new_v4();
+        let fifo = session.with_file_name(format!("{fifo_id}.jsonl"));
+        let fifo_path = std::ffi::CString::new(fifo.as_os_str().as_bytes())?;
+        let mkfifo_result = unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) };
+        anyhow::ensure!(
+            mkfifo_result == 0,
+            "create Qwen FIFO: {}",
+            io::Error::last_os_error()
+        );
+        let fifo_rejected = !matches(&fifo);
+        log.append(format!(
+            "hard_link_rejected={hard_link_rejected}\nsymlink_rejected={symlink_rejected}\n\
+             replacement_still_valid={replacement_still_valid}\n\
+             pinned_identity_rejected={pinned_identity_rejected}\nfifo_rejected={fifo_rejected}"
+        ))?;
+        anyhow::ensure!(
+            hard_link_rejected
+                && symlink_rejected
+                && replacement_still_valid
+                && pinned_identity_rejected
+                && fifo_rejected,
+            "Qwen discovery accepted a linked/special source or retained a replaced identity; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn qwen_recorder_projects_exact_owned_turn_and_rejects_ambiguity() -> Result<()> {
+        let log = RecorderIngestTestLog::new("qwen-owned-turn-and-ambiguity")?;
+        let temp = tempfile::TempDir::new().context("create Qwen watcher fixture")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).context("create Qwen watcher workspace")?;
+
+        let run_workspace = workspace.clone();
+        let run = move |runtime: PathBuf, ambiguous: bool| {
+            let workspace = run_workspace.clone();
+            async move {
+                let runtime_text = runtime.to_str().context("UTF-8 Qwen runtime")?;
+                let plan = prepare_recorder_session_watcher(
+                    &AgentType::Qwen,
+                    &env(&[("QWEN_RUNTIME_DIR", runtime_text)]),
+                    &workspace,
+                )?;
+                let first = write_qwen_session(
+                    &runtime,
+                    &workspace,
+                    uuid::Uuid::new_v4(),
+                    "Qwen owned prompt !?[]{}",
+                    "Qwen owned answer.",
+                )?;
+                let second = ambiguous
+                    .then(|| {
+                        write_qwen_session(
+                            &runtime,
+                            &workspace,
+                            uuid::Uuid::new_v4(),
+                            "Qwen competing prompt",
+                            "must not be projected",
+                        )
+                    })
+                    .transpose()?;
+                let stop = Arc::new(AtomicBool::new(false));
+                let mut receiver =
+                    spawn_recorder_session_watcher(AgentType::Qwen, plan, Arc::clone(&stop))
+                        .context("Qwen recorder watcher was not registered")?;
+                let received: std::result::Result<Vec<SessionFileEvent>, String> = if ambiguous {
+                    match tokio::time::timeout(Duration::from_millis(900), receiver.recv()).await {
+                        Ok(Some(event)) => Ok(vec![event]),
+                        Ok(None) => Ok(Vec::new()),
+                        Err(error) => Err(error.to_string()),
+                    }
+                } else {
+                    match tokio::time::timeout(Duration::from_secs(4), async {
+                        let mut events = Vec::new();
+                        while events.len() < 2 {
+                            events.push(
+                                receiver
+                                    .recv()
+                                    .await
+                                    .context("Qwen recorder watcher channel closed")?,
+                            );
+                        }
+                        Result::<Vec<SessionFileEvent>>::Ok(events)
+                    })
+                    .await
+                    {
+                        Ok(Ok(events)) => Ok(events),
+                        Ok(Err(error)) => Err(format!("{error:#}")),
+                        Err(error) => Err(error.to_string()),
+                    }
+                };
+                let unexpected = if ambiguous {
+                    None
+                } else {
+                    Some(tokio::time::timeout(Duration::from_millis(400), receiver.recv()).await)
+                };
+                stop.store(true, Ordering::Relaxed);
+                drop(receiver);
+                Ok::<_, anyhow::Error>((first, second, received, unexpected))
+            }
+        };
+
+        let owned = run(temp.path().join("owned-runtime"), false).await?;
+        let ambiguous = run(temp.path().join("ambiguous-runtime"), true).await?;
+        log.append(format!("owned={owned:#?}\nambiguous={ambiguous:#?}"))?;
+        let owned_events =
+            owned.2.map_err(|error| anyhow::anyhow!("Qwen owned watcher failed: {error}"))?;
+        anyhow::ensure!(
+            owned_events.len() == 2
+                && matches!(
+                    &owned_events[0].entry_type,
+                    SessionEntryType::UserMessage { content }
+                        if content == "Qwen owned prompt !?[]{}"
+                )
+                && matches!(
+                    &owned_events[1].entry_type,
+                    SessionEntryType::AgentMessage { content, is_thinking: false }
+                        if content == "Qwen owned answer."
+                )
+                && owned.3.is_some_and(|unexpected| unexpected.is_err())
+                && ambiguous.2.is_err(),
+            "Qwen recorder did not emit one exact ordered turn or reject ambiguity; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
     fn wrapper_environment_adds_explicit_ah_managed_native_roots() -> Result<()> {
         let log = RecorderIngestTestLog::new("wrapper-environment-ah-managed-native-roots")?;
         let wrapper_env = env(&[
@@ -3494,6 +3994,11 @@ mod tests {
                 AgentType::Gemini,
                 PathBuf::from("/launch/child-home/.gemini/tmp"),
                 PathBuf::from("/launch/ah-home/agents/gemini/.gemini/tmp"),
+            ),
+            (
+                AgentType::Qwen,
+                PathBuf::from("/launch/child-home/.qwen/projects"),
+                PathBuf::from("/launch/ah-home/agents/qwen/.qwen/projects"),
             ),
             (
                 AgentType::Copilot,

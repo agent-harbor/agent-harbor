@@ -546,6 +546,7 @@ fn agent_software_to_watcher_agent_type(
         AgentSoftware::Opencode => AgentType::OpenCode,
         AgentSoftware::Grok => AgentType::Grok,
         AgentSoftware::Gemini => AgentType::Gemini,
+        AgentSoftware::Qwen => AgentType::Qwen,
         AgentSoftware::Copilot => AgentType::Copilot,
         AgentSoftware::AntiGravity => AgentType::AntiGravity,
         _ => return None,
@@ -796,6 +797,28 @@ mod native_event_projection_tests {
             log_contents.len()
         );
         println!("test log: {}", log_path.display());
+        Ok(())
+    }
+
+    #[test]
+    fn qwen_uses_shared_recorder_watcher() -> anyhow::Result<()> {
+        let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-logs/native-event-projection");
+        std::fs::create_dir_all(&log_dir)?;
+        let log_path = log_dir.join(format!(
+            "qwen-shared-watcher-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let mapped = agent_software_to_watcher_agent_type(AgentSoftware::Qwen);
+        let log_contents = format!("mapped={mapped:?}\n");
+        std::fs::write(&log_path, &log_contents)?;
+        anyhow::ensure!(
+            mapped == Some(AgentType::Qwen),
+            "Qwen bypassed the shared recorder watcher; log={} ({} bytes)",
+            log_path.display(),
+            log_contents.len()
+        );
         Ok(())
     }
 
