@@ -169,7 +169,28 @@ jobs:
       # Consolidated environment check - validates all prerequisites and reports
       # which capabilities are available. Exit code 2 means some tests will skip.
       - name: Check test environment
-        run: just check-test-environment || true
+        run: |
+          # scripts/check-test-environment.sh documents three exit codes:
+          #   0 - all checks passed
+          #   1 - critical checks failed (blocks test execution)
+          #   2 - some capabilities unavailable (affected tests will skip)
+          # Only 2 is tolerable. --ci is required for the script to report a
+          # critical failure as 1 at all; without it, critical failures are
+          # indistinguishable from warnings.
+          status=0
+          just check-test-environment --ci || status=$?
+          case "$status" in
+            0)
+              echo "Test environment fully configured."
+              ;;
+            2)
+              echo "::notice::Some optional capabilities are unavailable; affected tests will skip."
+              ;;
+            *)
+              echo "Critical test-environment checks failed (exit $status)."
+              exit "$status"
+              ;;
+          esac
 
       - name: Run sandbox-fs tests to fail-fast check the CI runner permissions (Linux)
         if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
