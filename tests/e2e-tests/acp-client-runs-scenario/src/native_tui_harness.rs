@@ -246,6 +246,11 @@ const NATIVE_TUI_PROXY_REQUEST_LOG: &str = "llm-api-proxy-requests.jsonl";
 // disagree about what a given launch reports. See the call site in
 // `initialize`.
 
+/// The harness only needs Gemini's header and first user turn to bind a live
+/// transcript to its injected prompt. Keep that ownership read bounded.
+const GEMINI_OWNERSHIP_PROMPT_BYTE_LIMIT: u64 = 1024 * 1024;
+const GEMINI_OWNERSHIP_SCAN_ENTRY_LIMIT: usize = 100_000;
+
 /// Model served by the deterministic native-TUI smoke scenario.
 ///
 /// Exported so the live evidence assertion cannot drift from the launch it is
@@ -258,6 +263,13 @@ pub const CODEX_NATIVE_SMOKE_MODEL: &str = "gpt-5.2-codex";
 /// mock, so using the scenario's stable test name makes request-contract drift
 /// visible without depending on an external model catalog.
 pub const CLAUDE_NATIVE_SMOKE_MODEL: &str = "test-model";
+
+/// Model served by the deterministic Gemini native-TUI smoke scenario.
+///
+/// Pinning the model keeps Gemini's direct and recorder request contracts
+/// identical and avoids its automatic model-router bootstrap choosing a
+/// different provider request under host-dependent state.
+pub const GEMINI_NATIVE_SMOKE_MODEL: &str = "gemini-2.5-flash";
 
 /// Maximum terminal history retained solely to recognize a native composer.
 ///
@@ -484,7 +496,29 @@ pub fn write_claude_onboarding_skip(
 /// the launch command.
 fn write_gemini_onboarding_skip(home_dir: &Path) -> std::io::Result<()> {
     let gemini_dir = home_dir.join(".gemini");
-    fs::create_dir_all(&gemini_dir)?;
+    match fs::symlink_metadata(home_dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err(std::io::Error::other(format!(
+                "Gemini state root is not a real directory: {}",
+                home_dir.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) => return Err(error),
+    }
+    match fs::symlink_metadata(&gemini_dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err(std::io::Error::other(format!(
+                "Gemini nested state directory is not a real directory: {}",
+                gemini_dir.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(&gemini_dir)?;
+        }
+        Err(error) => return Err(error),
+    }
     // Gemini 0.40.x settings.json uses NESTED sections, and the auth method is
     // `security.auth.selectedType` — NOT a flat `selectedAuthType`. Pinning it to
     // `gemini-api-key` skips the interactive "How would you like to authenticate?"
@@ -508,10 +542,30 @@ fn write_gemini_onboarding_skip(home_dir: &Path) -> std::io::Result<()> {
             },
         },
     });
-    fs::write(
-        gemini_dir.join("settings.json"),
-        serde_json::to_string_pretty(&settings)?,
-    )?;
+    let settings_path = gemini_dir.join("settings.json");
+    match fs::symlink_metadata(&settings_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return Err(std::io::Error::other(format!(
+                "Gemini onboarding config is not a real file: {}",
+                settings_path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    // Replace the validated entry atomically from inside the isolated state
+    // directory. This neither follows a planted destination nor modifies an
+    // external inode if the old entry was a regular hard link.
+    let mut staged = tempfile::NamedTempFile::new_in(&gemini_dir)?;
+    staged.write_all(serde_json::to_string_pretty(&settings)?.as_bytes())?;
+    staged.as_file().sync_all()?;
+    #[cfg(windows)]
+    if settings_path.exists() {
+        fs::remove_file(&settings_path)?;
+    }
+    staged.persist(&settings_path).map_err(|error| error.error)?;
     Ok(())
 }
 
@@ -932,9 +986,14 @@ fn open_isolated_regular_file(path: &Path) -> Result<Option<fs::File>> {
         options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
     }
 
-    let file = options
-        .open(path)
-        .with_context(|| format!("open isolated transcript {}", path.display()))?;
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("open isolated transcript {}", path.display()));
+        }
+    };
     let opened_metadata = file
         .metadata()
         .with_context(|| format!("inspect opened transcript {}", path.display()))?;
@@ -1649,7 +1708,10 @@ impl NativeTuiHarness {
         // the live regressions additionally assert the provider endpoint and
         // wire shape used by the installed Codex and Claude clients.
         if self.native_tui_question_flow
-            || matches!(self.agent_type, AgentType::Codex | AgentType::ClaudeCode)
+            || matches!(
+                self.agent_type,
+                AgentType::Codex | AgentType::ClaudeCode | AgentType::Gemini
+            )
         {
             std_cmd
                 .arg("--request-log")
@@ -1732,9 +1794,18 @@ impl NativeTuiHarness {
             std_cmd.env("RUST_LOG", "info,amp_proto=debug");
         }
 
-        // Spawn the proxy
-        let proxy =
-            ProxyHandle::spawn(std_cmd, requested_proxy_port, self.scenario_path.clone()).await?;
+        // Gemini's normalized request log proves the playback contract. Preserve
+        // the proxy process output as well so the live tests can independently
+        // prove that the native GenerateContent route handled the request.
+        let process_log_path =
+            matches!(self.agent_type, AgentType::Gemini).then(|| self.proxy_process_log_path());
+        let proxy = ProxyHandle::spawn_with_log(
+            std_cmd,
+            requested_proxy_port,
+            self.scenario_path.clone(),
+            process_log_path,
+        )
+        .await?;
 
         // Wait for proxy to be ready
         proxy.wait_ready().await?;
@@ -1803,12 +1874,14 @@ impl NativeTuiHarness {
         // Set the current directory
         cmd.cwd(&self.working_dir);
 
-        // Direct Codex and Claude input is readiness-gated on the rendered
-        // composer, so both need a reader even when callers did not request
-        // general output matching. The captured bytes remain isolated inside
-        // this harness.
-        let needs_composer_readiness_reader =
-            matches!(self.agent_type, AgentType::Codex | AgentType::ClaudeCode);
+        // Direct Codex, Claude, and Gemini input is readiness-gated on the
+        // rendered composer, so each needs a reader even when callers did not
+        // request general output matching. The captured bytes remain isolated
+        // inside this harness.
+        let needs_composer_readiness_reader = matches!(
+            self.agent_type,
+            AgentType::Codex | AgentType::ClaudeCode | AgentType::Gemini
+        );
         let needs_output_reader = self.capture_terminal_output || needs_composer_readiness_reader;
 
         // Acquire every fallible PTY-side resource before starting the agent.
@@ -1871,10 +1944,12 @@ impl NativeTuiHarness {
         *self.pty_writer.lock().unwrap() = Some(writer);
         *self.pty_output_thread.lock().unwrap() = reader_thread;
 
-        // Codex and Claude prompt delivery is gated below on each actual rendered
-        // composer, so they only need a short scheduling yield here. Other direct
-        // TUIs keep their established startup settle until they gain equivalent gates.
-        let startup_wait = if matches!(self.agent_type, AgentType::Codex | AgentType::ClaudeCode) {
+        // Composer-gated agents only need a short scheduling yield here. Other
+        // direct TUIs retain their established startup settle.
+        let startup_wait = if matches!(
+            self.agent_type,
+            AgentType::Codex | AgentType::ClaudeCode | AgentType::Gemini
+        ) {
             Duration::from_millis(100)
         } else {
             Duration::from_millis(2000)
@@ -2075,12 +2150,9 @@ impl NativeTuiHarness {
         // here: `send_prompt` waits for their actual rendered composers before it
         // injects anything, so correctness does not depend on a guessed delay.
         let startup_wait = match self.agent_type {
-            // Gemini's Ink TUI does auth + MCP init + sandbox setup before its
-            // composer accepts input; it needs a longer settle than Codex/Claude or
-            // the injected prompt is dropped and the composer stays empty. Qwen
-            // (Gemini-CLI fork) has the same Ink startup cost, so it gets the same
-            // generous settle.
-            AgentType::Gemini => Duration::from_millis(12000),
+            // Gemini joins Codex and Claude on the rendered-screen gate below;
+            // correctness no longer depends on a guessed Ink startup delay.
+            AgentType::Gemini => Duration::ZERO,
             // Qwen no longer relies on a guessed startup delay. Both recorder
             // prompt paths gate on its actual mounted composer before injecting.
             AgentType::Qwen => Duration::from_millis(2000),
@@ -2237,18 +2309,9 @@ impl NativeTuiHarness {
                 cmd.arg("--no-subagents");
             }
             AgentType::Gemini => {
-                // Gemini native TUI: point at the mock proxy, isolate config under
-                // the per-test HOME, and skip onboarding + workspace trust.
-                let base_url = format!("http://localhost:{proxy_port}");
-                if let Err(e) = write_gemini_onboarding_skip(&self.working_dir) {
-                    warn!("Failed to pre-write gemini onboarding-skip settings: {}", e);
-                }
-                cmd = CommandBuilder::new("gemini");
-                cmd.env("HOME", &self.working_dir);
-                cmd.env("USERPROFILE", &self.working_dir);
-                cmd.env("GEMINI_API_KEY", "test-session");
-                cmd.env("GOOGLE_GEMINI_BASE_URL", &base_url);
-                cmd.env("GEMINI_CLI_TRUST_WORKSPACE", "true");
+                // Gemini's direct and recorder transports deliberately share one
+                // canonical isolated launch representation.
+                cmd = self.native_gemini_launch()?.command_builder();
             }
             AgentType::Qwen => {
                 // Qwen native TUI (Gemini-CLI fork): point at the mock proxy, isolate
@@ -2426,6 +2489,7 @@ impl NativeTuiHarness {
             }
             AgentType::ClaudeCode => Ok(self.native_claude_launch()?.shell_command()),
             AgentType::Codex => Ok(self.native_codex_launch()?.shell_command()),
+            AgentType::Gemini => Ok(self.native_gemini_launch()?.shell_command()),
             AgentType::Goose => {
                 // Goose needs OpenAI-style environment.
                 //
@@ -2543,40 +2607,6 @@ impl NativeTuiHarness {
                     env_prefix,
                     self.agent_type.binary_name(),
                     shell_escape::escape(home_str.into()),
-                ))
-            }
-            AgentType::Gemini => {
-                // Gemini native TUI: mock-proxy base URL, isolated config under the
-                // per-test HOME, onboarding + workspace-trust skipped.
-                //
-                // Approval mode `--yolo` (source-backed against gemini-cli v0.40.1):
-                // yolo does NOT blanket-auto-answer `ask_user`. Its policy
-                // (`packages/core/src/policy/policies/yolo.toml`) has an EXPLICIT
-                // high-priority rule keeping `ask_user` interactive even in YOLO
-                // ("Ask-user tool always requires user interaction", decision
-                // =ask_user=, interactive=true), so the genuine `ask_user` picker
-                // still RENDERS for the recorder pipe to answer — while every OTHER
-                // tool falls to the `*` → allow rule, so the post-answer
-                // `run_shell_command` (the echo → notes.md) is AUTO-APPROVED with no
-                // second consent surface. Under `--approval-mode auto_edit` `ask_user`
-                // also renders, but the echo raises a `run_shell_command` approval the
-                // pipe must additionally answer; `--yolo` removes that second surface
-                // so the round-trip's continuation (notes.md write) is deterministic.
-                // (The earlier "yolo auto-answers ask_user" observation predated the
-                // `kind`→`type` args fix, when `ask_user` could not render in ANY mode.)
-                let base_url = format!("http://localhost:{proxy_port}");
-                if let Err(e) = write_gemini_onboarding_skip(&self.working_dir) {
-                    warn!("Failed to pre-write gemini onboarding-skip settings: {}", e);
-                }
-                let home_str = self.working_dir.to_string_lossy().to_string();
-                Ok(format!(
-                    "HOME={} USERPROFILE={} GEMINI_API_KEY=test-session \
-                     GOOGLE_GEMINI_BASE_URL={} GEMINI_CLI_TRUST_WORKSPACE=true \
-                     {} --yolo",
-                    shell_escape::escape(home_str.clone().into()),
-                    shell_escape::escape(home_str.into()),
-                    shell_escape::escape(base_url.into()),
-                    self.agent_launch_words("gemini"),
                 ))
             }
             AgentType::Qwen => {
@@ -2933,6 +2963,193 @@ impl NativeTuiHarness {
     /// `None` otherwise.
     pub fn ahr_output_file(&self) -> Option<&Path> {
         self.ahr_output_file.as_deref()
+    }
+
+    /// Build the one isolated native Gemini launch used by the direct PTY and
+    /// `ah agent record` transports.
+    ///
+    /// Gemini derives both its project registry key and transcript hash from
+    /// the process working directory string. Canonicalizing once here ensures
+    /// HOME, USERPROFILE, cwd, registry ownership, and watcher discovery all
+    /// describe exactly the same workspace.
+    fn native_gemini_launch(&self) -> Result<NativeAgentLaunch> {
+        let native_program = self
+            .agent_type
+            .native_tui_binary()
+            .context("Gemini has no native TUI executable")?;
+        anyhow::ensure!(
+            native_program == "gemini",
+            "Gemini native executable contract changed unexpectedly: {native_program}"
+        );
+
+        self.working_dir
+            .to_str()
+            .context("native Gemini workspace path is not valid UTF-8")?;
+        let canonical_workspace = dunce::canonicalize(&self.working_dir).with_context(|| {
+            format!(
+                "canonicalize Gemini workspace {}",
+                self.working_dir.display()
+            )
+        })?;
+        // Validate the executable before creating any launch state. A bad pin
+        // must leave the workspace untouched so initialization can roll back
+        // without having to distinguish pre-existing state from partial setup.
+        let (program, mut arguments) = match &self.agent_launch_override {
+            Some(launch) => {
+                let pinned_program = launch.single_program_path();
+                let canonical_program = dunce::canonicalize(pinned_program).with_context(|| {
+                    format!(
+                        "canonicalize pinned Gemini program {}",
+                        pinned_program.display()
+                    )
+                })?;
+                let metadata = fs::metadata(&canonical_program).with_context(|| {
+                    format!(
+                        "inspect pinned Gemini program {}",
+                        canonical_program.display()
+                    )
+                })?;
+                anyhow::ensure!(
+                    metadata.is_file(),
+                    "pinned Gemini program is not a regular file: {}",
+                    canonical_program.display()
+                );
+
+                if launch.is_node_wrapped() {
+                    anyhow::ensure!(
+                        launch.program == Path::new("node") && launch.prefix_args.len() == 1,
+                        "pinned Gemini node launch has an unexpected shape: {}",
+                        launch.describe()
+                    );
+                    (
+                        "node".to_string(),
+                        vec![
+                            canonical_program
+                                .to_str()
+                                .context("pinned Gemini JavaScript entry is not valid UTF-8")?
+                                .to_string(),
+                        ],
+                    )
+                } else {
+                    (
+                        canonical_program
+                            .to_str()
+                            .context("pinned Gemini executable path is not valid UTF-8")?
+                            .to_string(),
+                        Vec::new(),
+                    )
+                }
+            }
+            None => (native_program.to_string(), Vec::new()),
+        };
+        let home = canonical_workspace
+            .to_str()
+            .context("canonical Gemini workspace path is not valid UTF-8")?
+            .to_string();
+        let canonical_gemini_dir = Self::ensure_real_state_directory(
+            &canonical_workspace.join(".gemini"),
+            "isolated Gemini state directory",
+        )?;
+        anyhow::ensure!(
+            canonical_gemini_dir.starts_with(&canonical_workspace),
+            "isolated Gemini state directory escaped its workspace: state={} workspace={}",
+            canonical_gemini_dir.display(),
+            canonical_workspace.display()
+        );
+        for (relative, description) in [
+            ("tmp", "isolated Gemini project temp directory"),
+            ("history", "isolated Gemini project history directory"),
+        ] {
+            let directory = Self::ensure_real_state_directory(
+                &canonical_gemini_dir.join(relative),
+                description,
+            )?;
+            anyhow::ensure!(
+                directory.starts_with(&canonical_gemini_dir),
+                "{description} escaped Gemini state: directory={} state={}",
+                directory.display(),
+                canonical_gemini_dir.display()
+            );
+        }
+        write_gemini_onboarding_skip(&canonical_workspace).with_context(|| {
+            format!(
+                "write Gemini onboarding config in {}",
+                canonical_gemini_dir.display()
+            )
+        })?;
+        Self::validate_real_state_tree(&canonical_gemini_dir, "Gemini")?;
+
+        let environment = vec![
+            ("HOME".to_string(), home.clone()),
+            ("USERPROFILE".to_string(), home.clone()),
+            // In 0.40.1 this is a homedir override, not the `.gemini`
+            // directory itself; Storage appends `.gemini` to this value.
+            ("GEMINI_CLI_HOME".to_string(), home),
+            ("GEMINI_API_KEY".to_string(), "test-session".to_string()),
+            // Gemini's SDK prefers GOOGLE_API_KEY over GEMINI_API_KEY. Explicit
+            // empty overrides also prevent a workspace `.env` from restoring
+            // ambient cloud credentials or selecting Vertex/ADC auth.
+            ("GOOGLE_API_KEY".to_string(), String::new()),
+            ("GOOGLE_APPLICATION_CREDENTIALS".to_string(), String::new()),
+            ("google_application_credentials".to_string(), String::new()),
+            ("GOOGLE_CLOUD_ACCESS_TOKEN".to_string(), String::new()),
+            ("GOOGLE_CLOUD_PROJECT".to_string(), String::new()),
+            ("GOOGLE_CLOUD_PROJECT_ID".to_string(), String::new()),
+            ("GOOGLE_CLOUD_QUOTA_PROJECT".to_string(), String::new()),
+            ("GOOGLE_CLOUD_LOCATION".to_string(), String::new()),
+            ("GOOGLE_CLOUD_REGION".to_string(), String::new()),
+            ("GOOGLE_CLOUD_UNIVERSE_DOMAIN".to_string(), String::new()),
+            ("GCLOUD_PROJECT".to_string(), String::new()),
+            ("gcloud_project".to_string(), String::new()),
+            ("google_cloud_project".to_string(), String::new()),
+            ("GOOGLE_GENAI_USE_VERTEXAI".to_string(), String::new()),
+            ("GOOGLE_GENAI_USE_GCA".to_string(), String::new()),
+            ("GEMINI_CLI_USE_COMPUTE_ADC".to_string(), String::new()),
+            ("CLOUD_SHELL".to_string(), String::new()),
+            ("GOOGLE_VERTEX_BASE_URL".to_string(), String::new()),
+            (
+                "GEMINI_DEFAULT_AUTH_TYPE".to_string(),
+                "gemini-api-key".to_string(),
+            ),
+            (
+                "GEMINI_API_KEY_AUTH_MECHANISM".to_string(),
+                "x-goog-api-key".to_string(),
+            ),
+            ("GOOGLE_GENAI_API_VERSION".to_string(), "v1beta".to_string()),
+            ("GEMINI_CLI_CUSTOM_HEADERS".to_string(), String::new()),
+            ("GEMINI_CLI_SYSTEM_SETTINGS_PATH".to_string(), String::new()),
+            (
+                "GOOGLE_GEMINI_BASE_URL".to_string(),
+                format!("http://localhost:{}", self.effective_proxy_port()),
+            ),
+            ("HTTP_PROXY".to_string(), String::new()),
+            ("http_proxy".to_string(), String::new()),
+            ("HTTPS_PROXY".to_string(), String::new()),
+            ("https_proxy".to_string(), String::new()),
+            ("ALL_PROXY".to_string(), String::new()),
+            ("all_proxy".to_string(), String::new()),
+            ("NO_PROXY".to_string(), "127.0.0.1,localhost".to_string()),
+            ("no_proxy".to_string(), "127.0.0.1,localhost".to_string()),
+            ("GEMINI_CLI_TRUST_WORKSPACE".to_string(), "true".to_string()),
+            // The recorder's command-trace preload remains active so its native
+            // Gemini session watcher and monitoring contract are unchanged. Its
+            // hook diagnostics must stay off the PTY, however: Ink positions the
+            // cursor inside the composer and those lines otherwise overwrite the
+            // rendered input placeholder before readiness can be established.
+            ("AH_CMDTRACE_LOG".to_string(), "0".to_string()),
+            ("STACKABLE_HOOKS_LOG".to_string(), "0".to_string()),
+        ];
+        arguments.extend([
+            "--yolo".to_string(),
+            "--model".to_string(),
+            GEMINI_NATIVE_SMOKE_MODEL.to_string(),
+        ]);
+
+        Ok(NativeAgentLaunch {
+            program,
+            environment,
+            arguments,
+        })
     }
 
     /// Build the one isolated native Claude launch used by the direct PTY and
@@ -3383,9 +3600,9 @@ impl NativeTuiHarness {
 
         // Create the watcher. The native-TUI auto-answer (Manager) path asserts on
         // the recorder `.ahr` + the scenario's file effect, NOT on session-watcher
-        // events, and some agents (e.g. Gemini) have no registered session-file
-        // watcher. In that mode a watcher-creation failure is non-fatal: log it and
-        // proceed without an event stream rather than aborting the whole round-trip.
+        // events, and some agents have no registered session-file watcher. In
+        // that mode a watcher-creation failure is non-fatal: log it and proceed
+        // without an event stream rather than aborting the whole round-trip.
         let (mut watcher, agent_type) = match create_watcher_for_path(&session_file).await {
             Ok(pair) => pair,
             Err(e) if self.native_tui_auto_answer => {
@@ -3433,6 +3650,9 @@ impl NativeTuiHarness {
         let start = Instant::now();
 
         loop {
+            if matches!(self.agent_type, AgentType::Gemini) {
+                self.ensure_gemini_runtime_alive("while discovering its owned session").await?;
+            }
             if start.elapsed() > timeout {
                 // Diagnostic: dump what the agent ACTUALLY wrote under its projects
                 // root, so a path-encoding mismatch (expected dir vs the dir the
@@ -3481,7 +3701,10 @@ impl NativeTuiHarness {
                     );
                 }
                 Err(error)
-                    if matches!(self.agent_type, AgentType::ClaudeCode | AgentType::Codex) =>
+                    if matches!(
+                        self.agent_type,
+                        AgentType::ClaudeCode | AgentType::Codex | AgentType::Gemini
+                    ) =>
                 {
                     return Err(error).with_context(|| {
                         format!(
@@ -3551,11 +3774,7 @@ impl NativeTuiHarness {
                 dirs
             }
             AgentType::Gemini => {
-                // Gemini nests chat logs under ~/.gemini/tmp/<project-hash>/; search
-                // the tmp root and its child dirs.
-                let mut dirs = vec![session_dir.to_path_buf()];
-                collect_session_search_dirs(session_dir, &mut dirs);
-                dirs
+                return self.find_owned_gemini_session_file(session_dir);
             }
             AgentType::Qwen => {
                 // Qwen (Gemini-CLI fork) nests chat logs under
@@ -3667,6 +3886,219 @@ impl NativeTuiHarness {
             owned_claude_sessions
         );
         Ok(newest_file.map(|(path, _)| path))
+    }
+
+    fn gemini_content_text(content: &serde_json::Value) -> String {
+        match content {
+            serde_json::Value::String(text) => text.clone(),
+            serde_json::Value::Object(_) => content
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            serde_json::Value::Array(parts) => {
+                parts.iter().map(Self::gemini_content_text).collect::<Vec<_>>().join("")
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// Bind a production-validated Gemini transcript to the first complete user
+    /// record. Malformed records and oversized prefixes fail closed; a partial
+    /// trailing line is retried on the next discovery poll.
+    fn gemini_session_has_exact_first_prompt(&self, path: &Path) -> Result<bool> {
+        let Some(transcript) = open_isolated_regular_file(path)? else {
+            return Ok(false);
+        };
+        let mut contents = Vec::new();
+        transcript
+            .take(GEMINI_OWNERSHIP_PROMPT_BYTE_LIMIT.saturating_add(1))
+            .read_to_end(&mut contents)
+            .with_context(|| format!("read Gemini transcript prefix {}", path.display()))?;
+        if contents.len() as u64 > GEMINI_OWNERSHIP_PROMPT_BYTE_LIMIT {
+            return Ok(false);
+        }
+        let Some(last_newline) = contents.iter().rposition(|byte| *byte == b'\n') else {
+            return Ok(false);
+        };
+        let mut lines = contents[..last_newline].split(|byte| *byte == b'\n');
+        if lines.next().is_none() {
+            return Ok(false);
+        }
+
+        let expected_prompt = self
+            .initial_prompt
+            .lock()
+            .unwrap()
+            .clone()
+            .context("Gemini session discovery has no current prompt identity")?;
+        for line in lines {
+            let Ok(record) = serde_json::from_slice::<serde_json::Value>(line) else {
+                return Ok(false);
+            };
+            if record.get("type").and_then(serde_json::Value::as_str) == Some("user") {
+                return Ok(
+                    record.get("content").map(Self::gemini_content_text).as_deref()
+                        == Some(expected_prompt.as_str()),
+                );
+            }
+        }
+        Ok(false)
+    }
+
+    fn find_owned_gemini_session_file(&self, session_root: &Path) -> Result<Option<PathBuf>> {
+        let canonical_workspace = dunce::canonicalize(&self.working_dir).with_context(|| {
+            format!(
+                "canonicalize Gemini workspace {} for session discovery",
+                self.working_dir.display()
+            )
+        })?;
+        let canonical_root = dunce::canonicalize(session_root).with_context(|| {
+            format!(
+                "canonicalize isolated Gemini session root {}",
+                session_root.display()
+            )
+        })?;
+        anyhow::ensure!(
+            canonical_root == canonical_workspace.join(".gemini/tmp"),
+            "Gemini session root did not belong to the canonical workspace: root={} workspace={}",
+            canonical_root.display(),
+            canonical_workspace.display()
+        );
+        let launch_started_at = self
+            .agent_spawned_at
+            .lock()
+            .unwrap()
+            .context("Gemini session discovery has no launch timestamp")?;
+        let agent = ah_core::observed_events::AgentType::Gemini;
+        let mut owned_sessions = Vec::new();
+        let mut scanned_entries = 0usize;
+        for project_entry in fs::read_dir(&canonical_root).with_context(|| {
+            format!(
+                "read isolated Gemini projects root {}",
+                canonical_root.display()
+            )
+        })? {
+            scanned_entries = scanned_entries.saturating_add(1);
+            anyhow::ensure!(
+                scanned_entries <= GEMINI_OWNERSHIP_SCAN_ENTRY_LIMIT,
+                "isolated Gemini state exceeded {GEMINI_OWNERSHIP_SCAN_ENTRY_LIMIT} entries: {}",
+                canonical_root.display()
+            );
+            let project_entry = project_entry.with_context(|| {
+                format!("read Gemini project entry in {}", canonical_root.display())
+            })?;
+            if !project_entry
+                .file_type()
+                .with_context(|| {
+                    format!(
+                        "inspect Gemini project entry {}",
+                        project_entry.path().display()
+                    )
+                })?
+                .is_dir()
+            {
+                continue;
+            }
+            let project_dir = project_entry.path();
+            let canonical_project = dunce::canonicalize(&project_dir).with_context(|| {
+                format!("canonicalize Gemini project dir {}", project_dir.display())
+            })?;
+            anyhow::ensure!(
+                canonical_project == project_dir && canonical_project.starts_with(&canonical_root),
+                "Gemini project state escaped its isolated root: project={} root={}",
+                canonical_project.display(),
+                canonical_root.display()
+            );
+
+            let marker_path = canonical_project.join(".project_root");
+            if fs::symlink_metadata(&marker_path)
+                .is_ok_and(|metadata| metadata.file_type().is_symlink())
+            {
+                anyhow::bail!(
+                    "Gemini project marker is a symbolic link: {}",
+                    marker_path.display()
+                );
+            }
+            let chats = canonical_project.join("chats");
+            let chats_metadata = match fs::symlink_metadata(&chats) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("inspect Gemini chats dir {}", chats.display()));
+                }
+            };
+            anyhow::ensure!(
+                chats_metadata.is_dir() && !chats_metadata.file_type().is_symlink(),
+                "Gemini chats state is not a real directory: {}",
+                chats.display()
+            );
+            let canonical_chats = dunce::canonicalize(&chats)
+                .with_context(|| format!("canonicalize Gemini chats dir {}", chats.display()))?;
+            anyhow::ensure!(
+                canonical_chats == chats && canonical_chats.starts_with(&canonical_project),
+                "Gemini chats state escaped its project: chats={} project={}",
+                canonical_chats.display(),
+                canonical_project.display()
+            );
+
+            for chat_entry in fs::read_dir(&canonical_chats).with_context(|| {
+                format!("read owned Gemini chats dir {}", canonical_chats.display())
+            })? {
+                scanned_entries = scanned_entries.saturating_add(1);
+                anyhow::ensure!(
+                    scanned_entries <= GEMINI_OWNERSHIP_SCAN_ENTRY_LIMIT,
+                    "isolated Gemini state exceeded {GEMINI_OWNERSHIP_SCAN_ENTRY_LIMIT} entries: {}",
+                    canonical_root.display()
+                );
+                let chat_entry = chat_entry.with_context(|| {
+                    format!("read Gemini chat entry in {}", canonical_chats.display())
+                })?;
+                let path = chat_entry.path();
+                if !chat_entry
+                    .file_type()
+                    .with_context(|| format!("inspect Gemini chat entry {}", path.display()))?
+                    .is_file()
+                    || !self.matches_session_file_pattern(&path)
+                {
+                    continue;
+                }
+                if ah_agents::session_watchers::recorder_ingest::native_session_file_matching_metadata(
+                    &path,
+                    &agent,
+                    &canonical_workspace,
+                    launch_started_at,
+                )
+                .is_none()
+                {
+                    continue;
+                }
+                if !self.gemini_session_has_exact_first_prompt(&path)? {
+                    continue;
+                }
+                // Re-run the descriptor-based production proof after reading the
+                // prompt so an atomic replacement cannot retain ownership.
+                if ah_agents::session_watchers::recorder_ingest::native_session_file_matching_metadata(
+                    &path,
+                    &agent,
+                    &canonical_workspace,
+                    launch_started_at,
+                )
+                .is_none()
+                {
+                    continue;
+                }
+                owned_sessions.push(path);
+            }
+        }
+        anyhow::ensure!(
+            owned_sessions.len() <= 1,
+            "ambiguous current-workspace Gemini transcripts in isolated root {}: {:?}",
+            session_root.display(),
+            owned_sessions
+        );
+        Ok(owned_sessions.pop())
     }
 
     /// Require a Claude main transcript to prove its own identity and canonical
@@ -3782,10 +4214,11 @@ impl NativeTuiHarness {
                 file_name == "chat_history.jsonl"
             }
             AgentType::Gemini => {
-                // Gemini CLI writes chat logs/checkpoints under ~/.gemini/tmp/<hash>/.
-                // Best-effort pattern; the session-file-timeout diagnostic dumps the
-                // actual layout on the first live run so this can be tightened.
-                file_name.ends_with(".json") || file_name.ends_with(".jsonl")
+                // Gemini CLI 0.40.x writes resumable main chats as
+                // `session-<minute timestamp>-<UUID prefix>.jsonl`. Registry,
+                // checkpoint, and project-marker JSON must never become watcher
+                // inputs.
+                file_name.starts_with("session-") && file_name.ends_with(".jsonl")
             }
             AgentType::Qwen => {
                 // Qwen (Gemini-CLI fork) writes chat logs/checkpoints under
@@ -3902,11 +4335,17 @@ impl NativeTuiHarness {
                 self.working_dir.join(".grok/sessions").join(encoded_cwd)
             }
             AgentType::Gemini => {
-                // Gemini CLI stores per-project chat logs/checkpoints under
-                // ~/.gemini/tmp/<project-hash>/ (HOME = per-test working_dir). The
-                // exact <hash> is discovered from the first live run's diagnostic;
-                // find_newest_session_file searches child dirs under this root.
-                self.working_dir.join(".gemini/tmp")
+                // The registry maps this canonical workspace to exactly one
+                // project slug beneath the isolated root. Discovery resolves and
+                // verifies that mapping instead of recursively scanning all state.
+                dunce::canonicalize(&self.working_dir)
+                    .with_context(|| {
+                        format!(
+                            "canonicalize Gemini session workspace {}",
+                            self.working_dir.display()
+                        )
+                    })?
+                    .join(".gemini/tmp")
             }
             AgentType::Qwen => {
                 // Qwen (Gemini-CLI fork) stores per-project chat logs/checkpoints
@@ -3977,6 +4416,11 @@ impl NativeTuiHarness {
     /// When using the recorder wrapper, input is injected via the IPC socket
     /// instead of directly through the PTY.
     fn send_pty_input(&self, input: &str) -> Result<()> {
+        anyhow::ensure!(
+            !matches!(self.agent_type, AgentType::Gemini),
+            "Gemini input must use the rendered bracketed-paste commit gate"
+        );
+
         // If using recorder, inject input via IPC
         if self.use_recorder {
             return self.send_recorder_input(input);
@@ -4036,6 +4480,57 @@ impl NativeTuiHarness {
         } else {
             anyhow::bail!("PTY writer not available");
         }
+    }
+
+    fn gemini_bracketed_paste(input: &str) -> Result<Vec<u8>> {
+        anyhow::ensure!(
+            input.chars().all(|character| !character.is_control()),
+            "Gemini native prompt contains a terminal control character"
+        );
+        let mut bytes = Vec::with_capacity(input.len() + 12);
+        bytes.extend_from_slice(b"\x1b[200~");
+        bytes.extend_from_slice(input.as_bytes());
+        bytes.extend_from_slice(b"\x1b[201~");
+        Ok(bytes)
+    }
+
+    fn write_gemini_prompt_paste(&self, input: &str) -> Result<()> {
+        let paste = Self::gemini_bracketed_paste(input)?;
+        if self.use_recorder {
+            self.inject_bytes_via_recorder(paste)?;
+            debug!("Sent Gemini bracketed paste via recorder");
+            return Ok(());
+        }
+
+        let mut writer_guard = self.pty_writer.lock().unwrap();
+        let writer = writer_guard.as_mut().context("Gemini PTY writer not available")?;
+        write_all_pty(
+            writer.as_mut(),
+            &paste,
+            "Failed to paste Gemini prompt to PTY",
+        )?;
+        flush_pty(writer.as_mut(), "Failed to flush Gemini prompt paste")?;
+        debug!("Sent Gemini bracketed paste to direct PTY");
+        Ok(())
+    }
+
+    fn submit_gemini_prompt(&self) -> Result<()> {
+        if self.use_recorder {
+            self.inject_bytes_via_recorder(vec![b'\r'])?;
+            debug!("Sent Gemini terminal Enter via recorder");
+            return Ok(());
+        }
+
+        let mut writer_guard = self.pty_writer.lock().unwrap();
+        let writer = writer_guard.as_mut().context("Gemini PTY writer not available")?;
+        write_all_pty(
+            writer.as_mut(),
+            b"\r",
+            "Failed to submit Gemini prompt to PTY",
+        )?;
+        flush_pty(writer.as_mut(), "Failed to flush Gemini terminal Enter")?;
+        debug!("Sent Gemini terminal Enter to direct PTY");
+        Ok(())
     }
 
     /// Resolve the scenario's native mode-transition events
@@ -4125,7 +4620,7 @@ impl NativeTuiHarness {
     /// Only `SlashCommand`/`KeyChord`/`AcpSetMode` are handled here; a
     /// `LaunchFlag` mechanism is applied at agent-spawn time (see
     /// [`Self::resolved_launch_flag_args`]) and is a no-op during PTY playback.
-    fn inject_mode_entry(
+    async fn inject_mode_entry(
         &self,
         mechanism: &ah_scenario_format::agent_question::ModeEntryMechanism,
     ) -> Result<()> {
@@ -4135,7 +4630,12 @@ impl NativeTuiHarness {
             // (send_pty_input / recorder inject append the newline).
             ModeEntryMechanism::SlashCommand(cmd) => {
                 info!("injecting native mode-entry slash command: {}", cmd);
-                self.send_pty_input(cmd)
+                if matches!(self.agent_type, AgentType::Gemini) {
+                    self.wait_for_native_composer().await?;
+                    self.send_gemini_bracketed_prompt(cmd).await
+                } else {
+                    self.send_pty_input(cmd)
+                }
             }
             // Raw key-chord escape sequence (e.g. Shift+Tab) — inject verbatim.
             ModeEntryMechanism::KeyChord(bytes) => {
@@ -4440,6 +4940,10 @@ impl NativeTuiHarness {
         self.working_dir.join(NATIVE_TUI_PROXY_REQUEST_LOG)
     }
 
+    fn proxy_process_log_path(&self) -> PathBuf {
+        self.working_dir.join("llm-api-proxy-process.log")
+    }
+
     fn proxy_received_agent_request(&self) -> bool {
         fs::metadata(self.proxy_request_log_path())
             .map(|metadata| metadata.len() > 0)
@@ -4527,6 +5031,62 @@ impl NativeTuiHarness {
             .unwrap_or(false)
     }
 
+    fn gemini_composer_ready_on_screen(screen: &str) -> bool {
+        let lower = screen.to_ascii_lowercase();
+        let rejected = [
+            "initializing",
+            "how would you like to authenticate",
+            "logging in with google",
+            "terms of services and privacy notice",
+            "trusting a folder allows gemini cli",
+            "gemini cli is restarting",
+            "resuming session",
+            "sign in again to continue",
+            "select login method",
+            "authentication failed",
+            "invalid api key",
+            "error when talking to gemini api",
+            "failed to initialize",
+        ];
+        screen.contains("Type your message or @path/to/file")
+            && (screen.contains("? for shortcuts") || screen.contains("press tab twice for more"))
+            && rejected.iter().all(|message| !lower.contains(message))
+    }
+
+    fn gemini_pasted_prompt_visible(screen: &str, input: &str) -> bool {
+        let compact = |text: &str| {
+            text.chars().filter(|character| !character.is_whitespace()).collect::<String>()
+        };
+        let input = compact(input);
+        !input.is_empty() && compact(screen).contains(&input)
+    }
+
+    /// Paste through Ink's bracketed-paste path, then submit only after the
+    /// current rendered screen proves that Ink committed the text. This keeps
+    /// punctuation intact without relying on an inter-key scheduling delay.
+    async fn send_gemini_bracketed_prompt(&self, input: &str) -> Result<()> {
+        self.write_gemini_prompt_paste(input)?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let screen = if self.use_recorder {
+                self.recorder_screen_text().unwrap_or_default()
+            } else {
+                self.direct_screen_text().unwrap_or_default()
+            };
+            if Self::gemini_pasted_prompt_visible(&screen, input) {
+                self.submit_gemini_prompt()?;
+                return Ok(());
+            }
+            self.ensure_gemini_runtime_alive("while committing its pasted prompt").await?;
+            if Instant::now() >= deadline {
+                anyhow::bail!(
+                    "Gemini did not render its bracketed-paste prompt within 15s; latest screen:\n{screen}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     fn codex_composer_ready_in_output(output: &str) -> bool {
         output.contains("OpenAI Codex")
             && output.contains(CODEX_NATIVE_SMOKE_MODEL)
@@ -4556,6 +5116,7 @@ impl NativeTuiHarness {
         let ready = |output: &str| match self.agent_type {
             AgentType::Codex => Self::codex_composer_ready_in_output(output),
             AgentType::ClaudeCode => Self::claude_composer_ready_in_output(output),
+            AgentType::Gemini => Self::gemini_composer_ready_on_screen(output),
             _ => false,
         };
         if self.use_recorder {
@@ -4565,18 +5126,22 @@ impl NativeTuiHarness {
         }
     }
 
-    /// Wait until the installed Codex or Claude TUI has actually mounted its
+    /// Wait until the installed Codex, Claude, or Gemini TUI has mounted its
     /// composer. Input sent during initialization is silently dropped, so a
     /// rendered-screen gate is the reliable submission boundary.
     async fn wait_for_native_composer(&self) -> Result<()> {
         anyhow::ensure!(
-            matches!(self.agent_type, AgentType::Codex | AgentType::ClaudeCode),
+            matches!(
+                self.agent_type,
+                AgentType::Codex | AgentType::ClaudeCode | AgentType::Gemini
+            ),
             "native composer gate is unsupported for {:?}",
             self.agent_type
         );
         let label = match self.agent_type {
             AgentType::Codex => "Codex",
             AgentType::ClaudeCode => "Claude",
+            AgentType::Gemini => "Gemini",
             _ => unreachable!("validated composer-gated agent"),
         };
         let deadline = Instant::now() + Duration::from_secs(45);
@@ -4682,6 +5247,112 @@ impl NativeTuiHarness {
                          captured terminal output:\n{output}"
                     );
                 }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Fail promptly if any process responsible for the Gemini interaction has
+    /// exited. The reader is part of that contract: without it the harness can
+    /// no longer prove what screen accepted the next keystroke.
+    async fn ensure_gemini_runtime_alive(&self, phase: &str) -> Result<()> {
+        anyhow::ensure!(
+            matches!(self.agent_type, AgentType::Gemini),
+            "Gemini lifecycle check used for {:?}",
+            self.agent_type
+        );
+        if !self.external_proxy {
+            let proxy = self
+                .proxy
+                .lock()
+                .unwrap()
+                .clone()
+                .context("Gemini local provider proxy handle disappeared")?;
+            anyhow::ensure!(
+                proxy.is_running().await,
+                "Gemini local provider proxy exited {phase}; process_log={}",
+                self.proxy_process_log_path().display()
+            );
+        }
+        if self.use_recorder {
+            let failure = {
+                let mut recorder = self.recorder.lock().unwrap();
+                match recorder.as_mut() {
+                    Some(recorder) => {
+                        if recorder.is_running() {
+                            None
+                        } else {
+                            Some(format!(
+                                "Gemini recorder exited {phase}; {}",
+                                recorder.output_log_hint()
+                            ))
+                        }
+                    }
+                    None => Some(format!("Gemini recorder handle disappeared {phase}")),
+                }
+            };
+            if let Some(failure) = failure {
+                let screen = self.recorder_screen_text().unwrap_or_default();
+                anyhow::bail!("{failure}\nlatest recorder screen:\n{screen}");
+            }
+            return Ok(());
+        }
+
+        let child_status = {
+            let mut child = self.pty_child.lock().unwrap();
+            let child = child.as_mut().context("Gemini PTY child handle disappeared")?;
+            child.try_wait().with_context(|| format!("poll Gemini child {phase}"))?
+        };
+        if let Some(status) = child_status {
+            self.drain_pty_output();
+            let output = self.captured_output.lock().unwrap().join("\n");
+            anyhow::bail!(
+                "Gemini child exited {phase}: {status:?}\ncaptured terminal output:\n{output}"
+            );
+        }
+        if let Some(reader_status) = self.pty_output_status.lock().unwrap().clone() {
+            self.drain_pty_output();
+            let output = self.captured_output.lock().unwrap().join("\n");
+            match reader_status {
+                Ok(()) => anyhow::bail!(
+                    "Gemini PTY output closed {phase}\ncaptured terminal output:\n{output}"
+                ),
+                Err(error) => anyhow::bail!(
+                    "Gemini PTY reader failed {phase}: {error}\n\
+                     captured terminal output:\n{output}"
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    /// Wait for the semantic Gemini request to reach the deterministic local
+    /// provider before discovering a transcript. This proves both that Enter
+    /// submitted the mounted composer and that no ambient external endpoint was
+    /// used; a metadata-only session file is not sufficient evidence.
+    async fn wait_for_gemini_provider_request(&self) -> Result<()> {
+        let deadline = Instant::now() + self.timeout.min(Duration::from_secs(45));
+        loop {
+            if self.proxy_received_agent_request() {
+                info!(
+                    request_log = %self.proxy_request_log_path().display(),
+                    "Gemini prompt reached the deterministic local provider"
+                );
+                return Ok(());
+            }
+            self.ensure_gemini_runtime_alive("before the first provider request").await?;
+            if Instant::now() >= deadline {
+                let screen = if self.use_recorder {
+                    self.recorder_screen_text().unwrap_or_default()
+                } else {
+                    self.direct_screen_text().unwrap_or_default()
+                };
+                anyhow::bail!(
+                    "Gemini produced no local provider request within {:?}; request_log={}\n\
+                     latest rendered screen:\n{screen}",
+                    self.timeout.min(Duration::from_secs(45)),
+                    self.proxy_request_log_path().display()
+                );
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -5324,13 +5995,13 @@ impl NativeTuiHarness {
     async fn collect_events(&self) -> Result<Vec<TestEvent>> {
         let mut rx_guard = self.event_rx.lock().await;
         // No event stream: the native-TUI auto-answer path may run without a
-        // session-file watcher (agents with no registered watcher, e.g. Gemini) —
-        // it asserts on the recorder `.ahr`, not events, so an empty stream is fine.
+        // registered session-file watcher. It asserts on the recorder `.ahr`,
+        // not events, so an empty stream is fine.
         let Some(rx) = rx_guard.as_mut() else {
             if self.native_tui_auto_answer {
-                // No session-file event stream (agents with no watcher, e.g.
-                // Gemini/Amp): the round-trip asserts on the recorder `.ahr` /
-                // marker, not events. But the recorder pipe answers the native
+                // No session-file event stream (for example, Amp): the round-trip
+                // asserts on the recorder `.ahr` / marker, not events. But the
+                // recorder pipe answers the native
                 // dialog ASYNCHRONOUSLY as it observes the PTY, so we must still
                 // DWELL here to give the real agent its window to (a) reach the
                 // dialog and (b) continue after the pipe injects the answer. Amp in
@@ -5430,7 +6101,11 @@ impl NativeTuiHarness {
                 break;
             }
 
-            let wait_duration = next_deadline.saturating_duration_since(now);
+            let wait_duration = if matches!(self.agent_type, AgentType::Gemini) {
+                next_deadline.saturating_duration_since(now).min(Duration::from_millis(100))
+            } else {
+                next_deadline.saturating_duration_since(now)
+            };
             let event_result = tokio::time::timeout(wait_duration, rx.recv()).await;
 
             match event_result {
@@ -5463,6 +6138,11 @@ impl NativeTuiHarness {
                     }
                 }
                 Ok(None) => {
+                    if matches!(self.agent_type, AgentType::Gemini) && events.is_empty() {
+                        anyhow::bail!(
+                            "Gemini session watcher exited before projecting a semantic event"
+                        );
+                    }
                     info!("Session watcher channel closed");
                     break;
                 }
@@ -5471,12 +6151,22 @@ impl NativeTuiHarness {
                     if self.capture_terminal_output {
                         self.drain_pty_output();
                     }
+                    if matches!(self.agent_type, AgentType::Gemini) && events.is_empty() {
+                        self.ensure_gemini_runtime_alive(
+                            "while waiting for its first projected session event",
+                        )
+                        .await?;
+                    }
                     continue;
                 }
             }
         }
 
         info!("Collected {} events", events.len());
+        anyhow::ensure!(
+            !matches!(self.agent_type, AgentType::Gemini) || !events.is_empty(),
+            "Gemini completed the local provider turn without a projected session event"
+        );
         Ok(events)
     }
 
@@ -5721,7 +6411,7 @@ impl TestHarness for NativeTuiHarness {
         // agents resolve to a benign skip and inject nothing.
         let mode_entries = self.resolved_native_mode_entries()?;
         for mechanism in &mode_entries {
-            self.inject_mode_entry(mechanism)?;
+            self.inject_mode_entry(mechanism).await?;
             // Give the agent time to switch modes / redraw before the next input.
             tokio::time::sleep(Duration::from_millis(1200)).await;
         }
@@ -5740,6 +6430,9 @@ impl TestHarness for NativeTuiHarness {
             // so TYPE the prompt into it, GATED on the composer actually rendering on
             // the recorder screen (like the amp arm), instead of a blind inject.
             self.send_cursor_prompt_screen_gated(prompt).await?;
+        } else if matches!(self.agent_type, AgentType::Gemini) {
+            self.wait_for_native_composer().await?;
+            self.send_gemini_bracketed_prompt(prompt).await?;
         } else if matches!(self.agent_type, AgentType::Codex | AgentType::ClaudeCode) {
             self.wait_for_native_composer().await?;
             self.send_pty_input(prompt)?;
@@ -5794,7 +6487,11 @@ impl TestHarness for NativeTuiHarness {
         // 1. Process the PTY input
         // 2. Send the request to the LLM API
         // 3. Create/update session files
-        tokio::time::sleep(Duration::from_millis(3000)).await;
+        if matches!(self.agent_type, AgentType::Gemini) {
+            self.wait_for_gemini_provider_request().await?;
+        } else {
+            tokio::time::sleep(Duration::from_millis(3000)).await;
+        }
 
         // Start the session file watcher if not already running.
         // This is done lazily because session files may not exist until after
@@ -5905,11 +6602,14 @@ impl NativeTuiHarness {
 
         let mode_entries = self.resolved_native_mode_entries()?;
         for mechanism in &mode_entries {
-            self.inject_mode_entry(mechanism)?;
+            self.inject_mode_entry(mechanism).await?;
             tokio::time::sleep(Duration::from_millis(1200)).await;
         }
 
-        if matches!(self.agent_type, AgentType::Qwen) {
+        if matches!(self.agent_type, AgentType::Gemini) {
+            self.wait_for_native_composer().await?;
+            self.send_gemini_bracketed_prompt(prompt).await?;
+        } else if matches!(self.agent_type, AgentType::Qwen) {
             self.wait_for_qwen_composer_until(deadline).await?;
             self.send_pty_input(prompt)?;
         } else if matches!(self.agent_type, AgentType::ClaudeCode)
@@ -6343,6 +7043,7 @@ impl NativeTuiHarnessBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest as _, Sha256};
     use std::sync::atomic::AtomicUsize;
     use tempfile::TempDir;
     use uuid::Uuid;
@@ -6382,6 +7083,13 @@ mod tests {
         fn failure_hint(&self) -> String {
             let size = fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
             format!("log={} ({} bytes)", self.path.display(), size)
+        }
+    }
+
+    impl Drop for NativeTuiTestLog {
+        #[allow(clippy::disallowed_methods)] // Test output reports the full-log path and size.
+        fn drop(&mut self) {
+            println!("test log: {}", self.failure_hint());
         }
     }
 
@@ -6663,6 +7371,403 @@ mod tests {
             "Codex trust config did not trust exactly the canonical workspace; {}",
             log.failure_hint()
         );
+        Ok(())
+    }
+
+    /// Both Gemini transports must execute one exact argv/environment contract
+    /// rooted at the canonical workspace. Fresh launch setup may seed config
+    /// directories, but it must not invent resume/history arguments or sessions.
+    #[tokio::test]
+    async fn gemini_native_launch_is_shared_isolated_and_fresh() -> Result<()> {
+        let log = NativeTuiTestLog::new("gemini_native_launch_is_shared_isolated_and_fresh")?;
+        let temp_dir = TempDir::new()?;
+        let workspace = temp_dir.path().join("workspace with spaces;$(quoted)'name");
+        fs::create_dir(&workspace)?;
+        let pinned = temp_dir.path().join("gemini");
+        fs::write(&pinned, "packaged-gemini-fixture")?;
+        let canonical_pinned = dunce::canonicalize(&pinned)?;
+        let harness =
+            NativeTuiHarnessBuilder::new(scenarios_dir().join("basic/simple_text_short.yaml"))
+                .agent_type(AgentType::Gemini)
+                .working_dir(workspace.clone())
+                .proxy_port(12_359)
+                .agent_launch_override(ResolvedAgentLaunch::native(pinned))
+                .build()
+                .await?;
+        let direct = harness.build_agent_command()?;
+        let direct_argv = utf8_command_argv(&direct)?;
+        let recorder = harness.build_agent_command_string()?;
+        let (recorder_environment, recorder_argv) =
+            crate::recorder_handle::split_recorder_command(&recorder)?;
+        let launch = harness.native_gemini_launch()?;
+        let canonical_workspace = dunce::canonicalize(&workspace)?;
+        let home = canonical_workspace.to_string_lossy().into_owned();
+        let expected_environment = vec![
+            ("HOME".to_string(), home.clone()),
+            ("USERPROFILE".to_string(), home.clone()),
+            ("GEMINI_CLI_HOME".to_string(), home),
+            ("GEMINI_API_KEY".to_string(), "test-session".to_string()),
+            ("GOOGLE_API_KEY".to_string(), String::new()),
+            ("GOOGLE_APPLICATION_CREDENTIALS".to_string(), String::new()),
+            ("google_application_credentials".to_string(), String::new()),
+            ("GOOGLE_CLOUD_ACCESS_TOKEN".to_string(), String::new()),
+            ("GOOGLE_CLOUD_PROJECT".to_string(), String::new()),
+            ("GOOGLE_CLOUD_PROJECT_ID".to_string(), String::new()),
+            ("GOOGLE_CLOUD_QUOTA_PROJECT".to_string(), String::new()),
+            ("GOOGLE_CLOUD_LOCATION".to_string(), String::new()),
+            ("GOOGLE_CLOUD_REGION".to_string(), String::new()),
+            ("GOOGLE_CLOUD_UNIVERSE_DOMAIN".to_string(), String::new()),
+            ("GCLOUD_PROJECT".to_string(), String::new()),
+            ("gcloud_project".to_string(), String::new()),
+            ("google_cloud_project".to_string(), String::new()),
+            ("GOOGLE_GENAI_USE_VERTEXAI".to_string(), String::new()),
+            ("GOOGLE_GENAI_USE_GCA".to_string(), String::new()),
+            ("GEMINI_CLI_USE_COMPUTE_ADC".to_string(), String::new()),
+            ("CLOUD_SHELL".to_string(), String::new()),
+            ("GOOGLE_VERTEX_BASE_URL".to_string(), String::new()),
+            (
+                "GEMINI_DEFAULT_AUTH_TYPE".to_string(),
+                "gemini-api-key".to_string(),
+            ),
+            (
+                "GEMINI_API_KEY_AUTH_MECHANISM".to_string(),
+                "x-goog-api-key".to_string(),
+            ),
+            ("GOOGLE_GENAI_API_VERSION".to_string(), "v1beta".to_string()),
+            ("GEMINI_CLI_CUSTOM_HEADERS".to_string(), String::new()),
+            ("GEMINI_CLI_SYSTEM_SETTINGS_PATH".to_string(), String::new()),
+            (
+                "GOOGLE_GEMINI_BASE_URL".to_string(),
+                "http://localhost:12359".to_string(),
+            ),
+            ("HTTP_PROXY".to_string(), String::new()),
+            ("http_proxy".to_string(), String::new()),
+            ("HTTPS_PROXY".to_string(), String::new()),
+            ("https_proxy".to_string(), String::new()),
+            ("ALL_PROXY".to_string(), String::new()),
+            ("all_proxy".to_string(), String::new()),
+            ("NO_PROXY".to_string(), "127.0.0.1,localhost".to_string()),
+            ("no_proxy".to_string(), "127.0.0.1,localhost".to_string()),
+            ("GEMINI_CLI_TRUST_WORKSPACE".to_string(), "true".to_string()),
+            ("AH_CMDTRACE_LOG".to_string(), "0".to_string()),
+            ("STACKABLE_HOOKS_LOG".to_string(), "0".to_string()),
+        ];
+        let expected_argv = vec![
+            canonical_pinned.to_string_lossy().into_owned(),
+            "--yolo".to_string(),
+            "--model".to_string(),
+            GEMINI_NATIVE_SMOKE_MODEL.to_string(),
+        ];
+        let settings_path = canonical_workspace.join(".gemini/settings.json");
+        let settings: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path)?)?;
+        let session_root = harness.get_session_directory()?;
+        let failed_workspace = temp_dir.path().join("failed workspace");
+        fs::create_dir(&failed_workspace)?;
+        let failed_harness =
+            NativeTuiHarnessBuilder::new(scenarios_dir().join("basic/simple_text_short.yaml"))
+                .agent_type(AgentType::Gemini)
+                .working_dir(failed_workspace.clone())
+                .agent_launch_override(ResolvedAgentLaunch::native(
+                    temp_dir.path().join("missing-gemini"),
+                ))
+                .build()
+                .await?;
+        let failed_launch = failed_harness.native_gemini_launch();
+        log.append(format!(
+            "workspace={}\npinned={}\ndirect_argv={direct_argv:?}\nrecorder={recorder:?}\n\
+             recorder_environment={recorder_environment:?}\nrecorder_argv={recorder_argv:?}\n\
+             launch={launch:?}\nsettings_path={}\nsettings={settings:#?}\nsession_root={}\n\
+             version_program={:?}\nfailed_launch={failed_launch:#?}\nfailed_state_exists={}",
+            canonical_workspace.display(),
+            canonical_pinned.display(),
+            settings_path.display(),
+            session_root.display(),
+            harness
+                .agent_launch_override
+                .as_ref()
+                .map(ResolvedAgentLaunch::single_program_path),
+            failed_workspace.join(".gemini").exists()
+        ))?;
+        anyhow::ensure!(
+            direct_argv == expected_argv
+                && recorder_argv == expected_argv
+                && launch.program == expected_argv[0]
+                && launch.arguments == expected_argv[1..]
+                && launch.environment == expected_environment
+                && recorder_environment == expected_environment
+                && harness
+                    .agent_launch_override
+                    .as_ref()
+                    .map(ResolvedAgentLaunch::single_program_path)
+                    == Some(canonical_pinned.as_path())
+                && expected_environment.iter().all(|(key, value)| {
+                    direct.get_env(key) == Some(std::ffi::OsStr::new(value))
+                })
+                && !expected_argv
+                    .iter()
+                    .any(|argument| matches!(argument.as_str(), "--resume" | "--continue"))
+                && session_root == canonical_workspace.join(".gemini/tmp")
+                && canonical_workspace.join(".gemini/history").is_dir()
+                && !canonical_workspace.join(".gemini/projects.json").exists()
+                && settings["security"]["auth"]["selectedType"] == "gemini-api-key"
+                && settings["general"]["disableAutoUpdate"] == true
+                && settings["general"]["disableUpdateNag"] == true
+                && settings["ide"]["enabled"] == false
+                && settings["ui"]["hideTips"] == true
+                && failed_launch.is_err()
+                && !failed_workspace.join(".gemini").exists(),
+            "Gemini direct/recorder launch contract drifted or introduced implicit history; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn gemini_composer_readiness_rejects_bootstrap_auth_and_error_frames() -> Result<()> {
+        let log = NativeTuiTestLog::new(
+            "gemini_composer_readiness_rejects_bootstrap_auth_and_error_frames",
+        )?;
+        let ready = "Gemini CLI\n? for shortcuts\n> Type your message or @path/to/file";
+        let compact_ready = "press tab twice for more\n> Type your message or @path/to/file";
+        let exact_paste = NativeTuiHarness::gemini_bracketed_paste("What is 2+2?")?;
+        let wrapped_prompt = "Gemini CLI\n> What is 2+\n2?\n? for shortcuts";
+        let control_prompts = [
+            "unsafe\u{1b}[201~suffix",
+            "two\nturns",
+            "carriage\rreturn",
+            "nul\0byte",
+            "tab\tkey",
+            "c1\u{009b}sequence",
+        ];
+        let control_results = control_prompts.map(NativeTuiHarness::gemini_bracketed_paste);
+        let rejected = [
+            "Gemini CLI\n? for shortcuts",
+            "Gemini CLI\n> Type your message or @path/to/file",
+            "Initializing\n? for shortcuts\n> Type your message or @path/to/file",
+            "How would you like to authenticate for this project?\n> Type your message or @path/to/file\n? for shortcuts",
+            "Logging in with Google... Restarting Gemini CLI to continue.\n> Type your message or @path/to/file\n? for shortcuts",
+            "Terms of Services and Privacy Notice for Gemini CLI\n> Type your message or @path/to/file\n? for shortcuts",
+            "Trusting a folder allows Gemini CLI to load local configuration\n> Type your message or @path/to/file\n? for shortcuts",
+            "Resuming session...\n> Type your message or @path/to/file\n? for shortcuts",
+            "Authentication failed: invalid API key\n> Type your message or @path/to/file\n? for shortcuts",
+            "Error when talking to Gemini API\n> Type your message or @path/to/file\n? for shortcuts",
+        ];
+        log.append(format!(
+            "ready={ready:?}\ncompact_ready={compact_ready:?}\nwrapped_prompt={wrapped_prompt:?}\n\
+             rejected={rejected:?}\nexact_paste={exact_paste:?}\n\
+             control_results={control_results:#?}"
+        ))?;
+        anyhow::ensure!(
+            NativeTuiHarness::gemini_composer_ready_on_screen(ready)
+                && NativeTuiHarness::gemini_composer_ready_on_screen(compact_ready)
+                && rejected
+                    .iter()
+                    .all(|frame| !NativeTuiHarness::gemini_composer_ready_on_screen(frame))
+                && exact_paste == b"\x1b[200~What is 2+2?\x1b[201~"
+                && NativeTuiHarness::gemini_pasted_prompt_visible(wrapped_prompt, "What is 2+2?")
+                && !NativeTuiHarness::gemini_pasted_prompt_visible(wrapped_prompt, "What is 2+3?")
+                && control_results.iter().all(Result::is_err),
+            "Gemini readiness or terminal-interaction contract drifted; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gemini_runtime_liveness_includes_local_provider_proxy() -> Result<()> {
+        let log = NativeTuiTestLog::new("gemini_runtime_liveness_includes_local_provider_proxy")?;
+        let temp_dir = TempDir::new()?;
+        let harness =
+            NativeTuiHarnessBuilder::new(scenarios_dir().join("basic/simple_text_short.yaml"))
+                .agent_type(AgentType::Gemini)
+                .working_dir(temp_dir.path().to_path_buf())
+                .build()
+                .await?;
+        harness.start_proxy().await?;
+        let proxy = harness
+            .proxy
+            .lock()
+            .unwrap()
+            .clone()
+            .context("Gemini test proxy was not retained")?;
+        proxy.kill().await?;
+        let liveness = harness.ensure_gemini_runtime_alive("during proxy-exit regression").await;
+        let cleanup = harness.kill_proxy().await;
+        log.append(format!(
+            "liveness={liveness:#?}\ncleanup={cleanup:#?}\nprocess_log={}",
+            harness.proxy_process_log_path().display()
+        ))?;
+        cleanup?;
+        anyhow::ensure!(
+            liveness.is_err_and(|error| error
+                .to_string()
+                .contains("Gemini local provider proxy exited during proxy-exit regression")),
+            "Gemini lifecycle did not fail promptly when its local provider exited; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gemini_session_discovery_is_owned_link_resistant_and_unambiguous() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{FileTypeExt, symlink};
+
+        let log = NativeTuiTestLog::new(
+            "gemini_session_discovery_is_owned_link_resistant_and_unambiguous",
+        )?;
+        let temp_dir = TempDir::new()?;
+        let workspace = temp_dir.path().join("workspace");
+        fs::create_dir(&workspace)?;
+        let harness =
+            NativeTuiHarnessBuilder::new(scenarios_dir().join("basic/simple_text_short.yaml"))
+                .agent_type(AgentType::Gemini)
+                .working_dir(workspace.clone())
+                .build()
+                .await?;
+        harness.build_agent_command()?;
+        *harness.initial_prompt.lock().unwrap() = Some("What is 2+2?".to_string());
+        *harness.agent_spawned_at.lock().unwrap() = Some(
+            std::time::SystemTime::now()
+                .checked_sub(Duration::from_secs(1))
+                .context("construct Gemini fixture launch time")?,
+        );
+        let canonical_workspace = dunce::canonicalize(&workspace)?;
+        let workspace_text = canonical_workspace.to_string_lossy().into_owned();
+        let project_hash = format!("{:x}", Sha256::digest(workspace_text.as_bytes()));
+        let session_started = Utc::now();
+        let session_started_text =
+            session_started.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let session_filename_timestamp = session_started.format("%Y-%m-%dT%H-%M").to_string();
+        let session_root = harness.get_session_directory()?;
+        let project_dir = session_root.join("workspace");
+        let chats = project_dir.join("chats");
+        fs::create_dir_all(&chats)?;
+        fs::write(project_dir.join(".project_root"), &workspace_text)?;
+        let mut registry = serde_json::json!({ "projects": {} });
+        registry["projects"]
+            .as_object_mut()
+            .context("construct Gemini project-registry fixture")?
+            .insert(workspace_text.clone(), serde_json::json!("workspace"));
+        fs::write(
+            canonical_workspace.join(".gemini/projects.json"),
+            serde_json::to_vec_pretty(&registry)?,
+        )?;
+
+        let write_session = |path: &Path, session_id: Uuid, hash: &str, prompt: &str| {
+            fs::write(
+                path,
+                format!(
+                    "{}\n{}\n",
+                    serde_json::json!({
+                        "sessionId": session_id,
+                        "projectHash": hash,
+                        "startTime": session_started_text.as_str(),
+                        "lastUpdated": session_started_text.as_str(),
+                        "kind": "main"
+                    }),
+                    serde_json::json!({
+                        "id": Uuid::new_v4(),
+                        "timestamp": "2026-08-16T00:00:01.000Z",
+                        "type": "user",
+                        "content": prompt
+                    })
+                ),
+            )
+        };
+        let session_path = |session_id: Uuid| {
+            chats.join(format!(
+                "session-{session_filename_timestamp}-{}.jsonl",
+                &session_id.to_string()[..8]
+            ))
+        };
+
+        let owned_id = Uuid::new_v4();
+        let owned = session_path(owned_id);
+        write_session(&owned, owned_id, &project_hash, "What is 2+2?")?;
+        let foreign_id = Uuid::new_v4();
+        let foreign = session_path(foreign_id);
+        write_session(&foreign, foreign_id, &"f".repeat(64), "What is 2+2?")?;
+        let wrong_prompt_id = Uuid::new_v4();
+        let wrong_prompt = session_path(wrong_prompt_id);
+        write_session(
+            &wrong_prompt,
+            wrong_prompt_id,
+            &project_hash,
+            "foreign prompt",
+        )?;
+
+        let linked_id = Uuid::new_v4();
+        let external = temp_dir.path().join("external-gemini-session.jsonl");
+        write_session(&external, linked_id, &project_hash, "What is 2+2?")?;
+        let linked = session_path(linked_id);
+        symlink(&external, &linked)?;
+        let hard_linked_id = Uuid::new_v4();
+        let external_hard_link = temp_dir.path().join("external-hard-linked-gemini.jsonl");
+        write_session(
+            &external_hard_link,
+            hard_linked_id,
+            &project_hash,
+            "What is 2+2?",
+        )?;
+        let hard_linked = session_path(hard_linked_id);
+        fs::hard_link(&external_hard_link, &hard_linked)?;
+        let special_id = Uuid::new_v4();
+        let special = session_path(special_id);
+        let special_c = std::ffi::CString::new(special.as_os_str().as_bytes())?;
+        anyhow::ensure!(
+            unsafe { libc::mkfifo(special_c.as_ptr(), 0o600) } == 0,
+            "create Gemini special-file fixture: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let discovered = harness.find_newest_session_file(&session_root)?;
+        let second_id = Uuid::new_v4();
+        let second = session_path(second_id);
+        write_session(&second, second_id, &project_hash, "What is 2+2?")?;
+        let ambiguous = harness.find_newest_session_file(&session_root);
+        fs::remove_file(&second)?;
+        let marker_path = project_dir.join(".project_root");
+        fs::remove_file(&marker_path)?;
+        let external_marker = temp_dir.path().join("external-project-root");
+        fs::write(&external_marker, &workspace_text)?;
+        symlink(&external_marker, &marker_path)?;
+        let linked_marker = harness.find_newest_session_file(&session_root);
+        let external_after = fs::read_to_string(&external)?;
+        let external_hard_link_after = fs::read_to_string(&external_hard_link)?;
+        let special_preserved = fs::symlink_metadata(&special)?.file_type().is_fifo();
+        log.append(format!(
+            "session_root={}\nowned={}\nforeign={}\nwrong_prompt={}\nlinked={}\n\
+             hard_linked={}\nspecial={}\ndiscovered={discovered:?}\nambiguous={ambiguous:#?}\n\
+             linked_marker={linked_marker:#?}\nexternal_after={external_after:?}\n\
+             external_hard_link_after={external_hard_link_after:?}\n\
+             special_preserved={special_preserved}",
+            session_root.display(),
+            owned.display(),
+            foreign.display(),
+            wrong_prompt.display(),
+            linked.display(),
+            hard_linked.display(),
+            special.display()
+        ))?;
+        anyhow::ensure!(
+            discovered.as_deref() == Some(owned.as_path())
+                && ambiguous.as_ref().is_err_and(|error| error
+                    .to_string()
+                    .contains("ambiguous current-workspace Gemini transcripts"))
+                && linked_marker.is_err()
+                && external_after.contains("What is 2+2?")
+                && external_hard_link_after.contains("What is 2+2?")
+                && special_preserved,
+            "Gemini discovery accepted foreign/link/special state or hid ambiguity; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
         Ok(())
     }
 
@@ -7837,8 +8942,7 @@ mod tests {
 
         let environment =
             structured_environment.into_iter().collect::<std::collections::HashMap<_, _>>();
-        let expected_home =
-            dunce::canonicalize(&workspace).unwrap_or_else(|_| workspace.clone());
+        let expected_home = dunce::canonicalize(&workspace).unwrap_or_else(|_| workspace.clone());
         let expected_codex_home = expected_home.join(".codex");
 
         // Compare the PATHS, not their spelling. The command string is consumed

@@ -30,13 +30,16 @@
 
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::native_tui_harness::{
-    CLAUDE_NATIVE_SMOKE_MODEL, CODEX_NATIVE_SMOKE_MODEL, NativeTuiHarnessBuilder,
+    CLAUDE_NATIVE_SMOKE_MODEL, CODEX_NATIVE_SMOKE_MODEL, GEMINI_NATIVE_SMOKE_MODEL,
+    NativeTuiHarnessBuilder,
 };
 use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness};
+use acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch;
 use ah_core::agent_paths::{goose_isolated_path_root, goose_sessions_db_path_under_path_root};
 use ah_rest_api_contract::SessionEvent;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags};
+use sha2::{Digest, Sha256};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -46,6 +49,9 @@ use tracing::info;
 use uuid::Uuid;
 
 const VERIFIED_CODEX_VERSION: &str = "0.144.1";
+const VERIFIED_GEMINI_VERSION: &str = "0.40.1";
+const VERIFIED_GEMINI_BINARY: &str =
+    "/nix/store/81qvf2m11bq43sr1svid7gvwhnppxk6f-gemini-cli-0.40.1/bin/gemini";
 
 struct PersistentTestLog {
     path: PathBuf,
@@ -80,6 +86,17 @@ struct ClaudeSessionState {
     version: String,
     semantic_messages: Vec<(String, String)>,
     bootstrap_record_types: Vec<String>,
+    contents: String,
+}
+
+#[derive(Debug)]
+struct GeminiSessionState {
+    path: PathBuf,
+    project_slug: String,
+    project_marker: String,
+    metadata: serde_json::Value,
+    semantic_messages: Vec<(String, String)>,
+    metadata_updates: Vec<serde_json::Value>,
     contents: String,
 }
 
@@ -439,6 +456,372 @@ fn assert_current_claude_session(
             && state.bootstrap_record_types.iter().any(|kind| kind == "mode")
             && state.bootstrap_record_types.iter().any(|kind| kind == "system"),
         "unexpected current Claude transcript identity, version, artifacts, or semantic turn; {}",
+        log.failure_hint()
+    );
+    Ok(())
+}
+
+fn current_packaged_gemini(log: &PersistentTestLog) -> Result<PathBuf> {
+    let resolved = which::which("gemini").context("resolve packaged Gemini from PATH")?;
+    let canonical = dunce::canonicalize(&resolved)
+        .with_context(|| format!("canonicalize packaged Gemini {}", resolved.display()))?;
+    let output = std::process::Command::new(&canonical)
+        .arg("--version")
+        .output()
+        .context("run packaged Gemini --version")?;
+    let version_output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    log.append(format!(
+        "gemini_resolved={}\ngemini_canonical={}\nexpected_store_path={VERIFIED_GEMINI_BINARY:?}\n\
+         gemini_version_status={}\ngemini_version_output={version_output:?}",
+        resolved.display(),
+        canonical.display(),
+        output.status
+    ))?;
+    anyhow::ensure!(
+        canonical == Path::new(VERIFIED_GEMINI_BINARY)
+            && canonical.is_file()
+            && output.status.success()
+            && version_output.trim() == VERIFIED_GEMINI_VERSION,
+        "Gemini on PATH was not the exact Nix-managed {VERIFIED_GEMINI_VERSION} package; {}",
+        log.failure_hint()
+    );
+    Ok(canonical)
+}
+
+fn gemini_value_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Object(_) => value
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        serde_json::Value::Array(parts) => {
+            parts.iter().map(gemini_value_text).collect::<Vec<_>>().join("")
+        }
+        _ => String::new(),
+    }
+}
+
+fn read_current_gemini_session_states(workspace: &Path) -> Result<Vec<GeminiSessionState>> {
+    let canonical_workspace = dunce::canonicalize(workspace)?;
+    let gemini_dir = canonical_workspace.join(".gemini");
+    let registry_path = gemini_dir.join("projects.json");
+    let registry_metadata = std::fs::symlink_metadata(&registry_path).with_context(|| {
+        format!(
+            "inspect Gemini project registry {}",
+            registry_path.display()
+        )
+    })?;
+    anyhow::ensure!(
+        registry_metadata.is_file() && !registry_metadata.file_type().is_symlink(),
+        "Gemini project registry was not a real file: {}",
+        registry_path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(
+            registry_metadata.nlink() == 1,
+            "Gemini project registry was hard-linked: {}",
+            registry_path.display()
+        );
+    }
+    let registry: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&registry_path)?)?;
+    let projects = registry
+        .get("projects")
+        .and_then(serde_json::Value::as_object)
+        .context("Gemini project registry omitted projects object")?;
+    let workspace_key = canonical_workspace
+        .to_str()
+        .context("canonical Gemini workspace was not UTF-8")?;
+    let project_slug = projects
+        .get(workspace_key)
+        .and_then(serde_json::Value::as_str)
+        .context("Gemini registry omitted the canonical workspace")?
+        .to_string();
+    anyhow::ensure!(
+        projects.len() == 1
+            && !project_slug.is_empty()
+            && project_slug
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'),
+        "Gemini registry did not own exactly one valid canonical project: {registry:#?}"
+    );
+
+    let project_dir = gemini_dir.join("tmp").join(&project_slug);
+    let project_metadata = std::fs::symlink_metadata(&project_dir)?;
+    anyhow::ensure!(
+        project_metadata.is_dir()
+            && !project_metadata.file_type().is_symlink()
+            && dunce::canonicalize(&project_dir)? == project_dir,
+        "Gemini project directory was not an owned real directory: {}",
+        project_dir.display()
+    );
+    let marker_path = project_dir.join(".project_root");
+    let marker_metadata = std::fs::symlink_metadata(&marker_path)?;
+    anyhow::ensure!(
+        marker_metadata.is_file() && !marker_metadata.file_type().is_symlink(),
+        "Gemini project marker was not a real file: {}",
+        marker_path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(
+            marker_metadata.nlink() == 1,
+            "Gemini project marker was hard-linked: {}",
+            marker_path.display()
+        );
+    }
+    let project_marker = std::fs::read_to_string(&marker_path)?;
+    anyhow::ensure!(
+        project_marker.trim() == workspace_key,
+        "Gemini project marker did not own the canonical workspace"
+    );
+
+    let chats = project_dir.join("chats");
+    let chats_metadata = std::fs::symlink_metadata(&chats)?;
+    anyhow::ensure!(
+        chats_metadata.is_dir()
+            && !chats_metadata.file_type().is_symlink()
+            && dunce::canonicalize(&chats)? == chats,
+        "Gemini chats directory was not an owned real directory: {}",
+        chats.display()
+    );
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(&chats)? {
+        let entry = entry?;
+        let path = entry.path();
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        if file_name.starts_with("session-") && file_name.ends_with(".jsonl") {
+            anyhow::ensure!(
+                entry.file_type()?.is_file(),
+                "Gemini session candidate was not a real file: {}",
+                path.display()
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                anyhow::ensure!(
+                    entry.metadata()?.nlink() == 1,
+                    "Gemini session candidate was hard-linked: {}",
+                    path.display()
+                );
+            }
+            paths.push(path);
+        }
+    }
+    paths.sort();
+
+    paths
+        .into_iter()
+        .map(|path| {
+            let contents = std::fs::read_to_string(&path)?;
+            anyhow::ensure!(
+                contents.ends_with('\n'),
+                "Gemini transcript had an incomplete trailing record: {}",
+                path.display()
+            );
+            let mut lines = contents.lines();
+            let metadata: serde_json::Value =
+                serde_json::from_str(lines.next().context("Gemini transcript omitted metadata")?)?;
+            let mut semantic_messages = Vec::new();
+            let mut metadata_updates = Vec::new();
+            for (line_index, line) in lines.enumerate() {
+                let record: serde_json::Value = serde_json::from_str(line).with_context(|| {
+                    format!(
+                        "parse Gemini transcript {}:{}",
+                        path.display(),
+                        line_index + 2
+                    )
+                })?;
+                if let Some(update) = record.get("$set") {
+                    metadata_updates.push(update.clone());
+                    continue;
+                }
+                match record.get("type").and_then(serde_json::Value::as_str) {
+                    Some(kind @ ("user" | "gemini")) => {
+                        let text = record.get("content").map(gemini_value_text).unwrap_or_default();
+                        if !text.is_empty() {
+                            semantic_messages.push((kind.to_string(), text));
+                        }
+                    }
+                    Some("info" | "warning" | "error") => {}
+                    other => anyhow::bail!(
+                        "unexpected Gemini transcript record type {other:?} in {}",
+                        path.display()
+                    ),
+                }
+            }
+            Ok(GeminiSessionState {
+                path,
+                project_slug: project_slug.clone(),
+                project_marker: project_marker.trim().to_string(),
+                metadata,
+                semantic_messages,
+                metadata_updates,
+                contents,
+            })
+        })
+        .collect()
+}
+
+fn assert_current_gemini_session(
+    states: &[GeminiSessionState],
+    workspace: &Path,
+    log: &PersistentTestLog,
+) -> Result<()> {
+    log.append(format!(
+        "gemini_workspace={}\ngemini_session_states={states:#?}",
+        workspace.display()
+    ))?;
+    anyhow::ensure!(
+        states.len() == 1,
+        "packaged Gemini did not create exactly one owned main transcript; {}",
+        log.failure_hint()
+    );
+    let state = &states[0];
+    let canonical_workspace = dunce::canonicalize(workspace)?;
+    let workspace_text = canonical_workspace
+        .to_str()
+        .context("canonical Gemini workspace was not UTF-8")?;
+    let expected_hash = format!("{:x}", Sha256::digest(workspace_text.as_bytes()));
+    let session_id = state
+        .metadata
+        .get("sessionId")
+        .and_then(serde_json::Value::as_str)
+        .context("Gemini transcript metadata omitted sessionId")?;
+    let session_uuid = Uuid::parse_str(session_id)?;
+    let file_name = state
+        .path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("Gemini transcript filename was not UTF-8")?;
+    anyhow::ensure!(
+        state.path.starts_with(canonical_workspace.join(".gemini/tmp"))
+            && !state.project_slug.is_empty()
+            && state.project_marker == workspace_text
+            && state.metadata["projectHash"] == expected_hash
+            && state.metadata["kind"] == "main"
+            && file_name.starts_with("session-")
+            && file_name.ends_with(&format!("-{}.jsonl", &session_uuid.to_string()[..8]))
+            && state.semantic_messages
+                == vec![
+                    ("user".to_string(), "What is 2+2?".to_string()),
+                    ("gemini".to_string(), "The answer is 4.".to_string()),
+                ]
+            && state.contents.ends_with('\n')
+            && !state.metadata_updates.is_empty()
+            && state.metadata_updates.iter().all(|update| update
+                .get("lastUpdated")
+                .and_then(serde_json::Value::as_str)
+                .is_some()),
+        "unexpected Gemini registry, marker, session identity, or semantic turn; {}",
+        log.failure_hint()
+    );
+    Ok(())
+}
+
+fn assert_gemini_normalized_provider_request(
+    contents: &str,
+    log: &PersistentTestLog,
+) -> Result<()> {
+    let requests = contents
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<serde_json::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|record| record["type"] == "request")
+        .collect::<Vec<_>>();
+    let request_ids = requests
+        .iter()
+        .filter_map(|request| request["request_id"].as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    let canonical_requests = requests
+        .iter()
+        .cloned()
+        .map(|mut request| {
+            request
+                .as_object_mut()
+                .context("Gemini request record was not an object")?
+                .remove("timestamp")
+                .context("Gemini request record omitted capture timestamp")?;
+            Ok(request)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    log.append(format!(
+        "parsed_gemini_proxy_requests={requests:#?}\nrequest_ids={request_ids:#?}\n\
+         canonical_gemini_requests={canonical_requests:#?}"
+    ))?;
+    anyhow::ensure!(
+        requests.len() == 2
+            && request_ids.len() == 1
+            && canonical_requests[0] == canonical_requests[1]
+            && requests.iter().all(|request| {
+                let body = &request["body"];
+                request["agent"] == "gemini-cli"
+                    && request["version"] == VERIFIED_GEMINI_VERSION
+                    && request["wire"] == "chat"
+                    && request["method"] == "POST"
+                    && request["path"] == "/v1/chat/completions"
+                    && request["client_format"] == "OpenAI"
+                    && request["scenario"] == "unknown"
+                    && request["api_key"] == "test-session"
+                    && body["model"] == GEMINI_NATIVE_SMOKE_MODEL
+                    && body.as_object().is_some_and(|body| {
+                        let keys = body
+                            .keys()
+                            .map(String::as_str)
+                            .collect::<std::collections::BTreeSet<_>>();
+                        keys == std::collections::BTreeSet::from(["messages", "model", "tools"])
+                    })
+                    && body["messages"].as_array().is_some_and(|messages| {
+                        messages.len() == 3
+                            && messages[0]["role"] == "system"
+                            && messages[1]["role"] == "user"
+                            && messages[2]
+                                == serde_json::json!({
+                                    "role": "user",
+                                    "content": "What is 2+2?"
+                                })
+                    })
+                    && body["tools"].as_array().is_some_and(|tools| {
+                        !tools.is_empty()
+                            && tools.iter().all(|tool| {
+                                tool["type"] == "function"
+                                    && tool["function"]["name"]
+                                        .as_str()
+                                        .is_some_and(|name| !name.is_empty())
+                            })
+                    })
+                    && request["tools"] == body["tools"]
+            }),
+        "packaged Gemini did not produce exactly one duplicated normalized playback request with the exact local contract; {}",
+        log.failure_hint()
+    );
+    Ok(())
+}
+
+fn assert_gemini_native_provider_route(contents: &str, log: &PersistentTestLog) -> Result<()> {
+    let native_generate_content_requests = contents
+        .lines()
+        .filter(|line| line.contains("Received Gemini GenerateContent request"))
+        .count();
+    log.append(format!(
+        "gemini_proxy_process_log={contents:?}\n\
+         native_generate_content_requests={native_generate_content_requests}"
+    ))?;
+    anyhow::ensure!(
+        native_generate_content_requests == 1,
+        "packaged Gemini did not reach exactly one native GenerateContent handler; {}",
         log.failure_hint()
     );
     Ok(())
@@ -917,6 +1300,13 @@ impl PersistentTestLog {
     }
 }
 
+impl Drop for PersistentTestLog {
+    #[allow(clippy::disallowed_methods)] // Test output reports the full-log path and size.
+    fn drop(&mut self) {
+        println!("test log: {}", self.failure_hint());
+    }
+}
+
 /// Initialize logging for tests
 fn init_logging() {
     let _ = tracing_subscriber::fmt()
@@ -1115,6 +1505,290 @@ async fn test_native_tui_harness_builder_configuration() -> Result<()> {
     assert!(harness.last_stop_reason().is_none());
 
     info!("Test completed successfully");
+    Ok(())
+}
+
+/// Drive the exact installed Nix Gemini package through two independent direct
+/// PTYs. Each fresh launch must preserve the punctuation-bearing prompt,
+/// perform one local GenerateContent turn, own one canonical session, and
+/// project the exact assistant response through the production watcher.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_gemini_direct_pty_projects_owned_session_twice() -> Result<()> {
+    let log = PersistentTestLog::new("live-gemini-direct-pty-owned-session-twice")?;
+    let packaged_gemini = current_packaged_gemini(&log)?;
+    let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+    anyhow::ensure!(
+        scenario_path.is_file(),
+        "live Gemini scenario is missing; {}",
+        log.failure_hint()
+    );
+
+    for attempt in 1..=2 {
+        let temp = TempDir::new().context("create isolated direct-PTY Gemini workspace")?;
+        log.append(format!(
+            "attempt={attempt}\nworkspace={}\nscenario={}\npackaged_gemini={}",
+            temp.path().display(),
+            scenario_path.display(),
+            packaged_gemini.display()
+        ))?;
+        let mut harness = NativeTuiHarnessBuilder::new(scenario_path.clone())
+            .agent_type(AgentType::Gemini)
+            .working_dir(temp.path().to_path_buf())
+            .timeout(Duration::from_secs(60))
+            .idle_timeout(Duration::from_secs(8))
+            .capture_terminal_output(true)
+            .agent_launch_override(ResolvedAgentLaunch::native(packaged_gemini.clone()))
+            .build()
+            .await
+            .with_context(|| {
+                format!(
+                    "build direct-PTY Gemini harness attempt {attempt}; {}",
+                    log.failure_hint()
+                )
+            })?;
+        anyhow::ensure!(
+            !harness.is_using_recorder(),
+            "Gemini direct regression unexpectedly selected recorder mode; {}",
+            log.failure_hint()
+        );
+
+        let drive_result =
+            tokio::time::timeout(Duration::from_secs(90), harness.send_prompt("What is 2+2?"))
+                .await;
+        let cleanup_result = harness.cleanup().await;
+        let terminal_output = harness.get_captured_output();
+        let session_states = read_current_gemini_session_states(temp.path());
+        let request_log_path = temp.path().join("llm-api-proxy-requests.jsonl");
+        let request_log = std::fs::read_to_string(&request_log_path);
+        let proxy_process_log_path = temp.path().join("llm-api-proxy-process.log");
+        let proxy_process_log = std::fs::read_to_string(&proxy_process_log_path);
+        log.append(format!(
+            "attempt={attempt}\ndrive_result={drive_result:#?}\n\
+             cleanup_result={cleanup_result:#?}\nterminal_output={terminal_output:#?}\n\
+             session_states={session_states:#?}\nrequest_log_path={}\nrequest_log={request_log:#?}\n\
+             proxy_process_log_path={}\nproxy_process_log={proxy_process_log:#?}",
+            request_log_path.display(),
+            proxy_process_log_path.display()
+        ))?;
+
+        let events = drive_result
+            .with_context(|| {
+                format!(
+                    "direct-PTY Gemini attempt {attempt} exceeded 90s; {}",
+                    log.failure_hint()
+                )
+            })?
+            .with_context(|| {
+                format!(
+                    "direct-PTY Gemini attempt {attempt} failed; {}",
+                    log.failure_hint()
+                )
+            })?;
+        cleanup_result.with_context(|| {
+            format!(
+                "clean up direct-PTY Gemini attempt {attempt}; {}",
+                log.failure_hint()
+            )
+        })?;
+        let session_states = session_states.with_context(|| {
+            format!(
+                "inspect direct-PTY Gemini session attempt {attempt}; {}",
+                log.failure_hint()
+            )
+        })?;
+        let request_log = request_log.with_context(|| {
+            format!(
+                "read direct-PTY Gemini request attempt {attempt}; {}",
+                log.failure_hint()
+            )
+        })?;
+        let proxy_process_log = proxy_process_log.with_context(|| {
+            format!(
+                "read direct-PTY Gemini proxy process log attempt {attempt}; {}",
+                log.failure_hint()
+            )
+        })?;
+        assert_gemini_normalized_provider_request(&request_log, &log)?;
+        assert_gemini_native_provider_route(&proxy_process_log, &log)?;
+        assert_current_gemini_session(&session_states, temp.path(), &log)?;
+        anyhow::ensure!(
+            matches!(
+                events.as_slice(),
+                [TestEvent::Text { content, .. }] if content == "The answer is 4."
+            ) && terminal_output.iter().any(|line| line.contains("What is 2+2?"))
+                && terminal_output.iter().any(|line| line.contains("The answer is 4.")),
+            "direct-PTY Gemini attempt {attempt} did not preserve/project the exact turn; {}",
+            log.failure_hint()
+        );
+        log.append(format!("attempt={attempt}\nevents={events:#?}\nresult=ok"))?;
+    }
+    Ok(())
+}
+
+/// Run the same installed Gemini package behind `ah agent record`. The recorder
+/// must launch the identical argv/environment contract, retain the terminal
+/// stream, ingest the owned native session, and encode the exact ordered
+/// UserInput/Thought semantic pair in the AHR.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_gemini_owned_session_is_captured_in_ahr() -> Result<()> {
+    let log = PersistentTestLog::new("live-gemini-owned-session-captured-in-ahr")?;
+    let packaged_gemini = current_packaged_gemini(&log)?;
+    let temp = TempDir::new().context("create isolated recorder-backed Gemini workspace")?;
+    let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+    let ahr_path = temp.path().join("gemini-live.ahr");
+    log.append(format!(
+        "workspace={}\nscenario={}\npackaged_gemini={}\nahr={}",
+        temp.path().display(),
+        scenario_path.display(),
+        packaged_gemini.display(),
+        ahr_path.display()
+    ))?;
+    anyhow::ensure!(
+        scenario_path.is_file(),
+        "live Gemini scenario is missing; {}",
+        log.failure_hint()
+    );
+
+    let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
+        .agent_type(AgentType::Gemini)
+        .working_dir(temp.path().to_path_buf())
+        .timeout(Duration::from_secs(60))
+        .idle_timeout(Duration::from_secs(8))
+        .use_recorder(true)
+        .ahr_output_file(&ahr_path)
+        .agent_launch_override(ResolvedAgentLaunch::native(packaged_gemini))
+        .build()
+        .await
+        .with_context(|| {
+            format!(
+                "build recorder-backed Gemini harness; {}",
+                log.failure_hint()
+            )
+        })?;
+    anyhow::ensure!(
+        harness.is_using_recorder(),
+        "Gemini recorder regression did not select recorder mode; {}",
+        log.failure_hint()
+    );
+    let drive_result =
+        tokio::time::timeout(Duration::from_secs(90), harness.send_prompt("What is 2+2?")).await;
+    let cleanup_result = harness.cleanup().await;
+    let session_states = read_current_gemini_session_states(temp.path());
+    let request_log_path = temp.path().join("llm-api-proxy-requests.jsonl");
+    let request_log = std::fs::read_to_string(&request_log_path);
+    let proxy_process_log_path = temp.path().join("llm-api-proxy-process.log");
+    let proxy_process_log = std::fs::read_to_string(&proxy_process_log_path);
+    let ahr_result = ah_recorder::AhrReader::new(&ahr_path)
+        .with_context(|| format!("open live Gemini AHR; {}", log.failure_hint()))
+        .and_then(|mut reader| {
+            reader
+                .read_all_events()
+                .with_context(|| format!("read live Gemini AHR; {}", log.failure_hint()))
+        });
+    log.append(format!(
+        "drive_result={drive_result:#?}\ncleanup_result={cleanup_result:#?}\n\
+         session_states={session_states:#?}\nrequest_log_path={}\nrequest_log={request_log:#?}\n\
+         proxy_process_log_path={}\nproxy_process_log={proxy_process_log:#?}\n\
+         ahr_result={ahr_result:#?}",
+        request_log_path.display(),
+        proxy_process_log_path.display()
+    ))?;
+
+    let events = drive_result
+        .with_context(|| {
+            format!(
+                "recorder-backed Gemini drive exceeded 90s; {}",
+                log.failure_hint()
+            )
+        })?
+        .with_context(|| {
+            format!(
+                "recorder-backed Gemini drive failed; {}",
+                log.failure_hint()
+            )
+        })?;
+    cleanup_result
+        .with_context(|| format!("clean up recorder-backed Gemini; {}", log.failure_hint()))?;
+    let session_states = session_states.with_context(|| {
+        format!(
+            "inspect recorder-backed Gemini session; {}",
+            log.failure_hint()
+        )
+    })?;
+    let request_log = request_log.with_context(|| {
+        format!(
+            "read recorder-backed Gemini request; {}",
+            log.failure_hint()
+        )
+    })?;
+    let proxy_process_log = proxy_process_log.with_context(|| {
+        format!(
+            "read recorder-backed Gemini proxy process log; {}",
+            log.failure_hint()
+        )
+    })?;
+    let ahr_events = ahr_result?;
+    assert_gemini_normalized_provider_request(&request_log, &log)?;
+    assert_gemini_native_provider_route(&proxy_process_log, &log)?;
+    assert_current_gemini_session(&session_states, temp.path(), &log)?;
+    anyhow::ensure!(
+        matches!(
+            events.as_slice(),
+            [TestEvent::Text { content, .. }] if content == "The answer is 4."
+        ),
+        "recorder-backed Gemini projected incorrect events; {}",
+        log.failure_hint()
+    );
+
+    let mut recorded_session_events = Vec::new();
+    let mut terminal_data = Vec::new();
+    for event in &ahr_events {
+        match event {
+            ah_recorder::AhrEvent::AgentEvent { payload, .. } => {
+                recorded_session_events.push(
+                    serde_json::from_slice::<SessionEvent>(payload).with_context(|| {
+                        format!("parse live Gemini AHR agent event; {}", log.failure_hint())
+                    })?,
+                );
+            }
+            ah_recorder::AhrEvent::Data { data, .. } => terminal_data.extend_from_slice(data),
+            _ => {}
+        }
+    }
+    let terminal_text = String::from_utf8_lossy(&terminal_data);
+    let recorded_agent_events = recorded_session_events
+        .iter()
+        .filter(|event| !matches!(event, SessionEvent::Orchestration(_)))
+        .collect::<Vec<_>>();
+    let ahr_size = std::fs::metadata(&ahr_path)?.len();
+    log.append(format!(
+        "events={events:#?}\nahr_size={ahr_size}\nterminal_data_bytes={}\n\
+         recorded_session_events={recorded_session_events:#?}\n\
+         recorded_agent_events={recorded_agent_events:#?}\n\
+         terminal_has_prompt={}\nterminal_has_answer={}",
+        terminal_data.len(),
+        terminal_text.contains("What is 2+2?"),
+        terminal_text.contains("The answer is 4.")
+    ))?;
+    anyhow::ensure!(
+        ahr_size > 64
+            && !terminal_data.is_empty()
+            && terminal_text.contains("What is 2+2?")
+            && terminal_text.contains("The answer is 4.")
+            && recorded_agent_events.len() == 2
+            && matches!(
+                recorded_agent_events[0],
+                SessionEvent::UserInput(input) if input.content == b"What is 2+2?"
+            )
+            && matches!(
+                recorded_agent_events[1],
+                SessionEvent::Thought(entry)
+                    if entry.thought == b"The answer is 4." && entry.reasoning.is_none()
+            ),
+        "Gemini AHR did not contain the exact terminal and ordered UserInput/Thought evidence; {}",
+        log.failure_hint()
+    );
+    log.append("result=ok")?;
     Ok(())
 }
 
