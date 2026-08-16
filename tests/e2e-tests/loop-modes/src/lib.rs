@@ -22,6 +22,7 @@ pub mod proxy;
 
 use anyhow::{Context, Result};
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// The agent CLIs `ah ask --only-agents` knows how to invoke.
@@ -490,25 +491,89 @@ pub fn workspace_root() -> PathBuf {
         .expect("crate is three levels below the workspace root")
 }
 
-/// The `ah` binary under test, or `None` when it has not been built.
-pub fn ah_binary() -> Option<PathBuf> {
-    let root = workspace_root();
-    for candidate in [
-        "target/debug/ah",
-        "target/debug/ah.exe",
-        "target/release/ah",
-    ] {
-        let path = root.join(candidate);
-        if path.exists() {
-            return Some(path);
-        }
+/// Resolve a harness executable from explicit inputs.
+///
+/// Harness-specific overrides are authoritative: a configured override must
+/// name an executable file, or resolution fails instead of silently selecting
+/// a lower-priority artifact. Cargo's own binary pointer and target directory
+/// follow through the shared resolver when no override was configured, and an
+/// optional PATH result is strictly a last resort. Every candidate must be an
+/// executable file.
+fn resolve_harness_binary(
+    name: &str,
+    explicit_override: Option<&OsStr>,
+    cargo_bin_exe: Option<&OsStr>,
+    target_dir: &Path,
+    path_fallback: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(path) = explicit_override.map(PathBuf::from) {
+        return ah_test_paths::is_executable_file(&path).then_some(path);
     }
-    which::which("ah").ok()
+    ah_test_paths::find_executable_with_inputs(name, cargo_bin_exe, target_dir).or_else(|| {
+        path_fallback
+            .filter(|path| ah_test_paths::is_executable_file(path))
+            .map(Path::to_path_buf)
+    })
+}
+
+/// The `ah` binary under test, or `None` when it has not been built.
+///
+/// `AH_CLI_BINARY` is the test runner's explicit runtime override and fails
+/// closed when invalid. Otherwise resolution honors Cargo's binary pointer and
+/// `CARGO_TARGET_DIR`; PATH is a final fallback only after the current build
+/// output has been searched.
+pub fn ah_binary() -> Option<PathBuf> {
+    let explicit_override = std::env::var_os("AH_CLI_BINARY");
+    let cargo_bin_exe = std::env::var_os("CARGO_BIN_EXE_ah");
+    let path_fallback = explicit_override.is_none().then(|| which::which("ah").ok()).flatten();
+    resolve_harness_binary(
+        "ah",
+        explicit_override.as_deref(),
+        cargo_bin_exe.as_deref(),
+        ah_test_paths::target_dir(),
+        path_fallback.as_deref(),
+    )
+}
+
+/// Resolve the compiled `scripted-agent` from explicit inputs.
+///
+/// The harness-specific override is authoritative and fails resolution unless
+/// it names an executable file. With no override, the shared resolver applies
+/// the same validation to Cargo's package-binary pointer and to profile
+/// artifacts under `target_dir`.
+fn resolve_scripted_agent_binary(
+    explicit_override: Option<&OsStr>,
+    cargo_bin_exe: Option<&OsStr>,
+    target_dir: &Path,
+) -> Option<PathBuf> {
+    resolve_harness_binary(
+        "scripted-agent",
+        explicit_override,
+        cargo_bin_exe,
+        target_dir,
+        None,
+    )
 }
 
 /// The agent CLI `agent` names, or `None` when it is not installed.
 pub fn agent_binary(agent: &str) -> Option<PathBuf> {
     which::which(agent).ok()
+}
+
+/// The compiled `scripted-agent`, built alongside this test crate.
+///
+/// `AH_SCRIPTED_AGENT_BIN` is an authoritative operator override and fails
+/// closed when invalid. Otherwise resolution follows Cargo's binary pointer
+/// and `CARGO_TARGET_DIR` contract through `ah-test-paths`, including relative
+/// target directories and the platform executable suffix.
+pub fn scripted_agent_binary() -> Option<PathBuf> {
+    let explicit_override = std::env::var_os("AH_SCRIPTED_AGENT_BIN");
+    let cargo_bin_exe = std::env::var_os("CARGO_BIN_EXE_scripted-agent");
+    resolve_scripted_agent_binary(
+        explicit_override.as_deref(),
+        cargo_bin_exe.as_deref(),
+        ah_test_paths::target_dir(),
+    )
 }
 
 pub fn scenarios_dir() -> PathBuf {
@@ -1174,5 +1239,74 @@ mod tests {
         let reason = Unavailable::AgentBinary("amp".to_string()).reason();
         assert!(reason.contains("amp"), "{reason}");
         assert!(reason.contains("not installed"), "{reason}");
+    }
+
+    /// A relocated Cargo target remains discoverable, while an explicit
+    /// override is authoritative and must name a real executable file.
+    #[test]
+    fn scripted_agent_resolves_relocated_target_and_rejects_invalid_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+
+        // Exercise the test runner's workspace-relative CARGO_TARGET_DIR
+        // contract. The old resolver probed <workspace>/target and could not
+        // find this artifact.
+        let target_dir = ah_test_paths::resolve_target_dir(
+            Some(OsStr::new("build/relocated-target")),
+            &workspace,
+        );
+        let profile_dir = target_dir.join("debug");
+        std::fs::create_dir_all(&profile_dir).unwrap();
+        let relocated = profile_dir.join(ah_test_paths::executable_file_name("scripted-agent"));
+        std::fs::copy(std::env::current_exe().unwrap(), &relocated).unwrap();
+        assert_eq!(
+            resolve_scripted_agent_binary(None, None, &target_dir),
+            Some(relocated.clone())
+        );
+
+        let explicit_dir = tmp.path().join("explicit");
+        std::fs::create_dir(&explicit_dir).unwrap();
+        let explicit = explicit_dir.join(ah_test_paths::executable_file_name("scripted-agent"));
+        std::fs::copy(std::env::current_exe().unwrap(), &explicit).unwrap();
+        assert_eq!(
+            resolve_scripted_agent_binary(Some(explicit.as_os_str()), None, &target_dir),
+            Some(explicit)
+        );
+
+        let invalid_override = tmp.path().join("directory-is-not-an-executable");
+        std::fs::create_dir(&invalid_override).unwrap();
+        assert_eq!(
+            resolve_scripted_agent_binary(Some(invalid_override.as_os_str()), None, &target_dir),
+            None,
+            "an invalid explicit override must not fall through to another artifact"
+        );
+    }
+
+    /// A stale artifact under the workspace default target must not shadow the
+    /// executable from Cargo's configured target directory.
+    #[test]
+    fn relocated_ah_precedes_stale_default_target_candidate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+
+        let file_name = ah_test_paths::executable_file_name("ah");
+        let stale_dir = workspace.join("target").join("debug");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        let stale = stale_dir.join(&file_name);
+        std::fs::copy(std::env::current_exe().unwrap(), &stale).unwrap();
+
+        let target_dir =
+            ah_test_paths::resolve_target_dir(Some(OsStr::new("build/current-target")), &workspace);
+        let current_dir = target_dir.join("debug");
+        std::fs::create_dir_all(&current_dir).unwrap();
+        let current = current_dir.join(file_name);
+        std::fs::copy(std::env::current_exe().unwrap(), &current).unwrap();
+
+        assert_eq!(
+            resolve_harness_binary("ah", None, None, &target_dir, Some(&stale)),
+            Some(current)
+        );
     }
 }

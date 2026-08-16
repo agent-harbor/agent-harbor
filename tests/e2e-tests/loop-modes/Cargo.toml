@@ -12,6 +12,7 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
+ah-test-paths = { workspace = true }
 anyhow = { workspace = true }
 # Skips are RECORDED rather than printed: `just test-results` reports them, so a
 # suite that quietly skips everything cannot masquerade as a passing run.
