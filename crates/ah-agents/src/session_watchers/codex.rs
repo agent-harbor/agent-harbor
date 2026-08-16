@@ -368,14 +368,47 @@ impl CodexSessionWatcher {
             return None;
         }
 
-        if role == "user" {
-            Some(SessionEntryType::UserMessage { content })
-        } else {
-            Some(SessionEntryType::AgentMessage {
+        match role {
+            // Codex 0.144 emits its automatically generated terminal context as
+            // a user-role response item immediately before the real prompt.
+            // It is execution metadata, not semantic user input, and recording
+            // it would add a spurious UserInput to every native AHR turn.
+            "user" if Self::is_terminal_environment_context(&content) => None,
+            "user" => Some(SessionEntryType::UserMessage { content }),
+            "assistant" => Some(SessionEntryType::AgentMessage {
                 content,
                 is_thinking: false,
-            })
+            }),
+            // Current rollouts persist the assembled developer instructions as
+            // another response-item message. They are inputs to the model, not
+            // assistant output, so they must not become recorded Thoughts.
+            "developer" | "system" => None,
+            _ => None,
         }
+    }
+
+    /// Identify the terminal metadata block injected by current Codex builds.
+    ///
+    /// Requiring the complete outer wrapper keeps an ordinary user prompt that
+    /// merely mentions `<environment_context>` visible as semantic input while
+    /// covering platform-specific variations in the fields Codex puts inside.
+    /// This intentionally mirrors Codex 0.144.1's
+    /// `context_fragments::matches_marked_text`: outer whitespace is ignored,
+    /// marker case is ASCII-insensitive, and no particular separator between a
+    /// marker and its body is required.
+    fn is_terminal_environment_context(content: &str) -> bool {
+        const OPEN: &str = "<environment_context>";
+        const CLOSE: &str = "</environment_context>";
+
+        let content = content.trim_start();
+        let starts_with_marker = content
+            .get(..OPEN.len())
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(OPEN));
+        let content = content.trim_end();
+        let ends_with_marker = content
+            .get(content.len().saturating_sub(CLOSE.len())..)
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(CLOSE));
+        starts_with_marker && ends_with_marker
     }
 
     fn response_item_text_from_value(value: &serde_json::Value) -> Option<String> {
@@ -736,11 +769,51 @@ impl SessionFileWatcher for CodexSessionWatcher {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::OpenOptions;
+    use std::io::Write as _;
+
     use super::*;
+    use anyhow::{Context, Result};
     use tempfile::TempDir;
     use tokio::fs;
     use tokio::io::AsyncWriteExt;
     use tokio::time::{Duration, timeout};
+
+    struct PersistentTestLog {
+        path: PathBuf,
+    }
+
+    impl PersistentTestLog {
+        fn new(name: &str) -> Result<Self> {
+            let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target/test-logs/codex-session-watcher");
+            std::fs::create_dir_all(&directory).with_context(|| {
+                format!("create persistent log directory {}", directory.display())
+            })?;
+            let path = directory.join(format!(
+                "{name}-{}-{}.log",
+                std::process::id(),
+                Uuid::new_v4()
+            ));
+            std::fs::write(&path, "Codex watcher regression log\n")
+                .with_context(|| format!("create persistent test log {}", path.display()))?;
+            Ok(Self { path })
+        }
+
+        fn note(&self, message: impl AsRef<str>) -> Result<()> {
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(&self.path)
+                .with_context(|| format!("open persistent test log {}", self.path.display()))?;
+            writeln!(file, "{}", message.as_ref())?;
+            Ok(())
+        }
+
+        fn hint(&self) -> String {
+            let size = std::fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+            format!("log={} ({} bytes)", self.path.display(), size)
+        }
+    }
 
     /// Helper to create a Codex session_meta header.
     fn make_session_meta() -> String {
@@ -1182,6 +1255,155 @@ mod tests {
             }
             _ => panic!("Expected UserMessage, got {:?}", events[0].entry_type),
         }
+    }
+
+    /// Codex 0.144.1 writes two synthesized message records before the real
+    /// user prompt. Only the semantic user/assistant pair belongs in an AHR.
+    #[test]
+    fn test_parse_current_response_item_semantic_sequence() -> Result<()> {
+        let log = PersistentTestLog::new("current-response-item-semantic-sequence")?;
+        let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
+        let records = [
+            serde_json::json!({
+                "timestamp": "2026-08-16T03:39:17.000Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [
+                        { "type": "input_text", "text": "<permissions instructions>synthetic</permissions instructions>" },
+                        { "type": "input_text", "text": "<skills_instructions>synthetic</skills_instructions>" }
+                    ]
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-08-16T03:39:17.001Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{
+                        "type": "input_text",
+                        "text": "<environment_context>\n  <cwd>/isolated/workspace</cwd>\n  <shell>zsh</shell>\n  <current_date>2026-08-16</current_date>\n</environment_context>"
+                    }]
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-08-16T03:39:17.002Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "What is 2+2?" }]
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-08-16T03:39:17.003Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "The answer is 4." }]
+                }
+            }),
+        ];
+
+        let parsed_result = records
+            .iter()
+            .enumerate()
+            .map(|(index, record)| watcher.parse_entry(index as u64, &record.to_string()))
+            .collect::<SessionWatcherResult<Vec<_>>>();
+        log.note(format!(
+            "records={records:#?}\nparsed_result={parsed_result:#?}"
+        ))?;
+        let parsed = parsed_result.with_context(|| {
+            format!("parse current Codex response-item sequence; {}", log.hint())
+        })?;
+
+        anyhow::ensure!(
+            parsed[0].is_empty() && parsed[1].is_empty(),
+            "synthetic Codex instructions/context became AHR evidence; {}",
+            log.hint()
+        );
+        anyhow::ensure!(
+            matches!(
+                parsed[2].as_slice(),
+                [SessionFileEvent {
+                    entry_type: SessionEntryType::UserMessage { content },
+                    ..
+                }] if content == "What is 2+2?"
+            ),
+            "real Codex user message was not preserved; {}",
+            log.hint()
+        );
+        anyhow::ensure!(
+            matches!(
+                parsed[3].as_slice(),
+                [SessionFileEvent {
+                    entry_type: SessionEntryType::AgentMessage { content, is_thinking },
+                    ..
+                }] if content == "The answer is 4." && !is_thinking
+            ),
+            "real Codex assistant message was not preserved; {}",
+            log.hint()
+        );
+
+        let envelope_variants = [
+            "<environment_context></environment_context>",
+            "  <ENVIRONMENT_CONTEXT><cwd>C:\\\\work</cwd></ENVIRONMENT_CONTEXT>\r\n",
+            "\t<environment_context>\r\n<cwd>/tmp</cwd>\r\n</environment_context>  ",
+        ];
+        for (index, content) in envelope_variants.iter().enumerate() {
+            let record = serde_json::json!({
+                "timestamp": "2026-08-16T03:39:17.004Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": content }]
+                }
+            });
+            let events = watcher.parse_entry(10 + index as u64, &record.to_string())?;
+            log.note(format!("envelope_variant={content:?}\nevents={events:#?}"))?;
+            anyhow::ensure!(
+                events.is_empty(),
+                "complete Codex environment envelope variant became AHR evidence; {}",
+                log.hint()
+            );
+        }
+
+        let ordinary_mentions = [
+            "Please explain <environment_context> in this prompt.",
+            "<environment_context>this is deliberately incomplete",
+            "prefix <environment_context>x</environment_context>",
+            "<environment_context>x</environment_context> suffix",
+        ];
+        for (index, content) in ordinary_mentions.iter().enumerate() {
+            let record = serde_json::json!({
+                "timestamp": "2026-08-16T03:39:17.005Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": content }]
+                }
+            });
+            let events = watcher.parse_entry(20 + index as u64, &record.to_string())?;
+            log.note(format!("ordinary_mention={content:?}\nevents={events:#?}"))?;
+            anyhow::ensure!(
+                matches!(
+                    events.as_slice(),
+                    [SessionFileEvent {
+                        entry_type: SessionEntryType::UserMessage { content: parsed },
+                        ..
+                    }] if parsed == content
+                ),
+                "ordinary environment-context mention was suppressed; {}",
+                log.hint()
+            );
+        }
+        log.note("result=ok")?;
+        Ok(())
     }
 
     #[test]

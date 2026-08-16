@@ -29,7 +29,9 @@
 //! - Event conversion from SessionFileEvent to TestEvent
 
 use acp_client_runs_scenario::agent_types::AgentType;
-use acp_client_runs_scenario::native_tui_harness::NativeTuiHarnessBuilder;
+use acp_client_runs_scenario::native_tui_harness::{
+    CODEX_NATIVE_SMOKE_MODEL, NativeTuiHarnessBuilder,
+};
 use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness};
 use ah_core::agent_paths::{goose_isolated_path_root, goose_sessions_db_path_under_path_root};
 use ah_rest_api_contract::SessionEvent;
@@ -37,11 +39,13 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags};
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tempfile::TempDir;
 use tracing::info;
 use uuid::Uuid;
+
+const VERIFIED_CODEX_VERSION: &str = "0.144.1";
 
 struct PersistentTestLog {
     path: PathBuf,
@@ -59,6 +63,315 @@ struct CopilotSessionState {
     event_count: usize,
     session_start: serde_json::Value,
     messages: Vec<(String, String)>,
+}
+
+#[derive(Debug)]
+struct CodexRolloutState {
+    path: PathBuf,
+    session_meta: serde_json::Value,
+    response_messages: Vec<(String, String)>,
+    contents: String,
+}
+
+fn collect_codex_rollout_paths(directory: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
+    if !directory.is_dir() {
+        return Ok(());
+    }
+
+    for entry in std::fs::read_dir(directory)
+        .with_context(|| format!("read Codex session directory {}", directory.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            collect_codex_rollout_paths(&path, paths)?;
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        if file_name.starts_with("rollout-") && file_name.ends_with(".jsonl") {
+            paths.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn read_codex_rollout_states(session_root: &Path) -> Result<Vec<CodexRolloutState>> {
+    let mut paths = Vec::new();
+    collect_codex_rollout_paths(session_root, &mut paths)?;
+    paths.sort();
+
+    paths
+        .into_iter()
+        .map(|path| {
+            let contents = std::fs::read_to_string(&path)
+                .with_context(|| format!("read Codex rollout {}", path.display()))?;
+            anyhow::ensure!(
+                contents.ends_with('\n'),
+                "Codex rollout has an incomplete trailing record: {}",
+                path.display()
+            );
+            let mut session_meta = None;
+            let mut response_messages = Vec::new();
+            for (line_index, line) in contents.lines().enumerate() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let record: serde_json::Value = serde_json::from_str(line).with_context(|| {
+                    format!("parse Codex rollout {}:{}", path.display(), line_index + 1)
+                })?;
+                match record.get("type").and_then(serde_json::Value::as_str) {
+                    Some("session_meta") => {
+                        anyhow::ensure!(
+                            session_meta.is_none(),
+                            "duplicate session_meta in {}",
+                            path.display()
+                        );
+                        session_meta = record.get("payload").cloned();
+                    }
+                    Some("response_item")
+                        if record
+                            .get("payload")
+                            .and_then(|payload| payload.get("type"))
+                            .and_then(serde_json::Value::as_str)
+                            == Some("message") =>
+                    {
+                        let payload = &record["payload"];
+                        let role = payload
+                            .get("role")
+                            .and_then(serde_json::Value::as_str)
+                            .context("Codex response-item message omitted role")?;
+                        let text = payload
+                            .get("content")
+                            .and_then(serde_json::Value::as_array)
+                            .context("Codex response-item message omitted content array")?
+                            .iter()
+                            .filter_map(|item| item.get("text"))
+                            .filter_map(serde_json::Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if !text.is_empty() {
+                            response_messages.push((role.to_string(), text));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            Ok(CodexRolloutState {
+                path: path.clone(),
+                session_meta: session_meta.with_context(|| {
+                    format!("Codex rollout omitted session_meta: {}", path.display())
+                })?,
+                response_messages,
+                contents,
+            })
+        })
+        .collect()
+}
+
+fn is_codex_terminal_environment_context(content: &str) -> bool {
+    const OPEN: &str = "<environment_context>";
+    const CLOSE: &str = "</environment_context>";
+
+    let content = content.trim_start();
+    let starts_with_marker = content
+        .get(..OPEN.len())
+        .is_some_and(|candidate| candidate.eq_ignore_ascii_case(OPEN));
+    let content = content.trim_end();
+    let ends_with_marker = content
+        .get(content.len().saturating_sub(CLOSE.len())..)
+        .is_some_and(|candidate| candidate.eq_ignore_ascii_case(CLOSE));
+    starts_with_marker && ends_with_marker
+}
+
+fn codex_semantic_messages(state: &CodexRolloutState) -> Vec<(&str, &str)> {
+    state
+        .response_messages
+        .iter()
+        .filter_map(|(role, content)| match role.as_str() {
+            "user" if is_codex_terminal_environment_context(content) => None,
+            "user" | "assistant" => Some((role.as_str(), content.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn assert_codex_responses_request(contents: &str, log: &PersistentTestLog) -> Result<()> {
+    assert_codex_version_matches_flake_pin(log)?;
+    let requests = contents
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<serde_json::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|record| record["type"] == "request")
+        .collect::<Vec<_>>();
+    let request_ids = requests
+        .iter()
+        .filter_map(|request| request["request_id"].as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    log.append(format!(
+        "parsed_codex_proxy_requests={requests:#?}\nrequest_ids={request_ids:#?}"
+    ))?;
+
+    // The scenario proxy currently records the same generating request at its
+    // observation and playback boundaries. Both rows must be byte-equivalent
+    // after removing their independent capture timestamps, and must carry one
+    // shared proxy request ID. This proves one logical request without silently
+    // accepting arbitrary duplicate or retry traffic.
+    let canonical_requests = requests
+        .iter()
+        .cloned()
+        .map(|mut request| {
+            request
+                .as_object_mut()
+                .context("Codex proxy request record was not an object")?
+                .remove("timestamp")
+                .context("Codex proxy request record omitted capture timestamp")?;
+            Ok(request)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let duplicates_are_one_logical_request =
+        canonical_requests.windows(2).all(|pair| pair[0] == pair[1]);
+    anyhow::ensure!(
+        requests.len() == 2
+            && request_ids.len() == 1
+            && duplicates_are_one_logical_request
+            && requests.iter().all(|request| {
+                request["request_id"].as_str().is_some()
+                    && request["method"] == "POST"
+                    && request["path"] == "/v1/responses"
+                    && request["client_format"] == "OpenAIResponses"
+                    && request["agent"] == "codex"
+                    && request["version"] == VERIFIED_CODEX_VERSION
+                    && request["wire"] == "chat"
+                    && request["api_key"] == "test-session"
+                    && request["body"]["model"] == CODEX_NATIVE_SMOKE_MODEL
+                    && request["body"]["stream"] == true
+                    && request["body"]["input"].as_array().is_some_and(|items| {
+                        items.iter().any(|item| {
+                            item["role"] == "user"
+                                && item["content"].as_array().is_some_and(|content| {
+                                    content.iter().any(|part| {
+                                        part["type"] == "input_text"
+                                            && part["text"] == "What is 2+2?"
+                                    })
+                                })
+                        })
+                    })
+            }),
+        "packaged Codex did not send exactly one logical current Responses request to the mock \
+         proxy as the expected identical observation/playback trace pair; {}",
+        log.failure_hint()
+    );
+    Ok(())
+}
+
+fn assert_codex_version_matches_flake_pin(log: &PersistentTestLog) -> Result<()> {
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .context("resolve workspace root from native-TUI test package")?
+        .to_path_buf();
+    let versions_path = workspace_root.join("nix/agent-versions.nix");
+    let versions = std::fs::read_to_string(&versions_path)
+        .with_context(|| format!("read Codex flake pin {}", versions_path.display()))?;
+    let pins = versions
+        .lines()
+        .filter_map(|line| {
+            let (name, value) = line.trim().split_once('=')?;
+            (name.trim() == "codex-default")
+                .then(|| value.trim().trim_end_matches(';').trim().trim_matches('"').to_string())
+        })
+        .collect::<Vec<_>>();
+    log.append(format!(
+        "codex_version_pin_path={}\ncodex_version_pins={pins:?}\nverified_version={VERIFIED_CODEX_VERSION}",
+        versions_path.display()
+    ))?;
+    anyhow::ensure!(
+        pins == [VERIFIED_CODEX_VERSION],
+        "live Codex assertion version drifted from the unique flake pin: {pins:?}; {}",
+        log.failure_hint()
+    );
+    Ok(())
+}
+
+fn assert_current_codex_rollout(
+    states: &[CodexRolloutState],
+    workspace: &Path,
+    log: &PersistentTestLog,
+) -> Result<()> {
+    log.append(format!(
+        "rollout_workspace={}\nrollout_states={states:#?}",
+        workspace.display()
+    ))?;
+    anyhow::ensure!(
+        states.len() == 1,
+        "packaged Codex did not create exactly one isolated rollout; {}",
+        log.failure_hint()
+    );
+    let state = &states[0];
+    let session_root = workspace.join(".codex/sessions");
+    anyhow::ensure!(
+        state.path.starts_with(&session_root),
+        "Codex rollout escaped isolated CODEX_HOME: {}; {}",
+        state.path.display(),
+        log.failure_hint()
+    );
+    let relative = state.path.strip_prefix(&session_root).with_context(|| {
+        format!(
+            "strip isolated Codex session root from {}; {}",
+            state.path.display(),
+            log.failure_hint()
+        )
+    })?;
+    let components = relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        components.len() == 4
+            && components[0].len() == 4
+            && components[1].len() == 2
+            && components[2].len() == 2
+            && components[3].starts_with("rollout-")
+            && components[3].ends_with(".jsonl"),
+        "Codex rollout did not use current sessions/YYYY/MM/DD/rollout-*.jsonl layout: {}; {}",
+        state.path.display(),
+        log.failure_hint()
+    );
+    let canonical_workspace = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
+    anyhow::ensure!(
+        state.session_meta["cwd"] == canonical_workspace.to_string_lossy().as_ref()
+            && state.session_meta["originator"] == "codex-tui"
+            && state.session_meta["cli_version"] == VERIFIED_CODEX_VERSION
+            && state.session_meta["model_provider"] == "agent_harbor",
+        "unexpected packaged Codex {VERIFIED_CODEX_VERSION} session metadata; {}",
+        log.failure_hint()
+    );
+    anyhow::ensure!(
+        state.response_messages.iter().any(|(role, _)| role == "developer")
+            && state
+                .response_messages
+                .iter()
+                .any(|(role, content)| role == "user"
+                    && is_codex_terminal_environment_context(content)),
+        "Codex rollout no longer contains the current synthesized context records; {}",
+        log.failure_hint()
+    );
+    let semantic_messages = codex_semantic_messages(state);
+    anyhow::ensure!(
+        semantic_messages == vec![("user", "What is 2+2?"), ("assistant", "The answer is 4."),],
+        "Codex rollout did not contain the exact ordered semantic turn; {}",
+        log.failure_hint()
+    );
+    Ok(())
 }
 
 fn read_goose_database_state(database: &std::path::Path) -> Result<Option<GooseDatabaseState>> {
@@ -431,6 +744,270 @@ async fn test_native_tui_harness_builder_configuration() -> Result<()> {
     assert!(harness.last_stop_reason().is_none());
 
     info!("Test completed successfully");
+    Ok(())
+}
+
+/// Drive the installed Codex 0.144.1 TUI through the aggregate-default direct
+/// PTY path twice. Each attempt must submit with terminal Enter, call the local
+/// Responses proxy, persist the current isolated rollout shape, and project the
+/// exact assistant response through the production Codex session watcher.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_codex_direct_pty_projects_current_rollout_twice() -> Result<()> {
+    let log = PersistentTestLog::new("live-codex-direct-pty-current-rollout-twice")?;
+    let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+    anyhow::ensure!(
+        scenario_path.is_file(),
+        "live Codex scenario is missing; {}",
+        log.failure_hint()
+    );
+
+    for attempt in 1..=2 {
+        let temp = TempDir::new().context("create isolated direct-PTY Codex workspace")?;
+        let session_root = temp.path().join(".codex/sessions");
+        log.append(format!(
+            "attempt={attempt}\nworkspace={}\nscenario={}\nsession_root={}",
+            temp.path().display(),
+            scenario_path.display(),
+            session_root.display()
+        ))?;
+
+        // Keep aggregate defaults so Unix exercises the real PTY writer. The
+        // existing Windows fallback remains recorder-backed by design.
+        let mut harness = NativeTuiHarnessBuilder::new(scenario_path.clone())
+            .agent_type(AgentType::Codex)
+            .working_dir(temp.path().to_path_buf())
+            .timeout(Duration::from_secs(60))
+            .idle_timeout(Duration::from_secs(8))
+            .build()
+            .await
+            .with_context(|| {
+                format!(
+                    "build direct-PTY Codex harness attempt {attempt}; {}",
+                    log.failure_hint()
+                )
+            })?;
+        anyhow::ensure!(
+            harness.is_using_recorder() == cfg!(windows),
+            "aggregate-default Codex routing changed: recorder={}, windows={}; {}",
+            harness.is_using_recorder(),
+            cfg!(windows),
+            log.failure_hint()
+        );
+
+        let drive_result =
+            tokio::time::timeout(Duration::from_secs(90), harness.send_prompt("What is 2+2?"))
+                .await;
+        // Hold every fallible result until cleanup has attempted to stop the
+        // watcher, native Codex child, and mock proxy.
+        let rollout_states_before_cleanup = read_codex_rollout_states(&session_root);
+        let captured_terminal_output = harness.get_captured_output();
+        let proxy_request_log =
+            std::fs::read_to_string(temp.path().join("llm-api-proxy-requests.jsonl"));
+        let rollout_log = match &rollout_states_before_cleanup {
+            Ok(states) => states
+                .iter()
+                .map(|state| format!("rollout={}\n{}", state.path.display(), state.contents))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Err(error) => format!("rollout_read_error={error:#}"),
+        };
+        let evidence_log_result = log.append(format!(
+            "attempt={attempt}\ndrive_result={drive_result:#?}\n\
+             captured_terminal_output={captured_terminal_output:#?}\n\
+             proxy_request_log={proxy_request_log:#?}\n{rollout_log}"
+        ));
+        let cleanup_result = harness.cleanup().await;
+        let cleanup_log_result = log.append(format!(
+            "attempt={attempt}\ncleanup_result={cleanup_result:#?}"
+        ));
+        evidence_log_result?;
+        cleanup_log_result?;
+
+        let events = drive_result
+            .with_context(|| {
+                format!(
+                    "direct-PTY Codex attempt {attempt} exceeded 90s; {}",
+                    log.failure_hint()
+                )
+            })?
+            .with_context(|| {
+                format!(
+                    "direct-PTY Codex attempt {attempt} failed; {}",
+                    log.failure_hint()
+                )
+            })?;
+        cleanup_result.with_context(|| {
+            format!(
+                "clean up direct-PTY Codex attempt {attempt}; {}",
+                log.failure_hint()
+            )
+        })?;
+        let rollout_states_before_cleanup = rollout_states_before_cleanup.with_context(|| {
+            format!(
+                "inspect direct-PTY Codex rollout attempt {attempt}; {}",
+                log.failure_hint()
+            )
+        })?;
+        let proxy_request_log = proxy_request_log.with_context(|| {
+            format!(
+                "read direct-PTY Codex Responses request attempt {attempt}; {}",
+                log.failure_hint()
+            )
+        })?;
+        assert_codex_responses_request(&proxy_request_log, &log)?;
+        assert_current_codex_rollout(&rollout_states_before_cleanup, temp.path(), &log)?;
+        anyhow::ensure!(
+            matches!(
+                events.as_slice(),
+                [TestEvent::Text { content, .. }] if content == "The answer is 4."
+            ),
+            "direct-PTY Codex attempt {attempt} returned incorrect projected events; {}",
+            log.failure_hint()
+        );
+        log.append(format!("attempt={attempt}\nevents={events:#?}\nresult=ok"))?;
+    }
+
+    Ok(())
+}
+
+/// Run the installed Codex TUI behind `ah agent record`. This proves that
+/// production recorder discovery follows the explicit isolated `CODEX_HOME`,
+/// recognizes the current rollout path/format, and records only the exact
+/// semantic UserInput/Thought pair in order.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_codex_current_rollout_is_captured_in_ahr() -> Result<()> {
+    let log = PersistentTestLog::new("live-codex-current-rollout-captured-in-ahr")?;
+    let temp = TempDir::new().context("create isolated recorder-backed Codex workspace")?;
+    let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+    let session_root = temp.path().join(".codex/sessions");
+    let ahr_path = temp.path().join("codex-live.ahr");
+    log.append(format!(
+        "workspace={}\nscenario={}\nsession_root={}\nahr={}",
+        temp.path().display(),
+        scenario_path.display(),
+        session_root.display(),
+        ahr_path.display()
+    ))?;
+    anyhow::ensure!(
+        scenario_path.is_file(),
+        "live Codex scenario is missing; {}",
+        log.failure_hint()
+    );
+
+    let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
+        .agent_type(AgentType::Codex)
+        .working_dir(temp.path().to_path_buf())
+        .timeout(Duration::from_secs(60))
+        .idle_timeout(Duration::from_secs(8))
+        .use_recorder(true)
+        .ahr_output_file(&ahr_path)
+        .build()
+        .await
+        .with_context(|| {
+            format!(
+                "build recorder-backed Codex harness; {}",
+                log.failure_hint()
+            )
+        })?;
+    anyhow::ensure!(
+        harness.is_using_recorder(),
+        "Codex recorder regression did not select recorder mode; {}",
+        log.failure_hint()
+    );
+
+    let drive_result =
+        tokio::time::timeout(Duration::from_secs(90), harness.send_prompt("What is 2+2?")).await;
+    let rollout_states_before_cleanup = read_codex_rollout_states(&session_root);
+    let proxy_request_log =
+        std::fs::read_to_string(temp.path().join("llm-api-proxy-requests.jsonl"));
+    let rollout_log = match &rollout_states_before_cleanup {
+        Ok(states) => states
+            .iter()
+            .map(|state| format!("rollout={}\n{}", state.path.display(), state.contents))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(error) => format!("rollout_read_error={error:#}"),
+    };
+    let evidence_log_result = log.append(format!(
+        "drive_result={drive_result:#?}\nproxy_request_log={proxy_request_log:#?}\n{rollout_log}"
+    ));
+    let cleanup_result = harness.cleanup().await;
+    let cleanup_log_result = log.append(format!("cleanup_result={cleanup_result:#?}"));
+    evidence_log_result?;
+    cleanup_log_result?;
+
+    let events = drive_result
+        .with_context(|| {
+            format!(
+                "recorder-backed Codex drive exceeded 90s; {}",
+                log.failure_hint()
+            )
+        })?
+        .with_context(|| format!("recorder-backed Codex drive failed; {}", log.failure_hint()))?;
+    cleanup_result
+        .with_context(|| format!("clean up recorder-backed Codex; {}", log.failure_hint()))?;
+    let rollout_states_before_cleanup = rollout_states_before_cleanup.with_context(|| {
+        format!(
+            "inspect recorder-backed Codex rollout; {}",
+            log.failure_hint()
+        )
+    })?;
+    let proxy_request_log = proxy_request_log.with_context(|| {
+        format!(
+            "read recorder-backed Codex Responses request; {}",
+            log.failure_hint()
+        )
+    })?;
+    assert_codex_responses_request(&proxy_request_log, &log)?;
+    assert_current_codex_rollout(&rollout_states_before_cleanup, temp.path(), &log)?;
+    anyhow::ensure!(
+        matches!(
+            events.as_slice(),
+            [TestEvent::Text { content, .. }] if content == "The answer is 4."
+        ),
+        "recorder-backed Codex returned incorrect projected events; {}",
+        log.failure_hint()
+    );
+
+    let mut reader = ah_recorder::AhrReader::new(&ahr_path)
+        .with_context(|| format!("open live Codex AHR; {}", log.failure_hint()))?;
+    let ahr_events = reader
+        .read_all_events()
+        .with_context(|| format!("read live Codex AHR; {}", log.failure_hint()))?;
+    let mut recorded_session_events = Vec::new();
+    for event in &ahr_events {
+        if let ah_recorder::AhrEvent::AgentEvent { payload, .. } = event {
+            recorded_session_events.push(
+                serde_json::from_slice::<SessionEvent>(payload).with_context(|| {
+                    format!("parse live Codex AHR agent event; {}", log.failure_hint())
+                })?,
+            );
+        }
+    }
+    let recorded_agent_events = recorded_session_events
+        .iter()
+        .filter(|event| !matches!(event, SessionEvent::Orchestration(_)))
+        .collect::<Vec<_>>();
+    log.append(format!(
+        "events={events:#?}\nahr_events={ahr_events:#?}\n\
+         recorded_session_events={recorded_session_events:#?}\n\
+         recorded_agent_events={recorded_agent_events:#?}"
+    ))?;
+    anyhow::ensure!(
+        recorded_agent_events.len() == 2
+            && matches!(
+                recorded_agent_events[0],
+                SessionEvent::UserInput(input) if input.content == b"What is 2+2?"
+            )
+            && matches!(
+                recorded_agent_events[1],
+                SessionEvent::Thought(entry)
+                    if entry.thought == b"The answer is 4." && entry.reasoning.is_none()
+            ),
+        "Codex AHR native events were not the exact ordered UserInput/Thought pair; {}",
+        log.failure_hint()
+    );
+    log.append("result=ok")?;
     Ok(())
 }
 

@@ -214,6 +214,7 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::Utc;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -244,6 +245,64 @@ const NATIVE_TUI_PROXY_REQUEST_LOG: &str = "llm-api-proxy-requests.jsonl";
 // (which uses it to prove a pin bound to the requested build) can never
 // disagree about what a given launch reports. See the call site in
 // `initialize`.
+
+/// Model served by the deterministic native-TUI smoke scenario.
+///
+/// Exported so the live evidence assertion cannot drift from the launch it is
+/// validating.
+pub const CODEX_NATIVE_SMOKE_MODEL: &str = "gpt-5.2-codex";
+
+/// Maximum terminal history retained solely to recognize Codex's composer.
+///
+/// Callers that explicitly request terminal capture still receive the complete
+/// stream. The ordinary semantic smoke path only needs a recent screen window,
+/// so bounding it prevents a noisy or wedged TUI from growing memory until the
+/// outer interaction timeout expires.
+const CODEX_READINESS_CAPTURE_LIMIT: usize = 256 * 1024;
+
+/// One native Codex launch represented independently of either PTY transport.
+///
+/// The direct path turns this into [`CommandBuilder`]; the recorder path turns
+/// the same environment and argv into one shell-escaped command. This prevents
+/// the two native paths from drifting back toward the ACP-only `codex-acp`
+/// executable or toward different provider/isolation settings.
+#[derive(Debug)]
+struct NativeCodexLaunch {
+    program: String,
+    environment: Vec<(String, String)>,
+    arguments: Vec<String>,
+}
+
+impl NativeCodexLaunch {
+    fn command_builder(&self) -> CommandBuilder {
+        let mut command = CommandBuilder::new(&self.program);
+        for (key, value) in &self.environment {
+            command.env(key, value);
+        }
+        command.args(&self.arguments);
+        command
+    }
+
+    fn shell_command(&self) -> String {
+        let mut words = self
+            .environment
+            .iter()
+            .map(|(key, value)| {
+                format!(
+                    "{key}={}",
+                    shell_escape::escape(value.as_str().into()).into_owned()
+                )
+            })
+            .collect::<Vec<_>>();
+        words.push(shell_escape::escape(self.program.as_str().into()).into_owned());
+        words.extend(
+            self.arguments
+                .iter()
+                .map(|argument| shell_escape::escape(argument.as_str().into()).into_owned()),
+        );
+        words.join(" ")
+    }
+}
 
 /// Seed Claude Code's isolated home with non-interactive onboarding, trust,
 /// theme, API-key approval, and bypass-permissions acceptance state.
@@ -747,6 +806,172 @@ fn collect_session_search_dirs(root: &Path, dirs: &mut Vec<PathBuf>) {
     }
 }
 
+fn collect_codex_session_search_dirs(root: &Path, dirs: &mut Vec<PathBuf>) {
+    // Session roots are test-owned state trees. Never follow directory
+    // symlinks: apart from escaping isolation, a symlink cycle would recurse
+    // forever. `DirEntry::file_type` and `symlink_metadata` both inspect the
+    // directory entry itself instead of its target.
+    let Ok(metadata) = std::fs::symlink_metadata(root) else {
+        return;
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+
+    dirs.push(root.to_path_buf());
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+            collect_codex_session_search_dirs(&path, dirs);
+        }
+    }
+}
+
+/// Append terminal bytes, optionally retaining only the newest bounded window.
+fn append_pty_output(capture: &mut VecDeque<u8>, chunk: &[u8], maximum_retained: Option<usize>) {
+    let Some(maximum_retained) = maximum_retained else {
+        capture.extend(chunk.iter().copied());
+        return;
+    };
+
+    if maximum_retained == 0 {
+        capture.clear();
+    } else if chunk.len() >= maximum_retained {
+        capture.clear();
+        capture.extend(chunk[chunk.len() - maximum_retained..].iter().copied());
+    } else {
+        let overflow = capture.len().saturating_add(chunk.len()).saturating_sub(maximum_retained);
+        capture.drain(..overflow.min(capture.len()));
+        capture.extend(chunk.iter().copied());
+    }
+}
+
+/// Joinable owner for the direct PTY reader.
+///
+/// On Unix the master is put into nonblocking mode before its reader clone is
+/// created, so `stop` is observed even while the child is silent or an escaped
+/// descendant keeps the slave open. On Windows, closing the master and writer
+/// before joining tears down the ConPTY pipe and releases its blocking read.
+struct PtyOutputReader {
+    stop: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl PtyOutputReader {
+    fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
+    fn join(self) -> Result<()> {
+        self.request_stop();
+        self.thread
+            .join()
+            .map_err(|_| anyhow::anyhow!("PTY output reader thread panicked"))
+    }
+}
+
+fn spawn_pty_output_reader(
+    thread_name: String,
+    mut reader: Box<dyn Read + Send>,
+    captured_output_bytes: Arc<Mutex<VecDeque<u8>>>,
+    output_status: Arc<Mutex<Option<std::result::Result<(), String>>>>,
+    maximum_retained: Option<usize>,
+) -> Result<PtyOutputReader> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader_stop = Arc::clone(&stop);
+    let thread = std::thread::Builder::new()
+        .name(thread_name)
+        .spawn(move || {
+            let mut buffer = [0u8; 4096];
+            let outcome = loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => break Ok(()),
+                    Ok(bytes_read) => append_pty_output(
+                        &mut captured_output_bytes.lock().unwrap(),
+                        &buffer[..bytes_read],
+                        maximum_retained,
+                    ),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if reader_stop.load(Ordering::Acquire) {
+                            break Ok(());
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    // Teardown can close the underlying PTY while a platform
+                    // reader is waking. Once cancellation was requested that is
+                    // a normal end-of-stream, not a readiness failure.
+                    Err(_) if reader_stop.load(Ordering::Acquire) => break Ok(()),
+                    Err(error) => break Err(error.to_string()),
+                }
+            };
+            *output_status.lock().unwrap() = Some(outcome);
+        })
+        .context("Failed to spawn PTY output reader thread")?;
+
+    Ok(PtyOutputReader { stop, thread })
+}
+
+/// Make a Unix PTY reader cancellable without relying on every descendant to
+/// close its inherited slave. `dup` clones share file status flags, so PTY
+/// writes must use the `WouldBlock`-aware helper below as well.
+#[cfg(unix)]
+fn configure_cancellable_pty_reader(master: &dyn MasterPty) -> Result<()> {
+    let fd = master.as_raw_fd().context("PTY master did not expose a Unix file descriptor")?;
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 {
+        return Err(std::io::Error::last_os_error()).context("read PTY master status flags");
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return Err(std::io::Error::last_os_error()).context("make PTY master nonblocking");
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn configure_cancellable_pty_reader(_master: &dyn MasterPty) -> Result<()> {
+    // ConPTY closes its pipe when its master is dropped during teardown.
+    Ok(())
+}
+
+fn write_all_pty(writer: &mut dyn Write, mut bytes: &[u8], description: &str) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !bytes.is_empty() {
+        match writer.write(bytes) {
+            Ok(0) => anyhow::bail!("{description}: PTY writer returned write zero"),
+            Ok(written) => bytes = &bytes[written..],
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(error).with_context(|| description.to_string()),
+        }
+    }
+    Ok(())
+}
+
+fn flush_pty(writer: &mut dyn Write, description: &str) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match writer.flush() {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(error).with_context(|| description.to_string()),
+        }
+    }
+}
+
 fn url_encode_absolute_path(path: &Path) -> String {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -824,8 +1049,13 @@ pub struct NativeTuiHarness {
     /// PTY writer for sending input (wrapped in Mutex for Sync bound)
     pty_writer: Mutex<Option<Box<dyn Write + Send>>>,
 
-    /// PTY reader for capturing output (wrapped in Mutex for Sync bound)
-    pty_reader: Mutex<Option<Box<dyn Read + Send>>>,
+    /// Joinable reader owning the PTY reader clone and cancellation signal.
+    pty_output_thread: Mutex<Option<PtyOutputReader>>,
+
+    /// Terminal state published by the PTY reader. `None` means it is still
+    /// running; `Some(Err(_))` lets readiness fail immediately instead of
+    /// waiting for its full deadline after a read failure.
+    pty_output_status: Arc<Mutex<Option<std::result::Result<(), String>>>>,
 
     /// Session file watcher (wrapped in Mutex for Sync bound)
     session_watcher: Mutex<Option<Box<dyn SessionFileWatcher>>>,
@@ -847,6 +1077,10 @@ pub struct NativeTuiHarness {
 
     /// Captured terminal output lines (for output matcher processing)
     captured_output: Mutex<Vec<String>>,
+
+    /// Raw terminal bytes retained so UTF-8 sequences split across reader
+    /// chunks are decoded only after being reassembled.
+    captured_output_bytes: Arc<Mutex<VecDeque<u8>>>,
 
     /// Output matcher for parsing terminal output (optional)
     output_matcher: Option<Box<dyn AgentOutputMatcher>>,
@@ -988,7 +1222,8 @@ impl NativeTuiHarness {
             pty_master: Mutex::new(None),
             pty_child: Mutex::new(None),
             pty_writer: Mutex::new(None),
-            pty_reader: Mutex::new(None),
+            pty_output_thread: Mutex::new(None),
+            pty_output_status: Arc::new(Mutex::new(None)),
             session_watcher: Mutex::new(None),
             event_rx: tokio::sync::Mutex::new(None),
             all_events: Mutex::new(Vec::new()),
@@ -996,6 +1231,7 @@ impl NativeTuiHarness {
             initialized: Arc::new(AtomicBool::new(false)),
             capture_terminal_output,
             captured_output: Mutex::new(Vec::new()),
+            captured_output_bytes: Arc::new(Mutex::new(VecDeque::new())),
             output_matcher,
             agent_spawned_at: Mutex::new(None),
             opencode_config_path: Mutex::new(None),
@@ -1106,6 +1342,8 @@ impl NativeTuiHarness {
             return Vec::new();
         }
 
+        self.drain_pty_output();
+
         let matcher = match &self.output_matcher {
             Some(m) => m,
             None => return Vec::new(),
@@ -1183,6 +1421,7 @@ impl NativeTuiHarness {
     /// This is useful for debugging and detailed analysis of what was
     /// captured from the terminal.
     pub fn get_captured_output(&self) -> Vec<String> {
+        self.drain_pty_output();
         self.captured_output.lock().unwrap().clone()
     }
 
@@ -1216,8 +1455,22 @@ impl NativeTuiHarness {
             );
         }
 
-        // Spawn the agent in native TUI mode
-        self.spawn_agent_pty().await?;
+        // Spawn the agent in native TUI mode. A failure can occur after the
+        // proxy or a recorder/PTY-side resource was created, so initialization
+        // owns a full rollback rather than relying on a caller to clean up an
+        // object that was never reported as initialized.
+        if let Err(spawn_error) = self.spawn_agent_pty().await {
+            let mut failures = vec![format!("spawn agent: {spawn_error:#}")];
+            if let Err(error) = self.kill_agent().await {
+                failures.push(format!("rollback agent: {error:#}"));
+            }
+            if let Err(error) = self.kill_proxy().await {
+                failures.push(format!("rollback proxy: {error:#}"));
+            }
+            self.effective_proxy_port.store(self.requested_proxy_port, Ordering::Release);
+            self.initialized.store(false, Ordering::Relaxed);
+            anyhow::bail!("native-TUI initialization failed: {}", failures.join("; "));
+        }
 
         // Note: Session watcher is started lazily in send_prompt()
 
@@ -1261,11 +1514,11 @@ impl NativeTuiHarness {
             .arg("--agent-type")
             .arg(self.agent_type.proxy_agent_type());
 
-        // A question test that records terminal bytes but never reaches the
-        // proxy failed during agent startup/input, before parser detection was
-        // possible. Keep a unique per-workspace request trace so timeout errors
-        // and persisted artifacts can state which side of that boundary failed.
-        if self.native_tui_question_flow {
+        // Keep a unique per-workspace request trace for native question flows
+        // and Codex. Question diagnostics need to distinguish TUI input failure
+        // from parser failure; the Codex live regressions additionally assert
+        // that the installed client actually used POST /v1/responses.
+        if self.native_tui_question_flow || matches!(self.agent_type, AgentType::Codex) {
             std_cmd
                 .arg("--request-log")
                 .arg(self.proxy_request_log_path())
@@ -1418,34 +1671,84 @@ impl NativeTuiHarness {
         // Set the current directory
         cmd.cwd(&self.working_dir);
 
-        // Spawn the child process
-        let child = pair.slave.spawn_command(cmd).context("Failed to spawn agent in PTY")?;
+        // Direct Codex input is readiness-gated on its rendered composer, so it
+        // needs a reader even when callers did not request general output
+        // matching. The captured bytes remain isolated inside this harness.
+        let needs_codex_readiness_reader = matches!(self.agent_type, AgentType::Codex);
+        let needs_output_reader = self.capture_terminal_output || needs_codex_readiness_reader;
+
+        // Acquire every fallible PTY-side resource before starting the agent.
+        // Once the child exists, no setup error may return without tracking and
+        // terminating it. Unix readers are explicitly nonblocking so teardown
+        // never depends on every descendant closing an inherited slave.
+        if needs_output_reader {
+            configure_cancellable_pty_reader(pair.master.as_ref())?;
+        }
+        let writer = pair.master.take_writer().context("Failed to get PTY writer")?;
+        let reader = needs_output_reader
+            .then(|| pair.master.try_clone_reader().context("Failed to get PTY reader"))
+            .transpose()?;
+
+        // A harness may be initialized again after cleanup. Never let an old
+        // rendered composer or reader failure satisfy/poison the new process.
+        self.captured_output.lock().unwrap().clear();
+        self.captured_output_bytes.lock().unwrap().clear();
+        *self.pty_output_status.lock().unwrap() = None;
+
+        // Start the reader before the agent so no startup paint is lost. The
+        // explicit child-spawn error arm below stops and joins it before any
+        // handle can leave scope; dropping a JoinHandle would detach it.
+        let reader_thread = reader
+            .map(|reader| {
+                spawn_pty_output_reader(
+                    format!("native-tui-{:?}-pty-reader", self.agent_type),
+                    reader,
+                    Arc::clone(&self.captured_output_bytes),
+                    Arc::clone(&self.pty_output_status),
+                    (!self.capture_terminal_output).then_some(CODEX_READINESS_CAPTURE_LIMIT),
+                )
+            })
+            .transpose()?;
+
+        // Spawn the child only after setup above cannot fail.
+        let child = match pair.slave.spawn_command(cmd) {
+            Ok(child) => child,
+            Err(error) => {
+                // Close every PTY endpoint before joining on platforms whose
+                // reader is released by handle closure (notably ConPTY).
+                drop(writer);
+                drop(pair);
+                if let Some(reader_thread) = reader_thread {
+                    reader_thread
+                        .join()
+                        .context("join PTY output reader after agent child failed to spawn")?;
+                }
+                return Err(error).context("Failed to spawn agent in PTY");
+            }
+        };
 
         info!(
             "Agent spawned in PTY (cols={}, rows={})",
             DEFAULT_COLS, DEFAULT_ROWS
         );
 
-        // Take the writer for sending input
-        let writer = pair.master.take_writer().context("Failed to get PTY writer")?;
-
-        // Optionally take the reader for capturing output
-        if self.capture_terminal_output {
-            let reader = pair.master.try_clone_reader().context("Failed to get PTY reader")?;
-            *self.pty_reader.lock().unwrap() = Some(reader);
-        }
-
         *self.pty_master.lock().unwrap() = Some(pair.master);
         *self.pty_child.lock().unwrap() = Some(child);
         *self.pty_writer.lock().unwrap() = Some(writer);
+        *self.pty_output_thread.lock().unwrap() = reader_thread;
 
-        // Give the agent time to start up and render its UI.
-        // TUI applications need time to initialize their terminal state before
-        // they can accept input.
-        tokio::time::sleep(Duration::from_millis(2000)).await;
+        // Codex prompt delivery is gated below on its actual rendered composer,
+        // so it only needs a short scheduling yield here. Other direct TUIs keep
+        // their established startup settle until they gain equivalent gates.
+        let startup_wait = if matches!(self.agent_type, AgentType::Codex) {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(2000)
+        };
+        tokio::time::sleep(startup_wait).await;
 
         // If capturing output, start reading from the PTY
-        if self.capture_terminal_output {
+        if needs_output_reader {
             self.drain_pty_output();
         }
 
@@ -1690,7 +1993,10 @@ impl NativeTuiHarness {
             // screen-gated typed prompt (the real readiness wait is the screen gate in
             // `send_cursor_prompt_screen_gated`).
             AgentType::Cursor => Duration::from_millis(8000),
-            AgentType::Codex | AgentType::ClaudeCode => Duration::from_millis(5000),
+            // Codex uses a live AHR screen gate in `wait_for_codex_composer`;
+            // no guessed startup sleep participates in correctness.
+            AgentType::Codex => Duration::ZERO,
+            AgentType::ClaudeCode => Duration::from_millis(5000),
             _ => Duration::from_millis(2000),
         };
         tokio::time::sleep(startup_wait).await;
@@ -1698,34 +2004,18 @@ impl NativeTuiHarness {
         Ok(())
     }
 
-    /// Drain available output from the PTY and store it.
-    ///
-    /// This method reads any available output from the PTY reader without
-    /// blocking and stores it for later processing by the output matcher.
+    /// Project bytes already captured by the dedicated PTY reader thread into
+    /// lines without ever reading the PTY on this async task.
     fn drain_pty_output(&self) {
-        let mut reader_guard = self.pty_reader.lock().unwrap();
-        if let Some(ref mut reader) = *reader_guard {
-            let mut buffer = [0u8; 4096];
-            loop {
-                // Try to read without blocking
-                match reader.read(&mut buffer) {
-                    Ok(0) => break, // EOF
-                    Ok(n) => {
-                        let text = String::from_utf8_lossy(&buffer[..n]);
-                        let mut output = self.captured_output.lock().unwrap();
-                        for line in text.lines() {
-                            trace!("Captured PTY line: {}", line);
-                            output.push(line.to_string());
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(e) => {
-                        trace!("Error reading PTY: {}", e);
-                        break;
-                    }
-                }
-            }
+        let text = {
+            let mut bytes = self.captured_output_bytes.lock().unwrap();
+            String::from_utf8_lossy(bytes.make_contiguous()).into_owned()
+        };
+        let lines = text.lines().map(str::to_string).collect::<Vec<_>>();
+        for line in &lines {
+            trace!("Captured PTY line: {}", line);
         }
+        *self.captured_output.lock().unwrap() = lines;
     }
 
     /// Build the command for launching the agent in native TUI mode.
@@ -1767,17 +2057,11 @@ impl NativeTuiHarness {
                 // Note: We don't spawn here - the command will be spawned in send_opencode_run_command()
             }
             AgentType::Codex => {
-                // Codex native mode
-                let base_url = format!("http://localhost:{proxy_port}/v1");
-                let codex_home = self.working_dir.join(".codex");
-                fs::create_dir_all(&codex_home).context("Failed to create CODEX_HOME directory")?;
-                cmd.env("OPENAI_BASE_URL", &base_url);
-                cmd.env("OPENAI_API_BASE", &base_url);
-                cmd.env("CODEX_API_BASE", &base_url);
-                cmd.env("OPENAI_API_KEY", "test-session");
-                cmd.env("CODEX_API_KEY", "test-session");
-                cmd.env("CODEX_HOME", &codex_home);
-                cmd.env("HOME", &self.working_dir);
+                // ACP executable resolution is intentionally separate:
+                // `AgentType::Codex::binary_name()` remains `codex-acp`, while
+                // every native terminal path is materialized from this real
+                // `codex` launch representation.
+                cmd = self.native_codex_launch()?.command_builder();
             }
             AgentType::ClaudeCode => {
                 // Claude Code native mode - use native `claude` binary
@@ -2008,7 +2292,7 @@ impl NativeTuiHarness {
     ///
     /// - **OpenCode**: Uses `opencode-local` with config environment variable
     /// - **ClaudeCode**: Uses `claude` with Anthropic API environment variables
-    /// - **Codex**: Uses `codex-acp` with OpenAI API environment variables
+    /// - **Codex**: Uses the real `codex` TUI with an isolated Responses provider
     /// - **Goose**: Uses `goose-local` with OpenAI-style environment variables
     /// - **MockAgent**: Returns an error (native TUI mode not supported)
     ///
@@ -2139,70 +2423,7 @@ impl NativeTuiHarness {
 
                 Ok(cmd)
             }
-            AgentType::Codex => {
-                let base_url = format!("http://localhost:{proxy_port}/v1");
-                if self.native_tui_question_flow {
-                    // Native-TUI question path (Agent-Question-Automation M12): launch
-                    // the REAL native `codex` interactive TUI (NOT `codex-acp`, which
-                    // is a stdio ACP JSON-RPC server with no terminal UI and therefore
-                    // can never render a question). Point it at the mock proxy via a
-                    // custom OpenAI-compatible model provider (the same shape
-                    // ah-agents::codex uses), and disable approvals/sandbox so it runs
-                    // unattended under the recorder. Plan-mode entry is driven
-                    // separately by the CM0 enterPlanMode event
-                    // (resolved_native_mode_entries / inject_mode_entry).
-                    let codex_home = self.working_dir.join(".codex");
-                    let _ = fs::create_dir_all(&codex_home);
-                    // Pre-trust the working directory so codex 0.128 skips its
-                    // interactive "Do you trust the contents of this directory?"
-                    // startup dialog — otherwise codex sits on that prompt under
-                    // the recorder PTY, never sends a request to the mock proxy,
-                    // and no session/rollout file is ever written.
-                    self.write_codex_trust_config(&codex_home)?;
-                    let home = self.working_dir.to_string_lossy().to_string();
-                    let provider = format!(
-                        "model_providers.aharbor={{ name = \"aharbor\", base_url = \"{base_url}\", \
-                         env_key = \"OPENAI_API_KEY\", wire_api = \"responses\" }}"
-                    );
-                    // Apply any resolved LaunchFlag mode-entry (Agent-Capability-Model
-                    // CM0) on the codex command line — for Codex this is
-                    // `-c features.default_mode_request_user_input=true`, which makes
-                    // `request_user_input` available in the default collaboration mode
-                    // (codex-cli 0.128.0). Applied at LAUNCH, not injected into the PTY.
-                    let launch_flags = self.resolved_launch_flag_args();
-                    let launch_flag_suffix = if launch_flags.is_empty() {
-                        String::new()
-                    } else {
-                        format!(
-                            " {}",
-                            launch_flags
-                                .into_iter()
-                                .map(|arg| shell_escape::escape(arg.into()).into_owned())
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                        )
-                    };
-                    Ok(format!(
-                        "OPENAI_API_KEY=test-session CODEX_API_KEY=test-session \
-                         OPENAI_BASE_URL={base} CODEX_HOME={home_esc}/.codex HOME={home_esc} codex \
-                         -c {provider} \
-                         -c model_provider=\"aharbor\" \
-                         -c model=\"gpt-5.2-codex\" \
-                         -c approval_policy=\"never\" \
-                         -c sandbox_mode=\"danger-full-access\"{launch_flag_suffix}",
-                        base = shell_escape::escape(base_url.clone().into()),
-                        home_esc = shell_escape::escape(home.clone().into()),
-                        provider = shell_escape::escape(provider.into()),
-                    ))
-                } else {
-                    // Non-question native path keeps the historical codex-acp wrapper.
-                    Ok(format!(
-                        "OPENAI_BASE_URL={} CODEX_API_KEY=test-session {}",
-                        shell_escape::escape(base_url.into()),
-                        self.agent_type.binary_name()
-                    ))
-                }
-            }
+            AgentType::Codex => Ok(self.native_codex_launch()?.shell_command()),
             AgentType::Goose => {
                 // Goose needs OpenAI-style environment.
                 //
@@ -2712,8 +2933,165 @@ impl NativeTuiHarness {
         self.ahr_output_file.as_deref()
     }
 
+    /// Build the single isolated native Codex launch used by both PTY transports.
+    fn native_codex_launch(&self) -> Result<NativeCodexLaunch> {
+        let program = self
+            .agent_type
+            .native_tui_binary()
+            .context("Codex has no native TUI executable")?
+            .to_string();
+        anyhow::ensure!(
+            program == "codex",
+            "Codex native executable contract changed unexpectedly: {program}"
+        );
+
+        // Reject non-UTF-8 input before even canonicalizing it. Besides keeping
+        // failure side-effect free, this avoids platform `realpath` variants
+        // that report an opaque EILSEQ before we can explain Codex's string-only
+        // environment/config requirement.
+        self.working_dir
+            .to_str()
+            .context("native Codex workspace path is not valid UTF-8")?;
+        let canonical_workspace = dunce::canonicalize(&self.working_dir).with_context(|| {
+            format!(
+                "canonicalize Codex workspace {}",
+                self.working_dir.display()
+            )
+        })?;
+        // Environment variables and Codex `-c` values are UTF-8 strings. Reject
+        // an unrepresentable workspace before creating or rewriting any state
+        // beneath it, so a failed launch is side-effect free.
+        let home = canonical_workspace
+            .to_str()
+            .context("native Codex workspace path is not valid UTF-8")?
+            .to_string();
+        let base_url = format!("http://localhost:{}/v1", self.effective_proxy_port());
+        let canonical_codex_home = Self::ensure_real_codex_directory(
+            &canonical_workspace.join(".codex"),
+            "isolated CODEX_HOME",
+        )?;
+        anyhow::ensure!(
+            canonical_codex_home.starts_with(&canonical_workspace),
+            "isolated CODEX_HOME escaped its workspace: home={} workspace={}",
+            canonical_codex_home.display(),
+            canonical_workspace.display()
+        );
+        let canonical_sessions = Self::ensure_real_codex_directory(
+            &canonical_codex_home.join("sessions"),
+            "isolated Codex sessions directory",
+        )?;
+        anyhow::ensure!(
+            canonical_sessions.starts_with(&canonical_codex_home),
+            "isolated Codex sessions directory escaped CODEX_HOME: sessions={} home={}",
+            canonical_sessions.display(),
+            canonical_codex_home.display()
+        );
+        self.write_codex_trust_config(&canonical_workspace, &canonical_codex_home)?;
+        Self::validate_real_codex_state_tree(&canonical_codex_home)?;
+
+        let codex_home = canonical_codex_home
+            .to_str()
+            .context("native CODEX_HOME path is not valid UTF-8")?
+            .to_string();
+        let environment = vec![
+            ("OPENAI_BASE_URL".to_string(), base_url.clone()),
+            ("OPENAI_API_BASE".to_string(), base_url.clone()),
+            ("CODEX_API_BASE".to_string(), base_url.clone()),
+            ("OPENAI_API_KEY".to_string(), "test-session".to_string()),
+            ("CODEX_API_KEY".to_string(), "test-session".to_string()),
+            ("CODEX_HOME".to_string(), codex_home),
+            ("HOME".to_string(), home.clone()),
+            ("USERPROFILE".to_string(), home),
+        ];
+
+        let mut arguments = Vec::new();
+        for config in ah_agents::codex::interactive_custom_api_config_overrides(&base_url) {
+            arguments.push("-c".to_string());
+            arguments.push(config);
+        }
+        arguments.extend([
+            "--model".to_string(),
+            CODEX_NATIVE_SMOKE_MODEL.to_string(),
+            "--ask-for-approval".to_string(),
+            "never".to_string(),
+            "--sandbox".to_string(),
+            "danger-full-access".to_string(),
+            "--no-alt-screen".to_string(),
+        ]);
+        // Preserve capability-model launch flags used by the native question
+        // flow. Ordinary smoke scenarios resolve to an empty suffix.
+        arguments.extend(self.resolved_launch_flag_args());
+
+        Ok(NativeCodexLaunch {
+            program,
+            environment,
+            arguments,
+        })
+    }
+
+    /// Create or validate one real directory in the isolated Codex state tree.
+    ///
+    /// `symlink_metadata` is deliberate: following a pre-existing symlink here
+    /// could route Codex session/config writes into the developer's real home.
+    fn ensure_real_codex_directory(path: &Path, description: &str) -> Result<PathBuf> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                anyhow::bail!("refusing symlinked {description}: {}", path.display());
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                anyhow::bail!("{description} is not a directory: {}", path.display());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(path)
+                    .with_context(|| format!("create {description} at {}", path.display()))?;
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspect {description} at {}", path.display()));
+            }
+        }
+        dunce::canonicalize(path)
+            .with_context(|| format!("canonicalize {description} at {}", path.display()))
+    }
+
+    /// Reject links and special files anywhere in the pre-existing Codex tree.
+    ///
+    /// Codex itself creates calendar directories and reads other state such as
+    /// auth/history/config files. Validating only the top-level sessions path
+    /// would still let a nested year directory or an auth file redirect those
+    /// reads/writes into the developer's real Codex home.
+    fn validate_real_codex_state_tree(directory: &Path) -> Result<()> {
+        for entry in fs::read_dir(directory)
+            .with_context(|| format!("inspect isolated Codex state at {}", directory.display()))?
+        {
+            let entry = entry.with_context(|| {
+                format!("read isolated Codex state entry in {}", directory.display())
+            })?;
+            let path = entry.path();
+            let file_type = entry.file_type().with_context(|| {
+                format!("inspect isolated Codex state entry {}", path.display())
+            })?;
+            anyhow::ensure!(
+                !file_type.is_symlink(),
+                "refusing symlinked isolated Codex state entry: {}",
+                path.display()
+            );
+            if file_type.is_dir() {
+                Self::validate_real_codex_state_tree(&path)?;
+            } else {
+                anyhow::ensure!(
+                    file_type.is_file(),
+                    "isolated Codex state entry is not a regular file: {}",
+                    path.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Write a codex `config.toml` into `codex_home` that marks the harness
-    /// working directory as a trusted project, so codex 0.128 skips its startup
+    /// working directory as a trusted project, so current Codex skips its startup
     /// trust dialog. The recorder spawns codex with `cwd = working_dir`, so the
     /// project key must match that path (canonicalized to survive symlinked temp
     /// roots). Any `-c` overrides on the command line still merge over this file.
@@ -2734,11 +3112,63 @@ impl NativeTuiHarness {
     ///   cwd codex compares against, so the trust entry would silently not match
     ///   and codex would sit on its trust dialog. `dunce` still resolves symlinks
     ///   (needed on macOS, where the temp root is `/var` -> `/private/var`).
-    fn write_codex_trust_config(&self, codex_home: &Path) -> Result<()> {
-        let contents = codex_trust_config_contents(&self.working_dir)?;
+    fn write_codex_trust_config(&self, workspace: &Path, codex_home: &Path) -> Result<()> {
+        let contents = codex_trust_config_contents(workspace)?;
         let config_path = codex_home.join("config.toml");
-        fs::write(&config_path, contents)
-            .with_context(|| format!("write codex trust config at {}", config_path.display()))?;
+        match fs::symlink_metadata(&config_path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                anyhow::bail!(
+                    "refusing symlinked isolated Codex config: {}",
+                    config_path.display()
+                );
+            }
+            Ok(metadata) if !metadata.is_file() => {
+                anyhow::bail!(
+                    "isolated Codex config is not a regular file: {}",
+                    config_path.display()
+                );
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("inspect isolated Codex config {}", config_path.display())
+                });
+            }
+        }
+
+        // Stage in the already-validated CODEX_HOME and atomically replace the
+        // directory entry. This never follows the destination and also avoids
+        // modifying an external inode if a regular hard link was planted here.
+        let mut staged = tempfile::NamedTempFile::new_in(codex_home)
+            .with_context(|| format!("stage codex trust config in {}", codex_home.display()))?;
+        staged.write_all(contents.as_bytes()).with_context(|| {
+            format!(
+                "write staged codex trust config for {}",
+                config_path.display()
+            )
+        })?;
+        staged.as_file().sync_all().with_context(|| {
+            format!(
+                "sync staged codex trust config for {}",
+                config_path.display()
+            )
+        })?;
+        #[cfg(windows)]
+        if config_path.exists() {
+            // Windows rename does not replace an existing destination. Unlink
+            // the validated directory entry itself; never open/follow it.
+            fs::remove_file(&config_path).with_context(|| {
+                format!(
+                    "replace existing codex trust config {}",
+                    config_path.display()
+                )
+            })?;
+        }
+        staged
+            .persist(&config_path)
+            .map_err(|error| error.error)
+            .with_context(|| format!("install codex trust config at {}", config_path.display()))?;
         Ok(())
     }
 
@@ -2985,6 +3415,11 @@ impl NativeTuiHarness {
                 collect_session_search_dirs(session_dir, &mut dirs);
                 dirs
             }
+            AgentType::Codex => {
+                let mut dirs = Vec::new();
+                collect_codex_session_search_dirs(session_dir, &mut dirs);
+                dirs
+            }
             AgentType::Gemini => {
                 // Gemini nests chat logs under ~/.gemini/tmp/<project-hash>/; search
                 // the tmp root and its child dirs.
@@ -3036,8 +3471,18 @@ impl NativeTuiHarness {
             for entry in entries.flatten() {
                 let path = entry.path();
 
-                // Skip directories
-                if path.is_dir() {
+                if matches!(self.agent_type, AgentType::Codex) {
+                    // Only Codex's newly-recursive isolated state scan changes
+                    // its historic link behavior in this milestone. Following a
+                    // rollout symlink could read developer state outside the
+                    // workspace even though directory traversal is safe.
+                    if !entry.file_type().is_ok_and(|file_type| file_type.is_file()) {
+                        continue;
+                    }
+                } else if path.is_dir() {
+                    // Preserve the established discovery behavior for other
+                    // agents; their state-root policies are outside this Codex
+                    // milestone.
                     continue;
                 }
 
@@ -3217,19 +3662,24 @@ impl NativeTuiHarness {
                 self.working_dir.join(".claude/projects").join(encoded_path)
             }
             AgentType::Codex => {
-                // Codex: $CODEX_HOME/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl.
+                // Codex: $CODEX_HOME/sessions/YYYY/MM/DD/rollout-*.jsonl.
                 // Both the PTY launch (`build_agent_command`) and the recorder
                 // command string set `CODEX_HOME=<working_dir>/.codex` (and
                 // `HOME=<working_dir>`) so each test is isolated, so we must look
                 // under the per-test working dir — NOT the harness process's real
-                // $HOME.
-                let now = chrono::Utc::now();
-                self.working_dir.join(".codex/sessions").join(format!(
-                    "{}/{:02}/{:02}",
-                    now.format("%Y"),
-                    now.format("%m"),
-                    now.format("%d")
-                ))
+                // $HOME. Search recursively instead of predicting the calendar
+                // directory: Codex uses local date components while rollout
+                // metadata timestamps are UTC, so UTC-derived discovery fails
+                // around local midnight.
+                self.working_dir
+                    .canonicalize()
+                    .with_context(|| {
+                        format!(
+                            "canonicalize Codex session workspace {}",
+                            self.working_dir.display()
+                        )
+                    })?
+                    .join(".codex/sessions")
             }
             AgentType::Goose => {
                 // Goose's session directory is PLATFORM-SPECIFIC (XDG on unix,
@@ -3336,29 +3786,48 @@ impl NativeTuiHarness {
 
         let mut writer_guard = self.pty_writer.lock().unwrap();
         if let Some(ref mut writer) = *writer_guard {
-            if matches!(self.agent_type, AgentType::Goose | AgentType::Copilot) {
-                // Goose 1.28's rustyline editor and Copilot 1.0.40's Ink input
-                // handler both distinguish Ctrl+J (LF) from terminal Enter
-                // (CR). `writeln!` therefore leaves text parked in their
-                // multiline composers while session metadata may still appear,
-                // creating a false impression that a turn was submitted.
-                // Write terminal Enter immediately after the prompt: both are
-                // ordinary bytes in the same PTY input stream, so no timing
-                // boundary is needed between them.
+            if matches!(
+                self.agent_type,
+                AgentType::Codex | AgentType::Goose | AgentType::Copilot
+            ) {
+                // Codex 0.144.1, Goose 1.28's rustyline editor, and Copilot
+                // 1.0.40's Ink input handler distinguish Ctrl+J (LF) from
+                // terminal Enter (CR). A live Codex PTY probe established that
+                // LF inserts a composer newline without sending an HTTP request;
+                // CR immediately submits the turn. `writeln!` therefore leaves
+                // text parked in these multiline composers while session
+                // metadata may still appear, creating a false impression that
+                // a turn was submitted.
+                // Flush the text as one input event, let the composer render
+                // it, then deliver Enter as a distinct key event. A live
+                // 0.144.1 run showed that batching text and CR into the same
+                // flush leaves the prompt parked in the multiline composer;
+                // this mirrors the recorder's established split injection.
                 // https://github.com/block/goose/blob/v1.28.0/crates/goose-cli/src/session/input.rs
-                writer.write_all(input.as_bytes()).with_context(|| {
-                    format!("Failed to write {:?} prompt to PTY", self.agent_type)
-                })?;
-                writer.write_all(b"\r").with_context(|| {
-                    format!("Failed to submit {:?} prompt to PTY", self.agent_type)
-                })?;
+                write_all_pty(
+                    writer.as_mut(),
+                    input.as_bytes(),
+                    &format!("Failed to write {:?} prompt to PTY", self.agent_type),
+                )?;
+                flush_pty(
+                    writer.as_mut(),
+                    &format!("Failed to flush {:?} prompt text to PTY", self.agent_type),
+                )?;
+                std::thread::sleep(Duration::from_millis(500));
+                write_all_pty(
+                    writer.as_mut(),
+                    b"\r",
+                    &format!("Failed to submit {:?} prompt to PTY", self.agent_type),
+                )?;
             } else {
                 // Preserve the established input convention for other agents;
                 // their native composers are outside these evidenced
                 // composer-specific fixes.
-                writeln!(writer, "{}", input).context("Failed to write to PTY")?;
+                let mut line = input.as_bytes().to_vec();
+                line.push(b'\n');
+                write_all_pty(writer.as_mut(), &line, "Failed to write to PTY")?;
             }
-            writer.flush().context("Failed to flush PTY")?;
+            flush_pty(writer.as_mut(), "Failed to flush PTY")?;
             debug!("Sent input to PTY: {}", input);
             Ok(())
         } else {
@@ -3836,6 +4305,138 @@ impl NativeTuiHarness {
             .as_deref()
             .map(Self::antigravity_composer_ready_on_screen)
             .unwrap_or(false)
+    }
+
+    fn codex_composer_ready_in_output(output: &str) -> bool {
+        output.contains("OpenAI Codex")
+            && output.contains(CODEX_NATIVE_SMOKE_MODEL)
+            && output.contains('›')
+            && !output.contains("Do you trust the contents")
+            && !output.contains("Shutting down...")
+    }
+
+    fn codex_composer_visible(&self) -> bool {
+        if self.use_recorder {
+            self.recorder_screen_text()
+                .as_deref()
+                .map(Self::codex_composer_ready_in_output)
+                .unwrap_or(false)
+        } else {
+            self.drain_pty_output();
+            let output = self.captured_output.lock().unwrap().join("\n");
+            Self::codex_composer_ready_in_output(&output)
+        }
+    }
+
+    /// Wait until the installed Codex TUI has actually mounted its composer.
+    /// Input sent during model/config/skill initialization is silently dropped,
+    /// so a rendered-screen gate is the reliable submission boundary.
+    async fn wait_for_codex_composer(&self) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            if self.codex_composer_visible() {
+                info!("Codex native-TUI composer is mounted and ready for input");
+                return Ok(());
+            }
+
+            if self.use_recorder {
+                let recorder_failure = {
+                    let mut recorder = self.recorder.lock().unwrap();
+                    match recorder.as_mut() {
+                        Some(recorder) => {
+                            if recorder.is_running() {
+                                None
+                            } else {
+                                Some(format!(
+                                    "Codex recorder exited before its composer became ready; {}",
+                                    recorder.output_log_hint()
+                                ))
+                            }
+                        }
+                        None => Some(
+                            "Codex recorder handle disappeared before composer readiness"
+                                .to_string(),
+                        ),
+                    }
+                };
+                if let Some(failure) = recorder_failure {
+                    let screen = self.recorder_screen_text().unwrap_or_default();
+                    anyhow::bail!(
+                        "{failure}\nAHR: {}\nlatest recorder screen:\n{screen}",
+                        self.ahr_output_file
+                            .as_deref()
+                            .map(Path::display)
+                            .map(|path| path.to_string())
+                            .unwrap_or_else(|| "<not configured>".to_string())
+                    );
+                }
+            } else {
+                let child_status = {
+                    let mut child = self.pty_child.lock().unwrap();
+                    child
+                        .as_mut()
+                        .map(|child| child.try_wait())
+                        .transpose()
+                        .context("poll native Codex child during composer readiness")?
+                        .flatten()
+                };
+                if let Some(status) = child_status {
+                    self.drain_pty_output();
+                    let output = self.captured_output.lock().unwrap().join("\n");
+                    anyhow::bail!(
+                        "native Codex exited before its composer became ready: {status:?}\n\
+                     captured terminal output:\n{output}"
+                    );
+                }
+
+                let reader_status = self.pty_output_status.lock().unwrap().clone();
+                if let Some(reader_status) = reader_status {
+                    self.drain_pty_output();
+                    let output = self.captured_output.lock().unwrap().join("\n");
+                    match reader_status {
+                        Ok(()) => anyhow::bail!(
+                            "native Codex PTY output closed before its composer became ready\n\
+                         captured terminal output:\n{output}"
+                        ),
+                        Err(error) => anyhow::bail!(
+                            "native Codex PTY reader failed before its composer became ready: \
+                         {error}\n\
+                        captured terminal output:\n{output}"
+                        ),
+                    }
+                }
+            }
+
+            if Instant::now() >= deadline {
+                if self.use_recorder {
+                    let screen = self.recorder_screen_text().unwrap_or_default();
+                    let recorder_hint = self
+                        .recorder
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(RecorderHandle::output_log_hint)
+                        .unwrap_or_else(|| "recorder handle unavailable".to_string());
+                    anyhow::bail!(
+                        "native Codex recorder composer did not become ready within 45s; \
+                         {recorder_hint}\nAHR: {}\nlatest recorder screen:\n{screen}",
+                        self.ahr_output_file
+                            .as_deref()
+                            .map(Path::display)
+                            .map(|path| path.to_string())
+                            .unwrap_or_else(|| "<not configured>".to_string())
+                    );
+                } else {
+                    self.drain_pty_output();
+                    let output = self.captured_output.lock().unwrap().join("\n");
+                    anyhow::bail!(
+                        "native Codex composer did not become ready within 45s\n\
+                         captured terminal output:\n{output}"
+                    );
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     /// The real agy process can spend more than ten seconds starting its
@@ -4697,54 +5298,104 @@ impl NativeTuiHarness {
             return self.kill_recorder().await;
         }
 
-        let mut child_guard = self.pty_child.lock().unwrap();
-        if let Some(ref mut child) = *child_guard {
+        // Take every owned handle up front so teardown continues even when one
+        // process operation fails. This prevents a `?` on signal/wait from
+        // stranding the PTY reader or writer.
+        let mut child = self.pty_child.lock().unwrap().take();
+        let master = self.pty_master.lock().unwrap().take();
+        let writer = self.pty_writer.lock().unwrap().take();
+        let reader_thread = self.pty_output_thread.lock().unwrap().take();
+        let mut failures = Vec::new();
+
+        if let Some(child) = child.as_mut() {
             let pid = child.process_id();
             debug!(?pid, "Stopping agent process tree");
 
             #[cfg(unix)]
-            if let Some(pid) = pid {
+            let terminate_result = if let Some(pid) = pid {
                 if let Err(error) = ah_recorder::signal_pty_process(pid, libc::SIGTERM) {
-                    if error.raw_os_error() != Some(libc::ESRCH) {
-                        child.kill().context("Failed to terminate agent")?;
+                    if error.raw_os_error() == Some(libc::ESRCH) {
+                        Ok(())
+                    } else {
+                        child.kill()
                     }
+                } else {
+                    Ok(())
                 }
             } else {
-                child.kill().context("Failed to terminate agent")?;
-            }
+                child.kill()
+            };
             #[cfg(not(unix))]
-            child.kill().context("Failed to terminate agent")?;
+            let terminate_result = child.kill();
+            if let Err(error) = terminate_result {
+                failures.push(format!("terminate agent: {error}"));
+            }
 
             let graceful_deadline = Instant::now() + Duration::from_secs(2);
             let mut exited = false;
             while Instant::now() < graceful_deadline {
-                if child.try_wait().context("poll agent after SIGTERM")?.is_some() {
-                    exited = true;
-                    break;
+                match child.try_wait() {
+                    Ok(Some(_)) => {
+                        exited = true;
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    Err(error) => {
+                        failures.push(format!("poll agent after SIGTERM: {error}"));
+                        break;
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(10));
             }
 
             if !exited {
                 #[cfg(unix)]
-                if let Some(pid) = pid {
+                let force_result = if let Some(pid) = pid {
                     if let Err(error) = ah_recorder::signal_pty_process(pid, libc::SIGKILL) {
-                        if error.raw_os_error() != Some(libc::ESRCH) {
-                            child.kill().context("Failed to force-kill agent")?;
+                        if error.raw_os_error() == Some(libc::ESRCH) {
+                            Ok(())
+                        } else {
+                            child.kill()
                         }
+                    } else {
+                        Ok(())
                     }
                 } else {
-                    child.kill().context("Failed to force-kill agent")?;
-                }
+                    child.kill()
+                };
                 #[cfg(not(unix))]
-                child.kill().context("Failed to force-kill agent")?;
-                child.wait().context("Failed to reap force-killed agent")?;
+                let force_result = child.kill();
+                match force_result {
+                    Ok(()) => {
+                        if let Err(error) = child.wait() {
+                            failures.push(format!("reap force-killed agent: {error}"));
+                        }
+                    }
+                    Err(error) => failures.push(format!("force-kill agent: {error}")),
+                }
             }
         }
-        *child_guard = None;
-        *self.pty_master.lock().unwrap() = None;
-        *self.pty_writer.lock().unwrap() = None;
-        *self.pty_reader.lock().unwrap() = None;
+        if let Some(reader_thread) = reader_thread.as_ref() {
+            reader_thread.request_stop();
+        }
+        drop(child);
+        drop(master);
+        drop(writer);
+
+        if let Some(reader_thread) = reader_thread {
+            // Never drop a live JoinHandle: that detaches the thread. Unix PTY
+            // reads are nonblocking and observe the cancellation flag; ConPTY
+            // readers are released by the handle closure immediately above.
+            if let Err(error) = reader_thread.join() {
+                failures.push(format!("join PTY output reader: {error:#}"));
+            }
+        }
+        // The reader may have published the child's final paint while teardown
+        // was in progress. Drain only after it has stopped, then drop the
+        // thread handle, so diagnostics never lose the last chunks.
+        self.drain_pty_output();
+        if !failures.is_empty() {
+            anyhow::bail!("direct PTY agent cleanup failed: {}", failures.join("; "));
+        }
         Ok(())
     }
 
@@ -4766,12 +5417,17 @@ impl NativeTuiHarness {
     async fn stop_watcher(&self) -> Result<()> {
         // Take the watcher out of the mutex to avoid holding the lock across await
         let watcher = self.session_watcher.lock().unwrap().take();
-        if let Some(mut watcher) = watcher {
+        let stop_result = if let Some(mut watcher) = watcher {
             debug!("Stopping session watcher");
-            watcher.stop().await.context("stop native-TUI session watcher")?;
-        }
+            watcher.stop().await.context("stop native-TUI session watcher")
+        } else {
+            Ok(())
+        };
+        // The receiver is owned independently of the watcher. Clear it even if
+        // the watcher's own shutdown reports an error so cleanup has no hidden
+        // live channel/state after returning a failure.
         *self.event_rx.lock().await = None;
-        Ok(())
+        stop_result
     }
 
     /// Kill the proxy.
@@ -4836,6 +5492,9 @@ impl TestHarness for NativeTuiHarness {
             // so TYPE the prompt into it, GATED on the composer actually rendering on
             // the recorder screen (like the amp arm), instead of a blind inject.
             self.send_cursor_prompt_screen_gated(prompt).await?;
+        } else if matches!(self.agent_type, AgentType::Codex) {
+            self.wait_for_codex_composer().await?;
+            self.send_pty_input(prompt)?;
         } else if matches!(self.agent_type, AgentType::AntiGravity) {
             self.wait_for_antigravity_composer().await?;
             self.send_pty_input(prompt)?;
@@ -5303,6 +5962,9 @@ impl NativeTuiHarnessBuilder {
     /// - Snapshot records with vt100 state
     /// - Timing information
     ///
+    /// Relative paths are resolved against the harness working directory, the
+    /// same base used by the recorder child.
+    ///
     /// Use this for:
     /// - Debugging test failures with replay
     /// - Snapshot boundary verification
@@ -5369,6 +6031,39 @@ impl NativeTuiHarnessBuilder {
             || self.use_recorder
             || self.agent_type.native_tui_requires_recorder();
 
+        // Codex prompt injection is gated on the recorder's live vt100 screen.
+        // Always retain an AHR for that gate, including implicit Windows
+        // recorder fallback paths whose callers did not request a recording.
+        // The generated path is unique and remains inside the isolated test
+        // workspace. Normalize every relative recorder path against the same
+        // canonical cwd that RecorderHandle applies to its child; otherwise the
+        // recorder and readiness reader resolve two different files.
+        let ahr_output_file = match self.ahr_output_file {
+            Some(path) if use_recorder && path.is_relative() => {
+                let canonical_working_dir = working_dir.canonicalize().with_context(|| {
+                    format!(
+                        "canonicalize recorder working directory {} for relative AHR output",
+                        working_dir.display()
+                    )
+                })?;
+                Some(canonical_working_dir.join(path))
+            }
+            Some(path) => Some(path),
+            None if use_recorder && matches!(self.agent_type, AgentType::Codex) => {
+                let canonical_working_dir = working_dir.canonicalize().with_context(|| {
+                    format!(
+                        "canonicalize Codex recorder working directory {}",
+                        working_dir.display()
+                    )
+                })?;
+                Some(canonical_working_dir.join(format!(
+                    ".native-tui-codex-readiness-{}.ahr",
+                    uuid::Uuid::new_v4()
+                )))
+            }
+            None => None,
+        };
+
         // Perform session seeding for agents that support it
         // If the scenario has historical events (before sessionStart), seed them.
         //
@@ -5401,7 +6096,7 @@ impl NativeTuiHarnessBuilder {
             self.capture_terminal_output,
             seeded_session_id,
             use_recorder,
-            self.ahr_output_file,
+            ahr_output_file,
             self.task_manager_socket,
             self.external_proxy,
         );
@@ -5418,6 +6113,7 @@ impl NativeTuiHarnessBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
     use tempfile::TempDir;
 
     struct NativeTuiTestLog {
@@ -5455,6 +6151,116 @@ mod tests {
         fn failure_hint(&self) -> String {
             let size = fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
             format!("log={} ({} bytes)", self.path.display(), size)
+        }
+    }
+
+    struct WouldBlockReader {
+        dropped: Arc<AtomicBool>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl Read for WouldBlockReader {
+        fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+        }
+    }
+
+    impl Drop for WouldBlockReader {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FailingCleanupChild;
+
+    impl portable_pty::ChildKiller for FailingCleanupChild {
+        fn kill(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::other("injected child kill failure"))
+        }
+
+        fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+            Box::new(Self)
+        }
+    }
+
+    impl portable_pty::Child for FailingCleanupChild {
+        fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+            Err(std::io::Error::other("injected child wait failure"))
+        }
+
+        fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+            Err(std::io::Error::other("injected child wait failure"))
+        }
+
+        fn process_id(&self) -> Option<u32> {
+            None
+        }
+
+        #[cfg(windows)]
+        fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
+            None
+        }
+    }
+
+    struct FailingStopWatcher {
+        path: PathBuf,
+        stop_called: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl SessionFileWatcher for FailingStopWatcher {
+        fn agent_type(&self) -> ah_core::observed_events::AgentType {
+            ah_core::observed_events::AgentType::Codex
+        }
+
+        fn session_path(&self) -> &Path {
+            &self.path
+        }
+
+        async fn start(
+            &mut self,
+            _start_from_end: bool,
+        ) -> ah_agents::session_watchers::SessionWatcherResult<mpsc::Receiver<SessionFileEvent>>
+        {
+            Err(ah_agents::session_watchers::SessionWatcherError::Io(
+                std::io::Error::other("injected watcher start failure"),
+            ))
+        }
+
+        async fn stop(&mut self) -> ah_agents::session_watchers::SessionWatcherResult<()> {
+            self.stop_called.store(true, Ordering::Release);
+            Err(ah_agents::session_watchers::SessionWatcherError::Io(
+                std::io::Error::other("injected watcher stop failure"),
+            ))
+        }
+
+        fn is_running(&self) -> bool {
+            true
+        }
+
+        fn current_offset(&self) -> u64 {
+            0
+        }
+    }
+
+    /// Persist both success and the full error before a regression propagates
+    /// it to nextest, whose console should only need the log path/size hint.
+    fn logged_test_result<T>(
+        log: &NativeTuiTestLog,
+        operation: &str,
+        result: Result<T>,
+    ) -> Result<T> {
+        match result {
+            Ok(value) => {
+                log.append(format!("{operation}=ok"))?;
+                Ok(value)
+            }
+            Err(error) => {
+                log.append(format!("{operation}=error\n{error:#}"))?;
+                Err(error).with_context(|| format!("{operation} failed; {}", log.failure_hint()))
+            }
         }
     }
 
@@ -5528,6 +6334,887 @@ mod tests {
         Ok(())
     }
 
+    fn utf8_command_argv(command: &CommandBuilder) -> Result<Vec<String>> {
+        command
+            .get_argv()
+            .iter()
+            .map(|argument| {
+                argument
+                    .to_str()
+                    .map(str::to_owned)
+                    .context("native command argument was not UTF-8")
+            })
+            .collect()
+    }
+
+    fn assert_codex_native_argv(
+        argv: &[String],
+        base_url: &str,
+        log: &NativeTuiTestLog,
+    ) -> Result<()> {
+        log.append(format!("base_url={base_url}\nargv={argv:?}"))?;
+        anyhow::ensure!(
+            argv.first().map(String::as_str) == Some("codex")
+                && !argv.iter().any(|argument| argument.contains("codex-acp")),
+            "native Codex argv launched an ACP wrapper; {}",
+            log.failure_hint()
+        );
+        for config in ah_agents::codex::interactive_custom_api_config_overrides(base_url) {
+            anyhow::ensure!(
+                argv.windows(2).any(|pair| pair[0] == "-c" && pair[1] == config),
+                "native Codex argv omitted Responses-provider config {config:?}; {}",
+                log.failure_hint()
+            );
+        }
+        let config_values = argv
+            .windows(2)
+            .filter(|pair| pair[0] == "-c")
+            .map(|pair| pair[1].as_str())
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            config_values
+                .iter()
+                .any(|config| *config == format!("openai_base_url=\"{base_url}\""))
+                && config_values.iter().any(|config| {
+                    config.starts_with("model_providers.agent_harbor=")
+                        && config.contains(&format!("base_url = \"{base_url}\""))
+                        && config.contains("env_key = \"OPENAI_API_KEY\"")
+                        && config.contains("wire_api = \"responses\"")
+                })
+                && config_values.contains(&"model_provider=\"agent_harbor\""),
+            "native Codex argv did not independently satisfy the current Responses-provider \
+             contract; {}",
+            log.failure_hint()
+        );
+        for (flag, value) in [
+            ("--model", CODEX_NATIVE_SMOKE_MODEL),
+            ("--ask-for-approval", "never"),
+            ("--sandbox", "danger-full-access"),
+        ] {
+            anyhow::ensure!(
+                argv.windows(2).any(|pair| pair[0] == flag && pair[1] == value),
+                "native Codex argv omitted {flag} {value}; {}",
+                log.failure_hint()
+            );
+        }
+        anyhow::ensure!(
+            argv.iter().any(|argument| argument == "--no-alt-screen"),
+            "native Codex argv omitted inline TUI mode; {}",
+            log.failure_hint()
+        );
+        Ok(())
+    }
+
+    fn assert_codex_trust_config(workspace: &Path, log: &NativeTuiTestLog) -> Result<()> {
+        let config_path = workspace.join(".codex/config.toml");
+        let contents = fs::read_to_string(&config_path)
+            .with_context(|| format!("read Codex trust config; {}", log.failure_hint()))?;
+        log.append(format!(
+            "trust_config_path={}\ntrust_config={contents:?}",
+            config_path.display()
+        ))?;
+        let config: toml::Value = toml::from_str(&contents)
+            .with_context(|| format!("parse Codex trust config; {}", log.failure_hint()))?;
+        let canonical_workspace =
+            workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
+        let project_key = canonical_workspace.to_string_lossy();
+        let projects = config
+            .get("projects")
+            .and_then(toml::Value::as_table)
+            .context("Codex trust config omitted projects table")?;
+        anyhow::ensure!(
+            projects.len() == 1
+                && projects
+                    .get(project_key.as_ref())
+                    .and_then(|project| project.get("trust_level"))
+                    .and_then(toml::Value::as_str)
+                    == Some("trusted"),
+            "Codex trust config did not trust exactly the canonical workspace; {}",
+            log.failure_hint()
+        );
+        Ok(())
+    }
+
+    /// The direct PTY path must launch the packaged native executable with the
+    /// same isolated Responses-provider contract as production Codex. The
+    /// metacharacter-bearing workspace also proves trust TOML is serialized,
+    /// rather than interpolated as executable/config syntax.
+    #[tokio::test]
+    async fn codex_direct_pty_uses_isolated_native_responses_launch() -> Result<()> {
+        let log = NativeTuiTestLog::new("codex_direct_pty_uses_isolated_native_responses_launch")?;
+        let temp_dir = TempDir::new().context("create Codex direct launch root")?;
+        let workspace = temp_dir
+            .path()
+            .join("workspace with spaces;$(not-a-command)'quoted\"back\\slash");
+        fs::create_dir_all(&workspace).context("create metacharacter Codex workspace")?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let harness = logged_test_result(
+            &log,
+            "build_direct_codex_harness",
+            NativeTuiHarnessBuilder::new(scenario_path)
+                .agent_type(AgentType::Codex)
+                .working_dir(workspace.clone())
+                .proxy_port(12_347)
+                .build()
+                .await,
+        )?;
+
+        let command = logged_test_result(
+            &log,
+            "build_direct_codex_command",
+            harness.build_agent_command(),
+        )?;
+        let argv = utf8_command_argv(&command)?;
+        let base_url = "http://localhost:12347/v1";
+        log.append(format!(
+            "workspace={}\nargv={argv:?}\nHOME={:?}\nUSERPROFILE={:?}\nCODEX_HOME={:?}",
+            workspace.display(),
+            command.get_env("HOME"),
+            command.get_env("USERPROFILE"),
+            command.get_env("CODEX_HOME")
+        ))?;
+        assert_codex_native_argv(&argv, base_url, &log)?;
+
+        let expected_home = workspace.as_os_str();
+        let expected_codex_home = workspace.join(".codex");
+        for key in ["HOME", "USERPROFILE"] {
+            anyhow::ensure!(
+                command.get_env(key) == Some(expected_home),
+                "direct Codex {key} escaped isolation: {:?}; {}",
+                command.get_env(key),
+                log.failure_hint()
+            );
+        }
+        anyhow::ensure!(
+            command.get_env("CODEX_HOME") == Some(expected_codex_home.as_os_str())
+                && command.get_env("CODEX_CONFIG_DIR").is_none(),
+            "direct Codex did not use CODEX_HOME-only isolation; CODEX_HOME={:?} CODEX_CONFIG_DIR={:?}; {}",
+            command.get_env("CODEX_HOME"),
+            command.get_env("CODEX_CONFIG_DIR"),
+            log.failure_hint()
+        );
+        for key in ["OPENAI_BASE_URL", "OPENAI_API_BASE", "CODEX_API_BASE"] {
+            anyhow::ensure!(
+                command.get_env(key) == Some(std::ffi::OsStr::new(base_url)),
+                "direct Codex {key} omitted mock proxy: {:?}; {}",
+                command.get_env(key),
+                log.failure_hint()
+            );
+        }
+        for key in ["OPENAI_API_KEY", "CODEX_API_KEY"] {
+            anyhow::ensure!(
+                command.get_env(key) == Some(std::ffi::OsStr::new("test-session")),
+                "direct Codex {key} omitted its mock credential: {:?}; {}",
+                command.get_env(key),
+                log.failure_hint()
+            );
+        }
+        assert_codex_trust_config(&workspace, &log)?;
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Relative builder paths must be resolved before they are exported. If a
+    /// relative `CODEX_HOME` is passed to a child whose cwd is that workspace,
+    /// Codex resolves it twice and silently writes to `<workspace>/<workspace>`.
+    #[tokio::test]
+    async fn codex_native_launch_canonicalizes_relative_isolated_roots() -> Result<()> {
+        let log =
+            NativeTuiTestLog::new("codex_native_launch_canonicalizes_relative_isolated_roots")?;
+        let current_dir = std::env::current_dir()?.canonicalize()?;
+        let temp_dir = tempfile::Builder::new()
+            .prefix("native-codex-relative-")
+            .tempdir_in(&current_dir)?;
+        let canonical_workspace = temp_dir.path().join("relative workspace");
+        fs::create_dir(&canonical_workspace)?;
+        let relative_workspace = canonical_workspace
+            .strip_prefix(&current_dir)
+            .context("temporary Codex workspace was not below current directory")?
+            .to_path_buf();
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let harness = logged_test_result(
+            &log,
+            "build_relative_codex_harness",
+            NativeTuiHarnessBuilder::new(scenario_path)
+                .agent_type(AgentType::Codex)
+                .working_dir(relative_workspace.clone())
+                .proxy_port(12_350)
+                .build()
+                .await,
+        )?;
+        let command = logged_test_result(
+            &log,
+            "build_relative_codex_command",
+            harness.build_agent_command(),
+        )?;
+        let discovered_root = logged_test_result(
+            &log,
+            "discover_relative_codex_session_root",
+            harness.get_session_directory(),
+        )?;
+        let canonical_workspace = canonical_workspace.canonicalize()?;
+        let canonical_codex_home = canonical_workspace.join(".codex");
+        log.append(format!(
+            "relative_workspace={}\ncanonical_workspace={}\nHOME={:?}\nCODEX_HOME={:?}\ndiscovered_root={}",
+            relative_workspace.display(),
+            canonical_workspace.display(),
+            command.get_env("HOME"),
+            command.get_env("CODEX_HOME"),
+            discovered_root.display()
+        ))?;
+
+        for key in ["HOME", "USERPROFILE"] {
+            anyhow::ensure!(
+                command.get_env(key) == Some(canonical_workspace.as_os_str()),
+                "relative Codex launch did not export canonical {key}; {}",
+                log.failure_hint()
+            );
+        }
+        anyhow::ensure!(
+            command.get_env("CODEX_HOME") == Some(canonical_codex_home.as_os_str())
+                && command.get_env("CODEX_CONFIG_DIR").is_none(),
+            "relative Codex launch did not export canonical CODEX_HOME-only state; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            discovered_root == canonical_codex_home.join("sessions"),
+            "relative Codex watcher root drifted from canonical CODEX_HOME; {}",
+            log.failure_hint()
+        );
+        assert_codex_trust_config(&canonical_workspace, &log)?;
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Recorder output paths use the recorder child's cwd as their relative
+    /// base. Store an absolute path so the live readiness reader opens the same
+    /// file for both explicit and auto-generated AHRs.
+    #[tokio::test]
+    async fn codex_recorder_canonicalizes_relative_ahr_paths() -> Result<()> {
+        let log = NativeTuiTestLog::new("codex_recorder_canonicalizes_relative_ahr_paths")?;
+        let current_dir = std::env::current_dir()?.canonicalize()?;
+        let temp_dir = tempfile::Builder::new()
+            .prefix("native-codex-relative-recorder-")
+            .tempdir_in(&current_dir)?;
+        let canonical_workspace = temp_dir.path().join("relative recorder workspace");
+        fs::create_dir(&canonical_workspace)?;
+        let relative_workspace = canonical_workspace
+            .strip_prefix(&current_dir)
+            .context("temporary Codex recorder workspace was not relative to current directory")?
+            .to_path_buf();
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let explicit = logged_test_result(
+            &log,
+            "build_explicit_relative_ahr_harness",
+            NativeTuiHarnessBuilder::new(scenario_path.clone())
+                .agent_type(AgentType::Codex)
+                .working_dir(relative_workspace.clone())
+                .use_recorder(true)
+                .ahr_output_file("explicit-relative.ahr")
+                .build()
+                .await,
+        )?;
+        let generated = logged_test_result(
+            &log,
+            "build_generated_relative_ahr_harness",
+            NativeTuiHarnessBuilder::new(scenario_path)
+                .agent_type(AgentType::Codex)
+                .working_dir(relative_workspace.clone())
+                .use_recorder(true)
+                .build()
+                .await,
+        )?;
+        log.append(format!(
+            "explicit_ahr_option={:?}\ngenerated_ahr_option={:?}",
+            explicit.ahr_output_file(),
+            generated.ahr_output_file()
+        ))?;
+        let explicit_ahr = explicit.ahr_output_file().with_context(|| {
+            format!(
+                "explicit relative recorder AHR was lost; {}",
+                log.failure_hint()
+            )
+        })?;
+        let generated_ahr = generated.ahr_output_file().with_context(|| {
+            format!(
+                "auto-generated relative-workspace recorder AHR was lost; {}",
+                log.failure_hint()
+            )
+        })?;
+        let canonical_workspace = canonical_workspace.canonicalize()?;
+        log.append(format!(
+            "relative_workspace={}\ncanonical_workspace={}\nexplicit_ahr={}\ngenerated_ahr={}",
+            relative_workspace.display(),
+            canonical_workspace.display(),
+            explicit_ahr.display(),
+            generated_ahr.display()
+        ))?;
+        anyhow::ensure!(
+            explicit_ahr == canonical_workspace.join("explicit-relative.ahr")
+                && generated_ahr.is_absolute()
+                && generated_ahr.starts_with(&canonical_workspace)
+                && generated_ahr.extension() == Some(std::ffi::OsStr::new("ahr")),
+            "recorder AHR paths did not resolve against the canonical workspace; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// String-valued Codex environment/config surfaces cannot represent a
+    /// non-UTF-8 workspace. Reject it before creating `.codex` rather than
+    /// partially mutating a launch that cannot succeed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_native_launch_rejects_non_utf8_workspace_without_state_writes() -> Result<()> {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let log = NativeTuiTestLog::new(
+            "codex_native_launch_rejects_non_utf8_workspace_without_state_writes",
+        )?;
+        let temp_dir = TempDir::new()?;
+        let workspace = temp_dir.path().join(OsString::from_vec(b"codex-workspace-\xff".to_vec()));
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Codex)
+            .working_dir(workspace.clone())
+            .proxy_port(12_354)
+            .build()
+            .await?;
+        let command_result = harness.build_agent_command();
+        let state_created = workspace.join(".codex").exists();
+        log.append(format!(
+            "workspace={workspace:?}\ncommand_result={command_result:#?}\nstate_created={state_created}"
+        ))?;
+        anyhow::ensure!(
+            command_result
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("not valid UTF-8"))
+                && !state_created,
+            "non-UTF-8 Codex workspace was mutated or not rejected early; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Native command construction must not follow nested state symlinks into
+    /// the developer's real Codex home.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_native_launch_rejects_nested_state_symlinks() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let log = NativeTuiTestLog::new("codex_native_launch_rejects_nested_state_symlinks")?;
+        let temp_dir = TempDir::new()?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+
+        let config_workspace = temp_dir.path().join("config-workspace");
+        let config_home = config_workspace.join(".codex");
+        fs::create_dir_all(&config_home)?;
+        let external_config = temp_dir.path().join("developer-config.toml");
+        fs::write(&external_config, "developer-state-must-survive\n")?;
+        symlink(&external_config, config_home.join("config.toml"))?;
+        let config_harness = NativeTuiHarnessBuilder::new(scenario_path.clone())
+            .agent_type(AgentType::Codex)
+            .working_dir(config_workspace)
+            .proxy_port(12_351)
+            .build()
+            .await?;
+        let config_result = config_harness.build_agent_command();
+        log.append(format!("config_command_result={config_result:#?}"))?;
+        let config_error = config_result.err().with_context(|| {
+            format!(
+                "symlinked Codex config unexpectedly produced a native command; {}",
+                log.failure_hint()
+            )
+        })?;
+        let external_config_after = fs::read_to_string(&external_config)?;
+
+        let sessions_workspace = temp_dir.path().join("sessions-workspace");
+        let sessions_home = sessions_workspace.join(".codex");
+        fs::create_dir_all(&sessions_home)?;
+        let external_sessions = temp_dir.path().join("developer-sessions");
+        fs::create_dir(&external_sessions)?;
+        let external_rollout = external_sessions.join("rollout-must-not-be-read.jsonl");
+        fs::write(&external_rollout, "developer-session-must-survive\n")?;
+        symlink(&external_sessions, sessions_home.join("sessions"))?;
+        let sessions_harness = NativeTuiHarnessBuilder::new(scenario_path.clone())
+            .agent_type(AgentType::Codex)
+            .working_dir(sessions_workspace)
+            .proxy_port(12_352)
+            .build()
+            .await?;
+        let sessions_result = sessions_harness.build_agent_command();
+        log.append(format!("sessions_command_result={sessions_result:#?}"))?;
+        let sessions_error = sessions_result.err().with_context(|| {
+            format!(
+                "symlinked Codex sessions unexpectedly produced a native command; {}",
+                log.failure_hint()
+            )
+        })?;
+        let external_rollout_after = fs::read_to_string(&external_rollout)?;
+
+        let calendar_workspace = temp_dir.path().join("calendar-workspace");
+        let calendar_sessions = calendar_workspace.join(".codex/sessions");
+        fs::create_dir_all(&calendar_sessions)?;
+        let external_calendar = temp_dir.path().join("developer-calendar");
+        fs::create_dir(&external_calendar)?;
+        let external_calendar_marker = external_calendar.join("must-not-be-touched");
+        fs::write(
+            &external_calendar_marker,
+            "developer-calendar-must-survive\n",
+        )?;
+        symlink(&external_calendar, calendar_sessions.join("2026"))?;
+        let calendar_harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Codex)
+            .working_dir(calendar_workspace)
+            .proxy_port(12_353)
+            .build()
+            .await?;
+        let calendar_result = calendar_harness.build_agent_command();
+        log.append(format!("calendar_command_result={calendar_result:#?}"))?;
+        let calendar_error = calendar_result.err().with_context(|| {
+            format!(
+                "nested symlinked Codex calendar unexpectedly produced a native command; {}",
+                log.failure_hint()
+            )
+        })?;
+        let external_calendar_after = fs::read_to_string(&external_calendar_marker)?;
+        log.append(format!(
+            "config_error={config_error:#}\nsessions_error={sessions_error:#}\n\
+             calendar_error={calendar_error:#}\n\
+             external_config_after={external_config_after:?}\n\
+             external_rollout_after={external_rollout_after:?}\n\
+             external_calendar_after={external_calendar_after:?}"
+        ))?;
+
+        anyhow::ensure!(
+            config_error.to_string().contains("symlinked isolated Codex config")
+                && external_config_after == "developer-state-must-survive\n",
+            "symlinked config was not rejected without mutation; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            calendar_error.to_string().contains("symlinked isolated Codex state entry")
+                && external_calendar_after == "developer-calendar-must-survive\n",
+            "nested symlinked Codex calendar was not rejected without mutation; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            sessions_error
+                .to_string()
+                .contains("symlinked isolated Codex sessions directory")
+                && external_rollout_after == "developer-session-must-survive\n",
+            "symlinked sessions directory was not rejected without mutation; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Regular hard links are not detectable as links via `symlink_metadata`.
+    /// Replacing the config directory entry atomically must leave the external
+    /// inode untouched while giving Codex its own trust file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_trust_config_replaces_hard_link_without_mutating_external_inode() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let log = NativeTuiTestLog::new(
+            "codex_trust_config_replaces_hard_link_without_mutating_external_inode",
+        )?;
+        let temp_dir = TempDir::new()?;
+        let workspace = temp_dir.path().join("hard-link-workspace");
+        let codex_home = workspace.join(".codex");
+        fs::create_dir_all(&codex_home)?;
+        let external = temp_dir.path().join("developer-config.toml");
+        fs::write(&external, "developer-state-must-survive\n")?;
+        let config_path = codex_home.join("config.toml");
+        fs::hard_link(&external, &config_path)?;
+        let shared_inode = fs::metadata(&external)?.ino();
+
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Codex)
+            .working_dir(workspace.clone())
+            .proxy_port(12_355)
+            .build()
+            .await?;
+        let command_result = harness.build_agent_command();
+        let external_after = fs::read_to_string(&external)?;
+        let config_inode_after = fs::metadata(&config_path)?.ino();
+        log.append(format!(
+            "command_result={command_result:#?}\nshared_inode={shared_inode}\nconfig_inode_after={config_inode_after}\nexternal_after={external_after:?}"
+        ))?;
+        command_result.with_context(|| {
+            format!(
+                "hard-linked config could not be replaced safely; {}",
+                log.failure_hint()
+            )
+        })?;
+        anyhow::ensure!(
+            external_after == "developer-state-must-survive\n"
+                && config_inode_after != shared_inode,
+            "Codex trust config mutated an external hard-linked inode; {}",
+            log.failure_hint()
+        );
+        assert_codex_trust_config(&workspace, &log)?;
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Validate nested file links and Unix special files independently from
+    /// directory links. Neither external content nor a live socket endpoint may
+    /// be followed, replaced, or removed while rejecting the launch.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_native_launch_rejects_nested_file_links_and_special_files() -> Result<()> {
+        use std::os::unix::fs::{FileTypeExt, symlink};
+        use std::os::unix::net::UnixListener;
+
+        let log = NativeTuiTestLog::new(
+            "codex_native_launch_rejects_nested_file_links_and_special_files",
+        )?;
+        let temp_dir = TempDir::new()?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+
+        let linked_workspace = temp_dir.path().join("nested-file-link-workspace");
+        let linked_calendar = linked_workspace.join(".codex/sessions/2026/08/16");
+        fs::create_dir_all(&linked_calendar)?;
+        let external = temp_dir.path().join("developer-history.jsonl");
+        fs::write(&external, "developer-history-must-survive\n")?;
+        symlink(&external, linked_calendar.join("history.jsonl"))?;
+        let linked_harness = NativeTuiHarnessBuilder::new(scenario_path.clone())
+            .agent_type(AgentType::Codex)
+            .working_dir(linked_workspace)
+            .proxy_port(12_356)
+            .build()
+            .await?;
+        let linked_result = linked_harness.build_agent_command();
+        let external_after = fs::read_to_string(&external)?;
+
+        let special_workspace = temp_dir.path().join("special-file-workspace");
+        let special_sessions = special_workspace.join(".codex/sessions");
+        fs::create_dir_all(&special_sessions)?;
+        let socket_path = special_sessions.join("state.sock");
+        let listener = UnixListener::bind(&socket_path)?;
+        let special_harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Codex)
+            .working_dir(special_workspace)
+            .proxy_port(12_357)
+            .build()
+            .await?;
+        let special_result = special_harness.build_agent_command();
+        let socket_is_live = listener.local_addr().is_ok()
+            && fs::symlink_metadata(&socket_path)?.file_type().is_socket();
+        log.append(format!(
+            "linked_result={linked_result:#?}\nexternal_after={external_after:?}\n\
+             special_result={special_result:#?}\nsocket_is_live={socket_is_live}"
+        ))?;
+
+        anyhow::ensure!(
+            linked_result.as_ref().is_err_and(|error| error
+                .to_string()
+                .contains("symlinked isolated Codex state entry"))
+                && external_after == "developer-history-must-survive\n",
+            "nested Codex state file link was followed or not rejected; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            special_result
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("is not a regular file"))
+                && socket_is_live,
+            "special Codex state file was mutated or not rejected; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Initialization starts the proxy before constructing the native command.
+    /// A state-validation error must therefore roll back that already-running
+    /// child and restore reinitialization state before returning the error.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_initialization_error_rolls_back_proxy_and_process_state() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let log =
+            NativeTuiTestLog::new("codex_initialization_error_rolls_back_proxy_and_process_state")?;
+        let temp_dir = TempDir::new()?;
+        let workspace = temp_dir.path().join("initialization-rollback-workspace");
+        let codex_home = workspace.join(".codex");
+        fs::create_dir_all(&codex_home)?;
+        let external_sessions = temp_dir.path().join("external-sessions");
+        fs::create_dir(&external_sessions)?;
+        symlink(&external_sessions, codex_home.join("sessions"))?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Codex)
+            .working_dir(workspace)
+            .proxy_port(0)
+            .build()
+            .await?;
+
+        let initialize_result = tokio::time::timeout(Duration::from_secs(30), harness.initialize())
+            .await
+            .context("Codex initialization rollback timed out")?;
+        let state = (
+            harness.proxy.lock().unwrap().is_none(),
+            harness.pty_child.lock().unwrap().is_none(),
+            harness.pty_output_thread.lock().unwrap().is_none(),
+            harness.recorder.lock().unwrap().is_none(),
+            harness.effective_proxy_port(),
+            harness.initialized.load(Ordering::Acquire),
+        );
+        let cleanup_result = harness.cleanup().await;
+        log.append(format!(
+            "initialize_result={initialize_result:#?}\nstate={state:?}\ncleanup_result={cleanup_result:#?}"
+        ))?;
+        anyhow::ensure!(
+            initialize_result.as_ref().is_err_and(|error| error
+                .to_string()
+                .contains("symlinked isolated Codex sessions directory"))
+                && state == (true, true, true, true, 0, false)
+                && cleanup_result.is_ok(),
+            "failed Codex initialization left proxy/process/reinitialization state behind; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn codex_readiness_only_capture_keeps_a_bounded_suffix() -> Result<()> {
+        let log = NativeTuiTestLog::new("codex_readiness_only_capture_keeps_a_bounded_suffix")?;
+        let input = (0..CODEX_READINESS_CAPTURE_LIMIT + 31)
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<_>>();
+        let mut bounded = VecDeque::new();
+        append_pty_output(&mut bounded, &input, Some(CODEX_READINESS_CAPTURE_LIMIT));
+        let bounded_bytes = bounded.iter().copied().collect::<Vec<_>>();
+        let expected = &input[input.len() - CODEX_READINESS_CAPTURE_LIMIT..];
+        let mut full = VecDeque::new();
+        append_pty_output(&mut full, &input, None);
+        log.append(format!(
+            "input_len={}\nbounded_len={}\nfull_len={}\nexpected_suffix_len={}",
+            input.len(),
+            bounded.len(),
+            full.len(),
+            expected.len()
+        ))?;
+        anyhow::ensure!(
+            bounded_bytes == expected && full.len() == input.len(),
+            "Codex readiness capture did not bound only the implicit stream; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// A silent PTY used to wedge the async interaction path in a blocking
+    /// `Read::read`. Keep the real Unix master open while cancellation runs: a
+    /// reader that still relies on EOF will miss the deadline. The master is
+    /// then dropped before joining on failure so this regression never leaves a
+    /// detached test thread behind.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn codex_silent_pty_reader_is_cancellable_without_closing_master() -> Result<()> {
+        let log =
+            NativeTuiTestLog::new("codex_silent_pty_reader_is_cancellable_without_closing_master")?;
+        let pair = portable_pty::native_pty_system().openpty(PtySize {
+            rows: DEFAULT_ROWS,
+            cols: DEFAULT_COLS,
+            pixel_width: 0,
+            pixel_height: 0,
+        })?;
+        configure_cancellable_pty_reader(pair.master.as_ref())?;
+        let reader = pair.master.try_clone_reader()?;
+        let output = Arc::new(Mutex::new(VecDeque::new()));
+        let status = Arc::new(Mutex::new(None));
+        let reader_thread = spawn_pty_output_reader(
+            "native-tui-codex-cancellation-regression".to_string(),
+            reader,
+            Arc::clone(&output),
+            Arc::clone(&status),
+            Some(CODEX_READINESS_CAPTURE_LIMIT),
+        )?;
+
+        // This timer runs on a single-thread Tokio runtime while the PTY is
+        // silent. It would not fire if terminal reading moved back onto the
+        // async executor.
+        tokio::time::timeout(
+            Duration::from_millis(250),
+            tokio::time::sleep(Duration::from_millis(25)),
+        )
+        .await
+        .context("silent PTY read blocked the current-thread async runtime")?;
+        reader_thread.request_stop();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !reader_thread.thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let stopped_while_master_open = reader_thread.thread.is_finished();
+        log.append(format!(
+            "stopped_while_master_open={stopped_while_master_open}\nstatus={:?}\noutput_len={}",
+            status.lock().unwrap(),
+            output.lock().unwrap().len()
+        ))?;
+
+        // Release the kernel endpoint before joining even on assertion failure.
+        drop(pair);
+        reader_thread.join()?;
+        anyhow::ensure!(
+            stopped_while_master_open && matches!(&*status.lock().unwrap(), Some(Ok(()))),
+            "silent PTY reader did not stop cooperatively; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Reader teardown must still finish when child signaling and polling both
+    /// fail. This directly guards against the former timeout branch that
+    /// returned an error after silently detaching the reader JoinHandle.
+    #[tokio::test]
+    async fn direct_pty_cleanup_joins_reader_when_child_cleanup_fails() -> Result<()> {
+        let log =
+            NativeTuiTestLog::new("direct_pty_cleanup_joins_reader_when_child_cleanup_fails")?;
+        let temp_dir = TempDir::new()?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Codex)
+            .working_dir(temp_dir.path().to_path_buf())
+            .build()
+            .await?;
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader = Box::new(WouldBlockReader {
+            dropped: Arc::clone(&dropped),
+            reads: Arc::clone(&reads),
+        });
+        let reader_thread = spawn_pty_output_reader(
+            "native-tui-codex-failing-cleanup-regression".to_string(),
+            reader,
+            Arc::clone(&harness.captured_output_bytes),
+            Arc::clone(&harness.pty_output_status),
+            Some(CODEX_READINESS_CAPTURE_LIMIT),
+        )?;
+        *harness.pty_child.lock().unwrap() = Some(Box::new(FailingCleanupChild));
+        *harness.pty_output_thread.lock().unwrap() = Some(reader_thread);
+
+        let read_deadline = Instant::now() + Duration::from_millis(500);
+        while reads.load(Ordering::Acquire) == 0 && Instant::now() < read_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let started = reads.load(Ordering::Acquire) > 0;
+        let cleanup_started = Instant::now();
+        let cleanup_result = harness.kill_agent().await;
+        let cleanup_elapsed = cleanup_started.elapsed();
+        let reader_status = harness.pty_output_status.lock().unwrap().clone();
+        log.append(format!(
+            "started={started}\ncleanup_elapsed={cleanup_elapsed:?}\ncleanup_result={cleanup_result:#?}\nreader_status={reader_status:?}\nreader_dropped={}",
+            dropped.load(Ordering::Acquire)
+        ))?;
+
+        let cleanup_error = cleanup_result.context("injected child cleanup unexpectedly succeeded");
+        anyhow::ensure!(
+            cleanup_error.is_err()
+                && started
+                && cleanup_elapsed < Duration::from_secs(1)
+                && dropped.load(Ordering::Acquire)
+                && matches!(reader_status, Some(Ok(())))
+                && harness.pty_output_thread.lock().unwrap().is_none(),
+            "failed child cleanup did not synchronously join the PTY reader; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// A watcher error must not short-circuit any later cleanup step. Exercise
+    /// the top-level teardown with a live proxy and reader so the regression
+    /// proves all independently owned state is released before the aggregated
+    /// watcher failure is returned.
+    #[tokio::test]
+    async fn cleanup_continues_after_watcher_error_and_clears_all_state() -> Result<()> {
+        let log =
+            NativeTuiTestLog::new("cleanup_continues_after_watcher_error_and_clears_all_state")?;
+        let temp_dir = TempDir::new()?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Codex)
+            .working_dir(temp_dir.path().to_path_buf())
+            .proxy_port(0)
+            .build()
+            .await?;
+        harness.start_proxy().await?;
+        harness.initialized.store(true, Ordering::Release);
+
+        let stop_called = Arc::new(AtomicBool::new(false));
+        *harness.session_watcher.lock().unwrap() = Some(Box::new(FailingStopWatcher {
+            path: temp_dir.path().join("rollout.jsonl"),
+            stop_called: Arc::clone(&stop_called),
+        }));
+        let (_tx, rx) = mpsc::channel(1);
+        *harness.event_rx.lock().await = Some(rx);
+
+        let reader_dropped = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader_thread = spawn_pty_output_reader(
+            "native-tui-cleanup-after-watcher-error".to_string(),
+            Box::new(WouldBlockReader {
+                dropped: Arc::clone(&reader_dropped),
+                reads: Arc::clone(&reads),
+            }),
+            Arc::clone(&harness.captured_output_bytes),
+            Arc::clone(&harness.pty_output_status),
+            Some(CODEX_READINESS_CAPTURE_LIMIT),
+        )?;
+        *harness.pty_output_thread.lock().unwrap() = Some(reader_thread);
+        let read_deadline = Instant::now() + Duration::from_millis(500);
+        while reads.load(Ordering::Acquire) == 0 && Instant::now() < read_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let cleanup_result = harness.cleanup().await;
+        let watcher_cleared = harness.session_watcher.lock().unwrap().is_none();
+        let receiver_cleared = harness.event_rx.lock().await.is_none();
+        let reader_cleared = harness.pty_output_thread.lock().unwrap().is_none();
+        let proxy_cleared = harness.proxy.lock().unwrap().is_none();
+        log.append(format!(
+            "cleanup_result={cleanup_result:#?}\nstop_called={}\nwatcher_cleared={watcher_cleared}\n\
+             receiver_cleared={receiver_cleared}\nreader_cleared={reader_cleared}\n\
+             reader_dropped={}\nproxy_cleared={proxy_cleared}\neffective_proxy_port={}\n\
+             initialized={}",
+            stop_called.load(Ordering::Acquire),
+            reader_dropped.load(Ordering::Acquire),
+            harness.effective_proxy_port(),
+            harness.initialized.load(Ordering::Acquire),
+        ))?;
+        anyhow::ensure!(
+            cleanup_result.as_ref().is_err_and(|error| {
+                let message = error.to_string();
+                message.contains("watcher:") && message.contains("injected watcher stop failure")
+            }) && stop_called.load(Ordering::Acquire)
+                && watcher_cleared
+                && receiver_cleared
+                && reader_cleared
+                && reader_dropped.load(Ordering::Acquire)
+                && proxy_cleared
+                && harness.effective_proxy_port() == 0
+                && !harness.initialized.load(Ordering::Acquire),
+            "watcher failure short-circuited full harness cleanup; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
     /// The recorder and its native-session watcher must receive the same
     /// isolated Codex roots as the `sh -c` child. Keeping these assignments only
     /// inside the shell command makes the watcher fall back to the host's global
@@ -5537,28 +7224,46 @@ mod tests {
         let log = NativeTuiTestLog::new(
             "codex_recorder_extracts_isolated_roots_as_structured_environment",
         )?;
-        let temp_dir = TempDir::new().context("create isolated Codex recorder workspace")?;
+        let temp_dir = TempDir::new().context("create isolated Codex recorder root")?;
+        let workspace = temp_dir.path().join("recorder workspace;$(not-a-command)'quoted");
+        fs::create_dir_all(&workspace).context("create metacharacter Codex recorder workspace")?;
         let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
-        let harness = NativeTuiHarnessBuilder::new(scenario_path)
-            .agent_type(AgentType::Codex)
-            .working_dir(temp_dir.path().to_path_buf())
-            .proxy_port(12_348)
-            .native_tui_question_flow(true)
-            .build()
-            .await
-            .with_context(|| format!("build Codex recorder harness; {}", log.failure_hint()))?;
-        let command = harness
-            .build_agent_command_string()
-            .with_context(|| format!("build Codex recorder command; {}", log.failure_hint()))?;
-        let structured_environment = leading_shell_environment(&command).with_context(|| {
-            format!("extract leading Codex environment; {}", log.failure_hint())
-        })?;
-        log.append(format!("structured_environment={structured_environment:?}"))?;
+        let harness = logged_test_result(
+            &log,
+            "build_codex_recorder_harness",
+            NativeTuiHarnessBuilder::new(scenario_path)
+                .agent_type(AgentType::Codex)
+                .working_dir(workspace.clone())
+                .proxy_port(12_348)
+                .use_recorder(true)
+                .build()
+                .await,
+        )?;
+        let command = logged_test_result(
+            &log,
+            "build_codex_recorder_command",
+            harness.build_agent_command_string(),
+        )?;
+        let (structured_environment, recorder_argv) = logged_test_result(
+            &log,
+            "split_codex_recorder_command",
+            crate::recorder_handle::split_recorder_command(&command),
+        )?;
+        let direct_command = logged_test_result(
+            &log,
+            "build_matching_direct_codex_command",
+            harness.build_agent_command(),
+        )?;
+        let direct_argv = utf8_command_argv(&direct_command)?;
+        log.append(format!(
+            "structured_environment={structured_environment:?}\nrecorder_argv={recorder_argv:?}\ndirect_argv={direct_argv:?}"
+        ))?;
 
         let environment =
             structured_environment.into_iter().collect::<std::collections::HashMap<_, _>>();
-        let expected_home = temp_dir.path().to_path_buf();
-        let expected_codex_home = temp_dir.path().join(".codex");
+        let expected_home =
+            dunce::canonicalize(&workspace).unwrap_or_else(|_| workspace.clone());
+        let expected_codex_home = expected_home.join(".codex");
 
         // Compare the PATHS, not their spelling. The command string is consumed
         // by `sh -c`, so it writes `CODEX_HOME={home}/.codex` with a POSIX
@@ -5572,28 +7277,268 @@ mod tests {
                 std::path::Path::new(value).components().eq(expected.components())
             })
         };
+        for key in ["HOME", "USERPROFILE"] {
+            anyhow::ensure!(
+                same_path(environment.get(key), &expected_home),
+                "structured recorder {key} did not match its isolated child: {:?}; {}",
+                environment.get(key),
+                log.failure_hint()
+            );
+        }
         anyhow::ensure!(
-            same_path(environment.get("HOME"), &expected_home),
-            "structured recorder HOME did not match its isolated child: {:?}; {}",
-            environment.get("HOME"),
-            log.failure_hint()
-        );
-        anyhow::ensure!(
-            same_path(environment.get("CODEX_HOME"), &expected_codex_home),
-            "structured recorder CODEX_HOME did not match its isolated child: {:?}; {}",
+            same_path(environment.get("CODEX_HOME"), &expected_codex_home)
+                && !environment.contains_key("CODEX_CONFIG_DIR"),
+            "structured recorder did not preserve CODEX_HOME-only isolation: CODEX_HOME={:?} CODEX_CONFIG_DIR={:?}; {}",
             environment.get("CODEX_HOME"),
+            environment.get("CODEX_CONFIG_DIR"),
             log.failure_hint()
         );
-        anyhow::ensure!(
-            environment.get("OPENAI_BASE_URL").map(String::as_str)
-                == Some("http://localhost:12348/v1"),
-            "structured recorder environment lost the child proxy endpoint: {:?}; {}",
-            environment.get("OPENAI_BASE_URL"),
-            log.failure_hint()
-        );
+        let base_url = "http://localhost:12348/v1";
+        for key in ["OPENAI_BASE_URL", "OPENAI_API_BASE", "CODEX_API_BASE"] {
+            anyhow::ensure!(
+                environment.get(key).map(String::as_str) == Some(base_url),
+                "structured recorder environment lost {key}: {:?}; {}",
+                environment.get(key),
+                log.failure_hint()
+            );
+        }
+        for key in ["OPENAI_API_KEY", "CODEX_API_KEY"] {
+            anyhow::ensure!(
+                environment.get(key).map(String::as_str) == Some("test-session"),
+                "structured recorder environment lost {key}: {:?}; {}",
+                environment.get(key),
+                log.failure_hint()
+            );
+        }
         anyhow::ensure!(
             !environment.contains_key("model_provider"),
             "shell assignments after the Codex executable were misclassified as environment: {environment:?}; {}",
+            log.failure_hint()
+        );
+        assert_codex_native_argv(&recorder_argv, base_url, &log)?;
+        anyhow::ensure!(
+            recorder_argv == direct_argv,
+            "direct and recorder Codex argv drifted: direct={direct_argv:?} recorder={recorder_argv:?}; {}",
+            log.failure_hint()
+        );
+        assert_codex_trust_config(&workspace, &log)?;
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Every recorder-backed Codex process needs a live AHR screen for the
+    /// readiness gate, including callers that only requested recorder IPC.
+    #[tokio::test]
+    async fn codex_recorder_allocates_unique_workspace_readiness_ahr() -> Result<()> {
+        let log = NativeTuiTestLog::new("codex_recorder_allocates_unique_workspace_readiness_ahr")?;
+        let temp_dir = TempDir::new().context("create Codex recorder-readiness workspace")?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+
+        let first = logged_test_result(
+            &log,
+            "build_first_codex_readiness_ahr_harness",
+            NativeTuiHarnessBuilder::new(scenario_path.clone())
+                .agent_type(AgentType::Codex)
+                .working_dir(temp_dir.path().to_path_buf())
+                .use_recorder(true)
+                .build()
+                .await,
+        )?;
+        let second = logged_test_result(
+            &log,
+            "build_second_codex_readiness_ahr_harness",
+            NativeTuiHarnessBuilder::new(scenario_path)
+                .agent_type(AgentType::Codex)
+                .working_dir(temp_dir.path().to_path_buf())
+                .use_recorder(true)
+                .build()
+                .await,
+        )?;
+        log.append(format!(
+            "first_ahr_option={:?}\nsecond_ahr_option={:?}",
+            first.ahr_output_file(),
+            second.ahr_output_file()
+        ))?;
+        let first_ahr = first.ahr_output_file().with_context(|| {
+            format!(
+                "first recorder-backed Codex harness omitted readiness AHR; {}",
+                log.failure_hint()
+            )
+        })?;
+        let second_ahr = second.ahr_output_file().with_context(|| {
+            format!(
+                "second recorder-backed Codex harness omitted readiness AHR; {}",
+                log.failure_hint()
+            )
+        })?;
+        log.append(format!(
+            "first_ahr={}\nsecond_ahr={}",
+            first_ahr.display(),
+            second_ahr.display()
+        ))?;
+        anyhow::ensure!(
+            first_ahr.starts_with(temp_dir.path())
+                && second_ahr.starts_with(temp_dir.path())
+                && first_ahr.extension() == Some(std::ffi::OsStr::new("ahr"))
+                && second_ahr.extension() == Some(std::ffi::OsStr::new("ahr"))
+                && first_ahr != second_ahr,
+            "generated Codex readiness AHRs were not unique workspace-contained files: \
+             first={} second={}; {}",
+            first_ahr.display(),
+            second_ahr.display(),
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn codex_composer_readiness_rejects_partial_or_blocked_frames() -> Result<()> {
+        let log =
+            NativeTuiTestLog::new("codex_composer_readiness_rejects_partial_or_blocked_frames")?;
+        let ready = format!("OpenAI Codex\nmodel: {CODEX_NATIVE_SMOKE_MODEL}\n›");
+        let rejected = [
+            "OpenAI Codex\n›".to_string(),
+            format!("model: {CODEX_NATIVE_SMOKE_MODEL}\n›"),
+            format!("OpenAI Codex\nmodel: {CODEX_NATIVE_SMOKE_MODEL}"),
+            format!(
+                "OpenAI Codex\nmodel: {CODEX_NATIVE_SMOKE_MODEL}\n›\nDo you trust the contents"
+            ),
+            format!("OpenAI Codex\nmodel: {CODEX_NATIVE_SMOKE_MODEL}\n›\nShutting down..."),
+        ];
+        log.append(format!("ready={ready:?}\nrejected={rejected:?}"))?;
+        anyhow::ensure!(
+            NativeTuiHarness::codex_composer_ready_in_output(&ready)
+                && rejected
+                    .iter()
+                    .all(|frame| !NativeTuiHarness::codex_composer_ready_in_output(frame)),
+            "Codex readiness predicate accepted an incomplete/blocked frame; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// The shared native launcher must retain Codex's capability-model launch
+    /// flag when the recorder drives the genuine question flow.
+    #[tokio::test]
+    async fn codex_recorder_question_flow_preserves_launch_flag() -> Result<()> {
+        let log = NativeTuiTestLog::new("codex_recorder_question_flow_preserves_launch_flag")?;
+        let temp_dir = TempDir::new().context("create Codex question-flow workspace")?;
+        let scenario_path = scenarios_dir().join("e2e/native_tui_request_user_input.yaml");
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Codex)
+            .working_dir(temp_dir.path().to_path_buf())
+            .proxy_port(12_349)
+            .use_recorder(true)
+            .native_tui_question_flow(true)
+            .build()
+            .await
+            .with_context(|| {
+                format!("build Codex question-flow harness; {}", log.failure_hint())
+            })?;
+
+        let command = harness.build_agent_command_string().with_context(|| {
+            format!(
+                "build Codex question-flow recorder command; {}",
+                log.failure_hint()
+            )
+        })?;
+        let (_, argv) =
+            crate::recorder_handle::split_recorder_command(&command).with_context(|| {
+                format!(
+                    "split Codex question-flow recorder command; {}",
+                    log.failure_hint()
+                )
+            })?;
+        log.append(format!("command={command:?}\nargv={argv:?}"))?;
+        assert_codex_native_argv(&argv, "http://localhost:12349/v1", &log)?;
+        let launch_flag_count = argv
+            .windows(2)
+            .filter(|pair| {
+                pair[0] == "-c" && pair[1] == "features.default_mode_request_user_input=true"
+            })
+            .count();
+        anyhow::ensure!(
+            launch_flag_count == 1,
+            "Codex question flow lost or duplicated its request_user_input launch flag: \
+             argv={argv:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn codex_session_discovery_recurses_calendar_directories() -> Result<()> {
+        let log = NativeTuiTestLog::new("codex_session_discovery_recurses_calendar_directories")?;
+        let temp_dir = TempDir::new().context("create Codex discovery workspace")?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Codex)
+            .working_dir(temp_dir.path().to_path_buf())
+            .build()
+            .await?;
+        let session_root = harness.get_session_directory()?;
+        let rollout_directory = session_root.join("1900/01/02");
+        fs::create_dir_all(&rollout_directory)?;
+        let rollout = rollout_directory.join("rollout-local-calendar-test.jsonl");
+        fs::write(&rollout, "{}\n")?;
+
+        let discovered = harness.find_newest_session_file(&session_root)?;
+        log.append(format!(
+            "session_root={}\nrollout={}\ndiscovered={discovered:?}",
+            session_root.display(),
+            rollout.display()
+        ))?;
+        anyhow::ensure!(
+            session_root == temp_dir.path().join(".codex/sessions")
+                && discovered.as_deref() == Some(rollout.as_path()),
+            "Codex direct discovery did not recurse its isolated calendar tree: \
+             root={} discovered={discovered:?}; {}",
+            session_root.display(),
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Discovery must not follow a rollout-shaped file symlink out of the
+    /// isolated sessions tree.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_session_discovery_rejects_symlinked_rollout_files() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let log = NativeTuiTestLog::new("codex_session_discovery_rejects_symlinked_rollout_files")?;
+        let temp_dir = TempDir::new()?;
+        let workspace = temp_dir.path().join("workspace");
+        fs::create_dir(&workspace)?;
+        let harness =
+            NativeTuiHarnessBuilder::new(scenarios_dir().join("basic/simple_text_short.yaml"))
+                .agent_type(AgentType::Codex)
+                .working_dir(workspace)
+                .build()
+                .await?;
+        harness.build_agent_command()?;
+        let session_root = harness.get_session_directory()?;
+        let calendar_directory = session_root.join("1900/01/02");
+        fs::create_dir_all(&calendar_directory)?;
+        let external_rollout = temp_dir.path().join("developer-rollout.jsonl");
+        fs::write(&external_rollout, "developer-state-must-not-be-read\n")?;
+        let linked_rollout = calendar_directory.join("rollout-symlink.jsonl");
+        symlink(&external_rollout, &linked_rollout)?;
+
+        let discovered = harness.find_newest_session_file(&session_root)?;
+        log.append(format!(
+            "session_root={}\nlinked_rollout={}\nexternal_rollout={}\ndiscovered={discovered:?}",
+            session_root.display(),
+            linked_rollout.display(),
+            external_rollout.display()
+        ))?;
+        anyhow::ensure!(
+            discovered.is_none(),
+            "Codex discovery followed a symlinked rollout file; {}",
             log.failure_hint()
         );
         log.append("result=ok")?;

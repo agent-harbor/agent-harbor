@@ -727,6 +727,38 @@ fn codex_api_key_is_known_placeholder(api_key: &str) -> bool {
     crate::llm_credentials::is_known_placeholder_api_key(api_key)
 }
 
+/// Codex config overrides for an interactive Agent Harbor custom API endpoint.
+///
+/// Current Codex releases no longer route the built-in OpenAI provider from
+/// `OPENAI_BASE_URL` alone. Interactive launches therefore select an explicit
+/// provider using the Responses wire API. Keeping these overrides in one helper
+/// makes production launchers and real-native integration harnesses exercise the
+/// same provider contract.
+///
+/// See <https://developers.openai.com/codex/config-reference/#model-providers>.
+pub fn interactive_custom_api_config_overrides(api_server: &str) -> [String; 3] {
+    [
+        format!("openai_base_url={}", codex_toml_string_literal(api_server)),
+        format!(
+            "model_providers.agent_harbor={{ name = \"agent_harbor\", base_url = {}, env_key = \"OPENAI_API_KEY\", wire_api = \"responses\" }}",
+            codex_toml_string_literal(api_server)
+        ),
+        "model_provider=\"agent_harbor\"".to_string(),
+    ]
+}
+
+/// Encode a string as a TOML basic-string literal for Codex `-c key=value`.
+///
+/// JSON string escaping is also valid TOML basic-string escaping for the
+/// characters emitted by `serde_json`, and prevents endpoint/path data from
+/// becoming additional configuration syntax.
+pub fn codex_toml_string_literal(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| {
+        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{}\"", escaped)
+    })
+}
+
 /// Codex CLI agent executor
 pub struct CodexAgent {
     binary_path: String,
@@ -871,7 +903,7 @@ impl CodexAgent {
         cmd.arg("-c");
         cmd.arg(format!(
             "model_providers.{PROVIDER_ID}={{ name = \"Agent Harbor OpenAI HTTP\", base_url = {}, env_key = \"OPENAI_API_KEY\", wire_api = \"responses\" }}",
-            Self::toml_string_literal(api_server)
+            codex_toml_string_literal(api_server)
         ));
         cmd.arg("-c");
         cmd.arg(format!("model_provider=\"{PROVIDER_ID}\""));
@@ -957,13 +989,6 @@ impl CodexAgent {
 
     fn extract_env_reference(value: &str) -> Option<&str> {
         value.strip_prefix("${").and_then(|inner| inner.strip_suffix('}'))
-    }
-
-    fn toml_string_literal(value: &str) -> String {
-        serde_json::to_string(value).unwrap_or_else(|_| {
-            let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-            format!("\"{}\"", escaped)
-        })
     }
 
     fn inherited_api_server() -> Option<String> {
@@ -1129,9 +1154,6 @@ impl CodexAgent {
             error!("Failed to write Codex MCP config {:?}: {}", config_path, e);
             return;
         }
-
-        // Set CODEX_CONFIG_DIR environment variable to use isolated config
-        cmd.env("CODEX_CONFIG_DIR", &codex_config_dir);
 
         info!(
             "Codex CLI: Configured {} MCP servers in config.toml at {:?}",
@@ -1503,10 +1525,8 @@ impl AgentExecutor for CodexAgent {
             // built-in OpenAI provider. Keep the env vars for older releases,
             // and also pass the current config override that newer Codex uses.
             cmd.arg("-c");
-            cmd.arg(format!(
-                "openai_base_url={}",
-                Self::toml_string_literal(api_server)
-            ));
+            let interactive_overrides = interactive_custom_api_config_overrides(api_server);
+            cmd.arg(&interactive_overrides[0]);
             if !needs_exec {
                 // The interactive TUI still shows onboarding for built-in
                 // OpenAI-auth providers. A custom provider pointed at the same
@@ -1514,12 +1534,9 @@ impl AgentExecutor for CodexAgent {
                 // not require OpenAI account auth by default, while still using
                 // the Responses wire protocol that Codex speaks.
                 cmd.arg("-c");
-                cmd.arg(format!(
-                    "model_providers.agent_harbor={{ name = \"agent_harbor\", base_url = {}, env_key = \"OPENAI_API_KEY\", wire_api = \"responses\" }}",
-                    Self::toml_string_literal(api_server)
-                ));
+                cmd.arg(&interactive_overrides[1]);
                 cmd.arg("-c");
-                cmd.arg("model_provider=\"agent_harbor\"");
+                cmd.arg(&interactive_overrides[2]);
             }
             cmd.env("OPENAI_API_BASE", api_server);
             cmd.env("OPENAI_BASE_URL", api_server);
@@ -1597,7 +1614,16 @@ impl AgentExecutor for CodexAgent {
         if config.unrestricted {
             cmd.arg("--dangerously-bypass-approvals-and-sandbox");
         } else {
-            cmd.arg("--full-auto");
+            // Codex 0.144.1 removed the top-level `--full-auto` flag. Preserve
+            // its former restricted policy with the supported explicit flags.
+            // `codex exec` itself forces approval policy `never` and rejects an
+            // approval flag, while the interactive TUI needs `on-request`.
+            cmd.arg("--sandbox");
+            cmd.arg("workspace-write");
+            if !needs_exec {
+                cmd.arg("--ask-for-approval");
+                cmd.arg("on-request");
+            }
         }
 
         // Codex does not use hook-based snapshots. Snapshots are triggered
@@ -2080,6 +2106,36 @@ mod tests {
 
     use super::*;
     use crate::test_support::EnvVarGuard;
+
+    struct CodexTestLog {
+        path: PathBuf,
+    }
+
+    impl CodexTestLog {
+        fn new(test_name: &str) -> Self {
+            let directory =
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-logs/codex");
+            std::fs::create_dir_all(&directory).expect("create Codex test log directory");
+            let path = directory.join(format!("{test_name}-{}.log", uuid::Uuid::new_v4()));
+            std::fs::write(&path, format!("test={test_name}\n"))
+                .expect("initialize unique Codex test log");
+            Self { path }
+        }
+
+        fn append(&self, contents: impl AsRef<str>) {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&self.path)
+                .expect("open Codex test log");
+            writeln!(file, "{}", contents.as_ref()).expect("append Codex test log");
+        }
+
+        fn failure_hint(&self) -> String {
+            let size = std::fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+            format!("log={} ({} bytes)", self.path.display(), size)
+        }
+    }
 
     /// Verifies version parsing from "codex X.Y.Z" format.
     #[test]
@@ -2829,6 +2885,7 @@ mod tests {
     async fn test_prepare_launch_uses_inline_tui_for_interactive_recording() {
         use tempfile::TempDir;
 
+        let log = CodexTestLog::new("prepare-launch-restricted-interactive-policy");
         let agent = CodexAgent {
             binary_path: "true".to_string(),
         };
@@ -2840,28 +2897,56 @@ mod tests {
             .api_server("http://127.0.0.1:52795/v1")
             .api_key("test-key")
             .copy_credentials(false)
+            .unrestricted(false)
             .interactive(true);
 
-        let cmd = agent.prepare_launch(config).await.unwrap();
+        let cmd = match agent.prepare_launch(config).await {
+            Ok(command) => {
+                log.append("prepare_launch=ok");
+                command
+            }
+            Err(error) => {
+                log.append(format!("prepare_launch_error={error:#}"));
+                panic!(
+                    "prepare interactive Codex launch failed; {}",
+                    log.failure_hint()
+                );
+            }
+        };
         let args: Vec<String> =
             cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+        log.append(format!("args={args:?}"));
 
         assert!(
             args.iter().any(|arg| arg == "--no-alt-screen"),
-            "interactive Codex TUI should run inline under the Agent Harbor recorder: {args:?}"
+            "interactive Codex TUI should run inline under the Agent Harbor recorder; {}",
+            log.failure_hint()
         );
         assert!(
             args.iter().any(|arg| arg == "model_providers.agent_harbor={ name = \"agent_harbor\", base_url = \"http://127.0.0.1:52795/v1\", env_key = \"OPENAI_API_KEY\", wire_api = \"responses\" }"),
-            "custom Agent Harbor model provider override missing for interactive TUI: {args:?}"
+            "custom Agent Harbor model provider override missing for interactive TUI; {}",
+            log.failure_hint()
         );
         assert!(
             args.iter().any(|arg| arg == "model_provider=\"agent_harbor\""),
-            "custom Agent Harbor model provider selection missing for interactive TUI: {args:?}"
+            "custom Agent Harbor model provider selection missing for interactive TUI; {}",
+            log.failure_hint()
         );
         assert!(
             !args.iter().any(|arg| arg == "exec"),
-            "interactive Codex launch must not use codex exec: {args:?}"
+            "interactive Codex launch must not use codex exec; {}",
+            log.failure_hint()
         );
+        assert!(
+            args.windows(2).any(|pair| pair == ["--sandbox", "workspace-write"])
+                && args.windows(2).any(|pair| pair == ["--ask-for-approval", "on-request"])
+                && !args.iter().any(|arg| {
+                    arg == "--full-auto" || arg == "--dangerously-bypass-approvals-and-sandbox"
+                }),
+            "restricted interactive Codex launch did not use the supported 0.144.1 policy; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok");
     }
 
     #[tokio::test]
@@ -2869,6 +2954,7 @@ mod tests {
     async fn test_prepare_launch_uses_stdin_file_for_exec_prompt() {
         use tempfile::TempDir;
 
+        let log = CodexTestLog::new("prepare-launch-restricted-exec-policy");
         let agent = CodexAgent {
             binary_path: "true".to_string(),
         };
@@ -2881,42 +2967,78 @@ mod tests {
             .api_server("http://127.0.0.1:52795/v1")
             .api_key("test-key")
             .copy_credentials(false)
+            .unrestricted(false)
             .interactive(false)
             .prompt(prompt);
 
-        let cmd = agent.prepare_launch(config).await.unwrap();
-        assert_eq!(
-            cmd.as_std().get_program().to_string_lossy(),
-            "sh",
-            "non-interactive prompt launches should use the stdin wrapper"
-        );
+        let cmd = match agent.prepare_launch(config).await {
+            Ok(command) => {
+                log.append("prepare_launch=ok");
+                command
+            }
+            Err(error) => {
+                log.append(format!("prepare_launch_error={error:#}"));
+                panic!("prepare Codex exec launch failed; {}", log.failure_hint());
+            }
+        };
+        let program = cmd.as_std().get_program().to_string_lossy().into_owned();
         let args: Vec<String> =
             cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+        log.append(format!(
+            "program={program:?}\nargs={args:?}\nexpected_prompt={prompt:?}"
+        ));
+        assert_eq!(
+            program,
+            "sh",
+            "non-interactive prompt launches should use the stdin wrapper; {}",
+            log.failure_hint()
+        );
 
         assert!(
             !args.iter().any(|arg| arg == prompt),
-            "prompt body must not appear in argv: {args:?}"
+            "prompt body must not appear in argv; {}",
+            log.failure_hint()
         );
         assert!(
             args.iter().any(|arg| arg == "exec"),
-            "wrapped Codex argv should preserve exec mode: {args:?}"
+            "wrapped Codex argv should preserve exec mode; {}",
+            log.failure_hint()
         );
         assert!(
             args.iter().any(|arg| arg == "shell_environment_policy.inherit=all"),
-            "non-interactive Codex launches must preserve the AH-managed runtime env for tool commands: {args:?}"
+            "non-interactive Codex launches must preserve the AH-managed runtime env for tool commands; {}",
+            log.failure_hint()
         );
         assert!(
             args.iter().any(|arg| arg == "-"),
-            "wrapped Codex argv should ask codex exec to read stdin: {args:?}"
+            "wrapped Codex argv should ask codex exec to read stdin; {}",
+            log.failure_hint()
+        );
+        assert!(
+            args.windows(2).any(|pair| pair == ["--sandbox", "workspace-write"])
+                && !args.iter().any(|arg| {
+                    arg == "--full-auto"
+                        || arg == "--ask-for-approval"
+                        || arg == "--dangerously-bypass-approvals-and-sandbox"
+                }),
+            "restricted codex exec launch did not use the supported 0.144.1 policy; {}",
+            log.failure_hint()
         );
 
         let prompt_file = args
             .get(3)
             .map(PathBuf::from)
-            .unwrap_or_else(|| panic!("prompt file argument missing from wrapper argv: {args:?}"));
-        assert_eq!(
-            std::fs::read_to_string(&prompt_file).expect("prompt file should be readable"),
-            prompt
+            .unwrap_or_else(|| panic!("prompt file argument missing; {}", log.failure_hint()));
+        let persisted_prompt = std::fs::read_to_string(&prompt_file)
+            .unwrap_or_else(|_| panic!("prompt file unreadable; {}", log.failure_hint()));
+        log.append(format!(
+            "prompt_file={}\npersisted_prompt={persisted_prompt:?}",
+            prompt_file.display()
+        ));
+        assert!(
+            persisted_prompt == prompt,
+            "prompt file contents changed; {}",
+            log.failure_hint()
         );
 
         #[cfg(unix)]
@@ -2929,6 +3051,8 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600, "prompt file should be owner-only");
         }
+        log.append(format!("prompt_file={}", prompt_file.display()));
+        log.append("result=ok");
     }
 
     /// Regression: the stdin wrapper should delete the temporary prompt file
@@ -3718,10 +3842,13 @@ exit 17
             env_map.get("STATIC_TOKEN"),
             Some(&"static-literal-value".to_string())
         );
-        let expected_config_dir = temp_home.path().join(".codex");
         assert_eq!(
-            env_map.get("CODEX_CONFIG_DIR"),
-            Some(&expected_config_dir.to_string_lossy().to_string())
+            env_map.get("CODEX_HOME"),
+            Some(&temp_home.path().join(".codex").to_string_lossy().to_string())
+        );
+        assert!(
+            !env_map.contains_key("CODEX_CONFIG_DIR"),
+            "Codex 0.144.1 has no CODEX_CONFIG_DIR setting; config must be selected only through CODEX_HOME"
         );
     }
 
