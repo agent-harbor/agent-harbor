@@ -64,13 +64,46 @@ pub struct SdkCapabilitiesResponse {
     capabilities: &'static [&'static str],
 }
 
+/// How a caller names the agent a sub-session should run.
+///
+/// A NAME is accepted beside the full choice because that is all a loop has.
+/// `ah implement --agent codex` knows one word, and requiring it to assemble a
+/// version, a model, a display name and a settings map to pass that word on is
+/// what made the field unused in practice — every phase silently ran the
+/// default agent whatever the operator asked for.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum SubSessionAgent {
+    Name(String),
+    Choice(Box<AgentChoice>),
+}
+
+impl SubSessionAgent {
+    /// The full choice this names, or `None` when the name is not a supported
+    /// agent — which is a request error rather than a silent fallback to the
+    /// default, since a caller that asked for `codex` and got Claude has been
+    /// answered by something it did not ask for.
+    fn resolve(&self) -> Option<AgentChoice> {
+        match self {
+            Self::Choice(choice) => Some((**choice).clone()),
+            Self::Name(name) => {
+                let software = AgentSoftware::from_str_flexible(name)?;
+                let mut choice = default_agent();
+                choice.agent.software = software;
+                choice.display_name = Some(name.clone());
+                Some(choice)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpawnSubSessionRequest {
     role: String,
     prompt: String,
     #[serde(default)]
-    agent: Option<AgentChoice>,
+    agent: Option<SubSessionAgent>,
     #[serde(default)]
     parent_session_ids: Vec<String>,
     #[serde(default)]
@@ -308,11 +341,18 @@ pub async fn spawn_sub_session(
         .as_ref()
         .map(|compaction| format!("{compaction}\n\n{}", request.prompt))
         .unwrap_or_else(|| request.prompt.clone());
-    let agent = request
-        .agent
-        .clone()
-        .or_else(|| template.map(|session| session.agent.clone()))
-        .unwrap_or_else(default_agent);
+    let agent = match request.agent.as_ref() {
+        Some(named) => named.resolve().ok_or_else(|| {
+            ServerError::BadRequest(format!(
+                "sub-session names an unknown agent: {}",
+                match named {
+                    SubSessionAgent::Name(name) => name.clone(),
+                    SubSessionAgent::Choice(choice) => choice.agent.software.to_string(),
+                }
+            ))
+        })?,
+        None => template.map(|session| session.agent.clone()).unwrap_or_else(default_agent),
+    };
 
     let session = Session {
         id: session_id.clone(),
@@ -1508,6 +1548,45 @@ mod tests {
     use super::*;
     use crate::models::DatabaseSessionStore;
     use ah_local_db::{CreateTaskParams, models::SessionStore as DbSessionStore};
+
+    /// A sub-session may name its agent with the ONE WORD a loop has.
+    ///
+    /// `ah implement --agent codex` knows a name, not a version, a model, a
+    /// display name and a settings map. Requiring the full `AgentChoice` is
+    /// what left the field unused in practice, so every phase ran the default
+    /// agent whatever the operator asked for.
+    #[test]
+    fn a_sub_session_may_name_its_agent_by_name_or_by_full_choice() {
+        let by_name: SubSessionAgent =
+            serde_json::from_value(serde_json::json!("codex")).expect("a bare name deserializes");
+        let resolved = by_name.resolve().expect("`codex` is a supported agent");
+        assert_eq!(resolved.agent.software, AgentSoftware::Codex);
+        assert_eq!(resolved.display_name.as_deref(), Some("codex"));
+
+        // The object form keeps working: a caller that already assembled a full
+        // choice must not be broken by the name shorthand being added beside it.
+        let full = serde_json::to_value(default_agent()).expect("a choice serializes");
+        let by_choice: SubSessionAgent =
+            serde_json::from_value(full).expect("a full choice deserializes");
+        assert_eq!(
+            by_choice.resolve().expect("a full choice always resolves").agent.software,
+            default_agent().agent.software
+        );
+    }
+
+    /// An unknown name does NOT fall back to the default agent.
+    ///
+    /// A caller that asked for `codex` and silently got Claude has been
+    /// answered by something it did not ask for, and nothing in the response
+    /// says so. `resolve` returns `None` so the handler can answer 400.
+    #[test]
+    fn a_sub_session_naming_an_unknown_agent_does_not_fall_back_to_the_default() {
+        let unknown = SubSessionAgent::Name("not-an-agent".to_string());
+        assert!(
+            unknown.resolve().is_none(),
+            "an unknown agent name must be a request error, not the default agent"
+        );
+    }
 
     #[test]
     fn memory_filename_defense_matches_sdk_spec() {

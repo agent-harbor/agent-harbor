@@ -586,16 +586,81 @@ pub struct ServerConfig {
     pub roles: Option<HashMap<String, RoleConfig>>,
 }
 
+/// One or more literals a prompt is matched against.
+///
+/// Accepts a bare string for the common single-marker case and a list when a
+/// role can only be told apart by a combination of markers.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum PromptMatch {
+    One(String),
+    All(Vec<String>),
+}
+
+impl PromptMatch {
+    /// The literals, in declaration order.
+    pub fn literals(&self) -> &[String] {
+        match self {
+            Self::One(_) => std::slice::from_ref(self.single()),
+            Self::All(values) => values,
+        }
+    }
+
+    fn single(&self) -> &String {
+        match self {
+            Self::One(value) => value,
+            Self::All(_) => unreachable!("single() is only reached for the One variant"),
+        }
+    }
+
+    /// The one literal this match names, or `None` when it names several.
+    ///
+    /// For a reader that wants to quote a role's marker back — "this role is
+    /// named by exactly this text" — rather than test a prompt against it. A
+    /// list has no single answer, and returning its first would let a role that
+    /// had grown a second marker keep passing an assertion about its first.
+    pub fn sole_literal(&self) -> Option<&str> {
+        match self {
+            Self::One(value) => Some(value.as_str()),
+            Self::All(values) => match values.as_slice() {
+                [only] => Some(only.as_str()),
+                _ => None,
+            },
+        }
+    }
+
+    /// Whether every literal appears in `haystack`.
+    pub fn all_present_in(&self, haystack: &str) -> bool {
+        self.literals().iter().all(|needle| haystack.contains(needle.as_str()))
+    }
+
+    /// Whether any literal appears in `haystack`.
+    pub fn any_present_in(&self, haystack: &str) -> bool {
+        self.literals().iter().any(|needle| haystack.contains(needle.as_str()))
+    }
+}
+
 /// Per-role LLM API configuration for multi-role scenarios.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoleConfig {
     pub llm_api_style: Option<String>,
     pub match_header: Option<MatchHeaderConfig>,
-    /// String that must appear in the system prompt or first user message
-    /// for a request to be identified as belonging to this role.
+    /// Text that must appear in the system prompt or first user message for a
+    /// request to be identified as belonging to this role.
     /// Used for sub-agent detection: sub-agents have different system prompts.
-    pub prompt_contains: Option<String>,
+    ///
+    /// A LIST requires every entry to appear, which is what separates two roles
+    /// whose prompts share a header — an orchestration loop dispatches the same
+    /// reviewer template twice with only the lens differing, and a single
+    /// marker cannot tell those apart.
+    pub prompt_contains: Option<PromptMatch>,
+    /// Text that must NOT appear.
+    ///
+    /// The counterpart to a shared header: where one role's prompt is a strict
+    /// superset of another's markers, the narrower role is named by what it
+    /// lacks rather than by inventing a marker the prompt does not carry.
+    pub prompt_excludes: Option<PromptMatch>,
     /// Stable tool-call ID whose result, when submitted by another role, must
     /// wait until this role has reached a terminal model response.
     ///

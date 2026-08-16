@@ -3,61 +3,81 @@
 #
 # `ah plan new --parallel-tracks`: one plan per track plus a coordination
 # master. Each track's prompt carries a "Focus on the <track> track" suffix, so
-# the rules key off that and a per-track file proves the suffix was actually
+# the roles key off that and a per-track document proves the suffix was actually
 # threaded through rather than every track getting the same prompt.
+#
+# The two tracks are generated CONCURRENTLY, which is what per-role playback
+# cursors are for: each role answers from its own position, so two requests in
+# flight at once cannot consume each other's turn.
 
-meta:
-  name: plan-tracks
-  description: One plan per parallel track plus the master file
-  modes: [plan-tracks]
+name: plan-tracks
+description: One plan per parallel track plus the master file
 
-rules:
-  - id: backend
-    prompt_contains: ['Focus on the backend track']
-    responses:
-      - |
-        #+TITLE: Backend Plan
+server:
+  mode: mock
+  roles:
+    backend:
+      promptContains: 'Focus on the backend track'
+    frontend:
+      promptContains: 'Focus on the frontend track'
 
-        * Document
-          :PROPERTIES:
-          :current_milestone: M0
-          :END:
+timeline:
+  - role: backend
+    userInputs:
+      - relativeTime: 0
+        input: 'Focus on the backend track'
+  - role: backend
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: |
+              #+TITLE: Backend Plan
 
-        * Milestones
+              * Document
+                :PROPERTIES:
+                :current_milestone: M0
+                :END:
 
-        ** M0: Backend bootstrap
-           :PROPERTIES:
-           :status: planned
-           :END:
+              * Milestones
 
-        *** Deliverables
-            - [ ] Service skeleton
+              ** M0: Backend bootstrap
+                 :PROPERTIES:
+                 :status: planned
+                 :END:
 
-        *** Verification
-            - test_name: backend_builds
-              status: pending
+              *** Deliverables
+                  - [ ] Service skeleton
 
-  - id: frontend
-    prompt_contains: ['Focus on the frontend track']
-    responses:
-      - |
-        #+TITLE: Frontend Plan
+              *** Verification
+                  - test_name: backend_builds
+                    status: pending
 
-        * Document
-          :PROPERTIES:
-          :current_milestone: M0
-          :END:
+  - role: frontend
+    userInputs:
+      - relativeTime: 0
+        input: 'Focus on the frontend track'
+  - role: frontend
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: |
+              #+TITLE: Frontend Plan
 
-        * Milestones
+              * Document
+                :PROPERTIES:
+                :current_milestone: M0
+                :END:
 
-        ** M0: Frontend bootstrap
-           :PROPERTIES:
-           :status: planned
-           :END:
+              * Milestones
 
-        *** Deliverables
-            - [ ] App shell
+              ** M0: Frontend bootstrap
+                 :PROPERTIES:
+                 :status: planned
+                 :END:
 
-        *** Verification
-            - test_name: frontend_builds
-              status: pending
+              *** Deliverables
+                  - [ ] App shell
+
+              *** Verification
+                  - test_name: frontend_builds
+                    status: pending

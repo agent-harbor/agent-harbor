@@ -4,24 +4,42 @@
 # `ah spec new --quick`: one combined document from `spec-generation.md`, then
 # stop. Quick mode "skips refinement entirely" (Spec-Writing.md §/quickspec),
 # so a scenario that answered a refinement prompt would prove the mode wrong.
+#
+# This is an UPSTREAM scenario: the responses below are what the mocked LLM
+# provider returns to the real agent CLI, not what the agent prints. The agent
+# is the real binary and renders that answer through its own output path.
+#
+# Each loop phase is a ROLE, matched by a marker unique to that phase's ah-lib
+# template, and each role's timeline entries are its successive turns. Roles
+# hold independent playback cursors, so two phases that run concurrently do not
+# consume each other's answers.
 
-meta:
-  name: spec-new-quick
-  description: Quick mode generates Spec.md and stops
-  modes: [spec-new-quick]
+name: spec-new-quick
+description: Quick mode generates Spec.md and stops
 
-rules:
-  - id: spec-generation
-    prompt_contains: ['senior technical writer and architect']
-    responses:
-      - |
-        # Task Manager Specification
+server:
+  mode: mock
+  roles:
+    spec_generation:
+      promptContains: 'senior technical writer and architect'
 
-        ## Overview
+timeline:
+  - role: spec_generation
+    userInputs:
+      - relativeTime: 0
+        input: 'senior technical writer and architect'
+  - role: spec_generation
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: |
+              # Task Manager Specification
 
-        A task manager with offline-first sync.
+              ## Overview
 
-        ## Requirements
+              A task manager with offline-first sync.
 
-        - Tasks have a title, a state and an owner.
-        - Edits made offline reconcile on reconnect.
+              ## Requirements
+
+              - Tasks have a title, a state and an owner.
+              - Edits made offline reconcile on reconnect.

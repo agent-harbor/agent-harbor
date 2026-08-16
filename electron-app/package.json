@@ -21,9 +21,9 @@
     "test": "node ../node_modules/playwright/cli.js test",
     "test:headed": "node ../node_modules/playwright/cli.js test --headed",
     "test:debug": "node ../node_modules/playwright/cli.js test --debug",
-    "test:live": "node ../node_modules/playwright/cli.js test --project=live",
-    "test:live:headed": "node ../node_modules/playwright/cli.js test --project=live --headed",
-    "test:live:write": "RUN_WRITE_TESTS=true node ../node_modules/playwright/cli.js test --project=live"
+    "test:live": "AH_RUN_LIVE_BROWSER_TESTS=1 node ../node_modules/playwright/cli.js test --project=live",
+    "test:live:headed": "AH_RUN_LIVE_BROWSER_TESTS=1 node ../node_modules/playwright/cli.js test --project=live --headed",
+    "test:live:write": "AH_RUN_LIVE_BROWSER_TESTS=1 RUN_WRITE_TESTS=true node ../node_modules/playwright/cli.js test --project=live"
   },
   "dependencies": {
     "electron-store": "^10.0.0",

@@ -7,11 +7,16 @@
 # review → refine → review until the score reaches the bar, then hand the live
 # previews to the developer through the feedback subsystem.
 #
-# The two styles get their own review rules rather than sharing one, so each
+# Every phase is a spawned agent SESSION, so the artifacts below are written by
+# the real agent's own Write tool in the run's workspace. The concept directory
+# and the reviewer's output path are chosen by the LOOP, inside a temporary
+# workspace, so they are read back off the live prompt rather than spelled out.
+#
+# The two styles get their own review roles rather than sharing one, so each
 # concept walks its own score curve — 6, then 9 — instead of the second concept
-# inheriting the first one's exhausted turn counter and being scored "already
-# good" on its first look. That is also what proves the loop reviews each
-# concept separately rather than sending one prompt per round.
+# inheriting the first one's exhausted cursor and being scored "already good" on
+# its first look. That is also what proves the loop reviews each concept
+# separately rather than sending one prompt per round.
 #
 # Nothing here selects a winner. Selection is the DEVELOPER's, and
 # `sdk.feedback.ask` queues the request rather than blocking on an answer, so an
@@ -19,101 +24,218 @@
 # finalization phase therefore does not run, and the test says so rather than
 # pretending a choice was made.
 
-meta:
-  name: design-logo
-  description: two logo concepts explored, reviewed and refined to the score bar
-  modes: [design-rigid, design-agentic]
+name: design-logo
+description: two logo concepts explored, reviewed and refined to the score bar
 
-rules:
+server:
+  mode: mock
+  roles:
+    explore_minimalist:
+      promptContains: ['exploring concurrent, deliberately different', 'Minimalist']
+    explore_brutalist:
+      promptContains: ['exploring concurrent, deliberately different', 'Brutalist']
+    review_minimalist:
+      promptContains: ['You are a visual design reviewer', 'Minimalist']
+    review_brutalist:
+      promptContains: ['You are a visual design reviewer', 'Brutalist']
+    refine:
+      promptContains: ['in response to a visual', 'review']
+    agentic_campaign:
+      promptContains: ['# Design Logo', 'You are orchestrating a logo design process']
+
+timeline:
   # Phase 1 — concurrent exploration, one session per style direction.
-  - id: explore-minimalist
-    prompt_contains: ['exploring concurrent, deliberately different', 'Minimalist']
-    write_files: true
-    capture:
-      CONCEPT: { after: 'Write ONLY inside `', before: '/`' }
-    responses:
-      - |
-        <<<FILE {{CONCEPT}}/logo.svg>>>
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Mark">
-          <rect width="64" height="64" fill="#0f172a"/>
-          <circle cx="32" cy="32" r="14" fill="none" stroke="#f8fafc" stroke-width="4"/>
-        </svg>
-        <<<END FILE>>>
-        <<<FILE {{CONCEPT}}/preview.html>>>
-        <main><h1>Minimalist</h1><img src="logo.svg" width="128" height="128" alt="Mark"></main>
-        <<<END FILE>>>
+  - role: explore_minimalist
+    userInputs:
+      - relativeTime: 0
+        input: 'exploring concurrent, deliberately different'
+  - role: explore_minimalist
+    agentEdits:
+      files:
+        - path: '${prompt_between:Write ONLY inside `|/`}/logo.svg'
+          content: |
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Mark">
+              <rect width="64" height="64" fill="#0f172a"/>
+              <circle cx="32" cy="32" r="14" fill="none" stroke="#f8fafc" stroke-width="4"/>
+            </svg>
+          mode: create
+          linesAdded: 4
+          linesRemoved: 0
+        - path: '${prompt_between:Write ONLY inside `|/`}/preview.html'
+          content: |
+            <main><h1>Minimalist</h1><img src="logo.svg" width="128" height="128" alt="Mark"></main>
+          mode: create
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+  - role: explore_minimalist
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'The minimalist direction is on disk.'
 
-  - id: explore-brutalist
-    prompt_contains: ['exploring concurrent, deliberately different', 'Brutalist']
-    write_files: true
-    capture:
-      CONCEPT: { after: 'Write ONLY inside `', before: '/`' }
-    responses:
-      - |
-        <<<FILE {{CONCEPT}}/logo.svg>>>
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Slab">
-          <rect width="64" height="64" fill="#fde047"/>
-          <rect x="10" y="10" width="44" height="44" fill="#111111"/>
-        </svg>
-        <<<END FILE>>>
-        <<<FILE {{CONCEPT}}/preview.html>>>
-        <main><h1>BRUTALIST</h1><img src="logo.svg" width="128" height="128" alt="Slab"></main>
-        <<<END FILE>>>
+  - role: explore_brutalist
+    userInputs:
+      - relativeTime: 0
+        input: 'exploring concurrent, deliberately different'
+  - role: explore_brutalist
+    agentEdits:
+      files:
+        - path: '${prompt_between:Write ONLY inside `|/`}/logo.svg'
+          content: |
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Slab">
+              <rect width="64" height="64" fill="#fde047"/>
+              <rect x="10" y="10" width="44" height="44" fill="#111111"/>
+            </svg>
+          mode: create
+          linesAdded: 4
+          linesRemoved: 0
+        - path: '${prompt_between:Write ONLY inside `|/`}/preview.html'
+          content: |
+            <main><h1>BRUTALIST</h1><img src="logo.svg" width="128" height="128" alt="Slab"></main>
+          mode: create
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+  - role: explore_brutalist
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'The brutalist direction is on disk.'
 
   # Phase 2 — screenshot-driven visual iteration. Round 1 is below the bar and
   # carries findings; round 2, after the refinement, clears it.
-  - id: review-minimalist
-    prompt_contains: ['You are a visual design reviewer', 'Minimalist']
-    write_files: true
-    capture:
-      OUTPUT: { after: 'Write `', before: '`' }
-    responses:
-      - |
-        <<<FILE {{OUTPUT}}>>>
-        { "score": 6, "findings": ["The mark loses its counter at 16px.", "Stroke weight is uneven against the frame."] }
-        <<<END FILE>>>
-      - |
-        <<<FILE {{OUTPUT}}>>>
-        { "score": 9, "findings": [] }
-        <<<END FILE>>>
+  - role: review_minimalist
+    userInputs:
+      - relativeTime: 0
+        input: 'You are a visual design reviewer'
+  - role: review_minimalist
+    agentEdits:
+      files:
+        - path: '${prompt_between:Write `|`}'
+          content: '{ "score": 6, "findings": ["The mark loses its counter at 16px.", "Stroke weight is uneven against the frame."] }'
+          mode: create
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+  - role: review_minimalist
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Scored the minimalist concept 6.'
 
-  - id: review-brutalist
-    prompt_contains: ['You are a visual design reviewer', 'Brutalist']
-    write_files: true
-    capture:
-      OUTPUT: { after: 'Write `', before: '`' }
-    responses:
-      - |
-        <<<FILE {{OUTPUT}}>>>
-        { "score": 6, "findings": ["Contrast between the slab and the field is below AA at small sizes."] }
-        <<<END FILE>>>
-      - |
-        <<<FILE {{OUTPUT}}>>>
-        { "score": 9, "findings": [] }
-        <<<END FILE>>>
+  - role: review_minimalist
+    userInputs:
+      - relativeTime: 0
+        input: 'You are a visual design reviewer'
+  - role: review_minimalist
+    agentEdits:
+      files:
+        - path: '${prompt_between:Write `|`}'
+          content: '{ "score": 9, "findings": [] }'
+          mode: create
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+  - role: review_minimalist
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Scored the minimalist concept 9.'
+
+  - role: review_brutalist
+    userInputs:
+      - relativeTime: 0
+        input: 'You are a visual design reviewer'
+  - role: review_brutalist
+    agentEdits:
+      files:
+        - path: '${prompt_between:Write `|`}'
+          content: '{ "score": 6, "findings": ["Contrast between the slab and the field is below AA at small sizes."] }'
+          mode: create
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+  - role: review_brutalist
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Scored the brutalist concept 6.'
+
+  - role: review_brutalist
+    userInputs:
+      - relativeTime: 0
+        input: 'You are a visual design reviewer'
+  - role: review_brutalist
+    agentEdits:
+      files:
+        - path: '${prompt_between:Write `|`}'
+          content: '{ "score": 9, "findings": [] }'
+          mode: create
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+  - role: review_brutalist
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Scored the brutalist concept 9.'
 
   # The refinement acts on the findings in the concept's own directory, which is
   # what the next review reads. Writing the marker file beside the artifact is
-  # how the test tells a refinement that RAN from one that only answered.
-  - id: refine
-    prompt_contains: ['in response to a visual', 'review']
-    write_files: true
-    capture:
-      CONCEPT: { after: 'concept in `', before: '/`' }
-    responses:
-      - |
-        <<<FILE {{CONCEPT}}/refined.txt>>>
-        Acted on every finding: the counter is opened up and the contrast raised.
-        <<<END FILE>>>
+  # how the test tells a refinement that RAN from one that only answered. Both
+  # concepts are refined, so the role has a turn for each.
+  - role: refine
+    userInputs:
+      - relativeTime: 0
+        input: 'in response to a visual'
+  - role: refine
+    agentEdits:
+      files:
+        - path: '${prompt_between:concept in `|/`}/refined.txt'
+          content: "Acted on every finding: the counter is opened up and the contrast raised.\n"
+          mode: create
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+  - role: refine
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Refined the concept against the findings.'
+
+  - role: refine
+    userInputs:
+      - relativeTime: 0
+        input: 'in response to a visual'
+  - role: refine
+    agentEdits:
+      files:
+        - path: '${prompt_between:concept in `|/`}/refined.txt'
+          content: "Acted on every finding: the counter is opened up and the contrast raised.\n"
+          mode: create
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+  - role: refine
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Refined the concept against the findings.'
 
   # `--loop agentic`: the Manager playbook, handed to a supervising agent that
   # runs the campaign itself. As with the other agentic modes, the scripted
   # supervisor ends its turn rather than driving a campaign it cannot honestly
   # drive; the test asserts the hand-off. See `drive_design_agentic`.
-  - id: agentic-campaign
-    prompt_contains: ['# Design Logo', 'You are orchestrating a logo design process']
-    responses:
-      - |
-        I spawned one implementation agent per direction, reviewed the rendered previews,
-        iterated until each concept held up at small sizes, and handed the developer the live
-        previews to choose from. My turn is done.
+  - role: agentic_campaign
+    userInputs:
+      - relativeTime: 0
+        input: 'You are orchestrating a logo design process'
+  - role: agentic_campaign
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: |
+              I spawned one implementation agent per direction, reviewed the rendered previews,
+              iterated until each concept held up at small sizes, and handed the developer the live
+              previews to choose from. My turn is done.

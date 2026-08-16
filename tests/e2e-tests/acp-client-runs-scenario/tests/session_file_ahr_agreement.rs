@@ -3600,13 +3600,15 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
         .as_ref()
         .and_then(|server| server.roles.as_ref())
         .and_then(|roles| roles.get("sub_agent"))
-        .and_then(|role| role.prompt_contains.as_deref());
+        .and_then(|role| role.prompt_contains.as_ref())
+        .and_then(ah_scenario_format::PromptMatch::sole_literal);
     let codex_cleanup_agent_prompt_marker = scenario
         .server
         .as_ref()
         .and_then(|server| server.roles.as_ref())
         .and_then(|roles| roles.get("cleanup_agent"))
-        .and_then(|role| role.prompt_contains.as_deref());
+        .and_then(|role| role.prompt_contains.as_ref())
+        .and_then(ah_scenario_format::PromptMatch::sole_literal);
     let codex_cleanup_agent_hold_until_interrupt = scenario
         .server
         .as_ref()

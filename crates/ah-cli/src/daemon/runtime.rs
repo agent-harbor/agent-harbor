@@ -949,6 +949,16 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             .ok()
             .filter(|url| !url.trim().is_empty())
             .or_else(|| state.config.execution.default_llm_provider_url.clone());
+        // The env form means the SAME thing as the config option, so it has to
+        // reach the same places. `POST /tasks` injects
+        // `execution.default_llm_provider_url` as a task's `llmProvider` when
+        // the caller named none, which is how a SPAWNED SESSION is pinned at
+        // the deployment's proxy — and a daemon configured only through the
+        // environment left that half unset, so its asks were proxied while its
+        // sessions went to whatever provider the agent found for itself.
+        if let Some(ref url) = ask_llm_provider_url {
+            state.config.execution.default_llm_provider_url = Some(url.clone());
+        }
         state.ask_service = std::sync::Arc::new(
             crate::ask_engine::CliAskService::from_ambient_config(ask_llm_provider_url),
         );

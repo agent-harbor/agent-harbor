@@ -85,6 +85,30 @@ const DEFAULT_PROFILE_NAME = process.env.AGENT_BROWSER_PROFILE || 'default';
 const SKIP_LIVE_TESTS_ENV = 'SKIP_LIVE_TESTS';
 
 /**
+ * The variable a caller sets to say "yes, drive my real, logged-in accounts".
+ *
+ * These tests are not mocked and cannot be: they exist to check the real chat
+ * UIs, so they open a real browser on the developer's authenticated profile and
+ * submit real prompts — spending real quota on a real (often paid) plan. That
+ * has to be something the caller ASKS for.
+ *
+ * The gate used to be opt-OUT (`SKIP_LIVE_TESTS`), which is the wrong polarity:
+ * `playwright test` with no arguments runs every project, the `live` project
+ * re-enables the files the global config ignores, and the only backstop left
+ * was "does this developer happen to have a profile?" — which is true for
+ * exactly the developers whose accounts would be spent. `SKIP_LIVE_TESTS` is
+ * still honoured so existing scripts keep working; it simply no longer has to
+ * be remembered.
+ */
+const RUN_LIVE_TESTS_ENV = 'AH_RUN_LIVE_BROWSER_TESTS';
+
+/** Whether the caller explicitly opted in to driving real accounts. */
+function liveTestsOptedIn(): boolean {
+  const value = process.env[RUN_LIVE_TESTS_ENV];
+  return value === 'true' || value === '1';
+}
+
+/**
  * Environment variable to force headless mode.
  * @deprecated Use LIVE_TESTS_MODE instead
  */
@@ -358,6 +382,11 @@ export function getLiveTestProfilePath(profileName: string = DEFAULT_PROFILE_NAM
  * @returns true if live tests should run, false if they should be skipped
  */
 export function shouldRunLiveTests(profileName: string = DEFAULT_PROFILE_NAME): boolean {
+  // Opt-in first: without it, nothing here touches a real account.
+  if (!liveTestsOptedIn()) {
+    return false;
+  }
+
   // Check environment variables
   if (process.env[SKIP_LIVE_TESTS_ENV] === 'true' || process.env[SKIP_LIVE_TESTS_ENV] === '1') {
     return false;
@@ -381,6 +410,10 @@ export function shouldRunLiveTests(profileName: string = DEFAULT_PROFILE_NAME): 
  * @returns Reason string or null if tests should run
  */
 export function getLiveTestSkipReason(profileName: string = DEFAULT_PROFILE_NAME): string | null {
+  if (!liveTestsOptedIn()) {
+    return `${RUN_LIVE_TESTS_ENV} is not set; these tests drive real, logged-in accounts and spend real quota`;
+  }
+
   if (process.env[SKIP_LIVE_TESTS_ENV] === 'true' || process.env[SKIP_LIVE_TESTS_ENV] === '1') {
     return `${SKIP_LIVE_TESTS_ENV} environment variable is set`;
   }

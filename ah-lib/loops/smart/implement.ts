@@ -54,6 +54,7 @@ async function heartbeat(
 
   await runSession(`heartbeat after ${milestone.id} iteration ${iteration}`, {
     role: 'supervisor',
+    agent: ctx.agent,
     prompt: renderWorkflowTemplate('milestone-execution/manager-heartbeat.md', {
       MILESTONE_ID: String(milestone.id),
       MILESTONE_FILE: ctx.file,

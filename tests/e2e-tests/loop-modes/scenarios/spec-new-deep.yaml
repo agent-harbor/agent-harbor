@@ -2,44 +2,71 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # `ah spec new --deep`: PRD, Architecture and API each from their own template,
-# then the index, then the handoff into refinement. Three distinct rules — a
+# then the index, then the handoff into refinement. Three distinct ROLES — a
 # single catch-all would pass even if the loop sent the same template three
 # times, which is the failure this mode is most likely to have.
+#
+# The role markers are each template's own opening line
+# (`ah-lib/workflows/spec-{prd,architecture,api}.md`), and they are mutually
+# exclusive on purpose: role selection scans the declared roles in unspecified
+# order, so a marker that could match two phases would make the answer a coin
+# toss.
 
-meta:
-  name: spec-new-deep
-  description: Deep mode generates the document set and hands off to refinement
-  modes: [spec-new-deep]
+name: spec-new-deep
+description: Deep mode generates the document set and hands off to refinement
 
-rules:
-  - id: prd
-    prompt_contains: ['Product Requirements Document']
-    responses:
-      - |
-        # Product Requirements Document
+server:
+  mode: mock
+  roles:
+    prd:
+      promptContains: 'senior product manager'
+    architecture:
+      promptContains: 'senior systems architect'
+    api:
+      promptContains: 'senior API designer'
 
-        ## Problem
+timeline:
+  - role: prd
+    userInputs:
+      - relativeTime: 0
+        input: 'senior product manager'
+  - role: prd
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: |
+              # Product Requirements Document
 
-        Task state is lost when the network drops.
+              ## Problem
 
-  - id: architecture
-    prompt_contains: ['Architecture']
-    prompt_excludes: ['Product Requirements Document']
-    responses:
-      - |
-        # Architecture
+              Task state is lost when the network drops.
 
-        ## Reliability
+  - role: architecture
+    userInputs:
+      - relativeTime: 0
+        input: 'senior systems architect'
+  - role: architecture
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: |
+              # Architecture
 
-        - Keep the first release simple.
+              ## Reliability
 
-  - id: api
-    prompt_contains: ['API']
-    prompt_excludes: ['Product Requirements Document', 'Architecture']
-    responses:
-      - |
-        # API
+              - Keep the first release simple.
 
-        ## Endpoints
+  - role: api
+    userInputs:
+      - relativeTime: 0
+        input: 'senior API designer'
+  - role: api
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: |
+              # API
 
-        - `GET /tasks`
+              ## Endpoints
+
+              - `GET /tasks`

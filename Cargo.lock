@@ -11426,9 +11426,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ci-skip-tracker",
- "serde",
  "serde_json",
- "serde_yaml",
  "tempfile",
  "ureq 2.12.1",
  "which 7.0.3",
