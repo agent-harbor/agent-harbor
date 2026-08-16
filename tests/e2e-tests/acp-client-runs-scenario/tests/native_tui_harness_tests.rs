@@ -53,6 +53,14 @@ struct GooseDatabaseState {
     messages: Vec<(String, String, serde_json::Value)>,
 }
 
+#[derive(Debug, PartialEq)]
+struct CopilotSessionState {
+    events_path: PathBuf,
+    event_count: usize,
+    session_start: serde_json::Value,
+    messages: Vec<(String, String)>,
+}
+
 fn read_goose_database_state(database: &std::path::Path) -> Result<Option<GooseDatabaseState>> {
     if !database.is_file() {
         return Ok(None);
@@ -102,10 +110,102 @@ fn read_goose_database_state(database: &std::path::Path) -> Result<Option<GooseD
     }))
 }
 
+fn read_copilot_session_states(session_root: &std::path::Path) -> Result<Vec<CopilotSessionState>> {
+    if !session_root.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let mut states = Vec::new();
+    for entry in std::fs::read_dir(session_root)
+        .with_context(|| format!("read Copilot session root {}", session_root.display()))?
+    {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let session_directory = entry.path();
+        let events_path = session_directory.join("events.jsonl");
+        if !events_path.is_file() {
+            continue;
+        }
+        let session_id = session_directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("Copilot session directory has no UTF-8 name")?;
+        Uuid::parse_str(session_id)
+            .with_context(|| format!("invalid Copilot session UUID directory {session_id:?}"))?;
+
+        let contents = std::fs::read_to_string(&events_path)
+            .with_context(|| format!("read Copilot event log {}", events_path.display()))?;
+        anyhow::ensure!(
+            contents.ends_with('\n'),
+            "Copilot event log has an incomplete trailing record: {}",
+            events_path.display()
+        );
+        let mut session_start = None;
+        let mut messages = Vec::new();
+        let mut event_count = 0;
+        for (line_index, line) in contents.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            event_count += 1;
+            let event: serde_json::Value = serde_json::from_str(line).with_context(|| {
+                format!(
+                    "parse Copilot event {}:{}",
+                    events_path.display(),
+                    line_index + 1
+                )
+            })?;
+            let event_type = event.get("type").and_then(serde_json::Value::as_str);
+            match event_type {
+                Some("session.start") => {
+                    anyhow::ensure!(
+                        session_start.is_none(),
+                        "duplicate session.start in {}",
+                        events_path.display()
+                    );
+                    session_start = event.get("data").cloned();
+                }
+                Some(event_type @ ("user.message" | "assistant.message")) => {
+                    let content = event
+                        .get("data")
+                        .and_then(|data| data.get("content"))
+                        .and_then(serde_json::Value::as_str)
+                        .with_context(|| {
+                            format!(
+                                "missing semantic content in {}:{}",
+                                events_path.display(),
+                                line_index + 1
+                            )
+                        })?;
+                    if !content.is_empty() {
+                        messages.push((event_type.to_string(), content.to_string()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        states.push(CopilotSessionState {
+            events_path,
+            event_count,
+            session_start: session_start.with_context(|| {
+                format!(
+                    "missing session.start in {}",
+                    session_directory.join("events.jsonl").display()
+                )
+            })?,
+            messages,
+        });
+    }
+    states.sort_by(|left, right| left.events_path.cmp(&right.events_path));
+    Ok(states)
+}
+
 impl PersistentTestLog {
     fn new(test_name: &str) -> Result<Self> {
-        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target/test-logs/native-tui-goose-live");
+        let directory =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-logs/native-tui-live");
         std::fs::create_dir_all(&directory)
             .with_context(|| format!("create test log directory {}", directory.display()))?;
         let path = directory.join(format!(
@@ -434,6 +534,271 @@ async fn live_goose_direct_pty_send_prompt_projects_session_events() -> Result<(
         log.failure_hint()
     );
     log.append(format!("events={events:#?}\nresult=ok"))?;
+    Ok(())
+}
+
+/// Exercise the aggregate-default packaged Copilot route: direct PTY on Unix
+/// and the required recorder fallback on Windows. Success requires both the
+/// exact authoritative `events.jsonl` conversation and the exact assistant
+/// event projected by the reusable Copilot session watcher.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_copilot_direct_pty_send_prompt_projects_session_events() -> Result<()> {
+    let log = PersistentTestLog::new("live-copilot-direct-pty-send-prompt-projects-events")?;
+    let temp = TempDir::new().context("create isolated direct-PTY Copilot workspace")?;
+    let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+    let session_root = temp.path().join(".copilot/session-state");
+    log.append(format!(
+        "workspace={}\nscenario={}\nsession_root={}",
+        temp.path().display(),
+        scenario_path.display(),
+        session_root.display()
+    ))?;
+    anyhow::ensure!(
+        scenario_path.is_file(),
+        "live Copilot scenario is missing; {}",
+        log.failure_hint()
+    );
+
+    // Retain the aggregate defaults. In particular, do not opt into the
+    // recorder on Unix: this regression covers NativeTuiHarness's direct PTY
+    // writer and send_prompt path, not a headless/prompt-mode substitute.
+    let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
+        .agent_type(AgentType::Copilot)
+        .working_dir(temp.path().to_path_buf())
+        .timeout(Duration::from_secs(60))
+        .idle_timeout(Duration::from_secs(8))
+        .build()
+        .await
+        .with_context(|| format!("build direct-PTY Copilot harness; {}", log.failure_hint()))?;
+    anyhow::ensure!(
+        harness.is_using_recorder() == cfg!(windows),
+        "aggregate-default Copilot routing changed: recorder={}, windows={}; {}",
+        harness.is_using_recorder(),
+        cfg!(windows),
+        log.failure_hint()
+    );
+
+    let drive_result =
+        tokio::time::timeout(Duration::from_secs(90), harness.send_prompt("What is 2+2?")).await;
+    // Inspect the live state before cleanup terminates Copilot. Keep every
+    // fallible result until after cleanup so failures cannot leak the real CLI
+    // or mock proxy process.
+    let session_states_before_cleanup = read_copilot_session_states(&session_root);
+    let evidence_log_result = log.append(format!(
+        "session_states_before_cleanup={session_states_before_cleanup:#?}\n\
+         drive_result={drive_result:#?}"
+    ));
+    let cleanup_result = harness.cleanup().await;
+    let cleanup_log_result = log.append(format!("cleanup_result={cleanup_result:#?}"));
+    evidence_log_result?;
+    cleanup_log_result?;
+
+    let events = drive_result
+        .with_context(|| {
+            format!(
+                "direct-PTY Copilot drive exceeded 90s; {}",
+                log.failure_hint()
+            )
+        })?
+        .with_context(|| format!("direct-PTY Copilot drive failed; {}", log.failure_hint()))?;
+    cleanup_result
+        .with_context(|| format!("clean up direct-PTY Copilot; {}", log.failure_hint()))?;
+    let session_states_before_cleanup = session_states_before_cleanup.with_context(|| {
+        format!(
+            "inspect direct-PTY Copilot events.jsonl; {}",
+            log.failure_hint()
+        )
+    })?;
+
+    anyhow::ensure!(
+        session_states_before_cleanup.len() == 1,
+        "packaged Copilot did not persist exactly one isolated session: \
+         {session_states_before_cleanup:#?}; {}",
+        log.failure_hint()
+    );
+    let state = &session_states_before_cleanup[0];
+    let ambient_session_root = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/nonexistent-ambient-home"))
+        .join(".copilot/session-state");
+    anyhow::ensure!(
+        state.events_path.starts_with(&session_root)
+            && !state.events_path.starts_with(&ambient_session_root),
+        "Copilot state escaped the isolated test home: {}; {}",
+        state.events_path.display(),
+        log.failure_hint()
+    );
+    let persisted_session_id = state
+        .events_path
+        .parent()
+        .and_then(std::path::Path::file_name)
+        .and_then(|name| name.to_str())
+        .context("persisted Copilot events.jsonl has no session UUID parent")?;
+    anyhow::ensure!(
+        state.event_count == 7
+            && state.session_start["sessionId"] == persisted_session_id
+            && state.session_start["producer"] == "copilot-agent"
+            && state.session_start["copilotVersion"] == "1.0.40"
+            && state.session_start["context"]["cwd"] == temp.path().to_string_lossy().as_ref(),
+        "unexpected packaged Copilot session.start metadata: {:#?}; {}",
+        state.session_start,
+        log.failure_hint()
+    );
+    anyhow::ensure!(
+        state.messages
+            == vec![
+                ("user.message".to_string(), "What is 2+2?".to_string()),
+                (
+                    "assistant.message".to_string(),
+                    "The answer is 4.".to_string()
+                ),
+            ],
+        "packaged Copilot did not persist the exact ordered direct-PTY \
+         request/response pair: {state:#?}; {}",
+        log.failure_hint()
+    );
+    anyhow::ensure!(
+        matches!(
+            events.as_slice(),
+            [TestEvent::Text { content, .. }] if content == "The answer is 4."
+        ),
+        "direct-PTY Copilot returned incorrect projected session events: {events:#?}; {}",
+        log.failure_hint()
+    );
+    log.append(format!("events={events:#?}\nresult=ok"))?;
+    Ok(())
+}
+
+/// Run the packaged Copilot TUI behind the production recorder. This covers
+/// recorder-side root discovery and AHR fusion independently of the harness's
+/// direct session watcher.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_copilot_events_jsonl_is_captured_in_ahr() -> Result<()> {
+    let log = PersistentTestLog::new("live-copilot-events-jsonl-is-captured-in-ahr")?;
+    let temp = TempDir::new().context("create isolated recorder-backed Copilot workspace")?;
+    let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+    let session_root = temp.path().join(".copilot/session-state");
+    let ahr_path = temp.path().join("copilot-live.ahr");
+    log.append(format!(
+        "workspace={}\nscenario={}\nsession_root={}\nahr={}",
+        temp.path().display(),
+        scenario_path.display(),
+        session_root.display(),
+        ahr_path.display()
+    ))?;
+    anyhow::ensure!(
+        scenario_path.is_file(),
+        "live Copilot scenario is missing; {}",
+        log.failure_hint()
+    );
+
+    let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
+        .agent_type(AgentType::Copilot)
+        .working_dir(temp.path().to_path_buf())
+        .timeout(Duration::from_secs(60))
+        .idle_timeout(Duration::from_secs(8))
+        .use_recorder(true)
+        .ahr_output_file(&ahr_path)
+        .build()
+        .await
+        .with_context(|| {
+            format!(
+                "build recorder-backed Copilot harness; {}",
+                log.failure_hint()
+            )
+        })?;
+
+    let drive_result =
+        tokio::time::timeout(Duration::from_secs(90), harness.send_prompt("What is 2+2?")).await;
+    let states_before_cleanup = read_copilot_session_states(&session_root);
+    let evidence_log_result = log.append(format!(
+        "states_before_cleanup={states_before_cleanup:#?}\ndrive_result={drive_result:#?}"
+    ));
+    let cleanup_result = harness.cleanup().await;
+    let cleanup_log_result = log.append(format!("cleanup_result={cleanup_result:#?}"));
+    evidence_log_result?;
+    cleanup_log_result?;
+
+    let events = drive_result
+        .with_context(|| {
+            format!(
+                "recorder-backed Copilot drive exceeded 90s; {}",
+                log.failure_hint()
+            )
+        })?
+        .with_context(|| {
+            format!(
+                "recorder-backed Copilot drive failed; {}",
+                log.failure_hint()
+            )
+        })?;
+    cleanup_result
+        .with_context(|| format!("clean up recorder-backed Copilot; {}", log.failure_hint()))?;
+    let states_before_cleanup = states_before_cleanup.with_context(|| {
+        format!(
+            "inspect recorder-backed Copilot events.jsonl; {}",
+            log.failure_hint()
+        )
+    })?;
+    anyhow::ensure!(
+        states_before_cleanup.len() == 1
+            && states_before_cleanup[0].messages
+                == vec![
+                    ("user.message".to_string(), "What is 2+2?".to_string()),
+                    (
+                        "assistant.message".to_string(),
+                        "The answer is 4.".to_string()
+                    ),
+                ],
+        "recorder-backed Copilot did not persist the exact isolated turn: {states_before_cleanup:#?}; {}",
+        log.failure_hint()
+    );
+    anyhow::ensure!(
+        events.iter().any(|event| matches!(
+            event,
+            TestEvent::Text { content, .. } if content == "The answer is 4."
+        )),
+        "recorder-backed Copilot watcher did not project the exact answer: {events:#?}; {}",
+        log.failure_hint()
+    );
+
+    let mut reader = ah_recorder::AhrReader::new(&ahr_path)
+        .with_context(|| format!("open live Copilot AHR; {}", log.failure_hint()))?;
+    let ahr_events = reader
+        .read_all_events()
+        .with_context(|| format!("read live Copilot AHR; {}", log.failure_hint()))?;
+    let mut recorded_session_events = Vec::new();
+    for event in &ahr_events {
+        if let ah_recorder::AhrEvent::AgentEvent { payload, .. } = event {
+            recorded_session_events.push(
+                serde_json::from_slice::<SessionEvent>(payload).with_context(|| {
+                    format!("parse live Copilot AHR agent event; {}", log.failure_hint())
+                })?,
+            );
+        }
+    }
+    let recorded_agent_events = recorded_session_events
+        .iter()
+        .filter(|event| !matches!(event, SessionEvent::Orchestration(_)))
+        .collect::<Vec<_>>();
+    log.append(format!(
+        "events={events:#?}\nahr_events={ahr_events:#?}\nrecorded_session_events={recorded_session_events:#?}\nrecorded_agent_events={recorded_agent_events:#?}"
+    ))?;
+    anyhow::ensure!(
+        recorded_agent_events.len() == 2
+            && matches!(
+                recorded_agent_events[0],
+                SessionEvent::UserInput(input) if input.content == b"What is 2+2?"
+            )
+            && matches!(
+                recorded_agent_events[1],
+                SessionEvent::Thought(entry)
+                    if entry.thought == b"The answer is 4." && entry.reasoning.is_none()
+            ),
+        "Copilot AHR native events were not the exact ordered request/response pair: {recorded_agent_events:#?}; {}",
+        log.failure_hint()
+    );
+    log.append("result=ok")?;
     Ok(())
 }
 

@@ -3139,12 +3139,11 @@ impl NativeTuiHarness {
                 file_name.ends_with(".json") || file_name.ends_with(".jsonl")
             }
             AgentType::Copilot => {
-                // Copilot stores per-session state under ~/.copilot/session-state/
-                // <session-uuid>/ (workspace.yaml + checkpoints/) rather than a
-                // transcript JSONL. The RA-Copilot round-trip proves continuation via
-                // the authoritative filesystem effect (notes.md) + the recorder's
-                // .ahr, not via session-file watching, so this pattern is best-effort.
-                file_name == "workspace.yaml" || file_name.ends_with(".jsonl")
+                // Copilot 1.0.40's authoritative semantic stream is the exact
+                // per-session `events.jsonl`. `workspace.yaml`, checkpoints,
+                // and session.db contain metadata or task state and must never
+                // win newest-file selection over the conversation log.
+                file_name == "events.jsonl"
             }
             AgentType::Amp => {
                 // Amp caches threads under ~/.local/share/amp/threads/T-*.json.
@@ -3262,9 +3261,8 @@ impl NativeTuiHarness {
             AgentType::Copilot => {
                 // Copilot stores per-session state under
                 // ~/.copilot/session-state/<session-uuid>/ (HOME = per-test
-                // working_dir). find_newest_session_file searches child dirs under
-                // this root. The RA-Copilot continuation proof is notes.md, not the
-                // session file, so this is a best-effort location.
+                // working_dir). find_newest_session_file searches child dirs
+                // under this root for the authoritative events.jsonl stream.
                 self.working_dir.join(".copilot/session-state")
             }
             AgentType::Amp => {
@@ -3338,22 +3336,26 @@ impl NativeTuiHarness {
 
         let mut writer_guard = self.pty_writer.lock().unwrap();
         if let Some(ref mut writer) = *writer_guard {
-            if matches!(self.agent_type, AgentType::Goose) {
-                // Goose 1.28's rustyline editor defaults Ctrl+J (LF) to
-                // `Cmd::Newline`; terminal Enter is CR. `writeln!` therefore
-                // left the prompt parked in Goose's multiline composer while
-                // its already-created SQLite session remained message-free.
+            if matches!(self.agent_type, AgentType::Goose | AgentType::Copilot) {
+                // Goose 1.28's rustyline editor and Copilot 1.0.40's Ink input
+                // handler both distinguish Ctrl+J (LF) from terminal Enter
+                // (CR). `writeln!` therefore leaves text parked in their
+                // multiline composers while session metadata may still appear,
+                // creating a false impression that a turn was submitted.
                 // Write terminal Enter immediately after the prompt: both are
                 // ordinary bytes in the same PTY input stream, so no timing
                 // boundary is needed between them.
                 // https://github.com/block/goose/blob/v1.28.0/crates/goose-cli/src/session/input.rs
-                writer
-                    .write_all(input.as_bytes())
-                    .context("Failed to write Goose prompt to PTY")?;
-                writer.write_all(b"\r").context("Failed to submit Goose prompt to PTY")?;
+                writer.write_all(input.as_bytes()).with_context(|| {
+                    format!("Failed to write {:?} prompt to PTY", self.agent_type)
+                })?;
+                writer.write_all(b"\r").with_context(|| {
+                    format!("Failed to submit {:?} prompt to PTY", self.agent_type)
+                })?;
             } else {
                 // Preserve the established input convention for other agents;
-                // their native composers are outside this Goose-specific fix.
+                // their native composers are outside these evidenced
+                // composer-specific fixes.
                 writeln!(writer, "{}", input).context("Failed to write to PTY")?;
             }
             writer.flush().context("Failed to flush PTY")?;

@@ -37,6 +37,7 @@
 //! |-------+----------------------|
 //! | Claude Code | `~/.claude/projects/<encoded-path>/<session-id>.jsonl` |
 //! | Codex | `~/.codex/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl` |
+//! | GitHub Copilot | `<COPILOT_HOME or ~/.copilot>/session-state/<session-id>/events.jsonl` |
 //! | Goose | `<goose sessions dir>/sessions.db` (current, shared SQLite/WAL) or legacy `YYYYMMDD_HHMMSS.jsonl` (platform-specific directory; see `ah_core::agent_paths`) |
 //! | Grok Build | `~/.grok/sessions/<encoded-cwd>/<session-uuid>/chat_history.jsonl` |
 //! | OpenCode 1.1.x | `~/.local/share/opencode/storage/session/{projectID}/ses_*.json` |
@@ -75,6 +76,7 @@
 pub mod agy;
 pub mod claude_code;
 pub mod codex;
+pub mod copilot;
 pub mod gemini;
 pub mod goose;
 pub mod grok;
@@ -97,6 +99,7 @@ use tokio::sync::mpsc;
 pub use agy::AntiGravitySessionWatcher;
 pub use claude_code::ClaudeCodeSessionWatcher;
 pub use codex::CodexSessionWatcher;
+pub use copilot::CopilotSessionWatcher;
 pub use gemini::GeminiSessionWatcher;
 pub use goose::GooseSessionWatcher;
 pub use grok::GrokSessionWatcher;
@@ -478,6 +481,12 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
         raw
     };
 
+    // `COPILOT_HOME` may be any directory, so classify the schema-backed tail
+    // rather than assuming a literal `.copilot` ancestor.
+    if copilot::copilot_session_id_from_path(path).is_some() {
+        return AgentType::Copilot;
+    }
+
     // Claude Code: ~/.claude/projects/<encoded-path>/<session-id>.jsonl
     if path_str.contains(".claude/projects/") && path_str.ends_with(".jsonl") {
         return AgentType::ClaudeCode;
@@ -625,6 +634,7 @@ pub async fn create_watcher_for_path(
         AgentType::Grok => Box::new(GrokSessionWatcher::new(path.to_path_buf())),
         AgentType::Gemini => Box::new(GeminiSessionWatcher::new(path.to_path_buf())),
         AgentType::Qwen => Box::new(QwenSessionWatcher::new(path.to_path_buf())),
+        AgentType::Copilot => Box::new(CopilotSessionWatcher::new(path.to_path_buf())),
         AgentType::AntiGravity => Box::new(AntiGravitySessionWatcher::new(path.to_path_buf())),
         AgentType::Unknown(name) => {
             return Err(SessionWatcherError::UnsupportedAgent(name.clone()));

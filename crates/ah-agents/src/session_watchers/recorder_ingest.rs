@@ -38,8 +38,9 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::session_watchers::{
-    AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher, GooseSessionWatcher,
-    GrokSessionWatcher, OpenCodeSessionWatcher, SessionFileEvent, SessionFileWatcher,
+    AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher,
+    CopilotSessionWatcher, GooseSessionWatcher, GrokSessionWatcher, OpenCodeSessionWatcher,
+    SessionFileEvent, SessionFileWatcher,
 };
 
 /// Poll interval while waiting for the agent's native session file to appear.
@@ -132,7 +133,7 @@ pub struct NativeSessionWatchPlan {
 /// rotation / atomic replace) rather than an appended-to one. `len` and
 /// `modified` are deliberately kept out of it — a rotation can reproduce both.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-struct NativeSessionFileIdentity {
+pub(super) struct NativeSessionFileIdentity {
     primary: u64,
     secondary: u64,
 }
@@ -191,13 +192,16 @@ impl NativeSessionSourceProof {
 }
 
 impl NativeSessionFileIdentity {
-    fn is_available(self) -> bool {
+    pub(super) fn is_available(self) -> bool {
         self != Self::default()
     }
 }
 
 #[cfg(unix)]
-fn native_session_file_identity(_path: &Path, metadata: &Metadata) -> NativeSessionFileIdentity {
+pub(super) fn native_session_file_identity(
+    _path: &Path,
+    metadata: &Metadata,
+) -> NativeSessionFileIdentity {
     use std::os::unix::fs::MetadataExt as _;
 
     // `(st_dev, st_ino)` is already carried by the `stat` we performed, so no
@@ -234,7 +238,10 @@ fn native_session_file_identity(_path: &Path, metadata: &Metadata) -> NativeSess
 /// sentinel as unavailable and fails closed rather than forwarding from a path
 /// whose replacement cannot be detected.
 #[cfg(windows)]
-fn native_session_file_identity(path: &Path, _metadata: &Metadata) -> NativeSessionFileIdentity {
+pub(super) fn native_session_file_identity(
+    path: &Path,
+    _metadata: &Metadata,
+) -> NativeSessionFileIdentity {
     use std::os::windows::fs::OpenOptionsExt as _;
     use std::os::windows::io::AsRawHandle as _;
 
@@ -267,7 +274,10 @@ fn native_session_file_identity(path: &Path, _metadata: &Metadata) -> NativeSess
 }
 
 #[cfg(not(any(unix, windows)))]
-fn native_session_file_identity(_path: &Path, metadata: &Metadata) -> NativeSessionFileIdentity {
+pub(super) fn native_session_file_identity(
+    _path: &Path,
+    metadata: &Metadata,
+) -> NativeSessionFileIdentity {
     let created = metadata
         .created()
         .ok()
@@ -287,6 +297,7 @@ pub fn agent_has_recorder_session_watcher(agent: &AgentType) -> bool {
             | AgentType::Goose
             | AgentType::OpenCode
             | AgentType::Grok
+            | AgentType::Copilot
             | AgentType::AntiGravity
     )
 }
@@ -335,6 +346,7 @@ fn ah_managed_native_home(agent: &AgentType, env: &[(String, String)]) -> Option
         AgentType::Goose => "goose",
         AgentType::OpenCode => "opencode",
         AgentType::Grok => "grok",
+        AgentType::Copilot => "copilot",
         AgentType::AntiGravity => "agy",
         _ => return None,
     };
@@ -357,6 +369,7 @@ fn explicit_ah_managed_native_home(agent: &AgentType, env: &[(String, String)]) 
         AgentType::Goose => "goose",
         AgentType::OpenCode => "opencode",
         AgentType::Grok => "grok",
+        AgentType::Copilot => "copilot",
         AgentType::AntiGravity => "agy",
         _ => return None,
     };
@@ -490,6 +503,28 @@ fn native_session_watch_roots(agent: &AgentType, env: &[(String, String)]) -> Ve
                 );
             }
         }
+        AgentType::Copilot => {
+            // Copilot 1.0.40 resolves all session state below COPILOT_HOME,
+            // falling back to `<os.homedir()>/.copilot`. XDG_STATE_HOME and
+            // XDG_CONFIG_HOME are migration inputs, not live state roots.
+            if let Some(copilot_home) = child_env_lookup(env, "COPILOT_HOME").map(PathBuf::from) {
+                push(&mut roots, Some(copilot_home.join("session-state")));
+            } else if let Some(home) = explicit_child_home(env) {
+                push(&mut roots, Some(home.join(".copilot/session-state")));
+            }
+            push(
+                &mut roots,
+                explicit_ah_managed_native_home(agent, env)
+                    .map(|home| home.join(".copilot/session-state")),
+            );
+            if roots.is_empty() {
+                push(
+                    &mut roots,
+                    ah_managed_native_home(agent, env)
+                        .map(|home| home.join(".copilot/session-state")),
+                );
+            }
+        }
         AgentType::AntiGravity => {
             if let Some(gemini_dir) = child_env_lookup(env, "GEMINI_DIR").map(PathBuf::from) {
                 push(
@@ -541,6 +576,10 @@ fn is_native_session_file(path: &Path, agent: &AgentType) -> bool {
                     && path_str.contains("/storage/session/"))
         }
         AgentType::Grok => path.file_name().is_some_and(|name| name == "chat_history.jsonl"),
+        AgentType::Copilot => {
+            path.file_name().is_some_and(|name| name == "events.jsonl")
+                && crate::session_watchers::copilot::copilot_session_id_from_path(path).is_some()
+        }
         AgentType::AntiGravity => {
             path.file_name().is_some_and(|name| name == "transcript.jsonl")
                 && path.parent().and_then(Path::file_name).is_some_and(|name| name == "logs")
@@ -1004,6 +1043,100 @@ fn declared_jsonl_metadata(path: &Path, agent: &AgentType) -> NativeSessionFileM
         }
     }
     NativeSessionFileMetadata::default()
+}
+
+/// Read the immutable ownership fields from Copilot's first `session.start`
+/// record. Copilot 1.0.40 makes `context` optional in the general schema, but
+/// recorder discovery deliberately requires its `cwd`: without it, a newly
+/// created file in a shared native home cannot be attributed to this launch.
+fn declared_copilot_metadata(path: &Path) -> NativeSessionFileMetadata {
+    let Some(path_session_id) =
+        crate::session_watchers::copilot::copilot_session_id_from_path(path)
+    else {
+        return NativeSessionFileMetadata::default();
+    };
+    // Production ingestion accepts only the current 1.0.40 layout. The legacy
+    // flat JSONL path remains readable through the general session-file UX,
+    // but Copilot migrates it before writing and it is not a new launch source.
+    if path.file_name().and_then(|name| name.to_str()) != Some("events.jsonl") {
+        return NativeSessionFileMetadata::default();
+    }
+
+    let Ok(file) = File::open(path) else {
+        return NativeSessionFileMetadata::default();
+    };
+    let mut first_record = None;
+    for line in std::io::BufReader::new(file).take(NATIVE_SESSION_METADATA_BYTE_LIMIT).lines() {
+        let Ok(line) = line else {
+            return NativeSessionFileMetadata::default();
+        };
+        if !line.trim().is_empty() {
+            first_record = Some(line);
+            break;
+        }
+    }
+    let Some(line) = first_record else {
+        return NativeSessionFileMetadata::default();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+        return NativeSessionFileMetadata::default();
+    };
+    if value.get("type").and_then(serde_json::Value::as_str) != Some("session.start") {
+        return NativeSessionFileMetadata::default();
+    }
+    let valid_event_id = value
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|event_id| uuid::Uuid::parse_str(event_id).ok())
+        .is_some_and(|event_id| event_id.get_version() == Some(uuid::Version::Random));
+    let valid_event_timestamp =
+        value.get("timestamp").and_then(timestamp_from_json_value).is_some();
+    if !valid_event_id
+        || !valid_event_timestamp
+        || !value.get("parentId").is_some_and(serde_json::Value::is_null)
+    {
+        return NativeSessionFileMetadata::default();
+    }
+    let Some(data) = value.get("data") else {
+        return NativeSessionFileMetadata::default();
+    };
+    let Some(declared_session_id) = data
+        .get("sessionId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|session_id| *session_id == path_session_id)
+    else {
+        return NativeSessionFileMetadata::default();
+    };
+    if data.get("producer").and_then(serde_json::Value::as_str) != Some("copilot-agent") {
+        return NativeSessionFileMetadata::default();
+    }
+    if !data.get("version").is_some_and(serde_json::Value::is_number) {
+        return NativeSessionFileMetadata::default();
+    }
+    let Some(_copilot_version) = data
+        .get("copilotVersion")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
+    else {
+        return NativeSessionFileMetadata::default();
+    };
+    let cwd = data
+        .get("context")
+        .and_then(|context| context.get("cwd"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|cwd| !cwd.is_empty());
+    let session_started_at = data.get("startTime").and_then(timestamp_from_json_value);
+
+    NativeSessionFileMetadata {
+        session_id: Some(declared_session_id.to_owned()),
+        cwd: cwd.map(PathBuf::from),
+        session_started_at,
+        parent_session_id: None,
+        is_subagent: false,
+    }
 }
 
 fn antigravity_user_request(content: &str) -> Option<&str> {
@@ -1699,6 +1832,7 @@ fn native_session_file_declared_metadata(
     let mut metadata = match agent {
         AgentType::OpenCode => declared_opencode_metadata(path),
         AgentType::Grok => declared_grok_metadata(path),
+        AgentType::Copilot => declared_copilot_metadata(path),
         AgentType::ClaudeCode | AgentType::Codex | AgentType::Goose => {
             declared_jsonl_metadata(path, agent)
         }
@@ -2041,6 +2175,7 @@ fn make_watcher(
             session_id.to_owned(),
         )),
         AgentType::Grok => Box::new(GrokSessionWatcher::new(path)),
+        AgentType::Copilot => Box::new(CopilotSessionWatcher::new(path)),
         AgentType::AntiGravity => Box::new(AntiGravitySessionWatcher::new(path)),
         _ => return None,
     })
@@ -2615,6 +2750,51 @@ mod tests {
             + "\n"
     }
 
+    fn copilot_session(cwd: &Path, session_id: &str, user: &str, assistant: &str) -> String {
+        let start_event_id = uuid::Uuid::new_v4().to_string();
+        let user_event_id = uuid::Uuid::new_v4().to_string();
+        let assistant_event_id = uuid::Uuid::new_v4().to_string();
+        let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        [
+            serde_json::json!({
+                "type": "session.start",
+                "data": {
+                    "sessionId": session_id,
+                    "version": 1,
+                    "producer": "copilot-agent",
+                    "copilotVersion": "1.0.40",
+                    "startTime": timestamp,
+                    "context": {"cwd": cwd}
+                },
+                "id": start_event_id,
+                "timestamp": timestamp,
+                "parentId": null
+            }),
+            serde_json::json!({
+                "type": "user.message",
+                "data": {"content": user},
+                "id": user_event_id,
+                "timestamp": timestamp,
+                "parentId": start_event_id
+            }),
+            serde_json::json!({
+                "type": "assistant.message",
+                "data": {
+                    "messageId": "message-1",
+                    "content": assistant
+                },
+                "id": assistant_event_id,
+                "timestamp": timestamp,
+                "parentId": user_event_id
+            }),
+        ]
+        .into_iter()
+        .map(|value| value.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n"
+    }
+
     fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
     }
@@ -2686,6 +2866,11 @@ mod tests {
                 PathBuf::from("/launch/ah-home/agents/grok/.grok/sessions"),
             ),
             (
+                AgentType::Copilot,
+                PathBuf::from("/launch/child-home/.copilot/session-state"),
+                PathBuf::from("/launch/ah-home/agents/copilot/.copilot/session-state"),
+            ),
+            (
                 AgentType::AntiGravity,
                 PathBuf::from("/launch/child-home/.gemini/antigravity-cli/brain"),
                 PathBuf::from("/launch/ah-home/agents/agy/.gemini/antigravity-cli/brain"),
@@ -2713,6 +2898,244 @@ mod tests {
                 log.failure_hint()
             );
         }
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn copilot_root_and_file_filter_follow_installed_1_0_40_layout() -> Result<()> {
+        let log = RecorderIngestTestLog::new("copilot-root-and-file-filter")?;
+        let roots = native_session_watch_roots(
+            &AgentType::Copilot,
+            &env(&[
+                ("COPILOT_HOME", "/isolated/copilot-root"),
+                ("HOME", "/home/that-must-not-win"),
+                ("USERPROFILE", r"C:\Users\that-must-not-win"),
+                ("XDG_CONFIG_HOME", "/xdg/config-that-must-not-win"),
+                ("XDG_STATE_HOME", "/xdg/state-that-must-not-win"),
+            ]),
+        );
+        let root = PathBuf::from("/isolated/copilot-root/session-state");
+        let valid = root.join("40000000-0000-4000-8000-000000000001").join("events.jsonl");
+        let metadata = valid.with_file_name("workspace.yaml");
+        let wrong_name = valid.with_file_name("other.jsonl");
+        let wrong_id = root.join("not-a-uuid/events.jsonl");
+        log.append(format!(
+            "roots={roots:?}\nvalid={}\nmetadata={}\nwrong_name={}\nwrong_id={}",
+            valid.display(),
+            metadata.display(),
+            wrong_name.display(),
+            wrong_id.display()
+        ))?;
+
+        anyhow::ensure!(
+            roots == vec![root],
+            "Copilot live root did not give COPILOT_HOME exclusive precedence: {roots:?}; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            agent_has_recorder_session_watcher(&AgentType::Copilot)
+                && is_native_session_file(&valid, &AgentType::Copilot)
+                && !is_native_session_file(&metadata, &AgentType::Copilot)
+                && !is_native_session_file(&wrong_name, &AgentType::Copilot)
+                && !is_native_session_file(&wrong_id, &AgentType::Copilot),
+            "Copilot discovery admitted a non-events.jsonl source; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn copilot_ownership_requires_matching_header_path_workspace_and_start_time() -> Result<()> {
+        let log = RecorderIngestTestLog::new("copilot-ownership-metadata")?;
+        let temp = tempfile::TempDir::new().context("create Copilot ownership fixture")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).context("create Copilot ownership workspace")?;
+        let root = temp.path().join(".copilot/session-state");
+        let valid_id = uuid::Uuid::new_v4().to_string();
+        let valid = root.join(&valid_id).join("events.jsonl");
+        std::fs::create_dir_all(valid.parent().context("valid events parent")?)?;
+        std::fs::write(
+            &valid,
+            copilot_session(&workspace, &valid_id, "VALID_USER", "VALID_ASSISTANT"),
+        )?;
+        let cutoff = SystemTime::now() - Duration::from_secs(1);
+        let metadata =
+            native_session_file_matching_metadata(&valid, &AgentType::Copilot, &workspace, cutoff);
+
+        let mismatch_id = uuid::Uuid::new_v4().to_string();
+        let mismatch = root.join(&mismatch_id).join("events.jsonl");
+        std::fs::create_dir_all(mismatch.parent().context("mismatch events parent")?)?;
+        std::fs::write(
+            &mismatch,
+            copilot_session(&workspace, &valid_id, "MISMATCH", "MISMATCH"),
+        )?;
+
+        let malformed_id = uuid::Uuid::new_v4().to_string();
+        let malformed = root.join(&malformed_id).join("events.jsonl");
+        std::fs::create_dir_all(malformed.parent().context("malformed events parent")?)?;
+        std::fs::write(
+            &malformed,
+            br#"{"type":"session.start","data":{"sessionId":"unterminated"#,
+        )?;
+
+        let no_cwd_id = uuid::Uuid::new_v4().to_string();
+        let no_cwd = root.join(&no_cwd_id).join("events.jsonl");
+        std::fs::create_dir_all(no_cwd.parent().context("no-cwd events parent")?)?;
+        let mut no_cwd_start = serde_json::from_str::<serde_json::Value>(
+            copilot_session(&workspace, &no_cwd_id, "NO_CWD", "NO_CWD")
+                .lines()
+                .next()
+                .context("Copilot start fixture")?,
+        )?;
+        no_cwd_start["data"]
+            .as_object_mut()
+            .context("Copilot start data object")?
+            .remove("context");
+        std::fs::write(&no_cwd, format!("{no_cwd_start}\n"))?;
+
+        let mismatch_metadata = native_session_file_matching_metadata(
+            &mismatch,
+            &AgentType::Copilot,
+            &workspace,
+            cutoff,
+        );
+        let malformed_metadata = native_session_file_matching_metadata(
+            &malformed,
+            &AgentType::Copilot,
+            &workspace,
+            cutoff,
+        );
+        let no_cwd_metadata =
+            native_session_file_matching_metadata(&no_cwd, &AgentType::Copilot, &workspace, cutoff);
+        log.append(format!(
+            "valid={metadata:?}\nmismatch={mismatch_metadata:?}\nmalformed={malformed_metadata:?}\nno_cwd={no_cwd_metadata:?}"
+        ))?;
+        anyhow::ensure!(
+            metadata.as_ref().and_then(|metadata| metadata.session_id.as_deref())
+                == Some(valid_id.as_str()),
+            "valid Copilot ownership metadata was rejected: {metadata:?}; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            mismatch_metadata.is_none()
+                && malformed_metadata.is_none()
+                && no_cwd_metadata.is_none(),
+            "invalid Copilot ownership metadata was accepted; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn copilot_recorder_discovers_only_new_launch_owned_events_jsonl() -> Result<()> {
+        let log = RecorderIngestTestLog::new("copilot-recorder-launch-isolation")?;
+        let temp = tempfile::TempDir::new().context("create Copilot recorder fixture")?;
+        let workspace = temp.path().join("workspace");
+        let foreign_workspace = temp.path().join("foreign-workspace");
+        let copilot_home = temp.path().join("copilot-home");
+        let root = copilot_home.join("session-state");
+        std::fs::create_dir_all(&workspace).context("create target workspace")?;
+        std::fs::create_dir_all(&foreign_workspace).context("create foreign workspace")?;
+        std::fs::create_dir_all(&root).context("create Copilot session-state root")?;
+
+        let historical_id = uuid::Uuid::new_v4().to_string();
+        let historical = root.join(&historical_id).join("events.jsonl");
+        std::fs::create_dir_all(historical.parent().context("historical parent")?)?;
+        std::fs::write(
+            &historical,
+            copilot_session(
+                &workspace,
+                &historical_id,
+                "HISTORICAL_USER",
+                "HISTORICAL_ASSISTANT",
+            ),
+        )?;
+
+        let watcher_env = env(&[(
+            "COPILOT_HOME",
+            copilot_home.to_str().context("UTF-8 Copilot home")?,
+        )]);
+        let plan = prepare_recorder_session_watcher(&AgentType::Copilot, &watcher_env, &workspace)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events = spawn_recorder_session_watcher(AgentType::Copilot, plan, stop.clone())
+            .context("Copilot recorder watcher unavailable")?;
+
+        let foreign_id = uuid::Uuid::new_v4().to_string();
+        let foreign = root.join(&foreign_id).join("events.jsonl");
+        std::fs::create_dir_all(foreign.parent().context("foreign parent")?)?;
+        std::fs::write(
+            &foreign,
+            copilot_session(
+                &foreign_workspace,
+                &foreign_id,
+                "FOREIGN_USER",
+                "FOREIGN_ASSISTANT",
+            ),
+        )?;
+
+        let target_id = uuid::Uuid::new_v4().to_string();
+        let target_dir = root.join(&target_id);
+        let target = target_dir.join("events.jsonl");
+        std::fs::create_dir_all(&target_dir).context("target session parent")?;
+        std::fs::write(target_dir.join("workspace.yaml"), "cwd: foreign\n")?;
+        std::fs::write(
+            &target,
+            copilot_session(&workspace, &target_id, "TARGET_USER", "TARGET_ASSISTANT"),
+        )?;
+
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while received.len() < 3 {
+                let Some(event) = events.recv().await else {
+                    break;
+                };
+                received.push(event);
+            }
+        })
+        .await
+        .with_context(|| format!("wait for Copilot recorder events; {}", log.failure_hint()))?;
+        let unexpected = tokio::time::timeout(Duration::from_millis(500), events.recv()).await;
+        log.append(format!(
+            "historical={}\nforeign={}\ntarget={}\nreceived={received:#?}\nunexpected={unexpected:?}",
+            historical.display(),
+            foreign.display(),
+            target.display()
+        ))?;
+        anyhow::ensure!(
+            received.len() == 3
+                && matches!(
+                    &received[0].entry_type,
+                    SessionEntryType::SessionHeader { session_id, cwd, .. }
+                        if session_id == &target_id && Path::new(cwd) == workspace
+                )
+                && matches!(
+                    &received[1].entry_type,
+                    SessionEntryType::UserMessage { content } if content == "TARGET_USER"
+                )
+                && matches!(
+                    &received[2].entry_type,
+                    SessionEntryType::AgentMessage { content, is_thinking: false }
+                        if content == "TARGET_ASSISTANT"
+                ),
+            "Copilot recorder did not emit the exact target semantic stream: {received:#?}; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            unexpected.is_err()
+                && received.iter().all(|event| {
+                    !event
+                        .raw_json
+                        .as_deref()
+                        .is_some_and(|raw| raw.contains("HISTORICAL_") || raw.contains("FOREIGN_"))
+                }),
+            "historical/foreign Copilot data crossed the recorder boundary; {}",
+            log.failure_hint()
+        );
+        stop.store(true, Ordering::Relaxed);
+        drop(events);
         log.append("result=ok")?;
         Ok(())
     }
@@ -4003,6 +4426,51 @@ mod tests {
         anyhow::ensure!(
             !accepted,
             "replacement inherited the original source proof; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn same_size_copilot_replacement_cannot_inherit_recorder_source_proof() -> Result<()> {
+        let log = RecorderIngestTestLog::new("copilot-same-size-replacement-source-proof")?;
+        let temp = tempfile::TempDir::new().context("create Copilot replacement fixture")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).context("create Copilot replacement workspace")?;
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let session_dir = temp.path().join("session-state").join(&session_id);
+        let events = session_dir.join("events.jsonl");
+        let replacement = session_dir.join("events.replacement");
+        std::fs::create_dir_all(&session_dir).context("create Copilot replacement session")?;
+        let original = copilot_session(&workspace, &session_id, "TARGET_USER_A", "TARGET_REPLY_A");
+        let rotated = copilot_session(&workspace, &session_id, "ALIEN__USER_B", "ALIEN__REPLY_B");
+        anyhow::ensure!(
+            original.len() == rotated.len(),
+            "same-size replacement fixture diverged; {}",
+            log.failure_hint()
+        );
+        std::fs::write(&events, original).context("write original Copilot events")?;
+        let launch_started_at = SystemTime::now() - Duration::from_secs(1);
+        let proof = native_session_file_source_proof(
+            &events,
+            &AgentType::Copilot,
+            &workspace,
+            launch_started_at,
+        )
+        .context("establish original Copilot source proof")?;
+        std::fs::write(&replacement, rotated).context("write replacement Copilot events")?;
+        std::fs::remove_file(&events).context("remove original Copilot events")?;
+        std::fs::rename(&replacement, &events).context("replace Copilot events path")?;
+        let still_matches =
+            proof.still_matches(&events, &AgentType::Copilot, &workspace, launch_started_at);
+        log.append(format!(
+            "events={}\nsession_id={session_id}\nproof={proof:?}\nstill_matches={still_matches}",
+            events.display()
+        ))?;
+        anyhow::ensure!(
+            !still_matches,
+            "same-size Copilot replacement inherited pinned recorder trust; {}",
             log.failure_hint()
         );
         log.append("result=ok")?;

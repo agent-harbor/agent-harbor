@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ah_agents::session_watchers::{
-    AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher, GeminiSessionWatcher,
-    GooseSessionWatcher, GrokSessionWatcher, OpenCodeSessionWatcher, QwenSessionWatcher,
-    SessionFileEvent, SessionFileWatcher, create_watcher_for_path, infer_agent_type_from_path,
+    AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher,
+    CopilotSessionWatcher, GeminiSessionWatcher, GooseSessionWatcher, GrokSessionWatcher,
+    OpenCodeSessionWatcher, QwenSessionWatcher, SessionFileEvent, SessionFileWatcher,
+    create_watcher_for_path, infer_agent_type_from_path,
 };
 use ah_agents::{
     AntiGravitySessionWriter, ClaudeCodeSessionWriter, CodexSessionWriter, GeminiSessionWriter,
@@ -130,6 +131,7 @@ pub enum SessionFileAgent {
     Grok,
     Gemini,
     Qwen,
+    Copilot,
     AntiGravity,
 }
 
@@ -450,7 +452,7 @@ async fn convert_native_session_file(
     let session = read_native_session(input, options.source_agent).await?;
     let mut timeline = session.timeline.clone();
     timeline.agent_type = options.target_agent.to_agent_type();
-    let writer = writer_for_agent(options.target_agent, options.target_version);
+    let writer = writer_for_agent(options.target_agent, options.target_version)?;
     let boundary = options.up_to_event_index.unwrap_or(timeline.len());
     let mut content = writer.generate_session_file(&timeline, boundary, &timeline.session)?;
     if let Some(message) = options.message {
@@ -493,7 +495,7 @@ pub async fn export_ahr_to_native_session_file(
             );
         }
     }
-    let writer = writer_for_agent(target_agent, None);
+    let writer = writer_for_agent(target_agent, None)?;
     let content = writer.generate_session_file(&timeline, timeline.len(), &timeline.session)?;
     write_session_content(&output, &content, false)?;
     Ok(NativeSessionConvertResult {
@@ -898,6 +900,7 @@ async fn create_watcher(
             SessionFileAgent::Grok => Box::new(GrokSessionWatcher::new(path.to_path_buf())),
             SessionFileAgent::Gemini => Box::new(GeminiSessionWatcher::new(path.to_path_buf())),
             SessionFileAgent::Qwen => Box::new(QwenSessionWatcher::new(path.to_path_buf())),
+            SessionFileAgent::Copilot => Box::new(CopilotSessionWatcher::new(path.to_path_buf())),
             SessionFileAgent::AntiGravity => {
                 Box::new(AntiGravitySessionWatcher::new(path.to_path_buf()))
             }
@@ -1067,6 +1070,7 @@ fn looks_like_session_file_for_agent(path: &Path, agent: SessionFileAgent) -> bo
         // Qwen names its session file `<sessionId>.jsonl` (a UUID); accept any
         // `.jsonl` under a qwen chats dir. See QwenSessionWriter STEP-0 notes.
         SessionFileAgent::Qwen => extension == "jsonl",
+        SessionFileAgent::Copilot => file_name == "events.jsonl",
         SessionFileAgent::AntiGravity => file_name == "transcript.jsonl",
     }
 }
@@ -1074,8 +1078,8 @@ fn looks_like_session_file_for_agent(path: &Path, agent: SessionFileAgent) -> bo
 fn writer_for_agent(
     agent: SessionFileAgent,
     target_version: Option<&str>,
-) -> Box<dyn AgentSessionWriter> {
-    match agent {
+) -> Result<Box<dyn AgentSessionWriter>> {
+    let writer: Box<dyn AgentSessionWriter> = match agent {
         SessionFileAgent::ClaudeCode => Box::new(ClaudeCodeSessionWriter::new(
             target_version.unwrap_or("1.0.0").to_string(),
         )),
@@ -1087,8 +1091,14 @@ fn writer_for_agent(
         SessionFileAgent::Grok => Box::new(GrokSessionWriter::new()),
         SessionFileAgent::Gemini => Box::new(GeminiSessionWriter::new()),
         SessionFileAgent::Qwen => Box::new(QwenSessionWriter::new()),
+        SessionFileAgent::Copilot => {
+            bail!(
+                "Copilot events.jsonl is a read-only native format; converting or exporting to Copilot is not supported"
+            )
+        }
         SessionFileAgent::AntiGravity => Box::new(AntiGravitySessionWriter::new()),
-    }
+    };
+    Ok(writer)
 }
 
 fn write_session_content(
@@ -1428,6 +1438,9 @@ impl SessionFileAgent {
             "grok" => Ok(Self::Grok),
             "gemini" => Ok(Self::Gemini),
             "qwen" => Ok(Self::Qwen),
+            "copilot" => bail!(
+                "Copilot events.jsonl is a read-only native format; AHR export to Copilot is not supported"
+            ),
             "antigravity" | "agy" => Ok(Self::AntiGravity),
             _ => bail!(
                 "unsupported session export format `{format}`; expected claude-code, codex, opencode, goose, grok, gemini, qwen, or antigravity"
@@ -1444,6 +1457,7 @@ impl SessionFileAgent {
             SessionFileAgent::Grok => "grok",
             SessionFileAgent::Gemini => "gemini",
             SessionFileAgent::Qwen => "qwen",
+            SessionFileAgent::Copilot => "copilot",
             SessionFileAgent::AntiGravity => "antigravity",
         }
     }
@@ -1457,6 +1471,7 @@ impl SessionFileAgent {
             SessionFileAgent::Grok => "jsonl",
             SessionFileAgent::Gemini => "jsonl",
             SessionFileAgent::Qwen => "jsonl",
+            SessionFileAgent::Copilot => "jsonl",
             SessionFileAgent::AntiGravity => "jsonl",
         }
     }
@@ -1470,6 +1485,7 @@ impl SessionFileAgent {
             SessionFileAgent::Grok => AgentType::Grok,
             SessionFileAgent::Gemini => AgentType::Gemini,
             SessionFileAgent::Qwen => AgentType::Qwen,
+            SessionFileAgent::Copilot => AgentType::Copilot,
             SessionFileAgent::AntiGravity => AgentType::AntiGravity,
         }
     }
@@ -1483,6 +1499,7 @@ impl SessionFileAgent {
             AgentType::Grok => Some(SessionFileAgent::Grok),
             AgentType::Gemini => Some(SessionFileAgent::Gemini),
             AgentType::Qwen => Some(SessionFileAgent::Qwen),
+            AgentType::Copilot => Some(SessionFileAgent::Copilot),
             AgentType::AntiGravity => Some(SessionFileAgent::AntiGravity),
             AgentType::MockAgent | AgentType::Unknown(_) => None,
         }
@@ -1494,7 +1511,78 @@ mod tests {
     use super::*;
     use ah_core::{ObservedEventKind, ToolResult};
     use ah_recorder::format::{RecData, RecInput, RecMark};
+    use std::io::Write as _;
     use tempfile::TempDir;
+
+    struct SessionFileTestLog {
+        path: PathBuf,
+    }
+
+    impl SessionFileTestLog {
+        fn new(name: &str) -> Result<Self> {
+            let directory =
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-logs/session-file-cli");
+            std::fs::create_dir_all(&directory)?;
+            let path = directory.join(format!(
+                "{name}-{}-{}.log",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::write(&path, format!("test={name}\n"))?;
+            Ok(Self { path })
+        }
+
+        fn append(&self, message: impl AsRef<str>) -> Result<()> {
+            let mut file = std::fs::OpenOptions::new().append(true).open(&self.path)?;
+            writeln!(file, "{}", message.as_ref())?;
+            Ok(())
+        }
+
+        fn hint(&self) -> String {
+            let bytes = std::fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+            format!("log={} ({bytes} bytes)", self.path.display())
+        }
+    }
+
+    fn copilot_native_fixture(cwd: &Path, session_id: &str) -> String {
+        let start_id = uuid::Uuid::new_v4().to_string();
+        let user_id = uuid::Uuid::new_v4().to_string();
+        [
+            serde_json::json!({
+                "type": "session.start",
+                "data": {
+                    "sessionId": session_id,
+                    "version": 1,
+                    "producer": "copilot-agent",
+                    "copilotVersion": "1.0.40",
+                    "startTime": "2026-08-16T10:00:00.000Z",
+                    "context": {"cwd": cwd}
+                },
+                "id": start_id,
+                "timestamp": "2026-08-16T10:00:00.010Z",
+                "parentId": null
+            }),
+            serde_json::json!({
+                "type": "user.message",
+                "data": {"content": "Inspect the Copilot session."},
+                "id": user_id,
+                "timestamp": "2026-08-16T10:00:01.000Z",
+                "parentId": start_id
+            }),
+            serde_json::json!({
+                "type": "assistant.message",
+                "data": {"messageId": "message-1", "content": "Copilot session inspected."},
+                "id": uuid::Uuid::new_v4().to_string(),
+                "timestamp": "2026-08-16T10:00:02.000Z",
+                "parentId": user_id
+            }),
+        ]
+        .into_iter()
+        .map(|event| event.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n"
+    }
 
     fn sample_timeline(agent_type: AgentType) -> ObservedEventTimeline {
         let metadata = SessionMetadata::new(
@@ -1689,6 +1777,106 @@ mod tests {
         assert!(agents.contains(&SessionFileAgent::ClaudeCode));
         assert!(agents.contains(&SessionFileAgent::Codex));
         assert!(agents.contains(&SessionFileAgent::AntiGravity));
+    }
+
+    #[tokio::test]
+    async fn copilot_events_jsonl_is_discoverable_readable_and_explicitly_read_only() -> Result<()>
+    {
+        let log = SessionFileTestLog::new("copilot-native-read-only")?;
+        let temp = TempDir::new().context("create Copilot session-file fixture")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace)?;
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let session_dir = temp.path().join(".copilot/session-state").join(&session_id);
+        let events_path = session_dir.join("events.jsonl");
+        std::fs::create_dir_all(&session_dir)?;
+        std::fs::write(
+            &events_path,
+            copilot_native_fixture(&workspace, &session_id),
+        )?;
+        std::fs::write(
+            session_dir.join("workspace.yaml"),
+            "must_not_be_discovered: true\n",
+        )?;
+        std::fs::write(session_dir.join("checkpoint.jsonl"), "{}\n")?;
+
+        let discovered = discover_session_files(temp.path(), None)?;
+        let session = read_native_session(&events_path, None).await?;
+        let converted = temp.path().join("converted.rollout.jsonl");
+        let conversion = convert_native_session_file(
+            &events_path,
+            &converted,
+            ConvertNativeSessionOptions {
+                source_agent: None,
+                target_agent: SessionFileAgent::Codex,
+                up_to_event_index: None,
+                message: None,
+                target_version: Some("0.128.0"),
+                overwrite: false,
+            },
+        )
+        .await;
+        let forbidden_output = temp.path().join("invented-copilot.jsonl");
+        let read_only_error = convert_native_session_file(
+            &events_path,
+            &forbidden_output,
+            ConvertNativeSessionOptions {
+                source_agent: None,
+                target_agent: SessionFileAgent::Copilot,
+                up_to_event_index: None,
+                message: None,
+                target_version: None,
+                overwrite: false,
+            },
+        )
+        .await
+        .expect_err("Copilot target conversion must remain read-only");
+        log.append(format!(
+            "events_path={}\ndiscovered={discovered:#?}\nsource_agent={:?}\nsession_id={}\nevents={:#?}\nconversion={conversion:#?}\nread_only_error={read_only_error:#}",
+            events_path.display(),
+            session.source_agent,
+            session.timeline.session.session_id,
+            session.events
+        ))?;
+
+        anyhow::ensure!(
+            discovered.len() == 1
+                && discovered[0].path == events_path
+                && discovered[0].agent == SessionFileAgent::Copilot,
+            "Copilot discovery did not select only events.jsonl: {discovered:#?}; {}",
+            log.hint()
+        );
+        anyhow::ensure!(
+            session.source_agent == SessionFileAgent::Copilot
+                && session.timeline.agent_type == AgentType::Copilot
+                && session.timeline.session.session_id == session_id
+                && session.events.len() == 3
+                && session.events[1].detected_at
+                    == DateTime::parse_from_rfc3339("2026-08-16T10:00:01.000Z")?
+                        .with_timezone(&Utc),
+            "Copilot native reader lost identity, timestamps, or events: source={:?} id={} events={:#?}; {}",
+            session.source_agent,
+            session.timeline.session.session_id,
+            session.events,
+            log.hint()
+        );
+        let conversion = conversion
+            .with_context(|| format!("convert Copilot source to Codex; {}", log.hint()))?;
+        anyhow::ensure!(
+            conversion.from == SessionFileAgent::Copilot
+                && converted.is_file()
+                && std::fs::read_to_string(&converted)?.contains("Copilot session inspected."),
+            "Copilot read-side conversion did not use the parsed timeline; {}",
+            log.hint()
+        );
+        anyhow::ensure!(
+            read_only_error.to_string().contains("read-only native format")
+                && !forbidden_output.exists(),
+            "Copilot target path did not fail explicitly before writing: {read_only_error:#}; {}",
+            log.hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
     }
 
     #[test]

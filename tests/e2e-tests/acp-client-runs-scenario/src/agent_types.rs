@@ -725,10 +725,7 @@ impl AgentType {
             AgentType::Gemini => ah_core::observed_events::AgentType::Unknown("Gemini".to_string()),
             // ah_core has no dedicated Qwen variant yet; carry the name through.
             AgentType::Qwen => ah_core::observed_events::AgentType::Unknown("Qwen".to_string()),
-            // ah_core has no dedicated Copilot variant yet; carry the name through.
-            AgentType::Copilot => {
-                ah_core::observed_events::AgentType::Unknown("Copilot".to_string())
-            }
+            AgentType::Copilot => ah_core::observed_events::AgentType::Copilot,
             // ah_core has no dedicated Amp variant yet; carry the name through.
             AgentType::Amp => ah_core::observed_events::AgentType::Unknown("Amp".to_string()),
             // ah_core has no dedicated Cursor variant yet; carry the name through.

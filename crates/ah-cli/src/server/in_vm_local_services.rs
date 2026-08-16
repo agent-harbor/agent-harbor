@@ -2971,6 +2971,7 @@ fn agent_software_from_binary(binary: &str) -> Option<AgentSoftware> {
         "gemini" => Some(AgentSoftware::Gemini),
         "goose" => Some(AgentSoftware::Goose),
         "opencode" => Some(AgentSoftware::Opencode),
+        "copilot" => Some(AgentSoftware::Copilot),
         _ => None,
     }
 }
@@ -3040,6 +3041,7 @@ fn managed_agent_home_name(agent: AgentSoftware) -> Option<&'static str> {
         AgentSoftware::Goose => Some("goose"),
         AgentSoftware::Opencode => Some("opencode"),
         AgentSoftware::Grok => Some("grok"),
+        AgentSoftware::Copilot => Some("copilot"),
         AgentSoftware::AntiGravity => Some("agy"),
         _ => None,
     }
@@ -3062,6 +3064,7 @@ fn vm_native_session_watch_root(agent_home: &Path, agent: AgentSoftware) -> Opti
         }
         AgentSoftware::Opencode => Some(agent_home.join(".local").join("share").join("opencode")),
         AgentSoftware::Grok => Some(agent_home.join(".grok").join("sessions")),
+        AgentSoftware::Copilot => Some(agent_home.join(".copilot").join("session-state")),
         AgentSoftware::AntiGravity => {
             Some(agent_home.join(".gemini").join("antigravity-cli").join("brain"))
         }
@@ -3092,6 +3095,11 @@ fn vm_native_session_watch_root_for_launch(
     if agent == AgentSoftware::AntiGravity {
         if let Some(gemini_dir) = launch_env_value(env_vars, "GEMINI_DIR") {
             return Some(PathBuf::from(gemini_dir).join("antigravity-cli").join("brain"));
+        }
+    }
+    if agent == AgentSoftware::Copilot {
+        if let Some(copilot_home) = launch_env_value(env_vars, "COPILOT_HOME") {
+            return Some(PathBuf::from(copilot_home).join("session-state"));
         }
     }
 
@@ -3354,6 +3362,9 @@ fn native_session_watcher(
         AgentSoftware::Grok => Some(Box::new(
             ah_agents::session_watchers::GrokSessionWatcher::new(path),
         )),
+        AgentSoftware::Copilot => Some(Box::new(
+            ah_agents::session_watchers::CopilotSessionWatcher::new(path),
+        )),
         AgentSoftware::AntiGravity => Some(Box::new(
             ah_agents::session_watchers::AntiGravitySessionWatcher::new(path),
         )),
@@ -3491,6 +3502,11 @@ fn is_vm_native_session_file(path: &Path, agent: AgentSoftware) -> bool {
                     && path_str.replace('\\', "/").contains("/storage/session/"))
         }
         AgentSoftware::Grok => path.file_name().is_some_and(|name| name == "chat_history.jsonl"),
+        AgentSoftware::Copilot => {
+            path.file_name().is_some_and(|name| name == "events.jsonl")
+                && ah_agents::infer_agent_type_from_path(path)
+                    == ah_core::observed_events::AgentType::Copilot
+        }
         AgentSoftware::AntiGravity => {
             path.file_name().is_some_and(|name| name == "transcript.jsonl")
                 && path.parent().and_then(Path::file_name).is_some_and(|name| name == "logs")
@@ -3516,6 +3532,7 @@ fn native_session_file_matches_launch_filters(
         AgentSoftware::Goose => ah_core::observed_events::AgentType::Goose,
         AgentSoftware::Opencode => ah_core::observed_events::AgentType::OpenCode,
         AgentSoftware::Grok => ah_core::observed_events::AgentType::Grok,
+        AgentSoftware::Copilot => ah_core::observed_events::AgentType::Copilot,
         AgentSoftware::AntiGravity => ah_core::observed_events::AgentType::AntiGravity,
         _ => return expected_cwd.is_none() && session_start_cutoff.is_none(),
     };
@@ -7313,6 +7330,81 @@ mod tests {
             root,
             PathBuf::from("/home/agent/.grok/sessions"),
             "Grok guest upload must inspect its production native root; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn vm_copilot_monitoring_uses_real_roots_and_exact_events_file() {
+        let log_path = create_test_log("vm_copilot_monitoring_roots-and-file-filter");
+        let home = tempfile::tempdir().expect("temp guest home");
+        let ah_home = tempfile::tempdir().expect("temp guest AH_HOME");
+        let explicit_home = tempfile::tempdir().expect("temp explicit COPILOT_HOME");
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let managed = vm_native_session_watch_root_for_launch(
+            home.path(),
+            AgentSoftware::Copilot,
+            "/work/agent-harbor/target/debug/ah",
+            &["copilot".to_string(), "--no-record".to_string()],
+            &[],
+        )
+        .expect("managed Copilot launch should have a session root");
+        let explicit = vm_native_session_watch_root_for_launch(
+            home.path(),
+            AgentSoftware::Copilot,
+            "copilot",
+            &[],
+            &[(
+                "COPILOT_HOME".to_string(),
+                explicit_home.path().display().to_string(),
+            )],
+        )
+        .expect("raw Copilot launch should honor COPILOT_HOME");
+        let session_id = "40000000-0000-4000-8000-000000000001";
+        let events = explicit.join(session_id).join("events.jsonl");
+        let workspace = events.with_file_name("workspace.yaml");
+        let other_jsonl = events.with_file_name("checkpoint.jsonl");
+        std::fs::write(
+            &log_path,
+            format!(
+                "managed={}\nexplicit={}\nevents={}\nworkspace={}\nother_jsonl={}\n",
+                managed.display(),
+                explicit.display(),
+                events.display(),
+                workspace.display(),
+                other_jsonl.display()
+            ),
+        )
+        .expect("write Copilot VM monitoring log");
+
+        assert_eq!(
+            agent_software_from_binary("/usr/local/bin/copilot"),
+            Some(AgentSoftware::Copilot),
+            "raw Copilot binary was not classified; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            managed,
+            ah_home.path().join("agents/copilot/.copilot/session-state"),
+            "managed Copilot root diverged from its launcher home; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            explicit,
+            explicit_home.path().join("session-state"),
+            "COPILOT_HOME did not take precedence; log={}",
+            log_path.display()
+        );
+        assert!(
+            is_vm_native_session_file(&events, AgentSoftware::Copilot)
+                && !is_vm_native_session_file(&workspace, AgentSoftware::Copilot)
+                && !is_vm_native_session_file(&other_jsonl, AgentSoftware::Copilot),
+            "VM Copilot discovery accepted a non-events.jsonl path; log={}",
+            log_path.display()
+        );
+        assert!(
+            native_session_watcher(AgentSoftware::Copilot, events, None).is_some(),
+            "VM Copilot path did not instantiate the production watcher; log={}",
             log_path.display()
         );
     }

@@ -812,6 +812,9 @@ fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&str> {
         AgentType::Grok => Ok("grok"),
         AgentType::Gemini => Ok("gemini"),
         AgentType::Qwen => Ok("qwen"),
+        AgentType::Copilot => {
+            anyhow::bail!("Copilot session writing/resume is not supported")
+        }
         AgentType::AntiGravity => Ok("agy"),
         AgentType::MockAgent => anyhow::bail!("mock agent has no production resume executable"),
         AgentType::Unknown(name) => {
