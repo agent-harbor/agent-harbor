@@ -252,28 +252,35 @@ const NATIVE_TUI_PROXY_REQUEST_LOG: &str = "llm-api-proxy-requests.jsonl";
 /// validating.
 pub const CODEX_NATIVE_SMOKE_MODEL: &str = "gpt-5.2-codex";
 
-/// Maximum terminal history retained solely to recognize Codex's composer.
+/// Model served by the deterministic Claude native-TUI smoke scenario.
+///
+/// Claude accepts arbitrary model aliases when routed to the local Anthropic
+/// mock, so using the scenario's stable test name makes request-contract drift
+/// visible without depending on an external model catalog.
+pub const CLAUDE_NATIVE_SMOKE_MODEL: &str = "test-model";
+
+/// Maximum terminal history retained solely to recognize a native composer.
 ///
 /// Callers that explicitly request terminal capture still receive the complete
 /// stream. The ordinary semantic smoke path only needs a recent screen window,
 /// so bounding it prevents a noisy or wedged TUI from growing memory until the
 /// outer interaction timeout expires.
-const CODEX_READINESS_CAPTURE_LIMIT: usize = 256 * 1024;
+const COMPOSER_READINESS_CAPTURE_LIMIT: usize = 256 * 1024;
 
-/// One native Codex launch represented independently of either PTY transport.
+/// One native agent launch represented independently of either PTY transport.
 ///
 /// The direct path turns this into [`CommandBuilder`]; the recorder path turns
 /// the same environment and argv into one shell-escaped command. This prevents
-/// the two native paths from drifting back toward the ACP-only `codex-acp`
-/// executable or toward different provider/isolation settings.
+/// the two native paths from drifting toward ACP-only wrappers or different
+/// provider and isolation settings.
 #[derive(Debug)]
-struct NativeCodexLaunch {
+struct NativeAgentLaunch {
     program: String,
     environment: Vec<(String, String)>,
     arguments: Vec<String>,
 }
 
-impl NativeCodexLaunch {
+impl NativeAgentLaunch {
     fn command_builder(&self) -> CommandBuilder {
         let mut command = CommandBuilder::new(&self.program);
         for (key, value) in &self.environment {
@@ -327,8 +334,34 @@ pub fn write_claude_onboarding_skip(
     repo_dir: &Path,
     api_key: &str,
 ) -> std::io::Result<()> {
+    match fs::symlink_metadata(home_dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err(std::io::Error::other(format!(
+                "Claude state root is not a real directory: {}",
+                home_dir.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(home_dir)?;
+        }
+        Err(error) => return Err(error),
+    }
+
     let claude_dir = home_dir.join(".claude");
-    fs::create_dir_all(&claude_dir)?;
+    match fs::symlink_metadata(&claude_dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err(std::io::Error::other(format!(
+                "Claude nested state directory is not a real directory: {}",
+                claude_dir.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(&claude_dir)?;
+        }
+        Err(error) => return Err(error),
+    }
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -341,7 +374,8 @@ pub fn write_claude_onboarding_skip(
     .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string())
     .unwrap_or_else(|| "2026-01-01T00:00:00.000000Z".to_string());
 
-    let canonical_repo_dir = repo_dir.canonicalize().unwrap_or_else(|_| repo_dir.to_path_buf());
+    let canonical_repo_dir =
+        dunce::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
     let project_key = canonical_repo_dir.to_string_lossy().to_string();
 
     let api_key_approved = if api_key.is_empty() {
@@ -416,7 +450,29 @@ pub fn write_claude_onboarding_skip(
     });
 
     let config_path = home_dir.join(".claude.json");
-    fs::write(&config_path, serde_json::to_string_pretty(&config)?)?;
+    match fs::symlink_metadata(&config_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return Err(std::io::Error::other(format!(
+                "Claude onboarding config is not a real file: {}",
+                config_path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    // Replace the directory entry atomically from inside the already-validated
+    // state root. This avoids following a planted hard link while updating an
+    // existing isolated workspace.
+    let mut staged = tempfile::NamedTempFile::new_in(home_dir)?;
+    staged.write_all(serde_json::to_string_pretty(&config)?.as_bytes())?;
+    staged.as_file().sync_all()?;
+    #[cfg(windows)]
+    if config_path.exists() {
+        fs::remove_file(&config_path)?;
+    }
+    staged.persist(&config_path).map_err(|error| error.error)?;
     Ok(())
 }
 
@@ -806,29 +862,111 @@ fn collect_session_search_dirs(root: &Path, dirs: &mut Vec<PathBuf>) {
     }
 }
 
-fn collect_codex_session_search_dirs(root: &Path, dirs: &mut Vec<PathBuf>) {
+fn collect_isolated_session_search_dirs(
+    root: &Path,
+    dirs: &mut Vec<PathBuf>,
+    depth: usize,
+) -> Result<()> {
+    const MAX_DEPTH: usize = 64;
+    const MAX_DIRECTORIES: usize = 100_000;
+
+    anyhow::ensure!(
+        depth <= MAX_DEPTH,
+        "isolated session tree exceeded maximum depth {MAX_DEPTH}: {}",
+        root.display()
+    );
+    anyhow::ensure!(
+        dirs.len() < MAX_DIRECTORIES,
+        "isolated session tree exceeded {MAX_DIRECTORIES} directories: {}",
+        root.display()
+    );
     // Session roots are test-owned state trees. Never follow directory
     // symlinks: apart from escaping isolation, a symlink cycle would recurse
     // forever. `DirEntry::file_type` and `symlink_metadata` both inspect the
     // directory entry itself instead of its target.
-    let Ok(metadata) = std::fs::symlink_metadata(root) else {
-        return;
+    let metadata = match std::fs::symlink_metadata(root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("inspect isolated session root {}", root.display()));
+        }
     };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
-    };
+    anyhow::ensure!(
+        !metadata.file_type().is_symlink() && metadata.is_dir(),
+        "isolated session search root is not a real directory: {}",
+        root.display()
+    );
+    let entries = std::fs::read_dir(root)
+        .with_context(|| format!("read isolated session root {}", root.display()))?;
 
     dirs.push(root.to_path_buf());
 
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry =
+            entry.with_context(|| format!("read isolated session entry in {}", root.display()))?;
         let path = entry.path();
-        if entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
-            collect_codex_session_search_dirs(&path, dirs);
+        if entry
+            .file_type()
+            .with_context(|| format!("inspect isolated session entry {}", path.display()))?
+            .is_dir()
+        {
+            collect_isolated_session_search_dirs(&path, dirs, depth + 1)?;
         }
     }
+    Ok(())
+}
+
+/// Open an isolated transcript without following a final-component link.
+///
+/// The directory walk already rejects symlinked directories. Opening first and
+/// validating the resulting descriptor closes the remaining check-then-read
+/// window for the transcript itself. On Unix, a hard link is also rejected:
+/// otherwise a test-owned-looking entry could expose an external inode.
+fn open_isolated_regular_file(path: &Path) -> Result<Option<fs::File>> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+
+    let file = options
+        .open(path)
+        .with_context(|| format!("open isolated transcript {}", path.display()))?;
+    let opened_metadata = file
+        .metadata()
+        .with_context(|| format!("inspect opened transcript {}", path.display()))?;
+    anyhow::ensure!(
+        opened_metadata.is_file(),
+        "isolated transcript is not a regular file: {}",
+        path.display()
+    );
+
+    let path_metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("reinspect isolated transcript {}", path.display()))?;
+    anyhow::ensure!(
+        !path_metadata.file_type().is_symlink() && path_metadata.is_file(),
+        "isolated transcript is not a real file: {}",
+        path.display()
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened_metadata.nlink() != 1 || path_metadata.nlink() != 1 {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            opened_metadata.dev() == path_metadata.dev()
+                && opened_metadata.ino() == path_metadata.ino(),
+            "isolated transcript changed while it was opened: {}",
+            path.display()
+        );
+    }
+
+    Ok(Some(file))
 }
 
 /// Append terminal bytes, optionally retaining only the newest bounded window.
@@ -1103,13 +1241,6 @@ pub struct NativeTuiHarness {
     /// so `build_agent_command_string` can bake it into the launch command line.
     initial_prompt: Mutex<Option<String>>,
 
-    /// Session ID from seeded historical events (for session continuation testing)
-    ///
-    /// When a scenario contains a `sessionStart` boundary marker, events before
-    /// the boundary are pre-written to the agent's session file. This ID is then
-    /// used with `--continue`/`--resume` flags to load the historical context.
-    seeded_session_id: Option<String>,
-
     /// Whether to use `ah agent record` wrapper for PTY management.
     ///
     /// When enabled, the agent is spawned under `ah agent record` which provides:
@@ -1196,7 +1327,6 @@ impl NativeTuiHarness {
         idle_timeout: Duration,
         requested_proxy_port: u16,
         capture_terminal_output: bool,
-        seeded_session_id: Option<String>,
         use_recorder: bool,
         ahr_output_file: Option<PathBuf>,
         task_manager_socket: Option<PathBuf>,
@@ -1236,7 +1366,6 @@ impl NativeTuiHarness {
             agent_spawned_at: Mutex::new(None),
             opencode_config_path: Mutex::new(None),
             initial_prompt: Mutex::new(None),
-            seeded_session_id,
             use_recorder,
             ahr_output_file,
             task_manager_socket,
@@ -1515,10 +1644,13 @@ impl NativeTuiHarness {
             .arg(self.agent_type.proxy_agent_type());
 
         // Keep a unique per-workspace request trace for native question flows
-        // and Codex. Question diagnostics need to distinguish TUI input failure
-        // from parser failure; the Codex live regressions additionally assert
-        // that the installed client actually used POST /v1/responses.
-        if self.native_tui_question_flow || matches!(self.agent_type, AgentType::Codex) {
+        // and the packaged clients with exact live request-contract coverage.
+        // Diagnostics need to distinguish TUI input failure from parser failure;
+        // the live regressions additionally assert the provider endpoint and
+        // wire shape used by the installed Codex and Claude clients.
+        if self.native_tui_question_flow
+            || matches!(self.agent_type, AgentType::Codex | AgentType::ClaudeCode)
+        {
             std_cmd
                 .arg("--request-log")
                 .arg(self.proxy_request_log_path())
@@ -1671,11 +1803,13 @@ impl NativeTuiHarness {
         // Set the current directory
         cmd.cwd(&self.working_dir);
 
-        // Direct Codex input is readiness-gated on its rendered composer, so it
-        // needs a reader even when callers did not request general output
-        // matching. The captured bytes remain isolated inside this harness.
-        let needs_codex_readiness_reader = matches!(self.agent_type, AgentType::Codex);
-        let needs_output_reader = self.capture_terminal_output || needs_codex_readiness_reader;
+        // Direct Codex and Claude input is readiness-gated on the rendered
+        // composer, so both need a reader even when callers did not request
+        // general output matching. The captured bytes remain isolated inside
+        // this harness.
+        let needs_composer_readiness_reader =
+            matches!(self.agent_type, AgentType::Codex | AgentType::ClaudeCode);
+        let needs_output_reader = self.capture_terminal_output || needs_composer_readiness_reader;
 
         // Acquire every fallible PTY-side resource before starting the agent.
         // Once the child exists, no setup error may return without tracking and
@@ -1705,7 +1839,7 @@ impl NativeTuiHarness {
                     reader,
                     Arc::clone(&self.captured_output_bytes),
                     Arc::clone(&self.pty_output_status),
-                    (!self.capture_terminal_output).then_some(CODEX_READINESS_CAPTURE_LIMIT),
+                    (!self.capture_terminal_output).then_some(COMPOSER_READINESS_CAPTURE_LIMIT),
                 )
             })
             .transpose()?;
@@ -1737,10 +1871,10 @@ impl NativeTuiHarness {
         *self.pty_writer.lock().unwrap() = Some(writer);
         *self.pty_output_thread.lock().unwrap() = reader_thread;
 
-        // Codex prompt delivery is gated below on its actual rendered composer,
-        // so it only needs a short scheduling yield here. Other direct TUIs keep
-        // their established startup settle until they gain equivalent gates.
-        let startup_wait = if matches!(self.agent_type, AgentType::Codex) {
+        // Codex and Claude prompt delivery is gated below on each actual rendered
+        // composer, so they only need a short scheduling yield here. Other direct
+        // TUIs keep their established startup settle until they gain equivalent gates.
+        let startup_wait = if matches!(self.agent_type, AgentType::Codex | AgentType::ClaudeCode) {
             Duration::from_millis(100)
         } else {
             Duration::from_millis(2000)
@@ -1936,15 +2070,10 @@ impl NativeTuiHarness {
         // Store the recorder handle
         *self.recorder.lock().unwrap() = Some(recorder);
 
-        // Give the agent time to start up and render its UI before any input is
-        // injected. Codex 0.128's native TUI loads skills/config and paints its
-        // composer over several seconds; injecting the prompt before it is ready
-        // drops the keystrokes and no turn (and no session file) is ever started.
-        // Claude Code likewise loads its full TUI (marketplace/plugins banner,
-        // model line) after clearing the onboarding-skip gates before its composer
-        // accepts input — under the recorder it needs the same generous settle, or
-        // the prompt is dropped and no session `.jsonl` is ever created ("Failed to
-        // find session file").
+        // Preserve established startup settles for agents that do not yet expose
+        // a reliable readiness signal. Codex and Claude deliberately use zero
+        // here: `send_prompt` waits for their actual rendered composers before it
+        // injects anything, so correctness does not depend on a guessed delay.
         let startup_wait = match self.agent_type {
             // Gemini's Ink TUI does auth + MCP init + sandbox setup before its
             // composer accepts input; it needs a longer settle than Codex/Claude or
@@ -1993,10 +2122,9 @@ impl NativeTuiHarness {
             // screen-gated typed prompt (the real readiness wait is the screen gate in
             // `send_cursor_prompt_screen_gated`).
             AgentType::Cursor => Duration::from_millis(8000),
-            // Codex uses a live AHR screen gate in `wait_for_codex_composer`;
+            // Codex and Claude use live screen gates;
             // no guessed startup sleep participates in correctness.
-            AgentType::Codex => Duration::ZERO,
-            AgentType::ClaudeCode => Duration::from_millis(5000),
+            AgentType::Codex | AgentType::ClaudeCode => Duration::ZERO,
             _ => Duration::from_millis(2000),
         };
         tokio::time::sleep(startup_wait).await;
@@ -2064,61 +2192,10 @@ impl NativeTuiHarness {
                 cmd = self.native_codex_launch()?.command_builder();
             }
             AgentType::ClaudeCode => {
-                // Claude Code native mode - use native `claude` binary
-                // Note: claude-agent-acp is the ACP wrapper, native is just `claude`
-                let base_url = format!("http://localhost:{proxy_port}");
-                // Pre-populate `.claude.json` in the per-test HOME so claude
-                // skips the interactive onboarding / trust-dialog /
-                // API-key-approval screens. Without this, claude under PTY
-                // sits on the welcome screen indefinitely and the harness
-                // hangs before any HTTP request flows. Mirrors
-                // `ah-agents::claude::setup_onboarding_skip`.
-                if let Err(e) = write_claude_onboarding_skip(
-                    &self.working_dir,
-                    &self.working_dir,
-                    "test-session",
-                ) {
-                    warn!(
-                        "Failed to pre-write claude onboarding-skip config; \
-                         claude may hang on the welcome screen: {}",
-                        e
-                    );
-                }
-                cmd = CommandBuilder::new("claude");
-                cmd.env("ANTHROPIC_BASE_URL", &base_url);
-                cmd.env("ANTHROPIC_API_KEY", "test-session");
-                // claude-code's startup makes a slow blocking call to its
-                // statsig/telemetry endpoint (api.anthropic.com is not
-                // reachable through the test proxy). Without this kill
-                // switch, claude sits ~120s on that request before
-                // responding to the first prompt — and the test watchdog
-                // kills the run long before any HTTP request reaches the
-                // proxy. See agent_launcher::spawn_claude_code_agent for
-                // the original commentary; the same workaround applies
-                // verbatim here.
-                cmd.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
-                // Give each Claude invocation its own HOME so per-session
-                // state files under ~/.claude/ don't contend across runs.
-                // Claude reads `~/.claude` from `HOME` on Unix and from
-                // `USERPROFILE` on Windows; set both for isolation.
-                cmd.env("HOME", &self.working_dir);
-                cmd.env("USERPROFILE", &self.working_dir);
-                // Defensive override for the Nix dev-shell's wrapper bug
-                // (see agent_launcher.rs for the long-form explanation).
-                if std::env::var_os("CLAUDE_CODE_EXECUTABLE").is_none() {
-                    if let Some(path) = crate::agent_launcher::find_compatible_claude_binary() {
-                        cmd.env("CLAUDE_CODE_EXECUTABLE", path);
-                    }
-                }
-
-                // If we have a seeded session, use --continue to load it
-                // This enables session continuation testing where historical events
-                // are pre-written to the session file
-                if let Some(ref session_id) = self.seeded_session_id {
-                    info!("Using seeded session for Claude Code: {}", session_id);
-                    cmd.arg("--continue");
-                    cmd.arg(session_id);
-                }
+                // ACP executable resolution remains separate: native coverage
+                // always runs the packaged `claude` TUI through the launch
+                // shared with the recorder transport.
+                cmd = self.native_claude_launch()?.command_builder();
             }
             AgentType::Goose => {
                 // Goose native mode. HOME alone is insufficient: etcetera
@@ -2347,82 +2424,7 @@ impl NativeTuiHarness {
                     self.agent_launch_words(self.agent_type.binary_name())
                 ))
             }
-            AgentType::ClaudeCode => {
-                // Claude Code needs Anthropic API environment, plus the
-                // anti-hang env vars described in the matching branch of
-                // `build_agent_command` above (telemetry kill-switch,
-                // per-test HOME, and the Nix-wrapper executable override).
-                //
-                // CRITICAL: the recorder path (this string builder) does NOT go
-                // through `build_agent_command`, so it must write the
-                // onboarding-skip `.claude.json` itself. Without it, real claude
-                // launches into a FRESH config and blocks on the theme picker →
-                // API-key approval → login menu, never reaching the actual
-                // AskUserQuestion (and the recognizer can even false-match the
-                // numbered theme menu as a "question").
-                //
-                // Claude Code IGNORES `HOME` for its config/session storage — it
-                // uses `CLAUDE_CONFIG_DIR` (falling back to the developer's REAL
-                // ~/.claude). So HOME-based isolation silently leaks into (and
-                // reads onboarding state from) the real ~/.claude. We isolate via
-                // `CLAUDE_CONFIG_DIR=<working_dir>/.claude`: the onboarding-skip
-                // config is written INSIDE it (`.claude.json`), the trust/project
-                // key is the CWD (`working_dir`), and sessions land in
-                // `<working_dir>/.claude/projects/<encoded-cwd>` where
-                // `get_session_directory` looks. HOME is still set for good measure.
-                let config_dir = self.working_dir.join(".claude");
-                if let Err(e) =
-                    write_claude_onboarding_skip(&config_dir, &self.working_dir, "test-session")
-                {
-                    warn!(
-                        "Failed to pre-write claude onboarding-skip config; \
-                         claude may hang on the welcome/login screen: {}",
-                        e
-                    );
-                }
-                let base_url = format!("http://localhost:{proxy_port}");
-                let home_str = self.working_dir.to_string_lossy().to_string();
-                let config_dir_str = config_dir.to_string_lossy().to_string();
-                let executable_env =
-                    if let Some(path) = crate::agent_launcher::find_compatible_claude_binary() {
-                        format!(
-                            " CLAUDE_CODE_EXECUTABLE={}",
-                            shell_escape::escape(path.to_string_lossy().into_owned().into())
-                        )
-                    } else {
-                        String::new()
-                    };
-                // `--dangerously-skip-permissions`: after real Claude answers the
-                // AskUserQuestion it proceeds to the scripted post-answer `runCmd`
-                // (a Bash tool call), which Claude otherwise GATES behind a
-                // tool-permission prompt ("Do you want to proceed? 1. Yes / 2. …").
-                // That gate is NOT the agent question under test — it blocks the
-                // continuation-proof command from ever running (notes.md stays
-                // unwritten → continued=false). Skipping tool permissions lets the
-                // genuine AskUserQuestion round-trip complete end-to-end; the
-                // question itself is unaffected (it is a genuine question, not a
-                // permission gate).
-                let mut cmd = format!(
-                    "ANTHROPIC_BASE_URL={} ANTHROPIC_API_KEY=test-session \
-                     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 CLAUDE_CONFIG_DIR={} \
-                     HOME={} USERPROFILE={}{} claude --dangerously-skip-permissions",
-                    shell_escape::escape(base_url.into()),
-                    shell_escape::escape(config_dir_str.into()),
-                    shell_escape::escape(home_str.clone().into()),
-                    shell_escape::escape(home_str.into()),
-                    executable_env,
-                );
-
-                // Add session continuation flag if we have a seeded session
-                if let Some(ref session_id) = self.seeded_session_id {
-                    cmd.push_str(&format!(
-                        " --continue {}",
-                        shell_escape::escape(session_id.into())
-                    ));
-                }
-
-                Ok(cmd)
-            }
+            AgentType::ClaudeCode => Ok(self.native_claude_launch()?.shell_command()),
             AgentType::Codex => Ok(self.native_codex_launch()?.shell_command()),
             AgentType::Goose => {
                 // Goose needs OpenAI-style environment.
@@ -2933,8 +2935,104 @@ impl NativeTuiHarness {
         self.ahr_output_file.as_deref()
     }
 
+    /// Build the one isolated native Claude launch used by the direct PTY and
+    /// `ah agent record` transports. Keeping argv and environment in this
+    /// structured form prevents the recorder path from silently using a
+    /// different config root, model, or permission/onboarding contract.
+    fn native_claude_launch(&self) -> Result<NativeAgentLaunch> {
+        let program = self
+            .agent_type
+            .native_tui_binary()
+            .context("Claude Code has no native TUI executable")?
+            .to_string();
+        anyhow::ensure!(
+            program == "claude",
+            "Claude native executable contract changed unexpectedly: {program}"
+        );
+
+        self.working_dir
+            .to_str()
+            .context("native Claude workspace path is not valid UTF-8")?;
+        let canonical_workspace = dunce::canonicalize(&self.working_dir).with_context(|| {
+            format!(
+                "canonicalize Claude workspace {}",
+                self.working_dir.display()
+            )
+        })?;
+        let home = canonical_workspace
+            .to_str()
+            .context("native Claude workspace path is not valid UTF-8")?
+            .to_string();
+        let canonical_config_dir = Self::ensure_real_state_directory(
+            &canonical_workspace.join(".claude"),
+            "isolated CLAUDE_CONFIG_DIR",
+        )?;
+        anyhow::ensure!(
+            canonical_config_dir.starts_with(&canonical_workspace),
+            "isolated CLAUDE_CONFIG_DIR escaped its workspace: config={} workspace={}",
+            canonical_config_dir.display(),
+            canonical_workspace.display()
+        );
+        let canonical_projects = Self::ensure_real_state_directory(
+            &canonical_config_dir.join("projects"),
+            "isolated Claude projects directory",
+        )?;
+        anyhow::ensure!(
+            canonical_projects.starts_with(&canonical_config_dir),
+            "isolated Claude projects directory escaped CLAUDE_CONFIG_DIR: projects={} config={}",
+            canonical_projects.display(),
+            canonical_config_dir.display()
+        );
+        write_claude_onboarding_skip(&canonical_config_dir, &canonical_workspace, "test-session")
+            .with_context(|| {
+            format!(
+                "write Claude onboarding config in {}",
+                canonical_config_dir.display()
+            )
+        })?;
+        Self::validate_real_state_tree(&canonical_config_dir, "Claude")?;
+
+        let config_dir = canonical_config_dir
+            .to_str()
+            .context("native CLAUDE_CONFIG_DIR path is not valid UTF-8")?
+            .to_string();
+        let mut environment = vec![
+            (
+                "ANTHROPIC_BASE_URL".to_string(),
+                format!("http://localhost:{}", self.effective_proxy_port()),
+            ),
+            ("ANTHROPIC_API_KEY".to_string(), "test-session".to_string()),
+            (
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_string(),
+                "1".to_string(),
+            ),
+            ("CLAUDE_CONFIG_DIR".to_string(), config_dir),
+            ("HOME".to_string(), home.clone()),
+            ("USERPROFILE".to_string(), home),
+        ];
+        if std::env::var_os("CLAUDE_CODE_EXECUTABLE").is_none() {
+            if let Some(path) = crate::agent_launcher::find_compatible_claude_binary() {
+                environment.push((
+                    "CLAUDE_CODE_EXECUTABLE".to_string(),
+                    path.to_string_lossy().into_owned(),
+                ));
+            }
+        }
+
+        let arguments = vec![
+            "--dangerously-skip-permissions".to_string(),
+            "--model".to_string(),
+            CLAUDE_NATIVE_SMOKE_MODEL.to_string(),
+        ];
+        Ok(NativeAgentLaunch {
+            program,
+            environment,
+            arguments,
+        })
+    }
+
     /// Build the single isolated native Codex launch used by both PTY transports.
-    fn native_codex_launch(&self) -> Result<NativeCodexLaunch> {
+    fn native_codex_launch(&self) -> Result<NativeAgentLaunch> {
         let program = self
             .agent_type
             .native_tui_binary()
@@ -2966,7 +3064,7 @@ impl NativeTuiHarness {
             .context("native Codex workspace path is not valid UTF-8")?
             .to_string();
         let base_url = format!("http://localhost:{}/v1", self.effective_proxy_port());
-        let canonical_codex_home = Self::ensure_real_codex_directory(
+        let canonical_codex_home = Self::ensure_real_state_directory(
             &canonical_workspace.join(".codex"),
             "isolated CODEX_HOME",
         )?;
@@ -2976,7 +3074,7 @@ impl NativeTuiHarness {
             canonical_codex_home.display(),
             canonical_workspace.display()
         );
-        let canonical_sessions = Self::ensure_real_codex_directory(
+        let canonical_sessions = Self::ensure_real_state_directory(
             &canonical_codex_home.join("sessions"),
             "isolated Codex sessions directory",
         )?;
@@ -2987,7 +3085,7 @@ impl NativeTuiHarness {
             canonical_codex_home.display()
         );
         self.write_codex_trust_config(&canonical_workspace, &canonical_codex_home)?;
-        Self::validate_real_codex_state_tree(&canonical_codex_home)?;
+        Self::validate_real_state_tree(&canonical_codex_home, "Codex")?;
 
         let codex_home = canonical_codex_home
             .to_str()
@@ -3022,18 +3120,18 @@ impl NativeTuiHarness {
         // flow. Ordinary smoke scenarios resolve to an empty suffix.
         arguments.extend(self.resolved_launch_flag_args());
 
-        Ok(NativeCodexLaunch {
+        Ok(NativeAgentLaunch {
             program,
             environment,
             arguments,
         })
     }
 
-    /// Create or validate one real directory in the isolated Codex state tree.
+    /// Create or validate one real directory in an isolated native-agent state tree.
     ///
     /// `symlink_metadata` is deliberate: following a pre-existing symlink here
-    /// could route Codex session/config writes into the developer's real home.
-    fn ensure_real_codex_directory(path: &Path, description: &str) -> Result<PathBuf> {
+    /// could route session/config writes into the developer's real home.
+    fn ensure_real_state_directory(path: &Path, description: &str) -> Result<PathBuf> {
         match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 anyhow::bail!("refusing symlinked {description}: {}", path.display());
@@ -3055,36 +3153,51 @@ impl NativeTuiHarness {
             .with_context(|| format!("canonicalize {description} at {}", path.display()))
     }
 
-    /// Reject links and special files anywhere in the pre-existing Codex tree.
+    /// Reject links and special files anywhere in a pre-existing isolated tree.
     ///
-    /// Codex itself creates calendar directories and reads other state such as
-    /// auth/history/config files. Validating only the top-level sessions path
-    /// would still let a nested year directory or an auth file redirect those
-    /// reads/writes into the developer's real Codex home.
-    fn validate_real_codex_state_tree(directory: &Path) -> Result<()> {
+    /// Native clients create nested session directories and read other state such
+    /// as auth/history/config files. Validating only the top-level session path
+    /// would still let a nested directory or state file redirect reads/writes into
+    /// the developer's real home.
+    fn validate_real_state_tree(directory: &Path, owner: &str) -> Result<()> {
         for entry in fs::read_dir(directory)
-            .with_context(|| format!("inspect isolated Codex state at {}", directory.display()))?
+            .with_context(|| format!("inspect isolated {owner} state at {}", directory.display()))?
         {
             let entry = entry.with_context(|| {
-                format!("read isolated Codex state entry in {}", directory.display())
+                format!(
+                    "read isolated {owner} state entry in {}",
+                    directory.display()
+                )
             })?;
             let path = entry.path();
             let file_type = entry.file_type().with_context(|| {
-                format!("inspect isolated Codex state entry {}", path.display())
+                format!("inspect isolated {owner} state entry {}", path.display())
             })?;
             anyhow::ensure!(
                 !file_type.is_symlink(),
-                "refusing symlinked isolated Codex state entry: {}",
+                "refusing symlinked isolated {owner} state entry: {}",
                 path.display()
             );
             if file_type.is_dir() {
-                Self::validate_real_codex_state_tree(&path)?;
+                Self::validate_real_state_tree(&path, owner)?;
             } else {
                 anyhow::ensure!(
                     file_type.is_file(),
-                    "isolated Codex state entry is not a regular file: {}",
+                    "isolated {owner} state entry is not a regular file: {}",
                     path.display()
                 );
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let metadata = entry.metadata().with_context(|| {
+                        format!("inspect isolated {owner} regular file {}", path.display())
+                    })?;
+                    anyhow::ensure!(
+                        metadata.nlink() == 1,
+                        "refusing hard-linked isolated {owner} state entry: {}",
+                        path.display()
+                    );
+                }
             }
         }
         Ok(())
@@ -3367,6 +3480,17 @@ impl NativeTuiHarness {
                         session_dir.display()
                     );
                 }
+                Err(error)
+                    if matches!(self.agent_type, AgentType::ClaudeCode | AgentType::Codex) =>
+                {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "securely discover {:?} session beneath {}",
+                            self.agent_type,
+                            session_dir.display()
+                        )
+                    });
+                }
                 Err(e) => {
                     warn!(
                         "Error scanning session directory {}: {}",
@@ -3399,6 +3523,7 @@ impl NativeTuiHarness {
     /// newest session file.
     fn find_newest_session_file(&self, session_dir: &Path) -> Result<Option<PathBuf>> {
         let mut newest_file: Option<(PathBuf, std::time::SystemTime)> = None;
+        let mut owned_claude_sessions = Vec::new();
 
         // For agents with nested session directories, search the data root and
         // child directories where the actual transcript files are written.
@@ -3417,7 +3542,12 @@ impl NativeTuiHarness {
             }
             AgentType::Codex => {
                 let mut dirs = Vec::new();
-                collect_codex_session_search_dirs(session_dir, &mut dirs);
+                collect_isolated_session_search_dirs(session_dir, &mut dirs, 0)?;
+                dirs
+            }
+            AgentType::ClaudeCode => {
+                let mut dirs = Vec::new();
+                collect_isolated_session_search_dirs(session_dir, &mut dirs, 0)?;
                 dirs
             }
             AgentType::Gemini => {
@@ -3471,11 +3601,9 @@ impl NativeTuiHarness {
             for entry in entries.flatten() {
                 let path = entry.path();
 
-                if matches!(self.agent_type, AgentType::Codex) {
-                    // Only Codex's newly-recursive isolated state scan changes
-                    // its historic link behavior in this milestone. Following a
-                    // rollout symlink could read developer state outside the
-                    // workspace even though directory traversal is safe.
+                if matches!(self.agent_type, AgentType::Codex | AgentType::ClaudeCode) {
+                    // Isolated Codex and Claude discovery must never follow a
+                    // transcript symlink or ingest a special file.
                     if !entry.file_type().is_ok_and(|file_type| file_type.is_file()) {
                         continue;
                     }
@@ -3497,18 +3625,6 @@ impl NativeTuiHarness {
                     Err(_) => continue,
                 };
 
-                // When we have a seeded session, always use that session file
-                // (it was created before spawning, so we can't filter by timestamp)
-                if let Some(ref session_id) = self.seeded_session_id {
-                    let expected_name = format!("{}.jsonl", session_id);
-                    let file_name =
-                        path.file_name().map(|s| s.to_string_lossy()).unwrap_or_default();
-                    if file_name == expected_name {
-                        debug!("Found seeded session file: {}", path.display());
-                        return Ok(Some(path));
-                    }
-                }
-
                 // Skip files modified before the agent was spawned (they're from previous sessions)
                 if let Some(spawned_at) = *self.agent_spawned_at.lock().unwrap() {
                     if modified < spawned_at {
@@ -3518,6 +3634,19 @@ impl NativeTuiHarness {
                         );
                         continue;
                     }
+                }
+
+                if matches!(self.agent_type, AgentType::ClaudeCode)
+                    && !self.claude_session_belongs_to_workspace(session_dir, &path)?
+                {
+                    trace!(
+                        "Skipping Claude transcript without current-workspace ownership: {}",
+                        path.display()
+                    );
+                    continue;
+                }
+                if matches!(self.agent_type, AgentType::ClaudeCode) {
+                    owned_claude_sessions.push(path.clone());
                 }
 
                 // Update newest file if this one is more recent
@@ -3531,7 +3660,89 @@ impl NativeTuiHarness {
             }
         }
 
+        anyhow::ensure!(
+            !matches!(self.agent_type, AgentType::ClaudeCode) || owned_claude_sessions.len() <= 1,
+            "ambiguous current-workspace Claude transcripts in isolated root {}: {:?}",
+            session_dir.display(),
+            owned_claude_sessions
+        );
         Ok(newest_file.map(|(path, _)| path))
+    }
+
+    /// Require a Claude main transcript to prove its own identity and canonical
+    /// working directory before it can feed the direct harness watcher. Sidecar
+    /// and subagent files share the same extension, so filename recency alone is
+    /// not an ownership boundary.
+    fn claude_session_belongs_to_workspace(
+        &self,
+        session_root: &Path,
+        path: &Path,
+    ) -> Result<bool> {
+        let canonical_root = dunce::canonicalize(session_root).with_context(|| {
+            format!(
+                "canonicalize isolated Claude session root {}",
+                session_root.display()
+            )
+        })?;
+        let canonical_path = dunce::canonicalize(path)
+            .with_context(|| format!("canonicalize Claude transcript {}", path.display()))?;
+        anyhow::ensure!(
+            canonical_path.starts_with(&canonical_root),
+            "Claude transcript escaped isolated projects root: transcript={} root={}",
+            canonical_path.display(),
+            canonical_root.display()
+        );
+        let expected_session_id = path.file_stem().and_then(|name| name.to_str());
+        let Some(expected_session_id) = expected_session_id else {
+            return Ok(false);
+        };
+        if uuid::Uuid::parse_str(expected_session_id).is_err() {
+            return Ok(false);
+        }
+        let canonical_workspace = dunce::canonicalize(&self.working_dir).with_context(|| {
+            format!(
+                "canonicalize Claude workspace {} for transcript ownership",
+                self.working_dir.display()
+            )
+        })?;
+        let Some(mut transcript) = open_isolated_regular_file(path)? else {
+            return Ok(false);
+        };
+        let canonical_path_after_open = dunce::canonicalize(path)
+            .with_context(|| format!("recanonicalize Claude transcript {}", path.display()))?;
+        anyhow::ensure!(
+            canonical_path_after_open == canonical_path,
+            "Claude transcript changed while it was opened: {}",
+            path.display()
+        );
+        let mut contents = String::new();
+        transcript
+            .read_to_string(&mut contents)
+            .with_context(|| format!("read Claude transcript {}", canonical_path.display()))?;
+        for line in contents.lines() {
+            let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else {
+                // Claude appends live JSONL. A partially written trailing record
+                // is not ownership evidence; a later polling pass will retry.
+                continue;
+            };
+            let session_matches = record.get("sessionId").and_then(serde_json::Value::as_str)
+                == Some(expected_session_id);
+            let cwd_matches = record
+                .get("cwd")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|cwd| dunce::canonicalize(Path::new(cwd)).ok())
+                .is_some_and(|cwd| cwd == canonical_workspace);
+            let semantic_record = matches!(
+                record.get("type").and_then(serde_json::Value::as_str),
+                Some("user" | "assistant")
+            );
+            let main_session =
+                record.get("isSidechain").and_then(serde_json::Value::as_bool) == Some(false);
+            if session_matches && cwd_matches && semantic_record && main_session {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Check if a file path matches the expected session file pattern for this agent.
@@ -3645,21 +3856,18 @@ impl NativeTuiHarness {
             AgentType::OpenCode => self.working_dir.join(".local/share/opencode"),
             AgentType::ClaudeCode => {
                 // Claude Code: $CLAUDE_CONFIG_DIR/projects/<encoded-path>/<session-id>.jsonl.
-                // Claude IGNORES `HOME` for its config/session storage and uses
-                // `CLAUDE_CONFIG_DIR` (falling back to the REAL ~/.claude) — so the
-                // recorder command sets `CLAUDE_CONFIG_DIR=<working_dir>/.claude` to
-                // isolate each test (mirroring the Codex `CODEX_HOME` handling
-                // below). We must therefore look under that per-test config dir, NOT
-                // the harness process's real $HOME/.claude (which would never
-                // contain this run's freshly-created session and also pollutes the
-                // developer's real ~/.claude/projects).
-                // Claude's project-dir encoding replaces BOTH '/' and '.' with '-'
-                // (e.g. `/home/u/.aht/.tmpX` → `-home-u--aht--tmpX`), so a dotted
-                // temp path like `/…/.aht-…/.tmpXXXX` becomes `…--aht-…--tmpXXXX`.
-                // Encoding only '/' misses the dotted segments and the watcher never
-                // finds the freshly-created session file.
-                let encoded_path = self.working_dir.to_string_lossy().replace(['/', '.'], "-");
-                self.working_dir.join(".claude/projects").join(encoded_path)
+                // The current client owns the project-directory encoding, which
+                // has changed across releases. Search only the recursively bounded,
+                // link-resistant projects root exported by `native_claude_launch`,
+                // then require transcript UUID/canonical-cwd ownership records.
+                dunce::canonicalize(&self.working_dir)
+                    .with_context(|| {
+                        format!(
+                            "canonicalize Claude session workspace {}",
+                            self.working_dir.display()
+                        )
+                    })?
+                    .join(".claude/projects")
             }
             AgentType::Codex => {
                 // Codex: $CODEX_HOME/sessions/YYYY/MM/DD/rollout-*.jsonl.
@@ -3788,16 +3996,11 @@ impl NativeTuiHarness {
         if let Some(ref mut writer) = *writer_guard {
             if matches!(
                 self.agent_type,
-                AgentType::Codex | AgentType::Goose | AgentType::Copilot
+                AgentType::Codex | AgentType::ClaudeCode | AgentType::Goose | AgentType::Copilot
             ) {
-                // Codex 0.144.1, Goose 1.28's rustyline editor, and Copilot
-                // 1.0.40's Ink input handler distinguish Ctrl+J (LF) from
-                // terminal Enter (CR). A live Codex PTY probe established that
-                // LF inserts a composer newline without sending an HTTP request;
-                // CR immediately submits the turn. `writeln!` therefore leaves
-                // text parked in these multiline composers while session
-                // metadata may still appear, creating a false impression that
-                // a turn was submitted.
+                // Current Codex, Claude, Goose, and Copilot composers distinguish
+                // Ctrl+J (LF) from terminal Enter (CR). LF inserts a composer
+                // newline without sending an HTTP request; CR submits the turn.
                 // Flush the text as one input event, let the composer render
                 // it, then deliver Enter as a distinct key event. A live
                 // 0.144.1 run showed that batching text and CR into the same
@@ -4258,8 +4461,20 @@ impl NativeTuiHarness {
     /// harness can gate injection on WHAT AMP ACTUALLY RENDERED (a SCREEN gate),
     /// mirroring `drive_amp.py`'s "wait until the composer is visible" gate rather
     /// than a protocol-only (framelog) gate. Empty/absent `.ahr` reads as `None`.
+    fn terminal_screen_text(
+        bytes: &[u8],
+        size: ah_agents::native_tui_question::ScreenSize,
+    ) -> Option<String> {
+        use ah_agents::native_tui_question::screen_from_bytes;
+
+        if bytes.is_empty() {
+            return None;
+        }
+        Some(screen_from_bytes(bytes, size).screen().contents())
+    }
+
     fn recorder_screen_text(&self) -> Option<String> {
-        use ah_agents::native_tui_question::{ScreenSize, screen_from_bytes};
+        use ah_agents::native_tui_question::ScreenSize;
         let ahr = self.ahr_output_file.as_ref()?;
         let mut reader = ah_recorder::AhrReader::new(ahr).ok()?;
         let events = reader.read_all_events().ok()?;
@@ -4274,10 +4489,15 @@ impl NativeTuiHarness {
                 _ => {}
             }
         }
-        if acc.is_empty() {
-            return None;
-        }
-        Some(screen_from_bytes(&acc, size).screen().contents())
+        Self::terminal_screen_text(&acc, size)
+    }
+
+    fn direct_screen_text(&self) -> Option<String> {
+        use ah_agents::native_tui_question::ScreenSize;
+
+        self.drain_pty_output();
+        let bytes = self.captured_output_bytes.lock().unwrap().iter().copied().collect::<Vec<_>>();
+        Self::terminal_screen_text(&bytes, ScreenSize::new(DEFAULT_COLS, DEFAULT_ROWS))
     }
 
     fn qwen_composer_ready_on_screen(screen: &str) -> bool {
@@ -4315,27 +4535,54 @@ impl NativeTuiHarness {
             && !output.contains("Shutting down...")
     }
 
-    fn codex_composer_visible(&self) -> bool {
+    fn claude_composer_ready_in_output(output: &str) -> bool {
+        let lower = output.to_ascii_lowercase();
+        output.contains("Claude")
+            && output.contains("Code")
+            && output.contains(CLAUDE_NATIVE_SMOKE_MODEL)
+            && output.contains('❯')
+            && output.contains("bypass")
+            && output.contains("permissions")
+            && !lower.contains("no conversation found to continue")
+            && !lower.contains("choose the text style")
+            && !lower.contains("welcome to claude code")
+            && !lower.contains("select login method")
+            && !lower.contains("authentication failed")
+            && !lower.contains("invalid api key")
+            && !lower.contains("error:")
+    }
+
+    fn native_composer_visible(&self) -> bool {
+        let ready = |output: &str| match self.agent_type {
+            AgentType::Codex => Self::codex_composer_ready_in_output(output),
+            AgentType::ClaudeCode => Self::claude_composer_ready_in_output(output),
+            _ => false,
+        };
         if self.use_recorder {
-            self.recorder_screen_text()
-                .as_deref()
-                .map(Self::codex_composer_ready_in_output)
-                .unwrap_or(false)
+            self.recorder_screen_text().as_deref().map(ready).unwrap_or(false)
         } else {
-            self.drain_pty_output();
-            let output = self.captured_output.lock().unwrap().join("\n");
-            Self::codex_composer_ready_in_output(&output)
+            self.direct_screen_text().as_deref().map(ready).unwrap_or(false)
         }
     }
 
-    /// Wait until the installed Codex TUI has actually mounted its composer.
-    /// Input sent during model/config/skill initialization is silently dropped,
-    /// so a rendered-screen gate is the reliable submission boundary.
-    async fn wait_for_codex_composer(&self) -> Result<()> {
+    /// Wait until the installed Codex or Claude TUI has actually mounted its
+    /// composer. Input sent during initialization is silently dropped, so a
+    /// rendered-screen gate is the reliable submission boundary.
+    async fn wait_for_native_composer(&self) -> Result<()> {
+        anyhow::ensure!(
+            matches!(self.agent_type, AgentType::Codex | AgentType::ClaudeCode),
+            "native composer gate is unsupported for {:?}",
+            self.agent_type
+        );
+        let label = match self.agent_type {
+            AgentType::Codex => "Codex",
+            AgentType::ClaudeCode => "Claude",
+            _ => unreachable!("validated composer-gated agent"),
+        };
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
-            if self.codex_composer_visible() {
-                info!("Codex native-TUI composer is mounted and ready for input");
+            if self.native_composer_visible() {
+                info!("{label} native-TUI composer is mounted and ready for input");
                 return Ok(());
             }
 
@@ -4348,15 +4595,14 @@ impl NativeTuiHarness {
                                 None
                             } else {
                                 Some(format!(
-                                    "Codex recorder exited before its composer became ready; {}",
+                                    "{label} recorder exited before its composer became ready; {}",
                                     recorder.output_log_hint()
                                 ))
                             }
                         }
-                        None => Some(
-                            "Codex recorder handle disappeared before composer readiness"
-                                .to_string(),
-                        ),
+                        None => Some(format!(
+                            "{label} recorder handle disappeared before composer readiness"
+                        )),
                     }
                 };
                 if let Some(failure) = recorder_failure {
@@ -4377,14 +4623,16 @@ impl NativeTuiHarness {
                         .as_mut()
                         .map(|child| child.try_wait())
                         .transpose()
-                        .context("poll native Codex child during composer readiness")?
+                        .with_context(|| {
+                            format!("poll native {label} child during composer readiness")
+                        })?
                         .flatten()
                 };
                 if let Some(status) = child_status {
                     self.drain_pty_output();
                     let output = self.captured_output.lock().unwrap().join("\n");
                     anyhow::bail!(
-                        "native Codex exited before its composer became ready: {status:?}\n\
+                        "native {label} exited before its composer became ready: {status:?}\n\
                      captured terminal output:\n{output}"
                     );
                 }
@@ -4395,11 +4643,11 @@ impl NativeTuiHarness {
                     let output = self.captured_output.lock().unwrap().join("\n");
                     match reader_status {
                         Ok(()) => anyhow::bail!(
-                            "native Codex PTY output closed before its composer became ready\n\
+                            "native {label} PTY output closed before its composer became ready\n\
                          captured terminal output:\n{output}"
                         ),
                         Err(error) => anyhow::bail!(
-                            "native Codex PTY reader failed before its composer became ready: \
+                            "native {label} PTY reader failed before its composer became ready: \
                          {error}\n\
                         captured terminal output:\n{output}"
                         ),
@@ -4418,7 +4666,7 @@ impl NativeTuiHarness {
                         .map(RecorderHandle::output_log_hint)
                         .unwrap_or_else(|| "recorder handle unavailable".to_string());
                     anyhow::bail!(
-                        "native Codex recorder composer did not become ready within 45s; \
+                        "native {label} recorder composer did not become ready within 45s; \
                          {recorder_hint}\nAHR: {}\nlatest recorder screen:\n{screen}",
                         self.ahr_output_file
                             .as_deref()
@@ -4430,7 +4678,7 @@ impl NativeTuiHarness {
                     self.drain_pty_output();
                     let output = self.captured_output.lock().unwrap().join("\n");
                     anyhow::bail!(
-                        "native Codex composer did not become ready within 45s\n\
+                        "native {label} composer did not become ready within 45s\n\
                          captured terminal output:\n{output}"
                     );
                 }
@@ -5492,8 +5740,8 @@ impl TestHarness for NativeTuiHarness {
             // so TYPE the prompt into it, GATED on the composer actually rendering on
             // the recorder screen (like the amp arm), instead of a blind inject.
             self.send_cursor_prompt_screen_gated(prompt).await?;
-        } else if matches!(self.agent_type, AgentType::Codex) {
-            self.wait_for_codex_composer().await?;
+        } else if matches!(self.agent_type, AgentType::Codex | AgentType::ClaudeCode) {
+            self.wait_for_native_composer().await?;
             self.send_pty_input(prompt)?;
         } else if matches!(self.agent_type, AgentType::AntiGravity) {
             self.wait_for_antigravity_composer().await?;
@@ -5985,8 +6233,6 @@ impl NativeTuiHarnessBuilder {
 
     /// Build the harness.
     pub async fn build(self) -> Result<NativeTuiHarness> {
-        use crate::session_seeding::SessionSeeder;
-
         if !self.agent_type.supports_native_tui() {
             anyhow::bail!("{:?} does not support NativeTuiHarness", self.agent_type);
         }
@@ -6031,7 +6277,8 @@ impl NativeTuiHarnessBuilder {
             || self.use_recorder
             || self.agent_type.native_tui_requires_recorder();
 
-        // Codex prompt injection is gated on the recorder's live vt100 screen.
+        // Composer-driven prompt injection is gated on the recorder's live
+        // vt100 screen for both Codex and Claude.
         // Always retain an AHR for that gate, including implicit Windows
         // recorder fallback paths whose callers did not request a recording.
         // The generated path is unique and remains inside the isolated test
@@ -6040,49 +6287,33 @@ impl NativeTuiHarnessBuilder {
         // recorder and readiness reader resolve two different files.
         let ahr_output_file = match self.ahr_output_file {
             Some(path) if use_recorder && path.is_relative() => {
-                let canonical_working_dir = working_dir.canonicalize().with_context(|| {
-                    format!(
-                        "canonicalize recorder working directory {} for relative AHR output",
-                        working_dir.display()
-                    )
-                })?;
+                let canonical_working_dir =
+                    dunce::canonicalize(&working_dir).with_context(|| {
+                        format!(
+                            "canonicalize recorder working directory {} for relative AHR output",
+                            working_dir.display()
+                        )
+                    })?;
                 Some(canonical_working_dir.join(path))
             }
             Some(path) => Some(path),
-            None if use_recorder && matches!(self.agent_type, AgentType::Codex) => {
-                let canonical_working_dir = working_dir.canonicalize().with_context(|| {
-                    format!(
-                        "canonicalize Codex recorder working directory {}",
-                        working_dir.display()
-                    )
-                })?;
+            None if use_recorder
+                && matches!(self.agent_type, AgentType::Codex | AgentType::ClaudeCode) =>
+            {
+                let canonical_working_dir =
+                    dunce::canonicalize(&working_dir).with_context(|| {
+                        format!(
+                            "canonicalize composer-gated recorder working directory {}",
+                            working_dir.display()
+                        )
+                    })?;
                 Some(canonical_working_dir.join(format!(
-                    ".native-tui-codex-readiness-{}.ahr",
+                    ".native-tui-{}-readiness-{}.ahr",
+                    self.agent_type.proxy_agent_type(),
                     uuid::Uuid::new_v4()
                 )))
             }
             None => None,
-        };
-
-        // Perform session seeding for agents that support it
-        // If the scenario has historical events (before sessionStart), seed them.
-        //
-        // The native-TUI auto-answer question flow is a LIVE interaction: real
-        // claude must start a FRESH conversation, receive the prompt over the
-        // PTY, call the (mock) LLM, and render its genuine AskUserQuestion — the
-        // SAME shape as the Codex native-TUI path (which is never seeded). Seeding
-        // here would launch `claude --continue <id>` against the per-test HOME,
-        // which has no such conversation ("No conversation found to continue"),
-        // so the agent exits before ever asking. Skip seeding in that mode.
-        let seeded_session_id = match self.agent_type {
-            AgentType::ClaudeCode if !self.native_tui_question_flow => {
-                let seeder = SessionSeeder::new(&working_dir);
-                seeder
-                    .seed_claude_code_session(&scenario)
-                    .context("Failed to seed Claude Code session")?
-            }
-            // Other agents: session seeding not yet implemented
-            _ => None,
         };
 
         let mut harness = NativeTuiHarness::new(
@@ -6094,7 +6325,6 @@ impl NativeTuiHarnessBuilder {
             self.idle_timeout,
             requested_proxy_port,
             self.capture_terminal_output,
-            seeded_session_id,
             use_recorder,
             ahr_output_file,
             self.task_manager_socket,
@@ -6115,6 +6345,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use tempfile::TempDir;
+    use uuid::Uuid;
 
     struct NativeTuiTestLog {
         path: PathBuf,
@@ -6432,6 +6663,351 @@ mod tests {
             "Codex trust config did not trust exactly the canonical workspace; {}",
             log.failure_hint()
         );
+        Ok(())
+    }
+
+    /// Both PTY transports must use the same fresh native Claude argv and
+    /// canonical state root. In particular, a scenario `sessionStart` marker is
+    /// proxy timeline control and must never become an implicit `--continue`.
+    #[tokio::test]
+    async fn claude_native_launch_is_shared_isolated_and_fresh() -> Result<()> {
+        let log = NativeTuiTestLog::new("claude_native_launch_is_shared_isolated_and_fresh")?;
+        let temp_dir = TempDir::new().context("create Claude launch root")?;
+        let workspace = temp_dir.path().join("workspace with spaces;$(not-a-command)'quoted");
+        fs::create_dir(&workspace)?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::ClaudeCode)
+            .working_dir(workspace.clone())
+            .proxy_port(12_358)
+            .build()
+            .await?;
+        let direct = harness.build_agent_command()?;
+        let direct_argv = utf8_command_argv(&direct)?;
+        let recorder = harness.build_agent_command_string()?;
+        let (recorder_environment, recorder_argv) =
+            crate::recorder_handle::split_recorder_command(&recorder)?;
+        let canonical_workspace = dunce::canonicalize(&workspace)?;
+        let config_dir = canonical_workspace.join(".claude");
+        let session_root = harness.get_session_directory()?;
+        let launch = harness.native_claude_launch()?;
+        let mut expected_environment = vec![
+            (
+                "ANTHROPIC_BASE_URL".to_string(),
+                "http://localhost:12358".to_string(),
+            ),
+            ("ANTHROPIC_API_KEY".to_string(), "test-session".to_string()),
+            (
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_string(),
+                "1".to_string(),
+            ),
+            (
+                "CLAUDE_CONFIG_DIR".to_string(),
+                config_dir.to_string_lossy().into_owned(),
+            ),
+            (
+                "HOME".to_string(),
+                canonical_workspace.to_string_lossy().into_owned(),
+            ),
+            (
+                "USERPROFILE".to_string(),
+                canonical_workspace.to_string_lossy().into_owned(),
+            ),
+        ];
+        if std::env::var_os("CLAUDE_CODE_EXECUTABLE").is_none() {
+            if let Some(path) = crate::agent_launcher::find_compatible_claude_binary() {
+                expected_environment.push((
+                    "CLAUDE_CODE_EXECUTABLE".to_string(),
+                    path.to_string_lossy().into_owned(),
+                ));
+            }
+        }
+        log.append(format!(
+            "workspace={}\ndirect_argv={direct_argv:?}\nrecorder={recorder:?}\n\
+             recorder_environment={recorder_environment:?}\nrecorder_argv={recorder_argv:?}\n\
+             launch_environment={:?}\nexpected_environment={expected_environment:?}\n\
+             direct_HOME={:?}\ndirect_CLAUDE_CONFIG_DIR={:?}\nsession_root={}",
+            workspace.display(),
+            launch.environment,
+            direct.get_env("HOME"),
+            direct.get_env("CLAUDE_CONFIG_DIR"),
+            session_root.display()
+        ))?;
+        let expected_argv = vec![
+            "claude".to_string(),
+            "--dangerously-skip-permissions".to_string(),
+            "--model".to_string(),
+            CLAUDE_NATIVE_SMOKE_MODEL.to_string(),
+        ];
+        anyhow::ensure!(
+            direct_argv == expected_argv
+                && recorder_argv == expected_argv
+                && launch.program == expected_argv[0]
+                && launch.arguments == expected_argv[1..]
+                && launch.environment == expected_environment
+                && recorder_environment == expected_environment
+                && expected_environment.iter().all(|(key, value)| {
+                    direct.get_env(key) == Some(std::ffi::OsStr::new(value))
+                })
+                && !direct_argv.iter().any(|argument| argument == "--continue")
+                && !recorder_argv.iter().any(|argument| argument == "--continue")
+                && session_root == config_dir.join("projects")
+                && config_dir.join(".claude.json").is_file(),
+            "Claude direct/recorder launch contract drifted or resumed implicit history; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn claude_composer_readiness_rejects_bootstrap_and_missing_model() -> Result<()> {
+        use ah_agents::native_tui_question::ScreenSize;
+
+        let log =
+            NativeTuiTestLog::new("claude_composer_readiness_rejects_bootstrap_and_missing_model")?;
+        let ready = format!(
+            "Claude Code v2.1.220\n{CLAUDE_NATIVE_SMOKE_MODEL} · API Usage Billing\n❯ \n\
+             ⏵⏵ bypass permissions on"
+        );
+        let rejected = [
+            format!("Claude Code\n{CLAUDE_NATIVE_SMOKE_MODEL}\n❯"),
+            "Claude Code\n❯\nbypass permissions on".to_string(),
+            format!(
+                "Claude Code\n{CLAUDE_NATIVE_SMOKE_MODEL}\n❯\nbypass permissions on\n\
+                 No conversation found to continue"
+            ),
+            format!(
+                "Welcome to Claude Code\n{CLAUDE_NATIVE_SMOKE_MODEL}\n❯\nbypass permissions on"
+            ),
+            format!(
+                "Claude Code\n{CLAUDE_NATIVE_SMOKE_MODEL}\n❯\nbypass permissions on\n\
+                 Select login method"
+            ),
+            format!(
+                "Claude Code\n{CLAUDE_NATIVE_SMOKE_MODEL}\n❯\nbypass permissions on\n\
+                 Authentication failed: invalid API key"
+            ),
+        ];
+        let split_across_frames = format!(
+            "Claude Code\n{CLAUDE_NATIVE_SMOKE_MODEL}\nbypass permissions on\x1b[2J\x1b[H❯"
+        );
+        let current_split_screen = NativeTuiHarness::terminal_screen_text(
+            split_across_frames.as_bytes(),
+            ScreenSize::new(DEFAULT_COLS, DEFAULT_ROWS),
+        )
+        .context("render split-frame Claude readiness fixture")?;
+        log.append(format!(
+            "ready={ready:?}\nrejected={rejected:?}\nsplit_across_frames={split_across_frames:?}\n\
+             current_split_screen={current_split_screen:?}"
+        ))?;
+        anyhow::ensure!(
+            NativeTuiHarness::claude_composer_ready_in_output(&ready)
+                && rejected
+                    .iter()
+                    .all(|frame| !NativeTuiHarness::claude_composer_ready_in_output(frame))
+                && NativeTuiHarness::claude_composer_ready_in_output(&split_across_frames)
+                && !NativeTuiHarness::claude_composer_ready_in_output(&current_split_screen),
+            "Claude readiness predicate accepted a bootstrap/incomplete frame; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Claude discovery may recurse the current project layout, but it must
+    /// accept only one regular UUID transcript whose own records prove the
+    /// canonical workspace. Foreign sessions, links, and special files are not
+    /// candidates, while two owned sessions are a fatal ambiguity.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_session_discovery_is_owned_link_resistant_and_unambiguous() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::FileTypeExt;
+        use std::os::unix::fs::symlink;
+
+        let log = NativeTuiTestLog::new(
+            "claude_session_discovery_is_owned_link_resistant_and_unambiguous",
+        )?;
+        let temp_dir = TempDir::new()?;
+        let workspace = temp_dir.path().join("workspace");
+        fs::create_dir(&workspace)?;
+        let harness =
+            NativeTuiHarnessBuilder::new(scenarios_dir().join("basic/simple_text_short.yaml"))
+                .agent_type(AgentType::ClaudeCode)
+                .working_dir(workspace.clone())
+                .build()
+                .await?;
+        harness.build_agent_command()?;
+        let session_root = harness.get_session_directory()?;
+        let project_dir = session_root.join("current-encoded-layout/nested");
+        fs::create_dir_all(&project_dir)?;
+        let canonical_workspace = dunce::canonicalize(&workspace)?;
+        let owned_id = Uuid::new_v4().to_string();
+        let owned = project_dir.join(format!("{owned_id}.jsonl"));
+        fs::write(
+            &owned,
+            format!(
+                "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"owned\"}},\"cwd\":{},\"sessionId\":{},\"isSidechain\":false}}\n",
+                serde_json::to_string(&canonical_workspace.to_string_lossy())?,
+                serde_json::to_string(&owned_id)?
+            ),
+        )?;
+        let foreign_id = Uuid::new_v4().to_string();
+        let foreign = project_dir.join(format!("{foreign_id}.jsonl"));
+        fs::write(
+            &foreign,
+            format!(
+                "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"foreign\"}},\"cwd\":\"/foreign/workspace\",\"sessionId\":{},\"isSidechain\":false}}\n",
+                serde_json::to_string(&foreign_id)?
+            ),
+        )?;
+        let sidechain_id = Uuid::new_v4().to_string();
+        let sidechain = project_dir.join(format!("{sidechain_id}.jsonl"));
+        fs::write(
+            &sidechain,
+            format!(
+                "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":\"sidechain\"}},\"cwd\":{},\"sessionId\":{},\"isSidechain\":true}}\n",
+                serde_json::to_string(&canonical_workspace.to_string_lossy())?,
+                serde_json::to_string(&sidechain_id)?
+            ),
+        )?;
+        let missing_sidechain_id = Uuid::new_v4().to_string();
+        let missing_sidechain = project_dir.join(format!("{missing_sidechain_id}.jsonl"));
+        fs::write(
+            &missing_sidechain,
+            format!(
+                "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"missing-sidechain-marker\"}},\"cwd\":{},\"sessionId\":{}}}\n",
+                serde_json::to_string(&canonical_workspace.to_string_lossy())?,
+                serde_json::to_string(&missing_sidechain_id)?
+            ),
+        )?;
+        let linked_id = Uuid::new_v4().to_string();
+        let external = temp_dir.path().join("developer-session.jsonl");
+        let external_contents = format!(
+            "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"linked\"}},\"cwd\":{},\"sessionId\":{},\"isSidechain\":false}}\n",
+            serde_json::to_string(&canonical_workspace.to_string_lossy())?,
+            serde_json::to_string(&linked_id)?
+        );
+        fs::write(&external, &external_contents)?;
+        symlink(&external, project_dir.join(format!("{linked_id}.jsonl")))?;
+        let hard_linked_id = Uuid::new_v4().to_string();
+        let external_hard_link = temp_dir.path().join("developer-hard-linked-session.jsonl");
+        let external_hard_link_contents = format!(
+            "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"hard-linked\"}},\"cwd\":{},\"sessionId\":{},\"isSidechain\":false}}\n",
+            serde_json::to_string(&canonical_workspace.to_string_lossy())?,
+            serde_json::to_string(&hard_linked_id)?
+        );
+        fs::write(&external_hard_link, &external_hard_link_contents)?;
+        let hard_linked = project_dir.join(format!("{hard_linked_id}.jsonl"));
+        fs::hard_link(&external_hard_link, &hard_linked)?;
+        let special_path = project_dir.join(format!("{}.jsonl", Uuid::new_v4()));
+        let special_path_c = std::ffi::CString::new(special_path.as_os_str().as_bytes())?;
+        let mkfifo_result = unsafe { libc::mkfifo(special_path_c.as_ptr(), 0o600) };
+        anyhow::ensure!(
+            mkfifo_result == 0,
+            "create special-file Claude discovery fixture: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let discovered = harness.find_newest_session_file(&session_root)?;
+        let second_id = Uuid::new_v4().to_string();
+        let second = project_dir.join(format!("{second_id}.jsonl"));
+        fs::write(
+            &second,
+            format!(
+                "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"second\"}},\"cwd\":{},\"sessionId\":{},\"isSidechain\":false}}\n",
+                serde_json::to_string(&canonical_workspace.to_string_lossy())?,
+                serde_json::to_string(&second_id)?
+            ),
+        )?;
+        let ambiguous = harness.find_newest_session_file(&session_root);
+        let external_after = fs::read_to_string(&external)?;
+        let external_hard_link_after = fs::read_to_string(&external_hard_link)?;
+        let special_file_preserved = fs::symlink_metadata(&special_path)?.file_type().is_fifo();
+        log.append(format!(
+            "session_root={}\nowned={}\nforeign={}\nsidechain={}\nmissing_sidechain={}\n\
+             hard_linked={}\ndiscovered={discovered:?}\nambiguous={ambiguous:#?}\n\
+             external_after={external_after:?}\nexternal_hard_link_after={external_hard_link_after:?}\n\
+             special_file_preserved={special_file_preserved}",
+            session_root.display(),
+            owned.display(),
+            foreign.display(),
+            sidechain.display(),
+            missing_sidechain.display(),
+            hard_linked.display()
+        ))?;
+        anyhow::ensure!(
+            discovered.as_deref() == Some(owned.as_path())
+                && ambiguous.as_ref().is_err_and(|error| error
+                    .to_string()
+                    .contains("ambiguous current-workspace Claude transcripts"))
+                && external_after == external_contents
+                && external_hard_link_after == external_hard_link_contents
+                && special_file_preserved,
+            "Claude discovery accepted foreign/sidechain/link/special state or hid ambiguity; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// State validation happens after the proxy starts in `initialize`. Exercise
+    /// both direct and recorder routes: either failure must return only after all
+    /// proxy/PTY/reader/recorder handles are cleared and reinitialization state is
+    /// restored.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_state_failure_rolls_back_direct_and_recorder_initialization() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let log = NativeTuiTestLog::new(
+            "claude_state_failure_rolls_back_direct_and_recorder_initialization",
+        )?;
+        for use_recorder in [false, true] {
+            let temp_dir = TempDir::new()?;
+            let workspace = temp_dir.path().join("workspace");
+            let config_dir = workspace.join(".claude");
+            fs::create_dir_all(&config_dir)?;
+            let external_projects = temp_dir.path().join("external-projects");
+            fs::create_dir(&external_projects)?;
+            symlink(&external_projects, config_dir.join("projects"))?;
+            let mut harness =
+                NativeTuiHarnessBuilder::new(scenarios_dir().join("basic/simple_text_short.yaml"))
+                    .agent_type(AgentType::ClaudeCode)
+                    .working_dir(workspace)
+                    .proxy_port(0)
+                    .use_recorder(use_recorder)
+                    .build()
+                    .await?;
+            let initialize_result =
+                tokio::time::timeout(Duration::from_secs(30), harness.initialize())
+                    .await
+                    .context("Claude initialization rollback timed out")?;
+            let state = (
+                harness.proxy.lock().unwrap().is_none(),
+                harness.pty_child.lock().unwrap().is_none(),
+                harness.pty_output_thread.lock().unwrap().is_none(),
+                harness.recorder.lock().unwrap().is_none(),
+                harness.effective_proxy_port(),
+                harness.initialized.load(Ordering::Acquire),
+            );
+            let cleanup_result = harness.cleanup().await;
+            log.append(format!(
+                "use_recorder={use_recorder}\ninitialize_result={initialize_result:#?}\n\
+                 state={state:?}\ncleanup_result={cleanup_result:#?}"
+            ))?;
+            anyhow::ensure!(
+                initialize_result.as_ref().is_err_and(|error| error
+                    .to_string()
+                    .contains("symlinked isolated Claude projects directory"))
+                    && state == (true, true, true, true, 0, false)
+                    && cleanup_result.is_ok(),
+                "Claude {use_recorder:?} initialization failure leaked owned state; {}",
+                log.failure_hint()
+            );
+        }
+        log.append("result=ok")?;
         Ok(())
     }
 
@@ -6990,13 +7566,13 @@ mod tests {
     #[test]
     fn codex_readiness_only_capture_keeps_a_bounded_suffix() -> Result<()> {
         let log = NativeTuiTestLog::new("codex_readiness_only_capture_keeps_a_bounded_suffix")?;
-        let input = (0..CODEX_READINESS_CAPTURE_LIMIT + 31)
+        let input = (0..COMPOSER_READINESS_CAPTURE_LIMIT + 31)
             .map(|index| (index % 251) as u8)
             .collect::<Vec<_>>();
         let mut bounded = VecDeque::new();
-        append_pty_output(&mut bounded, &input, Some(CODEX_READINESS_CAPTURE_LIMIT));
+        append_pty_output(&mut bounded, &input, Some(COMPOSER_READINESS_CAPTURE_LIMIT));
         let bounded_bytes = bounded.iter().copied().collect::<Vec<_>>();
-        let expected = &input[input.len() - CODEX_READINESS_CAPTURE_LIMIT..];
+        let expected = &input[input.len() - COMPOSER_READINESS_CAPTURE_LIMIT..];
         let mut full = VecDeque::new();
         append_pty_output(&mut full, &input, None);
         log.append(format!(
@@ -7040,7 +7616,7 @@ mod tests {
             reader,
             Arc::clone(&output),
             Arc::clone(&status),
-            Some(CODEX_READINESS_CAPTURE_LIMIT),
+            Some(COMPOSER_READINESS_CAPTURE_LIMIT),
         )?;
 
         // This timer runs on a single-thread Tokio runtime while the PTY is
@@ -7102,7 +7678,7 @@ mod tests {
             reader,
             Arc::clone(&harness.captured_output_bytes),
             Arc::clone(&harness.pty_output_status),
-            Some(CODEX_READINESS_CAPTURE_LIMIT),
+            Some(COMPOSER_READINESS_CAPTURE_LIMIT),
         )?;
         *harness.pty_child.lock().unwrap() = Some(Box::new(FailingCleanupChild));
         *harness.pty_output_thread.lock().unwrap() = Some(reader_thread);
@@ -7173,7 +7749,7 @@ mod tests {
             }),
             Arc::clone(&harness.captured_output_bytes),
             Arc::clone(&harness.pty_output_status),
-            Some(CODEX_READINESS_CAPTURE_LIMIT),
+            Some(COMPOSER_READINESS_CAPTURE_LIMIT),
         )?;
         *harness.pty_output_thread.lock().unwrap() = Some(reader_thread);
         let read_deadline = Instant::now() + Duration::from_millis(500);
@@ -8078,15 +8654,21 @@ mod tests {
             .build()
             .await?;
 
-        // On Unix, recorder is disabled by default.
-        // On Windows, recorder is always force-enabled (ConPTY workaround),
-        // but ahr_output_file remains None unless explicitly set by the builder.
+        // On Unix, recorder is disabled by default. On Windows, the ConPTY
+        // workaround force-enables recorder mode and the composer readiness
+        // gate therefore owns a unique workspace-local AHR.
         if cfg!(windows) {
             assert!(harness.is_using_recorder());
+            let ahr_path = harness
+                .ahr_output_file()
+                .context("Windows Claude recorder fallback omitted readiness AHR")?;
+            assert!(ahr_path.is_absolute());
+            assert!(ahr_path.starts_with(dunce::canonicalize(temp_dir.path())?));
+            assert_eq!(ahr_path.extension(), Some(std::ffi::OsStr::new("ahr")));
         } else {
             assert!(!harness.is_using_recorder());
+            assert!(harness.ahr_output_file().is_none());
         }
-        assert!(harness.ahr_output_file().is_none());
 
         Ok(())
     }

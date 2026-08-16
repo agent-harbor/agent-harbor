@@ -30,7 +30,7 @@
 
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::native_tui_harness::{
-    CODEX_NATIVE_SMOKE_MODEL, NativeTuiHarnessBuilder,
+    CLAUDE_NATIVE_SMOKE_MODEL, CODEX_NATIVE_SMOKE_MODEL, NativeTuiHarnessBuilder,
 };
 use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness};
 use ah_core::agent_paths::{goose_isolated_path_root, goose_sessions_db_path_under_path_root};
@@ -71,6 +71,377 @@ struct CodexRolloutState {
     session_meta: serde_json::Value,
     response_messages: Vec<(String, String)>,
     contents: String,
+}
+
+#[derive(Debug)]
+struct ClaudeSessionState {
+    path: PathBuf,
+    session_id: String,
+    version: String,
+    semantic_messages: Vec<(String, String)>,
+    bootstrap_record_types: Vec<String>,
+    contents: String,
+}
+
+fn collect_claude_session_paths(directory: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
+    let metadata = match std::fs::symlink_metadata(directory) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("inspect isolated Claude session directory"),
+    };
+    anyhow::ensure!(
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "Claude session search root is not a real directory: {}",
+        directory.display()
+    );
+    for entry in std::fs::read_dir(directory)
+        .with_context(|| format!("read Claude session directory {}", directory.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            collect_claude_session_paths(&path, paths)?;
+        } else if file_type.is_file() && path.extension() == Some(std::ffi::OsStr::new("jsonl")) {
+            paths.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn claude_message_text(message: &serde_json::Value) -> Result<String> {
+    match message.get("content") {
+        Some(serde_json::Value::String(content)) => Ok(content.clone()),
+        Some(serde_json::Value::Array(parts)) => Ok(parts
+            .iter()
+            .filter(|part| part.get("type") == Some(&serde_json::json!("text")))
+            .filter_map(|part| part.get("text"))
+            .filter_map(serde_json::Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")),
+        _ => anyhow::bail!("Claude semantic message omitted string/text-array content"),
+    }
+}
+
+fn read_claude_session_states(session_root: &Path) -> Result<Vec<ClaudeSessionState>> {
+    let mut paths = Vec::new();
+    collect_claude_session_paths(session_root, &mut paths)?;
+    paths.sort();
+
+    paths
+        .into_iter()
+        .map(|path| {
+            let contents = std::fs::read_to_string(&path)
+                .with_context(|| format!("read Claude transcript {}", path.display()))?;
+            anyhow::ensure!(
+                contents.ends_with('\n'),
+                "Claude transcript has an incomplete trailing record: {}",
+                path.display()
+            );
+            let expected_session_id = path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .context("Claude transcript filename is not UTF-8")?
+                .to_string();
+            Uuid::parse_str(&expected_session_id)
+                .context("Claude main transcript filename is not a session UUID")?;
+            let mut version = None;
+            let mut semantic_messages = Vec::new();
+            let mut bootstrap_record_types = Vec::new();
+            for (line_index, line) in contents.lines().enumerate() {
+                let record: serde_json::Value = serde_json::from_str(line).with_context(|| {
+                    format!(
+                        "parse Claude transcript {}:{}",
+                        path.display(),
+                        line_index + 1
+                    )
+                })?;
+                if let Some(session_id) =
+                    record.get("sessionId").and_then(serde_json::Value::as_str)
+                {
+                    anyhow::ensure!(
+                        session_id == expected_session_id,
+                        "Claude transcript mixed session IDs in {}",
+                        path.display()
+                    );
+                }
+                if let Some(record_version) =
+                    record.get("version").and_then(serde_json::Value::as_str)
+                {
+                    match &version {
+                        Some(existing) => anyhow::ensure!(
+                            existing == record_version,
+                            "Claude transcript mixed client versions in {}",
+                            path.display()
+                        ),
+                        None => version = Some(record_version.to_string()),
+                    }
+                }
+
+                let record_type = record
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .context("Claude transcript record omitted type")?;
+                match record_type {
+                    "user" | "assistant" => {
+                        anyhow::ensure!(
+                            record.get("isSidechain").and_then(serde_json::Value::as_bool)
+                                == Some(false),
+                            "Claude main transcript semantic record omitted an explicit false \
+                             sidechain marker"
+                        );
+                        let message = record
+                            .get("message")
+                            .context("Claude semantic record omitted message")?;
+                        let role = message
+                            .get("role")
+                            .and_then(serde_json::Value::as_str)
+                            .context("Claude semantic message omitted role")?;
+                        anyhow::ensure!(
+                            role == record_type,
+                            "Claude record/message role mismatch: type={record_type} role={role}"
+                        );
+                        let text = claude_message_text(message)?;
+                        if !text.is_empty() {
+                            semantic_messages.push((role.to_string(), text));
+                        }
+                    }
+                    // These are current Claude bootstrap/control artifacts, not
+                    // conversational messages. Keep their exact types as evidence
+                    // and do not broadly discard unknown record shapes.
+                    "mode"
+                    | "permission-mode"
+                    | "file-history-snapshot"
+                    | "attachment"
+                    | "ai-title"
+                    | "system"
+                    | "queue-operation" => {
+                        bootstrap_record_types.push(record_type.to_string());
+                    }
+                    other => anyhow::bail!(
+                        "unexpected Claude transcript record type {other:?} in {}",
+                        path.display()
+                    ),
+                }
+            }
+            Ok(ClaudeSessionState {
+                path,
+                session_id: expected_session_id,
+                version: version.context("Claude transcript omitted client version")?,
+                semantic_messages,
+                bootstrap_record_types,
+                contents,
+            })
+        })
+        .collect()
+}
+
+fn current_claude_flake_pin(log: &PersistentTestLog) -> Result<String> {
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .context("resolve workspace root from native-TUI test package")?
+        .to_path_buf();
+    let versions_path = workspace_root.join("nix/agent-versions.nix");
+    let versions = std::fs::read_to_string(&versions_path)
+        .with_context(|| format!("read Claude flake pin {}", versions_path.display()))?;
+    let pins = versions
+        .lines()
+        .filter_map(|line| {
+            let (name, value) = line.trim().split_once('=')?;
+            (name.trim() == "claude-code-default")
+                .then(|| value.trim().trim_end_matches(';').trim().trim_matches('"').to_string())
+        })
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        pins.len() == 1 && !pins[0].is_empty(),
+        "Claude flake pin was not unique: {pins:?}; {}",
+        log.failure_hint()
+    );
+    let claude_path = which::which("claude").context("resolve packaged Claude from PATH")?;
+    let canonical_claude_path = dunce::canonicalize(&claude_path).with_context(|| {
+        format!(
+            "canonicalize packaged Claude executable {}",
+            claude_path.display()
+        )
+    })?;
+    let expected_store_suffix = format!("-claude-code-{}/bin/claude", pins[0]);
+    let canonical_claude_text = canonical_claude_path.to_string_lossy();
+    anyhow::ensure!(
+        canonical_claude_path.starts_with("/nix/store")
+            && canonical_claude_text.contains(&expected_store_suffix),
+        "Claude on PATH is not the uniquely pinned Nix package {}: {}; {}",
+        pins[0],
+        canonical_claude_path.display(),
+        log.failure_hint()
+    );
+    let output = std::process::Command::new(&canonical_claude_path)
+        .arg("--version")
+        .output()
+        .context("run packaged Claude --version")?;
+    let installed_version = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    log.append(format!(
+        "claude_version_pin_path={}\nclaude_version_pins={pins:?}\nclaude_path={}\n\
+         canonical_claude_path={}\ninstalled_version={installed_version:?}",
+        versions_path.display(),
+        claude_path.display(),
+        canonical_claude_path.display()
+    ))?;
+    anyhow::ensure!(
+        output.status.success() && installed_version.split_whitespace().any(|word| word == pins[0]),
+        "installed packaged Claude did not match unique flake pin {:?}; {}",
+        pins[0],
+        log.failure_hint()
+    );
+    Ok(pins.into_iter().next().expect("validated one Claude pin"))
+}
+
+fn assert_claude_messages_request(
+    contents: &str,
+    pinned_version: &str,
+    log: &PersistentTestLog,
+) -> Result<()> {
+    let requests = contents
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<serde_json::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|record| record["type"] == "request")
+        .collect::<Vec<_>>();
+    let request_ids = requests
+        .iter()
+        .filter_map(|request| request["request_id"].as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut requests_by_id = std::collections::BTreeMap::<&str, Vec<serde_json::Value>>::new();
+    for request in &requests {
+        let request_id = request["request_id"]
+            .as_str()
+            .context("Claude proxy request omitted request_id")?;
+        let mut canonical = request.clone();
+        canonical
+            .as_object_mut()
+            .context("Claude proxy request record was not an object")?
+            .remove("timestamp")
+            .context("Claude proxy request record omitted capture timestamp")?;
+        requests_by_id.entry(request_id).or_default().push(canonical);
+    }
+    log.append(format!(
+        "parsed_claude_proxy_requests={requests:#?}\nrequest_ids={request_ids:#?}\n\
+         requests_by_id={requests_by_id:#?}"
+    ))?;
+
+    let common_contract = |request: &serde_json::Value| {
+        request["method"] == "POST"
+            && request["path"] == "/v1/messages"
+            && request["client_format"] == "Anthropic"
+            && request["agent"] == "claude-code"
+            && request["version"] == pinned_version
+            && request["wire"] == "chat"
+            && request["api_key"] == "test-session"
+            && request["body"]["model"] == CLAUDE_NATIVE_SMOKE_MODEL
+            && request["body"]["max_tokens"] == 32_000
+            && request["body"]["stream"] == true
+    };
+    let title_requests = requests
+        .iter()
+        .filter(|request| {
+            request["body"]["output_config"]["format"]["type"] == "json_schema"
+                && request["body"]["output_config"]["format"]["schema"]["required"]
+                    .as_array()
+                    .is_some_and(|required| required.len() == 1 && required[0] == "title")
+                && request["body"]["tools"].as_array().is_some_and(Vec::is_empty)
+                && request["body"]["messages"].as_array().is_some_and(|messages| {
+                    messages.iter().any(|message| {
+                        message["role"] == "user"
+                            && message["content"].as_array().is_some_and(|parts| {
+                                parts.iter().any(|part| {
+                                    part["type"] == "text"
+                                        && part["text"].as_str().is_some_and(|text| {
+                                            text.contains("<session>\nWhat is 2+2?\n</session>")
+                                                && text.contains("Write the title")
+                                        })
+                                })
+                            })
+                    })
+                })
+        })
+        .collect::<Vec<_>>();
+    let turn_requests = requests
+        .iter()
+        .filter(|request| {
+            request["body"]["output_config"]["format"].is_null()
+                && request["body"]["tools"].as_array().is_some_and(|tools| !tools.is_empty())
+                && request["body"]["messages"].as_array().is_some_and(|messages| {
+                    messages.iter().any(|message| {
+                        message["role"] == "user"
+                            && (message["content"] == "What is 2+2?"
+                                || message["content"].as_array().is_some_and(|parts| {
+                                    parts.iter().any(|part| {
+                                        part["type"] == "text" && part["text"] == "What is 2+2?"
+                                    })
+                                }))
+                    })
+                })
+        })
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        requests.len() == 4
+            && request_ids.len() == 2
+            && requests.iter().all(common_contract)
+            && requests_by_id
+                .values()
+                .all(|pair| { pair.len() == 2 && pair.windows(2).all(|rows| rows[0] == rows[1]) })
+            && title_requests.len() == 2
+            && title_requests[0]["request_id"] == title_requests[1]["request_id"]
+            && turn_requests.len() == 2
+            && turn_requests[0]["request_id"] == turn_requests[1]["request_id"]
+            && title_requests[0]["request_id"] != turn_requests[0]["request_id"],
+        "packaged Claude did not send exactly one title bootstrap and one semantic Messages \
+         request, each as one identical observation/playback pair with no retry IDs; {}",
+        log.failure_hint()
+    );
+    Ok(())
+}
+
+fn assert_current_claude_session(
+    states: &[ClaudeSessionState],
+    workspace: &Path,
+    pinned_version: &str,
+    log: &PersistentTestLog,
+) -> Result<()> {
+    log.append(format!(
+        "claude_workspace={}\nclaude_session_states={states:#?}",
+        workspace.display()
+    ))?;
+    anyhow::ensure!(
+        states.len() == 1,
+        "packaged Claude did not create exactly one isolated main transcript; {}",
+        log.failure_hint()
+    );
+    let state = &states[0];
+    let session_root = dunce::canonicalize(workspace)?.join(".claude/projects");
+    anyhow::ensure!(
+        state.path.starts_with(&session_root)
+            && state.path.file_stem().and_then(|name| name.to_str())
+                == Some(state.session_id.as_str())
+            && state.version == pinned_version
+            && state.semantic_messages
+                == vec![
+                    ("user".to_string(), "What is 2+2?".to_string()),
+                    ("assistant".to_string(), "The answer is 4.".to_string()),
+                ]
+            && state.bootstrap_record_types.iter().any(|kind| kind == "mode")
+            && state.bootstrap_record_types.iter().any(|kind| kind == "system"),
+        "unexpected current Claude transcript identity, version, artifacts, or semantic turn; {}",
+        log.failure_hint()
+    );
+    Ok(())
 }
 
 fn collect_codex_rollout_paths(directory: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
@@ -1005,6 +1376,273 @@ async fn live_codex_current_rollout_is_captured_in_ahr() -> Result<()> {
                     if entry.thought == b"The answer is 4." && entry.reasoning.is_none()
             ),
         "Codex AHR native events were not the exact ordered UserInput/Thought pair; {}",
+        log.failure_hint()
+    );
+    log.append("result=ok")?;
+    Ok(())
+}
+
+/// Drive the uniquely pinned packaged Claude TUI twice through the same direct
+/// PTY path used by the aggregate. Each run must start fresh, wait for the real
+/// composer, submit with terminal Enter, and own exactly one isolated session.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_claude_direct_pty_projects_current_session_twice() -> Result<()> {
+    let log = PersistentTestLog::new("live-claude-direct-pty-current-session-twice")?;
+    let pinned_version = current_claude_flake_pin(&log)?;
+    let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+    anyhow::ensure!(
+        scenario_path.is_file(),
+        "live Claude scenario is missing; {}",
+        log.failure_hint()
+    );
+
+    for attempt in 1..=2 {
+        let temp = TempDir::new().context("create isolated direct-PTY Claude workspace")?;
+        let session_root = dunce::canonicalize(temp.path())?.join(".claude/projects");
+        log.append(format!(
+            "attempt={attempt}\nworkspace={}\nscenario={}\nsession_root={}",
+            temp.path().display(),
+            scenario_path.display(),
+            session_root.display()
+        ))?;
+        let mut harness = NativeTuiHarnessBuilder::new(scenario_path.clone())
+            .agent_type(AgentType::ClaudeCode)
+            .working_dir(temp.path().to_path_buf())
+            .timeout(Duration::from_secs(60))
+            .idle_timeout(Duration::from_secs(8))
+            .build()
+            .await
+            .with_context(|| {
+                format!(
+                    "build direct-PTY Claude harness attempt {attempt}; {}",
+                    log.failure_hint()
+                )
+            })?;
+        anyhow::ensure!(
+            harness.is_using_recorder() == cfg!(windows),
+            "aggregate-default Claude routing changed: recorder={}, windows={}; {}",
+            harness.is_using_recorder(),
+            cfg!(windows),
+            log.failure_hint()
+        );
+
+        let drive_result =
+            tokio::time::timeout(Duration::from_secs(90), harness.send_prompt("What is 2+2?"))
+                .await;
+        let states_before_cleanup = read_claude_session_states(&session_root);
+        let captured_terminal_output = harness.get_captured_output();
+        let proxy_request_log =
+            std::fs::read_to_string(temp.path().join("llm-api-proxy-requests.jsonl"));
+        let transcript_log = match &states_before_cleanup {
+            Ok(states) => states
+                .iter()
+                .map(|state| format!("transcript={}\n{}", state.path.display(), state.contents))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Err(error) => format!("transcript_read_error={error:#}"),
+        };
+        let evidence_log_result = log.append(format!(
+            "attempt={attempt}\ndrive_result={drive_result:#?}\n\
+             captured_terminal_output={captured_terminal_output:#?}\n\
+             proxy_request_log={proxy_request_log:#?}\n{transcript_log}"
+        ));
+        let cleanup_result = harness.cleanup().await;
+        let cleanup_log_result = log.append(format!(
+            "attempt={attempt}\ncleanup_result={cleanup_result:#?}"
+        ));
+        evidence_log_result?;
+        cleanup_log_result?;
+
+        let events = drive_result
+            .with_context(|| {
+                format!(
+                    "direct-PTY Claude attempt {attempt} exceeded 90s; {}",
+                    log.failure_hint()
+                )
+            })?
+            .with_context(|| {
+                format!(
+                    "direct-PTY Claude attempt {attempt} failed; {}",
+                    log.failure_hint()
+                )
+            })?;
+        cleanup_result.with_context(|| {
+            format!(
+                "clean up direct-PTY Claude attempt {attempt}; {}",
+                log.failure_hint()
+            )
+        })?;
+        let states_before_cleanup = states_before_cleanup.with_context(|| {
+            format!(
+                "inspect direct-PTY Claude transcript attempt {attempt}; {}",
+                log.failure_hint()
+            )
+        })?;
+        let proxy_request_log = proxy_request_log.with_context(|| {
+            format!(
+                "read direct-PTY Claude Messages request attempt {attempt}; {}",
+                log.failure_hint()
+            )
+        })?;
+        assert_claude_messages_request(&proxy_request_log, &pinned_version, &log)?;
+        assert_current_claude_session(&states_before_cleanup, temp.path(), &pinned_version, &log)?;
+        anyhow::ensure!(
+            matches!(
+                events.as_slice(),
+                [TestEvent::Text { content, .. }] if content == "The answer is 4."
+            ),
+            "direct-PTY Claude attempt {attempt} returned incorrect projected events; {}",
+            log.failure_hint()
+        );
+        log.append(format!("attempt={attempt}\nevents={events:#?}\nresult=ok"))?;
+    }
+    Ok(())
+}
+
+/// Run the packaged Claude TUI through the production `ah agent record` path.
+/// The recorder must discover only the explicit canonical config root and fuse
+/// exactly the semantic request/response pair into the AHR.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_claude_current_session_is_captured_in_ahr() -> Result<()> {
+    let log = PersistentTestLog::new("live-claude-current-session-captured-in-ahr")?;
+    let pinned_version = current_claude_flake_pin(&log)?;
+    let temp = TempDir::new().context("create isolated recorder-backed Claude workspace")?;
+    let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+    let session_root = dunce::canonicalize(temp.path())?.join(".claude/projects");
+    let ahr_path = temp.path().join("claude-live.ahr");
+    log.append(format!(
+        "workspace={}\nscenario={}\nsession_root={}\nahr={}",
+        temp.path().display(),
+        scenario_path.display(),
+        session_root.display(),
+        ahr_path.display()
+    ))?;
+    anyhow::ensure!(
+        scenario_path.is_file(),
+        "live Claude scenario is missing; {}",
+        log.failure_hint()
+    );
+
+    let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
+        .agent_type(AgentType::ClaudeCode)
+        .working_dir(temp.path().to_path_buf())
+        .timeout(Duration::from_secs(60))
+        .idle_timeout(Duration::from_secs(8))
+        .use_recorder(true)
+        .ahr_output_file(&ahr_path)
+        .build()
+        .await
+        .with_context(|| {
+            format!(
+                "build recorder-backed Claude harness; {}",
+                log.failure_hint()
+            )
+        })?;
+    anyhow::ensure!(
+        harness.is_using_recorder(),
+        "Claude recorder regression did not select recorder mode; {}",
+        log.failure_hint()
+    );
+
+    let drive_result =
+        tokio::time::timeout(Duration::from_secs(90), harness.send_prompt("What is 2+2?")).await;
+    let states_before_cleanup = read_claude_session_states(&session_root);
+    let proxy_request_log =
+        std::fs::read_to_string(temp.path().join("llm-api-proxy-requests.jsonl"));
+    let transcript_log = match &states_before_cleanup {
+        Ok(states) => states
+            .iter()
+            .map(|state| format!("transcript={}\n{}", state.path.display(), state.contents))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(error) => format!("transcript_read_error={error:#}"),
+    };
+    let evidence_log_result = log.append(format!(
+        "drive_result={drive_result:#?}\nproxy_request_log={proxy_request_log:#?}\n{transcript_log}"
+    ));
+    let cleanup_result = harness.cleanup().await;
+    let cleanup_log_result = log.append(format!("cleanup_result={cleanup_result:#?}"));
+    evidence_log_result?;
+    cleanup_log_result?;
+
+    let events = drive_result
+        .with_context(|| {
+            format!(
+                "recorder-backed Claude drive exceeded 90s; {}",
+                log.failure_hint()
+            )
+        })?
+        .with_context(|| {
+            format!(
+                "recorder-backed Claude drive failed; {}",
+                log.failure_hint()
+            )
+        })?;
+    cleanup_result
+        .with_context(|| format!("clean up recorder-backed Claude; {}", log.failure_hint()))?;
+    let states_before_cleanup = states_before_cleanup.with_context(|| {
+        format!(
+            "inspect recorder-backed Claude transcript; {}",
+            log.failure_hint()
+        )
+    })?;
+    let proxy_request_log = proxy_request_log.with_context(|| {
+        format!(
+            "read recorder-backed Claude Messages request; {}",
+            log.failure_hint()
+        )
+    })?;
+    assert_claude_messages_request(&proxy_request_log, &pinned_version, &log)?;
+    assert_current_claude_session(&states_before_cleanup, temp.path(), &pinned_version, &log)?;
+    anyhow::ensure!(
+        matches!(
+            events.as_slice(),
+            [TestEvent::Text { content, .. }] if content == "The answer is 4."
+        ),
+        "recorder-backed Claude returned incorrect projected events; {}",
+        log.failure_hint()
+    );
+
+    let mut reader = ah_recorder::AhrReader::new(&ahr_path)
+        .with_context(|| format!("open live Claude AHR; {}", log.failure_hint()))?;
+    let ahr_events = reader
+        .read_all_events()
+        .with_context(|| format!("read live Claude AHR; {}", log.failure_hint()))?;
+    let mut recorded_session_events = Vec::new();
+    for event in &ahr_events {
+        if let ah_recorder::AhrEvent::AgentEvent { payload, .. } = event {
+            recorded_session_events.push(
+                serde_json::from_slice::<SessionEvent>(payload).with_context(|| {
+                    format!("parse live Claude AHR agent event; {}", log.failure_hint())
+                })?,
+            );
+        }
+    }
+    // Orchestration records are recorder control-plane events. Claude's mode,
+    // permission, attachment, title, and turn-duration bootstrap records are
+    // filtered by the native session projector; no conversational event may be
+    // discarded here.
+    let recorded_agent_events = recorded_session_events
+        .iter()
+        .filter(|event| !matches!(event, SessionEvent::Orchestration(_)))
+        .collect::<Vec<_>>();
+    log.append(format!(
+        "events={events:#?}\nahr_events={ahr_events:#?}\n\
+         recorded_session_events={recorded_session_events:#?}\n\
+         recorded_agent_events={recorded_agent_events:#?}"
+    ))?;
+    anyhow::ensure!(
+        recorded_agent_events.len() == 2
+            && matches!(
+                recorded_agent_events[0],
+                SessionEvent::UserInput(input) if input.content == b"What is 2+2?"
+            )
+            && matches!(
+                recorded_agent_events[1],
+                SessionEvent::Thought(entry)
+                    if entry.thought == b"The answer is 4." && entry.reasoning.is_none()
+            ),
+        "Claude AHR native events were not the exact ordered UserInput/Thought pair; {}",
         log.failure_hint()
     );
     log.append("result=ok")?;
