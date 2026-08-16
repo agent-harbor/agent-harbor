@@ -117,37 +117,6 @@ mod fuse_impl {
         Daemon(DaemonState),
     }
 
-    fn is_executable_file(path: &Path) -> bool {
-        let Ok(metadata) = std::fs::metadata(path) else {
-            return false;
-        };
-        if !metadata.is_file() {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            metadata.permissions().mode() & 0o111 != 0
-        }
-        #[cfg(not(unix))]
-        {
-            true
-        }
-    }
-
-    fn workspace_root() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
-    }
-
-    pub(super) fn target_root(workspace: &Path, configured: std::ffi::OsString) -> PathBuf {
-        let configured = PathBuf::from(configured);
-        if configured.is_absolute() {
-            configured
-        } else {
-            workspace.join(configured)
-        }
-    }
-
     /// Find the `agentfs-fuse-host` binary used by standalone mounts.
     ///
     /// Nix relocates Cargo output through `CARGO_TARGET_DIR`, so consulting only
@@ -156,59 +125,26 @@ mod fuse_impl {
     /// sibling and `PATH`, with the source-tree target retained as a final
     /// compatibility fallback.
     pub fn find_fuse_host_path() -> Result<PathBuf, AgentFsError> {
-        let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-        let workspace = workspace_root();
         let binary_name = if cfg!(windows) {
             "agentfs-fuse-host.exe"
         } else {
             "agentfs-fuse-host"
         };
-
-        if let Some(explicit) = std::env::var_os("AGENTFS_FUSE_HOST_BINARY") {
-            let explicit = PathBuf::from(explicit);
-            if is_executable_file(&explicit) {
-                return Ok(explicit);
-            }
-            return Err(AgentFsError::DaemonError(format!(
+        match crate::modes::binary_paths::find_executable(
+            binary_name,
+            Some("AGENTFS_FUSE_HOST_BINARY"),
+            Some("CARGO_BIN_EXE_agentfs-fuse-host"),
+        ) {
+            Ok(Some(path)) => Ok(path),
+            Ok(None) => Err(AgentFsError::DaemonError(format!(
+                "agentfs-fuse-host binary not found (searched: {}). Build with: cargo build -p agentfs-fuse-host --features fuse",
+                crate::modes::binary_paths::searched_description(binary_name)
+            ))),
+            Err(explicit) => Err(AgentFsError::DaemonError(format!(
                 "AGENTFS_FUSE_HOST_BINARY does not name an executable file: {}",
                 explicit.display()
-            )));
+            ))),
         }
-
-        let mut candidates = Vec::new();
-        if let Some(cargo_binary) = std::env::var_os("CARGO_BIN_EXE_agentfs-fuse-host") {
-            candidates.push(PathBuf::from(cargo_binary));
-        }
-        if let Some(configured_target) = std::env::var_os("CARGO_TARGET_DIR") {
-            candidates
-                .push(target_root(&workspace, configured_target).join(&profile).join(binary_name));
-        }
-        if let Ok(current_exe) = std::env::current_exe() {
-            if let Some(parent) = current_exe.parent() {
-                candidates.push(parent.join(binary_name));
-                if parent.file_name().is_some_and(|name| name == "deps") {
-                    if let Some(profile_dir) = parent.parent() {
-                        candidates.push(profile_dir.join(binary_name));
-                    }
-                }
-            }
-        }
-        candidates.push(workspace.join("target").join(&profile).join(binary_name));
-        if let Some(path) = std::env::var_os("PATH") {
-            candidates.extend(std::env::split_paths(&path).map(|dir| dir.join(binary_name)));
-        }
-
-        if let Some(path) = candidates.iter().find(|path| is_executable_file(path)) {
-            return Ok(path.clone());
-        }
-        let searched = candidates
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        Err(AgentFsError::DaemonError(format!(
-            "agentfs-fuse-host binary not found (searched: {searched}). Build with: cargo build -p agentfs-fuse-host --features fuse"
-        )))
     }
 
     /// Wait for the mount to be visible in the OS mount table.
@@ -1167,7 +1103,7 @@ mod tests {
         );
         if let Some(target) = std::env::var_os("CARGO_TARGET_DIR") {
             let workspace = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-            let target = fuse_impl::target_root(&workspace, target);
+            let target = crate::modes::binary_paths::target_root(&workspace, target);
             assert!(
                 path.starts_with(&target),
                 "FUSE host must come from CARGO_TARGET_DIR when configured; resolved={} target={} log={}",

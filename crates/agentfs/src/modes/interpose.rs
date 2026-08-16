@@ -41,7 +41,6 @@ use crate::output::{CommandOutput, SetupResult};
 mod unix_impl {
     use super::*;
     use std::collections::HashMap;
-    use std::ffi::OsStr;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
@@ -116,63 +115,44 @@ mod unix_impl {
 
     /// Find the agentfs-daemon binary path.
     ///
-    /// Searches in the target directory based on PROFILE env var (debug/release).
+    /// Resolution order is shared with every other mode backend — see
+    /// [`super::binary_paths`]. It honors `CARGO_TARGET_DIR`, which Nix and this
+    /// repo's devshell use to relocate the build directory out of the source
+    /// tree; the in-tree `target/<profile>` this previously consulted alone does
+    /// not exist under that layout.
     pub fn find_daemon_path() -> Result<PathBuf, AgentFsError> {
-        let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("target")
-            .join(&profile);
-
-        let daemon_path = root.join("agentfs-daemon");
-        if daemon_path.exists() {
-            return Ok(daemon_path);
+        match crate::modes::binary_paths::find_executable(
+            "agentfs-daemon",
+            Some("AGENTFS_DAEMON_BINARY"),
+            Some("CARGO_BIN_EXE_agentfs-daemon"),
+        ) {
+            Ok(Some(path)) => Ok(path),
+            Ok(None) => Err(AgentFsError::DaemonError(format!(
+                "agentfs-daemon binary not found (searched: {}). Build with: cargo build -p agentfs-daemon",
+                crate::modes::binary_paths::searched_description("agentfs-daemon")
+            ))),
+            Err(explicit) => Err(AgentFsError::DaemonError(format!(
+                "AGENTFS_DAEMON_BINARY does not name an executable file: {}",
+                explicit.display()
+            ))),
         }
-
-        Err(AgentFsError::DaemonError(format!(
-            "agentfs-daemon binary not found at {}. Build with: cargo build -p agentfs-daemon",
-            daemon_path.display()
-        )))
     }
 
     /// Find the interpose shim library path (.dylib on macOS, .so on Linux).
     ///
-    /// Searches in target/{profile}/ and target/{profile}/deps/ directories.
+    /// Searches each candidate directory's stable name first, then its `deps/`
+    /// for Cargo's hash-suffixed copy. See [`super::binary_paths`] for why the
+    /// in-tree `target/<profile>` alone is not sufficient.
     pub fn find_shim_path() -> Result<PathBuf, AgentFsError> {
-        let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("target")
-            .join(&profile);
-
-        // Check direct path first
-        let direct = root.join(format!("libagentfs_interpose_shim.{}", SHIM_EXT));
-        if direct.exists() {
-            return Ok(direct);
-        }
-
-        // Search in deps directory
-        let deps_dir = root.join("deps");
-        if let Ok(entries) = std::fs::read_dir(&deps_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if let Some(name) = path.file_name().and_then(OsStr::to_str) {
-                    if name.starts_with("libagentfs_interpose_shim")
-                        && name.ends_with(&format!(".{}", SHIM_EXT))
-                    {
-                        return Ok(path);
-                    }
-                }
-            }
-        }
-
-        Err(AgentFsError::DaemonError(format!(
-            "Interpose shim library not found. Expected at: {:?}. \
-            Build with: cargo build -p agentfs-interpose-shim",
-            direct
-        )))
+        let file_name = format!("libagentfs_interpose_shim.{}", SHIM_EXT);
+        crate::modes::binary_paths::find_library(&file_name, "libagentfs_interpose_shim", SHIM_EXT)
+            .ok_or_else(|| {
+                AgentFsError::DaemonError(format!(
+                    "Interpose shim library not found (searched: {}). \
+                    Build with: cargo build -p agentfs-interpose-shim",
+                    crate::modes::binary_paths::searched_description(&file_name)
+                ))
+            })
     }
 
     /// Start the agentfs-daemon with the specified configuration.
@@ -509,58 +489,41 @@ mod windows_impl {
     }
 
     /// Find the agentfs-daemon.exe binary path.
+    ///
+    /// Shares the resolution order documented in [`super::binary_paths`], so a
+    /// relocated `CARGO_TARGET_DIR` is honored here as it is on Unix.
     pub fn find_daemon_path() -> Result<PathBuf, AgentFsError> {
-        let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("target")
-            .join(&profile);
-
-        let daemon_path = root.join("agentfs-daemon.exe");
-        if daemon_path.exists() {
-            return Ok(daemon_path);
+        match crate::modes::binary_paths::find_executable(
+            "agentfs-daemon.exe",
+            Some("AGENTFS_DAEMON_BINARY"),
+            Some("CARGO_BIN_EXE_agentfs-daemon"),
+        ) {
+            Ok(Some(path)) => Ok(path),
+            Ok(None) => Err(AgentFsError::DaemonError(format!(
+                "agentfs-daemon.exe not found (searched: {}). Build with: cargo build -p agentfs-daemon",
+                crate::modes::binary_paths::searched_description("agentfs-daemon.exe")
+            ))),
+            Err(explicit) => Err(AgentFsError::DaemonError(format!(
+                "AGENTFS_DAEMON_BINARY does not name an executable file: {}",
+                explicit.display()
+            ))),
         }
-
-        Err(AgentFsError::DaemonError(format!(
-            "agentfs-daemon.exe not found at {}. Build with: cargo build -p agentfs-daemon",
-            daemon_path.display()
-        )))
     }
 
     /// Find the interpose shim DLL path.
     pub fn find_dll_path() -> Result<PathBuf, AgentFsError> {
-        let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("target")
-            .join(&profile);
-
-        // Check direct path first
-        let direct = root.join("agentfs_interpose_shim.dll");
-        if direct.exists() {
-            return Ok(direct);
-        }
-
-        // Search in deps directory
-        let deps_dir = root.join("deps");
-        if let Ok(entries) = std::fs::read_dir(&deps_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if let Some(name) = path.file_name().and_then(OsStr::to_str) {
-                    if name.starts_with("agentfs_interpose_shim") && name.ends_with(".dll") {
-                        return Ok(path);
-                    }
-                }
-            }
-        }
-
-        Err(AgentFsError::DaemonError(format!(
-            "Interpose shim DLL not found. Expected at: {:?}. \
-            Build with: cargo build -p agentfs-interpose-shim",
-            direct
-        )))
+        crate::modes::binary_paths::find_library(
+            "agentfs_interpose_shim.dll",
+            "agentfs_interpose_shim",
+            "dll",
+        )
+        .ok_or_else(|| {
+            AgentFsError::DaemonError(format!(
+                "Interpose shim DLL not found (searched: {}). \
+                Build with: cargo build -p agentfs-interpose-shim",
+                crate::modes::binary_paths::searched_description("agentfs_interpose_shim.dll")
+            ))
+        })
     }
 
     /// Start the agentfs-daemon with the specified configuration.

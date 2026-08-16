@@ -49,23 +49,25 @@ mod winfsp_impl {
     }
 
     /// Find the agentfs-winfsp-host binary path.
+    ///
+    /// Shares the resolution order documented in [`super::binary_paths`], so a
+    /// `CARGO_TARGET_DIR` relocated out of the source tree is honored here too.
     pub fn find_winfsp_host_path() -> Result<PathBuf, AgentFsError> {
-        let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("target")
-            .join(&profile);
-
-        let host_path = root.join("agentfs-winfsp-host.exe");
-        if host_path.exists() {
-            return Ok(host_path);
+        match crate::modes::binary_paths::find_executable(
+            "agentfs-winfsp-host.exe",
+            Some("AGENTFS_WINFSP_HOST_BINARY"),
+            Some("CARGO_BIN_EXE_agentfs-winfsp-host"),
+        ) {
+            Ok(Some(path)) => Ok(path),
+            Ok(None) => Err(AgentFsError::DaemonError(format!(
+                "agentfs-winfsp-host.exe not found (searched: {}). Build with: cargo build -p agentfs-winfsp-host",
+                crate::modes::binary_paths::searched_description("agentfs-winfsp-host.exe")
+            ))),
+            Err(explicit) => Err(AgentFsError::DaemonError(format!(
+                "AGENTFS_WINFSP_HOST_BINARY does not name an executable file: {}",
+                explicit.display()
+            ))),
         }
-
-        Err(AgentFsError::DaemonError(format!(
-            "agentfs-winfsp-host.exe not found at {}. Build with: cargo build -p agentfs-winfsp-host",
-            host_path.display()
-        )))
     }
 
     /// Wait for the control file to be accessible, indicating the WinFSP mount is ready.

@@ -17,6 +17,7 @@
 //! - **Linux**: Interpose and FUSE modes are supported
 //! - **Windows**: WinFSP and Interpose modes are supported
 
+mod binary_paths;
 mod fskit;
 mod fuse;
 mod interpose;

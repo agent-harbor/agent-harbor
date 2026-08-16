@@ -4793,10 +4793,12 @@ pub(crate) fn find_agentfs_interpose_shim() -> Option<std::path::PathBuf> {
         return Some(path);
     }
 
-    // Search release first, then debug.
-    let manifest_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
-    for profile in ["release", "debug"] {
-        let root = manifest_root.join("target").join(profile);
+    // Search release first, then debug, across every workspace build root.
+    // `profile_roots` honors CARGO_TARGET_DIR: the devshell relocates the build
+    // directory out of the source tree, so the in-tree `target/` searched here
+    // before was either absent or — worse — a stale copy that would inject an
+    // obsolete shim.
+    for root in crate::workspace_artifacts::profile_roots(&["release", "debug"]) {
         if let Some(path) = find_agentfs_interpose_shim_in_dir(&root) {
             return Some(path);
         }
@@ -5373,10 +5375,9 @@ pub(crate) fn find_agentfs_daemon_binary() -> Option<std::path::PathBuf> {
 
     let exe_name = "agentfs-daemon.exe";
 
-    let manifest_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
-
-    for profile in ["release", "debug"] {
-        let candidate = manifest_root.join("target").join(profile).join(exe_name);
+    // Honors CARGO_TARGET_DIR; see crate::workspace_artifacts.
+    for root in crate::workspace_artifacts::profile_roots(&["release", "debug"]) {
+        let candidate = root.join(exe_name);
         if candidate.exists() {
             return Some(candidate);
         }
@@ -5407,27 +5408,29 @@ fn find_command_trace_shim() -> Option<std::path::PathBuf> {
         }
     }
 
+    // 2/3. The workspace build roots, honoring CARGO_TARGET_DIR (see
+    // crate::workspace_artifacts). The stable linked name first, then Cargo's
+    // hash-suffixed copy under deps/, which is the only copy present when the
+    // shim has not been re-linked under its stable name.
     let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join(&profile);
+    let roots = crate::workspace_artifacts::profile_roots(&[profile.as_str()]);
 
-    // 2. Direct path in target/<profile>/
-    let direct = root.join("libah_command_trace_shim.dylib");
-    if direct.exists() {
-        return Some(direct);
+    for root in &roots {
+        let direct = root.join("libah_command_trace_shim.dylib");
+        if direct.exists() {
+            return Some(direct);
+        }
     }
 
-    // 3. Search in deps/ directory
-    let deps_dir = root.join("deps");
-    if let Ok(entries) = std::fs::read_dir(&deps_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) {
-                if name.starts_with("libah_command_trace_shim") && name.ends_with(".dylib") {
-                    return Some(path);
+    for root in &roots {
+        let deps_dir = root.join("deps");
+        if let Ok(entries) = std::fs::read_dir(&deps_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) {
+                    if name.starts_with("libah_command_trace_shim") && name.ends_with(".dylib") {
+                        return Some(path);
+                    }
                 }
             }
         }
