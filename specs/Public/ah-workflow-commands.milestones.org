@@ -1302,6 +1302,8 @@ on what the agent actually *sent upstream*.
 - [X] `scripted_agent.rs` and the =AH_*_BINARY= pinning it required are deleted, not left as a second path
 - [X] Scenario files express the upstream LLM responses, per agent API style, rather than agent stdout
 - [X] A case skips — loudly, through `ci-skip-tracker` — when the agent binary it names is not installed, and never silently degrades to a stand-in
+- [ ] EVERY agent the matrix names is driven end to end — no agent is exempt, and a named gap is a bug to fix, not a skip to keep
+- [ ] An agent missing from the Windows DIY dev env is ADDED to it (a pinned version in `scripts/windows-devenv/toolchain-versions.env` plus its install in `windows-diy-sync.ps1`), never skipped for absence
 - [X] An audit of every other E2E suite in the repo confirms none reaches a real provider; any that does is converted or recorded here
 - [X] No test can reach a real provider even by misconfiguration: an absent or unset proxy override fails the test rather than falling through to the real endpoint
 
