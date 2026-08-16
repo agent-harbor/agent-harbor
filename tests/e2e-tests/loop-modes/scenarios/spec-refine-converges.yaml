@@ -11,131 +11,391 @@
 # The beta lens is always clean, so convergence needs BOTH lenses quiet — a
 # single-reviewer campaign is refused, and this proves the loop counts two
 # distinct perspectives rather than one twice.
+#
+# Every response here is what the mocked provider hands the REAL agent, and the
+# apply step's edits are performed by that agent's own Write tool in the run's
+# workspace.
+#
+# The two lenses are separated by a marker COMBINATION rather than by ordering:
+# roles are scanned in unspecified order, so the beta lens is named by the
+# review header plus the ABSENCE of `alpha`, exactly as the two triage roles are
+# split by whether the findings they were handed carry a HIGH severity.
+#
+# A role that answers once per ROUND is written out once per round it can be
+# asked in, through a YAML anchor. A role's turns are consumed in order and it
+# has no answer left once they run out, so a campaign that ran one round longer
+# than the script would get an empty response — which is a legible failure, and
+# far better than a scenario that silently answers "clean" forever and lets a
+# loop that never terminates look converged.
 
-meta:
-  name: spec-refine-converges
-  description: A refinement campaign driven to the convergence gate
-  modes: [spec-refine-rigid, spec-refine-smart, spec-refine-agentic]
+name: spec-refine-converges
+description: A refinement campaign driven to the convergence gate
 
-rules:
-  - id: review-alpha
-    prompt_contains: ['# External Design Review', 'alpha']
-    responses:
-      - |
-        SEVERITY: HIGH
-        LOCATION: Architecture.md / Reliability
-        PROBLEM: Architecture.md omits bounded retries.
-        FAILURE SCENARIO: A flapping peer retries forever and starves the queue.
-        FIX: Specify a retry budget with exponential backoff.
+server:
+  mode: mock
+  roles:
+    review_alpha:
+      promptContains: ['# External Design Review', 'alpha']
+    review_other:
+      promptContains: '# External Design Review'
+      promptExcludes: 'alpha'
+    frame_challenge:
+      promptContains: '# Frame Challenge'
+    triage_accept:
+      promptContains: ['# Un-primed Triage', 'SEVERITY: HIGH']
+    triage_clean:
+      promptContains: '# Un-primed Triage'
+      promptExcludes: 'SEVERITY: HIGH'
+    apply:
+      promptContains: '# Apply Specification-Refinement Findings'
+    voice_repair:
+      promptContains: '# Rephrase History-Voice Lines Into Design-as-Planned Voice'
+    supervisor:
+      promptContains: 'You are the supervising agent for a spec-refinement campaign'
+    manager_heartbeat:
+      promptContains: '# Refinement Campaign Heartbeat'
+    consolidation:
+      promptContains: '# Specification Consolidation'
 
-        External dependencies I could not verify: none.
-      - |
-        SEVERITY: HIGH
-        LOCATION: Architecture.md / Reliability
-        PROBLEM: The retry budget does not say what happens when it is exhausted.
-        FAILURE SCENARIO: The queue stalls with no operator signal.
-        FIX: Specify the terminal state and the metric that reports it.
+timeline:
+  # --- the alpha lens: two real findings, then quiet -------------------------
+  - &alpha_in
+    role: review_alpha
+    userInputs:
+      - relativeTime: 0
+        input: '# External Design Review'
+  - role: review_alpha
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: |
+              SEVERITY: HIGH
+              LOCATION: Architecture.md / Reliability
+              PROBLEM: Architecture.md omits bounded retries.
+              FAILURE SCENARIO: A flapping peer retries forever and starves the queue.
+              FIX: Specify a retry budget with exponential backoff.
 
-        External dependencies I could not verify: none.
-      - |
-        No further design gaps found in this subsystem.
+              External dependencies I could not verify: none.
 
-        External dependencies I could not verify: none.
+  - *alpha_in
+  - role: review_alpha
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: |
+              SEVERITY: HIGH
+              LOCATION: Architecture.md / Reliability
+              PROBLEM: The retry budget does not say what happens when it is exhausted.
+              FAILURE SCENARIO: The queue stalls with no operator signal.
+              FIX: Specify the terminal state and the metric that reports it.
 
-  - id: review-other
-    prompt_contains: ['# External Design Review']
-    prompt_excludes: ['alpha']
-    responses:
-      - |
-        No design gaps found in this subsystem.
+              External dependencies I could not verify: none.
 
-        External dependencies I could not verify: none.
+  - *alpha_in
+  - &alpha_clean
+    role: review_alpha
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: |
+              No further design gaps found in this subsystem.
 
-  - id: frame-challenge
-    prompt_contains: ['# Frame Challenge']
-    responses:
-      - '{ "openChallenges": [] }'
+              External dependencies I could not verify: none.
+  - *alpha_in
+  - *alpha_clean
+  - *alpha_in
+  - *alpha_clean
+  - *alpha_in
+  - *alpha_clean
+  - *alpha_in
+  - *alpha_clean
+  - *alpha_in
+  - *alpha_clean
+  - *alpha_in
+  - *alpha_clean
+  - *alpha_in
+  - *alpha_clean
+  - *alpha_in
+  - *alpha_clean
+  - *alpha_in
+  - *alpha_clean
 
-  - id: triage-accept
-    prompt_contains: ['# Un-primed Triage', 'SEVERITY: HIGH']
-    responses:
-      - |
-        - STATUS: ACCEPT
-          SEVERITY: high
-          LOCATION: Architecture.md
-          SECTION: Reliability
-          SUMMARY: Define retry budgets.
-          INSTRUCTION: Specify bounded retries with exponential backoff.
+  # --- the beta lens: clean from the first round on --------------------------
+  - &beta_in
+    role: review_other
+    userInputs:
+      - relativeTime: 0
+        input: '# External Design Review'
+  - &beta_clean
+    role: review_other
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: |
+              No design gaps found in this subsystem.
 
-  - id: triage-clean
-    prompt_contains: ['# Un-primed Triage']
-    prompt_excludes: ['SEVERITY: HIGH']
-    responses:
-      - |
-        - STATUS: ALREADY_PRESENT
-          SEVERITY: low
-          LOCATION: Architecture.md
-          SECTION: Reliability
-          SUMMARY: No new findings.
-          INSTRUCTION: None.
+              External dependencies I could not verify: none.
+  - *beta_in
+  - *beta_clean
+  - *beta_in
+  - *beta_clean
+  - *beta_in
+  - *beta_clean
+  - *beta_in
+  - *beta_clean
+  - *beta_in
+  - *beta_clean
+  - *beta_in
+  - *beta_clean
+  - *beta_in
+  - *beta_clean
+  - *beta_in
+  - *beta_clean
+  - *beta_in
+  - *beta_clean
+  - *beta_in
+  - *beta_clean
+  - *beta_in
+  - *beta_clean
 
-  # The apply step is a spawned agent SESSION, not an `ah ask` dispatch, and its
-  # prompt (ah-lib/workflows/spec-refinement/apply-findings.md) names only the
+  # --- the frame challenge: one per round, never open ------------------------
+  - &frame_in
+    role: frame_challenge
+    userInputs:
+      - relativeTime: 0
+        input: '# Frame Challenge'
+  - &frame_out
+    role: frame_challenge
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: '{ "openChallenges": [] }'
+  - *frame_in
+  - *frame_out
+  - *frame_in
+  - *frame_out
+  - *frame_in
+  - *frame_out
+  - *frame_in
+  - *frame_out
+  - *frame_in
+  - *frame_out
+  - *frame_in
+  - *frame_out
+  - *frame_in
+  - *frame_out
+  - *frame_in
+  - *frame_out
+  - *frame_in
+  - *frame_out
+  - *frame_in
+  - *frame_out
+  - *frame_in
+  - *frame_out
+
+  # --- triage: accept while findings arrive ----------------------------------
+  - &triage_accept_in
+    role: triage_accept
+    userInputs:
+      - relativeTime: 0
+        input: '# Un-primed Triage'
+  - &triage_accept_out
+    role: triage_accept
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: |
+              - STATUS: ACCEPT
+                SEVERITY: high
+                LOCATION: Architecture.md
+                SECTION: Reliability
+                SUMMARY: Define retry budgets.
+                INSTRUCTION: Specify bounded retries with exponential backoff.
+  - *triage_accept_in
+  - *triage_accept_out
+  - *triage_accept_in
+  - *triage_accept_out
+  - *triage_accept_in
+  - *triage_accept_out
+  - *triage_accept_in
+  - *triage_accept_out
+  - *triage_accept_in
+  - *triage_accept_out
+  - *triage_accept_in
+  - *triage_accept_out
+  - *triage_accept_in
+  - *triage_accept_out
+  - *triage_accept_in
+  - *triage_accept_out
+  - *triage_accept_in
+  - *triage_accept_out
+  - *triage_accept_in
+  - *triage_accept_out
+
+  # --- triage: nothing new once the lenses go quiet --------------------------
+  - &triage_clean_in
+    role: triage_clean
+    userInputs:
+      - relativeTime: 0
+        input: '# Un-primed Triage'
+  - &triage_clean_out
+    role: triage_clean
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: |
+              - STATUS: ALREADY_PRESENT
+                SEVERITY: low
+                LOCATION: Architecture.md
+                SECTION: Reliability
+                SUMMARY: No new findings.
+                INSTRUCTION: None.
+  - *triage_clean_in
+  - *triage_clean_out
+  - *triage_clean_in
+  - *triage_clean_out
+  - *triage_clean_in
+  - *triage_clean_out
+  - *triage_clean_in
+  - *triage_clean_out
+  - *triage_clean_in
+  - *triage_clean_out
+  - *triage_clean_in
+  - *triage_clean_out
+  - *triage_clean_in
+  - *triage_clean_out
+  - *triage_clean_in
+  - *triage_clean_out
+  - *triage_clean_in
+  - *triage_clean_out
+  - *triage_clean_in
+  - *triage_clean_out
+  - *triage_clean_in
+  - *triage_clean_out
+
+  # --- the apply session ------------------------------------------------------
+  #
+  # The apply step is a spawned agent SESSION whose prompt
+  # (ah-lib/workflows/spec-refinement/apply-findings.md) names only the
   # ACCEPTED-FINDINGS document — the documents to edit are named inside that
-  # file. So the scripted editing agent names the files it writes itself, the
-  # way a real one decides them from the findings.
+  # file. So the scenario names the file the editing agent writes, the way a
+  # real one decides it from the findings, and the real agent's own Write tool
+  # performs the edit.
   #
-  # Each response keeps every line the previous round left in place and adds the
-  # one the round's finding asked for: the gutting floor refuses an edit that
-  # loses the document, so a scripted apply that re-emitted a stub would fail the
-  # round exactly as a real agent's would.
-  - id: apply
-    prompt_contains: ['# Apply Specification-Refinement Findings']
-    write_files: true
-    responses:
-      - |
-        <<<FILE specs/demo/Architecture.md>>>
-        # Architecture
+  # Each turn keeps every line the previous round left in place and adds the one
+  # the round's finding asked for: the gutting floor refuses an edit that loses
+  # the document, so an apply that re-emitted a stub would fail the round
+  # exactly as a real agent's would.
+  - &apply_in
+    role: apply
+    userInputs:
+      - relativeTime: 0
+        input: '# Apply Specification-Refinement Findings'
+  - role: apply
+    agentEdits:
+      files:
+        - path: 'specs/demo/Architecture.md'
+          content: |
+            # Architecture
 
-        ## Reliability
+            ## Reliability
 
-        - Keep the first release simple.
-        - Retries are bounded by a retry budget of 5 attempts with exponential backoff.
-        <<<END FILE>>>
-      - |
-        <<<FILE specs/demo/Architecture.md>>>
-        # Architecture
+            - Keep the first release simple.
+            - Retries are bounded by a retry budget of 5 attempts with exponential backoff.
+          mode: edit
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+  - &apply_done
+    role: apply
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Applied the accepted finding to Architecture.md.'
 
-        ## Reliability
+  - *apply_in
+  - &apply_full
+    role: apply
+    agentEdits:
+      files:
+        - path: 'specs/demo/Architecture.md'
+          content: |
+            # Architecture
 
-        - Keep the first release simple.
-        - Retries are bounded by a retry budget of 5 attempts with exponential backoff.
-        - On budget exhaustion the queue enters a terminal state and reports it as `queue_stalled`.
-        <<<END FILE>>>
+            ## Reliability
 
-  # The voice lint re-runs an editing session over any document whose edit reads
-  # as a changelog. Unlike the apply prompt, THIS one names its target file on
-  # its own line, so it is answered by the marker mechanism.
+            - Keep the first release simple.
+            - Retries are bounded by a retry budget of 5 attempts with exponential backoff.
+            - On budget exhaustion the queue enters a terminal state and reports it as `queue_stalled`.
+          mode: edit
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+  - *apply_done
+  # A round whose triage accepted nothing does not apply at all; these turns are
+  # here so that a campaign which DOES apply again re-states the document rather
+  # than running out of script mid-edit.
+  - *apply_in
+  - *apply_full
+  - *apply_done
+  - *apply_in
+  - *apply_full
+  - *apply_done
+  - *apply_in
+  - *apply_full
+  - *apply_done
+  - *apply_in
+  - *apply_full
+  - *apply_done
+
+  # --- the voice lint ---------------------------------------------------------
   #
-  # The scripted edits above are already in design-as-planned voice, so this rule
-  # should not fire. It is here so that if that ever stops being true the round
-  # reports a voice violation rather than dying on an unmatched prompt.
-  - id: voice-repair
-    prompt_contains: ['# Rephrase History-Voice Lines Into Design-as-Planned Voice']
-    write_to_target_after: '## Target File (edit this file in place)'
-    responses:
-      - |
-        # Architecture
+  # It re-runs an editing session over any document whose edit reads as a
+  # changelog, and its prompt names its target file on its own line, so the path
+  # is read back from there.
+  #
+  # The edits above are already in design-as-planned voice, so this role should
+  # not fire. It is here so that if that ever stops being true the round reports
+  # a voice violation rather than dying on an unmatched prompt.
+  - &voice_in
+    role: voice_repair
+    userInputs:
+      - relativeTime: 0
+        input: '# Rephrase History-Voice Lines Into Design-as-Planned Voice'
+  - &voice_edit
+    role: voice_repair
+    agentEdits:
+      files:
+        - path: "${prompt_between:## Target File (edit this file in place)\n\n|\n}"
+          content: |
+            # Architecture
 
-        ## Reliability
+            ## Reliability
 
-        - Keep the first release simple.
-        - Retries are bounded by a retry budget of 5 attempts with exponential backoff.
-        - On budget exhaustion the queue enters a terminal state and reports it as `queue_stalled`.
+            - Keep the first release simple.
+            - Retries are bounded by a retry budget of 5 attempts with exponential backoff.
+            - On budget exhaustion the queue enters a terminal state and reports it as `queue_stalled`.
+          mode: edit
+          linesAdded: 0
+          linesRemoved: 0
+      verifyWrite: true
+  - &voice_done
+    role: voice_repair
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Rephrased the flagged lines.'
+  - *voice_in
+  - *voice_edit
+  - *voice_done
+  - *voice_in
+  - *voice_edit
+  - *voice_done
 
-  # `--loop agentic` hands the campaign to a SUPERVISING agent: `ah` renders the
-  # canonical playbook, launches the supervisor under the relaunch watchdog, and
-  # the supervisor decides every step itself.
+  # --- `--loop agentic`: the campaign is handed to a supervising agent --------
+  #
+  # `ah` renders the canonical playbook, launches the supervisor under the
+  # relaunch watchdog, and the supervisor decides every step itself.
   #
   # The scripted supervisor ends its turn the way the playbook says a real one
   # does — a summary and a clean exit — and does NOT drive the campaign. That is
@@ -146,44 +406,92 @@ rules:
   # the rendered playbook reaches the agent with the campaign's own variables
   # substituted, and that the supervisor's clean exit ENDS the campaign rather
   # than being relaunched. See `drive_spec_refine_agentic`.
-  - id: supervisor
-    prompt_contains: ['You are the supervising agent for a spec-refinement campaign']
-    responses:
-      - |
-        I read the full specification suite, dispatched the independent reviewers for
-        `full-spec`, judged their findings and applied the survivors. The remaining items are
-        low-value or already covered, so the critical findings are exhausted and my turn is
-        done.
+  #
+  # ONE turn, on purpose: a watchdog that ignored the clean exit would relaunch
+  # the supervisor, and the second launch would find no answer left.
+  - role: supervisor
+    userInputs:
+      - relativeTime: 0
+        input: 'You are the supervising agent for a spec-refinement campaign'
+  - role: supervisor
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: |
+              I read the full specification suite, dispatched the independent reviewers for
+              `full-spec`, judged their findings and applied the survivors. The remaining items are
+              low-value or already covered, so the critical findings are exhausted and my turn is
+              done.
 
-  # `--loop smart` adds a Manager heartbeat BETWEEN rounds — a session, like the
-  # apply step, reporting through a file the loop named. The Manager always says
-  # `continue`, so smart runs the same cadence rigid does and the convergence the
-  # test asserts is the mechanical gate's, not the Manager's: the gate has final
-  # say, and a scenario whose Manager could stop the campaign early would let a
-  # regression in that split pass unnoticed.
-  - id: manager-heartbeat
-    prompt_contains: ['# Refinement Campaign Heartbeat']
-    write_files: true
-    capture:
-      OUTPUT: { after: 'Write `', before: '`' }
-    responses:
-      - |
-        <<<FILE {{OUTPUT}}>>>
-        { "action": "continue", "rationale": "The lenses are still working through real findings." }
-        <<<END FILE>>>
+  # --- `--loop smart`: the Manager heartbeat between rounds -------------------
+  #
+  # A session, like the apply step, reporting through a file the loop named. The
+  # Manager always says `continue`, so smart runs the same cadence rigid does and
+  # the convergence the test asserts is the mechanical gate's, not the Manager's:
+  # the gate has final say, and a scenario whose Manager could stop the campaign
+  # early would let a regression in that split pass unnoticed.
+  - &heartbeat_in
+    role: manager_heartbeat
+    userInputs:
+      - relativeTime: 0
+        input: '# Refinement Campaign Heartbeat'
+  - &heartbeat_write
+    role: manager_heartbeat
+    agentEdits:
+      files:
+        - path: '${prompt_between:Write `|`}'
+          content: '{ "action": "continue", "rationale": "The lenses are still working through real findings." }'
+          mode: create
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+  - &heartbeat_done
+    role: manager_heartbeat
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Heartbeat recorded; the campaign continues.'
+  - *heartbeat_in
+  - *heartbeat_write
+  - *heartbeat_done
+  - *heartbeat_in
+  - *heartbeat_write
+  - *heartbeat_done
+  - *heartbeat_in
+  - *heartbeat_write
+  - *heartbeat_done
+  - *heartbeat_in
+  - *heartbeat_write
+  - *heartbeat_done
 
-  # Consolidation is a session too, and it reports through a FILE the loop named
-  # in the prompt rather than through stdout — so the path is read back off the
-  # prompt that carries it. Nothing is merged here: the campaign's one document
-  # states each fact once already, and a consolidation pass that invented an edit
-  # would be the regression this pass exists to catch.
-  - id: consolidation
-    prompt_contains: ['# Specification Consolidation']
-    write_files: true
-    capture:
-      OUTPUT: { after: 'then write `', before: '`' }
-    responses:
-      - |
-        <<<FILE {{OUTPUT}}>>>
-        { "contradictionsIntroduced": 0, "notes": ["nothing to merge"] }
-        <<<END FILE>>>
+  # --- consolidation ----------------------------------------------------------
+  #
+  # A session too, reporting through a FILE the loop named in the prompt rather
+  # than through stdout — so the path is read back off the prompt that carries
+  # it. Nothing is merged here: the campaign's one document states each fact once
+  # already, and a consolidation pass that invented an edit would be the
+  # regression this pass exists to catch.
+  - &consolidation_in
+    role: consolidation
+    userInputs:
+      - relativeTime: 0
+        input: '# Specification Consolidation'
+  - &consolidation_write
+    role: consolidation
+    agentEdits:
+      files:
+        - path: '${prompt_between:then write `|`}'
+          content: '{ "contradictionsIntroduced": 0, "notes": ["nothing to merge"] }'
+          mode: create
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+  - &consolidation_done
+    role: consolidation
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Consolidation report written.'
+  - *consolidation_in
+  - *consolidation_write
+  - *consolidation_done

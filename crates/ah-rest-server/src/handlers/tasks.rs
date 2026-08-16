@@ -727,6 +727,52 @@ fn tenant_visible_host(host: &AvailableHost, state: &AppState, tenant_ctx: &Tena
         || host.org_id.as_deref() == Some(tenant_ctx.org_id().as_str())
 }
 
+/// The API dialect the agents on `request` speak.
+///
+/// Used when an operator's `execution.default_llm_provider_url` is injected as
+/// a task's provider: the endpoint is one URL, but which dialect the agent will
+/// POST to it is the AGENT's property, so it has to be read off the request
+/// rather than assumed.
+///
+/// A request whose agents disagree, or that names none, keeps the historical
+/// default. Anthropic is the right fallback there for the same reason it is the
+/// daemon's default agent: an unnamed agent is Claude.
+fn default_api_style_for_request(request: &CreateTaskRequest) -> LlmApiStyle {
+    // "Do they all say the same thing?", not "are the styles they listed
+    // adjacent-distinct?". `dedup` only collapses ADJACENT equals, so a
+    // `[claude, codex, claude]` request would have been three entries and a
+    // `[claude, claude, codex]` request two — making whether two agents
+    // "disagree" depend on the order the caller happened to list them in.
+    let mut styles = request
+        .agents
+        .iter()
+        .map(|agent| default_api_style_for_agent(agent.agent.software));
+    let Some(first) = styles.next() else {
+        return LlmApiStyle::Anthropic;
+    };
+    if styles.all(|style| style == first) {
+        first
+    } else {
+        LlmApiStyle::Anthropic
+    }
+}
+
+/// The API dialect `software` speaks to a provider endpoint.
+fn default_api_style_for_agent(software: AgentSoftware) -> LlmApiStyle {
+    match software {
+        AgentSoftware::Claude => LlmApiStyle::Anthropic,
+        AgentSoftware::Codex
+        | AgentSoftware::Opencode
+        | AgentSoftware::Grok
+        | AgentSoftware::Qwen
+        | AgentSoftware::Goose
+        | AgentSoftware::Copilot => LlmApiStyle::OpenAi,
+        // Everything else keeps the historical default rather than guessing:
+        // a wrong style is worse than the one every caller already got.
+        _ => LlmApiStyle::Anthropic,
+    }
+}
+
 // =============================================================================
 // Task Endpoints
 // =============================================================================
@@ -825,7 +871,18 @@ pub async fn create_task(
                 "Injecting default LLM provider URL into task request"
             );
             request.llm_provider = Some(LlmProviderConfig {
-                api_style: LlmApiStyle::Anthropic,
+                // Derived from the agent, not fixed at Anthropic.
+                //
+                // The style tells the launcher which dialect the agent will
+                // speak to this endpoint, and the agents do not agree: Codex,
+                // OpenCode and Grok speak OpenAI. Declaring an OpenAI agent as
+                // Anthropic does not fail at the declaration — it fails later,
+                // as a session that never reaches the endpoint at all, because
+                // the launcher configures the wrong provider and the agent
+                // falls back to whatever it can find for itself. That is both a
+                // broken session and, on a developer's machine, a request to a
+                // real provider with the developer's own key.
+                api_style: default_api_style_for_request(&request),
                 base_url: default_url
                     .parse()
                     .expect("default-llm-provider-url must be a valid URL"),
@@ -4364,6 +4421,105 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// An injected default provider is declared in the dialect the AGENT
+    /// speaks, not always Anthropic.
+    ///
+    /// `execution.default_llm_provider_url` is one endpoint, but `api_style`
+    /// tells the launcher which wire protocol the agent will use against it,
+    /// and that is the agent's property. Declaring an OpenAI-dialect agent as
+    /// Anthropic does not fail where it is written: the launcher configures the
+    /// wrong provider, the agent falls back to whatever credentials it can find
+    /// for itself, and the session never reaches the deployment's proxy at all
+    /// — which on a developer's machine is a request to a REAL provider with a
+    /// real key. Asserted per agent because the list is the thing that rots.
+    #[test]
+    fn an_injected_default_provider_speaks_the_agents_own_dialect() {
+        for openai_dialect in [
+            AgentSoftware::Codex,
+            AgentSoftware::Opencode,
+            AgentSoftware::Grok,
+            AgentSoftware::Qwen,
+            AgentSoftware::Goose,
+            AgentSoftware::Copilot,
+        ] {
+            assert_eq!(
+                default_api_style_for_agent(openai_dialect),
+                LlmApiStyle::OpenAi,
+                "{openai_dialect:?} speaks the OpenAI dialect"
+            );
+        }
+        assert_eq!(
+            default_api_style_for_agent(AgentSoftware::Claude),
+            LlmApiStyle::Anthropic
+        );
+    }
+
+    /// Agents that AGREE settle the style; agents that disagree keep the
+    /// historical default, whatever order they were listed in.
+    ///
+    /// The order matters because the styles are deduplicated: a rule that only
+    /// collapsed ADJACENT equals would call `[claude, codex, claude]` three
+    /// different styles and `[claude, claude, codex]` two, so whether a request
+    /// "disagrees" would depend on how the caller happened to spell it.
+    #[test]
+    fn a_requests_style_is_settled_by_agreement_not_by_agent_order() {
+        let request = |softwares: &[AgentSoftware]| -> CreateTaskRequest {
+            let mut request = minimal_create_task_request();
+            request.agents = softwares.iter().copied().map(test_agent_choice).collect();
+            request
+        };
+
+        assert_eq!(
+            default_api_style_for_request(&request(&[AgentSoftware::Codex, AgentSoftware::Grok])),
+            LlmApiStyle::OpenAi,
+            "two OpenAI-dialect agents agree"
+        );
+        assert_eq!(
+            default_api_style_for_request(&request(&[AgentSoftware::Claude])),
+            LlmApiStyle::Anthropic
+        );
+        assert_eq!(
+            default_api_style_for_request(&request(&[])),
+            LlmApiStyle::Anthropic,
+            "a request that names no agent keeps the historical default"
+        );
+        for mixed in [
+            vec![
+                AgentSoftware::Claude,
+                AgentSoftware::Codex,
+                AgentSoftware::Claude,
+            ],
+            vec![
+                AgentSoftware::Claude,
+                AgentSoftware::Claude,
+                AgentSoftware::Codex,
+            ],
+            vec![
+                AgentSoftware::Codex,
+                AgentSoftware::Claude,
+                AgentSoftware::Claude,
+            ],
+        ] {
+            assert_eq!(
+                default_api_style_for_request(&request(&mixed)),
+                LlmApiStyle::Anthropic,
+                "agents that disagree keep the default however they are ordered: {mixed:?}"
+            );
+        }
+    }
+
+    /// The smallest `CreateTaskRequest` the contract accepts.
+    fn minimal_create_task_request() -> CreateTaskRequest {
+        serde_json::from_value(serde_json::json!({
+            "prompt": "probe",
+            "repo": {"mode": "none"},
+            "runtime": {"type": "local"},
+            "output": {"format": "text", "flavor": "native"},
+            "agents": [],
+        }))
+        .expect("a minimal task request is deserializable")
     }
 
     fn test_agent_choice(software: AgentSoftware) -> AgentChoice {

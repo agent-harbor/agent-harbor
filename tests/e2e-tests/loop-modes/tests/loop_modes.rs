@@ -1,35 +1,44 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Every loop mode, driven through the real `ah` binary, once per supported
-//! agent CLI.
+//! Every loop mode, driven through the real `ah` binary and the REAL agent CLI,
+//! once per supported agent.
 //!
-//! Only the agent is scripted (see `src/bin/scripted_agent.rs`). Provider
-//! discovery, the ah-lib loop body, prompt rendering from ah-lib templates,
-//! file writes and the phase gates all run unmodified in a child process.
+//! Only the LLM PROVIDER is mocked, by `llm-api-proxy test-server` loaded with
+//! this crate's scenario files. Everything below that seam is the real thing:
+//! the agent binary, its argv contract, its session files, the launcher that
+//! resolves it — plus, as before, provider discovery, the ah-lib loop body,
+//! prompt rendering from ah-lib templates, the file writes and the phase gates.
 //!
-//! The per-agent expansion is not ceremony: the five supported agents have
-//! five different argv contracts, and a loop that had become claude-shaped
-//! would pass a claude-only suite.
+//! The per-agent expansion is not ceremony: the five supported agents have five
+//! different argv contracts AND two different API dialects, and a loop that had
+//! become claude-shaped would pass a claude-only suite. The dialect is asserted
+//! from the mock's request log, so a matrix that had collapsed back onto one
+//! agent fails rather than passing five times.
 
-use loop_modes_e2e::{LoopModeTest, ah_binary};
+use loop_modes_e2e::LoopModeTest;
 
-/// Skip cleanly when `ah` has not been built, rather than failing a developer
-/// who ran this crate's tests directly.
-macro_rules! require_ah {
-    () => {
-        if ah_binary().is_none() {
-            // Recorded, not printed: `eprintln!` is disallowed here (see
-            // specs/Public/Logging-Guidelines.md) precisely because a skip that
-            // only reaches stderr is invisible to `just test-results`.
+/// Skip — loudly — when this case's agent CLI (or `ah`, or the mock provider)
+/// is not present on this host.
+///
+/// A skip is RECORDED rather than printed: `eprintln!` is disallowed here (see
+/// specs/Public/Logging-Guidelines.md) precisely because a skip that only
+/// reaches stderr is invisible to `just test-results`. The case never
+/// substitutes a different agent — an `amp` case that quietly ran `claude`
+/// would report coverage that does not exist.
+macro_rules! require_agent {
+    ($agent:expr, $seam:expr) => {
+        if let Some(unavailable) = loop_modes_e2e::unavailable_for($agent, $seam) {
             ci_skip_tracker::record_skipped_test(
                 concat!(module_path!(), "::", line!()),
-                "the `ah` binary has not been built",
+                &unavailable.reason(),
             );
             return Default::default();
         }
     };
 }
+
+use loop_modes_e2e::Seam;
 
 fn setup(agent: &str, scenario: &str) -> LoopModeTest {
     LoopModeTest::new(agent, scenario).expect("prepare loop-mode test")
@@ -45,7 +54,7 @@ const HANDOFF_TO_REFINEMENT: &str = "handing off to the refinement campaign";
 // ---------------------------------------------------------------------------
 
 fn drive_spec_new_quick(agent: &str) {
-    require_ah!();
+    require_agent!(agent, Seam::Ask);
     let t = setup(agent, "spec-new-quick.yaml");
 
     t.run_ah_ok(&[
@@ -115,10 +124,15 @@ fn drive_spec_new_quick(agent: &str) {
         !t.sdk_token_is_honoured(&task.id),
         "the finished run's task still honours SDK tokens; its credential outlives it"
     );
+
+    // The agent that answered was THIS agent, talking its own protocol to the
+    // mocked provider. Asserted on the cheapest mode in the matrix, so every
+    // agent the matrix names is covered by it.
+    t.assert_spoke_its_own_dialect();
 }
 
 fn drive_spec_new_deep(agent: &str) {
-    require_ah!();
+    require_agent!(agent, Seam::Ask);
     let t = setup(agent, "spec-new-deep.yaml");
 
     // Deep is "generate THEN refine to the convergence gate". Only the first
@@ -173,7 +187,7 @@ fn drive_spec_new_deep(agent: &str) {
 // ---------------------------------------------------------------------------
 
 fn drive_plan_single(agent: &str) {
-    require_ah!();
+    require_agent!(agent, Seam::Ask);
     let t = setup(agent, "plan-single.yaml");
 
     t.run_ah_ok(&[
@@ -204,7 +218,7 @@ fn drive_plan_single(agent: &str) {
 }
 
 fn drive_plan_review(agent: &str) {
-    require_ah!();
+    require_agent!(agent, Seam::Ask);
     let t = setup(agent, "plan-single.yaml");
 
     t.run_ah_ok(&[
@@ -229,7 +243,7 @@ fn drive_plan_review(agent: &str) {
 }
 
 fn drive_plan_malformed(agent: &str) {
-    require_ah!();
+    require_agent!(agent, Seam::Ask);
     let t = setup(agent, "plan-malformed.yaml");
 
     let (_, stderr, ok) = t.run_ah(&[
@@ -257,7 +271,7 @@ fn drive_plan_malformed(agent: &str) {
 }
 
 fn drive_plan_tracks(agent: &str) {
-    require_ah!();
+    require_agent!(agent, Seam::Ask);
     let t = setup(agent, "plan-tracks.yaml");
 
     t.run_ah_ok(&[
@@ -291,7 +305,7 @@ fn drive_plan_tracks(agent: &str) {
 // ---------------------------------------------------------------------------
 
 fn drive_research_discovery(agent: &str) {
-    require_ah!();
+    require_agent!(agent, Seam::Ask);
     let t = setup(agent, "research-discovery.yaml");
 
     t.run_ah_ok(&[
@@ -334,7 +348,7 @@ fn drive_research_discovery(agent: &str) {
 }
 
 fn drive_research_halt(agent: &str) {
-    require_ah!();
+    require_agent!(agent, Seam::Ask);
     let t = setup(agent, "research-discovery.yaml");
 
     let stdout = t.run_ah_ok(&[
@@ -407,7 +421,7 @@ fn spec_refine_args<'a>(loop_mode: &'a str, reviewers: &'a str) -> Vec<&'a str> 
 /// left, each round is checkpointed into git, and the verdict is re-read from
 /// the durable ledger the native writer produced.
 fn drive_spec_refine_fixed(agent: &str, loop_mode: &str) {
-    require_ah!();
+    require_agent!(agent, Seam::Ask);
     let t = setup_spec_refine(agent);
     let reviewers = format!("{agent}:alpha,{agent}:beta");
 
@@ -454,10 +468,18 @@ fn drive_spec_refine_fixed(agent: &str, loop_mode: &str) {
     );
 }
 
+// Each wrapper declares its own requirement rather than inheriting the shared
+// driver's. A skip is RECORDED under `module_path!()::line!()`, so two modes
+// that skipped from the same line inside `drive_spec_refine_fixed` recorded one
+// id between them and `just test-results` reported one skip where there were
+// two. The gap has to be countable per case, not per code path — that is what
+// makes "16 of 17 modes skipped for this agent" a claim anyone can check.
 fn drive_spec_refine_rigid(agent: &str) {
+    require_agent!(agent, Seam::Ask);
     drive_spec_refine_fixed(agent, "rigid");
 }
 fn drive_spec_refine_smart(agent: &str) {
+    require_agent!(agent, Seam::Ask);
     drive_spec_refine_fixed(agent, "smart");
 }
 
@@ -484,7 +506,7 @@ fn drive_spec_refine_smart(agent: &str) {
 ///    iteration count), so a supervisor that said it was done must not be
 ///    launched again.
 fn drive_spec_refine_agentic(agent: &str) {
-    require_ah!();
+    require_agent!(agent, Seam::Ask);
     let t = setup_spec_refine(agent);
     let reviewers = format!("{agent}:alpha,{agent}:beta");
 
@@ -586,7 +608,7 @@ const IMPLEMENT_PLAN: &str = r#"#+TITLE: Probe
 /// writer, the reviewer fan-out and — the part no scenario can talk its way
 /// past — `ah milestone complete`'s integrity gate.
 fn drive_implement_fixed(agent: &str, loop_mode: &str) -> String {
-    require_ah!();
+    require_agent!(agent, Seam::SessionEdit);
     let t = setup(agent, "implement-campaign.yaml");
     std::fs::write(t.workspace().join("plan.milestones.org"), IMPLEMENT_PLAN)
         .expect("write the plan");
@@ -695,7 +717,7 @@ fn drive_implement_rigid(agent: &str) {
     // makes that helper return an empty trace, and a driver that then asserted
     // over the empty trace would report a heartbeat regression on a host that
     // never ran the loop at all.
-    require_ah!();
+    require_agent!(agent, Seam::SessionEdit);
     let trace = drive_implement_fixed(agent, "rigid");
     assert!(
         !trace.contains("# Milestone Campaign Heartbeat"),
@@ -712,7 +734,7 @@ fn drive_implement_rigid(agent: &str) {
 fn drive_implement_smart(agent: &str) {
     // See `drive_implement_rigid`: without this, an unbuilt `ah` FAILS the smart
     // drivers — the empty trace carries no heartbeat — instead of skipping them.
-    require_ah!();
+    require_agent!(agent, Seam::SessionEdit);
     let trace = drive_implement_fixed(agent, "smart");
     assert!(
         trace.contains("# Milestone Campaign Heartbeat"),
@@ -733,7 +755,7 @@ fn drive_implement_smart(agent: &str) {
 /// closed the milestone with the rigid sub-tools would pass whatever the agentic
 /// hand-off did. What is asserted is the hand-off and the exit contract.
 fn drive_implement_agentic(agent: &str) {
-    require_ah!();
+    require_agent!(agent, Seam::Ask);
     let t = setup(agent, "implement-campaign.yaml");
     std::fs::write(t.workspace().join("plan.milestones.org"), IMPLEMENT_PLAN)
         .expect("write the plan");
@@ -789,7 +811,7 @@ fn drive_implement_agentic(agent: &str) {
 /// Here the Manager writes the program for real, the loop records its provenance,
 /// and the engine runs it: the whole seam, end to end.
 fn drive_implement_program(agent: &str) {
-    require_ah!();
+    require_agent!(agent, Seam::SessionEdit);
     let t = setup(agent, "implement-campaign.yaml");
     std::fs::write(t.workspace().join("plan.milestones.org"), IMPLEMENT_PLAN)
         .expect("write the plan");
@@ -860,7 +882,7 @@ fn drive_implement_program(agent: &str) {
 /// bookkeeping, and the per-agent seam is covered by the modes above.
 #[test]
 fn a_milestone_that_never_closes_fails_the_run_and_stays_open() {
-    require_ah!();
+    require_agent!("claude", Seam::SessionEdit);
     let t = setup("claude", "implement-never-closes.yaml");
     std::fs::write(t.workspace().join("plan.milestones.org"), IMPLEMENT_PLAN)
         .expect("write the plan");
@@ -915,7 +937,7 @@ console.log('args:', process.argv.slice(2).join(' '));
 /// property.
 #[test]
 fn program_mode_refuses_an_artifact_it_did_not_author() {
-    require_ah!();
+    require_agent!("claude", Seam::Ask);
     let t = setup("claude", "implement-milestone-status.yaml");
 
     std::fs::write(t.workspace().join("plan.milestones.org"), IMPLEMENT_PLAN)
@@ -964,7 +986,7 @@ fn program_mode_refuses_an_artifact_it_did_not_author() {
 /// installed one, in the case this variable exists for.
 #[test]
 fn program_mode_runs_the_authored_loop_with_the_campaign_environment() {
-    require_ah!();
+    require_agent!("claude", Seam::Ask);
     let t = setup("claude", "implement-milestone-status.yaml");
 
     std::fs::write(t.workspace().join("plan.milestones.org"), IMPLEMENT_PLAN)
@@ -1039,7 +1061,7 @@ const DESIGN_STYLES: [&str; 2] = ["Minimalist", "Brutalist"];
 /// end state is asserted, so a loop that started finalizing a concept nobody
 /// chose would fail here.
 fn drive_design_rigid(agent: &str) {
-    require_ah!();
+    require_agent!(agent, Seam::SessionEdit);
     let t = setup(agent, "design-logo.yaml");
 
     let (stdout, stderr, ok) = t.run_ah(&[
@@ -1117,7 +1139,7 @@ fn drive_design_rigid(agent: &str) {
 /// campaign conventions and the target's own skill file, rendered together and
 /// delivered to an agent.
 fn drive_design_agentic(agent: &str) {
-    require_ah!();
+    require_agent!(agent, Seam::Ask);
     let t = setup(agent, "design-logo.yaml");
 
     let (stdout, stderr, ok) = t.run_ah(&[

@@ -1,0 +1,486 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The mocked LLM provider every loop-mode test runs against.
+//!
+//! This is Agent Harbor's own `llm-api-proxy test-server`, loaded with a
+//! scenario file: the same server `tests/ide-e2e/harness/src/harness/llm_mock.rs`
+//! and `acp-client-runs-scenario`'s real-agent matrix use. Nothing about the
+//! agent is simulated — the real `claude` / `codex` / … binary runs, resolves
+//! its own credentials, parses its own argv and writes its own session files.
+//! The only thing standing in for a real service is what the agent gets back
+//! from the provider endpoint.
+//!
+//! The server also writes a REQUEST LOG, which is what the tests assert on: it
+//! records what each agent actually sent upstream, so a test can prove both
+//! that a prompt reached an agent AND that the agent spoke its own API dialect.
+
+use anyhow::{Context, Result};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// The line `llm-api-proxy test-server` prints once it is bound.
+const PORT_ANNOUNCEMENT: &str = "[llm-api-proxy] Server listening on port ";
+
+/// A running `llm-api-proxy test-server`.
+pub struct LlmProxy {
+    child: std::process::Child,
+    base_url: String,
+    request_log: PathBuf,
+    /// Everything the server printed, for diagnosing a scenario that did not
+    /// match — the server names the prompt it could not place.
+    server_log: Arc<Mutex<String>>,
+}
+
+/// The `llm-api-proxy` binary, or `None` when it has not been built.
+pub fn proxy_binary() -> Option<PathBuf> {
+    let name = format!("llm-api-proxy{}", std::env::consts::EXE_SUFFIX);
+    let root = crate::workspace_root();
+    for profile in ["debug", "release"] {
+        let path = root.join("target").join(profile).join(&name);
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    which::which("llm-api-proxy").ok()
+}
+
+impl LlmProxy {
+    /// Start a server for `scenario_path`, serving `agent`'s tool profile.
+    ///
+    /// `--port 0` and the port announcement rather than a fixed port: the whole
+    /// matrix runs concurrently, and a fixed port would make one test's server
+    /// answer another test's agent.
+    ///
+    /// No `--backend-style` is passed, deliberately. Without it the server
+    /// answers in whatever dialect the CLIENT spoke (`get_response_format`
+    /// falls back to the client format), so ONE scenario file serves an
+    /// Anthropic-dialect agent and an OpenAI-dialect agent alike — and the
+    /// request log still shows which dialect each agent actually used, which is
+    /// how the matrix proves its cases are genuinely different agents.
+    pub fn start(scenario_path: &Path, agent: &str, evidence_dir: &Path) -> Result<Self> {
+        let binary = proxy_binary().context(
+            "the `llm-api-proxy` binary has not been built; run `cargo build -p llm-api-proxy`",
+        )?;
+        std::fs::create_dir_all(evidence_dir)
+            .with_context(|| format!("create {}", evidence_dir.display()))?;
+        let request_log = evidence_dir.join("upstream-requests.jsonl");
+
+        let mut command = std::process::Command::new(&binary);
+        command
+            .arg("test-server")
+            .arg("--port")
+            .arg("0")
+            .arg("--scenario-file")
+            .arg(scenario_path)
+            .arg("--agent-type")
+            .arg(agent)
+            .arg("--request-log")
+            .arg(&request_log)
+            .arg("--log-body")
+            .arg("--log-responses")
+            .arg("--minimize-logs")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+
+        let mut child = command
+            .spawn()
+            .with_context(|| format!("spawn {} test-server", binary.display()))?;
+
+        let server_log = Arc::new(Mutex::new(String::new()));
+        // stderr carries the server's own tracing output, including the
+        // "Pending userInput did not match request content" that a drifted
+        // scenario produces. Drained on its own thread so a full pipe cannot
+        // wedge the server mid-run.
+        if let Some(stderr) = child.stderr.take() {
+            let sink = Arc::clone(&server_log);
+            std::thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    let mut log = sink.lock().expect("server log");
+                    log.push_str(&line);
+                    log.push('\n');
+                }
+            });
+        }
+
+        let stdout = child.stdout.take().context("capture test-server stdout")?;
+        let (port, reader) = discover_port(stdout, Arc::clone(&server_log))?;
+        drop(reader);
+
+        let proxy = Self {
+            child,
+            base_url: format!("http://127.0.0.1:{port}"),
+            request_log,
+            server_log,
+        };
+        proxy.wait_ready()?;
+        Ok(proxy)
+    }
+
+    /// The server's root.
+    ///
+    /// Deliberately NOT version-prefixed: how much of the path an agent
+    /// composes for itself differs per CLI, so the prefix is added per agent
+    /// by `provider_base_url` rather than baked in here.
+    pub fn root_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn request_log_path(&self) -> &Path {
+        &self.request_log
+    }
+
+    /// What the server itself reported, for a failure message.
+    pub fn server_log(&self) -> String {
+        self.server_log.lock().expect("server log").clone()
+    }
+
+    fn wait_ready(&self) -> Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if ureq::get(&format!("{}/health", self.base_url))
+                .timeout(std::time::Duration::from_secs(2))
+                .call()
+                .is_ok()
+            {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "llm-api-proxy never became healthy at {}/health:\n{}",
+                self.base_url,
+                self.server_log()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+impl Drop for LlmProxy {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Read the server's stdout until it announces its port, then keep draining.
+fn discover_port(
+    stdout: std::process::ChildStdout,
+    sink: Arc<Mutex<String>>,
+) -> Result<(u16, std::thread::JoinHandle<()>)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let mut announced = false;
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if !announced {
+                if let Some(port) = line.strip_prefix(PORT_ANNOUNCEMENT) {
+                    if let Ok(port) = port.trim().parse::<u16>() {
+                        announced = true;
+                        let _ = tx.send(port);
+                    }
+                }
+            }
+            let mut log = sink.lock().expect("server log");
+            log.push_str(&line);
+            log.push('\n');
+        }
+    });
+
+    let port = rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .context("llm-api-proxy exited before announcing its listening port")?;
+    Ok((port, handle))
+}
+
+/// One entry in the server's request log.
+#[derive(Debug, Clone)]
+pub struct UpstreamRequest {
+    /// The path the agent POSTed to — `/v1/messages` for the Anthropic dialect,
+    /// `/v1/responses` or `/v1/chat/completions` for the OpenAI ones.
+    pub path: String,
+    /// The agent type the server attributed the request to.
+    pub agent: Option<String>,
+    /// The request body, as the agent sent it.
+    pub body: serde_json::Value,
+}
+
+impl UpstreamRequest {
+    /// The API dialect this request was written in.
+    ///
+    /// Derived from the WIRE SHAPE rather than from anything the harness told
+    /// the server, so it is evidence about the agent: an Anthropic client POSTs
+    /// `/v1/messages` with a top-level `system`, an OpenAI client POSTs
+    /// `/v1/responses` or `/v1/chat/completions`.
+    pub fn dialect(&self) -> &'static str {
+        if self.path.contains("/messages") {
+            "anthropic"
+        } else if self.path.contains("/responses") || self.path.contains("/chat/completions") {
+            "openai"
+        } else {
+            "unknown"
+        }
+    }
+
+    /// Every user-authored text block in the request, in order.
+    pub fn user_texts(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        collect_role_texts(&self.body, "user", &mut out);
+        out
+    }
+
+    /// Whether the request also carries model output — i.e. it is a follow-up
+    /// turn in a conversation rather than the opening one.
+    pub fn has_assistant_turn(&self) -> bool {
+        let mut out = Vec::new();
+        collect_role_texts(&self.body, "assistant", &mut out);
+        !out.is_empty()
+    }
+
+    /// Whether this request is the agent's own HOUSEKEEPING rather than the
+    /// loop's prompt.
+    ///
+    /// An agent titles or summarizes its own session by sending that session
+    /// back to the model wrapped in `<session>` tags. The wrapped text is the
+    /// loop's prompt, so a trace that counted these would see every agent run
+    /// twice — and "a supervisor that ended cleanly must not be relaunched"
+    /// would fail on an agent that was launched exactly once.
+    pub fn is_agent_housekeeping(&self) -> bool {
+        self.user_texts().iter().any(|text| text.contains("<session>"))
+    }
+
+    /// Whether this is the FIRST request of an agent run.
+    ///
+    /// One agent invocation produces a whole conversation — the opening turn
+    /// plus one follow-up per tool result — so counting requests would count
+    /// turns rather than launches. The opening turn is the one the model has
+    /// not spoken in yet.
+    ///
+    /// Defined by the ABSENCE of model output rather than by the number of
+    /// conversation items, because the item count is an agent's own business:
+    /// Claude Code's opening turn carries two (the prompt plus a per-turn
+    /// system reminder) while its session-title housekeeping carries one, so a
+    /// count-based rule identifies exactly the wrong request. A follow-up is
+    /// unambiguous in every dialect: a tool result can only exist after the
+    /// model asked for the tool.
+    pub fn is_conversation_opening(&self) -> bool {
+        !self.has_assistant_turn()
+    }
+
+    /// The system prompt, if the request carries one.
+    pub fn system_text(&self) -> String {
+        let mut out = Vec::new();
+        if let Some(system) = self.body.get("system") {
+            collect_text(system, &mut out);
+        }
+        if let Some(instructions) = self.body.get("instructions") {
+            collect_text(instructions, &mut out);
+        }
+        collect_role_texts(&self.body, "system", &mut out);
+        out.join("\n")
+    }
+}
+
+/// Collect every `text` under a message whose `role` is `role`.
+///
+/// Written as a walk rather than against one schema because the three dialects
+/// nest the same information differently: Anthropic `messages[].content[].text`,
+/// OpenAI chat `messages[].content` (a bare string), OpenAI responses
+/// `input[].content[].text`.
+fn collect_role_texts(value: &serde_json::Value, role: &str, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.get("role").and_then(|r| r.as_str()) == Some(role) {
+                if let Some(content) = map.get("content") {
+                    collect_text(content, out);
+                }
+            }
+            for (key, nested) in map {
+                if key == "content" {
+                    continue;
+                }
+                collect_role_texts(nested, role, out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_role_texts(item, role, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_text(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(text) => out.push(text.clone()),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_text(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if let Some(text) = map.get("text").and_then(|t| t.as_str()) {
+                out.push(text.to_string());
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Parse the server's request log.
+///
+/// The log is a stream of pretty-printed-or-minimized JSON objects rather than
+/// strict one-per-line JSONL, so it is read with a streaming decoder.
+///
+/// Consecutive byte-identical entries are COLLAPSED. The server tees a request
+/// through two sinks — the MITM recorder and the scenario player — so every
+/// request lands in the log twice; counting the raw entries would double every
+/// count a test makes.
+pub fn read_request_log(path: &Path) -> Vec<UpstreamRequest> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out: Vec<UpstreamRequest> = Vec::new();
+    let mut stream = serde_json::Deserializer::from_str(&text).into_iter::<serde_json::Value>();
+    for value in stream.by_ref() {
+        let Ok(value) = value else { break };
+        // Response entries carry `sse_data`/`status` and no request body.
+        let Some(body) = value.get("body") else {
+            continue;
+        };
+        let request = UpstreamRequest {
+            path: value.get("path").and_then(|p| p.as_str()).unwrap_or_default().to_string(),
+            agent: value.get("agent").and_then(|a| a.as_str()).map(str::to_string),
+            body: body.clone(),
+        };
+        if out
+            .last()
+            .is_some_and(|last| last.path == request.path && last.body == request.body)
+        {
+            continue;
+        }
+        out.push(request);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_anthropic_request_is_recognised_by_its_path_and_its_user_text_read_back() {
+        let request = UpstreamRequest {
+            path: "/v1/messages".to_string(),
+            agent: Some("claude-code".to_string()),
+            body: serde_json::json!({
+                "system": [{"type": "text", "text": "SYSTEM"}],
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "ASK ME"}]}
+                ]
+            }),
+        };
+        assert_eq!(request.dialect(), "anthropic");
+        assert_eq!(request.user_texts(), vec!["ASK ME".to_string()]);
+        assert!(request.system_text().contains("SYSTEM"));
+        assert!(!request.has_assistant_turn());
+        assert!(request.is_conversation_opening());
+        assert!(!request.is_agent_housekeeping());
+    }
+
+    /// An opening turn is recognised by the absence of MODEL OUTPUT, not by the
+    /// number of conversation items.
+    ///
+    /// Claude Code's opening turn carries a per-turn system reminder beside the
+    /// prompt, so it has two items — while the session-title housekeeping it
+    /// sends alongside carries one. A count-based rule picks exactly the wrong
+    /// request, and every "this agent ran once" assertion then reads the
+    /// agent's own bookkeeping instead of the loop's prompt.
+    #[test]
+    fn an_opening_turn_is_recognised_even_when_it_carries_a_system_reminder() {
+        let opening = UpstreamRequest {
+            path: "/v1/messages".to_string(),
+            agent: Some("claude-code".to_string()),
+            body: serde_json::json!({
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "THE PROMPT"}]},
+                    {"role": "system", "content": "per-turn reminder"}
+                ]
+            }),
+        };
+        assert!(opening.is_conversation_opening());
+
+        // A tool result comes back as a USER message, so "one user message"
+        // cannot distinguish a follow-up either — the assistant's tool_use is
+        // what marks it.
+        let follow_up = UpstreamRequest {
+            path: "/v1/messages".to_string(),
+            agent: Some("claude-code".to_string()),
+            body: serde_json::json!({
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "THE PROMPT"}]},
+                    {"role": "assistant", "content": [{"type": "text", "text": "using a tool"}]},
+                    {"role": "user", "content": [{"type": "text", "text": "tool result"}]}
+                ]
+            }),
+        };
+        assert!(!follow_up.is_conversation_opening());
+    }
+
+    /// An agent titling its own session is not the loop's prompt.
+    #[test]
+    fn a_session_wrapped_request_is_the_agents_own_housekeeping() {
+        let housekeeping = UpstreamRequest {
+            path: "/v1/messages".to_string(),
+            agent: Some("claude-code".to_string()),
+            body: serde_json::json!({
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "text", "text": "<session>\nTHE PROMPT\n</session>"}]
+                }]
+            }),
+        };
+        assert!(housekeeping.is_agent_housekeeping());
+    }
+
+    #[test]
+    fn an_openai_responses_request_is_recognised_and_its_input_text_read_back() {
+        let request = UpstreamRequest {
+            path: "/v1/responses".to_string(),
+            agent: Some("codex".to_string()),
+            body: serde_json::json!({
+                "instructions": "SYSTEM",
+                "input": [
+                    {"role": "user", "content": [{"type": "input_text", "text": "ASK ME"}]},
+                    {"role": "assistant", "content": [{"type": "output_text", "text": "DONE"}]}
+                ]
+            }),
+        };
+        assert_eq!(request.dialect(), "openai");
+        assert_eq!(request.user_texts(), vec!["ASK ME".to_string()]);
+        assert!(
+            request.has_assistant_turn(),
+            "a request carrying model output is a follow-up turn, not an opening one"
+        );
+        assert!(!request.is_conversation_opening());
+    }
+
+    #[test]
+    fn an_openai_chat_request_with_bare_string_content_is_read_back() {
+        let request = UpstreamRequest {
+            path: "/v1/chat/completions".to_string(),
+            agent: None,
+            body: serde_json::json!({
+                "messages": [
+                    {"role": "system", "content": "SYSTEM"},
+                    {"role": "user", "content": "ASK ME"}
+                ]
+            }),
+        };
+        assert_eq!(request.dialect(), "openai");
+        assert_eq!(request.user_texts(), vec!["ASK ME".to_string()]);
+        assert!(request.system_text().contains("SYSTEM"));
+    }
+}

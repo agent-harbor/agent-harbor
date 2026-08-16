@@ -4985,12 +4985,18 @@ test-loop-driver:
 test-workflow-sdk:
     yarn workspace @agent-harbor/workflow-sdk run test:run
 
-# Run the loop-mode E2E matrix: every loop mode through the real `ah` binary,
-# once per supported agent CLI. The agents do not share an argv contract, so a
-# claude-only suite would not notice a loop that had become claude-shaped.
+# Run the loop-mode E2E matrix: every loop mode through the real `ah` binary AND
+# the real agent CLI, with only the LLM provider mocked by `llm-api-proxy
+# test-server`. The agents do not share an argv contract — nor even an API
+# dialect — so a claude-only suite would not notice a loop that had become
+# claude-shaped.
+#
+# Both binaries are prerequisites, not conveniences: the harness SKIPS every
+# case when either is missing (`Unavailable::AhBinary` / `ProxyBinary`), so a
+# recipe that forgot one would report a green run that tested nothing.
 test-loop-modes:
     cargo build --bin ah
-    cargo build -p loop-modes-e2e --bin scripted-agent
+    cargo build -p llm-api-proxy --bin llm-api-proxy
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'cargo nextest run -p loop-modes-e2e'
 
 # Run the ah-lib loop tests (the generation pipelines, against a scripted provider).

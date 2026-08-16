@@ -3,22 +3,23 @@
 #
 # `--loop program` with the artifact already on disk.
 #
-# This scenario has NO RULES, and that is the property the two tests that use it
-# assert rather than an omission: both PRE-AUTHOR `.ah/task-loop.mjs`, so the
-# Manager's authoring turn is skipped and nothing in the run reaches an agent at
-# all. One test then checks that an artifact of unknown provenance is REFUSED,
-# and the other that an artifact accepted with `--allow-unverified-program` is
-# run with the campaign environment exported. Both assert the empty prompt trace,
-# so a run that started talking to an agent would say so instead of quietly
-# passing.
+# This scenario has NO TIMELINE, and that is the property the two tests that use
+# it assert rather than an omission: both PRE-AUTHOR `.ah/task-loop.mjs`, so the
+# Manager's authoring turn is skipped and nothing in the run reaches an agent —
+# and therefore nothing reaches the mocked provider either. One test then checks
+# that an artifact of unknown provenance is REFUSED, and the other that an
+# artifact accepted with `--allow-unverified-program` is run with the campaign
+# environment exported. Both assert that no prompt was sent upstream, so a run
+# that started talking to a model would say so instead of quietly passing.
 #
-# The authoring turn itself IS scripted now — it is a spawned agent session like
+# The authoring turn itself IS scripted — it is a spawned agent session like
 # every other implement phase — and it is covered end to end by
 # `implement-campaign.yaml` and `loop_mode_implement_program_*`.
 
-meta:
-  name: implement-milestone-status
-  description: a pre-authored `--loop program` artifact, with no prompt reaching an agent
-  modes: [implement-program]
+name: implement-milestone-status
+description: a pre-authored `--loop program` artifact, with no prompt reaching an agent
 
-rules: []
+server:
+  mode: mock
+
+timeline: []

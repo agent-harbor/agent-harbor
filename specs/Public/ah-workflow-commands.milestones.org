@@ -2,9 +2,9 @@
 
 * Document
 :PROPERTIES:
-:next_steps: M10 next — `ah implement` is the last phase command still running a native loop, and M11 needs both it and a scripted session seam. M12/M13 are an independent Windows-service track and can run alongside. M13 has an open decision to settle before implementation.
+:next_steps: M14 next — the E2E suite must mock only the LLM provider, never the agent; M11 scripted the agent instead, which leaves the real argv contract untested and makes the per-agent matrix five copies of one shim. Then M12 (OS service install — unimplemented on every platform, not just Windows) and M13 (identity resolution now decided: configuration, then local requesting user, then inferred from the workspace).
 :last_updated: 2026-08-15
-:current_milestone: M10
+:current_milestone: M14
 :executive_summary: M1-M7 delivered the phase-oriented commands (research, spec, plan, implement). M8-M11 finish moving their loop bodies out of Rust and into overridable ah-lib TypeScript: generation already routes through the workflow engine and asks providers via POST /api/v1/ask, `ah exec` now runs as a task holding that endpoint's task-scoped SDK token (M8), and every `ah spec refine` loop mode plus `ah spec consolidate` and `ah spec status` run the ah-lib loop (M9). `ah implement` still runs a native runtime (M10), and fifteen matrix tests stay ignored until the harness scripts the agent-SESSION seam as well as the agent-CLI one (M11). M12-M13 are a separate track: install Agent Harbor as an OS service — unimplemented on every platform, not just Windows — and, because a service runs as LocalSystem, spawn agent sessions as the requesting user rather than the service account.
 :END:
 
@@ -1208,13 +1208,34 @@ requesting user's existing session (=WTSQueryUserToken=, needs
 =SE_TCB_NAME=). The profile must also be loaded (=LoadUserProfile=) or
 the home-directory equivalents point at the wrong hive.
 
-*Open decision, to settle before implementing:* which identity wins —
-the authenticated principal on the REST request, or the owner of the
-workspace path? They can differ, and the answer decides the
-token-acquisition strategy.
+*Identity resolution — decided.* Three sources, in strict precedence:
+
+1. *Configuration.* Most deployments will pin the identity explicitly,
+   so the configuration system is the first and most authoritative
+   source — settable system-wide or narrowed to a specific
+   workspace/repo, resolved through the normal layer precedence in
+   [[file:Configuration.md][Configuration.md]]. An explicit setting always wins; nothing below
+   is consulted when one is present.
+2. *The requesting user, when the request is local.* Absent
+   configuration this is the least ambiguous answer: the person asking
+   is identifiable on this machine, so run as them. On Windows this is
+   the token-duplication path (=WTSQueryUserToken=, requires
+   =SE_TCB_NAME=), which needs no stored credential.
+3. *Inferred from the repo/workspace, when the requester is remote.* A
+   remote principal has no local token to duplicate, so the owner of
+   the workspace is the best available guess — and it is a guess, so it
+   must be logged as one, and it must fail closed rather than silently
+   fall back to the service account.
+
+The three are ordered by decreasing certainty, and each step down should
+be visible in the session record so an operator can tell which one
+applied.
 
 *** Deliverables
-- [ ] The identity source is decided and written down here before any code is written
+- [X] The identity source is decided and written down here before any code is written
+- [ ] Configuration key(s) for the identity, honouring system-wide and workspace/repo scope with the documented layer precedence
+- [ ] Local requests resolve to the requesting user without a stored credential
+- [ ] Remote requests infer from the repo/workspace, log the inference as an inference, and fail closed when it cannot be made
 - [ ] A session spawned by the service runs as the resolved user, never as LocalSystem
 - [ ] The user's profile is loaded, so agent state lands in their home rather than the service account's
 - [ ] A workspace path the resolved user cannot read fails closed, with a diagnostic naming the user and the path
@@ -1231,3 +1252,351 @@ token-acquisition strategy.
 - =crates/ah-cli/src/server/mod.rs=
 - =crates/ah-agents/src/session.rs=
 - =specs/Public/Executor-Enrollment.md=
+
+** M14: every E2E test mocks the LLM provider, never the agent
+:PROPERTIES:
+:status: in_progress
+:depends_on: M11
+:END:
+
+*Policy, stated so it is not re-litigated:* no test may reach a real
+cloud LLM service. The only thing a test mocks is the **LLM API
+provider** — either by overriding the relevant configuration option or
+by injecting Agent Harbor's own LLM API proxy MITM-style. Everything
+below that seam is the real thing: the real agent binary, the real
+argv contract, the real session files, the real launcher. Any E2E case
+can be expressed this way, because a scenario file can simulate an
+arbitrary upstream response.
+
+M11 did not follow that policy. It scripted the **agent** instead:
+`tests/e2e-tests/loop-modes/src/bin/scripted_agent.rs` is copied onto
+=PATH= (and now onto the per-agent =AH_*_BINARY= overrides) under each
+agent's name and answers prompts from a scenario file. Two things are
+wrong with it.
+
+First, it stands *above* the seam the policy names, so everything the
+real agent does — its argv contract, how it reads a prompt, the session
+files it writes, how the launcher resolves and drives it — is untested.
+
+Second, it makes the per-agent matrix an illusion. The stated reason
+that matrix exists is that "the five supported agents have five
+different argv contracts, and a loop that had become claude-shaped
+would pass a claude-only suite". But every one of the five names is a
+copy of the *same* shim binary, so all five cases exercise identical
+behaviour. The matrix has five times the wall-clock and one agent's
+worth of coverage.
+
+The reference implementation already exists and should be reused rather
+than reinvented:
+`tests/e2e-tests/acp-client-runs-scenario/tests/agent_session_capture_matrix.rs`
+runs the real =claude=, =codex=, =opencode= and =grok= binaries against
+=LlmMockServer= — a real `llm-api-proxy test-server` loaded with a
+scenario YAML, parameterised per agent by `api_style`
+(=anthropic= / =openai=) and `proxy_agent_type`. The proxy also accepts
+`--scenario-define KEY=VAL` symbols and logs every request, which is a
+strictly better assertion surface than a prompt trace: a test can assert
+on what the agent actually *sent upstream*.
+
+*** Deliverables
+- [ ] The loop-mode matrix drives the real agent binary for every agent it names, with the LLM provider mocked by `llm-api-proxy test-server` — the mechanism is in place and `claude` and `codex` run for real; `copilot`, `gemini` and (for editing sessions) `codex` skip on the named gaps below
+- [X] `scripted_agent.rs` and the =AH_*_BINARY= pinning it required are deleted, not left as a second path
+- [X] Scenario files express the upstream LLM responses, per agent API style, rather than agent stdout
+- [X] A case skips — loudly, through `ci-skip-tracker` — when the agent binary it names is not installed, and never silently degrades to a stand-in
+- [X] An audit of every other E2E suite in the repo confirms none reaches a real provider; any that does is converted or recorded here
+- [X] No test can reach a real provider even by misconfiguration: an absent or unset proxy override fails the test rather than falling through to the real endpoint
+
+*** Verification
+- [X] With the network unreachable to real provider endpoints, the whole E2E suite still passes
+- [X] No file appears under any real agent home (e.g. =~/.claude/projects/=) during a full run — the check that caught M11's hermeticity hole
+- [X] The request log shows each agent sending its own API dialect, proving the cases are genuinely different agents — `claude` on `/v1/messages`, `codex` on `/v1/responses`, asserted per case by `assert_spoke_its_own_dialect`
+- [X] A deliberately broken loop body still fails the matrix
+- [X] No test asserts less than it did before this milestone
+
+*** Implementation Notes — the seam, as built
+
+**** The scenario format was already expressive enough; three gaps were not
+A loop-mode scenario is now a `llm-api-proxy test-server` scenario: each
+loop phase is a ROLE, matched by markers unique to that phase's ah-lib
+template, and the role's timeline entries are its successive turns.
+Roles hold INDEPENDENT playback cursors, which is what lets two
+reviewers that run concurrently answer from their own positions instead
+of consuming each other's turn. Three things had to be added before that
+mapping was faithful:
+
+1. *A role could only be named by ONE marker.* An orchestration loop
+   dispatches the same reviewer template twice with only the lens
+   differing, and roles are scanned in unspecified order, so a single
+   marker made the answer to a review prompt a coin toss.
+   `RoleConfig::prompt_contains` now takes a string OR a list (all must
+   hold), and `prompt_excludes` names what a role must not contain — the
+   same two matchers the old rule format had, for the same reason
+   (`ah-scenario-format/src/model.rs`, `llm-api-proxy/src/scenario/mod.rs`,
+   one test).
+2. *A response could not carry a value the CALLER chose.* Several
+   phases tell the agent to write its report at a per-round path inside a
+   temporary workspace; no scenario can spell that out. Responses now
+   accept `${prompt_between:AFTER|BEFORE}`, which lifts the value out of
+   the live prompt, and an unsatisfiable capture is an ERROR rather than
+   a silent substitution — a file written where the loop is not looking
+   is a failure with no explanation attached (four tests).
+3. *An agent titling its own session consumed a scenario step.* Claude
+   Code issues that request from inside a live session, so it arrives
+   with the session's whole tool catalogue and defeated the guard that
+   separates housekeeping from conversation. It then ate the next
+   scripted response — always the RIGHT one, since the wrapped session
+   text is the loop's own prompt — and the request that needed it got
+   "scenario exhausted". The symptom (a reviewer answered with silence
+   two rounds later) was nowhere near the cause (one test).
+
+**** What the request log replaced, and why it is stricter
+The shim's prompt trace recorded what a stand-in was ASKED. The request
+log records what the real agent SENT, so a loop whose prompt reached the
+CLI but never reached the model now fails. Two definitions make it
+usable as a trace:
+
+- an agent RUN is a request the model has not spoken in yet, identified
+  by the absence of an assistant turn rather than by counting
+  conversation items — Claude Code's opening turn carries two items (the
+  prompt plus a system reminder) while its session-title housekeeping
+  carries one, so a count-based rule picks exactly the wrong request;
+- the agent's own housekeeping (a session sent back wrapped in
+  `<session>` tags) is excluded, or every run would be counted twice and
+  "a supervisor that ended cleanly must not be relaunched" would fail on
+  a supervisor launched exactly once.
+
+The log is also the evidence for the matrix's own justification:
+`assert_spoke_its_own_dialect` reads the WIRE SHAPE — `/v1/messages` for
+`claude`, `/v1/responses` for `codex` — so five cases that were secretly
+one agent cannot pass.
+
+**** Six production defects the real agents found
+Every one was invisible under the shim, because the shim was the same
+binary under five names.
+
+1. *An `ah ask` codex dispatch went to `api.openai.com`.* Codex stopped
+   honouring `OPENAI_BASE_URL` at 0.125; only a provider declared on its
+   own command line routes it. The dispatch set the variables and
+   nothing else, so a deployment that believed its traffic was proxied
+   was billing the caller's own key. It now declares the provider the
+   same way `ah-agents/src/codex.rs` does for a session
+   (`parallel_query.rs`, two tests).
+2. *No agent installed as a `.cmd` shim could be dispatched on
+   Windows.* `Command::new("copilot")` does not consult `PATHEXT`, and
+   naming the `.cmd` by full path fails differently — Rust's
+   CVE-2024-24576 mitigation rejects any argument containing a newline,
+   and a prompt is many lines. The dispatch now resolves agents through
+   `binary_resolver::node_launch_for_command`, the same shared entry
+   point `ah agent start` and `ah agent record` use.
+3. *A spawned session was not pinned at the deployment's proxy when the
+   daemon was configured through the environment.*
+   `AH_DEFAULT_LLM_PROVIDER_URL` reached the ask service only, so such a
+   daemon proxied its asks and let its SESSIONS go to whatever provider
+   the agent found for itself (`daemon/runtime.rs`).
+4. *An injected default provider was always declared Anthropic.* The
+   style tells the launcher which dialect the agent will speak, and Codex,
+   OpenCode, Grok, Qwen, Goose and Copilot speak OpenAI. The failure is
+   remote from the declaration: the launcher configures the wrong
+   provider, the agent falls back to its own credentials, and the session
+   never reaches the endpoint at all (`handlers/tasks.rs`).
+5. *`ah implement --agent <name>` ran the default agent for every
+   phase.* `ImplementContext.agent` was parsed, printed, and never passed
+   to `spawnSession` — the SDK's request type had no field for it. So the
+   whole implement family was a Claude campaign whatever the operator
+   asked for (`js-libs/sdk`, `ah-lib/loops/milestone-execution.ts`,
+   `smart/implement.ts`, `program/implement.ts`).
+6. *A sub-session could only name its agent as a full `AgentChoice`.* A
+   loop has one word. `POST /tasks/{id}/sub-sessions` now accepts a name
+   beside the object, and an unknown name is a 400 rather than a silent
+   fall back to the default — a caller that asked for `codex` and got
+   Claude has been answered by something it did not ask for
+   (`handlers/sdk.rs`).
+
+**** The hermeticity fence, in three parts
+- Every agent is pinned at the mock through its OWN base-URL variable,
+  for every supported agent rather than only the one under test, because
+  a sub-session that names no agent gets the daemon's default.
+- Every agent is handed a PLACEHOLDER key, which replaces whatever real
+  credential the developer exported — so an agent that ignored its
+  override cannot authenticate against the real endpoint either. Every
+  credential it would accept, not only its primary one: Claude Code
+  takes a subscription token from `ANTHROPIC_AUTH_TOKEN` or
+  `CLAUDE_CODE_OAUTH_TOKEN` (what `claude setup-token` exports)
+  INSTEAD of an API key, and Gemini takes `GOOGLE_API_KEY` as an alias,
+  so displacing `ANTHROPIC_API_KEY` alone left a developer with a
+  subscription fully authenticated at the real endpoint. Overriding one
+  alias and leaving its siblings is the difference between a fence and
+  the appearance of one, and it is asserted by name
+  (`every_credential_an_agent_would_accept_is_displaced_by_the_placeholder`)
+  because the failure is silent: the run succeeds, against the wrong
+  provider, on someone's real plan.
+- Every agent writes into the TEST's home (`HOME`, `USERPROFILE`,
+  `XDG_*`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`), and the directories are
+  created eagerly because `codex` refuses to start when `CODEX_HOME`
+  names a path that does not exist. Before this, matrix runs left 356
+  transcript files under 62 temporary-workspace directories in
+  `~/.claude/projects/` and 184 rollouts under `~/.codex/sessions/` —
+  every one of them named after a temporary directory that no longer
+  exists. They carry scenario text and no credentials, and they are
+  still on the developer's disk: this milestone stopped the leak, it did
+  not clean up what the leak already wrote. That is the check that
+  caught M11's hole, and it is the check that caught this one.
+
+An agent with no pinning entry is REFUSED by `LoopModeTest::new` rather
+than run unpinned, and a run that produced no upstream traffic fails
+(`assert_llm_traffic_was_mocked`): silence means the loop talked to
+something that was not the mock.
+
+The fence is checked by BREAKING it rather than by reading it. Pointing
+every override at a dead endpoint (`http://127.0.0.1:1`) and running the
+34 `claude` and `codex` cases leaves 27 failed and 3 timed out: every
+single case that launches an agent fails. The only four that pass are
+the four codex `SessionEdit` cases, which skip without launching
+anything. A test that survived a misconfigured override is a test whose
+traffic could go anywhere, and there are none.
+
+**** The audit of every other E2E suite
+Every Rust suite that launches a real agent is pinned, by one of two
+mechanisms: a base-URL override to loopback
+(`acp-client-runs-scenario`'s ACP and native-TUI launchers,
+`agent-ttfb-tolerance`, `ah-tui`'s snapshot-indicator integration,
+`amp-poc-backend`'s ignored real-amp test, `ide-e2e`), or a
+connect-redirect TLS MITM (`llm-api-proxy raw-tls-mitm-launch` under
+`AH_REQUEST_CAPTURE=1`) for the agents that have no usable override —
+`ah-cli/tests/remote_agent_matrix.rs` and the
+`ah-command-trace-e2e-tests` suites. Those name real provider hostnames
+in source, but only as connect-redirect targets. No Rust test forwards a
+real provider key from the ambient environment into an agent.
+
+Two gaps the audit found that are NOT closed here, recorded so they are
+not rediscovered as surprises:
+
+- *`crates/ah-agents/src/claude.rs` and `parallel_query::agent_llm_env`
+  displace `ANTHROPIC_API_KEY` and nothing else.* Neither clears
+  `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN`, and the spawned
+  `Command` inherits the ambient environment, so an operator or a CI job
+  with a subscription token exported hands it to every launched agent.
+  The loop-mode harness now displaces all three itself, which closes it
+  for THIS suite; the production launchers still have it, and every
+  other suite that launches `claude` inherits it. `gemini.rs` has the
+  same shape for `GOOGLE_API_KEY`.
+- *`scripts/test-chat-sync-integration.ts` is a second live suite,
+  still gated opt-OUT* (`SKIP_LIVE_TESTS === '1'`). It drives
+  chatgpt.com, claude.ai, gemini.google.com and grok.com on the
+  developer's authenticated profile. It is reached by no Justfile recipe
+  and no CI job — it runs only when a developer invokes it by hand — and
+  it reads existing chats rather than submitting prompts, so it spends
+  no quota. That is why it is recorded rather than converted, but the
+  polarity is the same mistake as the one below.
+
+One suite did reach real services and now does not:
+`electron-app/**/__tests__/live-*.test.ts` drives real browser sessions
+against chatgpt.com, claude.ai, gemini.google.com and others on the
+developer's authenticated profile — including a file specifically about
+PAID-tier surfaces. The gate was opt-OUT (`SKIP_LIVE_TESTS`), and
+`playwright test` with no arguments runs every project including the
+`live` one that re-enables those files, so the only backstop left was
+"does this developer happen to have a profile?" — true for exactly the
+developers whose accounts would be spent. It is now opt-IN
+(`AH_RUN_LIVE_BROWSER_TESTS`), which the `test:live*` scripts set.
+
+*** Outstanding Tasks
+
+**** Three agents cannot yet be driven end to end, and their cases SKIP
+Loudly, through `ci-skip-tracker`, with the exact gap named — never by
+substituting another agent. `not_yet_drivable` in
+`tests/e2e-tests/loop-modes/src/lib.rs` is the single place these are
+declared, and each was established by running the case and reading the
+failure rather than inferred.
+
+1. *`copilot` — the mock serves no per-model retrieve route.* Copilot's
+   BYOK mode validates the model against the provider before it starts
+   and exits with `Model '<id>' not found on provider (HTTP 404)` for
+   every id, including the one the mock's own `/v1/models` listing
+   advertises. `llm-api-proxy` routes `GET /v1/models` but not
+   `GET /v1/models/{id}`. Adding that route is what unblocks all 17
+   copilot cases.
+2. *`gemini` — auth selection lives in the agent home.* The CLI reads
+   `security.auth.selectedType` from `settings.json` and exits 41 with
+   `Invalid auth method selected` whatever endpoint and key it is given;
+   no environment variable was found that substitutes. A SESSION gets an
+   isolated home the launcher can write, so the fix is to write that
+   file for a proxied gemini — in `ah-agents/src/gemini.rs` for a session,
+   and for an ask dispatch either the same isolated home or an equivalent
+   CLI flag.
+3. *`codex` — a scripted file edit inside a spawned SESSION leaves no
+   file.* Codex answers an ask correctly (13 of its 17 modes run), and a
+   scripted edit works when `codex exec` is driven directly against the
+   mock: the proxy maps it to a `shell_command` and the file appears. In
+   a session launched by `ah implement`, the same command comes back exit
+   0 with empty output and the file is not in the workspace, so every
+   phase that reports through a file reads a missing one. Only the four
+   codex modes that need an agent to EDIT are affected
+   (`implement_{rigid,smart,program}` and `design_rigid`; the two
+   standalone campaign tests are claude-only and are not codex cases at
+   all); the modes that need an ANSWER run.
+
+**** One suite outside the matrix still scripts the AGENT
+`tests/unified-e2e/tests/spec_writing_from_scratch_e2e.rs` installs a
+throwaway `claude` on =PATH= — its own comment calls it "the ONLY mock
+in the whole test" — and 17 places reach for it. It reaches no real
+provider, so it does not breach the POLICY; it breaches this milestone's
+TITLE, because everything the real agent does is still untested there.
+The seam this milestone built is reusable as-is: the suite drives the
+same `ah spec refine` loop the matrix drives, so
+`tests/e2e-tests/loop-modes/scenarios/spec-refine-converges.yaml` is
+close to the scenario it needs. Converting it is the natural next step
+and is not attempted here.
+
+**** `amp` is not installed on this host
+Its cases skip with "the `amp` agent CLI is not installed on this host".
+The devshell provides `claude-code`, `codex`, `copilot`, `gemini`,
+`qwen`, `opencode`, `goose` and `grok`; `amp` is in `SUPPORTED_AGENTS`
+because `parallel_query::agent_cli_invocation` knows how to invoke it,
+not because it is provisioned. Either provision it or drop it from the
+supported list — a name in the matrix that nothing can run is a coverage
+claim nobody is checking.
+
+**** A refinement campaign's sessions still run the daemon's default agent
+`ah spec refine` names its agents per LENS (`--reviewers claude:alpha`),
+not as one campaign agent, so `refinement.ts` has no single name to pass
+to `spawnSession` and its apply / voice-repair / consolidation sessions
+take the daemon's default. The per-agent expansion of the three
+`spec_refine_*` modes therefore covers the ASK seam only, which is why
+they are declared `Seam::Ask`. Deciding what a refinement session's agent
+should be — the lens that raised the finding, a new `--agent`, or the
+default — is a design question, not a wiring one.
+
+**** The matrix costs about five minutes of wall clock
+98 cases, 33 of which launch real agents (17 `claude` modes, 13 `codex`
+modes and three standalone claude campaign tests), run in ~265s at four
+threads; the six session-driven claude cases are 65-105s each. The 55
+recorded skips are the 17 modes each for `amp`, `gemini` and `copilot`
+plus codex's four editing modes. That is
+the price of the seam being real, and it is worth it, but a suite that
+grows much past this will want the session-driven modes on their own
+nextest profile.
+
+`just test-loop-modes` builds BOTH `ah` and `llm-api-proxy`. Neither is
+optional: the harness skips every case when either is missing, so a
+recipe that forgot one would report a green run that tested nothing.
+
+**** A skip is recorded per CASE, not per code path
+`ci_skip_tracker::record_skipped_test` keys on
+`module_path!()::line!()`, so two modes that skipped from the same line
+inside a shared driver recorded ONE id between them and the report
+counted one skip where there were two. `spec_refine_{rigid,smart}`
+therefore each declare their own `require_agent!` before delegating to
+`drive_spec_refine_fixed`. A gap that is not countable per case cannot
+be checked against the matrix.
+
+*** Key Source Files
+- =tests/e2e-tests/loop-modes/= — the harness (`src/lib.rs`, `src/proxy.rs`), the scenarios, the matrix
+- =crates/ah-cli/src/parallel_query.rs= — the codex provider declaration and the `.cmd` resolution
+- =crates/ah-cli/src/daemon/runtime.rs= — the env form of `default_llm_provider_url` reaching sessions
+- =crates/ah-rest-server/src/handlers/tasks.rs= — the injected provider's API style
+- =crates/ah-rest-server/src/handlers/sdk.rs= — a sub-session naming its agent
+- =js-libs/sdk/src/index.ts=, =ah-lib/loops/milestone-execution.ts= — the operator's agent reaching every phase
+- =crates/llm-api-proxy/src/scenario/mod.rs=, =crates/ah-scenario-format/src/model.rs= — role matching, prompt capture, session-title housekeeping
+- =electron-app/src/main/browser-automation/adapters/__tests__/live-test-utils.ts= — the live-browser opt-in
+- =tests/e2e-tests/acp-client-runs-scenario/tests/agent_session_capture_matrix.rs= (reference)
+- =tests/ide-e2e/harness/src/harness/llm_mock.rs= (reference)

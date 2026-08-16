@@ -6,16 +6,25 @@
 # a missing heading costs more than a file a human can repair, and `ah lint`
 # gives the detail. This scenario exists to pin that choice.
 
-meta:
-  name: plan-malformed
-  description: A structurally incomplete plan is written with a warning
-  modes: [plan-malformed]
+name: plan-malformed
+description: A structurally incomplete plan is written with a warning
 
-rules:
-  - id: milestone-planning
-    prompt_contains: ['expert test engineer and engineering manager']
-    responses:
-      - |
-        #+TITLE: Half A Plan
+server:
+  mode: mock
+  roles:
+    milestone_planning:
+      promptContains: 'expert test engineer and engineering manager'
 
-        Some prose, but no Milestones section and no deliverables.
+timeline:
+  - role: milestone_planning
+    userInputs:
+      - relativeTime: 0
+        input: 'expert test engineer and engineering manager'
+  - role: milestone_planning
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: |
+              #+TITLE: Half A Plan
+
+              Some prose, but no Milestones section and no deliverables.

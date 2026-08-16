@@ -775,6 +775,79 @@ fn normalize_user_input_text(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Opening of the placeholder that lifts a value OUT of the live prompt.
+const PROMPT_BETWEEN_PREFIX: &str = "${prompt_between:";
+
+/// Substitute every `${prompt_between:AFTER|BEFORE}` in `text` with the slice
+/// of the live prompt that sits between those two literals.
+///
+/// A scenario cannot spell out every value a response has to carry, because
+/// some of them are chosen by the CALLER at run time: an orchestration loop
+/// tells the agent to write its report at a per-round path inside a temporary
+/// workspace, and only the prompt knows what that path is. Without this, such a
+/// step can only be scripted by mocking the agent — which is precisely what a
+/// provider-level mock exists to avoid.
+///
+/// Literal delimiters rather than a regex: the anchor is then the prompt's own
+/// words (`Write \`…\`:`), which is both readable in the scenario and self-
+/// checking against a prompt that changed.
+///
+/// A placeholder the prompt does not satisfy is an ERROR rather than an empty
+/// substitution. The alternative is a file written somewhere the caller is not
+/// looking, and a caller that then reports a missing artifact with no clue why.
+fn resolve_prompt_between(text: &str, request: Option<&ProxyRequest>) -> Result<String> {
+    let mut haystacks: Vec<String> = Vec::new();
+    if let Some(request) = request {
+        if let Some(system) = extract_system_prompt_from_request(request) {
+            haystacks.push(system);
+        }
+        haystacks.extend(extract_prompt_candidates_from_request(request));
+    }
+
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(PROMPT_BETWEEN_PREFIX) {
+        out.push_str(&rest[..start]);
+        let body_start = start + PROMPT_BETWEEN_PREFIX.len();
+        let body_end =
+            rest[body_start..].find('}').map(|idx| body_start + idx).ok_or_else(|| {
+                Error::Scenario {
+                    message: format!(
+                        "unterminated `{PROMPT_BETWEEN_PREFIX}…}}` placeholder in {rest}"
+                    ),
+                }
+            })?;
+        let body = &rest[body_start..body_end];
+        let (after, before) = body.split_once('|').ok_or_else(|| Error::Scenario {
+            message: format!(
+                "`{PROMPT_BETWEEN_PREFIX}{body}}}` needs two literals separated by `|`"
+            ),
+        })?;
+
+        let captured = haystacks
+            .iter()
+            .find_map(|haystack| slice_between(haystack, after, before))
+            .ok_or_else(|| Error::Scenario {
+                message: format!(
+                    "scenario captures the text between {after:?} and {before:?}, which this \
+                     request's prompt does not contain"
+                ),
+            })?;
+        out.push_str(&captured);
+        rest = &rest[body_end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// The first slice of `haystack` delimited by `after` and `before`.
+fn slice_between(haystack: &str, after: &str, before: &str) -> Option<String> {
+    let start = haystack.find(after)? + after.len();
+    let tail = &haystack[start..];
+    let end = tail.find(before)?;
+    Some(tail[..end].to_string())
+}
+
 /// Per-tool decoration fields that are volatile / provider bookkeeping and are
 /// NOT part of a tool's material definition. Stripped (recursively) before a
 /// tool is serialized into a fixture so caching hints never cause churn.
@@ -2254,17 +2327,36 @@ impl ScenarioPlayer {
                     if exclude_role == Some(role_name.as_str()) {
                         continue;
                     }
-                    if let Some(ref contains) = role_config.prompt_contains {
-                        // Check system prompt first, then user prompt
-                        if let Some(ref sys) = system_prompt {
-                            if sys.contains(contains.as_str()) {
-                                return Some(role_name.clone());
-                            }
+                    let Some(ref contains) = role_config.prompt_contains else {
+                        continue;
+                    };
+                    // An exclusion is checked against EVERY candidate rather
+                    // than against the one that matched: a prompt is one
+                    // document however the transport split it into blocks, so
+                    // a marker that disqualifies the role disqualifies it
+                    // wherever it appears.
+                    if let Some(ref excludes) = role_config.prompt_excludes {
+                        let excluded =
+                            system_prompt.as_ref().is_some_and(|sys| excludes.any_present_in(sys))
+                                || prompt_candidates
+                                    .iter()
+                                    .any(|prompt| excludes.any_present_in(prompt));
+                        if excluded {
+                            continue;
                         }
-                        for user_prompt in &prompt_candidates {
-                            if user_prompt.contains(contains.as_str()) {
-                                return Some(role_name.clone());
-                            }
+                    }
+                    // Check system prompt first, then user prompt. Every
+                    // literal must appear in the SAME text: markers spread
+                    // across a system prompt and an unrelated user block are
+                    // not evidence that this role's prompt was sent.
+                    if let Some(ref sys) = system_prompt {
+                        if contains.all_present_in(sys) {
+                            return Some(role_name.clone());
+                        }
+                    }
+                    for user_prompt in &prompt_candidates {
+                        if contains.all_present_in(user_prompt) {
+                            return Some(role_name.clone());
                         }
                     }
                 }
@@ -4075,6 +4167,21 @@ impl ScenarioSession {
             return Some(UtilityRequestKind::SessionTitleTool);
         }
 
+        // Checked BEFORE the tool-catalogue guard below, because this shape
+        // breaks that guard's assumption.
+        //
+        // The guard exists because a real conversational turn declares the
+        // session's tools and a housekeeping turn does not. Claude Code's
+        // session-title request declares them anyway — it is issued from inside
+        // a live session and inherits its catalogue — so without this it looks
+        // like a scenario turn and CONSUMES one. The symptom is remote from the
+        // cause: a scenario whose steps are all present answers one request
+        // with the next step's response and the following request with
+        // "scenario exhausted".
+        if Self::is_wrapped_session_title_request(&request.payload) {
+            return Some(UtilityRequestKind::Title);
+        }
+
         if Self::request_declares_tools(&request.payload) {
             return None;
         }
@@ -4113,6 +4220,28 @@ impl ScenarioSession {
                     && tool.get("name").and_then(|value| value.as_str()) == Some("session_title")
             })
         })
+    }
+
+    /// A session-title request that carries the session's own conversation
+    /// wrapped in `<session>` tags.
+    ///
+    /// Both halves are required. The instruction alone would also match a
+    /// scenario whose prompt happens to ask a model for a title; the `<session>`
+    /// wrapper is what identifies the agent summarizing ITSELF, which is never
+    /// a step a scenario scripted.
+    fn is_wrapped_session_title_request(payload: &JsonValue) -> bool {
+        let messages = Self::extract_text_messages_for_classification(payload);
+        let asks_for_a_title = messages.iter().any(|message| {
+            matches!(
+                message.role.as_str(),
+                "system" | "developer" | "instruction"
+            ) && Self::classify_utility_instruction_text(&message.text)
+                == Some(UtilityRequestKind::Title)
+        });
+        asks_for_a_title
+            && messages
+                .iter()
+                .any(|message| message.role == "user" && message.text.contains("<session>"))
     }
 
     fn request_declares_tools(payload: &JsonValue) -> bool {
@@ -4725,6 +4854,27 @@ impl ScenarioSession {
                         }],
                     };
 
+                    // A path or body the CALLER chose is read back off the live
+                    // prompt (`${prompt_between:…}`). An orchestration loop
+                    // names a per-round output path inside a temporary
+                    // workspace, which no scenario can spell out in advance —
+                    // and without this the only way to script that step is to
+                    // mock the agent instead of the provider.
+                    let specs = specs
+                        .into_iter()
+                        .map(|spec| -> Result<FileEditSpec> {
+                            Ok(FileEditSpec {
+                                path: resolve_prompt_between(&spec.path, request)?,
+                                content: spec
+                                    .content
+                                    .as_deref()
+                                    .map(|body| resolve_prompt_between(body, request))
+                                    .transpose()?,
+                                ..spec
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+
                     // AntiGravity's native command validator requires an
                     // absolute active-workspace Cwd. A REST-provisioned
                     // worktree can differ from the root known when the proxy
@@ -4882,6 +5032,11 @@ impl ScenarioSession {
         text: String,
         request: Option<&ProxyRequest>,
     ) -> Result<serde_yaml::Value> {
+        if text.contains(PROMPT_BETWEEN_PREFIX) {
+            return Ok(serde_yaml::Value::String(resolve_prompt_between(
+                &text, request,
+            )?));
+        }
         let Some(call_id) =
             text.strip_prefix("${spawn_agent_id:").and_then(|rest| rest.strip_suffix('}'))
         else {
@@ -6578,6 +6733,66 @@ timeline:
             anthropic_stream_stop_reason(&sse).as_deref(),
             Some("tool_use")
         );
+    }
+
+    /// A value the CALLER chose is lifted out of the live prompt.
+    ///
+    /// An orchestration loop tells the agent where to write its report, at a
+    /// per-round path inside a temporary workspace. No scenario can spell that
+    /// out ahead of time, so without this the step is only scriptable by
+    /// mocking the agent instead of the provider.
+    #[test]
+    fn a_prompt_between_placeholder_is_read_off_the_live_prompt() {
+        let request = claude_multi_block_user_request(false);
+        // The fixture's own user text is the anchor for this capture.
+        let resolved = resolve_prompt_between(
+            "reports/${prompt_between:Create a | module}.json",
+            Some(&request),
+        )
+        .expect("capture should resolve from the request's own prompt");
+        assert_eq!(resolved, "reports/utils.json");
+    }
+
+    /// A capture the prompt does not satisfy FAILS rather than writing
+    /// somewhere else.
+    ///
+    /// The alternative is an artifact written where the caller is not looking,
+    /// and a caller that then reports a missing file with no explanation.
+    #[test]
+    fn a_prompt_between_placeholder_the_prompt_cannot_satisfy_is_an_error() {
+        let request = claude_multi_block_user_request(false);
+        let err = resolve_prompt_between("${prompt_between:NO SUCH ANCHOR|xx}", Some(&request))
+            .expect_err("an unsatisfiable capture must not silently resolve");
+        assert!(
+            format!("{err}").contains("NO SUCH ANCHOR"),
+            "the failure must name what it could not find: {err}"
+        );
+    }
+
+    /// A malformed placeholder says what is wrong with it.
+    #[test]
+    fn a_prompt_between_placeholder_needs_two_literals() {
+        let err = resolve_prompt_between("${prompt_between:only-one}", None)
+            .expect_err("a one-literal capture is malformed");
+        assert!(format!("{err}").contains('|'), "{err}");
+    }
+
+    /// Text with no placeholder is returned untouched.
+    #[test]
+    fn text_without_a_placeholder_is_left_alone() {
+        assert_eq!(
+            resolve_prompt_between("plain/path.json", None).unwrap(),
+            "plain/path.json"
+        );
+    }
+
+    #[test]
+    fn slice_between_takes_the_first_occurrence() {
+        assert_eq!(
+            slice_between("Write `a/b.json`: now", "Write `", "`").as_deref(),
+            Some("a/b.json")
+        );
+        assert_eq!(slice_between("nothing here", "Write `", "`"), None);
     }
 
     #[test]
@@ -11455,6 +11670,105 @@ timeline: []
         };
         let role = player.identify_role(&request, &scenario);
         assert_eq!(role, Some("sub_agent".to_string()));
+    }
+
+    /// An agent titling its OWN session does not consume a scenario step.
+    ///
+    /// Claude Code issues this from inside a live session, so it arrives with
+    /// the session's whole tool catalogue attached and looks — to the guard
+    /// that normally separates housekeeping from conversation — exactly like a
+    /// real turn. It then eats the next scripted response, and the request that
+    /// actually needed it gets "scenario exhausted" instead. Since the wrapped
+    /// session text is the loop's own prompt, the eaten step is always the
+    /// right one, which is what makes the symptom so far from the cause.
+    #[test]
+    fn an_agent_titling_its_own_session_is_housekeeping_even_with_tools_attached() {
+        let title_request = serde_json::json!({
+            "system": [{
+                "type": "text",
+                "text": "You are a Claude agent. Generate a concise, sentence-case title (3-7 \
+                         words) for this coding session. Return JSON with a single \"title\" field."
+            }],
+            "tools": [{"name": "Read"}, {"name": "Write"}],
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "text",
+                    "text": "<session>\n# External Design Review\n\nYou are a beta reviewer.\n</session>"
+                }]
+            }]
+        });
+        assert!(
+            ScenarioSession::is_wrapped_session_title_request(&title_request),
+            "a titling turn carrying the session in <session> tags is housekeeping"
+        );
+
+        // The instruction alone is NOT enough: a scenario may legitimately ask
+        // a model for a title, and that request must still be answered from the
+        // scenario.
+        let scripted_title_prompt = serde_json::json!({
+            "system": [{
+                "type": "text",
+                "text": "Generate a concise title. Return JSON with a single \"title\" field."
+            }],
+            "messages": [{"role": "user", "content": "Name this release."}]
+        });
+        assert!(!ScenarioSession::is_wrapped_session_title_request(
+            &scripted_title_prompt
+        ));
+    }
+
+    /// Two roles whose prompts share a header are separated by a COMBINATION of
+    /// markers, and by what a role must not contain.
+    ///
+    /// This is the shape an orchestration loop actually produces: the same
+    /// reviewer template dispatched twice with only the lens differing, and a
+    /// refinement round addressed to two reviewers by name. A single marker
+    /// cannot tell those apart, and roles are scanned in unspecified order, so
+    /// without this the answer to a review prompt is a coin toss.
+    #[test]
+    fn a_role_can_require_several_markers_and_forbid_others() {
+        let player = make_player();
+        let scenario = parse_scenario(
+            r#"
+name: multi_marker_roles
+server:
+  mode: mock
+  roles:
+    review_alpha:
+      promptContains: ["External Design Review", "alpha"]
+    review_other:
+      promptContains: "External Design Review"
+      promptExcludes: "alpha"
+timeline: []
+"#,
+        );
+
+        let ask = |prompt: &str| {
+            let request = ProxyRequest {
+                client_format: crate::converters::ApiFormat::Anthropic,
+                mode: crate::proxy::ProxyMode::Scenario,
+                payload: serde_json::json!({
+                    "messages": [{"role": "user", "content": prompt}]
+                }),
+                headers: std::collections::HashMap::new(),
+                request_id: "multi-marker".to_string(),
+                streaming: false,
+            };
+            player.identify_role(&request, &scenario)
+        };
+
+        assert_eq!(
+            ask("# External Design Review\n\nYou are reviewing as alpha."),
+            Some("review_alpha".to_string())
+        );
+        assert_eq!(
+            ask("# External Design Review\n\nYou are reviewing as beta."),
+            Some("review_other".to_string())
+        );
+        // A prompt carrying only one of a role's required markers is NOT that
+        // role — the point of a combination is that all of it has to hold.
+        assert_eq!(ask("alpha, but no review header here"), None);
     }
 
     #[test]

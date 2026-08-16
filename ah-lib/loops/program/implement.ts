@@ -192,6 +192,7 @@ async function executeLoop(): Promise<void> {
       // authoring turn decides how the campaign is run, so it is that role and
       // not `planning`.
       role: 'supervisor',
+      agent: ctx.agent,
       prompt: authoringPrompt,
       metadata: { phase: 'program-authoring', milestones: ctx.selected.map(m => m.id).join(',') },
     });

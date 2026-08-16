@@ -20,6 +20,16 @@ export type SubSessionRole =
 export interface SpawnSessionRequest {
   role: SubSessionRole;
   prompt: string;
+  /**
+   * The agent CLI this session runs.
+   *
+   * Absent, the server falls back to the task's first session and then to its
+   * own default. That fallback is right for a loop that has no opinion, but a
+   * loop the operator ran with `--agent <name>` DOES have one — and without
+   * this field it could not express it, so every phase it spawned ran the
+   * default agent whatever the operator asked for.
+   */
+  agent?: string;
   parentSessionIds?: string[];
   continuesFrom?: string;
   compactionPrompt?: string;

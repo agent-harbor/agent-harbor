@@ -294,6 +294,7 @@ export async function runMilestone(
 
     await runSession(`implement ${milestone.id} (iteration ${iteration})`, {
       role: 'implementation',
+      agent: ctx.agent,
       prompt: renderWorkflowTemplate('milestone-execution/implementation.md', {
         MILESTONE_ID: String(milestone.id),
         MILESTONE_NAME: milestone.name ?? '',
@@ -305,6 +306,7 @@ export async function runMilestone(
 
     await runSession(`coordinate ${milestone.id}`, {
       role: 'coordinator',
+      agent: ctx.agent,
       prompt: renderWorkflowTemplate('milestone-execution/coordination.md', {
         MILESTONE_ID: String(milestone.id),
         MILESTONE_FILE: ctx.file,
@@ -334,6 +336,7 @@ export async function runMilestone(
           label: `review ${milestone.id} (${i + 1}/${ctx.reviewerCount})`,
           request: {
             role: 'reviewer' as const,
+            agent: ctx.agent,
             prompt: renderWorkflowTemplate('milestone-execution/review.md', {
               MILESTONE_ID: String(milestone.id),
               MILESTONE_FILE: ctx.file,
@@ -348,6 +351,7 @@ export async function runMilestone(
       const decisionPath = path.posix.join(posixIterationDir, 'supervisor.json');
       await runSession(`supervise ${milestone.id}`, {
         role: 'supervisor',
+        agent: ctx.agent,
         prompt: renderWorkflowTemplate('milestone-execution/supervision.md', {
           MILESTONE_ID: String(milestone.id),
           REVIEW_PATHS: reviewPaths.map(p => `- \`${p}\``).join('\n'),

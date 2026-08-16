@@ -212,7 +212,19 @@ async fn query_single(
 /// non-interactive one-shot the copilot adapter uses in
 /// `ah-agents/src/copilot.rs` (`--prompt <p>`, auto-approved tools, streaming
 /// off) so stdout is a clean, complete review rather than a TUI session.
-fn agent_cli_invocation(agent_name: &str, question: &str) -> Option<(&'static str, Vec<String>)> {
+///
+/// `endpoint` is threaded in because pinning is not purely environmental: from
+/// codex 0.125 the CLI stopped honouring `OPENAI_BASE_URL` and only routes
+/// through a provider declared on its own command line. An `ah ask` dispatch
+/// that set the variables and nothing else was observed going to
+/// `https://api.openai.com` with the caller's own key — the exact leak the
+/// proxy exists to prevent — so the provider is declared here, the same way
+/// `ah-agents/src/codex.rs` declares it for a spawned session.
+fn agent_cli_invocation(
+    agent_name: &str,
+    question: &str,
+    endpoint: Option<&AgentLlmEndpoint>,
+) -> Option<(&'static str, Vec<String>)> {
     let q = question.to_string();
     match agent_name {
         "claude" => Some(("claude", vec!["--print".to_string(), q])),
@@ -220,7 +232,14 @@ fn agent_cli_invocation(agent_name: &str, question: &str) -> Option<(&'static st
         // the old top-level `codex --quiet <prompt>` was removed (codex 0.128
         // rejects it with "unexpected argument '--quiet'"). `run_agent_command`
         // nulls stdin, so `exec` gets EOF on its optional stdin and proceeds.
-        "codex" => Some(("codex", vec!["exec".to_string(), q])),
+        "codex" => {
+            let mut args = vec!["exec".to_string()];
+            if let Some(endpoint) = endpoint {
+                args.extend(codex_provider_args(&endpoint.base_url));
+            }
+            args.push(q);
+            Some(("codex", args))
+        }
         "copilot" => Some((
             "copilot",
             vec![
@@ -235,6 +254,38 @@ fn agent_cli_invocation(agent_name: &str, question: &str) -> Option<(&'static st
         "amp" => Some(("amp", vec!["--prompt".to_string(), q])),
         _ => None,
     }
+}
+
+/// The `-c` overrides that route `codex` through `base_url`.
+///
+/// Transcribed from `ah-agents/src/codex.rs`
+/// (`configure_no_websocket_api_key_provider`), and deliberately identical to
+/// it: a custom provider id rather than an override of the built-in `openai`
+/// one, because Codex refuses to override a reserved built-in id — and because
+/// the built-in provider hardwires WebSocket transport, which a mock HTTP
+/// endpoint does not serve.
+///
+/// The provider id is the same in both places on purpose: an operator reading
+/// `codex --help`-style output, or a scenario's request log, sees one name
+/// whether the traffic came from an ask or from a session.
+fn codex_provider_args(base_url: &str) -> Vec<String> {
+    const PROVIDER_ID: &str = "agent_harbor_openai_http";
+    vec![
+        "-c".to_string(),
+        format!(
+            "model_providers.{PROVIDER_ID}={{ name = \"Agent Harbor OpenAI HTTP\", base_url = {}, \
+             env_key = \"OPENAI_API_KEY\", wire_api = \"responses\" }}",
+            toml_string_literal(base_url)
+        ),
+        "-c".to_string(),
+        format!("model_provider=\"{PROVIDER_ID}\""),
+    ]
+}
+
+/// Quote `value` as a TOML basic string.
+fn toml_string_literal(value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
 }
 
 /// Pin one agent CLI's LLM traffic at `endpoint`.
@@ -286,22 +337,23 @@ async fn query_agent_cli(question: &str, agent_name: &str, config: &QueryConfig)
         .map(|endpoint| agent_llm_env(agent_name, endpoint))
         .unwrap_or_default();
 
-    let result = match agent_cli_invocation(agent_name, question) {
-        Some((command, args)) => {
-            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            run_agent_command(command, &arg_refs, &env, config.timeout_secs).await
-        }
-        None => {
-            return ProviderResult {
-                provider: agent_name.to_string(),
-                content: String::new(),
-                model: None,
-                duration_ms: Some(start.elapsed().as_millis() as u64),
-                error: Some(format!("Unknown agent: {}", agent_name)),
-                conversation_id: None,
-            };
-        }
-    };
+    let result =
+        match agent_cli_invocation(agent_name, question, config.agent_llm_endpoint.as_ref()) {
+            Some((command, args)) => {
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                run_agent_command(command, &arg_refs, &env, config.timeout_secs).await
+            }
+            None => {
+                return ProviderResult {
+                    provider: agent_name.to_string(),
+                    content: String::new(),
+                    model: None,
+                    duration_ms: Some(start.elapsed().as_millis() as u64),
+                    error: Some(format!("Unknown agent: {}", agent_name)),
+                    conversation_id: None,
+                };
+            }
+        };
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
 
@@ -346,7 +398,36 @@ async fn run_agent_command(
             "Running agent CLI command"
         );
 
-        let output = Command::new(&command)
+        // Resolve the agent the way a SESSION launch resolves it, rather than
+        // handing the bare name to the OS.
+        //
+        // `Command::new("copilot")` asks the OS to find the program, and on
+        // Windows that lookup does not consult `PATHEXT`: an agent installed as
+        // a `.cmd` shim — how npm installs `copilot`, `gemini`, `amp` and
+        // `qwen` there — is reported as "program not found" even though every
+        // shell finds it. Naming the `.cmd` by its full path does not fix it
+        // either: Rust's CVE-2024-24576 mitigation routes a batch program
+        // through `cmd.exe` and rejects any argument containing CR or LF, and
+        // an agent prompt is many lines, so the spawn fails with "batch file
+        // arguments are invalid".
+        //
+        // `binary_resolver::node_launch_for_command` is the shared answer that
+        // `ah agent start` and `ah agent record` already use: it reads the shim
+        // and returns the interpreter plus the script it names, which spawns
+        // directly and takes any argument. This dispatch reaches the same
+        // agents, so it resolves them the same way — an agent a session can
+        // launch must be launchable when it answers a question.
+        let (program, args) =
+            match ah_agents::binary_resolver::node_launch_for_command(&command, None) {
+                Some(launch) => {
+                    let (program, mut prefix) = launch.program_and_prefix_args();
+                    prefix.extend(args.iter().cloned());
+                    (program, prefix)
+                }
+                None => (command.clone(), args),
+            };
+
+        let output = Command::new(&program)
             .args(&args)
             .envs(env.iter().map(|(name, value)| (name.as_str(), value.as_str())))
             .stdin(std::process::Stdio::null())
@@ -399,7 +480,7 @@ mod tests {
     #[test]
     fn test_copilot_uses_standalone_cli_not_removed_gh_extension() {
         let (command, args) =
-            agent_cli_invocation("copilot", "review this bundle").expect("copilot must map");
+            agent_cli_invocation("copilot", "review this bundle", None).expect("copilot must map");
         assert_eq!(
             command, "copilot",
             "must use the standalone copilot CLI, never `gh`"
@@ -495,16 +576,22 @@ mod tests {
 
     #[test]
     fn test_agent_cli_invocation_known_and_unknown() {
-        assert_eq!(agent_cli_invocation("claude", "q").unwrap().0, "claude");
-        assert_eq!(agent_cli_invocation("gemini", "q").unwrap().0, "gemini");
-        assert_eq!(agent_cli_invocation("amp", "q").unwrap().0, "amp");
+        assert_eq!(
+            agent_cli_invocation("claude", "q", None).unwrap().0,
+            "claude"
+        );
+        assert_eq!(
+            agent_cli_invocation("gemini", "q", None).unwrap().0,
+            "gemini"
+        );
+        assert_eq!(agent_cli_invocation("amp", "q", None).unwrap().0, "amp");
         // claude's one-shot is `--print <prompt>` (verified working in dogfooding).
-        let (claude_cmd, claude_args) = agent_cli_invocation("claude", "q").unwrap();
+        let (claude_cmd, claude_args) = agent_cli_invocation("claude", "q", None).unwrap();
         assert_eq!(claude_cmd, "claude");
         assert_eq!(claude_args, vec!["--print".to_string(), "q".to_string()]);
         // codex's one-shot is `codex exec <prompt>`; the removed `--quiet` must
         // never return (codex 0.128 rejects it as "unexpected argument").
-        let (codex_cmd, codex_args) = agent_cli_invocation("codex", "q").unwrap();
+        let (codex_cmd, codex_args) = agent_cli_invocation("codex", "q", None).unwrap();
         assert_eq!(codex_cmd, "codex");
         assert_eq!(codex_args, vec!["exec".to_string(), "q".to_string()]);
         assert!(
@@ -512,6 +599,62 @@ mod tests {
             "removed codex flag"
         );
         // Unknown agents map to None (surfaced as an "Unknown agent" error).
-        assert!(agent_cli_invocation("bogus-agent", "q").is_none());
+        assert!(agent_cli_invocation("bogus-agent", "q", None).is_none());
+    }
+
+    /// A proxied `codex` dispatch declares the provider on its COMMAND LINE.
+    ///
+    /// Environment variables are not enough and have not been since codex
+    /// 0.125: `OPENAI_BASE_URL`, `OPENAI_API_BASE` and `CODEX_API_BASE` are all
+    /// ignored, and the CLI goes to `https://api.openai.com` with whatever key
+    /// it finds. That is the failure mode this whole path exists to prevent —
+    /// a deployment believing its traffic is proxied while it is not, and a
+    /// test believing its provider is mocked while it is billing someone — so
+    /// the override is asserted here rather than trusted.
+    #[test]
+    fn a_proxied_codex_dispatch_declares_the_provider_on_the_command_line() {
+        let endpoint = AgentLlmEndpoint {
+            base_url: "http://127.0.0.1:8080/v1".to_string(),
+            api_key: Some("proxy-placeholder".to_string()),
+        };
+        let (command, args) =
+            agent_cli_invocation("codex", "q", Some(&endpoint)).expect("codex must map");
+        assert_eq!(command, "codex");
+        assert_eq!(args.first().map(String::as_str), Some("exec"));
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("q"),
+            "the prompt must stay last: {args:?}"
+        );
+
+        let joined = args.join(" ");
+        assert!(
+            joined.contains("base_url = \"http://127.0.0.1:8080/v1\""),
+            "the proxy must be declared as the provider's base URL: {args:?}"
+        );
+        assert!(
+            joined.contains("model_provider=\"agent_harbor_openai_http\""),
+            "the declared provider must also be SELECTED, or codex keeps the built-in one: \
+             {args:?}"
+        );
+        assert!(
+            joined.contains("wire_api = \"responses\""),
+            "a custom provider must name its wire API: {args:?}"
+        );
+
+        // Unproxied, the argv is untouched: a developer running `ah ask` on
+        // their own machine keeps codex's own provider configuration.
+        let (_, plain) = agent_cli_invocation("codex", "q", None).unwrap();
+        assert_eq!(plain, vec!["exec".to_string(), "q".to_string()]);
+    }
+
+    /// A base URL with TOML-significant characters is quoted, not interpolated.
+    #[test]
+    fn a_codex_provider_base_url_is_quoted_as_a_toml_string() {
+        assert_eq!(toml_string_literal("http://h/v1"), "\"http://h/v1\"");
+        assert_eq!(
+            toml_string_literal(r#"http://h/"x"\y"#),
+            r#""http://h/\"x\"\\y""#
+        );
     }
 }

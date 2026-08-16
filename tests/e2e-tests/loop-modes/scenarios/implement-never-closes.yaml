@@ -10,47 +10,86 @@
 #
 # This exists as its own scenario rather than as a later turn of the shared one
 # because "the supervisor eventually says COMPLETE" and "the supervisor never
-# does" are different campaigns, and a turn counter that had to produce both
+# does" are different campaigns, and a shared cursor that had to produce both
 # would make each one depend on how many times the other had run.
+#
+# The supervisor role's LAST turn is what a role repeats once the loop asks
+# again, so a two-iteration budget meets `CONTINUE` twice.
 
-meta:
-  name: implement-never-closes
-  description: a supervisor that never recommends closure, so the run must fail
-  modes: [implement-rigid]
+name: implement-never-closes
+description: a supervisor that never recommends closure, so the run must fail
 
-rules:
-  - id: implementation
-    prompt_contains: ['Implement milestone M0']
-    responses:
-      - |
-        I looked at M0 and could not make its verification criterion true. Reporting rather
-        than claiming it: the criterion is still outstanding.
+server:
+  mode: mock
+  roles:
+    implementation:
+      promptContains: 'Implement milestone M0'
+    coordination:
+      promptContains: 'Coordinate milestone M0'
+    review:
+      promptContains: 'Review the implementation of milestone M0'
+    supervision:
+      promptContains: 'You are the supervisor for milestone M0'
 
-  - id: coordination
-    prompt_contains: ['Coordinate milestone M0']
-    responses:
-      - |
-        The deliverable is not done and the verification criterion did not run. Nothing here
-        is ready to close.
+timeline:
+  - role: implementation
+    userInputs:
+      - relativeTime: 0
+        input: 'Implement milestone M0'
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: |
+              I looked at M0 and could not make its verification criterion true. Reporting rather
+              than claiming it: the criterion is still outstanding.
 
-  - id: review
-    prompt_contains: ['Review the implementation of milestone M0']
-    write_files: true
-    capture:
-      OUTPUT: { after: 'Write `', before: '`' }
-    responses:
-      - |
-        <<<FILE {{OUTPUT}}>>>
-        { "blocking": ["The milestone's verification criterion has not been run."], "notes": [] }
-        <<<END FILE>>>
+  - role: coordination
+    userInputs:
+      - relativeTime: 0
+        input: 'Coordinate milestone M0'
+  - role: coordination
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: |
+              The deliverable is not done and the verification criterion did not run. Nothing here
+              is ready to close.
 
-  - id: supervision
-    prompt_contains: ['You are the supervisor for milestone M0']
-    write_files: true
-    capture:
-      OUTPUT: { after: 'Write `', before: '`' }
-    responses:
-      - |
-        <<<FILE {{OUTPUT}}>>>
-        { "action": "CONTINUE", "rationale": "There is blocking work left; the implementer goes again." }
-        <<<END FILE>>>
+  - role: review
+    userInputs:
+      - relativeTime: 0
+        input: 'Review the implementation of milestone M0'
+  - role: review
+    agentEdits:
+      files:
+        - path: '${prompt_between:Write `|`}'
+          content: '{ "blocking": ["The milestone''s verification criterion has not been run."], "notes": [] }'
+          mode: create
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+  - role: review
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Review written; the criterion is still blocking.'
+
+  - role: supervision
+    userInputs:
+      - relativeTime: 0
+        input: 'You are the supervisor for milestone M0'
+  - role: supervision
+    agentEdits:
+      files:
+        - path: '${prompt_between:Write `|`}'
+          content: '{ "action": "CONTINUE", "rationale": "There is blocking work left; the implementer goes again." }'
+          mode: create
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+  - role: supervision
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Recorded CONTINUE; the milestone is not ready.'

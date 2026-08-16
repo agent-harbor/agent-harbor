@@ -11,23 +11,15 @@ publish = false
 [lib]
 path = "src/lib.rs"
 
-# The scripted agent stands in for a third-party agent CLI. It is a real
-# executable rather than a shell script so the same shim works on Windows,
-# where an extensionless bash script is invisible to `PATHEXT`.
-[[bin]]
-name = "scripted-agent"
-path = "src/bin/scripted_agent.rs"
-
 [dependencies]
 anyhow = { workspace = true }
 # Skips are RECORDED rather than printed: `just test-results` reports them, so a
 # suite that quietly skips everything cannot masquerade as a passing run.
 ci-skip-tracker = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
-# The harness reads the private daemon's PID file so it can stop the daemon it
-# started; a leaked daemon per test would outlive the whole suite.
+# Two readers, one format: the private daemon's PID file (so the daemon this
+# test started is the one it stops) and the mock provider's request log, which
+# is what the assertions read back to see what each agent sent upstream.
 serde_json = { workspace = true }
-serde_yaml = { workspace = true }
 tempfile = { workspace = true }
 # The harness asks the private daemon what the run left behind — above all
 # whether the task an `ah exec` workflow opened reached a terminal status, which
