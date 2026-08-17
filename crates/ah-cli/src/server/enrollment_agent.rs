@@ -32,10 +32,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::Args;
 use tokio::sync::{Notify, RwLock};
-use tracing::info;
-// `warn!` is only used from `#[cfg(unix)]` code paths in this file.
-#[cfg(unix)]
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::enroll::control_protocol::{self, EnrollmentStatus, EnrollmentStatusState};
 use crate::enroll::daemon_config::{self, IdleShutdown};
@@ -86,10 +83,95 @@ pub struct EnrollmentAgentArgs {
     /// stage a config file just to drive a tight window.
     #[arg(long = "idle-shutdown", hide = true)]
     pub idle_shutdown: Option<String>,
+
+    /// M12: publish a PID file at this path while the daemon is up and
+    /// remove it on a clean exit. The OS-service definitions written by
+    /// `ah enroll daemon enable` always pass it (systemd reads it as
+    /// `PIDFile=`, and it is how an operator — and the M12 E2E — tell a
+    /// drained daemon from a killed one). Left unset the daemon
+    /// publishes nothing, which keeps the M9/M10/M14 integration tests
+    /// free to run several daemons against one state root.
+    #[arg(long = "pid-file")]
+    pub pid_file: Option<PathBuf>,
+
+    /// M12 internal: this process was launched by the Windows Service
+    /// Control Manager, so hand the thread to
+    /// `StartServiceCtrlDispatcherW`, register a control handler, and
+    /// report START_PENDING / RUNNING / STOP_PENDING / STOPPED instead
+    /// of running as an ordinary console process. The value is the SCM
+    /// service name this process was registered under. Set
+    /// automatically in the `ImagePath` written by
+    /// `ah enroll daemon enable`; passing it by hand fails with
+    /// `ERROR_FAILED_SERVICE_CONTROLLER_CONNECT`.
+    #[arg(long = "windows-service", hide = true, value_name = "SERVICE_NAME")]
+    pub windows_service: Option<String>,
+}
+
+/// M12: RAII guard for the daemon's PID file. Removing it in `Drop`
+/// means every exit path — clean drain, `?` on a bind failure, or a
+/// panic unwinding out of `run_with_control` — leaves no stale file
+/// behind claiming the daemon is up.
+struct PidFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for PidFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 impl EnrollmentAgentArgs {
     pub async fn run(self) -> Result<()> {
+        // M12: under the SCM the process must not behave like a console
+        // program. `run_service_dispatcher` blocks for the whole life of
+        // the service and builds its own runtime, so it has to run on a
+        // thread with no tokio runtime attached — hence the plain
+        // `std::thread` plus a `spawn_blocking` join rather than a
+        // direct call or a `block_in_place`.
+        #[cfg(windows)]
+        if let Some(service_name) = self.windows_service.clone() {
+            let handle = std::thread::Builder::new()
+                .name("scm-dispatcher".to_string())
+                .spawn(move || {
+                    crate::service::windows_scm::run_service_dispatcher(self, &service_name)
+                })
+                .context("spawn the SCM service-control-dispatcher thread")?;
+            return tokio::task::spawn_blocking(move || handle.join())
+                .await
+                .context("await the SCM service-control-dispatcher thread")?
+                .map_err(|_| anyhow::anyhow!("the SCM dispatcher thread panicked"))?;
+        }
+        #[cfg(not(windows))]
+        if self.windows_service.is_some() {
+            anyhow::bail!(
+                "--windows-service is only meaningful under the Windows Service \
+                 Control Manager"
+            );
+        }
+
+        self.run_with_control(None, None).await
+    }
+
+    /// The daemon body, with two optional hooks the Windows SCM
+    /// dispatcher needs and nothing else uses:
+    ///
+    /// * `external_stop` — an SCM stop request arrives through the
+    ///   service control handler, *not* as a console control event, so
+    ///   the `ctrl_c` arm below never sees it. Notifying this handle
+    ///   enters the very same drain: emit Goodbye, tear the pool down,
+    ///   unlink the sockets, remove the PID file. The caller must use
+    ///   `Notify::notify_one` so a stop racing the `select!` is held as
+    ///   a permit rather than dropped.
+    /// * `on_ready` — invoked once the control and router sockets are
+    ///   bound and the enrollment pool has started. The SCM back-end
+    ///   reports `SERVICE_RUNNING` here, so the service is not
+    ///   advertised as up before it can actually answer.
+    pub async fn run_with_control(
+        self,
+        external_stop: Option<Arc<Notify>>,
+        on_ready: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<()> {
         let paths =
             EnrollmentPaths::resolve(self.state_dir.as_deref(), self.control_socket.as_deref())
                 .context("resolve enrollment-daemon paths")?;
@@ -136,6 +218,36 @@ impl EnrollmentAgentArgs {
 
         std::fs::create_dir_all(&paths.state_dir)
             .with_context(|| format!("create state dir {}", paths.state_dir.display()))?;
+
+        // M12: publish the PID file before any long-running setup, so a
+        // service that dies during startup still leaves the operator a
+        // pid to look at — and remove it on every exit path via the
+        // guard's `Drop`.
+        let _pid_guard = match self.pid_file.as_ref() {
+            Some(path) => {
+                let contents = crate::daemon::DaemonPidFile {
+                    pid: std::process::id(),
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    started_at: chrono::Utc::now().to_rfc3339(),
+                    control_sock: paths.control_socket.clone(),
+                    rest: None,
+                    fleet: None,
+                    acp_sock: None,
+                    task_manager_sock: None,
+                };
+                crate::daemon::write_pid_file_atomic(path, &contents).with_context(|| {
+                    format!("write enrollment-daemon PID file {}", path.display())
+                })?;
+                info!(
+                    component = "ah-enrollment-daemon",
+                    pid_file = %path.display(),
+                    pid = std::process::id(),
+                    "published PID file"
+                );
+                Some(PidFileGuard { path: path.clone() })
+            }
+            None => None,
+        };
 
         let registry = EnrollmentRegistry::load_or_default(&paths.registry_path())
             .context("load enrollments.toml")?;
@@ -299,7 +411,36 @@ impl EnrollmentAgentArgs {
             let _ = tokio::signal::ctrl_c().await;
         };
 
+        // M12: the sockets are bound, the pool is started and the idle
+        // ticker is armed — this, and not the moment the process was
+        // spawned, is when the executor can actually answer. The SCM
+        // back-end reports SERVICE_RUNNING from here.
+        if let Some(ready) = on_ready {
+            ready();
+        }
+
+        // M12: an SCM stop request comes through the service control
+        // handler, so it is a third shutdown source alongside the
+        // control-socket `shutdown` verb and the console control
+        // events. When no external handle was supplied this future is
+        // `pending()`, which `select!` simply never picks.
+        let external_stop_fut = async {
+            match external_stop {
+                Some(n) => n.notified().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+
         tokio::select! {
+            _ = external_stop_fut => {
+                info!(
+                    component = "ah-enrollment-daemon",
+                    reason = "shutting down",
+                    signal = "service-control-stop",
+                    "service manager requested stop; emitting Goodbye and draining sessions"
+                );
+                shutdown.notify_waiters();
+            }
             _ = shutdown.notified() => {
                 if idle_triggered.load(std::sync::atomic::Ordering::SeqCst) {
                     // LR1: structured log line operators / the test
@@ -360,16 +501,50 @@ impl EnrollmentAgentArgs {
         let _ = std::fs::remove_file(&paths.control_socket);
         let _ = std::fs::remove_file(&router_socket_path);
 
-        let _ = server_handle.await;
-        let _ = router_handle.await;
-        // The ticker exits as soon as `shutdown` is notified, so this
-        // await completes promptly. If it doesn't (e.g. the ticker
-        // panicked) `tokio::spawn`'s JoinHandle still returns an
-        // `Err`, which we drop — the daemon is already exiting.
-        let _ = ticker_handle.await;
+        // M12: join the three background loops with a bound, then abort
+        // whatever is left.
+        //
+        // `Notify::notify_waiters` only wakes tasks parked at
+        // `notified()` at the instant it is called. An accept loop that
+        // happened to be inside its `accept()` branch when the drain
+        // started therefore never sees the notification, comes back
+        // around to a `select!` with no permit pending, and waits
+        // forever — a hang observed in practice when a router
+        // connection landed in exactly that window, which under the SCM
+        // means the service never reports STOPPED and the stop times
+        // out. The loops hold no state that needs unwinding (their
+        // sockets are already unlinked above and the pool is already
+        // torn down), so aborting a straggler is the correct terminal
+        // step rather than a papering-over.
+        drain_task("control-socket", server_handle).await;
+        drain_task("router-socket", router_handle).await;
+        drain_task("idle-ticker", ticker_handle).await;
 
         info!(component = "ah-enrollment-daemon", "exiting cleanly");
         Ok(())
+    }
+}
+
+/// How long a shutdown-notified background loop gets to notice before
+/// [`drain_task`] aborts it. Generous enough that a loop mid-`accept`
+/// finishes its current connection, short enough that an SCM stop stays
+/// well inside the 20-second `dwWaitHint` the service reports.
+const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Await `handle` for at most [`DRAIN_GRACE`], then abort it.
+async fn drain_task<T>(name: &str, mut handle: tokio::task::JoinHandle<T>) {
+    match tokio::time::timeout(DRAIN_GRACE, &mut handle).await {
+        Ok(_) => {}
+        Err(_) => {
+            warn!(
+                component = "ah-enrollment-daemon",
+                task = name,
+                grace_secs = DRAIN_GRACE.as_secs_f64(),
+                "background loop did not observe the shutdown notification in time; aborting"
+            );
+            handle.abort();
+            let _ = handle.await;
+        }
     }
 }
 

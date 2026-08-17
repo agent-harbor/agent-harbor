@@ -482,24 +482,87 @@ async fn run_reload(paths: &paths::EnrollmentPaths) -> Result<()> {
     }
 }
 
+/// M12: drive the platform service supervisor — SCM on Windows,
+/// systemd on Linux, launchd on macOS — through the shared back-end in
+/// [`crate::service`].
+///
+/// The supervisor calls are blocking (`systemctl`/`launchctl`
+/// subprocesses, `advapi32` SCM calls that wait for a state
+/// transition), so they run on a blocking thread rather than stalling a
+/// tokio worker for up to the 30-second transition timeout.
 async fn run_daemon(paths: &paths::EnrollmentPaths, args: DaemonArgs) -> Result<()> {
-    // M9 stub: the actual systemd/launchd glue lands alongside the
-    // distro packaging work. For now print a TODO and exit 0 so the
-    // CLI surface is usable in tests / dry-run docs.
-    match args.command {
-        DaemonCommands::Enable => {
-            println_line("TODO(M9): wire `ah enroll daemon enable` to systemd/launchd/SCM")
+    // `Set` is pure file I/O against the enrollment state dir; it never
+    // touches the service supervisor.
+    if let DaemonCommands::Set(set_args) = args.command {
+        return run_daemon_set(paths, set_args).await;
+    }
+
+    let spec = crate::service::enrollment_daemon_spec(paths)
+        .context("resolve the enrollment-daemon service definition")?;
+    let command = args.command.clone();
+    let spec_for_task = spec.clone();
+    let lines = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+        let spec = spec_for_task;
+        match command {
+            DaemonCommands::Enable => {
+                crate::service::enable(&spec)
+                    .with_context(|| format!("enable the '{}' service", spec.name))?;
+                let state = crate::service::status(&spec)?;
+                Ok(vec![format!(
+                    "enrollment-daemon service '{}' enabled and {} ({})",
+                    spec.name,
+                    state,
+                    spec.command_line()
+                )])
+            }
+            DaemonCommands::Disable => {
+                crate::service::disable(&spec)
+                    .with_context(|| format!("disable the '{}' service", spec.name))?;
+                Ok(vec![format!(
+                    "enrollment-daemon service '{}' stopped and removed",
+                    spec.name
+                )])
+            }
+            DaemonCommands::Status => {
+                let state = crate::service::status(&spec)
+                    .with_context(|| format!("query the '{}' service", spec.name))?;
+                let mut out = vec![format!("{:<24}  {}", spec.name, state)];
+                match crate::daemon::read_pid_file_opt(&spec.pid_file) {
+                    Ok(Some(pid)) => out.push(format!(
+                        "pid-file                  {} (pid {})",
+                        spec.pid_file.display(),
+                        pid.pid
+                    )),
+                    Ok(None) => out.push(format!(
+                        "pid-file                  {} (absent)",
+                        spec.pid_file.display()
+                    )),
+                    Err(err) => out.push(format!(
+                        "pid-file                  {} (unreadable: {err})",
+                        spec.pid_file.display()
+                    )),
+                }
+                Ok(out)
+            }
+            DaemonCommands::Restart => {
+                crate::service::restart(&spec)
+                    .with_context(|| format!("restart the '{}' service", spec.name))?;
+                let state = crate::service::status(&spec)?;
+                Ok(vec![format!(
+                    "enrollment-daemon service '{}' restarted and {}",
+                    spec.name, state
+                )])
+            }
+            // Handled above; kept exhaustive so a new subcommand is a
+            // compile error rather than a silent no-op.
+            DaemonCommands::Set(_) => unreachable!("`set` is dispatched before the blocking task"),
         }
-        DaemonCommands::Disable => {
-            println_line("TODO(M9): wire `ah enroll daemon disable` to systemd/launchd/SCM")
-        }
-        DaemonCommands::Status => {
-            println_line("TODO(M9): query OS service manager for daemon status")
-        }
-        DaemonCommands::Restart => {
-            println_line("TODO(M9): wire `ah enroll daemon restart` to systemd/launchd/SCM")
-        }
-        DaemonCommands::Set(set_args) => run_daemon_set(paths, set_args).await?,
+    })
+    .await
+    .context("run the service-supervisor call on a blocking thread")??;
+
+    for line in lines {
+        println_line(&line);
     }
     Ok(())
 }

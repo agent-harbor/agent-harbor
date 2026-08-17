@@ -90,6 +90,14 @@ windows-sys = { version = "0.60", features = [
   "Win32_Security",
   "Win32_Storage_FileSystem",
   "Win32_System_IO",
+  # M12: the Service Control Manager surface — OpenSCManagerW /
+  # CreateServiceW / StartServiceW / ControlService / DeleteService on
+  # the control side, StartServiceCtrlDispatcherW /
+  # RegisterServiceCtrlHandlerExW / SetServiceStatus on the service
+  # side. See `src/service/windows_scm.rs` for why this is a feature
+  # flag on the crate we already depend on rather than the
+  # `windows-service` wrapper crate.
+  "Win32_System_Services",
 ] }
 
 # Windows-only test helper used by

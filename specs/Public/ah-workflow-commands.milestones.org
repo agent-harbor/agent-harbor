@@ -1145,7 +1145,7 @@ and a milestone closed through =ah milestone complete=.
 
 ** M12: install Agent Harbor as a Windows service
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on:
 :END:
 
@@ -1165,22 +1165,140 @@ real — that is the on-demand executor-activation path, and without it
 the dispatcher surfaces =503 executor_unreachable=.
 
 *** Deliverables
-- [ ] =ah enroll daemon enable= registers and starts the service (SCM on Windows, systemd on Linux, launchd on macOS)
-- [ ] =ah enroll daemon disable=, =status= and =restart= likewise
-- [ ] The daemon runs under the SCM service control dispatcher, reporting start, stop and pending status
-- [ ] An SCM stop request drains the daemon the way a console control event does
-- [ ] =WindowsScmActivator::activate= starts the executor service instead of returning "not yet implemented"
-- [ ] Service install is idempotent, and removal leaves no registry residue
+- [X] =ah enroll daemon enable= registers and starts the service (SCM on Windows, systemd on Linux, launchd on macOS)
+- [X] =ah enroll daemon disable=, =status= and =restart= likewise
+- [X] The daemon runs under the SCM service control dispatcher, reporting start, stop and pending status
+- [X] An SCM stop request drains the daemon the way a console control event does
+- [X] =WindowsScmActivator::activate= starts the executor service instead of returning "not yet implemented"
+- [X] Service install is idempotent, and removal leaves no registry residue
 
 *** Verification
-- [ ] E2E: install the service, confirm it reaches RUNNING, stop it, confirm it reaches STOPPED and cleaned up its PID file
-- [ ] E2E: with the service running, an executor dispatch that would have returned =503 executor_unreachable= succeeds
-- [ ] The suite skips cleanly, and loudly, where it needs privileges CI does not grant
+- [X] E2E: install the service, confirm it reaches RUNNING, stop it, confirm it reaches STOPPED and cleaned up its PID file
+- [X] E2E: with the service running, an executor dispatch that would have returned =503 executor_unreachable= succeeds
+- [X] The suite skips cleanly, and loudly, where it needs privileges CI does not grant
+
+*** Implementation Notes
+
+**** The service is the enrollment daemon
+The thing =ah enroll daemon enable= installs is
+=ah server enrollment-agent=: the long-lived per-host process that holds
+the QUIC enrollment channel open and answers pull-RPCs. It is what the
+dispatcher means by "the executor", and it is what
+=WindowsScmActivator= wakes. =crates/ah-cli/src/service/= is the shared
+back-end: one =ServiceSpec= (platform-native identity plus the exact
+argv the supervisor must run) and one =ServiceState= vocabulary
+(=not-installed=, =stopped=, =start-pending=, =running=,
+=stop-pending=), so =ah enroll daemon status= prints the same words on
+all three platforms.
+
+**** =windows-sys=, not the =windows-service= crate
+=windows-sys= is already a =[target.'cfg(windows)'.dependencies]= entry
+of =ah-cli= and of =ah-daemon=, so the whole SCM surface cost one added
+feature flag (=Win32_System_Services=) and ZERO new entries in
+=Cargo.lock=. The =windows-service= crate would have added a
+third-party wrapper plus its own =windows-sys= pin for what is a dozen
+=advapi32= calls, and its main value — a safe =ServiceStatus= builder
+and a =define_windows_service!= macro — is ~150 lines we needed anyway
+to bridge into tokio and into the daemon's existing =Notify=-based
+drain.
+
+**** An SCM stop is not a console control event
+=ShutdownSignals= in =daemon::runtime= catches =CTRL_C=, =CTRL_BREAK=,
+=CTRL_CLOSE=, =CTRL_LOGOFF= and =CTRL_SHUTDOWN=. An SCM stop arrives
+through =RegisterServiceCtrlHandlerExW='s handler instead, on an
+SCM-owned thread, so none of those fire. Rather than duplicate the
+drain, =EnrollmentAgentArgs::run_with_control= grew a third shutdown
+arm alongside the control-socket =shutdown= verb and the console
+events; the handler pokes it and the daemon walks the SAME path — emit
+Goodbye, tear down the pool, unlink the control and router sockets,
+remove the PID file. The handle is poked with =Notify::notify_one=, not
+=notify_waiters=, so a stop that races the =select!= is held as a
+permit instead of being dropped.
+
+=SERVICE_RUNNING= is reported from an =on_ready= hook that fires only
+after the sockets are bound and the pool has started — not at process
+spawn — so the SCM never advertises an executor that cannot answer yet.
+
+**** Two real Windows bugs the E2E surfaced
+Both were pre-existing and both made a service-hosted daemon
+unusable:
+
+1. =enrollment_ipc::router_socket_path= joined a CONSTANT
+   =enrollment-router.sock= onto the control socket's parent. On Unix
+   that parent is a per-instance runtime directory; on Windows it is
+   =\\.\pipe=, a flat machine-global namespace, so every daemon on the
+   host derived the same router pipe and the second one failed to bind
+   with =first_pipe_instance(true)= and exited 1. The Windows branch now
+   derives the router pipe from the control pipe's own name. Unix
+   behaviour is byte-identical.
+
+2. The shutdown broadcast to the background loops uses
+   =Notify::notify_waiters=, which only wakes tasks parked at
+   =notified()= at that instant. An accept loop that happened to be
+   inside its =accept()= branch never saw it, came back to a =select!=
+   with no permit pending, and waited forever — observed hanging a real
+   service in =STOP_PENDING= until the SCM timed out. The broadcast is
+   still edge-triggered; what changed is that =drain_task= now joins
+   each background loop with a 3-second bound and aborts a straggler,
+   so the worst case is a bounded 3-second stop rather than an
+   unbounded hang. Aborting is safe *here specifically* because each
+   loop only accepts — every connection it accepted is handled in a
+   detached =tokio::spawn=, so no in-flight request is truncated by the
+   abort — and because the loops' sockets are already unlinked and the
+   pool is already torn down by the time =drain_task= runs. The
+   principled fix is a level-triggered cancellation token for the
+   =shutdown= handle; that is a wider refactor across M9/M10/LR1 code
+   and is deliberately not in M12's scope.
+
+**** LR1 idle-shutdown is respected, not fought
+None of the three generated service definitions pins
+=--idle-shutdown=, so =ah enroll daemon set --idle-shutdown= keeps
+working on a service-hosted daemon. The systemd unit uses
+=Restart=on-failure= (not =always=) and the launchd plist omits
+=KeepAlive= entirely: a daemon that exits 0 because every enrollment
+went quiet past the window must STAY down so the on-demand activator
+can bring it back, which is the whole point of LR1.
+
+*** Outstanding Tasks
+- The systemd and launchd back-ends (=crates/ah-cli/src/service/systemd.rs=,
+  =launchd.rs=) were written against systemd and launchd conventions and are
+  covered by unit tests that pin the rendered unit / plist and the
+  =LoadState= / =ActiveState= / =launchctl print= state mappings, but they
+  have NOT been exercised against a live systemd or launchd — the
+  implementing host was Windows. The Windows path was run for real,
+  elevated, end to end.
+
+  Treat that gap as load-bearing, not cosmetic: verification review of this
+  milestone found a real defect in exactly that untested path. =systemd::status=
+  read =not-installed= off =ActiveState=, but systemd answers
+  =ActiveState=inactive= for a unit it has never heard of, byte for byte the
+  same as for an installed-but-stopped one — so the =not-installed= branch was
+  unreachable on any modern systemd and =ah enroll daemon status= would have
+  printed =stopped= for a unit that was never installed. It now consults
+  =LoadState= (=not-found= / =masked=), pinned by =map_show_output= unit tests.
+  A single run against a live systemd would have caught it; pinning the
+  rendered unit file did not. The same class of defect may remain in the
+  launchd back-end.
+- =ServiceSpec= registers the Windows service as =LocalSystem=. M13 is what
+  makes an agent session spawned by that service run as the requesting user
+  rather than SYSTEM; until it lands, a service-hosted daemon on Windows
+  should not be pointed at a production enrollment.
+- The generated systemd unit is the "I just enrolled this laptop" form, not
+  the hardened image-baked unit in
+  =packaging/sc27-base-images/ubuntu/ah-server-enrollment-agent.service=. It
+  deliberately does not assume the =ah-enroll= account, the §2.3.1 groups or
+  the =/var/lib/ah= layout exist. Packaged deployments should keep using the
+  packaged unit.
 
 *** Key Source Files
-- =crates/ah-cli/src/enroll/mod.rs=
-- =crates/ah-cli/src/server/service_activator.rs=
-- =crates/ah-cli/src/daemon/runtime.rs=
+- =crates/ah-cli/src/service/mod.rs= — =ServiceSpec=, =ServiceState=, =enrollment_daemon_spec=, argv quoting
+- =crates/ah-cli/src/service/windows_scm.rs= — the SCM control half and the service control dispatcher
+- =crates/ah-cli/src/service/systemd.rs=, =crates/ah-cli/src/service/launchd.rs= — the unix back-ends
+- =crates/ah-cli/src/enroll/mod.rs= — =run_daemon=, formerly four =TODO(M9)= prints
+- =crates/ah-cli/src/server/enrollment_agent.rs= — =run_with_control=, =--pid-file=, =--windows-service=, =drain_task=
+- =crates/ah-cli/src/server/enrollment_ipc.rs= — per-instance router pipe on Windows
+- =crates/ah-cli/src/server/service_activator.rs= — =WindowsScmActivator=
+- =crates/ah-cli/tests/service_lifecycle_m12.rs= — the E2E
 - =specs/Public/Executor-Enrollment.md=
 
 ** M13: spawn agent sessions as the requesting user, not the service account
