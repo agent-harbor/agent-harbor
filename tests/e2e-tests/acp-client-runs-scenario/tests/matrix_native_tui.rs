@@ -38,7 +38,7 @@ use ah_core::observed_events::AgentType as CoreAgentType;
 use anyhow::{Context, Result};
 use ci_skip_tracker::{skip, skip_if_binary_unavailable, skip_if_env_set, skip_if_path_missing};
 use futures::{StreamExt, stream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tracing::{info, warn};
@@ -1973,17 +1973,18 @@ async fn drive_native_tui_question_roundtrip(
 }
 
 /// Same as [`drive_native_tui_question_roundtrip`], but optionally pins the agent
-/// to a specific installed binary version (Agent-Test-Matrix-Completion M8
-/// native-TUI latest-version matrix). When `binary_override` is `Some`, the
-/// harness prepends that binary's directory to `PATH` for the recorder-launched
-/// agent so it runs the exact resolved version.
+/// to a specific installed version (Agent-Test-Matrix-Completion M8 native-TUI
+/// latest-version matrix). When `launch_override` is `Some`, the harness spells
+/// that fully-resolved launch (an absolute binary, or `node <js-entry>` for an
+/// npm install) into the recorder's agent command string, so the exact resolved
+/// build runs with no PATH lookup in between.
 async fn drive_native_tui_question_roundtrip_pinned(
     agent: AgentType,
     scenario_path: PathBuf,
     question_agent: ah_scenario_format::agent_question::QuestionAgent,
     auto_answer: bool,
     human_answer: Option<String>,
-    binary_override: Option<PathBuf>,
+    launch_override: Option<acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch>,
 ) -> Result<(Option<String>, bool)> {
     let temp_dir = TempDir::new()?;
     let ahr_path = temp_dir.path().join("native_tui_question.ahr");
@@ -1998,8 +1999,8 @@ async fn drive_native_tui_question_roundtrip_pinned(
         .native_tui_question_flow(true)
         .native_tui_auto_answer(auto_answer)
         .ahr_output_file(&ahr_path);
-    if let Some(binary) = binary_override {
-        builder = builder.agent_binary_override(binary);
+    if let Some(launch) = launch_override {
+        builder = builder.agent_launch_override(launch);
     }
     let mut harness = builder.build().await?;
 
@@ -2298,21 +2299,41 @@ async fn run_native_tui_human_question_agent(agent: AgentType) -> Result<()> {
     // `e2e_native_tui_consent_real_agent_{goose,opencode}`) run and pass on this
     // same host through the same recorder + ConPTY path.
     //
-    // Gemini and Qwen used to be gated here too, for a launcher defect that has
-    // since been FIXED and is not re-listed below: the harness routed the agent
-    // through `sh -c`, and MSYS `sh` ignores Windows `PATHEXT`, so agents
-    // installed only as `<name>.cmd` died with `command not found` (exit 127).
-    // The recorder now receives a plain argv (`recorder_handle::
-    // push_recorded_child_command`) and resolves launcher shims to the `node
-    // <js-entry>` they perform (`ah_agents::binary_resolver::
-    // node_launch_for_command`), so both agents launch and these two legs RUN on
-    // Windows.
+    // Three agents that used to be gated here are NOT listed below, because the
+    // defects behind their gates were fixed rather than re-described:
+    //   - Gemini / Qwen: the harness routed the agent through `sh -c`, and MSYS
+    //     `sh` ignores Windows `PATHEXT`, so agents installed only as
+    //     `<name>.cmd` died with `command not found` (exit 127). The recorder now
+    //     receives a plain argv (`recorder_handle::push_recorded_child_command`)
+    //     and resolves launcher shims to the `node <js-entry>` they perform
+    //     (`ah_agents::binary_resolver::node_launch_for_command`). Both legs RUN
+    //     and PASS on Windows (verified 2026-08-17).
+    //   - Claude: the gate blamed claude for "never issuing a proxy request".
+    //     The real cause was in this harness: the FIRST prompt injection into
+    //     real claude's mounted composer is silently swallowed (nothing echoes,
+    //     no turn starts, the recording stops growing) — a delivery race, not a
+    //     readiness one, since an extra 10s settle does not fix it while a second
+    //     injection does. `NativeTuiHarness::send_prompt_until_agent_requests`
+    //     now re-injects on a bounded schedule, gated on the proxy having seen no
+    //     agent request at all, and this leg RUNS and PASSES (verified
+    //     2026-08-17).
     //
     // What remains gated is per-agent and sits ABOVE the terminal layer. Each was
-    // reproduced first-hand on Windows 11 (2026-08-14):
-    //   - Codex: codex itself exits 1 under the recorder after
-    //     "WARNING: proceeding, even though we could not create PATH aliases",
-    //     so the session socket is never created.
+    // reproduced first-hand on Windows 11 (Codex 2026-08-17, Grok 2026-08-14):
+    //   - Codex: codex's own TUI composer DROPS the em dash from the injected
+    //     89-character scenario prompt. Its `.ahr` screen shows the submitted
+    //     message as "…to the API  pick…" (two spaces, no dash) and the request
+    //     the proxy logs carries exactly that text, so the proxy's hard
+    //     `userInputs[].input` match never fires and the scripted
+    //     `request_user_input` turn is never served. The terminal layer is
+    //     exonerated: the identical em-dash prompt reaches gemini and qwen
+    //     byte-exact through this same recorder + ConPTY path (their legs pass on
+    //     this host), so the character is lost inside codex, not in transit.
+    //     (Codex's "could not create PATH aliases" warning is unrelated noise —
+    //     it fires on every platform whenever `CODEX_HOME` sits under the temp
+    //     dir, which is where `TempDir` puts it, and codex proceeds. The exit-1
+    //     that warning was blamed for was a malformed `config.toml` this harness
+    //     wrote; see `native_tui_harness::codex_trust_config_contents`.)
     //   - Grok: grok's own TUI composer corrupts the injected prompt (it drops
     //     one character from the 89-character scenario prompt — reproduced with
     //     both an em dash and a plain ASCII hyphen at the same index, so it is
@@ -2321,18 +2342,18 @@ async fn run_native_tui_human_question_agent(agent: AgentType) -> Result<()> {
     //     and grok retries the LLM call until timeout. The PTY layer is
     //     exonerated: the same 89-byte prompt round-trips byte-exact through a
     //     ConPTY probe.
-    //   - Claude: never reaches the proxy at all in the human path
-    //     (phase=agent-startup-or-input, no agent request observed in 50s),
-    //     even though its auto-answer sibling passes.
     //
     // Gate the human path only, and only for those agents; the auto-answer paths
     // stay un-gated and running.
     if cfg!(windows) {
         match agent {
             AgentType::Codex => skip!(
-                "codex exits 1 under the recorder on Windows (\"could not create PATH aliases\"), \
-                 so its session socket is never created. Not a PTY limitation — ConPTY works and \
-                 the auto-answer siblings pass on this host."
+                "codex's own TUI composer drops the em dash from the injected scenario prompt on \
+                 Windows: it submits (and sends to the proxy) \"…to the API  pick…\", so the \
+                 proxy's hard `userInputs[].input` match never fires and the scripted \
+                 request_user_input turn is never served. Not a transit fault — the identical \
+                 em-dash prompt reaches gemini and qwen byte-exact over this same recorder + \
+                 ConPTY path, and both of those legs pass on this host."
             ),
             AgentType::Grok => skip!(
                 "grok's own TUI composer corrupts the injected prompt on Windows (one character \
@@ -2340,11 +2361,6 @@ async fn run_native_tui_human_question_agent(agent: AgentType) -> Result<()> {
                  hyphen), so the proxy's hard `userInputs[].input` match never fires. The PTY \
                  layer is exonerated: the same prompt round-trips byte-exact through a ConPTY \
                  probe."
-            ),
-            AgentType::ClaudeCode => skip!(
-                "claude never issues a proxy request in the human path on Windows \
-                 (phase=agent-startup-or-input, no agent request observed in 50s), even though its \
-                 auto-answer sibling passes on this host."
             ),
             _ => {}
         }
@@ -2973,10 +2989,19 @@ async fn e2e_native_tui_consent_real_agent_cursor() -> Result<()> {
 // report an honest pass / tracked-skip. ApprovalPromptOnly agents (goose,
 // opencode, copilot) have NO structured native-TUI question surface, so the
 // QUESTION matrix does not apply to them; the entry point resolves their
-// latest-version binary (proving install-dir resolution) and records an EXPLICIT
+// latest-version build (proving install-dir resolution) and records an EXPLICIT
 // applicability gap via `ci_skip_tracker` — never a silent drop. Their genuine
 // native consent surface is exercised by the dedicated RA-<agent> consent
 // round-trips already in this file.
+//
+// Every cell first proves its pin BINDS (`prove_pinned_launch_binds`) before
+// anything else runs. Pinning works by spelling the fully-resolved launch — an
+// absolute native binary, or `node <abs js entry>` for an npm install — into
+// the recorder's agent command string, so no `PATH` lookup sits between the pin
+// and the process. That is what lets the npm-installed agents (gemini, qwen,
+// copilot, whose DIY-sync install ships no executable at all) be pinned in the
+// first place: their launch needs an argument prefix, which a bare name cannot
+// carry.
 
 /// Map an archive/agent slug to its test [`AgentType`].
 fn agent_type_for_slug(slug: &str) -> AgentType {
@@ -2993,9 +3018,10 @@ fn agent_type_for_slug(slug: &str) -> AgentType {
     }
 }
 
-/// M8 native-TUI per-install entry point: resolve the newest installed binary
-/// under `install_dir` and drive (or record an explicit applicability gap for)
-/// the native-TUI question round-trip pinned to that exact version.
+/// M8 native-TUI per-install entry point: resolve the newest installed build
+/// under `install_dir`, PROVE the pin binds to it, and drive (or record an
+/// explicit applicability gap for) the native-TUI question round-trip pinned to
+/// that exact version.
 #[allow(dead_code)]
 async fn run_native_tui_question_latest_for_install(
     agent_slug: &str,
@@ -3007,45 +3033,184 @@ async fn run_native_tui_question_latest_for_install(
 
     let agent = agent_type_for_slug(agent_slug);
     let install_path = PathBuf::from(install_dir);
+    // Resolve the NATIVE interactive CLI, which is what this arm launches —
+    // NOT `binary_name()`, which is the ACP wrapper alias (`goose-local`,
+    // `opencode-local`). Those aliases exist only on the ambient PATH; probing
+    // for them inside a per-version install dir can never hit (goose ships
+    // `goose-package/goose.exe`, opencode ships `opencode.exe`), and a pin
+    // expressed as the alias name would resolve straight back to the ambient
+    // build the pin exists to bypass.
+    let tool = agent.native_tui_binary().ok_or_else(|| {
+        anyhow::anyhow!(
+            "native-TUI latest-version matrix cannot pin {agent_slug} {version}: \
+             {agent:?} has no native interactive CLI to resolve under {}",
+            install_path.display(),
+        )
+    })?;
     let launch = acp_client_runs_scenario::version_matrix::resolve_agent_launch_in_install(
         &install_path,
-        agent.binary_name(),
+        tool,
     )?;
-    // This arm pins the build by PATH-prepending the resolved binary's PARENT
-    // directory (`NativeTuiHarness::agent_binary_override`), because the
-    // recorder re-resolves the agent by NAME inside `sh -c`. That channel can
-    // carry a directory but not an argument prefix, so a node-wrapped npm
-    // install (`node <js-entry>`) cannot be expressed here: PATH-prepending
-    // node's own directory would pin the wrong program entirely. Fail loudly
-    // rather than silently dropping `prefix_args` and pinning nothing.
-    //
-    // Unreachable today: this arm is Unix-only (PTY) and every Unix install
-    // layout resolves to a native binary — the npm shim-only layout is the
-    // Windows DIY sync. If a Unix npm install ever appears, teach the harness
-    // to pin by directory (`node_modules/.bin`, where npm's shim IS a real
-    // executable script on Unix) instead of relaxing this check.
-    if launch.is_node_wrapped() {
-        anyhow::bail!(
-            "native-TUI latest-version matrix cannot pin {agent_slug} {version}: {} resolved to a \
-             node-wrapped npm install ({}), and the recorder pins builds by PATH-prepending a \
-             single binary's directory, which cannot express an argument prefix",
-            install_path.display(),
-            launch.describe(),
-        );
-    }
-    let binary = launch.program.clone();
+    // The pin is only worth anything if it BINDS. Prove it before driving:
+    // silently running some other build would be strictly worse than failing.
+    let proof = prove_pinned_launch_binds(agent_slug, tool, version, &install_path, &launch)?;
     info!(
         agent_slug,
         version,
-        binary = %binary.display(),
-        "M8 native-TUI latest-version: resolved pinned binary"
+        launch = %launch.describe(),
+        proof = %proof,
+        "M8 native-TUI latest-version: pinned launch resolved and proven"
     );
     let test_name = ci_skip_tracker::current_test_name();
     let pinned_desc = format!(
-        "latest installed {agent_slug} {version} pinned at {}",
-        binary.display()
+        "latest installed {agent_slug} {version} pinned as `{}` ({proof})",
+        launch.describe()
     );
-    run_native_tui_latest_verdict(agent, &test_name, Some(binary), &pinned_desc).await
+    run_native_tui_latest_verdict(agent, &test_name, Some(launch), &pinned_desc).await
+}
+
+/// Prove that `launch` really binds to the `version` build installed under
+/// `install_dir`, returning the human-readable evidence on success.
+///
+/// A pinned matrix cell that quietly ran a DIFFERENT build would report a
+/// version it never exercised, so both available proofs are demanded:
+///
+/// 1. **Structural.** The image that will execute — the JS entry for an npm
+///    node-wrap, the binary itself for a native install — must live INSIDE
+///    `install_dir`. Because the harness embeds that absolute path in the
+///    recorder's command string, no `PATH` lookup sits between the pin and the
+///    process, so containment is decisive about WHICH FILES run.
+/// 2. **Behavioural.** `<launch> --version` must report `version`.
+///
+/// When (2) disagrees, the CLI is asked whether its version report can
+/// discriminate installs at all: a DIFFERENT installed version of the same
+/// agent is probed the same way. If that one reports the same string, the
+/// report is provably not install-derived and cannot testify either way, so the
+/// structural proof stands alone and the evidence is recorded. If it reports
+/// something else, the report IS install-derived and has just told us the pin
+/// bound to the wrong build — which fails, loudly.
+fn prove_pinned_launch_binds(
+    agent_slug: &str,
+    tool: &str,
+    version: &str,
+    install_dir: &Path,
+    launch: &acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch,
+) -> Result<String> {
+    use acp_client_runs_scenario::version_matrix::probe_launch_version;
+
+    // (1) Structural containment. `dunce::canonicalize` keeps Windows paths in
+    // their plain form (no `\\?\` verbatim prefix), so both sides compare in the
+    // same shape.
+    let image = launch.single_program_path();
+    let canonical_install = dunce::canonicalize(install_dir)
+        .with_context(|| format!("canonicalize install dir {}", install_dir.display()))?;
+    let canonical_image = dunce::canonicalize(image)
+        .with_context(|| format!("canonicalize pinned agent image {}", image.display()))?;
+    if !canonical_image.starts_with(&canonical_install) {
+        anyhow::bail!(
+            "native-TUI latest-version pin for {agent_slug} {version} does NOT bind: the launch \
+             `{}` would run {}, which is OUTSIDE the pinned install dir {}. The pinned cell would \
+             have exercised a different build than it reports.",
+            launch.describe(),
+            canonical_image.display(),
+            canonical_install.display(),
+        );
+    }
+
+    // (2) Behavioural self-report.
+    let Some(reported) = probe_launch_version(launch) else {
+        anyhow::bail!(
+            "native-TUI latest-version pin for {agent_slug} {version} cannot be proven: \
+             `{} --version` printed no parseable version, so the pinned build cannot corroborate \
+             which version it is. Investigate the launch first-hand before trusting this cell.",
+            launch.describe(),
+        );
+    };
+    if reported == version {
+        return Ok(format!(
+            "proven: image under {} and `--version` reports {reported}",
+            canonical_install.display()
+        ));
+    }
+
+    // The self-report disagrees. Is it install-derived at all?
+    let (sibling_version, sibling_reported) =
+        probe_sibling_install_version(agent_slug, tool, version, install_dir, launch)?;
+    if sibling_reported.as_deref() == Some(reported.as_str()) {
+        // Two DIFFERENT installs, identical self-report: the string is not
+        // derived from the running image, so it is silent on this question.
+        // Structural containment is the whole proof, and the anomaly is stated
+        // rather than swallowed.
+        return Ok(format!(
+            "proven structurally: image under {}; `--version` is NOT install-discriminating for \
+             {agent_slug} on this host (both {version} and sibling install {sibling_version} \
+             report {reported}), so it cannot corroborate or refute the pin",
+            canonical_install.display(),
+        ));
+    }
+    anyhow::bail!(
+        "native-TUI latest-version pin for {agent_slug} {version} bound to the WRONG build: the \
+         launch `{}` reports version {reported}, and {agent_slug}'s `--version` IS \
+         install-discriminating (sibling install {sibling_version} reports {sibling_reported:?}). \
+         The pinned cell would have exercised {reported}, not {version}.",
+        launch.describe(),
+    );
+}
+
+/// Probe `--version` on a DIFFERENT installed version of the same agent, used
+/// as the control for the install-discrimination check above.
+///
+/// Sibling installs are the peer directories of `install_dir` — the shape every
+/// `AH_INSTALLED_<AGENT>_VERSIONS` entry has (`<deps>/<agent>/<version>`).
+/// Returns the sibling's directory name and whatever it reported.
+fn probe_sibling_install_version(
+    agent_slug: &str,
+    tool: &str,
+    version: &str,
+    install_dir: &Path,
+    launch: &acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch,
+) -> Result<(String, Option<String>)> {
+    use acp_client_runs_scenario::version_matrix::{
+        probe_launch_version, resolve_agent_launch_in_install,
+    };
+
+    let parent = install_dir.parent().with_context(|| {
+        format!(
+            "{} has no parent directory, so no sibling install of {agent_slug} can be probed as a \
+             control for the version self-report",
+            install_dir.display()
+        )
+    })?;
+    let mut siblings: Vec<PathBuf> = std::fs::read_dir(parent)
+        .with_context(|| format!("read install root {}", parent.display()))?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir() && path != install_dir)
+        .collect();
+    siblings.sort();
+
+    for sibling in &siblings {
+        let name = sibling
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // Resolve with the SAME resolver, so the control launch has the same
+        // shape (native vs node-wrap) as the pinned one.
+        let Ok(sibling_launch) = resolve_agent_launch_in_install(sibling, tool) else {
+            continue;
+        };
+        if let Some(reported) = probe_launch_version(&sibling_launch) {
+            return Ok((name, Some(reported)));
+        }
+    }
+
+    anyhow::bail!(
+        "native-TUI latest-version pin for {agent_slug} {version} cannot be proven: `{}` did not \
+         report {version}, and no sibling install under {} could be probed as a control to decide \
+         whether {agent_slug}'s `--version` is install-derived at all. Investigate first-hand.",
+        launch.describe(),
+        parent.display(),
+    );
 }
 
 /// M8 native-TUI fallback entry point: `AH_INSTALLED_<AGENT>_VERSIONS` was unset
@@ -3092,7 +3257,7 @@ async fn run_native_tui_question_latest_via_which(env_var: &str, agent_slug: &st
 async fn run_native_tui_latest_verdict(
     agent: AgentType,
     test_name: &str,
-    binary_override: Option<PathBuf>,
+    launch_override: Option<acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch>,
     pinned_desc: &str,
 ) -> Result<()> {
     let Some((verdict, question_agent)) = native_tui_question_verdict(agent) else {
@@ -3123,7 +3288,7 @@ async fn run_native_tui_latest_verdict(
             Ok(())
         }
         NativeTuiQuestionVerdict::StructuredChoice => {
-            if binary_override.is_none() && !is_agent_available(agent) {
+            if launch_override.is_none() && !is_agent_available(agent) {
                 ci_skip_tracker::record_skipped_test(
                     test_name,
                     &format!(
@@ -3165,7 +3330,7 @@ async fn run_native_tui_latest_verdict(
                 question_agent,
                 true, // manager path: auto-answer ON
                 None,
-                binary_override,
+                launch_override,
             )
             .await;
 

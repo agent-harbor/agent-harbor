@@ -6,12 +6,19 @@
 //! Both the record arm (`session_file_ahr_agreement.rs`, M4) and the resume
 //! arm (`resume_from_ahr_matrix.rs`, M7) iterate every installed claude-code
 //! and codex version published via `AH_INSTALLED_CLAUDE_CODE_VERSIONS` /
-//! `AH_INSTALLED_CODEX_VERSIONS`. Both arms need the same three helpers:
+//! `AH_INSTALLED_CODEX_VERSIONS`. The native-TUI latest-version arm
+//! (`matrix_native_tui.rs`, M8) pins its build through the same resolver. They
+//! share these helpers:
 //!
 //! * `workspace_root()` — locate the repo root at test time.
 //! * `resolve_agent_launch_in_install(install_dir, tool)` — find how to LAUNCH
 //!   the versioned CLI under a per-version install dir (native binary, or an
 //!   npm install node-wrapped as `node <js-entry>`).
+//! * `ResolvedAgentLaunch::{shell_words, command}` — render / execute a
+//!   resolved launch, so no arm re-implements the node-wrap by hand and none
+//!   can drop its argument prefix.
+//! * `probe_launch_version(launch)` / `parse_version_token(text)` — ask a
+//!   resolved launch which version it is.
 //! * `agent_archive_dir_for(tool_slug, version)` — resolve the installed
 //!   version to its recorded schema change-point archive.
 //! * `assert_agent_archive_recorded(tool_slug, version, archive_dir)` — bail
@@ -154,6 +161,20 @@ impl ResolvedAgentLaunch {
         }
     }
 
+    /// An npm node-wrap: `node <js_entry>`, which is exactly what the package's
+    /// own `node_modules/.bin/<tool>` launcher shim execs.
+    ///
+    /// `node` stays a bare name so it resolves from the child's `PATH` at spawn
+    /// time (the interpreter is not the thing being version-pinned; the JS entry
+    /// is, and that is absolute).
+    pub fn node_wrapped(js_entry: PathBuf) -> Self {
+        Self {
+            program: PathBuf::from("node"),
+            prefix_args: vec![js_entry.clone().into_os_string()],
+            js_entry: Some(js_entry),
+        }
+    }
+
     /// `true` when this launch needs an argument prefix, i.e. it is an npm
     /// node-wrap rather than a directly spawnable native binary. Callers whose
     /// launch channel cannot carry an argument prefix must branch on this
@@ -165,12 +186,18 @@ impl ResolvedAgentLaunch {
     /// A SINGLE spawnable path, for launch channels that can only carry one
     /// program and no argument prefix.
     ///
-    /// The one such channel in this repo is the product's `AH_<TOOL>_BINARY`
-    /// override: `ah_agents::binary_resolver::resolve_preferred_binary` reads
-    /// the env var into a bare `String` that each agent feeds straight into
-    /// `Command::new`, so there is nowhere to put the node-wrap's JS entry. The
-    /// per-version record matrix (`tests/session_file_ahr_agreement.rs`) pins
-    /// its agent build through exactly that env var.
+    /// One such channel is the product's `AH_<TOOL>_BINARY` override:
+    /// `ah_agents::binary_resolver::resolve_preferred_binary` reads the env var
+    /// into a bare `String` that each agent feeds straight into `Command::new`,
+    /// so there is nowhere to put the node-wrap's JS entry. The per-version
+    /// record matrix (`tests/session_file_ahr_agreement.rs`) pins its agent
+    /// build through exactly that env var.
+    ///
+    /// It is also THE IMAGE THAT ACTUALLY RUNS, which is what makes it the right
+    /// thing to test for containment inside a pinned install dir (see
+    /// `prove_pinned_launch_binds` in `tests/matrix_native_tui.rs`): `program`
+    /// alone would be the bare interpreter `node`, which lives nowhere near the
+    /// install and would prove nothing.
     ///
     /// For an npm install this is the package's JS ENTRY, not the
     /// `node_modules/.bin/<tool>` launcher shim. The product node-wraps a `.js`
@@ -200,6 +227,83 @@ impl ResolvedAgentLaunch {
             format!("{} {args}", self.program.display())
         }
     }
+
+    /// Render this launch as POSIX shell WORDS, ready to be embedded in a
+    /// command string that a POSIX-style parser will split again.
+    ///
+    /// Both consumers of the recorder's agent-command string are POSIX parsers:
+    /// on Unix the string goes to `sh -c` verbatim, and on Windows
+    /// `recorder_handle::split_recorder_command` re-splits it with
+    /// `shell_words::split` before handing a plain argv to `ah agent record`.
+    /// Escaping is therefore pinned to [`shell_escape::unix::escape`] rather
+    /// than the platform-dispatching `shell_escape::escape`, whose Windows
+    /// branch leaves a backslash path such as `D:\a\b.js` UNQUOTED — after
+    /// which `shell_words::split` would eat every `\` and hand the recorder a
+    /// nonexistent `D:ab.js`. (`shell_escape::escape` only takes the unix
+    /// branch when `MSYSTEM` happens to be set, so relying on it would make
+    /// correctness depend on which shell launched the test.)
+    pub fn shell_words(&self) -> String {
+        std::iter::once(self.program.to_string_lossy().into_owned())
+            .chain(self.prefix_args.iter().map(|arg| arg.to_string_lossy().into_owned()))
+            .map(|word| shell_escape::unix::escape(word.into()).into_owned())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Build a [`std::process::Command`] that runs this launch, ready for the
+    /// agent's own arguments to be appended. THE way to actually execute a
+    /// resolved launch, so no caller re-implements the node-wrap by hand.
+    pub fn command(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(&self.program);
+        command.args(&self.prefix_args);
+        command
+    }
+}
+
+/// Extract the first semver-like token (`N.N.N`, optionally with a
+/// pre-release/build suffix) from a CLI's `--version` output.
+///
+/// Agent CLIs decorate their version line differently — bare (`0.50.0`),
+/// leading-space (` 1.41.0` from goose), prose with a trailing period
+/// (`GitHub Copilot CLI 1.0.78.`) — so the scan tolerates surrounding
+/// punctuation rather than requiring one shape per agent.
+pub fn parse_version_token(text: &str) -> Option<String> {
+    for token in text.split(|c: char| c.is_whitespace() || c == '(' || c == ')') {
+        // Trim decoration a version can be wrapped in: a `v` prefix, and
+        // sentence punctuation such as the trailing `.` in `… CLI 1.0.78.`.
+        let core = token
+            .trim_matches(|c: char| c == ',' || c == ';' || c == '.')
+            .trim_start_matches('v');
+        let mut parts = core.splitn(3, '.');
+        let (Some(major), Some(minor), Some(patch)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let numeric = |s: &str| !s.is_empty() && s.chars().all(|ch| ch.is_ascii_digit());
+        // Patch may carry a suffix: `123`, `123-rc.1`, `0-acp`.
+        let patch_num = patch.split(['-', '+']).next().unwrap_or("");
+        if numeric(major) && numeric(minor) && numeric(patch_num) {
+            return Some(core.to_string());
+        }
+    }
+    None
+}
+
+/// Run `<launch> --version` and return the first semver-like token it prints.
+///
+/// Returns `None` when the launch cannot be spawned or prints nothing
+/// parseable. Both the harness (which threads the real version to the mock
+/// proxy) and the native-TUI latest-version matrix (which uses it to PROVE a
+/// pin bound to the requested build) go through this one helper, so the two
+/// can never disagree about what version a given launch reports.
+pub fn probe_launch_version(launch: &ResolvedAgentLaunch) -> Option<String> {
+    let output = launch.command().arg("--version").output().ok()?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    parse_version_token(&text)
 }
 
 /// Resolve how to LAUNCH the agent CLI inside an install directory published by
@@ -231,11 +335,7 @@ pub fn resolve_agent_launch_in_install(
     // `node_modules/.bin/`. Resolve the JS entry from the installed package's
     // own `bin` field and node-wrap it.
     if let Some(js_entry) = resolve_npm_bin_js(install_dir, tool)? {
-        return Ok(ResolvedAgentLaunch {
-            program: PathBuf::from("node"),
-            prefix_args: vec![js_entry.clone().into_os_string()],
-            js_entry: Some(js_entry),
-        });
+        return Ok(ResolvedAgentLaunch::node_wrapped(js_entry));
     }
 
     anyhow::bail!(
@@ -459,4 +559,61 @@ pub fn require_agent_archive_dir(tool_slug: &str, version: &str) -> Result<PathB
         )
     })?;
     Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A node-wrap must survive the POSIX re-split the recorder performs
+    /// (`recorder_handle::split_recorder_command`) with its Windows path
+    /// separators and any spaces intact. Unquoted, `shell_words` would eat every
+    /// backslash and hand the recorder a nonexistent file.
+    #[test]
+    fn node_wrapped_shell_words_survive_a_posix_resplit() {
+        let js_entry = PathBuf::from(r"D:\install dir\node_modules\@scope\pkg\cli.js");
+        let launch = ResolvedAgentLaunch::node_wrapped(js_entry.clone());
+
+        let words = shell_words::split(&launch.shell_words()).expect("re-split launch words");
+
+        assert_eq!(words.len(), 2, "expected `node <js entry>`, got {words:?}");
+        assert_eq!(words[0], "node");
+        assert_eq!(PathBuf::from(&words[1]), js_entry);
+    }
+
+    /// A native launch renders as its single absolute program, likewise intact.
+    #[test]
+    fn native_shell_words_survive_a_posix_resplit() {
+        let program = PathBuf::from(r"D:\blocksense-dev-deps\goose\1.41.0\goose-package\goose.exe");
+        let launch = ResolvedAgentLaunch::native(program.clone());
+
+        let words = shell_words::split(&launch.shell_words()).expect("re-split launch words");
+
+        assert_eq!(words.len(), 1, "expected one program word, got {words:?}");
+        assert_eq!(PathBuf::from(&words[0]), program);
+        assert!(!launch.is_node_wrapped());
+    }
+
+    /// `--version` output shapes seen first-hand from the installed agent CLIs.
+    /// The trailing-period case (`GitHub Copilot CLI 1.0.78.`) is why the scan
+    /// trims sentence punctuation rather than requiring a bare token.
+    #[test]
+    fn version_tokens_are_recovered_from_real_cli_output_shapes() {
+        assert_eq!(parse_version_token("0.50.0\n").as_deref(), Some("0.50.0"));
+        assert_eq!(parse_version_token(" 1.41.0\n").as_deref(), Some("1.41.0"));
+        assert_eq!(parse_version_token("1.17.18\n").as_deref(), Some("1.17.18"));
+        assert_eq!(
+            parse_version_token("GitHub Copilot CLI 1.0.78.\nRun 'copilot update' …\n").as_deref(),
+            Some("1.0.78")
+        );
+        assert_eq!(
+            parse_version_token("codex-cli 0.144.1 (rust)").as_deref(),
+            Some("0.144.1")
+        );
+        assert_eq!(
+            parse_version_token("v1.19.0-rc.1").as_deref(),
+            Some("1.19.0-rc.1")
+        );
+        assert_eq!(parse_version_token("no version here").as_deref(), None);
+    }
 }

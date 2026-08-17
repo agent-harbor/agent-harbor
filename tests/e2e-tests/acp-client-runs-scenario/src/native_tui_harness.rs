@@ -60,6 +60,7 @@ use crate::agent_types::AgentType;
 use crate::config_gen;
 use crate::proxy_handle::ProxyHandle;
 use crate::recorder_handle::{RecorderHandle, RecorderOptions};
+use crate::version_matrix::ResolvedAgentLaunch;
 
 /// Wrapper for std::process::Child that implements portable_pty::Child trait.
 ///
@@ -233,51 +234,27 @@ const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// its first LLM request from a question that reached the render/recognize path.
 const NATIVE_TUI_PROXY_REQUEST_LOG: &str = "llm-api-proxy-requests.jsonl";
 
-/// Pre-populate `~/.claude.json` in `home_dir` with the flags claude
-/// checks before showing its first-time onboarding / trust-dialog /
-/// API-key-approval screens. Without this, launching `claude` against a
-/// fresh HOME under a PTY results in claude blocking on the welcome
-/// screen indefinitely — no HTTP request to the proxy is ever sent.
-///
-/// Mirrors the production `ah-agents::claude::setup_onboarding_skip`
-/// helper. The set of flags is what the production launcher writes; we
-/// keep it in sync here rather than depending on the agent type's
-/// internal API. The same `.claude.json` shape is also used by the
-/// project's `scripts/manual-test-agent-start.py`.
-/// Detect a native agent CLI's version by running `<bin> --version` and
-/// extracting the first semver-like token (e.g. `2.1.123`, optionally with a
-/// pre-release/build suffix like `1.19.0-rc.1`). Returns `None` if the binary is
-/// absent or prints nothing parseable. Used to thread the real version to the
-/// mock proxy so its version-exact question-capability model classifies the
-/// scripted question as Supported (see the call site in `initialize`).
-fn detect_agent_version(native_bin: &str) -> Option<String> {
-    let output = std::process::Command::new(native_bin).arg("--version").output().ok()?;
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    // Scan for the first `N.N.N` (with optional `-suffix`) token.
-    for token in text.split(|c: char| c.is_whitespace() || c == '(' || c == ')') {
-        let core = token.trim_start_matches('v');
-        let mut parts = core.splitn(3, '.');
-        let (a, b, c) = (parts.next(), parts.next(), parts.next());
-        if let (Some(a), Some(b), Some(c)) = (a, b, c) {
-            let major_ok = !a.is_empty() && a.chars().all(|ch| ch.is_ascii_digit());
-            let minor_ok = !b.is_empty() && b.chars().all(|ch| ch.is_ascii_digit());
-            // Patch may carry a suffix: `123`, `123-rc.1`, `0-acp`.
-            let patch_num = c.split(['-', '+']).next().unwrap_or("");
-            let patch_ok = !patch_num.is_empty() && patch_num.chars().all(|ch| ch.is_ascii_digit());
-            if major_ok && minor_ok && patch_ok {
-                return Some(core.to_string());
-            }
-        }
-    }
-    None
-}
+// Detecting a native agent CLI's version lives in
+// `crate::version_matrix::probe_launch_version`, so the harness (which threads
+// the version to the mock proxy) and the native-TUI latest-version matrix
+// (which uses it to prove a pin bound to the requested build) can never
+// disagree about what a given launch reports. See the call site in
+// `initialize`.
 
 /// Seed Claude Code's isolated home with non-interactive onboarding, trust,
 /// theme, API-key approval, and bypass-permissions acceptance state.
+///
+/// Pre-populates `~/.claude.json` in `home_dir` with the flags claude checks
+/// before showing its first-time onboarding / trust-dialog / API-key-approval
+/// screens. Without this, launching `claude` against a fresh HOME under a PTY
+/// results in claude blocking on the welcome screen indefinitely — no HTTP
+/// request to the proxy is ever sent.
+///
+/// Mirrors the production `ah-agents::claude::setup_onboarding_skip` helper.
+/// The set of flags is what the production launcher writes; we keep it in sync
+/// here rather than depending on the agent type's internal API. The same
+/// `.claude.json` shape is also used by the project's
+/// `scripts/manual-test-agent-start.py`.
 ///
 /// `home_dir` may be either a conventional HOME (where Claude reads
 /// `<home>/.claude.json`) or the directory named by `CLAUDE_CONFIG_DIR` (where
@@ -478,6 +455,45 @@ fn enable_qwen_tui_colors(command: &mut CommandBuilder) {
 /// of the parse can never drift from the argv half the recorder actually spawns.
 fn leading_shell_environment(command: &str) -> Result<Vec<(String, String)>> {
     Ok(crate::recorder_handle::split_recorder_command(command)?.0)
+}
+
+/// Render the codex `config.toml` body that marks `working_dir` as a trusted
+/// project, so codex skips its startup "Do you trust the contents of this
+/// directory?" dialog.
+///
+/// Two details are load-bearing, both reproduced first-hand on Windows 11
+/// (2026-08-17) against codex-cli 0.144.1 under `ah agent record`:
+///
+/// * The project key is SERIALIZED through `toml`, never string-formatted into a
+///   TOML *basic* string. Inside `"…"` every backslash introduces an escape, so a
+///   Windows project path such as `C:\Users\…` contains `\U`, which TOML reads as
+///   the start of a `\UXXXXXXXX` code point and rejects
+///   (<https://toml.io/en/v1.0.0#string>). Codex then fails to load its config and
+///   exits 1 during startup, printing nothing beyond its unrelated "WARNING:
+///   proceeding, even though we could not create PATH aliases" line — which is
+///   exactly why this presented for a long time as a codex-side PATH-alias defect
+///   rather than as a malformed config this harness wrote.
+/// * The path is resolved with `dunce::canonicalize`, not `Path::canonicalize`.
+///   The latter returns the `\\?\`-prefixed verbatim form on Windows, which never
+///   equals the plain cwd codex compares against, so the trust entry would parse
+///   yet silently not match and codex would park on the trust dialog. `dunce`
+///   still resolves symlinks, which macOS needs (its temp root is `/var` ->
+///   `/private/var`).
+fn codex_trust_config_contents(working_dir: &Path) -> Result<String> {
+    let project = dunce::canonicalize(working_dir)
+        .unwrap_or_else(|_| working_dir.to_path_buf())
+        .to_string_lossy()
+        .to_string();
+    let mut trust = toml::map::Map::new();
+    trust.insert(
+        "trust_level".to_string(),
+        toml::Value::String("trusted".to_string()),
+    );
+    let mut projects = toml::map::Map::new();
+    projects.insert(project, toml::Value::Table(trust));
+    let mut root = toml::map::Map::new();
+    root.insert("projects".to_string(), toml::Value::Table(projects));
+    toml::to_string(&toml::Value::Table(root)).context("serialize codex trust config")
 }
 
 /// Pre-write GitHub Copilot CLI config under `<home>/.copilot` so real copilot
@@ -883,13 +899,22 @@ pub struct NativeTuiHarness {
     /// Recorder PTY geometry (rows). See [`Self::rec_cols`].
     rec_rows: u16,
 
-    /// Optional pinned agent binary (a specific installed version) resolved from
-    /// `AH_INSTALLED_<AGENT>_VERSIONS`. When set, the harness prepends its parent
-    /// directory to `PATH` for the recorder-launched agent so `binary_name()`
-    /// resolves to this exact version instead of whatever `which::which` finds on
-    /// the ambient PATH. Used by the Agent-Test-Matrix-Completion M8 native-TUI
-    /// latest-version matrix.
-    agent_binary_override: Option<PathBuf>,
+    /// Optional pinned agent LAUNCH (a specific installed version) resolved from
+    /// `AH_INSTALLED_<AGENT>_VERSIONS` by
+    /// [`crate::version_matrix::resolve_agent_launch_in_install`]. Used by the
+    /// Agent-Test-Matrix-Completion M8 native-TUI latest-version matrix.
+    ///
+    /// When set, [`Self::agent_launch_words`] substitutes the FULLY RESOLVED
+    /// launch — an absolute native binary, or `node <abs js entry>` for an npm
+    /// install — for the bare agent name the recorder command string otherwise
+    /// carries. That is what makes the pin BIND: nothing is left for a `PATH`
+    /// lookup to reinterpret, and an npm install's argument prefix is expressed
+    /// rather than dropped. (A bare name could not be pinned reliably even for a
+    /// native build: the goose and OpenCode branches spell the agent
+    /// `binary_name()` — `goose-local` / `opencode-local` — which no amount of
+    /// `PATH` prepending in front of a `goose.exe` install dir would ever
+    /// resolve to.)
+    agent_launch_override: Option<ResolvedAgentLaunch>,
 }
 
 impl NativeTuiHarness {
@@ -952,15 +977,50 @@ impl NativeTuiHarness {
             native_tui_question_flow: false,
             rec_cols: DEFAULT_COLS,
             rec_rows: DEFAULT_ROWS,
-            agent_binary_override: None,
+            agent_launch_override: None,
         }
     }
 
-    /// Pin the agent binary to a specific installed version. See
-    /// [`Self::agent_binary_override`]. Set by the builder; only takes effect
+    /// Pin the agent to a specific installed version's launch. See
+    /// [`Self::agent_launch_override`]. Set by the builder; only takes effect
     /// with `use_recorder` (the native-TUI question/consent path).
-    pub fn set_agent_binary_override(&mut self, binary: Option<PathBuf>) {
-        self.agent_binary_override = binary;
+    pub fn set_agent_launch_override(&mut self, launch: Option<ResolvedAgentLaunch>) {
+        self.agent_launch_override = launch;
+    }
+
+    /// The shell WORDS that launch the agent CLI inside the recorder's agent
+    /// command string.
+    ///
+    /// Without a pin this is `default_name` verbatim — so every unpinned test,
+    /// on every platform, keeps the byte-identical command string it has always
+    /// had. With a pin it is the resolved launch rendered as POSIX shell words
+    /// (see [`ResolvedAgentLaunch::shell_words`]).
+    fn agent_launch_words(&self, default_name: &str) -> String {
+        match &self.agent_launch_override {
+            None => default_name.to_string(),
+            Some(launch) => launch.shell_words(),
+        }
+    }
+
+    /// Whether [`Self::build_agent_command_string`] threads a pinned launch
+    /// through this agent's branch.
+    ///
+    /// These are exactly the agents the M8 native-TUI latest-version matrix
+    /// covers. Every other branch still bakes a bare agent name into its
+    /// command string, so accepting a pin for one would SILENTLY ignore it and
+    /// run whatever the ambient PATH resolves — the failure mode this whole
+    /// mechanism exists to prevent. `build_agent_command_string` therefore
+    /// refuses such a pin loudly instead. To add an agent: replace the bare name
+    /// in its branch with `self.agent_launch_words(<name>)` and list it here.
+    fn threads_pinned_launch(agent_type: AgentType) -> bool {
+        matches!(
+            agent_type,
+            AgentType::Gemini
+                | AgentType::Qwen
+                | AgentType::Copilot
+                | AgentType::Goose
+                | AgentType::OpenCode
+        )
     }
 
     /// Enable/disable the recorder's unattended native-TUI question pipe. Set by
@@ -1204,13 +1264,26 @@ impl NativeTuiHarness {
         // call is NEVER emitted — the agent silently skips straight to the follow-up,
         // so a native-TUI question round-trip can appear to "continue" without any
         // real question ever being asked. Detect it from the native binary.
-        if let Some(native_bin) = self.agent_type.native_tui_binary() {
-            if let Some(version) = detect_agent_version(native_bin) {
+        //
+        // The probe MUST use the same launch the agent will actually run under:
+        // with a pinned build (M8 latest-version matrix) probing the bare name
+        // would report the AMBIENT version, so the proxy would be told about a
+        // build that never runs.
+        let version_probe = match &self.agent_launch_override {
+            Some(launch) => Some(launch.clone()),
+            None => self
+                .agent_type
+                .native_tui_binary()
+                .map(|name| ResolvedAgentLaunch::native(PathBuf::from(name))),
+        };
+        if let Some(launch) = version_probe {
+            if let Some(version) = crate::version_matrix::probe_launch_version(&launch) {
                 info!(agent = ?self.agent_type, %version, "threading native agent version to proxy");
                 std_cmd.arg("--agent-version").arg(version);
             } else {
                 warn!(
                     agent = ?self.agent_type,
+                    launch = %launch.describe(),
                     "could not detect native agent version; proxy question-capability \
                      classification may fall back to \"unknown\" and skip the scripted question"
                 );
@@ -1455,21 +1528,40 @@ impl NativeTuiHarness {
         }
 
         // Agent-Test-Matrix-Completion M8: pin a specific installed agent version
-        // for the native-TUI latest-version matrix. The recorder runs the agent
-        // via `sh -c "<env> <binary_name> …"` (recorder_handle), so prepending the
-        // pinned binary's parent dir to PATH makes that shell resolve
-        // `binary_name()` to this exact version instead of the ambient one.
-        if let Some(ref pinned) = self.agent_binary_override {
+        // for the native-TUI latest-version matrix.
+        //
+        // The BINDING mechanism is `agent_launch_words` above: the command string
+        // already names the pinned build by absolute path, so the agent process
+        // itself needs no name resolution at all. This PATH prepend is purely
+        // defence in depth for an agent that RE-EXECS ITSELF by bare name
+        // (subagent/worker spawns): it puts the pinned build's own directory
+        // ahead of the ambient one for those descendants too.
+        //
+        // Only meaningful for a native binary. An npm node-wrap's "directory" is
+        // a `node_modules/.../` package dir that contains no executable of the
+        // agent's name, so prepending it would achieve nothing.
+        if let Some(pinned) = self
+            .agent_launch_override
+            .as_ref()
+            .filter(|launch| !launch.is_node_wrapped())
+            .map(|launch| launch.program.clone())
+        {
             if let Some(parent) = pinned.parent() {
                 let existing = std::env::var("PATH").unwrap_or_default();
+                // The value is consumed by native processes (`ah agent record`
+                // and, through `--env`, its PTY child), so it must use the
+                // PLATFORM's list separator — `;` on Windows, `:` elsewhere.
+                // Joining a Windows PATH with `:` would splice `D:\…` into
+                // unusable fragments and corrupt the child's entire PATH.
+                let separator = if cfg!(windows) { ';' } else { ':' };
                 let prepended = if existing.is_empty() {
                     parent.to_string_lossy().to_string()
                 } else {
-                    format!("{}:{}", parent.display(), existing)
+                    format!("{}{separator}{existing}", parent.display())
                 };
                 info!(
                     pinned = %pinned.display(),
-                    "M8 native-TUI: pinning agent binary via PATH prepend"
+                    "M8 native-TUI: pinned build's directory prepended to PATH for re-execs"
                 );
                 env_vars.push(("PATH".into(), prepended));
             }
@@ -1868,8 +1960,31 @@ impl NativeTuiHarness {
     /// - **Codex**: Uses `codex-acp` with OpenAI API environment variables
     /// - **Goose**: Uses `goose-local` with OpenAI-style environment variables
     /// - **MockAgent**: Returns an error (native TUI mode not supported)
+    ///
+    /// When a pinned launch is set ([`Self::agent_launch_override`]) the branch
+    /// must spell the agent through [`Self::agent_launch_words`] rather than as
+    /// a bare name; [`Self::threads_pinned_launch`] records which ones do, and
+    /// the guard below refuses a pin for the rest instead of dropping it.
     fn build_agent_command_string(&self) -> Result<String> {
         let proxy_port = self.effective_proxy_port();
+        // Backstop for the whole pinning mechanism: never let a pin be accepted
+        // and then silently ignored. A branch that still bakes in a bare agent
+        // name would run whatever the ambient PATH resolves while the test
+        // reported a pinned version — strictly worse than failing here.
+        if self.agent_launch_override.is_some() && !Self::threads_pinned_launch(self.agent_type) {
+            anyhow::bail!(
+                "native-TUI harness cannot pin {:?}: its recorder command string still names the \
+                 agent by bare name, so the pinned launch ({}) would be dropped and the ambient \
+                 PATH build would run instead. Thread the agent through \
+                 `agent_launch_words()` in `build_agent_command_string` and add it to \
+                 `threads_pinned_launch` to support it.",
+                self.agent_type,
+                self.agent_launch_override
+                    .as_ref()
+                    .map(ResolvedAgentLaunch::describe)
+                    .unwrap_or_default(),
+            );
+        }
         match self.agent_type {
             AgentType::OpenCode => {
                 // OpenCode needs its config file, which was generated in build_agent_command
@@ -1891,7 +2006,11 @@ impl NativeTuiHarness {
                     .collect::<Vec<_>>()
                     .join(" ");
 
-                Ok(format!("{} {}", env_prefix, self.agent_type.binary_name()))
+                Ok(format!(
+                    "{} {}",
+                    env_prefix,
+                    self.agent_launch_words(self.agent_type.binary_name())
+                ))
             }
             AgentType::ClaudeCode => {
                 // Claude Code needs Anthropic API environment, plus the
@@ -2106,14 +2225,14 @@ impl NativeTuiHarness {
                          {bin} run --interactive --text {prompt}",
                         host = shell_escape::escape(host.into()),
                         home = shell_escape::escape(home_str.into()),
-                        bin = self.agent_type.binary_name(),
+                        bin = self.agent_launch_words(self.agent_type.binary_name()),
                         prompt = shell_escape::escape(prompt.into()),
                     ))
                 } else {
                     Ok(format!(
                         "GOOSE_PROVIDER=openai GOOSE_MODEL=gpt-4o OPENAI_HOST={} OPENAI_API_KEY=test-session {}",
                         shell_escape::escape(host.into()),
-                        self.agent_type.binary_name()
+                        self.agent_launch_words(self.agent_type.binary_name())
                     ))
                 }
             }
@@ -2179,10 +2298,11 @@ impl NativeTuiHarness {
                 Ok(format!(
                     "HOME={} USERPROFILE={} GEMINI_API_KEY=test-session \
                      GOOGLE_GEMINI_BASE_URL={} GEMINI_CLI_TRUST_WORKSPACE=true \
-                     gemini --yolo",
+                     {} --yolo",
                     shell_escape::escape(home_str.clone().into()),
                     shell_escape::escape(home_str.into()),
                     shell_escape::escape(base_url.into()),
+                    self.agent_launch_words("gemini"),
                 ))
             }
             AgentType::Qwen => {
@@ -2211,10 +2331,11 @@ impl NativeTuiHarness {
                 Ok(format!(
                     "NO_COLOR= HOME={} USERPROFILE={} OPENAI_API_KEY=test-session \
                      OPENAI_BASE_URL={} GEMINI_CLI_TRUST_WORKSPACE=true \
-                     qwen --yolo",
+                     {} --yolo",
                     shell_escape::escape(home_str.clone().into()),
                     shell_escape::escape(home_str.into()),
                     shell_escape::escape(base_url.into()),
+                    self.agent_launch_words("qwen"),
                 ))
             }
             AgentType::Copilot => {
@@ -2235,10 +2356,11 @@ impl NativeTuiHarness {
                     "HOME={} USERPROFILE={} COPILOT_PROVIDER_BASE_URL={} \
                      COPILOT_PROVIDER_API_KEY=test COPILOT_MODEL=gpt-4o \
                      COPILOT_PROVIDER_WIRE_API=completions COPILOT_OFFLINE=true \
-                     copilot --allow-all-paths --no-color",
+                     {} --allow-all-paths --no-color",
                     shell_escape::escape(home_str.clone().into()),
                     shell_escape::escape(home_str.into()),
                     shell_escape::escape(base_url.into()),
+                    self.agent_launch_words("copilot"),
                 ))
             }
             AgentType::Amp => {
@@ -2544,15 +2666,26 @@ impl NativeTuiHarness {
     /// trust dialog. The recorder spawns codex with `cwd = working_dir`, so the
     /// project key must match that path (canonicalized to survive symlinked temp
     /// roots). Any `-c` overrides on the command line still merge over this file.
+    ///
+    /// Two Windows-specific details are load-bearing, both verified first-hand on
+    /// Windows 11 (2026-08-17):
+    ///
+    /// * The key must be SERIALIZED through `toml`, never string-formatted into a
+    ///   TOML *basic* string. Inside `"…"` every backslash introduces an escape,
+    ///   so a Windows project path such as `C:\Users\…` contains `\U`, which TOML
+    ///   reads as the start of a `\UXXXXXXXX` code point and rejects. Codex then
+    ///   fails to load its config and exits 1 during startup — printing nothing
+    ///   beyond its unrelated "could not create PATH aliases" warning, which is
+    ///   why this looked for a long time like a codex-side PATH-alias defect.
+    ///   `toml` emits the escapes correctly on every platform.
+    /// * `dunce::canonicalize`, not `Path::canonicalize`: the latter returns the
+    ///   `\\?\`-prefixed verbatim form on Windows, which never equals the plain
+    ///   cwd codex compares against, so the trust entry would silently not match
+    ///   and codex would sit on its trust dialog. `dunce` still resolves symlinks
+    ///   (needed on macOS, where the temp root is `/var` -> `/private/var`).
     fn write_codex_trust_config(&self, codex_home: &Path) -> Result<()> {
-        let project = self
-            .working_dir
-            .canonicalize()
-            .unwrap_or_else(|_| self.working_dir.clone())
-            .to_string_lossy()
-            .to_string();
+        let contents = codex_trust_config_contents(&self.working_dir)?;
         let config_path = codex_home.join("config.toml");
-        let contents = format!("[projects.\"{project}\"]\ntrust_level = \"trusted\"\n");
         fs::write(&config_path, contents)
             .with_context(|| format!("write codex trust config at {}", config_path.display()))?;
         Ok(())
@@ -3692,6 +3825,135 @@ impl NativeTuiHarness {
         }
     }
 
+    /// True when real Claude Code's native TUI has MOUNTED its input composer.
+    ///
+    /// Claude paints its welcome banner ("Welcome back!", the tips panel, the
+    /// model line) several seconds before the composer exists, and keystrokes
+    /// delivered in that window are silently discarded: the composer stays empty,
+    /// no turn ever starts, and the proxy never sees a request. The composer's
+    /// prompt glyph `❯` — drawn between the two full-width rules of the input box
+    /// — is the first on-screen evidence that input is accepted. Captured
+    /// first-hand from claude-code 2.1.220 driven under `ah agent record` on
+    /// Windows 11 (2026-08-17), where the blind 5s settle lost the race and the
+    /// final screen showed the banner with an EMPTY composer.
+    fn claude_composer_ready_on_screen(screen: &str) -> bool {
+        screen.contains('❯')
+    }
+
+    fn claude_composer_visible(&self) -> bool {
+        self.recorder_screen_text()
+            .as_deref()
+            .map(Self::claude_composer_ready_on_screen)
+            .unwrap_or(false)
+    }
+
+    /// Wait for real Claude's composer to finish mounting before injecting the
+    /// prompt. The caller owns the deadline so startup readiness and question
+    /// recognition share ONE bounded interaction budget instead of stacking
+    /// independent waits (same contract as [`Self::wait_for_qwen_composer_until`]).
+    async fn wait_for_claude_composer_until(&self, deadline: Instant) -> Result<()> {
+        loop {
+            if self.claude_composer_visible() {
+                info!("Claude native-TUI composer is mounted and ready for input");
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                anyhow::bail!(
+                    "Claude native-TUI composer did not become ready before the interaction \
+                     deadline (proxy_received_request={}, ahr={}, request_log={})",
+                    self.proxy_received_agent_request(),
+                    self.ahr_output_file
+                        .as_deref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "<none>".to_string()),
+                    self.proxy_request_log_path().display(),
+                );
+            }
+            tokio::time::sleep(std::cmp::min(
+                Duration::from_millis(100),
+                deadline.saturating_duration_since(now),
+            ))
+            .await;
+        }
+    }
+
+    /// Inject `prompt` and CONFIRM the agent actually started a turn, re-injecting
+    /// on a bounded schedule until it does.
+    ///
+    /// A native TUI can silently swallow injected keystrokes even after its
+    /// composer has painted: nothing echoes, no turn starts, and the recording
+    /// simply stops growing. Observed first-hand for real claude-code 2.1.220
+    /// under `ah agent record` on Windows 11 (2026-08-17) — the composer was
+    /// mounted (its `❯` glyph on screen), the recorder accepted the `InjectInput`
+    /// frames, and claude neither echoed the text nor called the LLM. The same
+    /// binary, command line and injection timing work on the sibling drive, so
+    /// this is a delivery race rather than a readiness one, and an extra settle
+    /// does NOT fix it (verified with a 10s extra settle).
+    ///
+    /// The authoritative proof that the prompt landed is the mock LLM proxy
+    /// receiving the agent's request — the same signal the drive's failure
+    /// message already reports as `phase`. Re-injecting is safe precisely because
+    /// it is gated on that signal being ABSENT: if nothing reached the model, no
+    /// turn is in flight to duplicate.
+    async fn send_prompt_until_agent_requests(
+        &self,
+        prompt: &str,
+        deadline: Instant,
+    ) -> Result<()> {
+        // Long enough to cover a healthy inject → submit → first request (~3s for
+        // claude on this host) without stalling the shared interaction budget.
+        const ATTEMPT_WINDOW: Duration = Duration::from_secs(8);
+        let mut attempt = 0usize;
+        loop {
+            attempt += 1;
+            self.send_pty_input(prompt)?;
+            let window_end = std::cmp::min(Instant::now() + ATTEMPT_WINDOW, deadline);
+            loop {
+                if self.proxy_received_agent_request() {
+                    if attempt > 1 {
+                        info!(
+                            attempt,
+                            "prompt injection started a turn after re-injection"
+                        );
+                    }
+                    return Ok(());
+                }
+                let now = Instant::now();
+                if now >= window_end {
+                    break;
+                }
+                tokio::time::sleep(std::cmp::min(
+                    Duration::from_millis(200),
+                    window_end.saturating_duration_since(now),
+                ))
+                .await;
+            }
+            if Instant::now() >= deadline {
+                anyhow::bail!(
+                    "{:?} did not start a turn after {attempt} prompt injection(s) before the \
+                     interaction deadline (request_log={})",
+                    self.agent_type,
+                    self.proxy_request_log_path().display(),
+                );
+            }
+            warn!(
+                attempt,
+                agent = ?self.agent_type,
+                "injected prompt did not start a turn (no agent request); re-injecting"
+            );
+        }
+    }
+
+    /// Whether this harness can observe the agent's live screen at all — the
+    /// recorder must be in use AND writing an `.ahr`, since
+    /// [`Self::recorder_screen_text`] replays that file. Screen-gated readiness
+    /// waits must be skipped otherwise, or they would spin to their deadline on
+    /// the plain (non-recorder) paths that other native-TUI tests drive.
+    fn can_observe_recorder_screen(&self) -> bool {
+        self.use_recorder && self.ahr_output_file.is_some()
+    }
+
     /// True when the recorder's live screen shows amp's MOUNTED interactive
     /// composer — the point at which typed keystrokes reach the input box and a
     /// separate Enter submits the turn. amp's composer footer renders
@@ -4462,6 +4724,8 @@ impl TestHarness for NativeTuiHarness {
 
         let qwen_interaction_deadline =
             matches!(self.agent_type, AgentType::Qwen).then(|| Instant::now() + self.timeout);
+        let claude_interaction_deadline =
+            matches!(self.agent_type, AgentType::ClaudeCode).then(|| Instant::now() + self.timeout);
 
         // Capture the initial prompt BEFORE spawning the agent so command builders
         // that bake the prompt into the launch command line (RA-Goose:
@@ -4510,6 +4774,19 @@ impl TestHarness for NativeTuiHarness {
             self.wait_for_qwen_composer_until(
                 qwen_interaction_deadline
                     .context("Qwen interaction deadline was not initialized")?,
+            )
+            .await?;
+            self.send_pty_input(prompt)?;
+        } else if matches!(self.agent_type, AgentType::ClaudeCode)
+            && self.can_observe_recorder_screen()
+        {
+            // Real Claude's composer mounts several seconds after its banner is
+            // painted; a blind settle races that and the prompt is dropped (empty
+            // composer, no turn, no proxy request). Gate on the composer the same
+            // way the amp/cursor/qwen arms do.
+            self.wait_for_claude_composer_until(
+                claude_interaction_deadline
+                    .context("Claude interaction deadline was not initialized")?,
             )
             .await?;
             self.send_pty_input(prompt)?;
@@ -4658,8 +4935,19 @@ impl NativeTuiHarness {
 
         if matches!(self.agent_type, AgentType::Qwen) {
             self.wait_for_qwen_composer_until(deadline).await?;
+            self.send_pty_input(prompt)?;
+        } else if matches!(self.agent_type, AgentType::ClaudeCode)
+            && self.can_observe_recorder_screen()
+        {
+            // Real Claude needs BOTH gates: its composer mounts after the banner
+            // (readiness), and even a mounted composer can silently swallow the
+            // injected keystrokes (delivery). See
+            // `send_prompt_until_agent_requests`.
+            self.wait_for_claude_composer_until(deadline).await?;
+            self.send_prompt_until_agent_requests(prompt, deadline).await?;
+        } else {
+            self.send_pty_input(prompt)?;
         }
-        self.send_pty_input(prompt)?;
 
         // The AHR stream is the authoritative surface for this flow. Wait until
         // the production recognizer sees the parked question, deliver the answer,
@@ -4779,10 +5067,10 @@ pub struct NativeTuiHarnessBuilder {
     /// default 120x40 recorder size. Only meaningful with `use_recorder`.
     recorder_size: Option<(u16, u16)>,
 
-    /// Optional pinned agent binary (a specific installed version). See
-    /// [`NativeTuiHarness::agent_binary_override`]. Set via
-    /// [`Self::agent_binary_override`]; only takes effect with `use_recorder`.
-    agent_binary_override: Option<PathBuf>,
+    /// Optional pinned agent launch (a specific installed version). See
+    /// [`NativeTuiHarness::agent_launch_override`]. Set via
+    /// [`Self::agent_launch_override`]; only takes effect with `use_recorder`.
+    agent_launch_override: Option<ResolvedAgentLaunch>,
 }
 
 impl NativeTuiHarnessBuilder {
@@ -4803,18 +5091,22 @@ impl NativeTuiHarnessBuilder {
             native_tui_auto_answer: false,
             native_tui_question_flow: false,
             recorder_size: None,
-            agent_binary_override: None,
+            agent_launch_override: None,
         }
     }
 
-    /// Pin the agent binary to a specific installed version (Agent-Test-Matrix-
-    /// Completion M8 native-TUI latest-version matrix). The path is a resolved
-    /// per-version CLI binary (e.g. `<install_dir>/bin/gemini`); the harness
-    /// prepends its parent directory to `PATH` for the recorder-launched agent so
-    /// `binary_name()` resolves to this exact version. Only takes effect with
+    /// Pin the agent to a specific installed version (Agent-Test-Matrix-
+    /// Completion M8 native-TUI latest-version matrix).
+    ///
+    /// `launch` is a resolved per-version launch from
+    /// [`crate::version_matrix::resolve_agent_launch_in_install`] — either a
+    /// native binary (`<install_dir>/bin/gemini`) or an npm node-wrap (`node
+    /// <install_dir>/node_modules/.../cli.js`). The harness substitutes it for
+    /// the bare agent name in the recorder's command string, so the pinned build
+    /// runs with no PATH lookup in between. Only takes effect with
     /// `use_recorder` (implied by `native_tui_auto_answer`).
-    pub fn agent_binary_override(mut self, binary: PathBuf) -> Self {
-        self.agent_binary_override = Some(binary);
+    pub fn agent_launch_override(mut self, launch: ResolvedAgentLaunch) -> Self {
+        self.agent_launch_override = Some(launch);
         self
     }
 
@@ -5046,7 +5338,7 @@ impl NativeTuiHarnessBuilder {
         );
         harness.set_native_tui_auto_answer(self.native_tui_auto_answer);
         harness.set_native_tui_question_flow(self.native_tui_question_flow);
-        harness.set_agent_binary_override(self.agent_binary_override);
+        harness.set_agent_launch_override(self.agent_launch_override);
         if let Some((cols, rows)) = self.recorder_size {
             harness.set_recorder_size(cols, rows);
         }
@@ -5114,6 +5406,57 @@ mod tests {
         Ok(shell_words::split(command)?
             .into_iter()
             .find_map(|token| token.strip_prefix(&prefix).map(str::to_owned)))
+    }
+
+    /// REGRESSION: the codex trust `config.toml` must PARSE and its project key
+    /// must round-trip to the exact directory codex is launched in.
+    ///
+    /// The previous `format!("[projects.\"{project}\"]")` produced a TOML *basic*
+    /// string, in which every backslash of a Windows path is an escape introducer:
+    /// `C:\Users\…` carries `\U`, which TOML reads as the start of a
+    /// `\UXXXXXXXX` code point and rejects. Real codex-cli 0.144.1 then failed to
+    /// load its config and exited 1 during startup under `ah agent record`,
+    /// leaving only its unrelated "could not create PATH aliases" warning on the
+    /// terminal — the whole `e2e_native_tui_question_human_path_codex` leg was
+    /// gated on Windows for that misattributed symptom.
+    ///
+    /// Asserting a round-trip (rather than the exact bytes) keeps this honest on
+    /// every platform: it fails both if the key stops parsing and if it parses to
+    /// a path codex would not match against its cwd.
+    #[test]
+    fn codex_trust_config_key_round_trips_for_the_launch_directory() -> Result<()> {
+        let temp = TempDir::new()?;
+        let working_dir = temp.path().join("project dir");
+        fs::create_dir_all(&working_dir)?;
+
+        let contents = codex_trust_config_contents(&working_dir)?;
+        let parsed: toml::Value =
+            toml::from_str(&contents).with_context(|| format!("codex trust config: {contents}"))?;
+
+        let projects = parsed
+            .get("projects")
+            .and_then(toml::Value::as_table)
+            .context("codex trust config has no [projects] table")?;
+        let (key, entry) =
+            projects.iter().next().context("codex trust config has no project entry")?;
+
+        // The key must be the very path the recorder passes as the child's cwd —
+        // never the `\\?\` verbatim form, which codex would not match.
+        let expected = dunce::canonicalize(&working_dir)
+            .unwrap_or_else(|_| working_dir.clone())
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(key.as_str(), expected, "codex trust project key");
+        assert!(
+            !key.starts_with(r"\\?\"),
+            "codex trust project key must not be a Windows verbatim path: {key}"
+        );
+        assert_eq!(
+            entry.get("trust_level").and_then(toml::Value::as_str),
+            Some("trusted"),
+            "codex trust level"
+        );
+        Ok(())
     }
 
     /// The recorder and its native-session watcher must receive the same
@@ -5903,6 +6246,150 @@ mod tests {
             panic!("MockAgent should not build a NativeTuiHarness");
         };
         assert!(err.to_string().contains("MockAgent does not support NativeTuiHarness"));
+
+        Ok(())
+    }
+
+    /// Build a harness for `agent_type` and return the argv its recorder command
+    /// string reduces to, using the SAME parse the Windows recorder path applies
+    /// (`split_recorder_command`) so the assertion sees exactly the program and
+    /// arguments `ah agent record` would be handed.
+    async fn pinned_command_argv(
+        agent_type: AgentType,
+        auto_answer: bool,
+        launch: Option<ResolvedAgentLaunch>,
+    ) -> Result<Vec<String>> {
+        let temp_dir = TempDir::new()?;
+        let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
+        let mut builder = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(agent_type)
+            .working_dir(temp_dir.path().to_path_buf())
+            .proxy_port(12399)
+            .native_tui_auto_answer(auto_answer);
+        if let Some(launch) = launch {
+            builder = builder.agent_launch_override(launch);
+        }
+        let harness = builder.build().await?;
+        // The OpenCode branch reads a config path that `build_agent_command`
+        // normally generates; this test only exercises the string builder.
+        if matches!(agent_type, AgentType::OpenCode) {
+            *harness.opencode_config_path.lock().unwrap() =
+                Some(temp_dir.path().join("opencode.json"));
+        }
+        let command = harness.build_agent_command_string()?;
+        let (_, argv) = crate::recorder_handle::split_recorder_command(&command)?;
+        Ok(argv)
+    }
+
+    /// A pinned NODE-WRAPPED launch (the shape every npm-installed agent
+    /// resolves to) must reach the recorder as `node <js entry>` — program AND
+    /// argument prefix — for every agent the harness claims to pin.
+    ///
+    /// This is the regression guard for the whole pinning mechanism: an agent
+    /// listed in `threads_pinned_launch` whose branch still bakes in a bare name
+    /// would run the ambient PATH build while the matrix reported a pinned
+    /// version. Here that shows up as `argv[0]` being the agent name instead of
+    /// `node`.
+    #[tokio::test]
+    async fn pinned_node_wrapped_launch_reaches_the_recorder_as_node_plus_entry() -> Result<()> {
+        let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
+        if !scenario_path.exists() {
+            info!("SKIP: Scenario file not found");
+            return Ok(());
+        }
+
+        // A path with a backslash and a space: proves the launch survives the
+        // POSIX re-split intact (an unescaped Windows path would lose its
+        // separators, an unquoted space would split into two argv entries).
+        let js_entry = PathBuf::from(r"D:\install dir\node_modules\pkg\cli.js");
+        let launch = ResolvedAgentLaunch::node_wrapped(js_entry.clone());
+
+        for (agent_type, auto_answer) in [
+            (AgentType::Gemini, true),
+            (AgentType::Qwen, true),
+            (AgentType::Copilot, true),
+            (AgentType::Goose, true),  // `goose run --interactive` branch
+            (AgentType::Goose, false), // plain branch
+            (AgentType::OpenCode, true),
+        ] {
+            assert!(
+                NativeTuiHarness::threads_pinned_launch(agent_type),
+                "{agent_type:?} must be declared pinnable for this case to be meaningful"
+            );
+            let argv = pinned_command_argv(agent_type, auto_answer, Some(launch.clone())).await?;
+            assert_eq!(
+                argv.first().map(String::as_str),
+                Some("node"),
+                "{agent_type:?} (auto_answer={auto_answer}) must launch the PINNED node-wrap, not \
+                 a bare agent name resolved from PATH; argv={argv:?}"
+            );
+            assert_eq!(
+                argv.get(1).map(String::as_str),
+                Some(js_entry.to_string_lossy().as_ref()),
+                "{agent_type:?} (auto_answer={auto_answer}) dropped or mangled the node-wrap's \
+                 argument prefix; argv={argv:?}"
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Without a pin, every branch must keep naming the agent exactly as it
+    /// always has — the unpinned command string (i.e. every other test in the
+    /// suite, on every platform) is untouched by the pinning mechanism.
+    #[tokio::test]
+    async fn unpinned_launch_still_names_the_agent_by_its_bare_name() -> Result<()> {
+        let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
+        if !scenario_path.exists() {
+            info!("SKIP: Scenario file not found");
+            return Ok(());
+        }
+
+        for (agent_type, auto_answer, expected) in [
+            (AgentType::Gemini, true, "gemini"),
+            (AgentType::Qwen, true, "qwen"),
+            (AgentType::Copilot, true, "copilot"),
+            (AgentType::Goose, true, AgentType::Goose.binary_name()),
+            (AgentType::Goose, false, AgentType::Goose.binary_name()),
+            (AgentType::OpenCode, true, AgentType::OpenCode.binary_name()),
+        ] {
+            let argv = pinned_command_argv(agent_type, auto_answer, None).await?;
+            assert_eq!(
+                argv.first().map(String::as_str),
+                Some(expected),
+                "unpinned {agent_type:?} (auto_answer={auto_answer}) must keep its bare name; \
+                 argv={argv:?}"
+            );
+        }
+
+        Ok(())
+    }
+
+    /// An agent whose branch does not thread the pinned launch must REFUSE the
+    /// pin rather than silently ignore it and run the ambient build.
+    #[tokio::test]
+    async fn pinning_an_unthreaded_agent_fails_loudly() -> Result<()> {
+        let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
+        if !scenario_path.exists() {
+            info!("SKIP: Scenario file not found");
+            return Ok(());
+        }
+
+        assert!(
+            !NativeTuiHarness::threads_pinned_launch(AgentType::ClaudeCode),
+            "this case needs an agent that does NOT thread the pin"
+        );
+        let launch = ResolvedAgentLaunch::native(PathBuf::from(r"D:\installs\2.0.0\claude.exe"));
+        let result = pinned_command_argv(AgentType::ClaudeCode, true, Some(launch)).await;
+
+        let Err(error) = result else {
+            panic!("pinning an unthreaded agent must not silently succeed");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("cannot pin") && message.contains("would be dropped"),
+            "the refusal must explain that the pin would be dropped; got: {message}"
+        );
 
         Ok(())
     }

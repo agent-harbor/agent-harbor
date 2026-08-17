@@ -479,13 +479,17 @@ ah-fs-snapshots = { workspace = true }
 # Stuck binaries for anti-halting E2E tests (M33)
 stuck-binaries = { workspace = true }
 
+# TOML the harness both WRITES and reads back. Writing matters most: agent config
+# files keyed by a filesystem path (codex's `[projects.<cwd>]` trust table) must
+# be serialized, never string-formatted — a Windows path interpolated into a TOML
+# basic string turns `C:\Users\…` into the invalid escape `\U…` and the agent
+# refuses to start. Reading covers the EX5b `[extras] default` assertions.
+toml = { workspace = true }
+
 [dev-dependencies]
 mock-agent = { workspace = true }
 # Additional test dependencies if needed
 serial_test = { workspace = true }
-# EX5b (`extras_cli_add_from_file`): parse the user-scope `[extras] default`
-# array to assert `ah extras add --from` appended the Extra.
-toml = { workspace = true }
 
 # Stuck command scenario tests (M33)
 [[test]]
