@@ -2010,11 +2010,16 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
         root: Option<std::process::Child>,
         descendant: Option<TrackedProcess>,
         namespace_client: Option<std::process::Child>,
-        replacement_pid_file: Option<PathBuf>,
+        foreign_namespace_client: Option<std::process::Child>,
+        partial_namespace_client: Option<std::process::Child>,
+        namespace: Option<TestDaemonEnvironment>,
     }
 
     impl Drop for FixtureProcesses {
         fn drop(&mut self) {
+            if let Some(namespace) = self.namespace.take() {
+                let _ = namespace.terminate();
+            }
             if let Some(identity) = self
                 .descendant
                 .take()
@@ -2024,18 +2029,15 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
                     libc::kill(identity.pid, libc::SIGKILL);
                 }
             }
-            if let Some(path) = self.replacement_pid_file.take() {
-                let replacement_pid = std::fs::read_to_string(path)
-                    .ok()
-                    .and_then(|value| value.trim().parse::<i32>().ok())
-                    .filter(|pid| *pid > 1);
-                if let Some(pid) = replacement_pid {
-                    unsafe {
-                        libc::kill(pid, libc::SIGKILL);
-                    }
-                }
-            }
             if let Some(mut client) = self.namespace_client.take() {
+                let _ = client.kill();
+                let _ = client.wait();
+            }
+            if let Some(mut client) = self.foreign_namespace_client.take() {
+                let _ = client.kill();
+                let _ = client.wait();
+            }
+            if let Some(mut client) = self.partial_namespace_client.take() {
                 let _ = client.kill();
                 let _ = client.wait();
             }
@@ -2061,7 +2063,9 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
             root: Some(
                 std::process::Command::new(&shell)
                     .arg("-c")
-                    .arg("sleep 300 & child=$!; printf '%s\\n' \"$child\" > \"$1\"; wait")
+                    .arg(
+                        "sh -c 'trap \"\" TERM; while :; do sleep 300; done' & child=$!; printf '%s\\n' \"$child\" > \"$1\"; wait",
+                    )
                     .arg("ah-test-daemon-fixture")
                     .arg(&ready_file)
                     .args([
@@ -2073,6 +2077,11 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
                         OsStr::new("--control-sock"),
                         runtime.daemon_control_sock.as_os_str(),
                     ])
+                    // Every real daemon descendant inherits these endpoints.
+                    // Keep the TERM-resistant fixture faithful so a child that
+                    // reparents during escalation remains namespace-discoverable.
+                    .env("AH_DAEMON_PID_FILE", &runtime.daemon_pid_file)
+                    .env("AH_DAEMON_CONTROL_SOCK", &runtime.daemon_control_sock)
                     .stdout(stdout)
                     .stderr(stderr)
                     .spawn()
@@ -2080,7 +2089,13 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
             ),
             descendant: None,
             namespace_client: None,
-            replacement_pid_file: Some(replacement_pid_file.clone()),
+            foreign_namespace_client: None,
+            partial_namespace_client: None,
+            namespace: Some(TestDaemonEnvironment::new(
+                runtime.daemon_pid_file.clone(),
+                runtime.daemon_control_sock.clone(),
+                shell.clone(),
+            )),
         };
         let root_pid = fixture.root.as_ref().expect("fixture root").id();
         let ready_deadline = Instant::now() + Duration::from_secs(2);
@@ -2139,6 +2154,37 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
             std::thread::sleep(Duration::from_millis(10));
         }
 
+        // A detached helper can carry the exact namespace endpoints without
+        // sharing the daemon executable. This mirrors loop campaigns that
+        // launch `ah-rest-server` and then reparent it before harness Drop.
+        let sleep = which::which("sleep").context("locate foreign namespace fixture")?;
+        fixture.foreign_namespace_client = Some(
+            std::process::Command::new(sleep)
+                .arg("300")
+                .env("AH_DAEMON_PID_FILE", &runtime.daemon_pid_file)
+                .env("AH_DAEMON_CONTROL_SOCK", &runtime.daemon_control_sock)
+                .spawn()
+                .context("spawn foreign-executable namespace client fixture")?,
+        );
+        let foreign_namespace_client_pid =
+            fixture.foreign_namespace_client.as_ref().expect("foreign client fixture").id();
+        let foreign_namespace_client = capture_process(foreign_namespace_client_pid as i32)?;
+
+        // One endpoint is not namespace ownership. This process deliberately
+        // shares the PID-file value but not the control endpoint and must stay
+        // live while the exact namespace is reclaimed.
+        fixture.partial_namespace_client = Some(
+            std::process::Command::new(which::which("sleep")?)
+                .arg("300")
+                .env("AH_DAEMON_PID_FILE", &runtime.daemon_pid_file)
+                .env_remove("AH_DAEMON_CONTROL_SOCK")
+                .spawn()
+                .context("spawn partial namespace false-positive fixture")?,
+        );
+        let partial_namespace_client_pid =
+            fixture.partial_namespace_client.as_ref().expect("partial client fixture").id();
+        let partial_namespace_client = capture_process(partial_namespace_client_pid as i32)?;
+
         write_pid_file_atomic(
             &runtime.daemon_pid_file,
             &DaemonPidFile {
@@ -2168,12 +2214,25 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
             terminated.contains(&namespace_client_pid) && terminated.contains(&replacement_pid),
             "cleanup did not capture namespace client {namespace_client_pid} and replacement daemon {replacement_pid}: {terminated:?}"
         );
+        anyhow::ensure!(
+            terminated.contains(&foreign_namespace_client_pid),
+            "cleanup did not capture foreign-executable namespace client {foreign_namespace_client_pid}: {terminated:?}"
+        );
+        anyhow::ensure!(
+            !terminated.contains(&partial_namespace_client_pid)
+                && process_exists(partial_namespace_client),
+            "cleanup crossed into partial namespace client {partial_namespace_client_pid}: {terminated:?}"
+        );
         let status = fixture.root.as_mut().expect("fixture root").wait()?;
         fixture.root = None;
         let client_status = fixture.namespace_client.as_mut().expect("client fixture").wait()?;
         fixture.namespace_client = None;
-        fixture.replacement_pid_file = None;
-
+        let foreign_client_status = fixture
+            .foreign_namespace_client
+            .as_mut()
+            .expect("foreign client fixture")
+            .wait()?;
+        fixture.foreign_namespace_client = None;
         let gone_deadline = Instant::now() + Duration::from_secs(2);
         while process_exists(descendant) && Instant::now() < gone_deadline {
             std::thread::sleep(Duration::from_millis(10));
@@ -2182,7 +2241,48 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
             !process_exists(descendant),
             "daemon fixture descendant {descendant_pid} survived cleanup"
         );
+        anyhow::ensure!(
+            !process_exists(foreign_namespace_client),
+            "foreign-executable namespace client {foreign_namespace_client_pid} survived cleanup"
+        );
         fixture.descendant = None;
+
+        let stale_runtime = IsolatedAhRuntime::new(&temp_dir.path().join("stale-pid"))?;
+        write_pid_file_atomic(
+            &stale_runtime.daemon_pid_file,
+            &DaemonPidFile {
+                pid: partial_namespace_client_pid,
+                version: "test-fixture".to_string(),
+                started_at: "test-fixture".to_string(),
+                control_sock: stale_runtime.daemon_control_sock.clone(),
+                rest: None,
+                fleet: None,
+                acp_sock: None,
+                task_manager_sock: None,
+            },
+        )?;
+        let stale_guard = TestDaemonEnvironment::new(
+            stale_runtime.daemon_pid_file.clone(),
+            stale_runtime.daemon_control_sock.clone(),
+            which::which("sleep")?,
+        );
+        let stale_error = stale_guard
+            .terminate()
+            .expect_err("a stale PID file without both endpoint assignments must be rejected");
+        anyhow::ensure!(
+            stale_error.to_string().contains("does not match the owned test daemon"),
+            "unexpected stale-PID diagnostic: {stale_error:#}"
+        );
+        anyhow::ensure!(
+            process_exists(partial_namespace_client),
+            "stale PID-file rejection signaled an unowned process"
+        );
+        let partial_status = {
+            let client = fixture.partial_namespace_client.as_mut().expect("partial client fixture");
+            client.kill()?;
+            client.wait()?
+        };
+        fixture.partial_namespace_client = None;
 
         let caller_runtime = IsolatedAhRuntime::new(&temp_dir.path().join("caller"))?;
         write_pid_file_atomic(
@@ -2211,7 +2311,7 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
         );
 
         log.replace(&format!(
-            "root_pid={root_pid}\ndescendant_pid={descendant_pid}\nroot_status={status}\nnamespace_client_pid={namespace_client_pid}\nnamespace_client_status={client_status}\nreplacement_pid={replacement_pid}\nterminated={terminated:?}\ncaller_pid={}\ncaller_rejected=true\n",
+            "root_pid={root_pid}\ndescendant_pid={descendant_pid}\nterm_resistant_descendant=true\nroot_status={status}\nnamespace_client_pid={namespace_client_pid}\nnamespace_client_status={client_status}\nforeign_namespace_client_pid={foreign_namespace_client_pid}\nforeign_namespace_client_status={foreign_client_status}\npartial_namespace_client_pid={partial_namespace_client_pid}\npartial_namespace_client_status={partial_status}\nstale_pid_rejected=true\nreplacement_pid={replacement_pid}\nterminated={terminated:?}\ncaller_pid={}\ncaller_rejected=true\n",
             std::process::id()
         ));
         Ok(())

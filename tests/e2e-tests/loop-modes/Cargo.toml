@@ -12,6 +12,7 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
+ah-daemon = { workspace = true, features = ["test-support"] }
 ah-test-paths = { workspace = true }
 anyhow = { workspace = true }
 # Skips are RECORDED rather than printed: `just test-results` reports them, so a
@@ -28,3 +29,7 @@ tempfile = { workspace = true }
 # `reqwest`: this harness is synchronous and carries no tokio runtime.
 ureq = { workspace = true }
 which = { workspace = true }
+
+[dev-dependencies]
+sysinfo = { workspace = true }
+uuid = { workspace = true }

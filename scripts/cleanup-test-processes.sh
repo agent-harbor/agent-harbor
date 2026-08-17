@@ -21,6 +21,12 @@ if [[ -z "$repo_root" ]]; then
   repo_root="$(cd "$script_dir/.." && pwd)"
 fi
 repo_hash="$(printf '%s' "$repo_root" | md5sum | cut -c1-8)"
+test_target_root="${CARGO_TARGET_DIR:-$repo_root/target}"
+case "$test_target_root" in
+/* | [A-Za-z]:[/\\]*) ;;
+*) test_target_root="$repo_root/$test_target_root" ;;
+esac
+suite_tmp_root="${AH_TEST_TMPDIR:-}"
 suite_run_id="${AH_TEST_SUITE_RUN_ID:-}"
 suite_owner_pid="${AH_TEST_SUITE_OWNER_PID:-}"
 suite_owner_start_time="${AH_TEST_SUITE_OWNER_START_TIME:-}"
@@ -167,6 +173,35 @@ candidate_is_owned_by_cleanup_invocation() {
   ! another_live_suite_is_registered
 }
 
+candidate_is_current_suite_process() {
+  local pid="$1" proc_source_row="$2" args="$3"
+
+  if [[ "$proc_source_row" == "1" && -r "/proc/$pid/environ" ]]; then
+    read_proc_suite_identity "$pid"
+    [[ -n "$suite_run_id" && "$proc_suite_run_id" == "$suite_run_id" &&
+      "$proc_suite_owner_pid" == "$suite_owner_pid" &&
+      "$proc_suite_owner_start_time" == "$suite_owner_start_time" ]]
+    return
+  fi
+
+  # On platforms without /proc, the wrapper's unique current-run temp root is
+  # the strongest available identity. Do not broaden this to a worktree hash:
+  # that would claim a process from an older or concurrently running suite.
+  [[ -n "$suite_tmp_root" && "$args" == *"$suite_tmp_root/"* ]]
+}
+
+candidate_is_current_suite_or_stale_startup_process() {
+  local pid="$1" proc_source_row="$2" args="$3"
+
+  # run-test-suite.sh invokes cleanup once before assigning AH_TEST_TMPDIR so
+  # an interrupted predecessor can be reclaimed. Once this invocation has a
+  # temp root, fail closed to that exact run instead of accepting a sibling
+  # such as run-1234 for run-123. emit_candidate_if_owned still verifies the
+  # inherited owner tuple on Linux, or the live-suite registry elsewhere.
+  [[ -z "$suite_tmp_root" ]] ||
+    candidate_is_current_suite_process "$pid" "$proc_source_row" "$args"
+}
+
 emit_candidate_if_owned() {
   local pid="$1" proc_source_row="$2"
   if candidate_is_owned_by_cleanup_invocation "$pid" "$proc_source_row"; then
@@ -189,7 +224,7 @@ proc_source() {
       continue
     fi
     case "$comm" in
-    ah | llm-api-proxy | ah-fs-snapshot* | agentfs-daemon | node | wezterm-mux-ser) ;;
+    ah | ah-rest-server | scripted-agent | amp | claude | codex | copilot | gemini | llm-api-proxy | ah-fs-snapshot* | agentfs-daemon | node | wezterm-mux-ser) ;;
     *) continue ;;
     esac
 
@@ -488,6 +523,19 @@ is_owned_proc_daemon_child() {
   return 1
 }
 
+is_private_loop_namespace_helper() {
+  local args="$1" helper
+  for helper in ah-rest-server scripted-agent amp claude codex copilot gemini; do
+    if [[ "$args" == *"/.aht-${repo_hash}/run-"*"/bin/$helper" ||
+      "$args" == *"/.aht-${repo_hash}/run-"*"/bin/$helper "* ||
+      "$args" == *"/.aht-${repo_hash}/run-"*"/rest-server-bin/$helper" ||
+      "$args" == *"/.aht-${repo_hash}/run-"*"/rest-server-bin/$helper "* ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 collect_test_pids() {
   local pid ppid args socket_path socket_dir proc_source_row
   while read -r pid ppid args; do
@@ -507,23 +555,75 @@ collect_test_pids() {
       continue
     fi
 
-    if [[ "$proc_source_row" == "1" ]] && is_owned_proc_daemon_child "$pid"; then
+    # Every process in this narrow comm set that carries the exact current
+    # wrapper identity is owned by this test run. This catches detached helper
+    # executables such as `ah-rest-server` whose argv has no namespace path.
+    if [[ "$proc_source_row" == "1" ]] &&
+      candidate_is_current_suite_process "$pid" "$proc_source_row" "$args"; then
       emit_candidate_if_owned "$pid" "$proc_source_row"
       continue
     fi
-    if [[ "$proc_source_row" == "0" ]] && is_owned_daemon_child "$args"; then
+
+    # Linux can prove the exact wrapper run from the process environment.
+    # Once that tuple matches, every `ah` launched from this suite's configured
+    # artifact root is owned, including recorders whose test parent was killed
+    # by nextest before Rust Drop could walk the descendant tree.
+    # ps-only platforms cannot inspect the suite tuple. A recorder is still
+    # attributable when both its cached executable and one of its repository /
+    # recording arguments name this worktree's private test-run namespace.
+    if [[ "$args" == "$test_target_root"/*"/ah agent record "* &&
+      "$args" == *"/.aht-${repo_hash}/run-"* ]] &&
+      candidate_is_current_suite_or_stale_startup_process "$pid" "$proc_source_row" "$args"; then
+      emit_candidate_if_owned "$pid" "$proc_source_row"
+      continue
+    fi
+
+    # Loop-mode provider shims and the private standalone REST-server image live
+    # below a unique worktree-hashed test root. They can remain blocked or
+    # reparented if nextest terminates their Rust owner; retain that exact temp
+    # root proof on ps-only platforms and revalidate the suite tuple from /proc
+    # on Linux before every signal.
+    if is_private_loop_namespace_helper "$args" &&
+      candidate_is_current_suite_or_stale_startup_process "$pid" "$proc_source_row" "$args"; then
+      emit_candidate_if_owned "$pid" "$proc_source_row"
+      continue
+    fi
+
+    if [[ "$proc_source_row" == "1" ]] && is_owned_proc_daemon_child "$pid" &&
+      candidate_is_current_suite_or_stale_startup_process "$pid" "$proc_source_row" "$args"; then
+      emit_candidate_if_owned "$pid" "$proc_source_row"
+      continue
+    fi
+    if [[ "$proc_source_row" == "0" ]] && is_owned_daemon_child "$args" &&
+      candidate_is_current_suite_or_stale_startup_process "$pid" "$proc_source_row" "$args"; then
       emit_candidate_if_owned "$pid" "$proc_source_row"
       continue
     fi
 
     # Quoted literal segments are intentionally interleaved with glob segments.
     # shellcheck disable=SC2027
-    if [[ "$args" == "$repo_root"/target/*"/ah --log-file "$repo_root"/target/test-logs/"*" server start "* ]]; then
+    # `just test-*` may place artifacts in the shared CARGO_TARGET_DIR cache
+    # instead of `<worktree>/target`. The private log path remains the
+    # ownership-bearing half of this match; accepting the configured artifact
+    # root ensures a nextest timeout cannot strand a detached modern daemon.
+    if [[ "$args" == "$repo_root"/target/*"/ah --log-file "$repo_root"/target/test-logs/"*" server start "* ]] &&
+      candidate_is_current_suite_or_stale_startup_process "$pid" "$proc_source_row" "$args"; then
+      emit_candidate_if_owned "$pid" "$proc_source_row"
+      continue
+    fi
+    if [[ "$args" == "$test_target_root"/*"/ah --log-file "$repo_root"/target/test-logs/"*" server start "* ]] &&
+      candidate_is_current_suite_or_stale_startup_process "$pid" "$proc_source_row" "$args"; then
       emit_candidate_if_owned "$pid" "$proc_source_row"
       continue
     fi
 
-    if [[ "$args" == "$repo_root"/target/*"/ah --log-file "*"/.aht-${repo_hash}/run-"*" server start "* ]]; then
+    if [[ "$args" == "$repo_root"/target/*"/ah --log-file "*"/.aht-${repo_hash}/run-"*" server start "* ]] &&
+      candidate_is_current_suite_or_stale_startup_process "$pid" "$proc_source_row" "$args"; then
+      emit_candidate_if_owned "$pid" "$proc_source_row"
+      continue
+    fi
+    if [[ "$args" == "$test_target_root"/*"/ah --log-file "*"/.aht-${repo_hash}/run-"*" server start "* ]] &&
+      candidate_is_current_suite_or_stale_startup_process "$pid" "$proc_source_row" "$args"; then
       emit_candidate_if_owned "$pid" "$proc_source_row"
       continue
     fi
@@ -534,7 +634,8 @@ collect_test_pids() {
     # user service manager and survive indefinitely. Match both the worktree
     # binary and temp hash so cleanup cannot touch a developer recording or a
     # concurrently tested worktree.
-    if [[ "$args" == "$repo_root"/target/*"/ah agent record --out-file "*"/.aht-${repo_hash}/run-"* ]]; then
+    if [[ "$args" == "$repo_root"/target/*"/ah agent record --out-file "*"/.aht-${repo_hash}/run-"* ]] &&
+      candidate_is_current_suite_or_stale_startup_process "$pid" "$proc_source_row" "$args"; then
       emit_candidate_if_owned "$pid" "$proc_source_row"
       continue
     fi
@@ -709,9 +810,10 @@ cleanup_test_processes_bounded() {
 # Linux `ensure_test_agentfs_daemon` pattern — so a host removed here is
 # recreated on demand by whichever test needs it.
 #
-# Scoping matches the rest of this script's conservatism: a process is killed
-# ONLY when its image path lives under THIS worktree's `target/`, so a sibling
-# worktree running its own suite is never touched.
+# Scoping matches the rest of this script's conservatism: broad stale cleanup
+# requires this to be the last live worktree wrapper. A current run can also
+# reclaim cached `ah.exe`, private REST servers, and copied provider shims, but
+# only when their command/image path is inside this wrapper's exact temp root.
 cleanup_windows_worktree_binaries() {
   case "$(uname -s 2>/dev/null || echo unknown)" in
   MINGW* | MSYS* | CYGWIN*) ;;
@@ -719,28 +821,109 @@ cleanup_windows_worktree_binaries() {
   esac
   command -v powershell.exe >/dev/null 2>&1 || return 0
   [[ "${AH_TEST_CLEANUP_DRY_RUN:-0}" == "1" ]] && return 0
-  broad_worktree_cleanup_is_safe || return 0
 
   # Native (backslash) spelling of the worktree root for the path comparison.
-  local win_root
+  local win_root win_target_root win_test_tmp broad_safe=0
   win_root="$(cygpath -w "$repo_root" 2>/dev/null || printf '%s' "$repo_root")"
+  win_target_root="$(cygpath -w "$test_target_root" 2>/dev/null || printf '%s' "$test_target_root")"
+  win_test_tmp="$(cygpath -w "$suite_tmp_root" 2>/dev/null || printf '%s' "$suite_tmp_root")"
+  if broad_worktree_cleanup_is_safe; then
+    broad_safe=1
+  fi
 
   # The single-quoted program is PowerShell source; Bash must not expand it.
   # shellcheck disable=SC2016
-  AH_CLEANUP_WIN_ROOT="$win_root" powershell.exe -NoProfile -NonInteractive \
+  AH_CLEANUP_WIN_ROOT="$win_root" \
+    AH_CLEANUP_WIN_TARGET_ROOT="$win_target_root" \
+    AH_CLEANUP_WIN_TEST_TMP="$win_test_tmp" \
+    AH_CLEANUP_WIN_TEST_RUN_MARKER=".aht-${repo_hash}" \
+    AH_CLEANUP_WIN_BROAD_SAFE="$broad_safe" \
+    powershell.exe -NoProfile -NonInteractive \
     -Command '
       $root = $env:AH_CLEANUP_WIN_ROOT
       if (-not $root) { exit 0 }
-      $names = @("agentfs-winfsp-host","agentfs-daemon","ah","mock_server","ah-admin-api")
-      Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-        Where-Object {
-          $_.ExecutablePath -and
-          ($names -contains [System.IO.Path]::GetFileNameWithoutExtension($_.Name)) -and
-          $_.ExecutablePath.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)
-        } |
-        ForEach-Object {
-          Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+      $targetRoot = $env:AH_CLEANUP_WIN_TARGET_ROOT
+      $testTmp = $env:AH_CLEANUP_WIN_TEST_TMP
+      $testRunMarker = $env:AH_CLEANUP_WIN_TEST_RUN_MARKER
+      $broadSafe = $env:AH_CLEANUP_WIN_BROAD_SAFE -eq "1"
+      $comparison = [System.StringComparison]::OrdinalIgnoreCase
+      $helperNames = @("ah-rest-server","scripted-agent","amp","claude","codex","copilot","gemini")
+      $names = @("agentfs-winfsp-host","agentfs-daemon","ah","mock_server","ah-admin-api") + $helperNames
+
+      function Test-PathWithin($candidate, $boundary) {
+        if (-not $candidate -or -not $boundary) { return $false }
+        $trimmed = $boundary.TrimEnd([char[]]@(92, 47))
+        if (-not $trimmed) { return $false }
+        return $candidate.Equals($trimmed, $comparison) -or
+          $candidate.StartsWith($trimmed + [char]92, $comparison) -or
+          $candidate.StartsWith($trimmed + [char]47, $comparison)
+      }
+
+      function Test-CommandContainsRoot($commandLine, $boundary) {
+        if (-not $commandLine -or -not $boundary) { return $false }
+        $trimmed = $boundary.TrimEnd([char[]]@(92, 47))
+        if (-not $trimmed) { return $false }
+        return $commandLine.IndexOf($trimmed + [char]92, $comparison) -ge 0 -or
+          $commandLine.IndexOf($trimmed + [char]47, $comparison) -ge 0
+      }
+
+      function Test-ContainsWorktreeTestRun($value) {
+        if (-not $value -or -not $testRunMarker) { return $false }
+        $normalized = $value.Replace([char]47, [char]92)
+        $needle = ([string][char]92) + $testRunMarker + [char]92 + "run-"
+        return $normalized.IndexOf($needle, $comparison) -ge 0
+      }
+
+      function Test-OwnedProcess($process) {
+        if (-not $process.ExecutablePath) { return $false }
+        $name = [System.IO.Path]::GetFileNameWithoutExtension($process.Name)
+        if (-not ($names -contains $name)) { return $false }
+        $broadOwned = $broadSafe -and (Test-PathWithin $process.ExecutablePath $root)
+        $currentAh = $name -eq "ah" -and $targetRoot -and $testTmp -and
+          (Test-PathWithin $process.ExecutablePath $targetRoot) -and
+          (Test-CommandContainsRoot $process.CommandLine $testTmp)
+        $currentHelper = ($helperNames -contains $name) -and $testTmp -and
+          (Test-PathWithin $process.ExecutablePath $testTmp)
+        # Startup cleanup runs before AH_TEST_TMPDIR is assigned. If the prior
+        # wrapper was hard-killed, reclaim its cached ah process and private
+        # helpers by the worktree-hashed run component, but only after the Bash
+        # registry check proved that no other suite for this worktree is live.
+        $staleCachedAh = $broadSafe -and $name -eq "ah" -and $targetRoot -and
+          (Test-PathWithin $process.ExecutablePath $targetRoot) -and
+          (Test-ContainsWorktreeTestRun $process.CommandLine)
+        $staleHelper = $broadSafe -and ($helperNames -contains $name) -and
+          (Test-ContainsWorktreeTestRun $process.ExecutablePath)
+        return $broadOwned -or $currentAh -or $currentHelper -or
+          $staleCachedAh -or $staleHelper
+      }
+
+      function Get-OwnedProcesses {
+        return @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+          Where-Object { Test-OwnedProcess $_ })
+      }
+
+      $generation = 0
+      $emptyScans = 0
+      while ($generation -lt 8 -and $emptyScans -lt 3) {
+        $owned = @(Get-OwnedProcesses)
+        if ($owned.Count -eq 0) {
+          $emptyScans += 1
+          Start-Sleep -Milliseconds 50
+          continue
         }
+        $emptyScans = 0
+        $generation += 1
+        foreach ($candidate in $owned) {
+          $current = Get-CimInstance Win32_Process -Filter "ProcessId = $($candidate.ProcessId)" -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if ($current -and $current.CreationDate -eq $candidate.CreationDate -and
+            (Test-OwnedProcess $current)) {
+            Stop-Process -Id $current.ProcessId -Force -ErrorAction SilentlyContinue
+          }
+        }
+        Start-Sleep -Milliseconds 50
+      }
+      if (@(Get-OwnedProcesses).Count -gt 0) { exit 1 }
       exit 0
     ' >/dev/null 2>&1 || true
 }

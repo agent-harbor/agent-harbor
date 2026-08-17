@@ -1126,29 +1126,53 @@ and a milestone closed through =ah milestone complete=.
   in the harness can answer one; a scripted DEVELOPER — a way to pre-seed
   a feedback response — would cover finalization for design and any other
   loop that asks
-- [ ] nextest intermittently reports =LEAK= for a handful of loop-mode
-  cases — five on one full run, none on the next. The harness kills its
-  daemon by pid on =Drop= and tree-kills a bounded run, but a campaign's
-  grandchildren can outlive both. It does not fail a run and did not
-  before this milestone; it is recorded because the session-driven modes
-  make it more likely
+- [X] nextest intermittently reported =LEAK= for loop-mode cases. RESOLVED:
+  the suite exported =AH_DAEMON_PID_FILE=, =AH_DAEMON_CONTROL_SOCK= and
+  =AH_DAEMON_DB_PATH=, which took precedence over each harness's private
+  =AH_HOME=. Detached daemons consequently shared the suite endpoints while
+  the harness discovered and stopped only its assumed per-test PID. Every
+  child now receives explicit private daemon, REST, task-manager, WebUI,
+  recorder and related state endpoints, and ambient aliases are removed.
+  PID and REST discovery use those exact configured paths. Teardown reuses
+  =TestDaemonEnvironment= to verify the daemon executable and private
+  endpoints, terminate namespace clients and descendants children-first,
+  escalate after the flush window, and prove quiescence before deleting the
+  temporary directory. The production regression
+  =ambient_suite_endpoints_do_not_cross_concurrent_loop_daemon_namespaces=
+  poisons the ambient endpoints, overlaps two real =ah= runs, verifies
+  distinct daemon/PID/control/DB/REST/ACP/task-manager/task identities, cleans
+  one namespace while the other stays live, then proves both exact daemon
+  identities and their namespaces are gone. The hard-timeout fallback also
+  matches cached-target modern daemons, private standalone REST servers,
+  recorders and copied provider shims through the exact suite-owner tuple on
+  Linux. On =ps=/CIM hosts, normal exit uses the exact current-run temp root;
+  startup may reclaim a worktree-hashed abandoned run only after the owner
+  registry proves that no peer suite is live. The full package result is =101
+  tests run: 95 passed, 6 timed out, 0 skipped=. There were no
+  namespace, provider-exhaustion, empty-trace or missing-binary failures. Exit
+  cleanup reclaimed 14 exact-run processes and repeated suite-ID/temp-root
+  scans found no survivor.
+- [ ] Six Amp/Copilot cells still time out independently of daemon cleanup:
+  =loop_mode_implement_agentic_{amp,copilot}= and
+  =loop_mode_spec_refine_{rigid,smart}_{amp,copilot}=. The scripted-agent shim
+  reads stdin unconditionally before it parses argv
+  (=tests/e2e-tests/loop-modes/src/bin/scripted_agent.rs=), so argv-carried
+  prompts wait forever when those session launchers keep stdin open. The next
+  serial cycle must parse argv before deciding whether stdin is required; this
+  lifecycle change deliberately does not skip, ignore, serialize or weaken
+  those six cells.
 - [X] The matrix is now ~17 minutes wall-clock at two threads
   (=98 tests run: 98 passed, 0 skipped=, 1013s), against ~3.5 minutes
-  before. The cap exists because each case starts its own daemon; raising
-  it needs daemon start-up to stop being the scaling limit, not a bigger
-  number. RESOLVED on verification: the reason for the cap was the SHARED
-  endpoint, not start-up cost, and this milestone's own
-  =AH_SOCKET_DIR= / =AH_TASK_MANAGER_PIPE= isolation removed it — the
-  control socket (=$AH_HOME/daemon.sock=) and the ACP socket
-  (=--acp-uds $AH_HOME/acp.sock=) were already =AH_HOME=-derived, so all
-  three per-user endpoints are now per-test. Measured on a 24-core host
-  over five full runs, 98/98 green on every one: =max-threads = 2= took
-  1022s and 1012s; 6 took 364s, 369s and 369s. The group is now 6. Going
-  higher needs the same measurement rather than a guess — daemon start-up
-  is still each case's fixed cost, so the return flattens well short of
-  the core count. The =LEAK= below is independent of this number: it
-  appeared on two of the five runs (two cases at 2 threads, six at 6) and
-  on none of the other three
+  before. The original isolation account was incomplete: suite-level
+  explicit PID, control-socket and database variables still overrode the
+  per-test =AH_HOME=, so the historical green runs did not prove daemon
+  namespace isolation. The current fix explicitly scopes every endpoint and
+  adds a concurrent production-path isolation regression. The earlier
+  throughput measurements remain useful: on a 24-core host, five full runs
+  were 98/98 green; =max-threads = 2= took 1022s and 1012s, while 6 took
+  364s, 369s and 369s. The group remains 6. Raising it still needs measured
+  evidence because daemon start-up is a fixed per-case cost and the return
+  flattens well short of the core count.
 
 *** Key Source Files
 - =tests/e2e-tests/loop-modes/src/lib.rs= — the agent pins for both seams, the per-test IPC isolation, the placeholder LLM endpoint, the workspace repository

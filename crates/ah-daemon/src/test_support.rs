@@ -5,9 +5,10 @@
 //!
 //! The helpers in this module are feature-gated because they inspect the host
 //! process table. They are intentionally stricter than a PID-file-only kill:
-//! a process must match the expected executable and the test's private daemon
-//! endpoints before it or any of its descendants can be signaled. This includes
-//! clients that can auto-start a replacement daemon while cleanup is in flight.
+//! the daemon must match the expected executable and private endpoints, while a
+//! namespace client must carry both exact private endpoints. This includes
+//! clients with a different executable and clients that can auto-start a
+//! replacement daemon while cleanup is in flight.
 
 use crate::pidfile::{DaemonPidFile, read_pid_file_opt};
 use anyhow::{Context, Result};
@@ -158,10 +159,10 @@ impl TestDaemonEnvironment {
                 if process.thread_kind().is_some() {
                     return None;
                 }
-                let actual_executable = canonical_exe(process.exe()?)?;
-                if actual_executable != expected_executable {
-                    return None;
-                }
+                let has_expected_executable = process
+                    .exe()
+                    .and_then(&mut canonical_exe)
+                    .is_some_and(|actual| actual == expected_executable);
                 let command = process.cmd();
                 let has_daemon_command =
                     command.windows(2).any(|parts| parts[0] == "daemon" && parts[1] == "serve")
@@ -172,19 +173,27 @@ impl TestDaemonEnvironment {
                 let has_control_socket = command.windows(2).any(|parts| {
                     parts[0] == "--control-sock" && Path::new(&parts[1]) == self.control_socket
                 });
-                let is_daemon = has_daemon_command && has_pid_file && has_control_socket;
+                let is_daemon = has_expected_executable
+                    && has_daemon_command
+                    && has_pid_file
+                    && has_control_socket;
                 let is_namespace_client = pid.as_u32() != std::process::id()
                     && process.environ().iter().any(|value| value == &expected_pid_environment)
                     && process.environ().iter().any(|value| value == &expected_control_environment);
-                (is_daemon || is_namespace_client).then_some((*pid, process, is_daemon))
+                (is_daemon || is_namespace_client).then_some((
+                    *pid,
+                    process,
+                    is_daemon,
+                    has_expected_executable,
+                ))
             })
             .collect::<Vec<_>>();
         let command_roots = candidates
             .iter()
-            .filter(|(_, process, is_daemon)| {
+            .filter(|(_, process, is_daemon, _)| {
                 *is_daemon && process.status() != ProcessStatus::Zombie
             })
-            .map(|(pid, _, _)| *pid)
+            .map(|(pid, _, _, _)| *pid)
             .collect::<Vec<_>>();
         let pid_file = self.read_owned_pid_file()?;
         let live_pid_file_root =
@@ -194,17 +203,30 @@ impl TestDaemonEnvironment {
                     .is_some_and(|process| process.status() != ProcessStatus::Zombie)
             });
         if let Some(pid_file_root) = live_pid_file_root {
-            if !command_roots.contains(&pid_file_root) {
+            // Current auto-daemons use `ah server start` and carry their
+            // private PID/control endpoints in the environment. Older test
+            // fixtures and payloads use the explicit `daemon serve
+            // --daemon-child --pid-file ... --control-sock ...` argv shape.
+            // Both are ownership-safe here: every candidate has already
+            // matched the exact executable, and the modern shape additionally
+            // matched both endpoint assignments above.
+            let is_owned_candidate =
+                candidates.iter().any(|(pid, process, _, has_expected_executable)| {
+                    *pid == pid_file_root
+                        && *has_expected_executable
+                        && process.status() != ProcessStatus::Zombie
+                });
+            if !command_roots.contains(&pid_file_root) && !is_owned_candidate {
                 anyhow::bail!(
-                    "live PID-file process {} does not match the owned test daemon executable and arguments",
+                    "live PID-file process {} does not match the owned test daemon executable and private endpoints",
                     pid_file_root.as_u32()
                 );
             }
         }
         let candidate_pids = candidates
             .iter()
-            .filter(|(_, process, _)| process.status() != ProcessStatus::Zombie)
-            .map(|(pid, _, _)| *pid)
+            .filter(|(_, process, _, _)| process.status() != ProcessStatus::Zombie)
+            .map(|(pid, _, _, _)| *pid)
             .collect::<HashSet<_>>();
         if candidate_pids.is_empty() {
             return Ok(Vec::new());

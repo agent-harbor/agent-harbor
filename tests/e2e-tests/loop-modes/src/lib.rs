@@ -20,9 +20,11 @@
 
 pub mod proxy;
 
+use ah_daemon::pidfile::{DaemonPidFile, read_pid_file};
+use ah_daemon::test_support::TestDaemonEnvironment;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 /// The agent CLIs `ah ask --only-agents` knows how to invoke.
@@ -158,6 +160,14 @@ pub fn provider_pinning_env(agent: &str, base_url: &str) -> Vec<(String, String)
         .chain(settings.iter().map(|(name, value)| (name.to_string(), value.to_string())))
         .collect()
 }
+
+/// Private path used by the loop harness's `ah-rest-server` launcher shim.
+///
+/// Agentic campaigns resolve `ah-rest-server` from `PATH`. On Unix the shim
+/// execs a private hard link (or symlink) through this variable so the final
+/// server argv retains the unique test root even after it is reparented. The
+/// suite cleanup script can then prove ownership on hosts without `/proc`.
+const PRIVATE_REST_SERVER_BINARY_ENV: &str = "AH_LOOP_MODES_REST_SERVER_BIN";
 
 /// Which agent CLI each request in `requests` came from, when it can be told.
 ///
@@ -470,15 +480,31 @@ pub struct LoopModeTest {
     workspace: PathBuf,
     /// The home every agent this run launches writes into.
     agent_home: PathBuf,
+    /// Private binary directory containing ownership-bearing launchers.
+    bin_dir: PathBuf,
     /// This test's own IPC endpoint directory.
     socket_dir: PathBuf,
     /// A per-test suffix for the IPC endpoints that are not path-based.
     ipc_id: String,
     ah_home: PathBuf,
+    daemon_pid_file: PathBuf,
+    daemon_control_socket: PathBuf,
+    daemon_db_path: PathBuf,
+    task_manager_pipe: PathBuf,
+    webui_pid_file: PathBuf,
+    daemon_log_file: PathBuf,
+    recordings_dir: PathBuf,
+    safety_action_store: PathBuf,
+    user_preferences_file: PathBuf,
+    login_surface_registry: PathBuf,
+    sandbox_chroot_staging: PathBuf,
+    voice_rest_artifact_dir: PathBuf,
+    private_rest_server_binary: Option<PathBuf>,
     agent: String,
     ah: PathBuf,
     proxy: proxy::LlmProxy,
-    _root: tempfile::TempDir,
+    daemon_process: TestDaemonEnvironment,
+    root: Option<tempfile::TempDir>,
 }
 
 /// The repository root, three levels up from this crate.
@@ -619,31 +645,88 @@ fn init_git_repo(workspace: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Kill a process and every process it started.
+/// Give standalone campaign REST servers an argv identity below the test root.
 ///
-/// A campaign spawns a supervising agent and a REST server of its own, and both
-/// outlive a plain kill of the process that launched them.
-fn kill_process_tree(pid: u32) {
-    #[cfg(windows)]
-    let _ = std::process::Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    #[cfg(not(windows))]
+/// Linux can recover a hard-killed test's helpers from their inherited suite
+/// environment. macOS only exposes flattened `ps` output to the shell cleanup
+/// fallback, while Windows exposes the executable path through CIM. A private
+/// executable path supplies the same exact temp-root proof on those hosts,
+/// using a hard link when possible to avoid copying a large debug binary for
+/// every matrix cell.
+fn install_private_rest_server_launcher(
+    root: &Path,
+    bin_dir: &Path,
+    ah_binary: &Path,
+) -> Result<Option<PathBuf>> {
+    let sibling =
+        ah_binary.with_file_name(format!("ah-rest-server{}", std::env::consts::EXE_SUFFIX));
+    let source = ah_test_paths::is_executable_file(&sibling)
+        .then_some(sibling)
+        .or_else(|| which::which("ah-rest-server").ok());
+    let Some(source) = source else {
+        // Modes that need this binary already report its absence through the
+        // production command. Modes that use only the unified daemon should
+        // remain independently runnable.
+        return Ok(None);
+    };
+    let source = source
+        .canonicalize()
+        .with_context(|| format!("canonicalize REST server binary {}", source.display()))?;
+
+    #[cfg(unix)]
     {
-        // The daemon and the campaign processes are detached into their own
-        // process group, so the group id is the child's pid.
-        let _ = std::process::Command::new("kill")
-            .args(["-TERM", &format!("-{pid}")])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        let _ = std::process::Command::new("pkill")
-            .args(["-TERM", "-P", &pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let private_dir = root.join("rest-server-bin");
+        std::fs::create_dir_all(&private_dir)
+            .context("create private REST server bin directory")?;
+        let private_binary = private_dir.join("ah-rest-server");
+        if let Err(link_error) = std::fs::hard_link(&source, &private_binary) {
+            symlink(&source, &private_binary).with_context(|| {
+                format!(
+                    "link private REST server binary {} to {} after hard-link failure: {link_error}",
+                    private_binary.display(),
+                    source.display()
+                )
+            })?;
+        }
+
+        // `Command::new("ah-rest-server")` preserves that literal as argv[0]
+        // after PATH lookup. The shim execs the private absolute path so a
+        // detached final process retains the ownership-bearing path in argv.
+        let launcher = bin_dir.join("ah-rest-server");
+        std::fs::write(
+            &launcher,
+            format!("#!/bin/sh\nexec \"${PRIVATE_REST_SERVER_BINARY_ENV}\" \"$@\"\n"),
+        )
+        .context("write private REST server launcher")?;
+        let mut permissions = std::fs::metadata(&launcher)?.permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&launcher, permissions)
+            .context("make private REST server launcher executable")?;
+        Ok(Some(private_binary))
+    }
+
+    #[cfg(windows)]
+    {
+        let private_binary =
+            bin_dir.join(format!("ah-rest-server{}", std::env::consts::EXE_SUFFIX));
+        if std::fs::hard_link(&source, &private_binary).is_err() {
+            std::fs::copy(&source, &private_binary).with_context(|| {
+                format!(
+                    "install private REST server binary {} from {}",
+                    private_binary.display(),
+                    source.display()
+                )
+            })?;
+        }
+        Ok(Some(private_binary))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (root, bin_dir, source);
+        Ok(None)
     }
 }
 
@@ -670,10 +753,23 @@ impl LoopModeTest {
         let workspace = root.path().join("workspace");
         let ah_home = root.path().join("ah-home");
         let agent_home = root.path().join("agent-home");
+        let bin_dir = root.path().join("bin");
         let socket_dir = root.path().join("sockets");
         let evidence = root.path().join("llm-mock");
+        let daemon_pid_file = ah_home.join("server.pid");
+        let daemon_control_socket = socket_dir.join("daemon.sock");
+        let daemon_db_path = ah_home.join("daemon.sqlite");
+        let webui_pid_file = ah_home.join("webui.pid");
+        let daemon_log_file = ah_home.join("daemon.log");
+        let recordings_dir = ah_home.join("recordings");
+        let safety_action_store = ah_home.join("safety-action-store");
+        let user_preferences_file = ah_home.join("preferences.json");
+        let login_surface_registry = root.path().join("login-surfaces");
+        let sandbox_chroot_staging = root.path().join("sandbox-chroot");
+        let voice_rest_artifact_dir = root.path().join("voice-rest-artifacts");
         std::fs::create_dir_all(&workspace)?;
         std::fs::create_dir_all(&ah_home)?;
+        std::fs::create_dir_all(&bin_dir)?;
         // Created eagerly, not left for the agent to make: `codex` refuses to
         // start when `CODEX_HOME` names a path that does not exist yet, and
         // several others silently fall back to the real home instead.
@@ -694,6 +790,11 @@ impl LoopModeTest {
             std::fs::create_dir_all(agent_home.join(agent_dir))?;
         }
         std::fs::create_dir_all(&socket_dir)?;
+        std::fs::create_dir_all(&recordings_dir)?;
+        std::fs::create_dir_all(&safety_action_store)?;
+        std::fs::create_dir_all(&login_surface_registry)?;
+        std::fs::create_dir_all(&sandbox_chroot_staging)?;
+        std::fs::create_dir_all(&voice_rest_artifact_dir)?;
         // A per-test identity for the IPC endpoints AH_HOME does NOT cover.
         // Derived from the temp root's own name, which is already unique.
         let ipc_id = root
@@ -701,7 +802,11 @@ impl LoopModeTest {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| std::process::id().to_string());
+        let task_manager_pipe =
+            PathBuf::from(format!(r"\\.\pipe\agent-harbor-task-manager-{ipc_id}"));
 
+        let private_rest_server_binary =
+            install_private_rest_server_launcher(root.path(), &bin_dir, &ah)?;
         // The workspace is a git repository, because a real one is.
         //
         // A refinement campaign's default delivery is `commit`: every round that
@@ -720,17 +825,37 @@ impl LoopModeTest {
         );
 
         let proxy = proxy::LlmProxy::start(&scenario_path, agent, &evidence, &workspace)?;
+        let daemon_process = TestDaemonEnvironment::new(
+            daemon_pid_file.clone(),
+            daemon_control_socket.clone(),
+            ah.clone(),
+        );
 
         Ok(Self {
             workspace,
             agent_home,
+            bin_dir,
             socket_dir,
             ipc_id,
             ah_home,
+            daemon_pid_file,
+            daemon_control_socket,
+            daemon_db_path,
+            task_manager_pipe,
+            webui_pid_file,
+            daemon_log_file,
+            recordings_dir,
+            safety_action_store,
+            user_preferences_file,
+            login_surface_registry,
+            sandbox_chroot_staging,
+            voice_rest_artifact_dir,
+            private_rest_server_binary,
             agent: agent.to_string(),
             ah,
             proxy,
-            _root: root,
+            daemon_process,
+            root: Some(root),
         })
     }
 
@@ -763,8 +888,97 @@ impl LoopModeTest {
             .collect()
     }
 
-    /// Every prompt the loop sent, as one blob, for `contains` assertions and
-    /// for diagnosing a failure.
+    /// Private Agent Harbor state root passed to every child.
+    pub fn ah_home(&self) -> &Path {
+        &self.ah_home
+    }
+
+    /// Exact private daemon PID-file path passed to every child.
+    pub fn daemon_pid_file_path(&self) -> &Path {
+        &self.daemon_pid_file
+    }
+
+    /// Exact private daemon control endpoint passed to every child.
+    pub fn daemon_control_socket(&self) -> &Path {
+        &self.daemon_control_socket
+    }
+
+    /// Exact private daemon database path passed to every child.
+    pub fn daemon_db_path(&self) -> &Path {
+        &self.daemon_db_path
+    }
+
+    /// Private base directory for path-based IPC endpoints.
+    pub fn socket_dir(&self) -> &Path {
+        &self.socket_dir
+    }
+
+    /// Private Windows task-manager pipe name passed on every platform.
+    pub fn task_manager_pipe(&self) -> &Path {
+        &self.task_manager_pipe
+    }
+
+    /// Exact private legacy WebUI PID-shim path.
+    pub fn webui_pid_file(&self) -> &Path {
+        &self.webui_pid_file
+    }
+
+    /// Private full log shared by this harness's `ah` clients and daemon.
+    pub fn daemon_log_file(&self) -> &Path {
+        &self.daemon_log_file
+    }
+
+    /// Private session-recording root passed to the daemon and its clients.
+    pub fn recordings_dir(&self) -> &Path {
+        &self.recordings_dir
+    }
+
+    /// Private durable emergency-action store used by this daemon.
+    pub fn safety_action_store(&self) -> &Path {
+        &self.safety_action_store
+    }
+
+    /// Private single-user preferences file used by this REST server.
+    pub fn user_preferences_file(&self) -> &Path {
+        &self.user_preferences_file
+    }
+
+    /// Private desktop-login surface registry passed to every child.
+    pub fn login_surface_registry(&self) -> &Path {
+        &self.login_surface_registry
+    }
+
+    /// Private sandbox chroot staging directory passed to every child.
+    pub fn sandbox_chroot_staging(&self) -> &Path {
+        &self.sandbox_chroot_staging
+    }
+
+    /// Private artifact directory used by REST voice operations.
+    pub fn voice_rest_artifact_dir(&self) -> &Path {
+        &self.voice_rest_artifact_dir
+    }
+
+    /// Private standalone REST server executable, when one was discoverable.
+    pub fn private_rest_server_binary(&self) -> Option<&Path> {
+        self.private_rest_server_binary.as_deref()
+    }
+
+    /// Read this harness's daemon identity from its exact configured PID file.
+    pub fn daemon_pid_file(&self) -> Result<DaemonPidFile> {
+        read_pid_file(&self.daemon_pid_file).with_context(|| {
+            format!(
+                "read private daemon PID file {}",
+                self.daemon_pid_file.display()
+            )
+        })
+    }
+
+    /// Terminate every process proven to belong to this harness's daemon namespace.
+    pub fn cleanup(&self) -> Result<Vec<u32>> {
+        self.daemon_process.terminate()
+    }
+
+    /// Every prompt the loop sent, for diagnosing a failure.
     pub fn prompt_trace(&self) -> String {
         self.agent_prompts()
             .into_iter()
@@ -881,8 +1095,14 @@ impl LoopModeTest {
     }
 
     /// The environment a child `ah` runs with.
-    fn env(&self) -> HashMap<String, String> {
-        hermetic_agent_env(
+    fn env(&self) -> HashMap<OsString, OsString> {
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            std::iter::once(self.bin_dir.clone()).chain(std::env::split_paths(&inherited)),
+        )
+        .expect("the loop-mode binary directory is a valid PATH entry");
+
+        let mut env = hermetic_agent_env(
             &self.agent,
             self.proxy.root_url(),
             &self.agent_home,
@@ -890,15 +1110,111 @@ impl LoopModeTest {
             &self.socket_dir,
             &self.ipc_id,
         )
+        .into_iter()
+        .map(|(key, value)| (OsString::from(key), OsString::from(value)))
+        .collect::<HashMap<_, _>>();
+        env.insert("PATH".into(), path);
+
+        // A private daemon per test. Explicitly replace every discovery and
+        // state endpoint because each direct child otherwise inherits the
+        // suite wrapper's overrides, and those take precedence over AH_HOME.
+        // The detached daemon copies this child's environment, so these values
+        // define one ownership namespace from the launcher through every
+        // replacement client and descendant.
+        for (key, path) in [
+            ("AH_HOME", &self.ah_home),
+            ("AH_DAEMON_PID_FILE", &self.daemon_pid_file),
+            ("AH_DAEMON_CONTROL_SOCK", &self.daemon_control_socket),
+            ("AH_DAEMON_DB_PATH", &self.daemon_db_path),
+            ("AH_SOCKET_DIR", &self.socket_dir),
+            ("AH_TASK_MANAGER_PIPE", &self.task_manager_pipe),
+            ("AH_WEBUI_PID_FILE", &self.webui_pid_file),
+            ("AH_LOG_FILE", &self.daemon_log_file),
+            ("AH_RECORDINGS_DIR", &self.recordings_dir),
+            ("AH_SAFETY_ACTION_STORE_DIR", &self.safety_action_store),
+            ("AH_USER_PREFERENCES_PATH", &self.user_preferences_file),
+            ("AH_BIN", &self.ah),
+            (
+                "AH_LOGIN_SURFACE_REGISTRY_DIR",
+                &self.login_surface_registry,
+            ),
+            ("AH_SANDBOX_CHROOT_STAGING", &self.sandbox_chroot_staging),
+            ("AH_VOICE_REST_ARTIFACT_DIR", &self.voice_rest_artifact_dir),
+        ] {
+            env.insert(key.into(), path.as_os_str().to_os_string());
+        }
+        if let Some(path) = &self.private_rest_server_binary {
+            env.insert(
+                PRIVATE_REST_SERVER_BINARY_ENV.into(),
+                path.as_os_str().to_os_string(),
+            );
+        }
+        // Port zero asks the OS for a private listener. An ambient fixed port
+        // would otherwise make concurrent private daemons contend even after
+        // their filesystem endpoints were separated.
+        env.insert("AH_REST_HOST".into(), "127.0.0.1".into());
+        env.insert("AH_REST_PORT".into(), "0".into());
+
+        // This test's own IPC endpoints that `AH_HOME` does not cover.
+        //
+        // The daemon binds a recording-aggregator endpoint at start-up whose
+        // address comes from `ah_core::task_manager_wire`, not from `AH_HOME`:
+        // a per-USER path under `$XDG_RUNTIME_DIR`/`$TMPDIR` on Unix and the
+        // fixed named pipe `\\.\pipe\agent-harbor-task-manager` on Windows. Two
+        // daemons cannot hold one of those at once, so a second test starting
+        // while the first still had its daemon up died with "daemon exited
+        // during initialisation before signalling readiness" — with the real
+        // reason nowhere in the test's own output.
+        //
+        // Both documented overrides are set above on every platform so the
+        // isolation does not depend on which endpoint representation this host
+        // uses.
+        env
+    }
+
+    fn configure_command(&self, command: &mut std::process::Command) {
+        // These inherited aliases either identify an already-running endpoint
+        // or change how the daemon executable/runtime is selected. They must
+        // be absent rather than redirected: the production launcher obtains
+        // fresh child endpoints from this private daemon and uses the AH_BIN
+        // pin supplied above when it auto-starts that daemon.
+        for key in [
+            "AH_ACP_TEST_INPROC_DAEMON",
+            "AH_ACTIVATION_STORE",
+            "AH_DAEMON_CLIENT_NO_AUTOSPAWN",
+            "AH_DAEMON_INPROC",
+            "AH_DAEMON_PAYLOAD_ROOT",
+            "AH_DAEMON_SOCKET",
+            "AH_DAEMON_URL",
+            "AH_FLEET_URL",
+            "AH_NOTIFICATION_SOCKET",
+            "AH_RECORDER_IPC_SOCKET",
+            "AH_RECORDER_SOCKET",
+            "AH_REMOTE_SERVER",
+            "AH_REST_BASE_URL",
+            "AH_REST_BEARER",
+            "AH_REST_TOKEN",
+            "AH_RUNTIME_GC_ROOT",
+            "AH_RUNTIME_ROOT",
+            "AH_RUNTIME_ROOT_CHANNEL",
+            "AH_RUNTIME_VERSION",
+            "AH_SDK_BASE_URL",
+            "AH_SDK_TOKEN",
+            "AH_SERVER_PORT",
+            "AH_TASK_MANAGER_DIRECT_SOCKET",
+            "AH_TASK_MANAGER_SOCKET",
+            PRIVATE_REST_SERVER_BINARY_ENV,
+        ] {
+            command.env_remove(key);
+        }
+        command.envs(self.env());
     }
 
     /// Run `ah <args>` in the workspace and return `(stdout, stderr, ok)`.
     pub fn run_ah(&self, args: &[&str]) -> (String, String, bool) {
         let mut command = std::process::Command::new(&self.ah);
         command.args(args).current_dir(&self.workspace);
-        for (key, value) in self.env() {
-            command.env(key, value);
-        }
+        self.configure_command(&mut command);
         let output = command.output().expect("spawn ah");
         (
             String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -916,9 +1232,14 @@ impl LoopModeTest {
     /// beside it. The generation half is still worth asserting, so the run is
     /// stopped at the hand-off and whatever it produced first is returned.
     ///
-    /// The stop is a TREE kill, not a process kill. Killing only the direct
-    /// child leaves the campaign's own processes running against a temp
-    /// directory that is about to vanish, still holding the `ah` binary.
+    /// Stopping at the marker rather than only at the deadline matters: a
+    /// campaign left running for the rest of the bound competes with the
+    /// concurrently-running test for the host's daemon-spawn capacity, and it is
+    /// the OTHER test whose cold daemon then dies during initialisation.
+    ///
+    /// The stop terminates the whole proven daemon namespace, not just the
+    /// direct child. Killing only that child leaves the campaign's own
+    /// processes running against a temp directory that is about to vanish.
     pub fn run_ah_bounded(&self, args: &[&str], seconds: u64, stop_after: Option<&str>) -> String {
         use std::io::{BufRead, BufReader};
         use std::sync::{Arc, Mutex};
@@ -929,9 +1250,7 @@ impl LoopModeTest {
             .current_dir(&self.workspace)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
-        for (key, value) in self.env() {
-            command.env(key, value);
-        }
+        self.configure_command(&mut command);
         let mut child = command.spawn().expect("spawn ah");
 
         // Drain stdout on its own thread. A child whose pipe fills stops making
@@ -957,14 +1276,20 @@ impl LoopModeTest {
         });
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+        let mut cleanup_error = None;
         loop {
             let stop_now =
                 *seen_marker.lock().expect("marker lock") || std::time::Instant::now() >= deadline;
             match child.try_wait() {
                 Ok(Some(_)) => break,
                 Ok(None) if stop_now => {
-                    kill_process_tree(child.id());
-                    let _ = child.kill();
+                    if let Err(error) = self.cleanup() {
+                        cleanup_error = Some(error);
+                        // The direct Child handle remains identity-safe even if
+                        // namespace inspection failed. Drop retries the full
+                        // ownership-aware cleanup for any descendants.
+                        let _ = child.kill();
+                    }
                     let _ = child.wait();
                     break;
                 }
@@ -977,6 +1302,9 @@ impl LoopModeTest {
             let _ = handle.join();
         }
         let stdout = collected.lock().expect("stdout lock").clone();
+        if let Some(error) = cleanup_error {
+            panic!("failed to terminate bounded loop-mode namespace: {error:#}");
+        }
         stdout
     }
 
@@ -1009,23 +1337,22 @@ impl LoopModeTest {
     ///
     /// `0.0.0.0` is a bind address, not a destination, so it is dialled as
     /// loopback — the daemon is this test's own and lives on this machine.
-    fn daemon_rest_base_url(&self) -> Option<String> {
-        let raw = std::fs::read_to_string(self.ah_home.join("server.pid")).ok()?;
-        let pid: serde_json::Value = serde_json::from_str(&raw).ok()?;
-        let rest = pid.get("rest")?;
-        let host = match rest.get("host")?.as_str()? {
+    fn daemon_rest_base_url(&self) -> Result<String> {
+        let pid_file = self.daemon_pid_file()?;
+        let rest = pid_file.rest.context("private daemon PID file has no REST endpoint")?;
+        let host = match rest.host.as_str() {
             "0.0.0.0" | "" => "127.0.0.1",
             host => host,
         };
-        let port = rest.get("port")?.as_u64().filter(|port| *port != 0)?;
-        Some(format!("http://{host}:{port}"))
+        anyhow::ensure!(
+            rest.port != 0,
+            "private daemon PID file advertises REST port zero"
+        );
+        Ok(format!("http://{host}:{}", rest.port))
     }
 
-    fn rest_url(&self, path: &str) -> String {
-        let base = self
-            .daemon_rest_base_url()
-            .expect("the private daemon advertises a REST endpoint in its PID file");
-        format!("{base}/api/v1{path}")
+    fn rest_url(&self, path: &str) -> Result<String> {
+        Ok(format!("{}/api/v1{path}", self.daemon_rest_base_url()?))
     }
 
     /// The tasks this test's runs opened through `ah exec`.
@@ -1033,13 +1360,18 @@ impl LoopModeTest {
     /// Identified by the prompt `ah exec` records them under, so a task some
     /// other part of the run created is not mistaken for one.
     pub fn workflow_tasks(&self) -> Vec<WorkflowTask> {
-        let body: serde_json::Value = ureq::get(&self.rest_url("/tasks"))
-            .call()
-            .expect("list the daemon's tasks")
-            .into_json()
-            .expect("task list is JSON");
+        self.try_workflow_tasks().expect("list this harness's workflow tasks")
+    }
 
-        body["tasks"]
+    /// Fallible form of [`Self::workflow_tasks`] for lifecycle regression tests.
+    pub fn try_workflow_tasks(&self) -> Result<Vec<WorkflowTask>> {
+        let body: serde_json::Value = ureq::get(&self.rest_url("/tasks")?)
+            .call()
+            .context("list the private daemon's tasks")?
+            .into_json()
+            .context("private daemon task list is JSON")?;
+
+        Ok(body["tasks"]
             .as_array()
             .into_iter()
             .flatten()
@@ -1054,7 +1386,7 @@ impl LoopModeTest {
                     prompt: prompt.to_string(),
                 })
             })
-            .collect()
+            .collect())
     }
 
     /// Whether the daemon still honours a task-scoped SDK token for `task_id`.
@@ -1067,37 +1399,29 @@ impl LoopModeTest {
     /// is that the *task* is what revokes, so a brand-new credential must be
     /// just as dead as the one the run held.
     pub fn sdk_token_is_honoured(&self, task_id: &str) -> bool {
-        let minted: serde_json::Value =
-            ureq::post(&self.rest_url(&format!("/tasks/{task_id}/sdk-token")))
-                .send_json(serde_json::json!({}))
-                .expect("mint a task-scoped SDK token")
-                .into_json()
-                .expect("mint response is JSON");
+        let mint_url = self
+            .rest_url(&format!("/tasks/{task_id}/sdk-token"))
+            .expect("the private daemon advertises a REST endpoint in its PID file");
+        let minted: serde_json::Value = ureq::post(&mint_url)
+            .send_json(serde_json::json!({}))
+            .expect("mint a task-scoped SDK token")
+            .into_json()
+            .expect("mint response is JSON");
         let token = minted["token"].as_str().expect("a minted token");
 
-        match ureq::get(&self.rest_url("/sdk"))
-            .set("Authorization", &format!("AhSdkToken {token}"))
-            .call()
-        {
+        let sdk_url = self
+            .rest_url("/sdk")
+            .expect("the private daemon advertises a REST endpoint in its PID file");
+        match ureq::get(&sdk_url).set("Authorization", &format!("AhSdkToken {token}")).call() {
             Ok(_) => true,
             Err(ureq::Error::Status(403, _)) => false,
             Err(err) => panic!("unexpected reply to an SDK-token probe: {err}"),
         }
     }
-
-    /// The PID of the private daemon this test started, if it started one.
-    fn daemon_pid(&self) -> Option<u32> {
-        let raw = std::fs::read_to_string(self.ah_home.join("server.pid")).ok()?;
-        serde_json::from_str::<serde_json::Value>(&raw)
-            .ok()?
-            .get("pid")?
-            .as_u64()
-            .map(|pid| pid as u32)
-    }
 }
 
 impl Drop for LoopModeTest {
-    /// Stop the private daemon.
+    /// Stop every process in the private daemon namespace before its paths vanish.
     ///
     /// It was started detached, so dropping the temp root would otherwise
     /// leave one daemon per test running against a directory that no longer
@@ -1127,10 +1451,39 @@ impl Drop for LoopModeTest {
             }
         }
 
-        let Some(pid) = self.daemon_pid() else {
-            return;
-        };
-        kill_process_tree(pid);
+        if let Err(error) = self.daemon_process.terminate() {
+            // Drop must keep attempting cleanup during panic unwinding. A
+            // second panic here would abort the test process before other
+            // harness guards get their turn, so preserve the failure in this
+            // harness's private full log instead.
+            let message = format!(
+                "loop-mode namespace cleanup failed for pid_file={} control_socket={}: {error:#}\n",
+                self.daemon_pid_file.display(),
+                self.daemon_control_socket.display()
+            );
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.daemon_log_file)
+                .and_then(|mut log| {
+                    use std::io::Write as _;
+                    log.write_all(message.as_bytes())
+                });
+            // A process may still need these paths for the suite-owner cleanup
+            // fallback. Never remove the namespace after failed quiescence.
+            if let Some(root) = self.root.take() {
+                let _ = root.keep();
+            }
+            if !std::thread::panicking() {
+                let size = std::fs::metadata(&self.daemon_log_file)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0);
+                panic!(
+                    "loop-mode namespace cleanup failed; log={} size={size} bytes",
+                    self.daemon_log_file.display()
+                );
+            }
+        }
     }
 }
 
