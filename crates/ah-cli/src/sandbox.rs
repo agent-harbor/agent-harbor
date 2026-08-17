@@ -5371,8 +5371,6 @@ fn build_winfsp_overlay_device_map(
 /// `AgentFS.md` "no fallback to unhooked syscall" invariant.
 #[cfg(target_os = "windows")]
 pub(crate) fn find_agentfs_daemon_binary() -> Option<std::path::PathBuf> {
-    use std::path::PathBuf;
-
     let exe_name = "agentfs-daemon.exe";
 
     // Honors CARGO_TARGET_DIR; see crate::workspace_artifacts.

@@ -447,7 +447,6 @@ mod unix_impl {
 mod windows_impl {
     use super::*;
     use std::collections::HashMap;
-    use std::ffi::OsStr;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
