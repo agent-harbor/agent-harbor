@@ -552,22 +552,47 @@ fn locate_host_binary() -> Result<PathBuf> {
     // `--release` test profiles).  Fall back to the other profile when the
     // preferred one is absent.
     let workspace_root = detect_workspace_root()?;
-    let release = workspace_root.join("target").join("release").join("agentfs-winfsp-host.exe");
-    let debug = workspace_root.join("target").join("debug").join("agentfs-winfsp-host.exe");
-    let candidates: [&PathBuf; 2] = if cfg!(debug_assertions) {
-        [&debug, &release]
+
+    // Build roots, most specific first. CARGO_TARGET_DIR relocates Cargo's
+    // output out of the source tree (Nix, and this repo's devshell, both do
+    // this), so consulting `<workspace>/target` alone finds nothing there — and
+    // the stale-binary hazard described above is exactly what a relocated build
+    // is meant to avoid, so the configured root must be searched first.
+    let in_tree = workspace_root.join("target");
+    let mut target_roots = Vec::new();
+    if let Some(configured) = std::env::var_os("CARGO_TARGET_DIR") {
+        let configured = PathBuf::from(configured);
+        let configured = if configured.is_absolute() {
+            configured
+        } else {
+            workspace_root.join(configured)
+        };
+        if configured != in_tree {
+            target_roots.push(configured);
+        }
+    }
+    target_roots.push(in_tree);
+
+    // Preferred profile first within each root, per the stale-build reasoning
+    // above: a matching-profile binary from the correct build directory beats
+    // any profile from a less specific one.
+    let profiles: [&str; 2] = if cfg!(debug_assertions) {
+        ["debug", "release"]
     } else {
-        [&release, &debug]
+        ["release", "debug"]
     };
-    for candidate in candidates {
-        if candidate.exists() {
-            return Ok(candidate.clone());
+    for root in &target_roots {
+        for profile in profiles {
+            let candidate = root.join(profile).join("agentfs-winfsp-host.exe");
+            if candidate.exists() {
+                return Ok(candidate);
+            }
         }
     }
     bail!(
-        "agentfs-winfsp-host.exe not found under {}/target/{{release,debug}}/. \
+        "agentfs-winfsp-host.exe not found under any of {:?} (profiles: {profiles:?}). \
          Build it with: cargo build --release -p agentfs-winfsp-host",
-        workspace_root.display()
+        target_roots
     )
 }
 

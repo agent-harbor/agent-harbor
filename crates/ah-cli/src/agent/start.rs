@@ -10796,10 +10796,15 @@ fn find_command_trace_shim() -> Option<PathBuf> {
         }
     }
 
-    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
+    // Workspace build roots, honoring CARGO_TARGET_DIR (see
+    // crate::workspace_artifacts). The manifest-relative path this replaced
+    // missed the relocated build directory the devshell configures.
+    {
         let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-        search_dirs
-            .push(Path::new(manifest_dir).join("..").join("target").join(profile).join("deps"));
+        for root in crate::workspace_artifacts::profile_roots(&[profile.as_str()]) {
+            search_dirs.push(root.join("deps"));
+            search_dirs.push(root);
+        }
     }
 
     for dir in search_dirs {
