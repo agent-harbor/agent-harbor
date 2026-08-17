@@ -43,6 +43,7 @@ use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::orchestrator::{ProxySpawnDiagnostics, TestOrchestrator};
 use acp_client_runs_scenario::test_daemon::ScopedTestDaemonEnvironment;
 use acp_client_runs_scenario::version_matrix::{ResolvedAgentLaunch, agent_archive_dir_for};
+use ah_agents::session_watchers::codex::CodexSessionEventParser;
 use ah_agents::session_watchers::{GrokSessionWatcher, SessionEntryType, SessionFileEvent};
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
@@ -881,143 +882,35 @@ fn convert_claude_entry(entry: &ah_agents::claude_code::ClaudeSessionEntry) -> S
 
 /// Parse a Codex native rollout JSONL file into SessionFileEvents.
 fn parse_codex_session_file(path: &Path) -> Result<Vec<SessionFileEvent>> {
-    use ah_agents::codex_session::{CodexContentBlock, CodexRolloutItem, CodexRolloutLine};
-
-    let content = std::fs::read_to_string(path)
+    let content = std::fs::read(path)
         .with_context(|| format!("Failed to read Codex session file: {}", path.display()))?;
-
+    let mut parser = CodexSessionEventParser::new(0);
     let mut events = Vec::new();
 
-    for (offset, line) in content.split('\n').enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let raw_value: serde_json::Value = match serde_json::from_str(trimmed) {
-            Ok(value) => value,
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to parse Codex rollout JSON at line {}: {}",
-                    offset,
-                    e
-                );
-                continue;
+    let mut append_results =
+        |results: Vec<ah_agents::session_watchers::SessionWatcherResult<Vec<SessionFileEvent>>>| {
+            for result in results {
+                match result {
+                    Ok(projected) => events.extend(projected),
+                    Err(error) => tracing::warn!(
+                        path = %path.display(),
+                        %error,
+                        "Failed to project Codex rollout record"
+                    ),
+                }
             }
         };
 
-        if raw_value.get("type").and_then(|value| value.as_str()) == Some("response_item") {
-            if let Some(entry_type) = codex_response_item_entry(&raw_value) {
-                let mut event = SessionFileEvent::new(
-                    format!("codex-parse-{}", offset),
-                    entry_type,
-                    offset as u64,
-                    ah_core::observed_events::AgentType::Codex,
-                );
-                event.raw_json = Some(trimmed.to_string());
-                events.push(event);
-            }
-            continue;
-        }
-
-        if let Some(entry_type) = codex_current_rollout_entry(&raw_value) {
-            let mut event = SessionFileEvent::new(
-                format!("codex-parse-{}", offset),
-                entry_type,
-                offset as u64,
-                ah_core::observed_events::AgentType::Codex,
-            );
-            event.raw_json = Some(trimmed.to_string());
-            events.push(event);
-            continue;
-        }
-
-        if matches!(
-            raw_value.get("type").and_then(|value| value.as_str()),
-            Some("turn_context" | "event_msg" | "compacted")
-        ) {
-            continue;
-        }
-
-        match serde_json::from_value::<CodexRolloutLine>(raw_value) {
-            Ok(rollout_line) => {
-                let entry_type = match &rollout_line.item {
-                    CodexRolloutItem::LocalShellCall { payload } => SessionEntryType::ToolUse {
-                        tool_name: "Bash".to_string(),
-                        tool_id: Some(payload.call_id.clone()),
-                        args: serde_json::json!({
-                            "command": payload.action.command,
-                        }),
-                    },
-                    CodexRolloutItem::FunctionCall { payload } => {
-                        let args = serde_json::from_str(&payload.arguments)
-                            .unwrap_or(serde_json::json!({}));
-                        SessionEntryType::ToolUse {
-                            tool_name: payload.name.clone(),
-                            tool_id: Some(payload.call_id.clone()),
-                            args,
-                        }
-                    }
-                    CodexRolloutItem::Message { payload } => match payload.role.as_str() {
-                        "user" => {
-                            let text = payload
-                                .content
-                                .iter()
-                                .filter_map(|block| {
-                                    if let CodexContentBlock::Text { text, .. } = block {
-                                        Some(text.as_str())
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            SessionEntryType::UserMessage { content: text }
-                        }
-                        _ => {
-                            let text = payload
-                                .content
-                                .iter()
-                                .filter_map(|block| {
-                                    if let CodexContentBlock::Text { text, .. } = block {
-                                        Some(text.as_str())
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            SessionEntryType::AgentMessage {
-                                content: text,
-                                is_thinking: false,
-                            }
-                        }
-                    },
-                    CodexRolloutItem::SessionMeta { .. } => SessionEntryType::SessionHeader {
-                        session_id: String::new(),
-                        cwd: String::new(),
-                        metadata: serde_json::json!({}),
-                    },
-                    _ => SessionEntryType::Unknown {
-                        description: "Unknown Codex rollout item".to_string(),
-                    },
-                };
-
-                let event = SessionFileEvent::new(
-                    format!("codex-parse-{}", offset),
-                    entry_type,
-                    offset as u64,
-                    ah_core::observed_events::AgentType::Codex,
-                );
-                events.push(event);
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to parse Codex rollout line at line {}: {}",
-                    offset,
-                    e
-                );
-            }
-        }
+    append_results(parser.parse_new_content(&content));
+    if let Some(final_record) = parser.finish() {
+        append_results(vec![final_record]);
+    }
+    if parser.has_partial_record() {
+        tracing::warn!(
+            path = %path.display(),
+            offset = parser.offset(),
+            "Codex rollout retained an unprojected final record"
+        );
     }
 
     Ok(events)
@@ -1138,88 +1031,6 @@ fn parse_grok_session_files(paths: &[PathBuf]) -> Result<Vec<SessionFileEvent>> 
     }
     events.sort_by_key(|event| event.file_offset);
     Ok(events)
-}
-
-fn codex_current_rollout_entry(raw_value: &serde_json::Value) -> Option<SessionEntryType> {
-    if raw_value.get("type").and_then(|value| value.as_str()) != Some("session_meta") {
-        return None;
-    }
-
-    let payload = raw_value.get("payload")?;
-    let meta = payload.get("meta").unwrap_or(payload);
-    let session_id = meta.get("id").and_then(|value| value.as_str())?;
-    let cwd = meta.get("cwd").and_then(|value| value.as_str()).unwrap_or_default();
-
-    Some(SessionEntryType::SessionHeader {
-        session_id: session_id.to_string(),
-        cwd: cwd.to_string(),
-        metadata: payload.clone(),
-    })
-}
-
-fn codex_response_item_entry(raw_value: &serde_json::Value) -> Option<SessionEntryType> {
-    let payload = raw_value.get("payload")?;
-    match payload.get("type").and_then(|value| value.as_str()).unwrap_or("") {
-        "message" => {
-            let role = payload.get("role").and_then(|value| value.as_str()).unwrap_or("assistant");
-            let content = codex_response_item_text(payload.get("content")?);
-            if content.is_empty() {
-                return None;
-            }
-            if role == "user" {
-                Some(SessionEntryType::UserMessage { content })
-            } else {
-                Some(SessionEntryType::AgentMessage {
-                    content,
-                    is_thinking: false,
-                })
-            }
-        }
-        "function_call" => {
-            let tool_name =
-                payload.get("name").and_then(|value| value.as_str()).unwrap_or("unknown");
-            let call_id = payload.get("call_id").and_then(|value| value.as_str()).unwrap_or("");
-            let arguments =
-                payload.get("arguments").and_then(|value| value.as_str()).unwrap_or("{}");
-            let args = serde_json::from_str(arguments)
-                .unwrap_or_else(|_| serde_json::json!({ "raw": arguments }));
-            Some(SessionEntryType::ToolUse {
-                tool_name: tool_name.to_string(),
-                tool_id: Some(call_id.to_string()),
-                args,
-            })
-        }
-        "function_call_output" => {
-            let call_id = payload.get("call_id").and_then(|value| value.as_str()).unwrap_or("");
-            let output = payload.get("output").and_then(|value| value.as_str()).unwrap_or_default();
-            Some(SessionEntryType::ToolResult {
-                tool_id: call_id.to_string(),
-                content: output.to_string(),
-                is_error: false,
-            })
-        }
-        "reasoning" => None,
-        other => Some(SessionEntryType::Unknown {
-            description: format!("Codex response_item type: {other}"),
-        }),
-    }
-}
-
-fn codex_response_item_text(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::String(text) => text.clone(),
-        serde_json::Value::Array(items) => items
-            .iter()
-            .filter_map(|item| {
-                item.get("text")
-                    .or_else(|| item.get("thinking"))
-                    .or_else(|| item.get("content"))
-                    .and_then(|value| value.as_str())
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
-    }
 }
 
 /// Parse an OpenCode native session by reading the multi-file storage format.
@@ -3577,13 +3388,61 @@ fn codex_session_file_discovery_accepts_current_rollout_names() {
 
 #[test]
 fn codex_response_item_session_parsing_extracts_user_and_tool_events() {
+    fn append_record(bytes: &mut Vec<u8>, record: &str, terminator: &[u8]) -> u64 {
+        let offset = bytes.len() as u64;
+        bytes.extend_from_slice(b" \t");
+        bytes.extend_from_slice(record.as_bytes());
+        bytes.extend_from_slice(b"  ");
+        bytes.extend_from_slice(terminator);
+        offset
+    }
+
     let temp_dir = tempfile::TempDir::new().expect("create temp dir");
     let session_file = temp_dir
         .path()
         .join("rollout-2026-05-07T02-15-00-019e0000-0000-7000-8000.jsonl");
-    let lines = [
+    let records = [
         serde_json::json!({
             "timestamp": "2026-05-07T02:15:00.000Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "Use the configured workspace." }]
+            }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-05-07T02:15:00.100Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{
+                    "type": "input_text",
+                    "text": "<environment_context>\n<cwd>/workspace</cwd>\n</environment_context>"
+                }]
+            }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-05-07T02:15:00.200Z",
+            "type": "world_state",
+            "payload": {
+                "turn_id": "turn-019e",
+                "cwd": "/workspace",
+                "approval_policy": "never"
+            }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-05-07T02:15:00.300Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "system",
+                "content": [{ "type": "input_text", "text": "Synthetic system control" }]
+            }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-05-07T02:15:01.000Z",
             "type": "response_item",
             "payload": {
                 "type": "message",
@@ -3592,7 +3451,19 @@ fn codex_response_item_session_parsing_extracts_user_and_tool_events() {
             }
         }),
         serde_json::json!({
-            "timestamp": "2026-05-07T02:15:01.000Z",
+            "timestamp": "2026-05-07T02:15:02.000Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{
+                    "type": "input_text",
+                    "text": "Explain the literal <environment_context> marker in this file."
+                }]
+            }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-05-07T02:15:03.000Z",
             "type": "response_item",
             "payload": {
                 "type": "function_call",
@@ -3602,7 +3473,7 @@ fn codex_response_item_session_parsing_extracts_user_and_tool_events() {
             }
         }),
         serde_json::json!({
-            "timestamp": "2026-05-07T02:15:02.000Z",
+            "timestamp": "2026-05-07T02:15:04.000Z",
             "type": "response_item",
             "payload": {
                 "type": "function_call_output",
@@ -3610,28 +3481,105 @@ fn codex_response_item_session_parsing_extracts_user_and_tool_events() {
                 "output": "config contents"
             }
         }),
+        serde_json::json!({
+            "timestamp": "2026-05-07T02:15:05.000Z",
+            "type": "local_shell_call",
+            "payload": {
+                "call_id": "legacy_shell",
+                "status": "failed",
+                "action": { "command": "cat missing", "cwd": "/workspace" },
+                "output": "missing file"
+            }
+        }),
     ];
-    std::fs::write(
-        &session_file,
-        lines.iter().map(serde_json::Value::to_string).collect::<Vec<_>>().join("\n"),
-    )
-    .expect("write Codex response_item rollout");
+    let records = records.iter().map(serde_json::Value::to_string).collect::<Vec<_>>();
+    let mut bytes = b"\r\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, record) in records.iter().enumerate() {
+        if index == 4 {
+            offsets.push(append_record(&mut bytes, r#"{"timestamp":"broken""#, b"\n"));
+        }
+        let terminator: &[u8] = if index + 1 == records.len() {
+            b""
+        } else if index % 2 == 0 {
+            b"\r\n"
+        } else {
+            b"\n"
+        };
+        offsets.push(append_record(&mut bytes, record, terminator));
+    }
+    std::fs::write(&session_file, &bytes).expect("write mixed Codex rollout bytes");
 
     let events = parse_codex_session_file(&session_file).expect("parse Codex rollout");
     let tools = extract_session_file_tool_names(&events);
+    let tool_identities = extract_session_file_tool_identities(&events);
     let users = extract_session_file_user_messages(&events);
 
     let _log = write_test_log(
         "codex_response_item_session_parsing_extracts_user_and_tool_events",
-        &format!("events={events:?}\ntools={tools:?}\nusers={users:?}"),
+        &format!(
+            "bytes={}\noffsets={offsets:?}\nevents={events:?}\ntools={tools:?}\n\
+             tool_identities={tool_identities:?}\nusers={users:?}",
+            bytes.len()
+        ),
     );
 
-    assert_eq!(users, vec!["Create validation helpers"]);
-    assert_eq!(tools, vec!["exec_command"]);
+    assert_eq!(
+        users,
+        vec![
+            "Create validation helpers",
+            "Explain the literal <environment_context> marker in this file.",
+        ],
+        "only complete control envelopes are suppressed; genuine user text remains exact"
+    );
+    assert_eq!(tools, vec!["exec_command", "Bash"]);
+    assert_eq!(
+        tool_identities,
+        vec![
+            ("bash".to_string(), "call_read_config".to_string()),
+            ("bash".to_string(), "legacy_shell".to_string()),
+        ],
+        "production projection must preserve the exact canonical tool identity"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.entry_type, SessionEntryType::ToolResult { .. }))
+            .count(),
+        2,
+        "both current function output and legacy terminal shell output must survive"
+    );
     assert!(
         events
             .iter()
-            .any(|event| matches!(event.entry_type, SessionEntryType::ToolResult { .. }))
+            .all(|event| !matches!(event.entry_type, SessionEntryType::Unknown { .. })),
+        "known Codex control/state records must not leak as unknown semantic events"
+    );
+    assert!(
+        events.iter().all(|event| {
+            event
+                .raw_json
+                .as_deref()
+                .is_some_and(|raw| !raw.contains('\r') && raw == raw.trim())
+        }),
+        "historical projection must use live JSONL raw_json normalization"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter_map(|event| match &event.entry_type {
+                SessionEntryType::ToolUse {
+                    tool_id: Some(tool_id),
+                    ..
+                } => Some((tool_id.as_str(), event.file_offset)),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        vec![
+            ("call_read_config", offsets[7]),
+            ("legacy_shell", offsets[9]),
+        ],
+        "current and unterminated legacy records must retain physical byte offsets"
     );
 }
 

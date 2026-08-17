@@ -7,7 +7,7 @@
   :status: completed
   :next_steps: ALL milestones (M1-M8) are COMPLETE pending the verification sub-agent's independent confirmation + commit. M8 (final) wired the LATEST installed version of every agent into the OTHER matrices: the resume arm covers claude-code/codex (per-version, latest included) + grok, and logs EXPLICIT ci_skip_tracker gaps for the five agents with no resume-capable native session writer (goose/opencode SQLite; gemini/qwen/copilot none); the native-TUI question matrix gained a build.rs-generated latest-version matrix that pins the newest install per agent (real round-trip for gemini/qwen; explicit applicability gap for goose/opencode/copilot). No new native session-format writers (M8 non-goal).
   :current_milestone: M8 COMPLETE — Latest version of every agent in the OTHER matrices (resume + native-TUI). All eight milestones done.
-  :last_updated: 2026-07-18
+  :last_updated: 2026-08-17
   :owner_process: orchestrated sub-agents (impl -> verify -> self-review), one milestone at a time
   :executive_summary: Close every remaining gap so the AHR session-file agreement test is the single multi-version vehicle that exercises EVERY session event type and interaction for EVERY auto-tracked agent (claude-code, codex, opencode, goose, gemini, qwen, copilot), across all in-window versions, on all platforms; and so the latest version of each agent is exercised by all the OTHER matrices too. Builds on Multi-Version-Agent-Compatibility (packaging + discovery already landed) and the opencode record-arm wiring already landed there.
   :END:
@@ -717,3 +717,43 @@
     ~session_file_agreement_opencode::fallback~ (record arm) "1 passed".
     ~ah lint~ = 0 errors. No git commits by impl; no tests weakened/ignored; no
     new session-format writers; platform submodule untouched.
+  - 2026-08-17 M4 Codex agreement regression repaired (independently verified):
+    the record-arm test had duplicated Codex rollout parsing and drifted from
+    the production ~CodexSessionWatcher~. Codex 0.137.0-0.144.1 persist a
+    complete ~<environment_context>~ user-role control record that the recorder
+    suppresses, but the duplicate test parser counted it as semantic input;
+    Codex 0.143+ also added top-level ~world_state~, which the watcher rejected
+    as an unknown legacy rollout item. The duplicate parser is deleted. Live
+    ingestion and completed-file inspection now share the cohesive production
+    ~CodexSessionEventParser~ byte-stream API and its private line classifier;
+    the test-only line shim is not a public API. The verifier added exact
+    framing regressions for physical byte offsets, CRLF and outer-whitespace
+    normalization, chunked byte ingestion, malformed-line recovery, unterminated final
+    records, ~raw_json~, current and legacy tool IDs, and the two-event legacy
+    terminal shell projection. Top-level ~world_state~, complete terminal
+    environment envelopes, and developer/system controls are non-semantic;
+    partial envelopes, prefix/suffix forms, and ordinary marker mentions remain
+    exact user content. FRESH VERIFICATION: focused watcher stream projection,
+    current semantic-sequence, E2E historical parser, and multi-rollout merge
+    regressions pass 1/1 each. The complete generated
+    ~session_file_agreement_codex::~ matrix passes 14/14 in 332.751s with zero
+    ignored/timeouts; every 0.137.0-0.144.1 run retains exactly 15 native/AHR
+    tool identities, exactly five genuine user messages, and terminal
+    ~Completed~ evidence from both SSE and REST. ~just test-rust-package
+    ah-agents~ passes all 1,135 runnable tests with only the unchanged configured
+    live test ~grok::tests::test_grok_prepare_launch_headless_live~ ignored.
+    ~just fmt-rust-check~ and ~just lint-rust~ pass. Mandatory fresh ~just
+    test-rust~: main workspace 21,977 runnable, 21,959 passed, exactly 18
+    independent failures, zero timed out, and 93 configured skips (JUnit also
+    has three passing setup scripts); failures are exactly 13 tests owned by the
+    protected nextest configuration changes, three tests owned by the protected
+    native-TUI changes, and the two existing Complete REST coverage gates for
+    ~POST /api/v1/ask~, ~POST /api/v1/tasks/{param}/close~, and ~POST
+    /api/v1/tasks/{param}/sdk-token~. Platform passes 505/505 runnable, 506/506
+    with setup. Preserved reports:
+    ~target/test-logs/verifier/codex-agreement-9689cf2c-5923-4078-a739-ea1f0e8dbf17.junit.xml~,
+    ~target/test-logs/verifier/ah-agents-cc6d2c18-1016-4ee5-843c-7ba77bd83666.junit.xml~,
+    ~target/test-logs/verifier/full-workspace-d2eef3bf-4d3a-47dc-8a27-c69e9bf0e8a5.junit.xml~,
+    and ~target/test-logs/verifier/platform-full-2e8a387e-1730-436c-b26d-74da3e4a3e9c.junit.xml~. No
+    attributable regression, weakened assertion, ignored test, graceful skip,
+    timeout increase, or new serialization was introduced.
