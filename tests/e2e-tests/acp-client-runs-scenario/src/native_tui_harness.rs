@@ -5488,16 +5488,29 @@ mod tests {
 
         let environment =
             structured_environment.into_iter().collect::<std::collections::HashMap<_, _>>();
-        let expected_home = temp_dir.path().to_string_lossy().into_owned();
-        let expected_codex_home = temp_dir.path().join(".codex").to_string_lossy().into_owned();
+        let expected_home = temp_dir.path().to_path_buf();
+        let expected_codex_home = temp_dir.path().join(".codex");
+
+        // Compare the PATHS, not their spelling. The command string is consumed
+        // by `sh -c`, so it writes `CODEX_HOME={home}/.codex` with a POSIX
+        // separator, while `Path::join` yields `\` on Windows. Both name the
+        // same directory and Windows accepts either, so a byte comparison
+        // asserts the platform rather than the contract. `Path::components()`
+        // normalizes the separator, so this holds on every platform and cannot
+        // drift if the command string's spelling changes.
+        let same_path = |actual: Option<&String>, expected: &std::path::Path| {
+            actual.is_some_and(|value| {
+                std::path::Path::new(value).components().eq(expected.components())
+            })
+        };
         anyhow::ensure!(
-            environment.get("HOME") == Some(&expected_home),
+            same_path(environment.get("HOME"), &expected_home),
             "structured recorder HOME did not match its isolated child: {:?}; {}",
             environment.get("HOME"),
             log.failure_hint()
         );
         anyhow::ensure!(
-            environment.get("CODEX_HOME") == Some(&expected_codex_home),
+            same_path(environment.get("CODEX_HOME"), &expected_codex_home),
             "structured recorder CODEX_HOME did not match its isolated child: {:?}; {}",
             environment.get("CODEX_HOME"),
             log.failure_hint()
