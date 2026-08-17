@@ -226,6 +226,20 @@ export interface CampaignContext {
   guidance: string;
   /** `commit | no-commit | branch | pr` — how applied edits reach the operator. */
   delivery: string;
+  /**
+   * The agent every SESSION this campaign spawns runs — apply, voice repair,
+   * consolidation, and the smart loop's Manager heartbeat.
+   *
+   * Distinct from the reviewer roster on purpose. `--reviewers` names one
+   * provider per LENS, because two lenses are two independent perspectives and
+   * the convergence gate counts them; the campaign's own editing sessions are
+   * not a perspective, they are the campaign doing its work, and there is
+   * exactly one of them at a time. Left unset they fell back to the daemon's
+   * default agent, so `ah spec refine --agent codex` reviewed with codex and
+   * then EDITED with Claude without saying so — the same shape of defect
+   * `ah implement --agent` and `ah design --loop agentic --agent` both had.
+   */
+  agent?: string;
   /** Provider selection and thinking modality for every review dispatch. */
   ask: AskOptions;
 }
@@ -265,6 +279,7 @@ export function campaignContextFromArgs(
   if (browserProfile) ask.browserProfile = browserProfile;
   const timeout = flagOptional(args, 'timeout');
   if (timeout) ask.timeoutSeconds = Number(timeout);
+  const agent = flagString(args, 'agent', '').trim();
 
   return {
     projectName,
@@ -276,8 +291,21 @@ export function campaignContextFromArgs(
     domain,
     guidance: flagString(args, 'guidance', ''),
     delivery: flagString(args, 'delivery', 'commit'),
+    ...(agent ? { agent } : {}),
     ask,
   };
+}
+
+/**
+ * The `agent` field a campaign session is spawned with, or nothing.
+ *
+ * Spelled once so every session in the campaign is pinned the same way, and so
+ * an UNSET campaign agent stays absent from the request rather than travelling
+ * as an empty string — the SDK treats an unknown agent name as a 400, and `""`
+ * is an unknown name.
+ */
+export function sessionAgentOf(ctx: CampaignContext): { agent?: string } {
+  return ctx.agent ? { agent: ctx.agent } : {};
 }
 
 /**
@@ -635,6 +663,7 @@ export async function runRefinementRound(
     );
 
     await runSession(`apply ${findings.length} finding(s) to ${bundleName}`, {
+      ...sessionAgentOf(ctx),
       role: 'implementation',
       prompt: renderWorkflowTemplate('spec-refinement/apply-findings.md', {
         FINDINGS_PATH: findingsPath,
@@ -648,6 +677,7 @@ export async function runRefinementRound(
       before,
       async (file, flagged) => {
         await runSession(`repair design voice in ${file}`, {
+          ...sessionAgentOf(ctx),
           role: 'implementation',
           prompt: renderWorkflowTemplate('spec-refinement/voice-repair.md', {
             DOCUMENT_PATH: file,
@@ -729,6 +759,7 @@ export async function runConsolidationPass(
   const reportPath = path.posix.join(roundDir.split(path.sep).join('/'), 'consolidation.json');
 
   const result = await runSession(`consolidate ${bundleName}`, {
+    ...sessionAgentOf(ctx),
     role: 'implementation',
     prompt: renderWorkflowTemplate('spec-refinement/consolidation.md', {
       SUBSYSTEM: bundleName,

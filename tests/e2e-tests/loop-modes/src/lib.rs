@@ -130,10 +130,21 @@ pub fn provider_pinning_env(agent: &str, base_url: &str) -> Vec<(String, String)
     //     with no `COPILOT_MODEL`, and needs the provider's dialect named;
     //   - Gemini exits 55 "not running in a trusted directory" unless the
     //     workspace is trusted, which is otherwise an interactive decision.
+    //
+    // `COPILOT_AUTO_UPDATE` is the one entry that is NOT a refusal to start,
+    // and it is here for the hermeticity fence rather than for the launch:
+    // Copilot checks github.com for a newer build on every launch, which is
+    // real outbound traffic from a run described as hermetic (it logs `GitHub
+    // API rate limit exceeded` under a full matrix run). It reaches no provider
+    // and spends no model quota, so it never failed a case — which is exactly
+    // why it survived. Setting it costs nothing if the CLI ignores it and
+    // removes a per-session network round trip if it does not. The separate
+    // `gh` auth probe is NOT closed by this.
     let settings: &[(&str, &str)] = match agent {
         "copilot" => &[
             ("COPILOT_PROVIDER_TYPE", "openai"),
             ("COPILOT_MODEL", MOCK_PROVIDER_MODEL),
+            ("COPILOT_AUTO_UPDATE", "false"),
         ],
         "gemini" => &[("GEMINI_CLI_TRUST_WORKSPACE", "true")],
         _ => &[],
@@ -147,22 +158,13 @@ pub fn provider_pinning_env(agent: &str, base_url: &str) -> Vec<(String, String)
         .collect()
 }
 
-/// The API dialect `agent` is expected to speak upstream, when it is known.
+/// Which agent CLI each request in `requests` came from, when it can be told.
 ///
-/// This is the matrix's own evidence that its cases are different agents. Only
-/// the agents whose wire shape has actually been OBSERVED here are listed: a
-/// guessed dialect that happened to match would assert nothing, and one that
-/// did not would fail a case for the wrong reason. `None` means "this host has
-/// never run that agent against the mock", and the case then asserts only that
-/// the agent reached the mock at all.
-pub fn expected_upstream_dialect(agent: &str) -> Option<&'static str> {
-    match agent {
-        // `claude --print` POSTs `/v1/messages` — the Anthropic Messages API.
-        "claude" => Some("anthropic"),
-        // `codex exec` POSTs `/v1/responses` — the OpenAI Responses API.
-        "codex" => Some("openai"),
-        _ => None,
-    }
+/// One entry per attributable request, in order. See
+/// [`proxy::UpstreamRequest::attributed_agent`] for the signatures and why they
+/// are what they are.
+pub fn attributed_agents(requests: &[proxy::UpstreamRequest]) -> Vec<&'static str> {
+    requests.iter().filter_map(|request| request.attributed_agent()).collect()
 }
 
 /// A task an `ah exec` workflow run opened on the private daemon.
@@ -719,26 +721,62 @@ impl LoopModeTest {
         );
     }
 
-    /// Fail unless this agent spoke ITS OWN API dialect upstream.
+    /// Which agent CLIs actually spoke to this test's mock, deduplicated.
     ///
-    /// The per-agent expansion exists because the supported agents do not share
-    /// a contract. Under the previous harness every case was the same shim, so
-    /// the matrix cost five times the wall clock for one agent's coverage; this
-    /// is the assertion that cannot pass in that world. It is checked against
-    /// the mock's request log — what the agent actually put on the wire — not
-    /// against anything the harness configured.
-    pub fn assert_spoke_its_own_dialect(&self) {
+    /// The evidence a case ran the agent it names, read off what the CLIs put
+    /// on the wire rather than off anything the harness configured — the
+    /// server's own `agent` label is its `--agent-type` flag, i.e. the case's
+    /// own declaration, so it cannot contradict the case.
+    pub fn upstream_agents(&self) -> Vec<&'static str> {
+        let mut agents = attributed_agents(&self.upstream_requests());
+        agents.sort_unstable();
+        agents.dedup();
+        agents
+    }
+
+    /// Fail unless the agent this case NAMES ran, and no other agent did.
+    ///
+    /// This is the assertion the per-agent expansion rests on, and both halves
+    /// are load-bearing:
+    ///
+    /// - **the named agent ran.** Without it a case proves only that some CLI
+    ///   reached the mock, which is what let `design_agentic` and
+    ///   `spec_refine_agentic` run `claude` under four other agents' names and
+    ///   pass. The predecessor of this assertion could only discriminate
+    ///   `claude` and `codex`, and it was called from ONE driver, so 5 cases of
+    ///   98 asserted anything at all about which agent had answered.
+    /// - **no OTHER agent ran.** A campaign spawns sessions as well as making
+    ///   asks, and a session that names no agent falls back to the daemon's
+    ///   default. So a mode could dispatch its asks to the agent under test and
+    ///   quietly do the actual EDITING with Claude — reaching every assertion
+    ///   about the documents, under an agent the case never named. That is a
+    ///   real defect (it was two of them), not a tolerance, so it fails here.
+    ///
+    /// An unattributable request is neither: see
+    /// [`proxy::UpstreamRequest::attributed_agent`].
+    pub fn assert_only_the_named_agent_spoke(&self) {
         self.assert_llm_traffic_was_mocked();
-        let Some(expected) = expected_upstream_dialect(&self.agent) else {
-            return;
-        };
-        let seen = self.upstream_dialects();
+        let seen = self.upstream_agents();
         assert!(
-            seen.iter().any(|dialect| dialect == expected),
-            "agent `{}` should have spoken the `{expected}` dialect upstream, but the mock saw \
-             {seen:?}. Either the case is not running the agent it names, or that agent's wire \
-             protocol changed.",
-            self.agent
+            seen.contains(&self.agent.as_str()),
+            "case `{}` produced no request attributable to `{}`; the mock heard from {seen:?}. \
+             Either the loop is running an agent the case did not name, or `{}`'s wire signature \
+             changed.\n--- provider log ---\n{}",
+            self.agent,
+            self.agent,
+            self.agent,
+            self.provider_log()
+        );
+        let foreign: Vec<&str> =
+            seen.iter().copied().filter(|agent| *agent != self.agent).collect();
+        assert!(
+            foreign.is_empty(),
+            "case `{}` also sent traffic as {foreign:?}. A phase of this mode is spawning a \
+             session (or an ask) without naming the campaign's agent, so it falls back to the \
+             daemon's default and the case tests an agent it was not written for.\n--- prompts \
+             sent upstream ---\n{}",
+            self.agent,
+            self.prompt_trace()
         );
     }
 
@@ -970,10 +1008,21 @@ impl Drop for LoopModeTest {
         // request log is the only record of what the agents actually sent — so
         // without an opt-out the evidence for a failure is destroyed by the
         // very cleanup that follows it.
+        //
+        // Each copy is named by the TEST's own temp root, not by the process id.
+        //
+        // `nextest` runs each case in its own process, so a pid looked unique —
+        // but a full matrix run is ~90 short-lived processes and Windows recycles
+        // pids aggressively, so two cases for the same agent collided on one
+        // file name and the second copy overwrote the first. That is how a run
+        // produced 87 evidence files for 88 test instances, and it is why a file
+        // could appear to hold two campaigns: the surviving copy was a different
+        // case's log than the one being read. `ipc_id` is the temp directory's
+        // own name, which is unique for the lifetime of the run.
         if let Some(dir) = std::env::var_os("AH_LOOP_MODES_EVIDENCE_DIR") {
             let dir = PathBuf::from(dir);
             if std::fs::create_dir_all(&dir).is_ok() {
-                let name = format!("{}-{}.jsonl", self.agent, std::process::id());
+                let name = format!("{}-{}.jsonl", self.agent, self.ipc_id);
                 let _ = std::fs::copy(self.proxy.request_log_path(), dir.join(name));
             }
         }

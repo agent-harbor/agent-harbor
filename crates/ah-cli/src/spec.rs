@@ -1307,6 +1307,18 @@ impl SpecRefineArgs {
         args.push(format!("--project-dir={}", project_abs.to_string_lossy()));
         args.push(format!("--ledger-root={}", ledger_root.to_string_lossy()));
         args.push(format!("--delivery={}", self.delivery.label()));
+        // The agent the campaign's own SESSIONS run — apply, voice repair,
+        // consolidation and (in `smart`) the Manager heartbeat.
+        //
+        // Forwarded for the same reason `--reviewers` is: a session that names
+        // no agent falls back to the daemon's default, so a fixed-loop campaign
+        // started with `--agent codex` reviewed with codex and then edited the
+        // documents with Claude and said nothing about it. The reviewer roster
+        // is NOT that answer — it names one provider per LENS, and an editing
+        // session is not a perspective — so the campaign agent travels on its
+        // own, exactly as it already does for the agentic mode
+        // (`supervisor_campaign_exec_args`).
+        args.push(format!("--agent={}", self.agent));
 
         // Always forwarded, never left to the loop's own default: see
         // `resolve_forwarded_reviewer_roster`.
@@ -9124,6 +9136,50 @@ write-off transition.\n";
         assert!(
             exec_args.contains(&format!("--ledger-root={ledger_root}")),
             "the gate needs its ledger: {exec_args:?}"
+        );
+    }
+
+    /// M14: a fixed-loop campaign's own SESSIONS run the agent the operator
+    /// named, not the daemon's default.
+    ///
+    /// The reviewer roster is not that answer. It names one provider per LENS,
+    /// because two lenses are two independent perspectives the convergence gate
+    /// counts; the apply, voice-repair and consolidation steps are the campaign
+    /// doing its work, and a session that names no agent falls back to the
+    /// daemon's default. So `ah spec refine --agent codex --reviewers codex:a`
+    /// reviewed with codex and then EDITED the documents with Claude, silently.
+    /// Asserted on the hand-off because that is where the name is either
+    /// forwarded or lost — the loop cannot invent it.
+    #[tokio::test]
+    async fn test_fixed_loop_campaign_sessions_run_the_named_agent() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+
+        let mut args = test_refine_args(tmp.path(), vec!["codex:security", "codex:sre"]);
+        args.loop_mode = SpecRefineLoopMode::Rigid;
+        args.agent = "codex".to_string();
+
+        let ledger_path = args
+            .bootstrap_refinement(&project_dir, Some(&tmp.path().join(".spec-refinement")))
+            .await
+            .unwrap();
+        let roster = args.reviewers.clone().unwrap();
+        let (_, exec_args) =
+            args.fixed_loop_exec_args(&project_dir, &ledger_path, &roster).unwrap();
+
+        assert!(
+            exec_args.contains(&"--agent=codex".to_string()),
+            "the campaign agent must reach the fixed loop, or its editing sessions run the \
+             daemon's default: {exec_args:?}"
+        );
+
+        // …and the agentic hand-off, which already forwarded it, still does —
+        // the two modes must not disagree about which agent a campaign runs.
+        let (_, supervisor_args) = args.supervisor_campaign_exec_args(&ledger_path).unwrap();
+        assert!(
+            supervisor_args.contains(&"--agent=codex".to_string()),
+            "{supervisor_args:?}"
         );
     }
 

@@ -21,8 +21,14 @@ vi.mock('../loops/ask.js', () => ({
 }));
 vi.mock('@agent-harbor/sdk', () => ({ sdk: { appendMilestoneEntry: async () => ({}) } }));
 
-const { distinctProviders, parseReviewers, resolveReviewers, MIN_INDEPENDENT_REVIEWERS } =
-  await import('../loops/refinement.js');
+const {
+  campaignContextFromArgs,
+  distinctProviders,
+  parseReviewers,
+  resolveReviewers,
+  sessionAgentOf,
+  MIN_INDEPENDENT_REVIEWERS,
+} = await import('../loops/refinement.js');
 
 function args(reviewers?: string[]) {
   return {
@@ -71,5 +77,44 @@ describe('the reviewer roster', () => {
     expect(distinctProviders(reviewers).size).toBe(1);
     expect(warn.mock.calls[0]![0]).toMatch(/--reviewers provider-a,provider-b/);
     warn.mockRestore();
+  });
+});
+
+/**
+ * M14: the campaign's own SESSIONS — apply, voice repair, consolidation and the
+ * smart loop's Manager heartbeat — run the agent the operator named.
+ *
+ * The roster is NOT that answer. It names one provider per LENS, because two
+ * lenses are two perspectives the convergence gate counts; an editing session is
+ * the campaign doing its work and there is one of it at a time. A session that
+ * names no agent falls back to the daemon's default, so `ah spec refine --agent
+ * codex` reviewed with codex and then edited the documents with Claude.
+ */
+describe('the campaign agent', () => {
+  const ctxArgs = (flags: Record<string, string>) => ({ flags, positional: [] as string[] });
+
+  it('travels on the context, separately from the reviewer roster', () => {
+    const ctx = campaignContextFromArgs(
+      ctxArgs({ agent: 'codex', reviewers: 'gemini:security,claude:sre' }),
+      'spec',
+    );
+    expect(ctx.agent).toBe('codex');
+    expect(sessionAgentOf(ctx)).toEqual({ agent: 'codex' });
+  });
+
+  // The spelling matters as much as the value: the SDK treats an unknown agent
+  // name as a 400 and `""` is an unknown name, so an unset `--agent` has to
+  // leave the field ABSENT rather than empty. Spreading the result of
+  // `sessionAgentOf` into the request is what makes that expressible at all.
+  it('stays absent — not empty — when no agent was named', () => {
+    const ctx = campaignContextFromArgs(ctxArgs({}), 'spec');
+    expect(ctx.agent).toBeUndefined();
+    expect(sessionAgentOf(ctx)).toEqual({});
+    expect('agent' in { ...sessionAgentOf(ctx), role: 'implementation' }).toBe(false);
+  });
+
+  it('treats a blank --agent as unnamed rather than as the empty agent', () => {
+    const ctx = campaignContextFromArgs(ctxArgs({ agent: '   ' }), 'spec');
+    expect(sessionAgentOf(ctx)).toEqual({});
   });
 });

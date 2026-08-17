@@ -218,13 +218,76 @@ pub struct UpstreamRequest {
     /// The path the agent POSTed to — `/v1/messages` for the Anthropic dialect,
     /// `/v1/responses` or `/v1/chat/completions` for the OpenAI ones.
     pub path: String,
-    /// The agent type the server attributed the request to.
+    /// The agent type the server LABELLED the request with.
+    ///
+    /// NOT evidence about which CLI sent it: the server takes this from its own
+    /// `--agent-type` flag, which the harness sets to the agent the CASE names.
+    /// A request some other agent sent into the same server is labelled with the
+    /// case's agent all the same, which is exactly why a case that ran the wrong
+    /// agent could pass. Use [`Self::attributed_agent`] for attribution.
     pub agent: Option<String>,
+    /// The wire protocol the server recorded — `chat` for an LLM request,
+    /// `amp` for a frame of Amp's thread-actor protocol.
+    pub wire: Option<String>,
     /// The request body, as the agent sent it.
     pub body: serde_json::Value,
 }
 
+/// The model id carried by a request, when it names one.
+fn model_of(body: &serde_json::Value) -> &str {
+    body.get("model").and_then(|m| m.as_str()).unwrap_or_default()
+}
+
 impl UpstreamRequest {
+    /// Which agent CLI actually sent this request, when it can be told.
+    ///
+    /// This is the matrix's own evidence that its cases are different agents,
+    /// and it has to POSITIVELY discriminate all five — a per-case check that
+    /// degrades to "something reached the mock" for three of them is how eight
+    /// cases ran `claude` under four other names without failing.
+    ///
+    /// Every signature below is transcribed from a real request this harness
+    /// captured, not guessed:
+    ///
+    /// - **amp** speaks its own thread-actor protocol and does its inference
+    ///   SERVER-SIDE, so it never sends an LLM request at all; its frames are
+    ///   recorded with `wire: amp`, which no LLM client produces.
+    /// - **claude** is the only Anthropic-dialect client of the five —
+    ///   `/v1/messages`, `model: claude-…`.
+    /// - **codex** is the only Responses-API client — `/v1/responses`.
+    /// - **gemini** and **copilot** are NOT separable by path: pointed at a
+    ///   custom base URL Gemini CLI speaks OpenAI-compatible chat completions,
+    ///   on exactly the route Copilot's BYOK provider uses. They are separated
+    ///   by what each CLI says about ITSELF in its own system prompt —
+    ///   "You are Gemini CLI…" against "You are the GitHub Copilot CLI…" — with
+    ///   the model id as a second, independent signal (`gemini-3.5-flash`;
+    ///   Gemini ignores the model the harness configures and uses its own).
+    ///
+    /// `None` means "this request carries no signature" — a housekeeping call
+    /// with no system prompt, say. It is deliberately NOT "some other agent":
+    /// an unattributable request must not fail a case, only an attributable one
+    /// naming a DIFFERENT agent may.
+    pub fn attributed_agent(&self) -> Option<&'static str> {
+        if self.wire.as_deref() == Some("amp") {
+            return Some("amp");
+        }
+        let model = model_of(&self.body);
+        if self.path.contains("/messages") || model.starts_with("claude") {
+            return Some("claude");
+        }
+        if self.path.contains("/responses") {
+            return Some("codex");
+        }
+        let system = self.system_text();
+        if system.contains("You are Gemini CLI") || model.starts_with("gemini") {
+            return Some("gemini");
+        }
+        if system.contains("GitHub Copilot CLI") {
+            return Some("copilot");
+        }
+        None
+    }
+
     /// The API dialect this request was written in.
     ///
     /// Derived from the WIRE SHAPE rather than from anything the harness told
@@ -371,6 +434,7 @@ pub fn read_request_log(path: &Path) -> Vec<UpstreamRequest> {
         let request = UpstreamRequest {
             path: value.get("path").and_then(|p| p.as_str()).unwrap_or_default().to_string(),
             agent: value.get("agent").and_then(|a| a.as_str()).map(str::to_string),
+            wire: value.get("wire").and_then(|w| w.as_str()).map(str::to_string),
             body: body.clone(),
         };
         if out
@@ -393,6 +457,7 @@ mod tests {
         let request = UpstreamRequest {
             path: "/v1/messages".to_string(),
             agent: Some("claude-code".to_string()),
+            wire: Some("chat".to_string()),
             body: serde_json::json!({
                 "system": [{"type": "text", "text": "SYSTEM"}],
                 "messages": [
@@ -421,6 +486,7 @@ mod tests {
         let opening = UpstreamRequest {
             path: "/v1/messages".to_string(),
             agent: Some("claude-code".to_string()),
+            wire: Some("chat".to_string()),
             body: serde_json::json!({
                 "messages": [
                     {"role": "user", "content": [{"type": "text", "text": "THE PROMPT"}]},
@@ -436,6 +502,7 @@ mod tests {
         let follow_up = UpstreamRequest {
             path: "/v1/messages".to_string(),
             agent: Some("claude-code".to_string()),
+            wire: Some("chat".to_string()),
             body: serde_json::json!({
                 "messages": [
                     {"role": "user", "content": [{"type": "text", "text": "THE PROMPT"}]},
@@ -453,6 +520,7 @@ mod tests {
         let housekeeping = UpstreamRequest {
             path: "/v1/messages".to_string(),
             agent: Some("claude-code".to_string()),
+            wire: Some("chat".to_string()),
             body: serde_json::json!({
                 "messages": [{
                     "role": "user",
@@ -468,6 +536,7 @@ mod tests {
         let request = UpstreamRequest {
             path: "/v1/responses".to_string(),
             agent: Some("codex".to_string()),
+            wire: Some("chat".to_string()),
             body: serde_json::json!({
                 "instructions": "SYSTEM",
                 "input": [
@@ -490,6 +559,7 @@ mod tests {
         let request = UpstreamRequest {
             path: "/v1/chat/completions".to_string(),
             agent: None,
+            wire: Some("chat".to_string()),
             body: serde_json::json!({
                 "messages": [
                     {"role": "system", "content": "SYSTEM"},
@@ -500,5 +570,122 @@ mod tests {
         assert_eq!(request.dialect(), "openai");
         assert_eq!(request.user_texts(), vec!["ASK ME".to_string()]);
         assert!(request.system_text().contains("SYSTEM"));
+    }
+
+    /// A request captured from each of the five CLIs, reduced to the fields the
+    /// attribution reads.
+    ///
+    /// Every one of these is transcribed from a real request this harness
+    /// recorded — the model ids and the system-prompt openings are the agents'
+    /// own, not the harness's — so a CLI that changes how it identifies itself
+    /// breaks this test rather than silently making a matrix case vacuous.
+    fn captured(agent: &str) -> UpstreamRequest {
+        match agent {
+            "amp" => UpstreamRequest {
+                path: "/api/thread-actors/append-user-msg".to_string(),
+                agent: Some("amp".to_string()),
+                wire: Some("amp".to_string()),
+                body: serde_json::json!({"messages": [{"role": "user", "content": "ASK"}]}),
+            },
+            "claude" => UpstreamRequest {
+                path: "/v1/messages".to_string(),
+                agent: Some("claude".to_string()),
+                wire: Some("chat".to_string()),
+                body: serde_json::json!({
+                    "model": "claude-opus-5",
+                    "system": [{"type": "text", "text":
+                        "You are a Claude agent, built on Anthropic's Claude Agent SDK."}],
+                    "messages": [{"role": "user", "content": "ASK"}]
+                }),
+            },
+            "codex" => UpstreamRequest {
+                path: "/v1/responses".to_string(),
+                agent: Some("codex".to_string()),
+                wire: Some("chat".to_string()),
+                body: serde_json::json!({
+                    "model": "gpt-5.6-sol",
+                    "input": [{"role": "user", "content": [{"type": "input_text", "text": "ASK"}]}]
+                }),
+            },
+            "copilot" => UpstreamRequest {
+                path: "/v1/chat/completions".to_string(),
+                agent: Some("copilot".to_string()),
+                wire: Some("chat".to_string()),
+                body: serde_json::json!({
+                    "model": "gpt-3.5-turbo",
+                    "messages": [
+                        {"role": "system", "content":
+                            "You are the GitHub Copilot CLI, a terminal assistant built by GitHub."},
+                        {"role": "user", "content": "ASK"}
+                    ]
+                }),
+            },
+            "gemini" => UpstreamRequest {
+                path: "/v1/chat/completions".to_string(),
+                agent: Some("gemini".to_string()),
+                wire: Some("chat".to_string()),
+                body: serde_json::json!({
+                    "model": "gemini-3.5-flash",
+                    "messages": [
+                        {"role": "system", "content":
+                            "You are Gemini CLI, an autonomous CLI agent specializing in \
+                             software engineering tasks."},
+                        {"role": "user", "content": "ASK"}
+                    ]
+                }),
+            },
+            other => panic!("no captured request for `{other}`"),
+        }
+    }
+
+    /// EVERY supported agent is positively told apart from every other.
+    ///
+    /// The point the whole per-agent matrix rests on. Before this, attribution
+    /// was "does the wire shape match a table with three holes in it", and for
+    /// `copilot`, `gemini` and `amp` it degraded to "some traffic arrived" —
+    /// which is how eight cases ran `claude` under four other names and passed.
+    #[test]
+    fn every_supported_agent_is_positively_told_apart_from_every_other() {
+        for agent in crate::SUPPORTED_AGENTS {
+            assert_eq!(
+                captured(agent).attributed_agent(),
+                Some(*agent),
+                "`{agent}`'s own request must be attributed to it"
+            );
+        }
+    }
+
+    /// `gemini` and `copilot` are NOT separable by route, and the attribution
+    /// must not pretend otherwise.
+    ///
+    /// Pointed at a custom base URL Gemini CLI speaks OpenAI-compatible chat
+    /// completions — the same `/v1/chat/completions` Copilot's BYOK provider
+    /// uses — so path alone attributes one of them to the other. What separates
+    /// them is what each says about itself.
+    #[test]
+    fn gemini_and_copilot_share_a_route_and_are_separated_by_their_own_words() {
+        let gemini = captured("gemini");
+        let copilot = captured("copilot");
+        assert_eq!(gemini.path, copilot.path);
+        assert_eq!(gemini.dialect(), copilot.dialect());
+        assert_eq!(gemini.attributed_agent(), Some("gemini"));
+        assert_eq!(copilot.attributed_agent(), Some("copilot"));
+    }
+
+    /// A request with no signature is UNATTRIBUTED, not "some other agent".
+    ///
+    /// An agent's own housekeeping can arrive without a system prompt or a
+    /// recognisable model, and failing a case on that would make the assertion
+    /// flaky rather than strict. Only a request that positively names a
+    /// DIFFERENT agent is evidence of the wrong agent running.
+    #[test]
+    fn a_request_carrying_no_signature_is_unattributed_rather_than_foreign() {
+        let anonymous = UpstreamRequest {
+            path: "/v1/chat/completions".to_string(),
+            agent: Some("copilot".to_string()),
+            wire: Some("chat".to_string()),
+            body: serde_json::json!({"messages": [{"role": "user", "content": "ASK"}]}),
+        };
+        assert_eq!(anonymous.attributed_agent(), None);
     }
 }

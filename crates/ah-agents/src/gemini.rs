@@ -414,12 +414,20 @@ pub async fn prepare_proxied_home(home_dir: &Path) -> AgentResult<()> {
 /// socket is still tearing down trips libuv's
 /// `Assertion failed: !(handle->flags & UV_HANDLE_CLOSING), file src\win\async.c,
 /// line 76`, and the process dies with `STATUS_STACK_BUFFER_OVERRUN`
-/// (`0xC0000409` = 3221226505) INSTEAD of the status it asked for. The upstream
-/// workaround is to let the event loop turn once before exiting, which is all
-/// this does.
+/// (`0xC0000409` = 3221226505) INSTEAD of the status it asked for.
+///
+/// This is Agent Harbor's OWN mitigation, not an upstream workaround —
+/// nodejs/node#56645 proposes none. It turns a forced `process.exit(code)` into
+/// "record the code, then let Node exit when its handles are gone", with an
+/// UNREF'd timer as the bound. The deterministic half is that Node's natural
+/// exit is what ends the process, so it ends the instant the socket teardown
+/// that would have crashed it has finished — no fixed wait, no race. The timer
+/// is the backstop, and it is a real one: the CLI calls `process.exit()`
+/// precisely when something else is holding the loop open, and a mitigation
+/// that only waited would hang instead of crashing.
 const WINDOWS_EXIT_RACE_SHIM: &str = r#"// Written by Agent Harbor. Do not edit; it is rewritten on every launch.
 //
-// Workaround for nodejs/node#56645, a Node defect on Windows: `process.exit()`
+// Mitigation for nodejs/node#56645, a Node defect on Windows: `process.exit()`
 // called while a `fetch()` socket is still tearing down trips libuv's
 //   Assertion failed: !(handle->flags & UV_HANDLE_CLOSING), file src\win\async.c
 // and the process dies with STATUS_STACK_BUFFER_OVERRUN (0xC0000409) instead of
@@ -427,9 +435,25 @@ const WINDOWS_EXIT_RACE_SHIM: &str = r#"// Written by Agent Harbor. Do not edit;
 // tool: the file is written and the final message is printed, and only then does
 // the interpreter abort — so the work is done and the exit status lies about it.
 //
-// The upstream workaround is to let the event loop turn once before exiting.
-// `process.exit(code)` becomes "remember the code, exit from a timer"; a run
-// that never calls `process.exit` is unaffected.
+// This is OURS. The upstream issue documents no workaround, and this is not
+// "letting the event loop turn once" either (that would be setImmediate). What
+// it does is stop FORCING the exit:
+//
+//   * `process.exitCode` is set, so however the process ends it ends with the
+//     status the CLI asked for;
+//   * the timer is `unref`'d, so it does not itself keep the process alive.
+//     When the only thing left holding the loop open is the socket teardown
+//     that would have crashed us, Node exits by itself the moment that
+//     teardown completes — which is the deterministic outcome, and usually far
+//     sooner than the bound below;
+//   * if something else IS holding the loop open — which is why the CLI called
+//     `process.exit()` in the first place — the timer still fires and forces
+//     the exit, so this can never turn a crash into a hang.
+//
+// The 250 ms bound is chosen empirically and is not a proof: a machine slow
+// enough to still be tearing the socket down when the backstop fires can still
+// lose the race. It only ever applies to the case where a natural exit was
+// impossible anyway.
 const originalExit = process.exit.bind(process);
 let exiting = false;
 process.exit = function (code) {
@@ -440,7 +464,10 @@ process.exit = function (code) {
   if (code !== undefined) {
     process.exitCode = code;
   }
-  setTimeout(() => originalExit(process.exitCode ?? 0), 250);
+  const backstop = setTimeout(() => originalExit(process.exitCode ?? 0), 250);
+  if (typeof backstop.unref === 'function') {
+    backstop.unref();
+  }
 };
 "#;
 
@@ -1190,6 +1217,71 @@ mod tests {
         assert!(
             body.contains("process.exit"),
             "the preload must be the exit shim: {body}"
+        );
+    }
+
+    /// The exit-race preload preserves the exit status on BOTH of its paths,
+    /// and can never turn a crash into a hang.
+    ///
+    /// The two paths are the whole design, and each is asserted by running the
+    /// real preload under the real `node`:
+    ///
+    /// 1. *Nothing is holding the event loop open.* The backstop timer is
+    ///    `unref`'d, so it does not keep the process alive; Node exits by
+    ///    itself once its handles are gone — which is the point, because those
+    ///    handles include the `fetch()` socket whose teardown is what
+    ///    nodejs/node#56645 crashes on. The status must survive that route,
+    ///    since nothing calls `process.exit` on it.
+    /// 2. *Something IS holding it open* — which is why a CLI calls
+    ///    `process.exit()` at all. Here the backstop must fire and force the
+    ///    exit. Without it, "stop forcing the exit" would be a hang, which is
+    ///    worse than the crash it replaced.
+    ///
+    /// Asserted on the exit CODE rather than on elapsed time: which of the two
+    /// routes ran is not observable from a clock without making the test a
+    /// stopwatch, but a wrong status and a hang both are.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_exit_race_preload_keeps_the_status_and_never_hangs() {
+        let Ok(node) = which::which("node") else {
+            panic!("node is required to exercise the gemini exit-race preload");
+        };
+        let home = tempfile::tempdir().expect("temp home");
+        let options = windows_exit_race_node_options(home.path())
+            .await
+            .expect("a Windows launch gets the preload");
+        let shim = options
+            .split_once("--require ")
+            .map(|(_, rest)| rest.trim().trim_matches('"').to_string())
+            .expect("the option names --require");
+
+        let run = |script: &str| {
+            std::process::Command::new(&node)
+                .arg("--require")
+                .arg(&shim)
+                .arg("-e")
+                .arg(script)
+                .output()
+                .expect("run node under the preload")
+                .status
+                .code()
+        };
+
+        // (1) An idle loop exits naturally, carrying the requested status.
+        assert_eq!(
+            run("process.exit(3)"),
+            Some(3),
+            "the preload must not lose the exit status on the natural-exit path"
+        );
+
+        // (2) A loop held open by a live handle still exits, on the backstop,
+        //     with the same status. A one-hour interval outlives any timeout
+        //     this test could have, so a preload that only waited would hang
+        //     here rather than fail.
+        assert_eq!(
+            run("setInterval(() => {}, 3600000); process.exit(4)"),
+            Some(4),
+            "the backstop must force the exit when something else holds the loop open"
         );
     }
 

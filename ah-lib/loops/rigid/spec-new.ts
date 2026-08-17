@@ -195,10 +195,22 @@ export async function executeLoop(deps: LoopDeps = defaultDeps, argv?: string[])
   // `specs/.spec-refinement/` that `ah spec refine` and `ah spec status` read.
   // A campaign that writes a ledger nobody later reads is worse than a verbose
   // handoff.
+  // …and so does the campaign AGENT, when the caller named one. `ah spec new`
+  // itself has no `--agent` (generation is an `ah ask` fan-out across
+  // providers, not a session), but the `spec` workflow router does — it is a
+  // top-level option forwarded for every action — so `ah exec spec new --deep
+  // --agent codex` really does arrive here with a name. Dropping it left the
+  // refinement campaign's supervisor on `agentic/spec-refine.js`'s own
+  // `flagString(args, 'agent', 'claude')` fallback, which is the same defect
+  // shape as `agentic/design.ts` and the fixed refinement loops: an agent named
+  // in the invocation but not in the request. Absent stays absent, so an
+  // unnamed agent still means the campaign's own default rather than `""`.
+  const campaignAgent = flagString(args, 'agent', '').trim();
   emitRunScript('ah-lib/dist/loops/agentic/spec-refine.js', [
     `--project-name=${projectName}`,
     `--output-dir=${outputDir}`,
     `--ledger-root=${path.resolve(outputDir, ledgerDirForDomain('spec'))}`,
+    ...(campaignAgent ? [`--agent=${campaignAgent}`] : []),
     '--until-converged',
   ]);
 }
