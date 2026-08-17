@@ -41,19 +41,41 @@ pub const SUPPORTED_AGENTS: &[&str] = &["claude", "codex", "copilot", "gemini", 
 /// real endpoint anyway cannot authenticate there.
 pub const PLACEHOLDER_LLM_API_KEY: &str = "ah-proxy-managed";
 
+/// The model the mocked provider advertises, and the one every agent is told to
+/// use.
+///
+/// `llm-api-proxy`'s default provider config serves exactly this id, and its
+/// `/v1/models` listing and per-model retrieve route agree on it. It has to be
+/// a real entry in that listing rather than any placeholder string: an agent
+/// that validates its model against the endpoint (GitHub Copilot does) must get
+/// a 200 for it, and the mock answers 404 for an id it does not serve — the
+/// same way a provider would.
+///
+/// It is a MODEL and not a preference: Copilot in BYOK mode — which is what
+/// routing it through a custom endpoint makes it — refuses to start at all
+/// without one.
+pub const MOCK_PROVIDER_MODEL: &str = "gpt-3.5-turbo";
+
 /// The base URL `agent` must be given for a server rooted at `root`.
 ///
 /// Not uniform, because the CLIs do not compose their paths the same way.
-/// Claude, Gemini, Copilot and Amp append their own version prefix
-/// (`{base}/v1/messages`), so they take the server's root; Codex composes
-/// `{base}/responses` from a provider's configured `base_url`, so the prefix
-/// has to be part of the base URL it is handed. Giving every agent the same
-/// spelling makes one of the two POST to a path the server does not route —
-/// which shows up as a run that "reached no agent" rather than as a bad URL.
+/// Claude, Gemini and Amp append their own version prefix
+/// (`{base}/v1/messages`, `{base}/v1beta/models/…`), so they take the server's
+/// root; Codex composes `{base}/responses` from a provider's configured
+/// `base_url` and Copilot's BYOK provider composes `{base}/chat/completions`
+/// and `{base}/models/{id}` from its own, so for those two the prefix has to be
+/// part of the base URL they are handed. Giving every agent the same spelling
+/// makes one of them POST to a path the server does not route.
+///
+/// Copilot is why this is worth stating twice. Handed a host-only URL it 404s
+/// on every call and reports the 404 as `Model '<id>' not found on provider
+/// (HTTP 404)` — an error about the model for a fault in the path — which is
+/// how this was originally recorded as a missing per-model route on the mock
+/// rather than as a base URL a segment short.
 pub fn provider_base_url(agent: &str, root: &str) -> String {
     let root = root.trim_end_matches('/');
     match agent {
-        "codex" => format!("{root}/v1"),
+        "codex" | "copilot" => format!("{root}/v1"),
         _ => root.to_string(),
     }
 }
@@ -100,10 +122,28 @@ pub fn provider_pinning_env(agent: &str, base_url: &str) -> Vec<(String, String)
         _ => &[],
     };
 
+    // Everything else the CLI needs before it will speak to that endpoint at
+    // all. Transcribed from the same two production mappings as the rest of
+    // this function, and each entry is a REFUSAL TO START rather than a
+    // preference:
+    //   - Copilot in BYOK mode exits "BYOK providers require an explicit model"
+    //     with no `COPILOT_MODEL`, and needs the provider's dialect named;
+    //   - Gemini exits 55 "not running in a trusted directory" unless the
+    //     workspace is trusted, which is otherwise an interactive decision.
+    let settings: &[(&str, &str)] = match agent {
+        "copilot" => &[
+            ("COPILOT_PROVIDER_TYPE", "openai"),
+            ("COPILOT_MODEL", MOCK_PROVIDER_MODEL),
+        ],
+        "gemini" => &[("GEMINI_CLI_TRUST_WORKSPACE", "true")],
+        _ => &[],
+    };
+
     endpoints
         .iter()
         .map(|name| (name.to_string(), base_url.to_string()))
         .chain(keys.iter().map(|name| (name.to_string(), PLACEHOLDER_LLM_API_KEY.to_string())))
+        .chain(settings.iter().map(|(name, value)| (name.to_string(), value.to_string())))
         .collect()
 }
 
@@ -202,42 +242,189 @@ pub enum Seam {
 /// failure, not inferred. They are stated as facts about the AGENT's contract
 /// so that a fix can be checked against them.
 pub fn not_yet_drivable(agent: &str, seam: Seam) -> Option<Unavailable> {
-    let detail = match (agent, seam) {
-        // Copilot's BYOK mode validates the model against the provider before
-        // it will start, and the mock does not serve the per-model retrieve
-        // route that check uses — the CLI exits with "Model '<id>' not found on
-        // provider (HTTP 404)" whichever id it is given, including the one the
-        // mock's own `/v1/models` listing advertises.
-        ("copilot", _) => {
-            "its BYOK provider validates the model against the endpoint before starting, and the \
-             mock serves no per-model retrieve route, so the CLI exits with `Model … not found on \
-             provider (HTTP 404)`"
-        }
-        // Gemini selects its auth method from `security.auth.selectedType` in
-        // the agent home's settings.json. A session gets an isolated home the
-        // launcher can write; an ask dispatch has none, and the CLI exits 41
-        // with "Invalid auth method selected" whatever endpoint and key it is
-        // handed.
-        ("gemini", _) => {
-            "its auth method is selected in the agent home's settings.json, which an ask dispatch \
-             has no isolated home to write, so the CLI exits 41 with `Invalid auth method \
-             selected`"
-        }
-        // Codex answers an ASK correctly (see `loop_mode_*_codex`), but a
-        // scripted file edit inside a spawned SESSION does not land: the mock's
-        // edit reaches codex as a shell command, codex reports it exit 0, and
-        // the file is not in the workspace afterwards — so every phase that
-        // reports through a file reads a missing one.
-        ("codex", Seam::SessionEdit) => {
-            "a scripted file edit inside a spawned session reports success and leaves no file in \
-             the workspace, so every phase that reports through a file reads a missing one"
-        }
-        _ => return None,
+    // Nothing is declared here today.
+    //
+    // Every entry this list used to carry was a real defect in production code
+    // — not a property of the agent — and each was fixed rather than kept:
+    //
+    //   - `copilot` was handed a host-only base URL, so its BYOK provider
+    //     composed `{base}/chat/completions` and 404'd on every call; the CLI
+    //     reports that 404 as `Model '<id>' not found on provider (HTTP 404)`,
+    //     which is why it was recorded as a missing per-model route on the
+    //     mock. It was also given no model, which BYOK refuses to start
+    //     without, and none of its `COPILOT_PROVIDER_*` variables were set by
+    //     the session launcher at all.
+    //   - `gemini` selects its auth method from `security.auth.selectedType` in
+    //     the agent home's settings.json, and a proxied launch wrote none —
+    //     because the auth type was inferred from which key variables happened
+    //     to be exported rather than from the endpoint being custom.
+    //
+    // The declaration stays because the next gap should be stated here, with
+    // its exact symptom, rather than discovered as a mysterious failure — but a
+    // gap that turns out to be a defect belongs in the fix, not in this list.
+    // The match is kept with no arms rather than collapsed to `None`, because it
+    // is the EXTENSION POINT: the next gap is declared by adding an arm here,
+    // e.g. `("copilot", Seam::SessionEdit) => Some("…")`. Collapsing it would
+    // also drop `seam` from the body and leave the parameter unread.
+    #[allow(clippy::match_single_binding)]
+    let detail: Option<&'static str> = match (agent, seam) {
+        _ => None,
     };
     // The agent names are the `SUPPORTED_AGENTS` literals, so a `&'static str`
     // is available without leaking.
     let agent = SUPPORTED_AGENTS.iter().find(|known| **known == agent)?;
-    Some(Unavailable::NotYetDrivable { agent, detail })
+    detail.map(|detail| Unavailable::NotYetDrivable { agent, detail })
+}
+
+/// The environment a child `ah` must run with to be hermetic.
+///
+/// Extracted from `LoopModeTest::env` so a suite OUTSIDE the loop-mode matrix
+/// gets exactly the same fence rather than a re-derivation of it. There is one
+/// definition of "what it takes to run a real agent against a mocked provider
+/// and touch nothing of the developer's", and this is it.
+pub fn hermetic_agent_env(
+    agent: &str,
+    proxy_root: &str,
+    agent_home: &Path,
+    ah_home: &Path,
+    socket_dir: &Path,
+    ipc_id: &str,
+) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+
+    // Pin the ASK seam at the mock provider.
+    //
+    // `AH_DEFAULT_LLM_PROVIDER_URL` is the environment form of
+    // `execution.default_llm_provider_url`: the daemon reads it when it
+    // wires the ask service, and `ask_engine` then maps it onto each CLI's
+    // own base-URL variable exactly as a deployment's proxy would
+    // (`parallel_query::agent_llm_env`). Configuring it is also what makes
+    // provider discovery treat an agent as usable without local
+    // credentials (`AgentAuthPolicy::ProvidedByProxy`).
+    env.insert(
+        "AH_DEFAULT_LLM_PROVIDER_URL".to_string(),
+        provider_base_url(agent, proxy_root),
+    );
+    env.insert("AH_DISABLE_KEYCHAIN_FALLBACK".to_string(), "1".to_string());
+    // …and the model that endpoint serves.
+    //
+    // `AH_DEFAULT_LLM_PROVIDER_MODEL` is the env form of
+    // `execution.default_model`, and it reaches the ask fan-out and the
+    // `llmProvider` injected into a spawned SESSION by the same two paths
+    // the URL does. It is set because Copilot's BYOK mode will not start
+    // without a model — and it names a model the mock's own `/v1/models`
+    // listing carries, because Copilot asks the endpoint whether it serves
+    // it and a 404 stops the run.
+    env.insert(
+        "AH_DEFAULT_LLM_PROVIDER_MODEL".to_string(),
+        MOCK_PROVIDER_MODEL.to_string(),
+    );
+
+    // …and pin the SESSION seam, and every agent's own variables, at the
+    // same place.
+    //
+    // Set for EVERY supported agent rather than only the one under test: a
+    // sub-session that names no agent falls back to the daemon's default
+    // (`handlers::sdk::default_agent`, Claude), so pinning only the agent
+    // this case drives would leave the default unpinned — which is how the
+    // previous harness let a spawned session run the developer's real,
+    // credentialed agent in the test's workspace.
+    //
+    // The key is a placeholder, and that is a fence rather than a
+    // formality: it REPLACES whatever real credential the developer has
+    // exported, so an agent that ignored its base-URL override cannot
+    // authenticate against the real endpoint either.
+    for agent in SUPPORTED_AGENTS {
+        let base_url = provider_base_url(agent, proxy_root);
+        for (name, value) in provider_pinning_env(agent, &base_url) {
+            env.insert(name, value);
+        }
+    }
+
+    // Every agent writes into THIS TEST's home, not the developer's.
+    //
+    // A real agent keeps a real transcript. `claude` appends one JSONL per
+    // session under `~/.claude/projects/<slugified workspace>/`, `codex`
+    // one per rollout under `~/.codex/sessions/`, and the others do the
+    // same somewhere of their own. Left alone, a full matrix run deposits
+    // a hundred-odd files in the developer's home — named after temporary
+    // directories that no longer exist — and, worse, reads whatever
+    // credentials and settings live there. The previous harness's
+    // hermeticity hole was found exactly this way, by snapshotting these
+    // directories around a run.
+    //
+    // `HOME` and `USERPROFILE` move the default location for every agent at
+    // once, including the ones this harness has never launched; the
+    // per-agent variables are set beside them because `claude` and `codex`
+    // consult their own first, so `HOME` alone would not move them. Setting
+    // both is what makes the fence hold for an agent that changes its mind
+    // about which it prefers.
+    env.insert("HOME".to_string(), agent_home.display().to_string());
+    env.insert("USERPROFILE".to_string(), agent_home.display().to_string());
+    env.insert(
+        "XDG_CONFIG_HOME".to_string(),
+        agent_home.join(".config").display().to_string(),
+    );
+    env.insert(
+        "XDG_DATA_HOME".to_string(),
+        agent_home.join(".local/share").display().to_string(),
+    );
+    env.insert(
+        "CLAUDE_CONFIG_DIR".to_string(),
+        agent_home.join(".claude").display().to_string(),
+    );
+    env.insert(
+        "CODEX_HOME".to_string(),
+        agent_home.join(".codex").display().to_string(),
+    );
+    // …and the two Windows roots, which `USERPROFILE` does NOT move.
+    //
+    // On Windows an application's per-user data lives under `%APPDATA%` /
+    // `%LOCALAPPDATA%`, and those are read from the environment rather than
+    // derived from `USERPROFILE` — so an agent that uses them walks straight
+    // out of the fence the rest of this function builds. `amp` does: it writes
+    // one log per thread under `%LOCALAPPDATA%\amp\logs\threads\`, and a matrix
+    // run left 60 of them plus a growing `cli.log` in the developer's real
+    // profile. The transcripts carry the scenario's text, which is the same
+    // leak `~/.claude/projects/` was.
+    //
+    // Set on every platform rather than behind a `cfg`: a Unix agent that reads
+    // them finds this test's directories, and one that does not is unaffected.
+    env.insert(
+        "APPDATA".to_string(),
+        agent_home.join("AppData/Roaming").display().to_string(),
+    );
+    env.insert(
+        "LOCALAPPDATA".to_string(),
+        agent_home.join("AppData/Local").display().to_string(),
+    );
+
+    // A private daemon per test. The loops ask through `POST /api/v1/ask`,
+    // so a daemon is required — and it must be THIS test's, because it
+    // carries this test's provider pinning. Sharing the host daemon would
+    // answer every test from whatever the developer's daemon is configured
+    // with, real credentials included. `AH_HOME` moves the PID file, the
+    // control socket and the rest of the daemon's state together.
+    env.insert("AH_HOME".to_string(), ah_home.display().to_string());
+
+    // …and this test's own IPC endpoints, which `AH_HOME` does NOT cover.
+    //
+    // The daemon binds a recording-aggregator endpoint at start-up whose
+    // address comes from `ah_core::task_manager_wire`, not from `AH_HOME`:
+    // a per-USER path under `$XDG_RUNTIME_DIR`/`$TMPDIR` on Unix and the
+    // fixed named pipe `\\.\pipe\agent-harbor-task-manager` on Windows. Two
+    // daemons cannot hold one of those at once, so a second test starting
+    // while the first still had its daemon up died with "daemon exited
+    // during initialisation before signalling readiness".
+    env.insert(
+        "AH_SOCKET_DIR".to_string(),
+        socket_dir.display().to_string(),
+    );
+    env.insert(
+        "AH_TASK_MANAGER_PIPE".to_string(),
+        format!(r"\\.\pipe\agent-harbor-task-manager-{}", ipc_id),
+    );
+    env
 }
 
 /// A prepared loop-mode test: workspace, mocked provider, and a private daemon.
@@ -395,6 +582,12 @@ impl LoopModeTest {
             ".copilot",
             ".config",
             ".local/share",
+            // The Windows roots `hermetic_agent_env` points `%APPDATA%` and
+            // `%LOCALAPPDATA%` at. Created for the same reason as the rest:
+            // an agent handed a data root that does not exist can fall back to
+            // the real one, which is the leak this fence exists to stop.
+            "AppData/Roaming",
+            "AppData/Local",
         ] {
             std::fs::create_dir_all(agent_home.join(agent_dir))?;
         }
@@ -424,7 +617,7 @@ impl LoopModeTest {
             scenario_path.display()
         );
 
-        let proxy = proxy::LlmProxy::start(&scenario_path, agent, &evidence)?;
+        let proxy = proxy::LlmProxy::start(&scenario_path, agent, &evidence, &workspace)?;
 
         Ok(Self {
             workspace,
@@ -551,110 +744,14 @@ impl LoopModeTest {
 
     /// The environment a child `ah` runs with.
     fn env(&self) -> HashMap<String, String> {
-        let mut env = HashMap::new();
-
-        // Pin the ASK seam at the mock provider.
-        //
-        // `AH_DEFAULT_LLM_PROVIDER_URL` is the environment form of
-        // `execution.default_llm_provider_url`: the daemon reads it when it
-        // wires the ask service, and `ask_engine` then maps it onto each CLI's
-        // own base-URL variable exactly as a deployment's proxy would
-        // (`parallel_query::agent_llm_env`). Configuring it is also what makes
-        // provider discovery treat an agent as usable without local
-        // credentials (`AgentAuthPolicy::ProvidedByProxy`).
-        env.insert(
-            "AH_DEFAULT_LLM_PROVIDER_URL".to_string(),
-            provider_base_url(&self.agent, self.proxy.root_url()),
-        );
-        env.insert("AH_DISABLE_KEYCHAIN_FALLBACK".to_string(), "1".to_string());
-
-        // …and pin the SESSION seam, and every agent's own variables, at the
-        // same place.
-        //
-        // Set for EVERY supported agent rather than only the one under test: a
-        // sub-session that names no agent falls back to the daemon's default
-        // (`handlers::sdk::default_agent`, Claude), so pinning only the agent
-        // this case drives would leave the default unpinned — which is how the
-        // previous harness let a spawned session run the developer's real,
-        // credentialed agent in the test's workspace.
-        //
-        // The key is a placeholder, and that is a fence rather than a
-        // formality: it REPLACES whatever real credential the developer has
-        // exported, so an agent that ignored its base-URL override cannot
-        // authenticate against the real endpoint either.
-        for agent in SUPPORTED_AGENTS {
-            let base_url = provider_base_url(agent, self.proxy.root_url());
-            for (name, value) in provider_pinning_env(agent, &base_url) {
-                env.insert(name, value);
-            }
-        }
-
-        // Every agent writes into THIS TEST's home, not the developer's.
-        //
-        // A real agent keeps a real transcript. `claude` appends one JSONL per
-        // session under `~/.claude/projects/<slugified workspace>/`, `codex`
-        // one per rollout under `~/.codex/sessions/`, and the others do the
-        // same somewhere of their own. Left alone, a full matrix run deposits
-        // a hundred-odd files in the developer's home — named after temporary
-        // directories that no longer exist — and, worse, reads whatever
-        // credentials and settings live there. The previous harness's
-        // hermeticity hole was found exactly this way, by snapshotting these
-        // directories around a run.
-        //
-        // `HOME` and `USERPROFILE` move the default location for every agent at
-        // once, including the ones this harness has never launched; the
-        // per-agent variables are set beside them because `claude` and `codex`
-        // consult their own first, so `HOME` alone would not move them. Setting
-        // both is what makes the fence hold for an agent that changes its mind
-        // about which it prefers.
-        env.insert("HOME".to_string(), self.agent_home.display().to_string());
-        env.insert(
-            "USERPROFILE".to_string(),
-            self.agent_home.display().to_string(),
-        );
-        env.insert(
-            "XDG_CONFIG_HOME".to_string(),
-            self.agent_home.join(".config").display().to_string(),
-        );
-        env.insert(
-            "XDG_DATA_HOME".to_string(),
-            self.agent_home.join(".local/share").display().to_string(),
-        );
-        env.insert(
-            "CLAUDE_CONFIG_DIR".to_string(),
-            self.agent_home.join(".claude").display().to_string(),
-        );
-        env.insert(
-            "CODEX_HOME".to_string(),
-            self.agent_home.join(".codex").display().to_string(),
-        );
-
-        // A private daemon per test. The loops ask through `POST /api/v1/ask`,
-        // so a daemon is required — and it must be THIS test's, because it
-        // carries this test's provider pinning. Sharing the host daemon would
-        // answer every test from whatever the developer's daemon is configured
-        // with, real credentials included. `AH_HOME` moves the PID file, the
-        // control socket and the rest of the daemon's state together.
-        env.insert("AH_HOME".to_string(), self.ah_home.display().to_string());
-
-        // …and this test's own IPC endpoints, which `AH_HOME` does NOT cover.
-        //
-        // The daemon binds a recording-aggregator endpoint at start-up whose
-        // address comes from `ah_core::task_manager_wire`, not from `AH_HOME`:
-        // a per-USER path under `$XDG_RUNTIME_DIR`/`$TMPDIR` on Unix and the
-        // fixed named pipe `\\.\pipe\agent-harbor-task-manager` on Windows. Two
-        // daemons cannot hold one of those at once, so a second test starting
-        // while the first still had its daemon up died with "daemon exited
-        // during initialisation before signalling readiness".
-        env.insert(
-            "AH_SOCKET_DIR".to_string(),
-            self.socket_dir.display().to_string(),
-        );
-        env.insert(
-            "AH_TASK_MANAGER_PIPE".to_string(),
-            format!(r"\\.\pipe\agent-harbor-task-manager-{}", self.ipc_id),
-        );
-        env
+        hermetic_agent_env(
+            &self.agent,
+            self.proxy.root_url(),
+            &self.agent_home,
+            &self.ah_home,
+            &self.socket_dir,
+            &self.ipc_id,
+        )
     }
 
     /// Run `ah <args>` in the workspace and return `(stdout, stderr, ok)`.

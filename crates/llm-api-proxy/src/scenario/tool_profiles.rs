@@ -607,6 +607,71 @@ impl ToolProfiles {
                     ]),
                 })
             }
+            // The scenario's generic "the agent edited these files" step.
+            //
+            // Every loop-mode scenario expresses the documents a phase leaves
+            // behind as `agentEdits`, and an agent family with no case here does
+            // not merely lose the mapping: `generate_response_parts` falls back
+            // to a tool call literally named `edit_file`, which Copilot answers
+            // with `Tool 'edit_file' does not exist.` — the session then writes
+            // nothing and the loop fails reading a file that was never created.
+            //
+            // Copilot 1.0.80 advertises exactly one file-mutating tool,
+            // `apply_patch`, and its patch language distinguishes creating a
+            // file from changing one: `*** Add File` REFUSES a path that already
+            // exists. `agentEdits` carries only a path and the file's whole new
+            // body, so which of the two is required is a fact about the
+            // WORKSPACE, not about the step — and the proxy already knows the
+            // workspace root, so it is read from disk rather than guessed. An
+            // `Add File` emitted over an existing document is rejected by the
+            // CLI and the loop then reads the stale text, which is the harder
+            // failure to see: the file is there, it is simply the old one.
+            "agentEdits" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let resolved = self.resolve_copilot_native_file_path(path);
+                let Some(content) = Self::first_string_arg(scenario_args, &["content", "text"])
+                else {
+                    // The simple form declares a path and a line count but no
+                    // body, so there is nothing to write — only the claim that
+                    // the file is there to check. `view` is that check: it is
+                    // Copilot's own read tool and it FAILS on a path that does
+                    // not exist, so a step that lied still fails the run.
+                    return Some(super::ToolCall {
+                        id,
+                        name: "view".to_string(),
+                        args: HashMap::from([(
+                            "path".to_string(),
+                            serde_yaml::Value::String(resolved),
+                        )]),
+                    });
+                };
+                let patch_path = self.copilot_patch_path(&resolved)?;
+                // Only an ABSOLUTE path names the same file for the proxy and
+                // for the agent. A relative one would be read against the
+                // PROXY's working directory, which is a different place, and
+                // the answer to "does this already exist?" would be about the
+                // wrong file — so it is left to `Add File`, the behaviour
+                // before a workspace root was known.
+                let existing = Path::new(&resolved)
+                    .is_absolute()
+                    .then(|| std::fs::read_to_string(&resolved).ok())
+                    .flatten();
+                let patch = match existing {
+                    // Replacing a file whole is spelled as one hunk that
+                    // deletes every line it has and adds every line it should
+                    // have. The `-` side is read back from the file itself, so
+                    // the context the CLI verifies is the context on disk.
+                    Some(existing) => {
+                        Self::copilot_update_file_patch(&patch_path, &existing, content)
+                    }
+                    None => Self::copilot_add_file_patch(&patch_path, content),
+                };
+                Some(super::ToolCall {
+                    id,
+                    name: "apply_patch".to_string(),
+                    args: HashMap::from([("input".to_string(), serde_yaml::Value::String(patch))]),
+                })
+            }
             _ => None,
         }
     }
@@ -629,7 +694,9 @@ impl ToolProfiles {
                     args: HashMap::from([
                         (
                             "file_path".to_string(),
-                            serde_yaml::Value::String(file_path.to_string()),
+                            serde_yaml::Value::String(
+                                self.resolve_workspace_relative_path_for_gemini(file_path),
+                            ),
                         ),
                         (
                             "content".to_string(),
@@ -638,6 +705,50 @@ impl ToolProfiles {
                     ]),
                 })
             }
+            // The scenario's generic "the agent edited these files" step.
+            //
+            // Every loop-mode scenario expresses the documents a phase leaves
+            // behind as `agentEdits`, so an agent family with no case here does
+            // not merely lose the mapping: `generate_response_parts` falls back
+            // to a tool call literally named `edit_file`, which Gemini answers
+            // with `Tool "edit_file" not found. Did you mean one of:
+            // "write_file", "read_file", "replace"?` — the session then writes
+            // nothing and the loop fails reading a file that was never created.
+            "agentEdits" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let file_path = self.resolve_workspace_relative_path_for_gemini(path);
+                if let Some(content) = Self::first_string_arg(scenario_args, &["content", "text"]) {
+                    Some(super::ToolCall {
+                        id,
+                        name: "write_file".to_string(),
+                        args: HashMap::from([
+                            (
+                                "file_path".to_string(),
+                                serde_yaml::Value::String(file_path),
+                            ),
+                            (
+                                "content".to_string(),
+                                serde_yaml::Value::String(content.to_string()),
+                            ),
+                        ]),
+                    })
+                } else {
+                    Some(super::ToolCall {
+                        id,
+                        name: "run_shell_command".to_string(),
+                        args: HashMap::from([
+                            (
+                                "command".to_string(),
+                                serde_yaml::Value::String(Self::file_exists_command(&file_path)),
+                            ),
+                            (
+                                "description".to_string(),
+                                serde_yaml::Value::String("Verify edited file exists".to_string()),
+                            ),
+                        ]),
+                    })
+                }
+            }
             "readFile" | "read_file" => {
                 let file_path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
                 Some(super::ToolCall {
@@ -645,7 +756,9 @@ impl ToolProfiles {
                     name: "read_file".to_string(),
                     args: HashMap::from([(
                         "file_path".to_string(),
-                        serde_yaml::Value::String(file_path.to_string()),
+                        serde_yaml::Value::String(
+                            self.resolve_workspace_relative_path_for_gemini(file_path),
+                        ),
                     )]),
                 })
             }
@@ -659,7 +772,9 @@ impl ToolProfiles {
                 let mut args = HashMap::from([
                     (
                         "file_path".to_string(),
-                        serde_yaml::Value::String(file_path.to_string()),
+                        serde_yaml::Value::String(
+                            self.resolve_workspace_relative_path_for_gemini(file_path),
+                        ),
                     ),
                     (
                         "instruction".to_string(),
@@ -1232,6 +1347,33 @@ impl ToolProfiles {
         }
 
         Self::join_workspace_relative_path(workspace_root, path)
+    }
+
+    /// Resolve a scenario path the way Gemini CLI's file tools need it.
+    ///
+    /// Gemini's `write_file` / `read_file` / `replace` take an ABSOLUTE
+    /// `file_path` and then check it against the workspace root the CLI
+    /// computed for itself, which on Windows is the ordinary `C:\…` spelling.
+    /// [`Self::resolve_workspace_relative_path`] hands back a path built on a
+    /// root that has been through `std::fs::canonicalize`, and on Windows that
+    /// is the VERBATIM form `\\?\C:\…`. Gemini's check is a prefix comparison,
+    /// so the verbatim spelling of the very directory the session is running in
+    /// is refused with `Path not in workspace: … resolves outside the allowed
+    /// workspace directories`, and the file the loop is about to read is never
+    /// written. Stripping the prefix is what makes the two spellings the same
+    /// path again.
+    fn resolve_workspace_relative_path_for_gemini(&self, path: &str) -> String {
+        Self::strip_windows_verbatim_prefix(&self.resolve_workspace_relative_path(path))
+    }
+
+    /// `\\?\C:\x` -> `C:\x`, `\\?\UNC\host\share` -> `\\host\share`.
+    fn strip_windows_verbatim_prefix(path: &str) -> String {
+        if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{rest}");
+        }
+        path.strip_prefix(r"\\?\")
+            .map(str::to_string)
+            .unwrap_or_else(|| path.to_string())
     }
 
     fn resolve_workspace_relative_path_for_opencode(&self, path: &str) -> String {
@@ -2294,6 +2436,15 @@ if not path.exists():
     /// `bash`, `view`, and `apply_patch`. Copilot 1.0.40 no longer advertises
     /// the older `create`/`edit` native file tools, so canonical file-write
     /// scenario events are expressed as concrete patches.
+    ///
+    /// The shell tool is named after the SHELL, so it differs per platform:
+    /// 1.0.80 on Windows advertises `powershell` / `read_powershell` /
+    /// `stop_powershell` / `list_powershell` where the same build on a Unix host
+    /// advertises the `bash` family. Both spellings are in the profile because
+    /// the profile answers "is this a tool Copilot has?", and the answer must
+    /// not depend on which machine recorded it — otherwise every request from a
+    /// Windows Copilot logs a tools-validation warning for a tool that is
+    /// perfectly real.
     fn initialize_copilot_tools(&mut self) {
         let mut copilot_tools = std::collections::HashSet::new();
         copilot_tools.insert("bash".to_string());
@@ -2301,6 +2452,11 @@ if not path.exists():
         copilot_tools.insert("read_bash".to_string());
         copilot_tools.insert("stop_bash".to_string());
         copilot_tools.insert("list_bash".to_string());
+        copilot_tools.insert("powershell".to_string());
+        copilot_tools.insert("write_powershell".to_string());
+        copilot_tools.insert("read_powershell".to_string());
+        copilot_tools.insert("stop_powershell".to_string());
+        copilot_tools.insert("list_powershell".to_string());
         copilot_tools.insert("apply_patch".to_string());
         copilot_tools.insert("view".to_string());
         copilot_tools.insert("rg".to_string());
@@ -3556,6 +3712,20 @@ impl ToolProfiles {
         scenario_call_id: Option<&str>,
         declared: &DeclaredTools,
     ) -> Option<super::ToolCall> {
+        // Copilot ships TWO file-editing vocabularies and picks one per run, so
+        // the choice cannot be made from the static profile; see
+        // [`Self::map_copilot_native_file_call`].
+        if agent == AgentSoftware::Copilot {
+            if let Some(call) = self.map_copilot_native_file_call(
+                scenario_event_type,
+                scenario_args,
+                scenario_call_id,
+                declared,
+            ) {
+                return Some(call);
+            }
+        }
+
         let mut call = self.map_tool_call_with_id(
             agent,
             scenario_event_type,
@@ -3564,6 +3734,163 @@ impl ToolProfiles {
         )?;
         Self::reconcile_tool_call(&mut call, declared);
         Some(call)
+    }
+
+    /// A file write expressed in Copilot's `create` / `edit` vocabulary, for the
+    /// runs that offer it instead of `apply_patch`.
+    ///
+    /// Copilot CLI 1.0.80 advertises ONE of two file-editing vocabularies, and
+    /// which one is decided per run rather than by version or platform: some
+    /// runs offer `apply_patch` (with `rg`), others offer `create` + `edit`
+    /// (with `grep`). Both are the same binary — a session spawned by the
+    /// launcher and an `ah ask` dispatch on the same machine, minutes apart, got
+    /// one each. So neither can be baked into the static profile; the tool the
+    /// agent DECLARED in its live request is the only reliable statement of what
+    /// it will accept.
+    ///
+    /// Name reconciliation alone is not enough here, and that is the trap this
+    /// exists to close: `apply_patch` and `edit` sit in the same capability
+    /// group, so a mapped `apply_patch` call was renamed to `edit` and sent with
+    /// `apply_patch`'s freeform `input` argument. Copilot answered every one of
+    /// them with `Invalid input: "path": Required`, the session ended reporting
+    /// success, and the phase that read the file it should have written failed
+    /// far away from the cause. The ARGUMENTS have to change with the name.
+    ///
+    /// Returns `None` — leaving the `apply_patch` mapping in charge — whenever
+    /// the request declared `apply_patch`, declared nothing at all (a unit test,
+    /// or a request with no tools), or names a step that is not a file write.
+    fn map_copilot_native_file_call(
+        &self,
+        scenario_event_type: &str,
+        scenario_args: &HashMap<String, serde_yaml::Value>,
+        scenario_call_id: Option<&str>,
+        declared: &DeclaredTools,
+    ) -> Option<super::ToolCall> {
+        if declared.is_empty() || declared.contains("apply_patch") {
+            return None;
+        }
+        if !declared.contains("create") && !declared.contains("edit") {
+            return None;
+        }
+
+        let id = Self::tool_call_id(scenario_call_id);
+        let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+        // Both tools document "Path *MUST* be absolute", and reject a relative
+        // one outright.
+        let resolved = self.resolve_copilot_native_file_path(path);
+        if !Path::new(&resolved).is_absolute() {
+            return None;
+        }
+
+        match scenario_event_type {
+            // A string replacement is what `edit` already is.
+            "editFile" | "edit_file" => {
+                let old_str = Self::first_string_arg(scenario_args, &["old_string", "old_str"])?;
+                let new_str = Self::first_string_arg(scenario_args, &["new_string", "new_str"])?;
+                declared.contains("edit").then(|| super::ToolCall {
+                    id,
+                    name: "edit".to_string(),
+                    args: HashMap::from([
+                        ("path".to_string(), serde_yaml::Value::String(resolved)),
+                        (
+                            "old_str".to_string(),
+                            serde_yaml::Value::String(old_str.to_string()),
+                        ),
+                        (
+                            "new_str".to_string(),
+                            serde_yaml::Value::String(new_str.to_string()),
+                        ),
+                    ]),
+                })
+            }
+            // A whole-file body.
+            //
+            // `edit` replaces a string inside a file that must already exist, so
+            // it carries a rewrite: the string it replaces is the file's ENTIRE
+            // current body, read back from the file itself and therefore unique
+            // in it by construction.
+            //
+            // A file that does not exist yet cannot go through `create`, which
+            // is the obvious candidate and the wrong one: it refuses a path
+            // whose parent directory is missing ("Parent directory … does not
+            // exist. You need to create it before creating the file."), and the
+            // directory a phase writes into is routinely one the phase is
+            // expected to make — `ah design` names a per-concept directory in
+            // the prompt and creates nothing. One scenario step is one tool
+            // call, so a step that needed `mkdir` and then `create` had no way
+            // to say so, and every concept failed on its first file. The shell
+            // tool does both in one call, and it is the same tool a real
+            // Copilot run would reach for.
+            "writeFile" | "write_file" | "agentEdits" => {
+                let content = Self::first_string_arg(scenario_args, &["text", "content"])?;
+                if let Ok(existing) = std::fs::read_to_string(&resolved) {
+                    return declared.contains("edit").then(|| super::ToolCall {
+                        id,
+                        name: "edit".to_string(),
+                        args: HashMap::from([
+                            ("path".to_string(), serde_yaml::Value::String(resolved)),
+                            ("old_str".to_string(), serde_yaml::Value::String(existing)),
+                            (
+                                "new_str".to_string(),
+                                serde_yaml::Value::String(content.to_string()),
+                            ),
+                        ]),
+                    });
+                }
+                // Named after the SHELL, so which one the run offers says which
+                // host it is on, and the command has to be written in that
+                // shell's language.
+                let (shell, command) = if declared.contains("powershell") {
+                    (
+                        "powershell",
+                        Self::powershell_write_file_command(&resolved, content),
+                    )
+                } else if declared.contains("bash") {
+                    ("bash", Self::python_write_file_command(&resolved, content))
+                } else {
+                    return None;
+                };
+                Some(super::ToolCall {
+                    id,
+                    name: shell.to_string(),
+                    args: HashMap::from([
+                        ("command".to_string(), serde_yaml::Value::String(command)),
+                        (
+                            "description".to_string(),
+                            serde_yaml::Value::String(
+                                "Write the file this step produces".to_string(),
+                            ),
+                        ),
+                        (
+                            "mode".to_string(),
+                            serde_yaml::Value::String("sync".to_string()),
+                        ),
+                    ]),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// A PowerShell one-liner that writes `content` to `path`, parents and all.
+    ///
+    /// The body travels as base64 and is written as RAW BYTES: PowerShell's text
+    /// cmdlets would both re-encode it and translate `\n` to `\r\n`, and a
+    /// scenario's content check is byte-exact. Only the path is interpolated,
+    /// and it is single-quoted (PowerShell's literal string) with its own quotes
+    /// doubled, so a path containing a quote cannot end the string.
+    fn powershell_write_file_command(path: &str, content: &str) -> String {
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(content.as_bytes());
+        let quoted = format!("'{}'", path.replace('\'', "''"));
+        format!(
+            "$ErrorActionPreference = 'Stop'; \
+             $target = {quoted}; \
+             $parent = Split-Path -Parent $target; \
+             if ($parent -and -not (Test-Path -LiteralPath $parent)) {{ \
+             New-Item -ItemType Directory -Force -Path $parent | Out-Null }}; \
+             [IO.File]::WriteAllBytes($target, [Convert]::FromBase64String('{encoded}'))"
+        )
     }
 }
 
@@ -4295,6 +4622,60 @@ mod tests {
         );
     }
 
+    /// A scenario's `agentEdits` step reaches Gemini as its OWN write tool, at a
+    /// path Gemini's workspace check accepts.
+    ///
+    /// Two defects, both of which left the file the loop was about to read
+    /// unwritten while the run looked like it had "answered":
+    ///
+    ///   * with no `agentEdits` case at all the mapping fell through to the
+    ///     generic fallback, which emits a call literally named `edit_file` —
+    ///     Gemini answers `Tool "edit_file" not found. Did you mean one of:
+    ///     "write_file", "read_file", "replace"?`;
+    ///   * Gemini's file tools take an ABSOLUTE `file_path` and check it against
+    ///     the workspace root the CLI computed for itself, which on Windows is
+    ///     the plain `C:\…` spelling. A path built on a `canonicalize`d root is
+    ///     the VERBATIM `\\?\C:\…` form, and the prefix comparison rejects the
+    ///     very directory the session is running in with `Path not in
+    ///     workspace`.
+    #[test]
+    fn gemini_agent_edits_map_to_its_own_write_tool_at_an_absolute_workspace_path() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let profiles = ToolProfiles::with_workspace_root(workspace.path().to_path_buf());
+
+        let mut args = HashMap::new();
+        args.insert("path".to_string(), string_arg(".ah/report.json"));
+        args.insert("content".to_string(), string_arg("{}"));
+        let call = profiles
+            .map_tool_call(AgentSoftware::Gemini, "agentEdits", &args)
+            .expect("agentEdits must map for Gemini rather than fall through to `edit_file`");
+
+        assert_eq!(call.name, "write_file");
+        assert!(
+            profiles.is_valid_tool(AgentSoftware::Gemini, &call.name),
+            "`{}` is not a tool Gemini declares",
+            call.name
+        );
+        let file_path = match call.args.get("file_path") {
+            Some(serde_yaml::Value::String(path)) => path.clone(),
+            other => panic!("write_file needs a string file_path, got {other:?}"),
+        };
+        assert!(
+            Path::new(&file_path).is_absolute(),
+            "Gemini's write_file requires an absolute path, got {file_path}"
+        );
+        assert!(
+            !file_path.starts_with(r"\\?\"),
+            "the Windows verbatim prefix makes Gemini's workspace check reject the path: \
+             {file_path}"
+        );
+        assert!(
+            file_path.ends_with("report.json"),
+            "the scenario's path must survive resolution: {file_path}"
+        );
+        assert_eq!(call.args.get("content"), Some(&string_arg("{}")));
+    }
+
     #[test]
     fn test_tool_profiles_goose_mapping() {
         let profiles = ToolProfiles::new();
@@ -4506,6 +4887,101 @@ mod tests {
         assert_eq!(
             write.args.get("file_path"),
             Some(&string_arg("../outside.txt"))
+        );
+    }
+
+    /// The scenario's generic file step reaches Copilot as a tool Copilot has.
+    ///
+    /// Without a `agentEdits` case, `generate_response_parts` falls back to a
+    /// call literally named `edit_file`, which Copilot answers with `Tool
+    /// 'edit_file' does not exist.` — the session writes nothing and the loop
+    /// fails much later, reading a file that was never created. The two shapes
+    /// asserted here are the two the CLI actually accepts: `Add File` for a path
+    /// that is new and `Update File` for one that is not, because `Add File`
+    /// over an existing document is rejected.
+    #[test]
+    fn copilot_agent_edits_map_to_apply_patch_and_respect_whether_the_file_exists() {
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let profiles = ToolProfiles::with_workspace_root(workspace.path());
+        std::fs::write(workspace.path().join("existing.md"), "old body\n")
+            .expect("seed the existing document");
+
+        let edits = |path: &str| {
+            let mut args = HashMap::new();
+            args.insert("path".to_string(), string_arg(path));
+            args.insert("content".to_string(), string_arg("new body\n"));
+            profiles
+                .map_tool_call(AgentSoftware::Copilot, "agentEdits", &args)
+                .expect("agentEdits should map for Copilot")
+        };
+
+        let created = edits("fresh.md");
+        assert_eq!(created.name, "apply_patch");
+        let patch = created.args.get("input").and_then(serde_yaml::Value::as_str).unwrap_or("");
+        assert!(
+            patch.contains("*** Add File:") && patch.contains("+new body"),
+            "a new file is created, not patched: {patch}"
+        );
+
+        let updated = edits("existing.md");
+        assert_eq!(updated.name, "apply_patch");
+        let patch = updated.args.get("input").and_then(serde_yaml::Value::as_str).unwrap_or("");
+        assert!(
+            patch.contains("*** Update File:") && patch.contains("-old body"),
+            "an existing file is updated against the body on disk: {patch}"
+        );
+    }
+
+    /// Copilot's OTHER file vocabulary is served from what the request declared.
+    ///
+    /// The same CLI build offers `apply_patch` on some runs and `create`+`edit`
+    /// on others. Name reconciliation alone renames `apply_patch` to `edit` and
+    /// keeps `apply_patch`'s freeform `input` argument, which Copilot rejects
+    /// with `Invalid input: "path": Required` while still exiting successfully —
+    /// so the arguments have to change with the name.
+    #[test]
+    fn copilot_agent_edits_use_the_file_vocabulary_the_request_declared() {
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let profiles = ToolProfiles::with_workspace_root(workspace.path());
+        std::fs::write(workspace.path().join("existing.md"), "old body\n")
+            .expect("seed the existing document");
+        // A run that offers no `apply_patch`, as observed from a spawned session.
+        let declared = DeclaredTools::from_names(["create", "edit", "view", "powershell", "grep"]);
+
+        let edits = |path: &str| {
+            let mut args = HashMap::new();
+            args.insert("path".to_string(), string_arg(path));
+            args.insert("content".to_string(), string_arg("new body\n"));
+            profiles
+                .map_tool_call_for_declared(
+                    AgentSoftware::Copilot,
+                    "agentEdits",
+                    &args,
+                    None,
+                    &declared,
+                )
+                .expect("agentEdits should map for Copilot")
+        };
+
+        // A file that does not exist yet needs its parent directory made in the
+        // same step, which `create` cannot do — it refuses a missing parent.
+        let created = edits("nested/fresh.md");
+        assert_eq!(created.name, "powershell");
+        let command = created.args.get("command").and_then(serde_yaml::Value::as_str).unwrap_or("");
+        assert!(
+            command.contains("New-Item -ItemType Directory") && command.contains("WriteAllBytes"),
+            "the write must create its parent directory too: {command}"
+        );
+
+        // An existing file is rewritten through `edit`, whose `old_str` is the
+        // body on disk.
+        let updated = edits("existing.md");
+        assert_eq!(updated.name, "edit");
+        assert_eq!(updated.args.get("old_str"), Some(&string_arg("old body\n")));
+        assert_eq!(updated.args.get("new_str"), Some(&string_arg("new body\n")));
+        assert!(
+            !updated.args.contains_key("input"),
+            "`edit` has no freeform `input` argument; sending one is rejected"
         );
     }
 

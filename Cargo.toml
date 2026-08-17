@@ -508,6 +508,12 @@ sbx-helper = { path = "./crates/sbx-helper" }
 stackable-hooks = { path = "./crates/stackable-hooks", features = [
   "propagation-hooks",
 ] }
+# The loop-mode matrix's harness. It is a dependency rather than a private
+# module because the fence it builds — a mocked LLM provider plus the
+# environment that keeps every real agent inside the test's own home — is what
+# any suite driving a real agent needs, and a second copy of it would be a
+# second place for the fence to develop a hole.
+loop-modes-e2e = { path = "./tests/e2e-tests/loop-modes" }
 # Stuck command binaries for anti-halting E2E tests
 stuck-binaries = { path = "./tests/stuck-binaries" }
 task-executor-integration = { path = "./tests/e2e-tests/task-executor-integration" }

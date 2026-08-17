@@ -43,7 +43,14 @@ ah-rest-client = { workspace = true }
 ah-voice = { workspace = true, default-features = false }
 base64 = { workspace = true }
 blake3 = { workspace = true }
+# A skip is RECORDED rather than printed, so a suite that quietly skipped for a
+# missing agent binary cannot masquerade as a passing run.
+ci-skip-tracker = { workspace = true }
 libc = { workspace = true }
+# The loop-mode matrix's mocked-provider harness, reused rather than
+# re-derived: `spec_writing_from_scratch_e2e` drives the same refine loops the
+# matrix drives, and it must run the same real agent behind the same fence.
+loop-modes-e2e = { workspace = true }
 serial_test = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = { workspace = true }

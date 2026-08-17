@@ -64,6 +64,17 @@ pub(crate) struct AgentLlmEndpoint {
     /// real provider credential, so this is frequently a placeholder that only
     /// has to satisfy the CLI's "am I configured?" check.
     pub api_key: Option<String>,
+    /// The model the deployment's proxy serves, when it declared one
+    /// (`execution.default_model`, or its `AH_DEFAULT_LLM_PROVIDER_MODEL` env
+    /// form).
+    ///
+    /// Optional for most agents, which pick their own default and let the proxy
+    /// map it. NOT optional for GitHub Copilot: in BYOK mode — which is exactly
+    /// the mode a proxied deployment puts it in — it refuses to start at all
+    /// with "BYOK providers require an explicit model", so a deployment that
+    /// named a proxy but no model could not dispatch to `copilot` even though
+    /// discovery reported it usable.
+    pub model: Option<String>,
 }
 
 /// Query multiple providers in parallel and collect results.
@@ -240,18 +251,32 @@ fn agent_cli_invocation(
             args.push(q);
             Some(("codex", args))
         }
-        "copilot" => Some((
-            "copilot",
-            vec![
+        "copilot" => {
+            let mut args = vec![
                 "--prompt".to_string(),
                 q,
                 "--allow-all-tools".to_string(),
                 "--stream".to_string(),
                 "off".to_string(),
-            ],
-        )),
+            ];
+            // BYOK mode refuses to start without one; see
+            // `AgentLlmEndpoint::model`. The flag is only added when the
+            // deployment named a model, so an unproxied `ah ask` keeps
+            // Copilot's own default.
+            if let Some(model) = endpoint.and_then(|endpoint| endpoint.model.as_deref()) {
+                args.push("--model".to_string());
+                args.push(model.to_string());
+            }
+            Some(("copilot", args))
+        }
         "gemini" => Some(("gemini", vec!["--prompt".to_string(), q])),
-        "amp" => Some(("amp", vec!["--prompt".to_string(), q])),
+        // Amp's one-shot is `--execute` (short `-x`), the same flag
+        // `ah-agents/src/amp.rs` uses for a session. It was `--prompt` here,
+        // which amp rejects outright: "unknown option '--prompt' (Did you mean
+        // --project?)". Every `ah ask --only-agents --include amp` therefore
+        // failed at argv, before any endpoint was consulted — invisible until
+        // the binary was actually installed and run.
+        "amp" => Some(("amp", vec!["--execute".to_string(), q])),
         _ => None,
     }
 }
@@ -305,11 +330,46 @@ fn agent_llm_env(agent_name: &str, endpoint: &AgentLlmEndpoint) -> Vec<(String, 
             ("OPENAI_BASE_URL", url.to_string()),
             ("CODEX_API_BASE", url.to_string()),
         ],
-        "copilot" => vec![("COPILOT_PROVIDER_BASE_URL", url.to_string())],
-        "gemini" => vec![("GOOGLE_GEMINI_BASE_URL", url.to_string())],
-        "amp" => vec![("AMP_URL", url.to_string())],
+        // Copilot's BYOK base URL is used VERBATIM as the prefix of every call
+        // it makes — `{base}/chat/completions`, `{base}/models/{id}` — so the
+        // `/v1` has to be part of the base URL rather than something the CLI
+        // adds. Handed a host-only URL it 404s on every request, and reports
+        // that 404 as `Model '<id>' not found on provider (HTTP 404)`: an error
+        // about the MODEL for a fault in the PATH, which is why this was
+        // originally diagnosed as a missing per-model route on the endpoint.
+        //
+        // `COPILOT_PROVIDER_TYPE` names the dialect that endpoint speaks, and
+        // is set here for the same reason `ah-agents/src/copilot.rs` sets it
+        // for a session: a proxied Copilot is a BYOK provider, and the two
+        // launch paths must configure it identically.
+        "copilot" => vec![
+            ("COPILOT_PROVIDER_BASE_URL", ensure_v1_suffix(url)),
+            ("COPILOT_PROVIDER_TYPE", "openai".to_string()),
+        ],
+        // Gemini composes `{base}/v1beta/models/...` itself, so it takes the
+        // endpoint's ROOT. `GEMINI_CLI_TRUST_WORKSPACE` is what makes a
+        // non-interactive run possible at all: without it the CLI exits 55 with
+        // "not running in a trusted directory", because trusting a folder is
+        // otherwise an interactive decision no dispatch can make.
+        "gemini" => vec![
+            ("GOOGLE_GEMINI_BASE_URL", strip_v1_suffix(url)),
+            ("GEMINI_CLI_TRUST_WORKSPACE", "true".to_string()),
+        ],
+        "amp" => vec![("AMP_URL", strip_v1_suffix(url))],
         _ => Vec::new(),
     };
+
+    // The model, where the CLI needs one to start at all.
+    if let Some(model) = &endpoint.model {
+        let model_vars: &[&str] = match agent_name {
+            // Read instead of `--model`, and equivalent to it: `copilot.rs`
+            // sets both for a session. Given as an env var rather than argv so
+            // it also reaches a `copilot` that this dispatch resumes.
+            "copilot" => &["COPILOT_MODEL"],
+            _ => &[],
+        };
+        env.extend(model_vars.iter().map(|name| (*name, model.clone())));
+    }
 
     if let Some(key) = &endpoint.api_key {
         let key_vars: &[&str] = match agent_name {
@@ -318,7 +378,12 @@ fn agent_llm_env(agent_name: &str, endpoint: &AgentLlmEndpoint) -> Vec<(String, 
             // Copilot authenticates as GitHub and separately as a BYOK
             // provider; the session path sets all three, so this does too.
             "copilot" => &["GH_TOKEN", "GITHUB_TOKEN", "COPILOT_PROVIDER_API_KEY"],
-            "gemini" => &["GEMINI_API_KEY"],
+            // `GOOGLE_API_KEY` is an ALIAS the Gemini CLI accepts for
+            // `GEMINI_API_KEY` (it announces "Both are set. Using
+            // GOOGLE_API_KEY" when it sees both). Setting only one leaves a
+            // developer's real key in the other, and the CLI prefers exactly
+            // the one that was left alone.
+            "gemini" => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
             "amp" => &["AMP_API_KEY"],
             _ => &[],
         };
@@ -328,14 +393,95 @@ fn agent_llm_env(agent_name: &str, endpoint: &AgentLlmEndpoint) -> Vec<(String, 
     env.into_iter().map(|(name, value)| (name.to_string(), value)).collect()
 }
 
+/// `url` with a `/v1` path segment, added only if it has none.
+fn ensure_v1_suffix(url: &str) -> String {
+    let trimmed = url.trim_end_matches('/');
+    if trimmed.ends_with("/v1") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/v1")
+    }
+}
+
+/// `url` without a trailing `/v1` path segment.
+fn strip_v1_suffix(url: &str) -> String {
+    let trimmed = url.trim_end_matches('/');
+    trimmed.strip_suffix("/v1").unwrap_or(trimmed).to_string()
+}
+
+/// A throwaway HOME for a dispatched agent whose configuration lives on disk.
+///
+/// Most agent CLIs take their endpoint and credential from the environment, so
+/// a dispatch needs nothing but the variables in [`agent_llm_env`]. Gemini does
+/// not: it selects its auth method from `security.auth.selectedType` in
+/// `<home>/.gemini/settings.json` and exits 41 with "Invalid auth method
+/// selected" when that is absent — no environment variable and no command-line
+/// flag substitutes for it.
+///
+/// A SESSION gets an isolated home the launcher writes; a dispatch has none, and
+/// writing into the developer's real `~/.gemini/settings.json` to answer one
+/// question is not an option — it is their configuration, not ours. So a
+/// proxied gemini dispatch gets a home of its own for the length of the call,
+/// and it is deleted with the returned guard.
+///
+/// `None` for every other agent, and for an UNPROXIED gemini: a developer
+/// running `ah ask` on their own machine has already chosen an auth method, and
+/// a private home would hide it.
+async fn proxied_agent_home(
+    agent_name: &str,
+    endpoint: Option<&AgentLlmEndpoint>,
+) -> Option<(tempfile::TempDir, Vec<(String, String)>)> {
+    if agent_name != "gemini" || endpoint.is_none() {
+        return None;
+    }
+    let dir = match tempfile::Builder::new().prefix("ah-gemini-ask-").tempdir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            warn!(error = %e, "could not create an isolated gemini home for this dispatch");
+            return None;
+        }
+    };
+    if let Err(e) = ah_agents::gemini::prepare_proxied_home(dir.path()).await {
+        warn!(error = %e, "could not write gemini settings for this dispatch");
+        return None;
+    }
+    let home = dir.path().display().to_string();
+    // `USERPROFILE` beside `HOME`: the Gemini CLI is a Node program and Node's
+    // `os.homedir()` reads USERPROFILE on Windows, so HOME alone leaves it
+    // reading the developer's real `%USERPROFILE%\.gemini\settings.json` — the
+    // exact file this exists to avoid touching. `GeminiAgent::prepare_launch`
+    // publishes both for the same reason.
+    let mut env = vec![
+        ("HOME".to_string(), home.clone()),
+        ("USERPROFILE".to_string(), home),
+    ];
+    // …and the same Windows exit-race preload a SESSION gets, for the same
+    // reason: the CLI aborts with `0xC0000409` after printing its answer, and a
+    // dispatch that read the answer off stdout would still report the provider
+    // as having failed. The two launch paths must configure the CLI alike.
+    if let Some(node_options) = ah_agents::gemini::windows_exit_race_node_options(dir.path()).await
+    {
+        env.push(("NODE_OPTIONS".to_string(), node_options));
+    }
+    Some((dir, env))
+}
+
 /// Query a local agent CLI and return the result.
 async fn query_agent_cli(question: &str, agent_name: &str, config: &QueryConfig) -> ProviderResult {
     let start = std::time::Instant::now();
-    let env = config
+    let mut env = config
         .agent_llm_endpoint
         .as_ref()
         .map(|endpoint| agent_llm_env(agent_name, endpoint))
         .unwrap_or_default();
+
+    // Held for the length of the dispatch; dropping it removes the directory.
+    let _home_guard = proxied_agent_home(agent_name, config.agent_llm_endpoint.as_ref()).await.map(
+        |(dir, home_env)| {
+            env.extend(home_env);
+            dir
+        },
+    );
 
     let result =
         match agent_cli_invocation(agent_name, question, config.agent_llm_endpoint.as_ref()) {
@@ -519,6 +665,7 @@ mod tests {
         let endpoint = AgentLlmEndpoint {
             base_url: "http://127.0.0.1:8080/v1".to_string(),
             api_key: None,
+            model: None,
         };
         let names = |agent: &str| -> Vec<String> {
             agent_llm_env(agent, &endpoint).into_iter().map(|(name, _)| name).collect()
@@ -529,16 +676,69 @@ mod tests {
             names("codex"),
             vec!["OPENAI_API_BASE", "OPENAI_BASE_URL", "CODEX_API_BASE"]
         );
-        assert_eq!(names("copilot"), vec!["COPILOT_PROVIDER_BASE_URL"]);
-        assert_eq!(names("gemini"), vec!["GOOGLE_GEMINI_BASE_URL"]);
+        assert_eq!(
+            names("copilot"),
+            vec!["COPILOT_PROVIDER_BASE_URL", "COPILOT_PROVIDER_TYPE"]
+        );
+        assert_eq!(
+            names("gemini"),
+            vec!["GOOGLE_GEMINI_BASE_URL", "GEMINI_CLI_TRUST_WORKSPACE"]
+        );
         assert_eq!(names("amp"), vec!["AMP_URL"]);
 
-        // Every variable carries the endpoint verbatim.
-        for agent in ["claude", "codex", "copilot", "gemini", "amp"] {
-            for (name, value) in agent_llm_env(agent, &endpoint) {
-                assert_eq!(value, endpoint.base_url, "{agent}/{name}");
-            }
+        // Every BASE-URL variable carries the endpoint verbatim.
+        //
+        // Named one by one rather than "every variable this agent gets",
+        // because two agents are also handed a SETTING beside the URL — a
+        // refusal-to-start rather than a preference, asserted just below — and
+        // a rule of "everything equals the base URL" would have to be relaxed
+        // to accommodate them, which is exactly how a base URL that stopped
+        // being set would slip through.
+        let base_url_vars = [
+            ("claude", "ANTHROPIC_BASE_URL"),
+            ("codex", "OPENAI_API_BASE"),
+            ("codex", "OPENAI_BASE_URL"),
+            ("codex", "CODEX_API_BASE"),
+            ("copilot", "COPILOT_PROVIDER_BASE_URL"),
+            ("gemini", "GOOGLE_GEMINI_BASE_URL"),
+            ("amp", "AMP_URL"),
+        ];
+        for (agent, name) in base_url_vars {
+            let env = agent_llm_env(agent, &endpoint);
+            let value = env
+                .iter()
+                .find(|(candidate, _)| candidate == name)
+                .map(|(_, value)| value.as_str())
+                .unwrap_or_else(|| panic!("{agent} must set {name}: {env:?}"));
+            // `/v1` belongs to the base URL for Codex and Copilot and not for
+            // the others (`provider_base_url` in the loop-mode harness makes the
+            // same split), so the comparison is on the endpoint's ROOT.
+            assert_eq!(
+                value.trim_end_matches("/v1"),
+                endpoint.base_url.trim_end_matches("/v1"),
+                "{agent}/{name} must carry the endpoint, not some other host"
+            );
         }
+
+        // The two settings that are a REFUSAL TO START rather than a
+        // preference, and are therefore part of the pinning: Copilot will not
+        // talk to a custom endpoint without being told its dialect, and Gemini
+        // exits 55 in a directory it has not been told to trust — a decision
+        // that is otherwise interactive and that no dispatch can make.
+        let setting = |agent: &str, name: &str| -> Option<String> {
+            agent_llm_env(agent, &endpoint)
+                .into_iter()
+                .find(|(candidate, _)| candidate == name)
+                .map(|(_, value)| value)
+        };
+        assert_eq!(
+            setting("copilot", "COPILOT_PROVIDER_TYPE").as_deref(),
+            Some("openai")
+        );
+        assert_eq!(
+            setting("gemini", "GEMINI_CLI_TRUST_WORKSPACE").as_deref(),
+            Some("true")
+        );
 
         // An agent with no known mapping gets nothing rather than a wrong
         // variable that would silently be ignored.
@@ -550,6 +750,7 @@ mod tests {
         let endpoint = AgentLlmEndpoint {
             base_url: "http://127.0.0.1:8080/v1".to_string(),
             api_key: Some("proxy-placeholder".to_string()),
+            model: None,
         };
         let env = agent_llm_env("copilot", &endpoint);
         // Copilot authenticates as GitHub AND as a BYOK provider; missing
@@ -567,6 +768,7 @@ mod tests {
         let keyless = AgentLlmEndpoint {
             base_url: endpoint.base_url.clone(),
             api_key: None,
+            model: None,
         };
         assert!(
             !agent_llm_env("claude", &keyless).iter().any(|(name, _)| name.contains("KEY")),
@@ -616,6 +818,7 @@ mod tests {
         let endpoint = AgentLlmEndpoint {
             base_url: "http://127.0.0.1:8080/v1".to_string(),
             api_key: Some("proxy-placeholder".to_string()),
+            model: None,
         };
         let (command, args) =
             agent_cli_invocation("codex", "q", Some(&endpoint)).expect("codex must map");

@@ -140,6 +140,14 @@ fn drive_spec_new_deep(agent: &str) {
     // launches a supervising agent, and is covered by the `spec_refine_*`
     // modes. So the run is stopped at the hand-off line and generation is
     // asserted; the deadline is the backstop for a run that never gets there.
+    //
+    // The backstop is generous because it only ever bounds a run that is NOT
+    // making progress: a run that reaches the hand-off is stopped the moment the
+    // line appears, so a fast agent pays nothing for it. It was 25s, which is
+    // three document-generating launches of `claude` but not of `gemini` — the
+    // matrix then failed the slowest agent for being slow, with "deep mode must
+    // write API.md" and a trace two prompts short, which reads like a loop that
+    // skipped a document rather than a clock that ran out.
     let stdout = t.run_ah_bounded(
         &[
             "spec",
@@ -152,7 +160,7 @@ fn drive_spec_new_deep(agent: &str) {
             "demo",
             "Build a task manager with offline-first sync",
         ],
-        25,
+        120,
         Some(HANDOFF_TO_REFINEMENT),
     );
 

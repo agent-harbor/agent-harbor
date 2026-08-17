@@ -391,6 +391,21 @@ test-group = 'unified-e2e-orchestrator'
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# The from-scratch spec-writing pipeline drives FOUR real refinement campaigns
+# against a mocked LLM provider (M14): three run `--until-converged` to their
+# four-signal gate, which is four rounds each of bundle → two reviews → frame
+# challenge → two triages → an editing session → the voice lint →
+# consolidation, and every one of those is a real `claude` launch. It shares the
+# loop-mode matrix's workload exactly — the same loop, the same agent, the same
+# mocked provider — so it shares its scheduling group and its budget rather than
+# the default "slow at 30s, dead at 60s", which killed it a minute into the
+# first campaign. A single loop-mode campaign is 65-105s on a debug build; this
+# suite is a little over three of them plus three `ah plan` gate checks.
+filter = 'package(unified-e2e) & binary(spec_writing_from_scratch_e2e)'
+test-group = 'loop-modes-e2e'
+slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # Complete REST M18 black-boxes the CLI against a live REST server. It shares
 # the same server/browser/process pressure profile as the complete REST final
 # gates, so schedule it with the serialized orchestrator family instead of the

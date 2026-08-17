@@ -218,6 +218,14 @@ timeline:
   # Node ESM program — the engine runs it with `node` and reads its stdout for
   # directives — and it drives the milestone the way the prompt says a program
   # must: through `ah`, using `AH_BIN`, never by hand-editing the status.
+  #
+  # The program contains NO backslash escapes, and that is a constraint rather
+  # than a style. Gemini CLI unescapes the `content` of a `write_file` call
+  # whenever the active model is not a Gemini 3 one — its own workaround for
+  # models that over-escape — so a source line reading `.split('\n')` reaches
+  # disk with a REAL line break inside the string literal and the engine refuses
+  # the program with `SyntaxError: Invalid or unexpected token`. A newline
+  # written as a newline survives every agent's argument handling.
   - role: program_authoring
     userInputs:
       - relativeTime: 0
@@ -237,6 +245,9 @@ timeline:
               }),
             );
 
+            const NEWLINE = `
+            `;
+
             console.log('AUTHORED PROGRAM RUNNING');
             for (const id of args.milestones.split(',')) {
               const done = spawnSync(process.env.AH_BIN, ['milestone', 'complete', id, args.file], {
@@ -244,9 +255,9 @@ timeline:
               });
               process.stdout.write(
                 (done.stdout ?? '')
-                  .split('\n')
+                  .split(NEWLINE)
                   .map(line => `  ${line}`)
-                  .join('\n'),
+                  .join(NEWLINE),
               );
               if (done.status !== 0) {
                 console.error(`the closure gate refused ${id}: ${done.stderr ?? ''}`);

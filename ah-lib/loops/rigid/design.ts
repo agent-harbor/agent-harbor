@@ -98,6 +98,14 @@ async function executeLoop(): Promise<void> {
   const finalization = designFragment(target, 'finalization');
 
   const contentDir = flagString(args, 'content-dir', 'previews');
+  // The agent every phase of this campaign runs.
+  //
+  // Passed to EVERY `spawnSession` rather than relied on as a default: a
+  // session that names no agent falls back to the daemon's own default, so a
+  // campaign the operator started with `--agent codex` ran Claude for every
+  // phase and said nothing about it. The same defect `ah implement --agent`
+  // had, in the same shape, one loop over.
+  const agent = flagString(args, 'agent', '') || undefined;
   const threshold = flagNumber(args, 'score-threshold', DEFAULT_SCORE_THRESHOLD);
   const maxRounds = flagNumber(args, 'max-rounds', DEFAULT_MAX_ROUNDS);
 
@@ -148,6 +156,7 @@ async function executeLoop(): Promise<void> {
     concepts.map(concept => ({
       label: `explore ${concept.style}`,
       request: {
+        agent,
         role: 'implementation' as const,
         prompt: explorePrompt(concept),
         metadata: { target, concept: concept.slug, phase: 'explore', loopMode: 'rigid' },
@@ -161,6 +170,7 @@ async function executeLoop(): Promise<void> {
     for (let round = 1; round <= maxRounds; round++) {
       console.log(`Reviewing ${concept.style} (round ${round}/${maxRounds})...`);
       await runSession(`review ${concept.style}`, {
+        agent,
         role: 'reviewer',
         prompt: renderWorkflowTemplate('design/review.md', {
           TARGET: target,
@@ -188,6 +198,7 @@ async function executeLoop(): Promise<void> {
       if (review.score >= threshold) break;
 
       await runSession(`refine ${concept.style}`, {
+        agent,
         role: 'implementation',
         prompt: renderWorkflowTemplate('design/refine.md', {
           TARGET: target,
@@ -236,6 +247,7 @@ async function executeLoop(): Promise<void> {
   // Phase 4 — production asset generation / substrate migration.
   console.log(`Finalizing "${chosen.style}"...`);
   await runSession(`finalize ${chosen.style}`, {
+    agent,
     role: 'implementation',
     prompt: renderWorkflowTemplate('design/finalize.md', {
       TARGET: target,

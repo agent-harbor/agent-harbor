@@ -59,7 +59,23 @@ impl LlmProxy {
     /// Anthropic-dialect agent and an OpenAI-dialect agent alike — and the
     /// request log still shows which dialect each agent actually used, which is
     /// how the matrix proves its cases are genuinely different agents.
-    pub fn start(scenario_path: &Path, agent: &str, evidence_dir: &Path) -> Result<Self> {
+    ///
+    /// `workspace` is handed to the server as `--scenario-define workspace_root=…`.
+    /// It is not decoration: an agent whose scenario names a file by a
+    /// WORKSPACE-RELATIVE path — which is how every loop-mode scenario names the
+    /// documents a phase writes — has that path resolved by the server for the
+    /// agents whose tool contract requires an absolute one (amp rejects a
+    /// relative path outright). Without it the server falls back to its OWN
+    /// working directory, which under `cargo nextest` is this crate's source
+    /// directory: a run then wrote `specs/demo/Architecture.md` and
+    /// `previews/*/logo.svg` into the repository instead of into the temporary
+    /// workspace, and the assertions read a workspace that stayed empty.
+    pub fn start(
+        scenario_path: &Path,
+        agent: &str,
+        evidence_dir: &Path,
+        workspace: &Path,
+    ) -> Result<Self> {
         let binary = proxy_binary().context(
             "the `llm-api-proxy` binary has not been built; run `cargo build -p llm-api-proxy`",
         )?;
@@ -76,6 +92,8 @@ impl LlmProxy {
             .arg(scenario_path)
             .arg("--agent-type")
             .arg(agent)
+            .arg("--scenario-define")
+            .arg(format!("workspace_root={}", workspace.display()))
             .arg("--request-log")
             .arg(&request_log)
             .arg("--log-body")

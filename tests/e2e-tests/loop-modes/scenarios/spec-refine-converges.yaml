@@ -18,8 +18,18 @@
 #
 # The two lenses are separated by a marker COMBINATION rather than by ordering:
 # roles are scanned in unspecified order, so the beta lens is named by the
-# review header plus the ABSENCE of `alpha`, exactly as the two triage roles are
-# split by whether the findings they were handed carry a HIGH severity.
+# review header plus the ABSENCE of the alpha lens, exactly as the two triage
+# roles are split by whether the findings they were handed carry a HIGH severity.
+#
+# The marker is the reviewer PERSONA SENTENCE — `skeptical alpha reviewer`, from
+# `external-design-review.md` — rather than the bare lens name. The bare name is
+# not a discriminator: from the second round on, the campaign's own output files
+# are called `review-gemini-alpha.md` and `triage-gemini-alpha.md`, and an agent
+# that puts a workspace directory tree in its context (Gemini CLI does, every
+# turn) then carries the word `alpha` in the BETA lens's prompt too. Both lenses
+# matched `review_alpha`, so one cursor answered two reviewers, ran out, and the
+# beta review failed with `empty response` several rounds later — a failure whose
+# symptom was nowhere near its cause.
 #
 # A role that answers once per ROUND is written out once per round it can be
 # asked in, through a YAML anchor. A role's turns are consumed in order and it
@@ -35,10 +45,10 @@ server:
   mode: mock
   roles:
     review_alpha:
-      promptContains: ['# External Design Review', 'alpha']
+      promptContains: ['# External Design Review', 'skeptical alpha reviewer']
     review_other:
       promptContains: '# External Design Review'
-      promptExcludes: 'alpha'
+      promptExcludes: 'skeptical alpha reviewer'
     frame_challenge:
       promptContains: '# Frame Challenge'
     triage_accept:

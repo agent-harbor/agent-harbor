@@ -547,7 +547,25 @@ impl AgentExecutor for AmpAgent {
             cmd.stdout(Stdio::inherit());
             cmd.stderr(Stdio::inherit());
         } else {
-            cmd.stdin(Stdio::piped());
+            // A one-shot `--execute` gets a CLOSED stdin, not an open pipe.
+            //
+            // Amp's execute-mode completion check requires `inputDone` — stdin
+            // at EOF — alongside the assistant's turn being finished. Handed a
+            // pipe nobody ever writes to or closes, amp finishes the turn and
+            // then waits on stdin: measured against the mocked service, the same
+            // run takes 1.0s with stdin closed and 30.9s ending in a non-zero
+            // exit with it held open. In a spawned session that is a session
+            // which never returns, and every phase downstream of it blocks. The
+            // prompt is on the command line in this form, so there is nothing to
+            // write to that pipe in the first place.
+            //
+            // The shell-wrapper form below pipes the prompt in and the pipe
+            // closes with `printf`, so it must keep a real stdin.
+            if needs_execute && !use_shell_wrapper {
+                cmd.stdin(Stdio::null());
+            } else {
+                cmd.stdin(Stdio::piped());
+            }
             cmd.stdout(Stdio::piped());
             cmd.stderr(Stdio::piped());
         }

@@ -49,6 +49,52 @@ pub struct AmpScenarioTool {
     pub args: Value,
 }
 
+/// One scripted TURN: the tools amp is driven to run, then the assistant text
+/// it reports.
+///
+/// Amp is the one supported agent that does no client-side inference at all —
+/// it asks its own service to run the turn — so there is no LLM request for a
+/// provider mock to answer. The equivalent seam is here: the turn's tools become
+/// `tool_lease`s amp's real executor runs, and the turn's text becomes the
+/// assistant message `--execute` prints. Without the text, every amp answer was
+/// the fixed string `Done.`, which is a mocked AGENT rather than a mocked
+/// provider — the exact thing this milestone removed everywhere else.
+#[derive(Clone, Debug, Default)]
+pub struct AmpScenarioTurn {
+    pub tools: Vec<AmpScenarioTool>,
+    /// The assistant's final text for this turn. Empty means "say nothing in
+    /// particular", which falls back to `Done.`.
+    pub text: String,
+}
+
+/// A scenario ROLE as amp sees it: which prompts it answers, and its successive
+/// turns.
+///
+/// The same two matchers `RoleConfig` carries for an LLM-dialect agent, applied
+/// to the user message amp sends over its thread socket, and for the same
+/// reason: a loop dispatches several phases against one server, and a role that
+/// could only be named by one marker made the answer to a review prompt a coin
+/// toss. Cursors are per ROLE and live in [`AmpState`], not in a connection, so
+/// two `amp --execute` runs against the same server answer from their own
+/// positions instead of consuming each other's turn.
+#[derive(Clone, Debug, Default)]
+pub struct AmpScenarioRole {
+    pub name: String,
+    /// Every entry must appear in the prompt.
+    pub prompt_contains: Vec<String>,
+    /// No entry may appear in the prompt.
+    pub prompt_excludes: Vec<String>,
+    pub turns: Vec<AmpScenarioTurn>,
+}
+
+impl AmpScenarioRole {
+    /// Whether this role answers `prompt`.
+    fn matches(&self, prompt: &str) -> bool {
+        self.prompt_contains.iter().all(|needle| prompt.contains(needle.as_str()))
+            && !self.prompt_excludes.iter().any(|needle| prompt.contains(needle.as_str()))
+    }
+}
+
 /// Hook invoked once per scenario tool the moment it is *served* to amp as a
 /// `tool_lease`, so the host (`llm-api-proxy`) can broadcast the corresponding
 /// expected tool-use event onto its notification socket (the proxy → AHR
@@ -67,6 +113,27 @@ pub type ToolEventHook = Arc<dyn Fn(usize, &AmpScenarioTool) + Send + Sync>;
 /// agent-archive corpus. The argument is the tools JSON array.
 pub type ToolsRegisterHook = Arc<dyn Fn(&Value) + Send + Sync>;
 
+/// Resolve a scenario placeholder in `text` against the live `prompt`.
+///
+/// Supplied by the host (`llm-api-proxy`) rather than implemented here, so the
+/// scenario LANGUAGE has exactly one definition. A scenario cannot spell out a
+/// path the caller chose at run time — an orchestration loop tells the agent to
+/// write its report at a per-round path inside a temporary workspace — and
+/// `${prompt_between:AFTER|BEFORE}` lifts it out of the prompt instead. An
+/// unsatisfiable capture must be an `Err`, never a silent empty substitution: a
+/// file written where the loop is not looking is a failure with no explanation
+/// attached.
+pub type PromptResolver = Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>;
+
+/// Fired once per user message amp sends, with the prompt text.
+///
+/// The host records it into the SAME request log every other agent's upstream
+/// traffic lands in. That log is what a test asserts a prompt against — "the
+/// loop's prompt reached the model" — and amp is the one agent that never sends
+/// an LLM request, so without this hook every amp case would have an empty
+/// prompt trace and every assertion about what the loop SAID would be vacuous.
+pub type PromptHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Configuration for the amp protocol server core.
 #[derive(Clone, Debug, Default)]
 pub struct AmpProtoConfig {
@@ -79,6 +146,25 @@ pub struct AmpProtoConfig {
     /// the standalone-POC single Bash-`touch <marker>` lease (preserving the
     /// `amp-poc-backend` binary's existing approval-dialog behavior).
     pub scenario_tools: Vec<AmpScenarioTool>,
+    /// Scenario ROLES, when the host parsed a scenario that has them.
+    ///
+    /// Takes precedence over [`Self::scenario_tools`]: a role knows which
+    /// prompt it answers and what to SAY, which a flat tool list does not.
+    /// Empty leaves the two older paths exactly as they were — the standalone
+    /// `amp-poc-backend` binary's approval-dialog flow, and the flat tool list.
+    pub scenario_roles: Vec<AmpScenarioRole>,
+    /// The workspace a relative tool path is resolved against.
+    ///
+    /// amp's `create_file` / `edit_file` / `Read` reject a relative path, so a
+    /// scenario that names a file the way every other agent's scenario does —
+    /// workspace-relative — has to be made absolute for amp somewhere. It
+    /// cannot be done when the tool list is BUILT, because a path can be a
+    /// `${prompt_between:…}` capture whose value is only known once the prompt
+    /// arrives; joining the placeholder itself under the workspace produced
+    /// `<workspace>/C:/Users/…/review-1.json`, which amp then failed to
+    /// `mkdir`. So the join happens here, after resolution, on the value amp
+    /// will actually be handed.
+    pub workspace_root: Option<PathBuf>,
 }
 
 /// Shared server state for the amp protocol endpoints.
@@ -95,6 +181,11 @@ pub struct AmpState {
     thread_id: Arc<String>,
     /// Scripted tool calls to serve (mirror of [`AmpProtoConfig::scenario_tools`]).
     scenario_tools: Arc<Vec<AmpScenarioTool>>,
+    /// Scenario roles (mirror of [`AmpProtoConfig::scenario_roles`]).
+    scenario_roles: Arc<Vec<AmpScenarioRole>>,
+    /// One playback cursor per role, INDEPENDENT of the others and of any
+    /// connection — see [`AmpScenarioRole`].
+    role_cursors: Arc<Vec<AtomicUsize>>,
     /// Optional broadcast hook fired when each scenario tool is served.
     tool_event_hook: Option<ToolEventHook>,
     /// Optional hook fired once with amp's registered tool schema so the host
@@ -102,6 +193,12 @@ pub struct AmpState {
     tools_register_hook: Option<ToolsRegisterHook>,
     /// Guards the one-shot fire of [`Self::tools_register_hook`].
     tools_logged: Arc<AtomicBool>,
+    /// Resolves scenario placeholders against the live prompt (see
+    /// [`PromptResolver`]).
+    prompt_resolver: Option<PromptResolver>,
+    /// Mirrors each prompt amp sends into the host's request log (see
+    /// [`PromptHook`]).
+    prompt_hook: Option<PromptHook>,
 }
 
 impl AmpState {
@@ -115,16 +212,100 @@ impl AmpState {
                 .expect("open framelog")
         });
         let scenario_tools = Arc::new(config.scenario_tools.clone());
+        let scenario_roles = Arc::new(config.scenario_roles.clone());
+        let role_cursors =
+            Arc::new(scenario_roles.iter().map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
         AmpState {
             config: Arc::new(config),
             self_origin: Arc::new(Mutex::new(None)),
             framelog: Arc::new(Mutex::new(framelog)),
             thread_id: Arc::new(format!("T-{}", uuid::Uuid::new_v4())),
             scenario_tools,
+            scenario_roles,
+            role_cursors,
             tool_event_hook: None,
             tools_register_hook: None,
             tools_logged: Arc::new(AtomicBool::new(false)),
+            prompt_resolver: None,
+            prompt_hook: None,
         }
+    }
+
+    /// Attach the host's scenario-placeholder resolver (see [`PromptResolver`]).
+    pub fn with_prompt_resolver(mut self, resolver: PromptResolver) -> Self {
+        self.prompt_resolver = Some(resolver);
+        self
+    }
+
+    /// Attach the host's prompt recorder (see [`PromptHook`]).
+    pub fn with_prompt_hook(mut self, hook: PromptHook) -> Self {
+        self.prompt_hook = Some(hook);
+        self
+    }
+
+    /// Resolve every placeholder in `turn` against `prompt`.
+    ///
+    /// An unsatisfiable capture replaces the turn with an explicit failure
+    /// message rather than leaving the placeholder in a path amp would then
+    /// create literally — a directory called `${prompt_between:…}` in the
+    /// workspace is a far worse diagnostic than a sentence saying which anchor
+    /// the prompt did not contain.
+    fn resolve_turn(&self, mut turn: AmpScenarioTurn, prompt: &str) -> AmpScenarioTurn {
+        let Some(resolver) = &self.prompt_resolver else {
+            return turn;
+        };
+        let mut failure: Option<String> = None;
+        let mut resolve = |text: &str| -> String {
+            match resolver(text, prompt) {
+                Ok(resolved) => resolved,
+                Err(message) => {
+                    failure.get_or_insert(message);
+                    text.to_string()
+                }
+            }
+        };
+        // Not a redundant closure call: `resolve` is handed to `resolve_strings`
+        // for every tool below, so it genuinely outlives this first use. Clippy
+        // sees only that the first call follows the declaration.
+        #[allow(clippy::redundant_closure_call)]
+        {
+            turn.text = resolve(&turn.text);
+        }
+        for tool in turn.tools.iter_mut() {
+            tool.args = resolve_strings(&tool.args, &mut resolve);
+            // …and only NOW decide whether the path amp is handed is absolute.
+            // Before resolution every captured path looks relative, because it
+            // is still the literal text `${prompt_between:…}`.
+            absolutize_tool_path(&mut tool.args, self.config.workspace_root.as_deref());
+        }
+        if let Some(message) = failure {
+            return AmpScenarioTurn {
+                tools: Vec::new(),
+                text: format!("SCENARIO CAPTURE FAILED: {message}"),
+            };
+        }
+        turn
+    }
+
+    /// Take the next turn for whichever role answers `prompt`, advancing that
+    /// role's own cursor.
+    ///
+    /// The most SPECIFIC match wins — the role with the most `promptContains`
+    /// entries — because a scenario names a narrow phase by adding markers to a
+    /// prompt a broader phase also matches, and roles are stored in whatever
+    /// order the file listed them. `None` means either no role claims this
+    /// prompt or the one that does has no turns left; the caller reports that
+    /// rather than inventing an answer, so a scenario that has drifted from the
+    /// loop fails loudly instead of silently returning "Done."
+    fn take_turn_for(&self, prompt: &str) -> Option<AmpScenarioTurn> {
+        let (index, _) = self
+            .scenario_roles
+            .iter()
+            .enumerate()
+            .filter(|(_, role)| role.matches(prompt))
+            .max_by_key(|(_, role)| role.prompt_contains.len())?;
+        let cursor = self.role_cursors[index].fetch_add(1, Ordering::SeqCst);
+        self.scenario_roles[index].turns.get(cursor).cloned()
     }
 
     /// Attach a broadcast hook fired when each scripted scenario tool is served
@@ -157,6 +338,81 @@ impl AmpState {
 /// take the first 22.
 fn amp_alnum_22() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..22].to_string()
+}
+
+/// Make a tool call's `path` argument absolute, if it is not already.
+///
+/// amp rejects a relative path outright, and a scenario names its files
+/// workspace-relative because that is the form every other agent's dialect is
+/// generated from. Applied AFTER placeholder resolution: a `${prompt_between:…}`
+/// capture is a relative-looking string that resolves to an absolute path, so
+/// joining it earlier nests the absolute path under the workspace and amp fails
+/// to create the directory.
+///
+/// A path that is already absolute is left exactly as it is — which is the whole
+/// point of doing this here.
+fn absolutize_tool_path(args: &mut Value, workspace_root: Option<&std::path::Path>) {
+    let Some(root) = workspace_root else {
+        return;
+    };
+    let Some(map) = args.as_object_mut() else {
+        return;
+    };
+    let Some(path) = map.get("path").and_then(Value::as_str) else {
+        return;
+    };
+    if path.is_empty() || std::path::Path::new(path).is_absolute() {
+        return;
+    }
+    let joined = root.join(path).to_string_lossy().to_string();
+    map.insert("path".to_string(), Value::String(joined));
+}
+
+/// Rewrite every string in `value` through `resolve`.
+fn resolve_strings(value: &Value, resolve: &mut impl FnMut(&str) -> String) -> Value {
+    match value {
+        Value::String(text) => Value::String(resolve(text)),
+        Value::Array(items) => {
+            Value::Array(items.iter().map(|item| resolve_strings(item, resolve)).collect())
+        }
+        Value::Object(map) => Value::Object(
+            map.iter().map(|(k, v)| (k.clone(), resolve_strings(v, resolve))).collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Every string amp put in a `client_append_user_msg`, concatenated.
+///
+/// Written as a WALK rather than against one field path on purpose. The frame's
+/// shape is amp's own business and has moved between releases (`params.message
+/// .content[].text`, `params.text`, a bare string), and a role matcher that
+/// silently sees an empty prompt matches the wrong role rather than failing —
+/// so every string under the frame is collected and the matchers are applied to
+/// the lot. `type`/`method`/`jsonrpc` are skipped: they are frame plumbing, and
+/// a marker that happened to appear in them would not be the prompt.
+fn collect_user_text(frame: &Value) -> String {
+    fn walk(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::String(text) => out.push(text.clone()),
+            Value::Array(items) => items.iter().for_each(|item| walk(item, out)),
+            Value::Object(map) => {
+                for (key, nested) in map {
+                    if matches!(
+                        key.as_str(),
+                        "type" | "method" | "jsonrpc" | "id" | "role" | "messageId" | "threadId"
+                    ) {
+                        continue;
+                    }
+                    walk(nested, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(frame, &mut out);
+    out.join("\n")
 }
 
 fn logframe(state: &AmpState, dir: &str, kind: &str, v: &Value) {
@@ -567,6 +823,10 @@ pub struct Driver {
     /// completion check (`nXT`) rejects the frame and never exits. Reconstructed
     /// first-hand from the amp binary.
     turn_msg_id: std::sync::OnceLock<String>,
+    /// The scenario turn this connection is playing, chosen from the user
+    /// message by [`AmpState::take_turn_for`]. `None` on the flat-tool and
+    /// standalone-POC paths, which have no roles.
+    selected_turn: Mutex<Option<AmpScenarioTurn>>,
 }
 
 impl Driver {
@@ -581,7 +841,32 @@ impl Driver {
             user_msg_pending: AtomicBool::new(false),
             tools_seen: AtomicBool::new(false),
             turn_msg_id: std::sync::OnceLock::new(),
+            selected_turn: Mutex::new(None),
         }
+    }
+
+    /// The tools this connection must drive amp through, in order.
+    fn scripted_tools(&self) -> Vec<AmpScenarioTool> {
+        if let Some(turn) = self.selected_turn.lock().ok().and_then(|t| t.clone()) {
+            return turn.tools;
+        }
+        self.state.scenario_tools.as_ref().clone()
+    }
+
+    /// The assistant text this connection's turn ends with.
+    fn scripted_text(&self) -> String {
+        self.selected_turn
+            .lock()
+            .ok()
+            .and_then(|turn| turn.as_ref().map(|turn| turn.text.clone()))
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| "Done.".to_string())
+    }
+
+    /// Whether this connection has a scripted turn at all.
+    fn has_script(&self) -> bool {
+        self.selected_turn.lock().is_ok_and(|turn| turn.is_some())
+            || !self.state.scenario_tools.is_empty()
     }
 
     /// The stable assistant messageId for this turn (created on first use).
@@ -689,6 +974,52 @@ impl Driver {
                 if let Some(id) = &rpc_id {
                     self.rpc_ok(id, json!({}));
                 }
+                // Role-driven scenario: choose the turn from the PROMPT amp
+                // just sent, the same way an LLM-dialect agent's request is
+                // matched to a role by its text.
+                if !self.state.scenario_roles.is_empty() {
+                    let prompt = collect_user_text(v);
+                    // Mirror it into the host's request log BEFORE answering, so
+                    // a turn that then fails to match still leaves the prompt
+                    // that failed to match in the evidence.
+                    if let Some(hook) = &self.state.prompt_hook {
+                        hook(&prompt);
+                    }
+                    match self.state.take_turn_for(&prompt) {
+                        Some(turn) => {
+                            let turn = self.state.resolve_turn(turn, &prompt);
+                            tracing::info!(
+                                tools = turn.tools.len(),
+                                text_len = turn.text.len(),
+                                "amp: matched a scenario role for this prompt"
+                            );
+                            if let Ok(mut slot) = self.selected_turn.lock() {
+                                *slot = Some(turn);
+                            }
+                        }
+                        None => {
+                            // Say so rather than answering anyway. An amp run
+                            // that got a plausible-looking "Done." for a prompt
+                            // no role claims is a test that passed against
+                            // nothing, and the prompt is the only clue to which
+                            // role drifted.
+                            tracing::warn!(
+                                prompt_prefix = %prompt.chars().take(200).collect::<String>(),
+                                "amp: no scenario role answers this prompt (or its turns are exhausted)"
+                            );
+                            if let Ok(mut slot) = self.selected_turn.lock() {
+                                *slot = Some(AmpScenarioTurn {
+                                    tools: Vec::new(),
+                                    text: "SCENARIO EXHAUSTED: no amp role answers this prompt."
+                                        .to_string(),
+                                });
+                            }
+                        }
+                    }
+                    self.user_msg_pending.store(true, Ordering::SeqCst);
+                    self.maybe_begin_scenario_turn();
+                    return;
+                }
                 if self.state.scenario_tools.is_empty() {
                     // Fallback (standalone POC): emit the marker lease immediately
                     // — the interactive approval flow does not depend on the
@@ -733,7 +1064,16 @@ impl Driver {
                 }
                 // Scenario mode: advance to the next scripted tool, or finish the
                 // turn so amp (in --execute mode) completes and exits.
-                if !self.state.scenario_tools.is_empty() {
+                //
+                // Asked of THIS CONNECTION's script, not of the flat
+                // `scenario_tools` list. A scenario with ROLES leaves that list
+                // empty — its tools live on the role's turn — so the flat-list
+                // test was false for every role-driven run, the turn was never
+                // finished, and amp sat pinging the thread until the case timed
+                // out at 300s. Only a turn that actually ran a tool reaches
+                // here, which is why it was exactly the editing modes that hung
+                // while every ask mode passed.
+                if self.has_script() {
                     self.advance_scenario_after_result();
                 }
             }
@@ -759,7 +1099,7 @@ impl Driver {
     /// (create_file/edit_file/Bash/…); each served tool is broadcast via the
     /// tool-event hook so the proxy → AHR bridge records amp's tool activity.
     fn maybe_begin_scenario_turn(&self) {
-        if self.state.scenario_tools.is_empty() {
+        if !self.has_script() {
             return;
         }
         if !self.user_msg_pending.load(Ordering::SeqCst) || !self.tools_seen.load(Ordering::SeqCst)
@@ -787,7 +1127,8 @@ impl Driver {
     /// carried only in the broadcast for AHR correlation. The lease shares the
     /// turn's assistant `messageId`.
     fn serve_scenario_tool(&self, index: usize) {
-        let Some(tool) = self.state.scenario_tools.get(index) else {
+        let tools = self.scripted_tools();
+        let Some(tool) = tools.get(index) else {
             self.finish_turn();
             return;
         };
@@ -821,7 +1162,7 @@ impl Driver {
             return;
         }
         let next = self.served.load(Ordering::SeqCst) + 1;
-        if next < self.state.scenario_tools.len() {
+        if next < self.scripted_tools().len() {
             self.serve_scenario_tool(next);
         } else {
             self.finish_turn();
@@ -847,7 +1188,9 @@ impl Driver {
                 "threadId": self.thread_id,
                 "messageId": self.turn_message_id(),
                 "role": "assistant",
-                "content": [{"type": "text", "text": "Done."}],
+                // The SCENARIO's text, not a fixed string: this is the answer a
+                // caller reads back, and amp has no other channel for it.
+                "content": [{"type": "text", "text": self.scripted_text()}],
                 "state": {"type": "complete", "stopReason": null}
             }
         }));
@@ -938,5 +1281,124 @@ impl Driver {
                 "content":[{"type":"text","text":"Done. Marker created."}]
             }
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool(path: &str) -> AmpScenarioTool {
+        AmpScenarioTool {
+            tool_name: "create_file".to_string(),
+            tool_call_id: "TU-test".to_string(),
+            args: json!({ "path": path, "content": "x" }),
+        }
+    }
+
+    fn path_of(tool: &AmpScenarioTool) -> String {
+        tool.args.get("path").and_then(Value::as_str).unwrap_or_default().to_string()
+    }
+
+    /// A path the PROMPT supplied is already absolute, and must be handed to amp
+    /// exactly as it is.
+    ///
+    /// Several loop phases tell the agent to write its report at a per-round
+    /// path inside the run's temporary workspace, so the scenario names it with
+    /// a `${prompt_between:…}` capture. Before that capture is resolved the path
+    /// is the literal placeholder text, which every "is this relative?" test
+    /// says is relative — so joining it under the workspace at build time
+    /// produced `<workspace>\C:\Users\…\review-1.json` once the absolute value
+    /// was substituted in, and amp answered `ENOENT: … mkdir`. The phase then
+    /// read a report file that was never written.
+    #[test]
+    fn a_resolved_capture_that_is_absolute_is_not_nested_under_the_workspace() {
+        let workspace = std::path::Path::new(if cfg!(windows) {
+            r"C:\runs\workspace"
+        } else {
+            "/runs/workspace"
+        });
+        let absolute = if cfg!(windows) {
+            r"C:\runs\workspace\.ah\implement\M0\iteration-1\review-1.json"
+        } else {
+            "/runs/workspace/.ah/implement/M0/iteration-1/review-1.json"
+        };
+
+        let mut tool = tool(absolute);
+        absolutize_tool_path(&mut tool.args, Some(workspace));
+        assert_eq!(
+            path_of(&tool),
+            absolute,
+            "an absolute path must be handed to amp unchanged"
+        );
+    }
+
+    /// …and a workspace-RELATIVE path still becomes absolute, because amp
+    /// rejects a relative one outright.
+    #[test]
+    fn a_relative_path_is_resolved_against_the_workspace() {
+        let workspace = std::path::Path::new(if cfg!(windows) {
+            r"C:\runs\workspace"
+        } else {
+            "/runs/workspace"
+        });
+        let mut tool = tool("specs/demo/Architecture.md");
+        absolutize_tool_path(&mut tool.args, Some(workspace));
+        let resolved = path_of(&tool);
+        assert!(
+            std::path::Path::new(&resolved).is_absolute(),
+            "amp rejects a relative path; got {resolved}"
+        );
+        assert!(
+            resolved.replace('\\', "/").ends_with("workspace/specs/demo/Architecture.md"),
+            "the relative path must land inside the workspace; got {resolved}"
+        );
+    }
+
+    /// A turn whose tools came from a ROLE is a script, so a tool result must
+    /// advance it.
+    ///
+    /// `scenario_tools` is the FLAT, role-less list, and a scenario with roles
+    /// leaves it empty — its tools hang off the role's turn. Testing the flat
+    /// list to decide whether a tool result should advance the turn was
+    /// therefore false for every role-driven run: the turn was never finished,
+    /// and amp sat pinging the thread until the case timed out. Only a turn that
+    /// ran a tool reaches that decision, which is why exactly the editing modes
+    /// hung while every ask mode passed.
+    #[test]
+    fn a_role_driven_turn_counts_as_a_script_even_with_an_empty_flat_tool_list() {
+        let role = AmpScenarioRole {
+            name: "implement".to_string(),
+            prompt_contains: vec!["Implement milestone".to_string()],
+            prompt_excludes: Vec::new(),
+            turns: vec![AmpScenarioTurn {
+                tools: vec![tool("report.json")],
+                text: "Implemented.".to_string(),
+            }],
+        };
+        let state = AmpState::new(AmpProtoConfig {
+            scenario_roles: vec![role],
+            ..Default::default()
+        });
+        assert!(
+            state.scenario_tools.is_empty(),
+            "a role-driven scenario leaves the flat tool list empty — that is the premise"
+        );
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let driver = Driver::new(state.clone(), tx, state.thread_id().to_string());
+        *driver.selected_turn.lock().unwrap() =
+            state.take_turn_for("Implement milestone M0 from the plan");
+
+        assert!(
+            driver.has_script(),
+            "a connection playing a role's turn is running a script, and a tool result must \
+             advance it — otherwise the turn is never finished and amp never exits"
+        );
+        assert_eq!(
+            driver.scripted_tools().len(),
+            1,
+            "the role's own tool is the one this connection drives"
+        );
     }
 }

@@ -887,7 +887,16 @@ pub async fn create_task(
                     .parse()
                     .expect("default-llm-provider-url must be a valid URL"),
                 api_key: "default-key".to_string(),
-                model: None,
+                // The operator's `execution.default_model`, not `None`.
+                //
+                // For most agents the model is optional and the endpoint
+                // decides. For GitHub Copilot it is not: routing it through a
+                // custom endpoint puts it in BYOK mode, and BYOK refuses to
+                // start at all without an explicit model. A default provider
+                // injected with `model: None` therefore produced a session that
+                // exited before its first request — with an error about the
+                // MODEL, for a provider the caller never named.
+                model: state.config.execution.default_model.clone(),
             });
         }
     }

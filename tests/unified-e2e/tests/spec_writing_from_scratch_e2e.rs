@@ -7,33 +7,46 @@
 //! planning once BOTH ledgers show passed. This test drives the two refine
 //! loops ALL THE WAY to their gates through the real `ah` binary.
 //!
-//! ## Mock-LLM-only, everything-else-real
+//! ## The LLM PROVIDER is mocked; the agent is not
 //!
-//! Per `docs/contributors/Designing-Automated-Tests.md` ("Mock only the LLM and
-//! the third-party platform. Nothing else." — and its explicit endorsement of "a
-//! tmpdir `claude` shim that reads a scripted scenario" for mocking the LLM at
-//! the CLI layer), the ONLY thing this test mocks is the LLM. A SCRIPTED `claude`
-//! agent CLI is placed on `PATH` (the local-agent provider seam `ah` shells out
-//! to via `--only-agents`), and `ANTHROPIC_API_KEY` is exported so the real
-//! provider-discovery / authentication path treats it as an authenticated local
-//! agent. The shim is not a dumb echo: it returns DIFFERENT content per
-//! invocation so the real loop actually converges (see `SCRIPTED_CLAUDE_SHIM`).
-//! Everything else — provider discovery, bundling, the refinement-ledger writer,
-//! the apply step, git checkpoints, the four-signal convergence gate, and the
-//! `ah plan` gate — runs unmodified in a child `ah` process.
+//! Per M14 in `specs/Public/ah-workflow-commands.milestones.org`: no test
+//! reaches a real cloud LLM service, and the only thing a test mocks is the LLM
+//! API **provider**. Everything below that seam is the real thing — the real
+//! `claude` binary, its real argv contract, its real session files, the real
+//! launcher.
 //!
-//! ## What is REAL vs. scripted here (be honest)
+//! This suite used to script the AGENT instead: a throwaway `claude` shell
+//! script on `PATH` answered the prompts itself. It reached no real provider, so
+//! it did not breach the policy, but everything the real agent does was untested
+//! here and the "only the LLM is mocked" claim was one layer too high. It now
+//! runs the real `claude` CLI against `llm-api-proxy test-server` loaded with
+//! `scenarios/spec-writing-from-scratch.yaml`, through the same harness the
+//! loop-mode matrix uses (`loop_modes_e2e::hermetic_agent_env` and
+//! `loop_modes_e2e::proxy::LlmProxy`) — reused rather than re-derived, because a
+//! second copy of that fence is a second place for it to develop a hole.
+//!
+//! The agent runs entirely inside the test's own home (`HOME`, `USERPROFILE`,
+//! `XDG_*`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`), every credential it would accept
+//! is displaced by a placeholder, and its base URL is pinned at the mock — so an
+//! agent that ignored its override could not authenticate against a real
+//! endpoint either.
+//!
+//! ## What is REAL vs. mocked here (be honest)
 //!
 //! * REAL, driven through the `ah` binary (a child process):
 //!   - `ah research refine` and `ah spec refine` run `--until-converged` to their
-//!     gates: real provider discovery selects the on-PATH scripted `claude`
-//!     agent, and the loop runs real bundle → review → triage → apply →
+//!     gates: real provider discovery selects the real on-PATH `claude` agent,
+//!     which is launched for real and answers from what the mocked provider
+//!     hands it, and the loop runs real bundle → review → triage → apply →
 //!     consolidate rounds. The `claude:alpha` facet raises a real finding for its
 //!     first two reviews then goes clean, `claude:beta` is always clean, so the
 //!     loop STOPS after 2 dirty rounds (new-gap 1,1) + 2 clean re-sweeps (0,0),
 //!     exactly when all four gate signals hold. The `.feature-discovery` /
 //!     `.spec-refinement` ledgers are the real writer's output — no fixture is
 //!     copied for the passed states (`assert_ledger_at_gate`).
+//!   - the apply step is a real editing SESSION: the mocked provider answers with
+//!     a tool call and the real `claude` binary's own file-writing tool performs
+//!     the edit in the workspace.
 //!   - `ah plan`'s build-from-scratch gate (`enforce_plan_gate` →
 //!     `refinement_ledger_fully_converged`) runs for real and makes the real
 //!     refuse decision on a real not-yet-passed ledger and the real PROCEED
@@ -42,7 +55,7 @@
 //!     6416515e6), the ledger the binary writes IS the one the gate reads — no
 //!     relocation shim.
 //!
-//! * SCRIPTED: only the model/agent text (the shim's stdout). Nothing else.
+//! * MOCKED: only what the provider endpoint returns. Nothing else.
 //!
 //! The lowest-layer counterpart — the same real rounds/gate/checkpoints with the
 //! model mocked in-process — is covered by
@@ -58,12 +71,19 @@
 //!   3. BOTH loops are driven to their gates for real → `ah plan` clears the gate
 //!      and proceeds (`assert_real_binary_drives_loops_to_gate_then_plan_proceeds`).
 
+use loop_modes_e2e::proxy::LlmProxy;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
+
+/// The agent this suite drives. One name, in one place: the reviewer roster
+/// (`claude:alpha,claude:beta`) and the availability probe must agree, and a
+/// suite that skipped for a missing `claude` while asking for some other agent
+/// would be reporting a gap it does not have.
+const AGENT: &str = "claude";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -127,26 +147,31 @@ fn test_log_hint() -> String {
     format!("full diagnostic log: {} ({size} bytes)", path.display())
 }
 
-fn ah_binary_path() -> Option<PathBuf> {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = manifest_dir.parent().and_then(|p| p.parent()).unwrap_or(&manifest_dir);
-
-    let debug_path = repo_root.join("target/debug/ah");
-    if debug_path.exists() {
-        return Some(debug_path);
-    }
-    let release_path = repo_root.join("target/release/ah");
-    if release_path.exists() {
-        return Some(release_path);
-    }
-    which::which("ah").ok()
-}
-
-macro_rules! require_ah_binary {
+/// Everything this suite needs on the host, or the reason it does not have it.
+///
+/// `loop_modes_e2e::unavailable_for` is the single definition of that question:
+/// the `ah` binary, the `llm-api-proxy` binary that serves the mocked provider,
+/// and the real agent CLI the case names. Asking it here rather than
+/// re-implementing the probe is what keeps this suite and the matrix from
+/// disagreeing about whether an agent is drivable.
+///
+/// A skip is RECORDED through `ci-skip-tracker` rather than printed: `eprintln!`
+/// is disallowed (specs/Public/Logging-Guidelines.md) precisely because a skip
+/// that only reaches stderr is invisible to `just test-results`. The previous
+/// form of this suite returned SILENTLY when `ah` was missing — on Windows,
+/// where its `target/debug/ah` probe never matched the real `ah.exe`, that was
+/// every run.
+macro_rules! require_host {
     () => {
-        match ah_binary_path() {
-            Some(p) => p,
-            None => return,
+        match loop_modes_e2e::unavailable_for(AGENT, loop_modes_e2e::Seam::SessionEdit) {
+            Some(unavailable) => {
+                ci_skip_tracker::record_skipped_test(
+                    concat!(module_path!(), "::", line!()),
+                    &unavailable.reason(),
+                );
+                return;
+            }
+            None => loop_modes_e2e::ah_binary().expect("the `ah` binary is present"),
         }
     };
 }
@@ -176,180 +201,188 @@ fn gate_ledger_path(input_dir: &Path, ledger_dir: &str) -> PathBuf {
     parent.join(ledger_dir).join(format!("{name}.milestones.org"))
 }
 
-/// The scripted-agent shim body. This is the ONLY mock in the whole test: a
-/// throwaway `claude` CLI on `PATH` that stands in for the LLM. It is NOT a dumb
-/// echo — it drives the real refine loop all the way to its four-signal gate by
-/// returning DIFFERENT content per invocation, exactly like the in-process
-/// reference mock `agentic_campaign_mock` in `crates/ah-cli/src/spec.rs`:
+/// The scenario TEMPLATE the mocked provider serves — the upstream responses
+/// this suite's refinement campaigns are answered with.
 ///
-///   * `--version` → a parseable `X.Y.Z` so the real availability probe (which
-///     runs `claude --version`) marks the agent present.
-///   * Review dispatch (`# External Design Review`): the `alpha` facet raises a
-///     real HIGH finding for its first two reviews, then goes clean; the `beta`
-///     facet is always clean. So rounds 1–2 surface a new must-fix (new-gap
-///     counts 1,1) and rounds 3–4 are clean re-sweeps (0,0) — the (1,1,0,0)
-///     the gate needs. Per-facet review counts persist in `$AH_MOCK_STATE`
-///     across the separate subprocess invocations the real loop makes.
-///   * Triage (`# Un-primed Triage`): ACCEPT when the embedded review carries a
-///     `SEVERITY: HIGH`, else ALREADY_PRESENT (no finding).
-///   * Apply (`# Apply Specification-Refinement Findings`): edit the named
-///     target in place with one more numbered bullet than last time — a REAL
-///     diff so the real per-round git checkpoint commits, and no `key: value`
-///     line so the real single-source-of-truth checker stays at zero.
-///   * Consolidation (`# Specification Consolidation`): echo the document back
-///     unchanged (nothing to collapse) so the pass is a no-op — no empty
-///     checkpoint, no contradiction introduced.
-///
-/// The contract the shim satisfies is `parallel_query::query_agent_cli`'s
-/// `claude --print <prompt>`: the prompt arrives as the last argv element, the
-/// response goes to stdout, and exit 0 signals success.
-const SCRIPTED_CLAUDE_SHIM: &str = r####"#!/usr/bin/env bash
-set -euo pipefail
-
-for a in "$@"; do
-  if [ "$a" = "--version" ]; then echo "1.0.0 (mock)"; exit 0; fi
-done
-
-# Review/triage dispatch uses `claude --print "<prompt>"`, while the real
-# in-place apply launcher supplies its prompt-file content on stdin. Query
-# dispatch connects stdin to /dev/null, so reading it is bounded and lets one
-# shim honor both production contracts.
-stdin_prompt=$(cat)
-if [ -n "$stdin_prompt" ]; then
-  prompt="$stdin_prompt"
-else
-  prompt="${!#}"
-fi
-
-state="${AH_MOCK_STATE:?AH_MOCK_STATE must be set for the scripted agent}"
-mkdir -p "$state"
-
-bump() { # bump <counter-file> -> echoes the new value
-  local f="$state/$1" n=0
-  [ -f "$f" ] && n=$(cat "$f")
-  n=$((n + 1))
-  printf '%s' "$n" > "$f"
-  printf '%s' "$n"
+/// A sibling of the loop-mode matrix's `spec-refine-converges.yaml`, and for the
+/// same campaign shape; it differs only in naming the document each campaign's
+/// apply step edits, because this suite refines two projects in one repository.
+fn scenario_template() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scenarios/spec-writing-from-scratch.yaml")
 }
 
-case "$prompt" in
-  *"# External Design Review"*)
-    # Distinguish the two facet reviewers by the persona substituted into the
-    # prompt (`--reviewers claude:alpha,claude:beta`).
-    if printf '%s' "$prompt" | grep -qi 'alpha'; then
-      n=$(bump review_alpha)
-      if [ "$n" -le 2 ]; then
-        printf 'SEVERITY: HIGH\nLocation: Architecture.md / Reliability\n'
-        printf 'Problem: Architecture.md omits bounded retries.\n'
-        printf 'External dependencies I could not verify: none.\n'
-      else
-        printf 'SEVERITY: LOW\nLocation: Architecture.md / Reliability\n'
-        printf 'Problem: No additional issues found in Architecture.md.\n'
-        printf 'External dependencies I could not verify: none.\n'
-      fi
-    else
-      printf 'SEVERITY: LOW\nLocation: Architecture.md / Reliability\n'
-      printf 'Problem: No additional issues found in Architecture.md.\n'
-      printf 'External dependencies I could not verify: none.\n'
-    fi
-    ;;
-  *"# Un-primed Triage"*)
-    if printf '%s' "$prompt" | grep -q 'SEVERITY: HIGH'; then
-      printf -- '- STATUS: ACCEPT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n'
-      printf '  SUMMARY: Define retry budgets.\n'
-      printf '  INSTRUCTION: Specify bounded retries with exponential backoff.\n'
-    else
-      printf -- '- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n'
-      printf '  SECTION: Reliability\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n'
-    fi
-    ;;
-  *"# Apply Specification-Refinement Findings"*)
-    # Production refine runs a coding agent in the project directory and
-    # requires it to edit this cwd-relative target in place; stdout is ignored.
-    target=$(printf '%s\n' "$prompt" | awk '
-      take { print; exit }
-      $0 == "## Target File (edit this file in place)" { take=1 }
-    ')
-    if [ -z "$target" ]; then
-      printf 'mock apply prompt has no target file\n' >&2
-      exit 2
-    fi
-    n=$(bump apply)
-    {
-      printf '# Architecture\n\n## Reliability\n\n'
-      printf -- '- Keep the first release simple.\n'
-      i=1
-      while [ "$i" -le "$n" ]; do
-        printf -- '- Bound retries with exponential backoff (budget %s).\n' "$i"
-        i=$((i + 1))
-      done
-    } > "$target"
-    ;;
-  *"# Specification Consolidation"*)
-    # Echo the document back unchanged: everything after the `## Document:`
-    # marker is the doc content. A no-op consolidation collapses nothing.
-    printf '%s' "$prompt" | sed -n '/^## Document: /,$p' | tail -n +2
-    ;;
-  *)
-    printf 'unexpected scripted-agent prompt\n' >&2
-    exit 2
-    ;;
-esac
-exit 0
-"####;
+/// Resolve the template's `__TARGET_DOC__` for one campaign and write the result
+/// beside that campaign's request log.
+///
+/// The substituted value is the document the apply step edits, as a path
+/// relative to the apply SESSION's working directory — the proxy hands Claude
+/// the scenario's path verbatim, so that is the directory the real agent
+/// resolves it against. It differs per campaign and nothing in the apply prompt
+/// distinguishes them (it names only `Architecture.md`), so it is supplied here
+/// rather than matched on there.
+///
+/// Written into the campaign's own evidence directory, so a failure leaves the
+/// exact scenario that ran next to the exact traffic it produced.
+fn scenario_for(target_doc: &str, evidence: &Path) -> PathBuf {
+    let template = std::fs::read_to_string(scenario_template()).unwrap_or_else(|error| {
+        panic!(
+            "read the scenario template {}: {error:#}",
+            scenario_template().display()
+        )
+    });
+    assert!(
+        template.contains("__TARGET_DOC__"),
+        "the scenario template must carry the `__TARGET_DOC__` placeholder this suite substitutes"
+    );
+    // Forward slashes: the value lands in a YAML scalar, and a Windows path
+    // separator there would be read as an escape.
+    let resolved = template.replace("__TARGET_DOC__", &target_doc.replace('\\', "/"));
+    let path = evidence.join("scenario.yaml");
+    std::fs::write(&path, resolved).expect("write the campaign's resolved scenario");
+    path
+}
 
-/// Write the scripted `claude` shim (see [`SCRIPTED_CLAUDE_SHIM`]) into `bin_dir`.
-/// Only `claude` is installed: both facet reviewers (`claude:alpha`,
-/// `claude:beta`) resolve to the same on-PATH `claude` agent but carry distinct
-/// perspective keys, so the loop counts them as two independent reviewers
-/// without needing a second authenticated agent (e.g. `codex`, which would
-/// require separate OpenAI credentials).
-fn install_mock_agents(bin_dir: &Path) {
-    std::fs::create_dir_all(bin_dir).unwrap();
-    let p = bin_dir.join("claude");
-    std::fs::write(&p, SCRIPTED_CLAUDE_SHIM).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&p).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&p, perms).unwrap();
+/// A monotonic-enough suffix for a per-campaign path or IPC name.
+fn nonce() -> u128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).expect("system clock predates Unix epoch").as_nanos()
+}
+
+/// Where a campaign's mocked provider writes its request log, beside the test's
+/// own diagnostic log so a failure has both halves of the story in one place.
+fn evidence_dir(label: &str) -> PathBuf {
+    let log = TEST_LOG_PATH.get().expect("test log initialized before use");
+    let dir = log.with_extension("").join(label);
+    std::fs::create_dir_all(&dir).expect("create the campaign's evidence directory");
+    dir
+}
+
+/// The mocked LLM provider one refinement campaign runs against, plus the
+/// isolated home the real agent runs inside.
+///
+/// One per CAMPAIGN, not one per test. Every role in a scenario holds its own
+/// playback cursor, so a second campaign sharing a server would resume where the
+/// first left off and be answered with the wrong round's review. A fresh server
+/// per campaign is the same isolation the scripted shim used to get from a
+/// per-campaign counter directory, expressed at the provider seam instead.
+struct Campaign {
+    proxy: LlmProxy,
+    /// This campaign's agent home. The real `claude` binary writes a real
+    /// session transcript, and it writes it HERE rather than into the
+    /// developer's `~/.claude/projects/`.
+    agent_home: TempDir,
+    ah_home: TempDir,
+    socket_dir: TempDir,
+    ipc_id: String,
+}
+
+impl Campaign {
+    /// Start a mocked provider for one campaign.
+    ///
+    /// `session_cwd` is the directory the campaign's apply SESSION runs in, and
+    /// `target_doc` is the document it edits, named relative to that directory —
+    /// the two together are what the scenario's `__TARGET_DOC__` resolves to and
+    /// what the server resolves a workspace-relative path against. They are
+    /// supplied per campaign because the apply prompt names only
+    /// `Architecture.md` and carries nothing that says which project asked, so
+    /// no role matcher inside the scenario could separate them.
+    ///
+    /// Without a workspace root at all, an editing agent whose tool contract
+    /// needs an absolute path would have its edit resolved against the server's
+    /// own working directory — under `cargo nextest`, the source tree.
+    fn start(session_cwd: &Path, target_doc: &str, label: &str) -> Self {
+        let evidence = evidence_dir(label);
+        let scenario = scenario_for(target_doc, &evidence);
+        let proxy =
+            LlmProxy::start(&scenario, AGENT, &evidence, session_cwd).unwrap_or_else(|error| {
+                append_test_log(format_args!("mock provider failed to start: {error:#}"));
+                panic!("start the mocked LLM provider; {}", test_log_hint());
+            });
+        append_test_log(format_args!(
+            "\n=== mocked provider for {label} ===\nroot: {}\nrequest log: {}\nscenario: {}\n\
+             session cwd: {}\ntarget doc: {target_doc}",
+            proxy.root_url(),
+            proxy.request_log_path().display(),
+            scenario.display(),
+            session_cwd.display()
+        ));
+        Self {
+            proxy,
+            agent_home: TempDir::new().unwrap(),
+            ah_home: TempDir::new().unwrap(),
+            socket_dir: TempDir::new().unwrap(),
+            ipc_id: format!("unified-{}-{}", std::process::id(), nonce()),
+        }
+    }
+
+    /// The environment a child `ah` runs with: this campaign's mocked provider,
+    /// a placeholder in place of every credential a supported agent would
+    /// accept, and an agent home that is this campaign's rather than the
+    /// developer's.
+    ///
+    /// `loop_modes_e2e::hermetic_agent_env` is the one definition of that fence.
+    /// Re-deriving it here would be a second place for it to develop a hole, and
+    /// the hole it closes is silent: a run that succeeds, against the real
+    /// provider, on someone's real plan.
+    fn env(&self) -> std::collections::HashMap<String, String> {
+        loop_modes_e2e::hermetic_agent_env(
+            AGENT,
+            self.proxy.root_url(),
+            self.agent_home.path(),
+            self.ah_home.path(),
+            self.socket_dir.path(),
+            &self.ipc_id,
+        )
+    }
+
+    /// Fail unless this campaign's LLM traffic actually reached the mock, and
+    /// reached it as the real agent.
+    ///
+    /// The fence has two halves. The first is the pinning above, which makes a
+    /// misrouted request unable to authenticate anywhere real. The second is
+    /// this: a campaign that produced NO upstream request did not talk to the
+    /// mock, and the only other thing it could have talked to is a real
+    /// provider — so silence is a failure rather than a pass.
+    fn assert_llm_traffic_was_mocked(&self) {
+        let requests = loop_modes_e2e::proxy::read_request_log(self.proxy.request_log_path());
+        assert!(
+            !requests.is_empty(),
+            "no LLM request reached the mock provider. A campaign that reached the agent but \
+             produced no upstream traffic either never called the model or called a different \
+             endpoint; neither may pass.\n--- provider log ---\n{}\n{}",
+            self.proxy.server_log(),
+            test_log_hint(),
+        );
+        // …and it was the real `claude` binary that sent it. The whole point of
+        // this conversion is that the AGENT is no longer scripted, and the wire
+        // shape is the evidence: `claude --print` POSTs the Anthropic Messages
+        // API. A stand-in that answered the prompt itself leaves this empty.
+        let dialects: Vec<&str> = requests.iter().map(|request| request.dialect()).collect();
+        assert!(
+            dialects.contains(&"anthropic"),
+            "the real `claude` CLI must have spoken the Anthropic Messages API upstream; \
+             dialects seen: {dialects:?}; {}",
+            test_log_hint(),
+        );
     }
 }
 
-/// Run the real `ah` binary with the mock-agent `PATH` and mock credentials.
-/// The `bin_dir` mock agents are prepended to `PATH`; `ANTHROPIC_API_KEY` makes
-/// the real Claude auth probe treat the mock agent as authenticated;
-/// `AH_MOCK_STATE` gives the scripted shim a per-drive directory for its
-/// persistent per-facet review / apply counters (so its content varies across
-/// the separate subprocess invocations the loop makes).
-fn run_ah(
-    ah: &Path,
-    bin_dir: &Path,
-    state_dir: &Path,
-    cwd: &Path,
-    args: &[&str],
-) -> (String, String, bool) {
-    let path = std::env::var("PATH").unwrap_or_default();
-    let new_path = format!("{}:{}", bin_dir.display(), path);
+/// Run the real `ah` binary inside `campaign`'s fence and return
+/// `(stdout, stderr, ok)`.
+fn run_ah(ah: &Path, campaign: &Campaign, cwd: &Path, args: &[&str]) -> (String, String, bool) {
     append_test_log(format_args!(
-        "\n=== ah {args:?} ===\ncwd: {}\nstate: {}",
+        "\n=== ah {args:?} ===\ncwd: {}\nprovider: {}",
         cwd.display(),
-        state_dir.display()
+        campaign.proxy.root_url()
     ));
-    let output = std::process::Command::new(ah)
-        .args(args)
-        .current_dir(cwd)
-        .env("PATH", new_path)
-        .env("ANTHROPIC_API_KEY", "sk-mock-test-key")
-        .env("AH_MOCK_STATE", state_dir)
-        // Keep the auth probe off the host keychain so the run is hermetic.
-        .env("AH_DISABLE_KEYCHAIN_FALLBACK", "1")
-        .output()
-        .unwrap_or_else(|error| {
-            append_test_log(format_args!("spawn error: {error:#}"));
-            panic!("failed to run ah; {}", test_log_hint());
-        });
+    let mut command = std::process::Command::new(ah);
+    command.args(args).current_dir(cwd);
+    for (name, value) in campaign.env() {
+        command.env(name, value);
+    }
+    let output = command.output().unwrap_or_else(|error| {
+        append_test_log(format_args!("spawn error: {error:#}"));
+        panic!("failed to run ah; {}", test_log_hint());
+    });
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     append_test_log(format_args!(
@@ -361,16 +394,19 @@ fn run_ah(
 
 /// Drive the REAL `ah research refine` / `ah spec refine` binary all the way to
 /// its convergence/completeness GATE and return the path the binary wrote the
-/// ledger to. Everything but the LLM text runs for real: provider discovery
-/// selects the on-PATH scripted `claude` agent, the loop runs real bundle →
-/// review → triage → apply → consolidate rounds, writes the REAL
+/// ledger to. Everything but the provider's responses runs for real: provider
+/// discovery selects the real on-PATH `claude` agent, the loop runs real bundle
+/// → review → triage → apply → consolidate rounds, writes the REAL
 /// `.milestones.org` ledger, makes REAL git checkpoint commits, and STOPS
 /// exactly when the four-signal gate is satisfied.
 ///
-/// The loop runs `--until-converged true` (no `--rounds` cap): the scripted
-/// `claude:alpha` facet raises a real finding for its first two reviews then
-/// goes clean, `claude:beta` is always clean, so the loop takes 2 dirty rounds
-/// (new-gap 1,1) + 2 clean re-sweeps (0,0) to reach the gate.
+/// The campaign gets its OWN mocked provider — see [`Campaign`] — so its
+/// scenario cursors start at round one no matter what ran before it.
+///
+/// The loop runs `--until-converged true` (no `--rounds` cap): the scenario has
+/// the `claude:alpha` lens raise a real finding for its first two reviews then
+/// go clean, and `claude:beta` clean throughout, so the loop takes 2 dirty
+/// rounds (new-gap 1,1) + 2 clean re-sweeps (0,0) to reach the gate.
 ///
 /// `subcommand` is `"research"` or `"spec"`; `ledger_dir` is the matching
 /// `.feature-discovery` / `.spec-refinement` root. Now that refine and the plan
@@ -378,8 +414,7 @@ fn run_ah(
 /// binary writes IS the path the plan gate later reads — no relocation shim.
 fn drive_real_refine_to_gate(
     ah: &Path,
-    bin_dir: &Path,
-    state_dir: &Path,
+    label: &str,
     repo_root: &Path,
     output_dir_rel: &str,
     project_name: &str,
@@ -399,10 +434,27 @@ fn drive_real_refine_to_gate(
     // Research and spec refinement intentionally share the same convergence
     // vocabulary so callers can drive either loop through the plan gate.
     let until_flag = "--until-converged";
+    // Where the apply session runs, and what its edit is named relative to.
+    //
+    // The two loops differ, and the difference is observable in the request log:
+    // `ah research refine` runs its apply session in the PROJECT directory, so
+    // the document is `Architecture.md`; `ah spec refine` runs its at the
+    // REPOSITORY ROOT, which is why the loop-mode matrix's own spec-refine
+    // scenario names `specs/demo/Architecture.md`. Naming the document as the
+    // session will resolve it is the whole reason this is a per-campaign value.
+    let project_dir = repo_root.join(output_dir_rel).join(project_name);
+    let (session_cwd, target_doc) = if is_research {
+        (project_dir.clone(), "Architecture.md".to_string())
+    } else {
+        (
+            repo_root.to_path_buf(),
+            format!("{output_dir_rel}/{project_name}/Architecture.md"),
+        )
+    };
+    let campaign = Campaign::start(&session_cwd, &target_doc, label);
     let (_out, _err, ok) = run_ah(
         ah,
-        bin_dir,
-        state_dir,
+        &campaign,
         repo_root,
         &[
             subcommand,
@@ -427,16 +479,20 @@ fn drive_real_refine_to_gate(
         .join(output_dir_rel)
         .join(ledger_dir)
         .join(format!("{project_name}.milestones.org"));
+    // Asserted before the exit code, because a campaign that never reached the
+    // mock says WHY the run failed and a bare non-zero exit does not.
+    campaign.assert_llm_traffic_was_mocked();
     assert!(
         ok,
         "the REAL `ah {subcommand} refine` loop must run to its gate and exit 0 \
-         (only the LLM was mocked); {}",
+         (only the LLM provider was mocked); {}\n--- provider log ---\n{}",
         test_log_hint(),
+        campaign.proxy.server_log(),
     );
     assert!(
         ledger.exists(),
         "the REAL `ah {subcommand} refine` binary must have written its ledger at {} \
-         (only the LLM was mocked); {}",
+         (only the LLM provider was mocked); {}",
         ledger.display(),
         test_log_hint(),
     );
@@ -605,19 +661,37 @@ fn assert_ledger_at_gate(ledger: &Path) {
 /// Run `ah plan` (non-dry-run) against the given input dirs and return
 /// `(stdout, stderr)`.
 ///
-/// `ah plan` is run WITHOUT the scripted-agent PATH and WITHOUT
-/// `ANTHROPIC_API_KEY`, so once the gate clears, provider discovery finds no
-/// local agent and stops with a deterministic "No available providers". That
-/// makes the proceed case unambiguous (gate cleared → planning entered → stops
-/// for lack of a provider) rather than depending on whatever agents the host
-/// happens to have. The gate check runs BEFORE provider discovery regardless, so
-/// the refusal cases are unaffected.
+/// `ah plan` is run with NO agent reachable and NO credential in the
+/// environment, so once the gate clears, provider discovery finds no local agent
+/// and stops with a deterministic "No available providers". That makes the
+/// proceed case unambiguous (gate cleared → planning entered → stops for lack of
+/// a provider) rather than depending on whatever agents the host happens to
+/// have. The gate check runs BEFORE provider discovery regardless, so the
+/// refusal cases are unaffected.
+///
+/// This is the one place in the suite that must NOT be handed the mocked
+/// provider: pointing `AH_DEFAULT_LLM_PROVIDER_URL` at it is exactly what makes
+/// discovery treat an agent as usable (`AgentAuthPolicy::ProvidedByProxy`), and
+/// the assertion this call carries is that discovery finds nothing. The fence is
+/// therefore built the other way round — by emptying the environment rather than
+/// by pinning it.
 fn run_plan(ah: &Path, features_dir: &Path, spec_dir: &Path) -> (String, String) {
-    // A minimal PATH with the standard system dirs but not the tmpdir shim, and
-    // an empty HOME so a host developer's real `~/.claude` OAuth credentials
-    // cannot make a provider "available" and mask the proceed-case assertion.
-    let hermetic_path = "/usr/bin:/bin:/usr/local/bin";
+    // An empty home, so a developer's real `~/.claude` OAuth credentials cannot
+    // make a provider "available" and mask the proceed-case assertion — and a
+    // dead endpoint for every agent, so an agent that somehow WERE available
+    // still could not reach a real provider.
+    //
+    // The PATH is left alone, deliberately. The previous form replaced it with
+    // `/usr/bin:/bin:/usr/local/bin`, which is one meaningless entry on Windows
+    // and, once this suite began running there, took Node.js with it: `ah plan`
+    // needs a Node interpreter to reach its own gate, so the command failed
+    // before the gate ran and the refusal this call asserts could never be
+    // printed. Reachability is fenced by credentials and endpoints instead of by
+    // hiding the binaries, which is the same fence the campaigns above use.
     let clean_home = TempDir::new().unwrap();
+    /// An endpoint nothing listens on. A connection is refused immediately, so a
+    /// launched agent fails fast rather than reaching anything real.
+    const DEAD_ENDPOINT: &str = "http://127.0.0.1:1";
     append_test_log(format_args!(
         "\n=== ah plan ===\nfeatures: {}\nspec: {}",
         features_dir.display(),
@@ -633,10 +707,42 @@ fn run_plan(ah: &Path, features_dir: &Path, spec_dir: &Path) -> (String, String)
         // "no providers" — never a browser-login network path.
         .arg("--only-agents")
         .arg("Build a task management app from scratch")
-        .env("PATH", hermetic_path)
         .env("HOME", clean_home.path())
+        // `HOME` alone does not move an agent's home on Windows, and this suite
+        // now runs there.
+        .env("USERPROFILE", clean_home.path())
+        .env("XDG_CONFIG_HOME", clean_home.path().join(".config"))
+        .env("CLAUDE_CONFIG_DIR", clean_home.path().join(".claude"))
+        .env("CODEX_HOME", clean_home.path().join(".codex"))
+        // Every credential an agent would accept, not only the primary one:
+        // Claude Code takes a subscription token from `ANTHROPIC_AUTH_TOKEN` or
+        // `CLAUDE_CODE_OAUTH_TOKEN` INSTEAD of an API key, and Gemini takes
+        // `GOOGLE_API_KEY` as an alias — so removing `ANTHROPIC_API_KEY` alone
+        // leaves a developer with a subscription fully authenticated, an agent
+        // "available", and this assertion silently inverted.
         .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("ANTHROPIC_AUTH_TOKEN")
+        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
         .env_remove("OPENAI_API_KEY")
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("GOOGLE_API_KEY")
+        // …and no injected provider, because configuring one is precisely what
+        // makes discovery treat an agent as usable without local credentials
+        // (`AgentAuthPolicy::ProvidedByProxy`) — the opposite of what this call
+        // asserts.
+        .env_remove("AH_DEFAULT_LLM_PROVIDER_URL")
+        .env_remove("AH_DEFAULT_LLM_PROVIDER_MODEL")
+        // Each agent's own base URL points at a closed port. Discovery is
+        // expected to find nothing, so nothing should be launched — this is the
+        // backstop for the case where it finds something anyway, which must fail
+        // rather than reach a real provider.
+        .env("ANTHROPIC_BASE_URL", DEAD_ENDPOINT)
+        .env("OPENAI_BASE_URL", DEAD_ENDPOINT)
+        .env("OPENAI_API_BASE", DEAD_ENDPOINT)
+        .env("CODEX_API_BASE", DEAD_ENDPOINT)
+        .env("COPILOT_PROVIDER_BASE_URL", DEAD_ENDPOINT)
+        .env("GOOGLE_GEMINI_BASE_URL", DEAD_ENDPOINT)
+        .env("AMP_URL", DEAD_ENDPOINT)
         .env("AH_DISABLE_KEYCHAIN_FALLBACK", "1")
         .output()
         .unwrap_or_else(|error| {
@@ -664,7 +770,7 @@ const CONVERGENCE_UNMET: &str = "has not passed its convergence gate";
 // ---------------------------------------------------------------------------
 
 /// Seed a git repo whose `specs/features` and `specs/product` project dirs each
-/// carry a single `Architecture.md` (the doc the scripted apply rewrites and the
+/// carry a single `Architecture.md` (the doc the apply session rewrites and the
 /// review/triage findings cite). The refine machinery infers the repo root and
 /// expects a real git repo.
 fn seed_real_repo(repo: &Path) -> (PathBuf, PathBuf) {
@@ -688,15 +794,14 @@ fn seed_real_repo(repo: &Path) -> (PathBuf, PathBuf) {
 /// the spec loop only bootstrapped (a single capped round → un-converged), then
 /// prove the REAL `ah plan` gate refuses on the REAL not-yet-passed spec ledger
 /// naming the spec convergence gate (features passed). No fixtures.
-fn assert_real_plan_refuses_while_spec_not_passed(ah: &Path, bin_dir: &Path, state_root: &Path) {
+fn assert_real_plan_refuses_while_spec_not_passed(ah: &Path) {
     let ws = TempDir::new().unwrap();
     let repo = ws.path();
     let (features_dir, spec_dir) = seed_real_repo(repo);
 
     let features_ledger = drive_real_refine_to_gate(
         ah,
-        bin_dir,
-        &state_root.join("refuse-features"),
+        "refuse-features",
         repo,
         "specs",
         "features",
@@ -704,11 +809,17 @@ fn assert_real_plan_refuses_while_spec_not_passed(ah: &Path, bin_dir: &Path, sta
     );
     assert_ledger_at_gate(&features_ledger);
 
-    // Bootstrap the spec ledger with a single capped round → un-converged.
+    // Bootstrap the spec ledger with a single capped round → un-converged. Its
+    // own mocked provider, like every other campaign here: one round of a fresh
+    // scenario is round ONE, not whatever turn the previous campaign left.
+    let bootstrap = Campaign::start(
+        repo,
+        "specs/product/Architecture.md",
+        "refuse-spec-bootstrap",
+    );
     let (_o, _e, _ok) = run_ah(
         ah,
-        bin_dir,
-        &state_root.join("refuse-spec-bootstrap"),
+        &bootstrap,
         repo,
         &[
             "spec",
@@ -759,25 +870,20 @@ fn assert_real_plan_refuses_while_spec_not_passed(ah: &Path, bin_dir: &Path, sta
 }
 
 /// The deliverable: drive BOTH refine loops all the way to their gates through
-/// the real binary (only the LLM scripted), assert each REAL ledger shows the
-/// four-signal gate satisfied with the (1,1,0,0) new-gap shape, and prove
+/// the real binary (only the LLM provider mocked), assert each REAL ledger shows
+/// the four-signal gate satisfied with the (1,1,0,0) new-gap shape, and prove
 /// `ah plan` PROCEEDS off the two real passed ledgers — no seeded fixtures for
 /// the passed states, no relocation shim.
-fn assert_real_binary_drives_loops_to_gate_then_plan_proceeds(
-    ah: &Path,
-    bin_dir: &Path,
-    state_root: &Path,
-) {
+fn assert_real_binary_drives_loops_to_gate_then_plan_proceeds(ah: &Path) {
     let ws = TempDir::new().unwrap();
     let repo = ws.path();
     let (features_dir, spec_dir) = seed_real_repo(repo);
 
     // Drive the REAL research (completeness) loop to its gate. Each loop gets its
-    // own scripted-agent state dir so their per-facet counters are independent.
+    // own mocked provider so their scenario cursors are independent.
     let features_ledger = drive_real_refine_to_gate(
         ah,
-        bin_dir,
-        &state_root.join("proceed-features"),
+        "proceed-features",
         repo,
         "specs",
         "features",
@@ -788,8 +894,7 @@ fn assert_real_binary_drives_loops_to_gate_then_plan_proceeds(
     // Drive the REAL spec (convergence) loop to its gate.
     let spec_ledger = drive_real_refine_to_gate(
         ah,
-        bin_dir,
-        &state_root.join("proceed-spec"),
+        "proceed-spec",
         repo,
         "specs",
         "product",
@@ -852,19 +957,15 @@ fn git(cwd: &Path, args: &[&str]) -> bool {
 #[tokio::test]
 async fn e2e_from_scratch_chains_discover_refine_new_refine_plan() {
     let _test_log = TestLogGuard::new();
-    let ah = require_ah_binary!();
-
-    // Mock ONLY the LLM: a scripted `claude` agent CLI on PATH + a mock API key.
-    let bin = TempDir::new().unwrap();
-    install_mock_agents(bin.path());
-    // A root for each sub-phase's / loop's scripted-agent counter state.
-    let state = TempDir::new().unwrap();
+    // The `ah` binary, the `llm-api-proxy` that serves the mocked provider, and
+    // the real `claude` CLI. Each campaign starts its own provider below.
+    let ah = require_host!();
 
     // --- REAL refusal sub-phase -------------------------------------------
     // Drive the research loop fully to its gate for real, leave the spec loop
     // only bootstrapped, and prove the REAL plan gate refuses on the REAL
     // not-yet-passed spec ledger (naming the spec convergence gate). No fixtures.
-    assert_real_plan_refuses_while_spec_not_passed(&ah, bin.path(), state.path());
+    assert_real_plan_refuses_while_spec_not_passed(&ah);
 
     // --- Fixture sub-phases: exercise BOTH per-gate refusal detail messages -
     // These reuse the `spec-writing-gate` fixtures purely to pin the exact
@@ -927,8 +1028,8 @@ async fn e2e_from_scratch_chains_discover_refine_new_refine_plan() {
 
     // --- REAL proceed sub-phase (the deliverable) -------------------------
     // Drive BOTH refine loops all the way to their four-signal gates through the
-    // real binary (only the LLM scripted), assert each REAL ledger is at the gate
-    // with the (1,1,0,0) new-gap shape, and prove `ah plan` PROCEEDS off the two
-    // real passed ledgers — no seeded fixtures for the passed states.
-    assert_real_binary_drives_loops_to_gate_then_plan_proceeds(&ah, bin.path(), state.path());
+    // real binary (only the LLM provider mocked), assert each REAL ledger is at
+    // the gate with the (1,1,0,0) new-gap shape, and prove `ah plan` PROCEEDS off
+    // the two real passed ledgers — no seeded fixtures for the passed states.
+    assert_real_binary_drives_loops_to_gate_then_plan_proceeds(&ah);
 }
