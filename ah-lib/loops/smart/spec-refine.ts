@@ -37,6 +37,7 @@ import {
   resolveReviewers,
   runRefinementRound,
   selectSubsystems,
+  sessionAgentOf,
   warnIfCorrelatedRoster,
 } from '../refinement.js';
 import {
@@ -123,6 +124,7 @@ async function executeSmartLoop(): Promise<void> {
         .split(path.sep)
         .join('/');
       await runSession(`heartbeat after ${bundleName} round ${roundNumber}`, {
+        ...sessionAgentOf(ctx),
         role: 'supervisor',
         prompt: renderWorkflowTemplate('spec-refinement/manager-heartbeat.md', {
           PROJECT_NAME: ctx.projectName,

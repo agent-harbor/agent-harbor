@@ -22,4 +22,7 @@
 pub mod amp_proto;
 pub mod bare_engine;
 
-pub use amp_proto::{AmpProtoConfig, AmpState, amp_routes, merge_amp_routes};
+pub use amp_proto::{
+    AmpProtoConfig, AmpScenarioRole, AmpScenarioTurn, AmpState, PromptHook, PromptResolver,
+    amp_routes, merge_amp_routes,
+};

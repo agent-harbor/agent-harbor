@@ -1424,7 +1424,6 @@ dependencies = [
  "ethereum_ssz",
  "ethereum_ssz_derive",
  "hex",
- "tempfile",
 ]
 
 [[package]]
@@ -3341,7 +3340,6 @@ dependencies = [
  "ah-agents",
  "ah-analytics",
  "ah-client-api",
- "ah-command-trace-proto",
  "ah-core",
  "ah-daemon",
  "ah-domain-types",
@@ -7299,7 +7297,6 @@ name = "detours-rs"
 version = "0.2.0"
 source = "git+https://github.com/blocksense-network/detours-rs.git?rev=d2551ceb4dc734f3f4fb36e3e6a0a533cdabd014#d2551ceb4dc734f3f4fb36e3e6a0a533cdabd014"
 dependencies = [
- "cc",
  "windows 0.48.0",
 ]
 
@@ -18666,7 +18663,9 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "chrono",
+ "ci-skip-tracker",
  "libc",
+ "loop-modes-e2e",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

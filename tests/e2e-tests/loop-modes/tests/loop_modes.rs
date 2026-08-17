@@ -12,9 +12,11 @@
 //!
 //! The per-agent expansion is not ceremony: the five supported agents have five
 //! different argv contracts AND two different API dialects, and a loop that had
-//! become claude-shaped would pass a claude-only suite. The dialect is asserted
-//! from the mock's request log, so a matrix that had collapsed back onto one
-//! agent fails rather than passing five times.
+//! become claude-shaped would pass a claude-only suite. So EVERY driver ends by
+//! attributing the mock's request log to the CLIs that actually sent it
+//! (`assert_only_the_named_agent_spoke`): a matrix that had collapsed back onto
+//! one agent fails rather than passing five times, and so does a single mode
+//! that runs its asks as the named agent and its sessions as the default one.
 
 use loop_modes_e2e::LoopModeTest;
 
@@ -126,9 +128,8 @@ fn drive_spec_new_quick(agent: &str) {
     );
 
     // The agent that answered was THIS agent, talking its own protocol to the
-    // mocked provider. Asserted on the cheapest mode in the matrix, so every
-    // agent the matrix names is covered by it.
-    t.assert_spoke_its_own_dialect();
+    // mocked provider — and it was the ONLY agent that answered.
+    t.assert_only_the_named_agent_spoke();
 }
 
 fn drive_spec_new_deep(agent: &str) {
@@ -140,6 +141,14 @@ fn drive_spec_new_deep(agent: &str) {
     // launches a supervising agent, and is covered by the `spec_refine_*`
     // modes. So the run is stopped at the hand-off line and generation is
     // asserted; the deadline is the backstop for a run that never gets there.
+    //
+    // The backstop is generous because it only ever bounds a run that is NOT
+    // making progress: a run that reaches the hand-off is stopped the moment the
+    // line appears, so a fast agent pays nothing for it. It was 25s, which is
+    // three document-generating launches of `claude` but not of `gemini` — the
+    // matrix then failed the slowest agent for being slow, with "deep mode must
+    // write API.md" and a trace two prompts short, which reads like a loop that
+    // skipped a document rather than a clock that ran out.
     let stdout = t.run_ah_bounded(
         &[
             "spec",
@@ -152,7 +161,7 @@ fn drive_spec_new_deep(agent: &str) {
             "demo",
             "Build a task manager with offline-first sync",
         ],
-        25,
+        120,
         Some(HANDOFF_TO_REFINEMENT),
     );
 
@@ -180,6 +189,8 @@ fn drive_spec_new_deep(agent: &str) {
         "deep mode must announce the refinement phase; stdout was:
 {stdout}"
     );
+
+    t.assert_only_the_named_agent_spoke();
 }
 
 // ---------------------------------------------------------------------------
@@ -215,6 +226,8 @@ fn drive_plan_single(agent: &str) {
         !plan.contains("```"),
         "a code fence must be stripped before writing"
     );
+
+    t.assert_only_the_named_agent_spoke();
 }
 
 fn drive_plan_review(agent: &str) {
@@ -240,6 +253,8 @@ fn drive_plan_review(agent: &str) {
         "--review must write the feasibility review beside the plan"
     );
     assert!(t.read("plan.milestones.review.md").contains("Feasibility review"));
+
+    t.assert_only_the_named_agent_spoke();
 }
 
 fn drive_plan_malformed(agent: &str) {
@@ -268,6 +283,8 @@ fn drive_plan_malformed(agent: &str) {
         stderr.contains("Missing * Milestones section"),
         "the structural problem must be reported; stderr was:\n{stderr}"
     );
+
+    t.assert_only_the_named_agent_spoke();
 }
 
 fn drive_plan_tracks(agent: &str) {
@@ -298,6 +315,8 @@ fn drive_plan_tracks(agent: &str) {
     assert!(master.contains("** Backend Track"));
     assert!(master.contains("** Frontend Track"));
     assert!(master.contains("2 tracks"));
+
+    t.assert_only_the_named_agent_spoke();
 }
 
 // ---------------------------------------------------------------------------
@@ -345,6 +364,8 @@ fn drive_research_discovery(agent: &str) {
         ar.contains("pending developer confirmation") && ar.contains("Audit Log"),
         "the agent proposal is listed but NOT as binding"
     );
+
+    t.assert_only_the_named_agent_spoke();
 }
 
 fn drive_research_halt(agent: &str) {
@@ -373,6 +394,8 @@ fn drive_research_halt(agent: &str) {
         !stdout.contains("Pass 4/5"),
         "the loop must not run past the halt"
     );
+
+    t.assert_only_the_named_agent_spoke();
 }
 
 // ---------------------------------------------------------------------------
@@ -396,13 +419,29 @@ fn setup_spec_refine(agent: &str) -> LoopModeTest {
     t
 }
 
-fn spec_refine_args<'a>(loop_mode: &'a str, reviewers: &'a str) -> Vec<&'a str> {
+/// The campaign invocation, naming the agent BOTH ways it can be named.
+///
+/// `--reviewers <agent>:alpha,<agent>:beta` is the reviewer roster — one
+/// provider per LENS, which is what the convergence gate counts — and it is the
+/// only thing the fixed loops' ASK dispatches read. `--agent` is the campaign's
+/// own agent: the supervisor in `agentic`, and the apply / voice-repair /
+/// consolidation / heartbeat SESSIONS in the fixed loops.
+///
+/// Both are needed, and passing only the roster is what made four of the five
+/// `spec_refine_agentic` cases vacuous: an agentic campaign makes no reviewer
+/// asks at all — the supervisor is the whole run — so `--reviewers codex:alpha`
+/// named codex nowhere the run could act on, the supervisor took the daemon's
+/// default, and `loop_mode_spec_refine_agentic_codex` ran `claude` while
+/// asserting nothing that could notice.
+fn spec_refine_args<'a>(loop_mode: &'a str, agent: &'a str, reviewers: &'a str) -> Vec<&'a str> {
     vec![
         "spec",
         "refine",
         "--loop",
         loop_mode,
         "--only-agents",
+        "--agent",
+        agent,
         "--project-name",
         "demo",
         "--output-dir",
@@ -421,11 +460,11 @@ fn spec_refine_args<'a>(loop_mode: &'a str, reviewers: &'a str) -> Vec<&'a str> 
 /// left, each round is checkpointed into git, and the verdict is re-read from
 /// the durable ledger the native writer produced.
 fn drive_spec_refine_fixed(agent: &str, loop_mode: &str) {
-    require_agent!(agent, Seam::Ask);
+    require_agent!(agent, Seam::SessionEdit);
     let t = setup_spec_refine(agent);
     let reviewers = format!("{agent}:alpha,{agent}:beta");
 
-    t.run_ah_ok(&spec_refine_args(loop_mode, &reviewers));
+    t.run_ah_ok(&spec_refine_args(loop_mode, agent, &reviewers));
 
     let ledger = t.read("specs/.spec-refinement/demo.milestones.org");
     assert!(
@@ -466,6 +505,8 @@ fn drive_spec_refine_fixed(agent: &str, loop_mode: &str) {
         log.contains("spec(refine): checkpoint round 1 for full-spec"),
         "each applying round must be checkpointed; git log was:\n{log}"
     );
+
+    t.assert_only_the_named_agent_spoke();
 }
 
 // Each wrapper declares its own requirement rather than inheriting the shared
@@ -475,11 +516,11 @@ fn drive_spec_refine_fixed(agent: &str, loop_mode: &str) {
 // two. The gap has to be countable per case, not per code path — that is what
 // makes "16 of 17 modes skipped for this agent" a claim anyone can check.
 fn drive_spec_refine_rigid(agent: &str) {
-    require_agent!(agent, Seam::Ask);
+    require_agent!(agent, Seam::SessionEdit);
     drive_spec_refine_fixed(agent, "rigid");
 }
 fn drive_spec_refine_smart(agent: &str) {
-    require_agent!(agent, Seam::Ask);
+    require_agent!(agent, Seam::SessionEdit);
     drive_spec_refine_fixed(agent, "smart");
 }
 
@@ -510,7 +551,7 @@ fn drive_spec_refine_agentic(agent: &str) {
     let t = setup_spec_refine(agent);
     let reviewers = format!("{agent}:alpha,{agent}:beta");
 
-    t.run_ah_ok(&spec_refine_args("agentic", &reviewers));
+    t.run_ah_ok(&spec_refine_args("agentic", agent, &reviewers));
 
     let trace = t.prompt_trace();
     assert!(
@@ -557,6 +598,8 @@ fn drive_spec_refine_agentic(agent: &str) {
         t.exists("specs/.spec-refinement/demo.milestones.org"),
         "the campaign must create the ledger it hands the supervisor"
     );
+
+    t.assert_only_the_named_agent_spoke();
 }
 
 // ---------------------------------------------------------------------------
@@ -705,6 +748,8 @@ fn drive_implement_fixed(agent: &str, loop_mode: &str) -> String {
         tasks[0].status
     );
 
+    t.assert_only_the_named_agent_spoke();
+
     trace
 }
 
@@ -801,6 +846,8 @@ fn drive_implement_agentic(agent: &str) {
         1,
         "a supervisor that ended its turn cleanly must not be relaunched; prompts seen:\n{trace}"
     );
+
+    t.assert_only_the_named_agent_spoke();
 }
 
 /// `--loop program` has the Manager AUTHOR the loop, then runs what it wrote.
@@ -868,6 +915,8 @@ fn drive_implement_program(agent: &str) {
         plan.contains(":status: completed"),
         "the authored program must drive the milestone through the closure gate; plan was:\n{plan}"
     );
+
+    t.assert_only_the_named_agent_spoke();
 }
 
 /// A campaign that never earns closure FAILS, rather than reporting success over
@@ -913,6 +962,8 @@ fn a_milestone_that_never_closes_fails_the_run_and_stays_open() {
         plan.contains(":status: in_progress") && !plan.contains(":status: completed"),
         "an unclosed milestone must stay open; plan was:\n{plan}"
     );
+
+    t.assert_only_the_named_agent_spoke();
 }
 
 /// A stand-in for what the Manager authors: it only reports the environment it
@@ -1130,6 +1181,8 @@ fn drive_design_rigid(agent: &str) {
         !trace.contains("The developer reviewed the concepts and chose"),
         "finalization must not run for a concept nobody chose; prompts seen:\n{trace}"
     );
+
+    t.assert_only_the_named_agent_spoke();
 }
 
 /// `ah design --loop agentic` hands the campaign to a Manager agent.
@@ -1188,6 +1241,8 @@ fn drive_design_agentic(agent: &str) {
         stdout.contains("Design campaign session spawned"),
         "the Manager must be spawned as a session; stdout was:\n{stdout}"
     );
+
+    t.assert_only_the_named_agent_spoke();
 }
 
 // The generated loop-mode × agent matrix.

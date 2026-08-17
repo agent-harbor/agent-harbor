@@ -89,10 +89,15 @@ async fn main() {
         })
         .unwrap_or_default();
 
+    // The standalone POC drives amp from a FLAT tool list and has no scenario
+    // roles and no workspace to resolve a relative path against — those belong
+    // to the `llm-api-proxy` host, which mounts this same core. Defaulted rather
+    // than spelled out so a field added for that host does not break this binary.
     let mut state = AmpState::new(AmpProtoConfig {
         marker: args.marker.clone(),
         framelog: args.framelog.clone(),
         scenario_tools,
+        ..Default::default()
     });
     // Recon hook: log each served scenario tool to stderr so the standalone
     // binary can validate the served→executed→result round-trip.

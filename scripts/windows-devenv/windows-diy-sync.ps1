@@ -455,6 +455,8 @@ $qwenVersion = $versions["DIY_QWEN_VERSION"]
 $qwenVersions = Get-VersionList -Versions $versions -Key "DIY_QWEN_VERSIONS" -SingularValue $qwenVersion
 $copilotVersion = $versions["DIY_COPILOT_VERSION"]
 $copilotVersions = Get-VersionList -Versions $versions -Key "DIY_COPILOT_VERSIONS" -SingularValue $copilotVersion
+$ampVersion = $versions["DIY_AMP_VERSION"]
+$ampVersions = Get-VersionList -Versions $versions -Key "DIY_AMP_VERSIONS" -SingularValue $ampVersion
 # Built-in compilation benchmarks: MinGW gcc (Nim csources), Ninja
 # (LLVM subset / Chromium autoninja), depot_tools (Chromium). These are
 # only required by `just bench-nim`, `bench-llvm-subset`, `bench-chromium`;
@@ -1958,7 +1960,7 @@ if ($gooseVersions.Count -gt 0) {
   }
 }
 
-# -- npm-distributed agents (gemini, qwen, copilot) -----------------------
+# -- npm-distributed agents (gemini, qwen, copilot, amp) ------------------
 # M2x: install every rolling-window version into its own worktree-local
 # npm prefix at $InstallRoot/<tool>/<version>/. Follows the same pattern as
 # claude-code-acp above: a pinned package.json, `npm install --ignore-scripts`,
@@ -1973,6 +1975,17 @@ function Install-NpmAgentVersions {
     [string]$SingularPin,   # DIY_<TOOL>_VERSION
     [string[]]$Versions,    # DIY_<TOOL>_VERSIONS (plural, includes singular)
     [string[]]$ShimNames,   # e.g. @("gemini") or @("copilot")
+    # Optional: for a loader package whose published `bin` is a NATIVE
+    # executable placed by a postinstall script rather than a JS entry point.
+    # We install with --ignore-scripts (deterministically, like every other
+    # entry here), so that postinstall never runs and the published `bin` is
+    # left as the package's error stub. Naming the per-platform package and the
+    # binary inside it lets the shim point at the real executable instead.
+    # Currently only `amp` (@ampcode/cli -> @ampcode/cli-win32-x64/amp.exe);
+    # `copilot`'s loader is a JS file that resolves its own native dependency at
+    # RUN time, so it needs none of this.
+    [string]$NativeBinPackage,
+    [string]$NativeBinName,
     [string]$NpmCmdPath,    # $npmCmd from outer scope
     [string]$InstallRootPath,
     [string]$CustomToolsBin,
@@ -2003,6 +2016,22 @@ function Install-NpmAgentVersions {
     }
     if (-not (Test-Path $installedPkgJson)) {
       throw "$ToolSlug package $PackageName@$ver did not land at $installedPkgDir."
+    }
+    # A loader whose `bin` is a native executable: shim the per-platform
+    # binary directly and skip the node-wrapper path entirely.
+    if (-not [string]::IsNullOrWhiteSpace($NativeBinPackage)) {
+      $nativePkgDir = Join-Path $nodeModules $NativeBinPackage.Replace('/', [IO.Path]::DirectorySeparatorChar)
+      $nativeExe = Join-Path $nativePkgDir $NativeBinName
+      if (-not (Test-Path $nativeExe)) {
+        throw "$ToolSlug ${ver}: native binary $NativeBinName not found at $nativeExe. The per-platform package '$NativeBinPackage' is an optional dependency of $PackageName; check that this host's platform is one it publishes."
+      }
+      Write-Host "$ToolSlug $ver installed at $verDir (native bin: $NativeBinPackage/$NativeBinName)"
+      if ($ver -eq $SingularPin) {
+        foreach ($sh in $ShimNames) {
+          Install-ExeShim -ShimName $sh -TargetExe $nativeExe
+        }
+      }
+      continue
     }
     # Resolve the `bin` entry from the installed package.json. The field can
     # be a scalar (single bin same name as package) or an object mapping
@@ -2075,6 +2104,20 @@ Install-NpmAgentVersions -ToolSlug "copilot" -PackageName "@github/copilot" `
   -NpmCmdPath $npmCmd -InstallRootPath $InstallRoot `
   -CustomToolsBin $customToolsBinDir -NodeExePath $nodeExe
 
+# amp is npm-distributed like the three above, but its loader package's `bin`
+# is a native `amp.exe` that a postinstall script hard-links in from the
+# per-platform optional dependency. Every install here runs --ignore-scripts,
+# so that postinstall does not run and the published `bin/amp.exe` stays the
+# 141-byte error stub the package ships ("Amp native binary not installed").
+# Naming the platform package makes the shim point at the real 106 MB
+# executable, which is self-contained and needs nothing else from the tree.
+Install-NpmAgentVersions -ToolSlug "amp" -PackageName "@ampcode/cli" `
+  -SingularPin $ampVersion -Versions $ampVersions `
+  -ShimNames @("amp") `
+  -NativeBinPackage "@ampcode/cli-win32-x64" -NativeBinName "amp.exe" `
+  -NpmCmdPath $npmCmd -InstallRootPath $InstallRoot `
+  -CustomToolsBin $customToolsBinDir -NodeExePath $nodeExe
+
 Write-Host "DIY toolchain synced under: $InstallRoot"
 Write-Host "Rust: $rustVersion"
 Write-Host "Node: $nodeVersion"
@@ -2101,7 +2144,7 @@ if (-not [string]::IsNullOrWhiteSpace($winfspVersion)) {
 if (-not [string]::IsNullOrWhiteSpace($postgresqlVersion)) {
   Write-Host "PostgreSQL: $postgresqlVersion"
 }
-Write-Host "AI agents: opencode=$opencodeVersion codex=$codexVersion codex-acp=$codexAcpVersion claude-code=$claudeCodeVersion claude-code-acp=$claudeCodeAcpVersion goose=$gooseVersion gemini=$geminiVersion qwen=$qwenVersion copilot=$copilotVersion"
+Write-Host "AI agents: opencode=$opencodeVersion codex=$codexVersion codex-acp=$codexAcpVersion claude-code=$claudeCodeVersion claude-code-acp=$claudeCodeAcpVersion goose=$gooseVersion gemini=$geminiVersion qwen=$qwenVersion copilot=$copilotVersion amp=$ampVersion"
 Write-Host "codex versions (M2 rolling window): $($codexVersions -join ', ')"
 Write-Host "claude-code versions (M2 rolling window): $($claudeCodeVersions -join ', ')"
 Write-Host "goose versions (M2x rolling window): $($gooseVersions -join ', ')"
@@ -2109,6 +2152,7 @@ Write-Host "opencode versions (M2x rolling window): $($opencodeVersions -join ',
 Write-Host "gemini versions (M2x rolling window): $($geminiVersions -join ', ')"
 Write-Host "qwen versions (M2x rolling window): $($qwenVersions -join ', ')"
 Write-Host "copilot versions (M2x rolling window): $($copilotVersions -join ', ')"
+Write-Host "amp versions (M2x rolling window): $($ampVersions -join ', ')"
 if (-not [string]::IsNullOrWhiteSpace($mingwGccVersion)) {
   Write-Host "MinGW gcc (bench-nim): $mingwGccVersion"
 }

@@ -851,7 +851,29 @@
   # (scripts/discover-agent-versions.py `amp_diff`) grows this slice toward the
   # full cadence set one day at a time as archives are captured.
   amp-default = "0.0.1784391370-g49c6a1";
+  # The first entry is the SUPPORTED PROTOCOL PIN, and it is here deliberately
+  # rather than as a product of the cadence window.
+  #
+  # amp does its inference SERVER-SIDE, so nothing mocks a provider request for
+  # it: `crates/amp-poc-backend/src/amp_proto.rs` stands in for Amp's own
+  # thread-actor service, and that protocol is reconstructed first-hand from a
+  # specific build (`crates/amp-poc-backend/SPEC.md`). It is not a stable
+  # interface — 0.0.1786910444-gbc03aa aborts a run with "Thread not found or
+  # you don't have access." where this build creates the thread and completes
+  # the turn — so the Windows DIY dev env installs exactly this build
+  # (`DIY_AMP_VERSION`) and the loop-mode matrix drives it.
+  #
+  # It is IN the window because the two sources of truth must agree: the
+  # `check-agent-archive-coverage` gate requires every DIY-installed version to
+  # be a window member, and the window's earliest member to carry its own
+  # archive — which this one does
+  # (`agent-requests/amp/0.0.1782120930-g64087b/tools.json`, the baseline
+  # anchor every later change point resolves back to). If the cadence prune ever
+  # drops it, the gate fails LOUDLY, and that failure is the correct signal:
+  # the pin has aged out and `amp_proto.rs` needs re-deriving against a build
+  # still in the window.
   amp = [
+    "0.0.1782120930-g64087b"
     "0.0.1783715322-g80d9f1"
     "0.0.1783800949-gaf0be3"
     "0.0.1783887245-ga0784f"
@@ -2150,6 +2172,24 @@
   # (npm-platform): each platform names the @ampcode/cli-<os>-<arch> native
   # package and its SRI integrity (consumed by nix fetchurl as `hash`).
   amp-sources = {
+    "0.0.1782120930-g64087b" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-tYYt4KBsP5Sis8WSX4GAWfTieFgaSeOo3tkbxn8//ZPh5lfzYK7NF/V/eTKagCt4AvnOMgzkQTKSjSv1+8ZG1w==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-aiJis/O0ycFLALjzcFrhCNnD1POTCqpbWzbWG34+Q98pgV4KwG04sa1Dx5TM0+4p4j1z0MFrjHKhkM8JbhDwwQ==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-+AhCDNNWdPH8VPPK9AfnkCYZCvUb/XHP48dRd4Eu+//B6KAhdN0XWHUsnaEx/TWlUxk0dWJIssP6O36cnjd1Dw==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-1O0ufOYcQFtf8410y3JUywdWZUdOvuAjDqS8SjUEmCxPO9aHpEQPXog/Ke384eBb+Uo+YQB0wNivJkMXcCZ1iQ==";
+      };
+    };
     "0.0.1783715322-g80d9f1" = {
       "darwin-arm64" = {
         package = "@ampcode/cli-darwin-arm64";

@@ -959,8 +959,27 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         if let Some(ref url) = ask_llm_provider_url {
             state.config.execution.default_llm_provider_url = Some(url.clone());
         }
+        // …and the MODEL that endpoint serves, on the same two paths.
+        //
+        // `AH_DEFAULT_LLM_PROVIDER_MODEL` is the env form of
+        // `execution.default_model`, symmetric with the URL above and for the
+        // same reason: a daemon auto-started by a client is configured through
+        // the environment and has no config file to read. It reaches both the
+        // ask fan-out and, through `execution.default_model`, the `llmProvider`
+        // that `POST /tasks` injects into a spawned SESSION — because an agent
+        // that needs a model to start needs it whichever way it was launched.
+        let ask_llm_provider_model = std::env::var("AH_DEFAULT_LLM_PROVIDER_MODEL")
+            .ok()
+            .filter(|model| !model.trim().is_empty())
+            .or_else(|| state.config.execution.default_model.clone());
+        if let Some(ref model) = ask_llm_provider_model {
+            state.config.execution.default_model = Some(model.clone());
+        }
         state.ask_service = std::sync::Arc::new(
-            crate::ask_engine::CliAskService::from_ambient_config(ask_llm_provider_url),
+            crate::ask_engine::CliAskService::from_ambient_config_with_model(
+                ask_llm_provider_url,
+                ask_llm_provider_model,
+            ),
         );
 
         // LR3: install the production Tart-backed VM session launcher

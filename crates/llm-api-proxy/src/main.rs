@@ -2367,12 +2367,19 @@ async fn run_proxy_server(
     let proxy_for_messages = proxy.clone();
     let proxy_for_gemini = proxy.clone();
     let proxy_for_models = proxy.clone();
+    let proxy_for_models_root = proxy.clone();
+    let proxy_for_model_retrieve = proxy.clone();
+    let proxy_for_model_retrieve_root = proxy.clone();
+    let proxy_for_chat_root = proxy.clone();
     let proxy_for_prepare_session = proxy.clone();
     let proxy_for_end_session = proxy.clone();
     let event_tx_chat = notification_event_tx.clone();
+    let event_tx_chat_root = notification_event_tx.clone();
     let event_tx_messages = notification_event_tx.clone();
     let event_tx_gemini = notification_event_tx.clone();
     let capture_all_chat = capture_all;
+    let capture_all_chat_root = capture_all;
+    let tracker_chat_root = sub_agent_tracker.clone();
     let capture_all_responses = capture_all;
     let capture_all_messages = capture_all;
     let tracker_chat = sub_agent_tracker.clone();
@@ -2449,6 +2456,51 @@ async fn run_proxy_server(
                 "/v1/models",
                 get(move |headers: HeaderMap| {
                     handle_list_models(proxy_for_models.clone(), headers)
+                }),
+            )
+            // The OpenAI "retrieve model" route. A client that validates its
+            // configured model before starting asks for it BY ID, and the
+            // listing route is not a substitute — see `handle_retrieve_model`.
+            .route(
+                "/v1/models/{model_id}",
+                get(move |path: Path<String>, headers: HeaderMap| {
+                    handle_retrieve_model(proxy_for_model_retrieve.clone(), path, headers)
+                }),
+            )
+            // …and the same three at the ROOT, for a client configured with a
+            // host-only base URL.
+            //
+            // The `/responses` alias above exists for exactly this reason, and
+            // OpenAI-compatible clients differ on whether the `/v1` belongs to
+            // the base URL or to the path they append: GitHub Copilot's BYOK
+            // provider appends `/chat/completions` and `/models/{id}` to
+            // whatever it is given, verbatim. Without these aliases a host-only
+            // base URL 404s on every call — and Copilot reports that 404 as
+            // "Model '<id>' not found on provider", which is a diagnosis of the
+            // wrong thing entirely.
+            .route(
+                "/chat/completions",
+                post(move |headers: HeaderMap, body| {
+                    handle_chat_completion(
+                        proxy_for_chat_root.clone(),
+                        headers,
+                        body,
+                        event_tx_chat_root.clone(),
+                        capture_all_chat_root,
+                        tracker_chat_root.clone(),
+                    )
+                }),
+            )
+            .route(
+                "/models",
+                get(move |headers: HeaderMap| {
+                    handle_list_models(proxy_for_models_root.clone(), headers)
+                }),
+            )
+            .route(
+                "/models/{model_id}",
+                get(move |path: Path<String>, headers: HeaderMap| {
+                    handle_retrieve_model(proxy_for_model_retrieve_root.clone(), path, headers)
                 }),
             )
             .route(
@@ -2629,8 +2681,13 @@ async fn run_test_server(
     let proxy_for_messages = proxy.clone();
     let proxy_for_gemini = proxy.clone();
     let proxy_for_models = proxy.clone();
+    let proxy_for_models_root = proxy.clone();
+    let proxy_for_model_retrieve = proxy.clone();
+    let proxy_for_model_retrieve_root = proxy.clone();
+    let proxy_for_chat_root = proxy.clone();
     let event_tx_chat = notification_event_tx.clone();
     let event_tx_chat_compat = notification_event_tx.clone();
+    let event_tx_chat_root = notification_event_tx.clone();
     let event_tx_messages = notification_event_tx.clone();
     let event_tx_gemini = notification_event_tx.clone();
     let cursor_state = CursorMockState::new(proxy.clone(), notification_event_tx.clone());
@@ -2713,6 +2770,40 @@ async fn run_test_server(
                 "/v1/models",
                 get(move |headers: HeaderMap| {
                     handle_list_models(proxy_for_models.clone(), headers)
+                }),
+            )
+            // The OpenAI "retrieve model" route, plus the root-relative aliases
+            // a client with a host-only base URL composes. See the identical
+            // block in the live-proxy router above for why both exist.
+            .route(
+                "/v1/models/{model_id}",
+                get(move |path: Path<String>, headers: HeaderMap| {
+                    handle_retrieve_model(proxy_for_model_retrieve.clone(), path, headers)
+                }),
+            )
+            .route(
+                "/chat/completions",
+                post(move |headers: HeaderMap, body| {
+                    handle_chat_completion(
+                        proxy_for_chat_root.clone(),
+                        headers,
+                        body,
+                        event_tx_chat_root.clone(),
+                        false,
+                        None,
+                    )
+                }),
+            )
+            .route(
+                "/models",
+                get(move |headers: HeaderMap| {
+                    handle_list_models(proxy_for_models_root.clone(), headers)
+                }),
+            )
+            .route(
+                "/models/{model_id}",
+                get(move |path: Path<String>, headers: HeaderMap| {
+                    handle_retrieve_model(proxy_for_model_retrieve_root.clone(), path, headers)
                 }),
             )
             .route("/health", axum::routing::get(|| async { "OK" }))
@@ -2945,12 +3036,41 @@ fn maybe_add_amp_backend(
         Vec::new()
     };
 
+    // Roles, when the scenario declares them. A role knows which prompt it
+    // answers and what the assistant SAYS, which the flat tool list above does
+    // not — an amp run against a role-less scenario answered every prompt with
+    // the fixed string "Done.", which is a mocked AGENT rather than a mocked
+    // provider.
+    let scenario_roles = if agent_type == Some("amp") {
+        scenario_file
+            .map(|path| build_amp_scenario_roles(path, scenario_defines))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     let config = amp_poc_backend::amp_proto::AmpProtoConfig {
         marker: std::env::var_os("AMP_POC_MARKER").map(PathBuf::from),
         framelog: std::env::var_os("AMP_POC_FRAMELOG").map(PathBuf::from),
         scenario_tools: scenario_tools.clone(),
+        scenario_roles: scenario_roles.clone(),
+        // The root a workspace-relative tool path resolves against, applied
+        // after the prompt's captures are substituted — see
+        // `AmpProtoConfig::workspace_root`.
+        workspace_root: scenario_defines
+            .iter()
+            .find_map(|define| define.strip_prefix("workspace_root=").map(PathBuf::from)),
     };
     let mut state = amp_poc_backend::amp_proto::AmpState::new(config);
+
+    // The scenario language has one definition, in this crate; amp reaches it
+    // through this callback rather than depending on it.
+    let resolver: amp_poc_backend::amp_proto::PromptResolver =
+        Arc::new(|text: &str, prompt: &str| {
+            llm_api_proxy::scenario::resolve_prompt_between_in(text, &[prompt.to_string()])
+                .map_err(|e| e.to_string())
+        });
+    state = state.with_prompt_resolver(resolver);
 
     // Route amp's registered tool schema through the ONE request-capture
     // mechanism: instead of amp writing its own `{"type":"request",...}` line,
@@ -2977,6 +3097,37 @@ fn maybe_add_amp_backend(
                 }
             });
         state = state.with_tools_register_hook(hook);
+
+        // …and each PROMPT amp sends, in the same log, in the shape the
+        // conversation-opening reader expects. This is what makes an amp case's
+        // prompt trace non-empty: amp never sends an LLM request, so its thread
+        // message is the only record of what the loop actually said to it.
+        let prompt_recorder = llm_api_proxy::request_recorder::RequestRecorder::new(Some(
+            log_path.to_string_lossy().to_string(),
+        ));
+        let prompt_hook: amp_poc_backend::amp_proto::PromptHook = Arc::new(move |prompt: &str| {
+            let mut captured = llm_api_proxy::request_recorder::CapturedRequest::new(
+                "amp",
+                "",
+                llm_api_proxy::request_recorder::WireProtocol::Amp,
+                Vec::new(),
+                serde_json::json!({
+                    "messages": [{
+                        "role": "user",
+                        "content": [{ "type": "text", "text": prompt }]
+                    }]
+                }),
+                "",
+            );
+            captured.extra.insert(
+                "path".to_string(),
+                serde_json::Value::String("/api/thread-actors/append-user-msg".to_string()),
+            );
+            if let Err(error) = prompt_recorder.record(&captured) {
+                tracing::warn!(error = %error, "failed to record amp prompt");
+            }
+        });
+        state = state.with_prompt_hook(prompt_hook);
     }
 
     // Attach the proxy → AHR broadcast hook mirroring cursor's
@@ -3012,9 +3163,232 @@ fn maybe_add_amp_backend(
     tracing::info!(
         thread_id = state.thread_id(),
         scenario_tools = scenario_tools.len(),
+        scenario_roles = scenario_roles.len(),
         "amp protocol backend mounted (/api/*, /actors/*)"
     );
     amp_poc_backend::amp_proto::merge_amp_routes(app, state)
+}
+
+/// Parse a scenario's ROLES into the turns amp plays.
+///
+/// One turn per `llmResponse` the role owns: the tools the timeline scripted
+/// before it (`agentEdits`, `agentToolUse`) mapped into amp's native executor
+/// vocabulary, then the assistant text that response carries. That is the same
+/// grouping the LLM-dialect path uses — a model turn is "these tool calls, then
+/// this answer" — expressed in the only vocabulary amp has, because amp runs its
+/// inference server-side and never sends a request a provider mock could answer.
+///
+/// `${prompt_between:…}` placeholders are left INTACT here and resolved at lease
+/// time against the live prompt (see `PromptResolver`): the paths they name are
+/// chosen by the caller at run time and are not knowable from the file.
+fn build_amp_scenario_roles(
+    scenario_file: &std::path::Path,
+    scenario_defines: &[String],
+) -> Vec<amp_poc_backend::amp_proto::AmpScenarioRole> {
+    use ah_scenario_format::{ContentBlock, ResponseElement, TimelineEvent, ToolUseData};
+    use amp_poc_backend::amp_proto::{AmpScenarioRole, AmpScenarioTurn};
+    use llm_api_proxy::scenario::tool_profiles::ToolProfiles;
+
+    let workspace_root = scenario_defines
+        .iter()
+        .find_map(|d| d.strip_prefix("workspace_root=").map(PathBuf::from))
+        .or_else(|| std::env::current_dir().ok());
+
+    let scenario = match ah_scenario_format::Scenario::from_file(scenario_file) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(
+                "amp backend: failed to parse scenario {}: {e}",
+                scenario_file.display()
+            );
+            return Vec::new();
+        }
+    };
+
+    let Some(role_configs) = scenario.server.as_ref().and_then(|s| s.roles.as_ref()) else {
+        return Vec::new();
+    };
+
+    let profiles = match &workspace_root {
+        Some(root) => ToolProfiles::with_workspace_root(root.clone()),
+        None => ToolProfiles::new(),
+    };
+    let map_tool = |tool: &ToolUseData| {
+        map_amp_tool(
+            &profiles,
+            &tool.tool_name,
+            &tool.args,
+            tool.tool_call_id.as_deref(),
+            workspace_root.as_deref(),
+        )
+    };
+
+    let mut roles: Vec<AmpScenarioRole> = Vec::new();
+    for (name, config) in role_configs {
+        let mut role = AmpScenarioRole {
+            name: name.clone(),
+            prompt_contains: config
+                .prompt_contains
+                .as_ref()
+                .map(|m| m.literals().to_vec())
+                .unwrap_or_default(),
+            prompt_excludes: config
+                .prompt_excludes
+                .as_ref()
+                .map(|m| m.literals().to_vec())
+                .unwrap_or_default(),
+            turns: Vec::new(),
+        };
+
+        let mut pending: Vec<amp_poc_backend::amp_proto::AmpScenarioTool> = Vec::new();
+        for tagged in &scenario.timeline {
+            if tagged.role.as_deref() != Some(name.as_str()) {
+                continue;
+            }
+            match &tagged.event {
+                TimelineEvent::AgentToolUse { agent_tool_use, .. } => {
+                    pending.extend(map_tool(agent_tool_use));
+                }
+                TimelineEvent::AgentEdits { agent_edits, .. } => {
+                    pending.extend(amp_edit_tools(
+                        &profiles,
+                        agent_edits,
+                        workspace_root.as_deref(),
+                    ));
+                }
+                TimelineEvent::LlmResponse { llm_response, .. } => {
+                    let mut text = String::new();
+                    for element in llm_response {
+                        match element {
+                            ResponseElement::Assistant { assistant } => {
+                                for step in assistant {
+                                    if let ContentBlock::Text(chunk) = &step.content {
+                                        if !text.is_empty() {
+                                            text.push('\n');
+                                        }
+                                        text.push_str(chunk);
+                                    }
+                                }
+                            }
+                            ResponseElement::AgentToolUse { agent_tool_use } => {
+                                pending.extend(map_tool(agent_tool_use));
+                            }
+                            ResponseElement::AgentEdits { agent_edits } => {
+                                pending.extend(amp_edit_tools(
+                                    &profiles,
+                                    agent_edits,
+                                    workspace_root.as_deref(),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                    role.turns.push(AmpScenarioTurn {
+                        tools: std::mem::take(&mut pending),
+                        text,
+                    });
+                }
+                _ => {}
+            }
+        }
+        // Tools with no closing response still form a turn — the loop reads the
+        // FILE, and dropping them would leave it reading a missing one.
+        if !pending.is_empty() {
+            role.turns.push(AmpScenarioTurn {
+                tools: pending,
+                text: String::new(),
+            });
+        }
+        if !role.turns.is_empty() {
+            roles.push(role);
+        }
+    }
+
+    tracing::info!(
+        "amp backend: built {} role(s) from {}",
+        roles.len(),
+        scenario_file.display()
+    );
+    roles
+}
+
+/// Map one canonical scenario tool onto amp's native executor tool.
+fn map_amp_tool(
+    profiles: &llm_api_proxy::scenario::tool_profiles::ToolProfiles,
+    tool_name: &str,
+    args: &std::collections::HashMap<String, serde_yaml::Value>,
+    tool_call_id: Option<&str>,
+    workspace_root: Option<&std::path::Path>,
+) -> Option<amp_poc_backend::amp_proto::AmpScenarioTool> {
+    use llm_api_proxy::scenario::tool_profiles::AgentSoftware;
+
+    let call = profiles.map_tool_call_with_id(AgentSoftware::Amp, tool_name, args, tool_call_id)?;
+    let mut args_map = serde_json::Map::new();
+    for (k, v) in &call.args {
+        let mut jv = serde_json::to_value(v).unwrap_or(serde_json::Value::Null);
+        if k == "path" {
+            // amp's create_file/edit_file/Read reject relative paths.
+            //
+            // A path that still carries a `${…}` capture is left alone: its
+            // VALUE is not known until the prompt arrives, and it is routinely
+            // an absolute path the loop named. Joining the placeholder text
+            // under the workspace produced `<workspace>/C:/Users/…/review-1.json`
+            // once the capture was substituted into it, which amp then failed to
+            // `mkdir`. Those are made absolute after resolution instead, by
+            // `amp_proto`'s `absolutize_tool_path`.
+            if let Some(s) = jv.as_str() {
+                let p = std::path::Path::new(s);
+                if p.is_relative() && !s.contains("${") {
+                    if let Some(root) = workspace_root {
+                        jv = serde_json::Value::String(root.join(p).to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+        args_map.insert(k.clone(), jv);
+    }
+    Some(amp_poc_backend::amp_proto::AmpScenarioTool {
+        tool_name: call.name,
+        tool_call_id: tool_call_id.map(str::to_string).unwrap_or_else(|| call.id.clone()),
+        args: serde_json::Value::Object(args_map),
+    })
+}
+
+/// The amp tool calls that carry out an `agentEdits` step.
+///
+/// The loop-mode scenarios express every file the agent writes as `agentEdits`
+/// rather than as an explicit `agentToolUse`, because that is the form every
+/// other agent's dialect is generated from. Amp has no dialect, so the same
+/// declaration is turned into `create_file` leases its real executor runs.
+fn amp_edit_tools(
+    profiles: &llm_api_proxy::scenario::tool_profiles::ToolProfiles,
+    edits: &ah_scenario_format::AgentEditsData,
+    workspace_root: Option<&std::path::Path>,
+) -> Vec<amp_poc_backend::amp_proto::AmpScenarioTool> {
+    use ah_scenario_format::AgentEditsData;
+
+    let files: Vec<(String, String)> = match edits {
+        AgentEditsData::Extended(ext) => ext
+            .files
+            .iter()
+            .map(|spec| (spec.path.clone(), spec.content.clone().unwrap_or_default()))
+            .collect(),
+        // The simple form declares only a path and a line count — no content —
+        // so there is nothing for amp to write. Skipped rather than leased as an
+        // empty file: an empty file at the path the loop reads is worse than no
+        // file, because it passes an existence check and fails a content one.
+        AgentEditsData::Simple(_) => Vec::new(),
+    };
+
+    files
+        .into_iter()
+        .filter_map(|(path, content)| {
+            let mut args = std::collections::HashMap::new();
+            args.insert("path".to_string(), serde_yaml::Value::String(path));
+            args.insert("content".to_string(), serde_yaml::Value::String(content));
+            map_amp_tool(profiles, "writeFile", &args, None, workspace_root)
+        })
+        .collect()
 }
 
 /// Parse a scenario file's ordered `agentToolUse` steps and map each to amp's
@@ -5112,6 +5486,76 @@ async fn handle_end_session(
                     "type": "internal_error"
                 }
             }))
+        }
+    }
+}
+
+/// Handle `GET /v1/models/{model_id}` — the OpenAI "retrieve model" route.
+///
+/// A client that validates its configured model before it will start needs this
+/// route, and the listing route is not a substitute: GitHub Copilot's BYOK mode
+/// asks for the model BY ID and treats any non-2xx as "this provider does not
+/// serve that model", so a mock that routed only `/v1/models` refused every id —
+/// including the ones its own listing advertised.
+///
+/// The answer is derived from the listing rather than from a fixed table, so the
+/// two can never disagree: an id the listing carries is returned as that model's
+/// descriptor, and an id it does not carry is a 404 with the OpenAI error shape,
+/// which is what a real provider returns for an unknown model. A mock that
+/// answered 200 to everything would let a test pass while the agent asked for a
+/// model the scenario never mentions.
+async fn handle_retrieve_model(
+    proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
+    Path(model_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    use axum::response::IntoResponse;
+    tracing::info!(model = %model_id, "Received GET /v1/models/{{model}} request");
+    let proxy_guard = proxy.read().await;
+    let request_headers = extract_headers_for_proxy(&headers);
+
+    let listing = match proxy_guard.list_models(&request_headers).await {
+        Ok(response) => response,
+        Err(e) => {
+            tracing::error!("Models endpoint error: {}", e);
+            return axum::response::Json(serde_json::json!({
+                "error": {
+                    "message": format!("Models endpoint error: {}", e),
+                    "type": "internal_error"
+                }
+            }))
+            .into_response();
+        }
+    };
+
+    let matched = listing
+        .payload
+        .get("data")
+        .and_then(|data| data.as_array())
+        .into_iter()
+        .flatten()
+        .find(|model| model.get("id").and_then(|id| id.as_str()) == Some(model_id.as_str()))
+        .cloned();
+
+    match matched {
+        Some(model) => axum::response::Json(model).into_response(),
+        None => {
+            tracing::warn!(
+                model = %model_id,
+                "Model is not in this scenario's listing; answering 404 as a provider would"
+            );
+            (
+                axum::http::StatusCode::NOT_FOUND,
+                axum::response::Json(serde_json::json!({
+                    "error": {
+                        "message": format!("The model '{model_id}' does not exist"),
+                        "type": "invalid_request_error",
+                        "param": "model",
+                        "code": "model_not_found"
+                    }
+                })),
+            )
+                .into_response()
         }
     }
 }

@@ -850,6 +850,17 @@ fn grok_max_turns_setting(session: &Session) -> Option<u64> {
 /// | Claude Code | `ANTHROPIC_BASE_URL` (without `/v1` suffix), `ANTHROPIC_API_KEY` |
 /// | Goose       | `OPENAI_HOST` (host only, no path), `OPENAI_API_KEY`           |
 /// | Grok        | `GROK_CLI_CHAT_PROXY_BASE_URL`, `GROK_API_BASE_URL`, `GROK_MODELS_BASE_URL`, `XAI_API_KEY` |
+/// | Copilot     | `COPILOT_PROVIDER_BASE_URL` (with `/v1` suffix), `COPILOT_PROVIDER_TYPE`, `COPILOT_PROVIDER_API_KEY`, `GH_TOKEN`, `GITHUB_TOKEN`, `COPILOT_MODEL` |
+/// | Gemini      | `GOOGLE_GEMINI_BASE_URL` (without `/v1` suffix), `GEMINI_API_KEY`, `GOOGLE_API_KEY` |
+/// | Amp         | `AMP_URL`, `AMP_API_KEY`                                       |
+///
+/// An agent with no arm here falls through to the generic OpenAI names, which
+/// is right only for the agents that actually read them. Copilot, Gemini and
+/// Amp read none of them, so they were silently UNPINNED: the deployment's
+/// endpoint was declared, the session ignored it, and the agent went to its own
+/// provider on the developer's own credentials. That failure is invisible from
+/// the request — the task is created, the session starts — which is why the
+/// arms are enumerated here rather than left to the fallback.
 ///
 /// # Arguments
 /// * `agent_software` - The agent software type being configured
@@ -916,6 +927,54 @@ fn configure_llm_provider_env_vars(
             debug!(
                 "Configured Grok with GROK_CLI_CHAT_PROXY_BASE_URL, GROK_API_BASE_URL, GROK_MODELS_BASE_URL, and XAI_API_KEY"
             );
+        }
+        AgentSoftware::Copilot => {
+            // Copilot reads none of the generic OpenAI variables. A custom
+            // endpoint is a BYOK provider, declared through its own three
+            // `COPILOT_PROVIDER_*` names — and the base URL is used VERBATIM as
+            // the prefix of `/chat/completions` and `/models/{id}`, so the `/v1`
+            // has to be part of it. Handed the generic `OPENAI_BASE_URL` and
+            // nothing else, a proxied Copilot session ignored the deployment's
+            // endpoint entirely and fell back to the developer's own GitHub
+            // credentials.
+            env_vars.push((
+                "COPILOT_PROVIDER_BASE_URL".to_string(),
+                ensure_v1_suffix(base_url),
+            ));
+            env_vars.push(("COPILOT_PROVIDER_TYPE".to_string(), "openai".to_string()));
+            env_vars.push((
+                "COPILOT_PROVIDER_API_KEY".to_string(),
+                llm_provider.api_key.clone(),
+            ));
+            // Copilot authenticates as GitHub separately from its BYOK
+            // provider, and refuses to start unauthenticated.
+            env_vars.push(("GH_TOKEN".to_string(), llm_provider.api_key.clone()));
+            env_vars.push(("GITHUB_TOKEN".to_string(), llm_provider.api_key.clone()));
+            if let Some(ref model) = llm_provider.model {
+                // Not a preference — BYOK exits with "BYOK providers require an
+                // explicit model" without it.
+                env_vars.push(("COPILOT_MODEL".to_string(), model.clone()));
+            }
+            debug!("Configured Copilot with COPILOT_PROVIDER_* BYOK env vars");
+        }
+        AgentSoftware::Gemini => {
+            // Gemini's SDK composes `{base}/v1beta/models/...` itself, so it
+            // takes the endpoint's root. `GOOGLE_API_KEY` is an alias the CLI
+            // accepts beside `GEMINI_API_KEY`, and it PREFERS the alias when
+            // both are set — so setting only one leaves whatever the ambient
+            // environment had in the variable that wins.
+            env_vars.push((
+                "GOOGLE_GEMINI_BASE_URL".to_string(),
+                strip_v1_suffix(base_url),
+            ));
+            env_vars.push(("GEMINI_API_KEY".to_string(), llm_provider.api_key.clone()));
+            env_vars.push(("GOOGLE_API_KEY".to_string(), llm_provider.api_key.clone()));
+            debug!("Configured Gemini with GOOGLE_GEMINI_BASE_URL and both key aliases");
+        }
+        AgentSoftware::Amp => {
+            env_vars.push(("AMP_URL".to_string(), strip_v1_suffix(base_url)));
+            env_vars.push(("AMP_API_KEY".to_string(), llm_provider.api_key.clone()));
+            debug!("Configured Amp with AMP_URL and AMP_API_KEY");
         }
         _ => {
             // For other agents, fall back to generic OpenAI-style env vars

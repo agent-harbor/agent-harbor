@@ -803,7 +803,18 @@ fn resolve_prompt_between(text: &str, request: Option<&ProxyRequest>) -> Result<
         }
         haystacks.extend(extract_prompt_candidates_from_request(request));
     }
+    resolve_prompt_between_in(text, &haystacks)
+}
 
+/// [`resolve_prompt_between`] against prompts that did not arrive as an LLM
+/// request.
+///
+/// Amp does its inference server-side and never sends one, so its prompt
+/// reaches the mock as a thread-socket message instead — but the scenario
+/// language it is written in is the same language, and there must be exactly
+/// one definition of it. `amp-poc-backend` calls this through a
+/// `PromptResolver` callback so it needs no dependency on this crate.
+pub fn resolve_prompt_between_in(text: &str, haystacks: &[String]) -> Result<String> {
     let mut out = String::new();
     let mut rest = text;
     while let Some(start) = rest.find(PROMPT_BETWEEN_PREFIX) {

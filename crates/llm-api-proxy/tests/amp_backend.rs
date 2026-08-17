@@ -19,10 +19,15 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 /// Bind the shared amp routes on an ephemeral port and return the address.
 async fn spawn_amp_server(marker: Option<std::path::PathBuf>) -> SocketAddr {
+    // This test drives the standalone approval flow, which has no scenario
+    // roles and no workspace to resolve a relative tool path against.
+    // Defaulted rather than spelled out, so a field added for the
+    // scenario-driven host does not break this test.
     let state = AmpState::new(AmpProtoConfig {
         marker,
         framelog: None,
         scenario_tools: Vec::new(),
+        ..Default::default()
     });
     let app = amp_routes(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

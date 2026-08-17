@@ -189,105 +189,7 @@ impl GeminiAgent {
         _working_dir: &Path,
         default_auth_type: Option<&str>,
     ) -> AgentResult<()> {
-        let config_dir = self.config_dir(home_dir);
-
-        // Create config directory if it doesn't exist
-        tokio::fs::create_dir_all(&config_dir).await.map_err(|e| {
-            AgentError::ConfigurationError(format!("Failed to create config directory: {}", e))
-        })?;
-
-        let settings_path = config_dir.join("settings.json");
-
-        let mut settings: serde_json::Value = if settings_path.exists() {
-            let content = tokio::fs::read_to_string(&settings_path).await.map_err(|e| {
-                AgentError::ConfigurationError(format!("Failed to read settings file: {}", e))
-            })?;
-
-            serde_json::from_str(&content).unwrap_or_else(|e| {
-                warn!(
-                    "Failed to parse existing settings.json: {}. Creating new settings.",
-                    e
-                );
-                serde_json::json!({})
-            })
-        } else {
-            serde_json::json!({})
-        };
-
-        // Define onboarding skip configuration
-        let onboarding_settings = serde_json::json!({
-            "general": {
-                "disableAutoUpdate": true,
-                "disableUpdateNag": true
-            },
-            "ide": {
-                "enabled": false,
-                "hasSeenNudge": true
-            },
-            "ui": {
-                "hideTips": true
-            }
-        });
-
-        // Deep merge the settings
-        if let serde_json::Value::Object(ref mut map) = settings {
-            if let serde_json::Value::Object(onboarding_map) = onboarding_settings {
-                for (key, value) in onboarding_map {
-                    if let Some(serde_json::Value::Object(existing_obj)) = map.get_mut(&key) {
-                        if let serde_json::Value::Object(new_obj) = value {
-                            // Merge nested objects
-                            for (nested_key, nested_value) in new_obj {
-                                existing_obj.insert(nested_key, nested_value);
-                            }
-                        }
-                    } else {
-                        // Insert new top-level key
-                        map.insert(key, value);
-                    }
-                }
-            }
-
-            if let Some(auth_type) = default_auth_type {
-                let security =
-                    map.entry("security".to_string()).or_insert_with(|| serde_json::json!({}));
-                if !security.is_object() {
-                    *security = serde_json::json!({});
-                }
-                if let Some(security_obj) = security.as_object_mut() {
-                    let auth = security_obj
-                        .entry("auth".to_string())
-                        .or_insert_with(|| serde_json::json!({}));
-                    if !auth.is_object() {
-                        *auth = serde_json::json!({});
-                    }
-                    if let Some(auth_obj) = auth.as_object_mut() {
-                        let selected_type =
-                            auth_obj.get("selectedType").and_then(|value| value.as_str());
-                        if selected_type.is_none() || selected_type == Some("oauth-personal") {
-                            auth_obj.insert(
-                                "selectedType".to_string(),
-                                serde_json::Value::String(auth_type.to_string()),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        // Write the updated settings back to file
-        let settings_json = serde_json::to_string_pretty(&settings).map_err(|e| {
-            AgentError::ConfigurationError(format!("Failed to serialize settings: {}", e))
-        })?;
-
-        tokio::fs::write(&settings_path, settings_json).await.map_err(|e| {
-            AgentError::ConfigurationError(format!("Failed to write settings file: {}", e))
-        })?;
-
-        info!(
-            "Gemini onboarding skip configuration written to {:?}",
-            settings_path
-        );
-        Ok(())
+        write_gemini_settings(&self.config_dir(home_dir), default_auth_type).await
     }
 
     /// Configure MCP servers in Gemini's settings.json
@@ -480,6 +382,244 @@ impl GeminiAgent {
     }
 }
 
+/// The auth method a Gemini CLI pinned at an API-key endpoint must select.
+///
+/// The CLI does not infer this from the environment. It reads
+/// `security.auth.selectedType` out of `<home>/.gemini/settings.json`, and with
+/// nothing there it exits 41 with "Invalid auth method selected" whatever
+/// endpoint and key it was handed — there is no environment variable or command
+/// line flag that substitutes. That is a property of a PROXIED gemini in
+/// production, not of the test harness: any deployment that routes gemini
+/// through its own LLM endpoint hands it a key and gets exit 41.
+pub const PROXIED_AUTH_TYPE: &str = "gemini-api-key";
+
+/// Make `home_dir` a usable Gemini home for a run pinned at an API-key endpoint.
+///
+/// Writes `<home>/.gemini/settings.json` with the auth method selected and the
+/// onboarding nags disabled. Idempotent, and it MERGES: an existing settings
+/// file keeps everything it already had, and an explicitly chosen auth type
+/// other than `oauth-personal` is left alone.
+///
+/// `home_dir` must be a home this caller owns. A session already gets an
+/// isolated one; an `ah ask` dispatch has none, so it makes a throwaway
+/// (`parallel_query::proxied_agent_home`) rather than writing into the
+/// developer's real `~/.gemini/settings.json`.
+pub async fn prepare_proxied_home(home_dir: &Path) -> AgentResult<()> {
+    write_gemini_settings(&home_dir.join(".gemini"), Some(PROXIED_AUTH_TYPE)).await
+}
+
+/// The Node preload that stops the Gemini CLI aborting at exit on Windows.
+///
+/// `nodejs/node#56645`: on Windows, `process.exit()` called while a `fetch()`
+/// socket is still tearing down trips libuv's
+/// `Assertion failed: !(handle->flags & UV_HANDLE_CLOSING), file src\win\async.c,
+/// line 76`, and the process dies with `STATUS_STACK_BUFFER_OVERRUN`
+/// (`0xC0000409` = 3221226505) INSTEAD of the status it asked for.
+///
+/// This is Agent Harbor's OWN mitigation, not an upstream workaround —
+/// nodejs/node#56645 proposes none. It turns a forced `process.exit(code)` into
+/// "record the code, then let Node exit when its handles are gone", with an
+/// UNREF'd timer as the bound. The deterministic half is that Node's natural
+/// exit is what ends the process, so it ends the instant the socket teardown
+/// that would have crashed it has finished — no fixed wait, no race. The timer
+/// is the backstop, and it is a real one: the CLI calls `process.exit()`
+/// precisely when something else is holding the loop open, and a mitigation
+/// that only waited would hang instead of crashing.
+const WINDOWS_EXIT_RACE_SHIM: &str = r#"// Written by Agent Harbor. Do not edit; it is rewritten on every launch.
+//
+// Mitigation for nodejs/node#56645, a Node defect on Windows: `process.exit()`
+// called while a `fetch()` socket is still tearing down trips libuv's
+//   Assertion failed: !(handle->flags & UV_HANDLE_CLOSING), file src\win\async.c
+// and the process dies with STATUS_STACK_BUFFER_OVERRUN (0xC0000409) instead of
+// the status it asked for. The Gemini CLI hits this on any turn that uses a
+// tool: the file is written and the final message is printed, and only then does
+// the interpreter abort — so the work is done and the exit status lies about it.
+//
+// This is OURS. The upstream issue documents no workaround, and this is not
+// "letting the event loop turn once" either (that would be setImmediate). What
+// it does is stop FORCING the exit:
+//
+//   * `process.exitCode` is set, so however the process ends it ends with the
+//     status the CLI asked for;
+//   * the timer is `unref`'d, so it does not itself keep the process alive.
+//     When the only thing left holding the loop open is the socket teardown
+//     that would have crashed us, Node exits by itself the moment that
+//     teardown completes — which is the deterministic outcome, and usually far
+//     sooner than the bound below;
+//   * if something else IS holding the loop open — which is why the CLI called
+//     `process.exit()` in the first place — the timer still fires and forces
+//     the exit, so this can never turn a crash into a hang.
+//
+// The 250 ms bound is chosen empirically and is not a proof: a machine slow
+// enough to still be tearing the socket down when the backstop fires can still
+// lose the race. It only ever applies to the case where a natural exit was
+// impossible anyway.
+const originalExit = process.exit.bind(process);
+let exiting = false;
+process.exit = function (code) {
+  if (exiting) {
+    return originalExit(code);
+  }
+  exiting = true;
+  if (code !== undefined) {
+    process.exitCode = code;
+  }
+  const backstop = setTimeout(() => originalExit(process.exitCode ?? 0), 250);
+  if (typeof backstop.unref === 'function') {
+    backstop.unref();
+  }
+};
+"#;
+
+/// The file name [`windows_exit_race_node_options`] writes the preload to.
+const WINDOWS_EXIT_RACE_SHIM_FILE: &str = "ah-windows-exit-race.cjs";
+
+/// The `NODE_OPTIONS` value a Gemini launch out of `home_dir` needs, if any.
+///
+/// `None` off Windows, where the defect this guards against does not exist, and
+/// `None` when the preload cannot be written — the workaround is worth having
+/// but never worth failing a launch over.
+///
+/// The returned value already carries whatever `NODE_OPTIONS` the caller's own
+/// environment holds, so it is assigned rather than appended to. The path is
+/// quoted because `NODE_OPTIONS` is split on whitespace and a home directory may
+/// contain spaces — and it is spelled with FORWARD slashes, because Node parses
+/// a quoted `NODE_OPTIONS` value with backslash escaping: a native Windows path
+/// arrives as `C:UserszaharyAppData…` and the launch dies with
+/// `Cannot find module`. Node itself accepts forward slashes on Windows.
+pub async fn windows_exit_race_node_options(home_dir: &Path) -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let config_dir = home_dir.join(".gemini");
+    if let Err(e) = tokio::fs::create_dir_all(&config_dir).await {
+        warn!(error = %e, "could not create the gemini config directory for the exit-race preload");
+        return None;
+    }
+    let shim_path = config_dir.join(WINDOWS_EXIT_RACE_SHIM_FILE);
+    if let Err(e) = tokio::fs::write(&shim_path, WINDOWS_EXIT_RACE_SHIM).await {
+        warn!(error = %e, "could not write the gemini exit-race preload");
+        return None;
+    }
+    let mut options = format!(
+        "--require \"{}\"",
+        shim_path.display().to_string().replace('\\', "/")
+    );
+    if let Ok(existing) = std::env::var("NODE_OPTIONS") {
+        if !existing.trim().is_empty() {
+            options = format!("{existing} {options}");
+        }
+    }
+    Some(options)
+}
+
+/// Write (merging) Gemini's `settings.json` under `config_dir`.
+///
+/// Shared by `GeminiAgent::setup_onboarding_skip` (a session, whose home the
+/// launcher owns) and [`prepare_proxied_home`] (an ask dispatch, whose home it
+/// makes for the occasion), so the two cannot drift into configuring the same
+/// CLI differently.
+async fn write_gemini_settings(
+    config_dir: &Path,
+    default_auth_type: Option<&str>,
+) -> AgentResult<()> {
+    tokio::fs::create_dir_all(config_dir).await.map_err(|e| {
+        AgentError::ConfigurationError(format!("Failed to create config directory: {}", e))
+    })?;
+
+    let settings_path = config_dir.join("settings.json");
+
+    let mut settings: serde_json::Value = if settings_path.exists() {
+        let content = tokio::fs::read_to_string(&settings_path).await.map_err(|e| {
+            AgentError::ConfigurationError(format!("Failed to read settings file: {}", e))
+        })?;
+
+        serde_json::from_str(&content).unwrap_or_else(|e| {
+            warn!(
+                "Failed to parse existing settings.json: {}. Creating new settings.",
+                e
+            );
+            serde_json::json!({})
+        })
+    } else {
+        serde_json::json!({})
+    };
+
+    // Define onboarding skip configuration
+    let onboarding_settings = serde_json::json!({
+        "general": {
+            "disableAutoUpdate": true,
+            "disableUpdateNag": true
+        },
+        "ide": {
+            "enabled": false,
+            "hasSeenNudge": true
+        },
+        "ui": {
+            "hideTips": true
+        }
+    });
+
+    // Deep merge the settings
+    if let serde_json::Value::Object(ref mut map) = settings {
+        if let serde_json::Value::Object(onboarding_map) = onboarding_settings {
+            for (key, value) in onboarding_map {
+                if let Some(serde_json::Value::Object(existing_obj)) = map.get_mut(&key) {
+                    if let serde_json::Value::Object(new_obj) = value {
+                        // Merge nested objects
+                        for (nested_key, nested_value) in new_obj {
+                            existing_obj.insert(nested_key, nested_value);
+                        }
+                    }
+                } else {
+                    // Insert new top-level key
+                    map.insert(key, value);
+                }
+            }
+        }
+
+        if let Some(auth_type) = default_auth_type {
+            let security =
+                map.entry("security".to_string()).or_insert_with(|| serde_json::json!({}));
+            if !security.is_object() {
+                *security = serde_json::json!({});
+            }
+            if let Some(security_obj) = security.as_object_mut() {
+                let auth =
+                    security_obj.entry("auth".to_string()).or_insert_with(|| serde_json::json!({}));
+                if !auth.is_object() {
+                    *auth = serde_json::json!({});
+                }
+                if let Some(auth_obj) = auth.as_object_mut() {
+                    let selected_type =
+                        auth_obj.get("selectedType").and_then(|value| value.as_str());
+                    if selected_type.is_none() || selected_type == Some("oauth-personal") {
+                        auth_obj.insert(
+                            "selectedType".to_string(),
+                            serde_json::Value::String(auth_type.to_string()),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Write the updated settings back to file
+    let settings_json = serde_json::to_string_pretty(&settings).map_err(|e| {
+        AgentError::ConfigurationError(format!("Failed to serialize settings: {}", e))
+    })?;
+
+    tokio::fs::write(&settings_path, settings_json).await.map_err(|e| {
+        AgentError::ConfigurationError(format!("Failed to write settings file: {}", e))
+    })?;
+
+    info!(
+        "Gemini onboarding skip configuration written to {:?}",
+        settings_path
+    );
+    Ok(())
+}
+
 async fn write_prompt_stdin_file(home_dir: &Path, prompt: &str) -> AgentResult<PathBuf> {
     let prompt_dir = home_dir.join(".gemini").join("agent-harbor-prompts");
     tokio::fs::create_dir_all(&prompt_dir).await.map_err(|e| {
@@ -666,7 +806,20 @@ impl AgentExecutor for GeminiAgent {
                 "Creating Gemini configuration to skip onboarding in {:?}",
                 config.home_dir
             );
-            let default_auth_type = if config.api_key.is_some() || env_gemini_key.is_some() {
+            // A launch pinned at a custom endpoint authenticates to it with an
+            // API key, whatever else is (or is not) in the environment.
+            //
+            // Without this the auth type was inferred purely from which key
+            // variables happened to be set, so a deployment that routes gemini
+            // through its own proxy — and therefore supplies the credential
+            // itself rather than exporting one — got `None`, wrote no
+            // `security.auth.selectedType`, and the CLI exited 41 with "Invalid
+            // auth method selected" before it ever dialled the endpoint. The
+            // endpoint is the stronger signal than the environment, so it is
+            // read first.
+            let default_auth_type = if config.api_server.is_some() {
+                Some(PROXIED_AUTH_TYPE)
+            } else if config.api_key.is_some() || env_gemini_key.is_some() {
                 Some("gemini-api-key")
             } else if env_google_key.is_some() {
                 Some("vertex-ai")
@@ -704,6 +857,18 @@ impl AgentExecutor for GeminiAgent {
             // home). Every other agent launcher here already publishes both; this
             // one did not. Mirrors `QwenAgent::prepare_launch`.
             cmd.env("USERPROFILE", &config.home_dir);
+        }
+
+        // Keep the CLI from aborting at exit on Windows.
+        //
+        // Any turn that uses a tool ends with `process.exit()` racing a
+        // `fetch()` socket teardown, which trips a libuv assertion and kills the
+        // process with `0xC0000409` — AFTER the tool has run and the final
+        // message has been printed. Without this a gemini session that did
+        // everything it was asked to do is reported as failed roughly half the
+        // time. See [`windows_exit_race_node_options`].
+        if let Some(node_options) = windows_exit_race_node_options(&config.home_dir).await {
+            cmd.env("NODE_OPTIONS", node_options);
         }
 
         if !config.interactive {
@@ -1016,6 +1181,109 @@ impl CredentialAcquirer for GeminiAgent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Windows exit-race preload is written, and named in a spelling Node
+    /// can actually resolve.
+    ///
+    /// Regression: the path was first spelled with native backslashes, and Node
+    /// parses a QUOTED `NODE_OPTIONS` value with backslash escaping — so
+    /// `C:\Users\…\ah-windows-exit-race.cjs` reached it as
+    /// `C:UsersAppData…` and every gemini launch died with `Cannot find
+    /// module` before the CLI started. The quoting itself has to stay, because a
+    /// home directory may contain spaces and `NODE_OPTIONS` is split on
+    /// whitespace.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_exit_race_preload_is_named_in_a_spelling_node_can_resolve() {
+        let home = tempfile::tempdir().expect("temp home");
+        let options = windows_exit_race_node_options(home.path())
+            .await
+            .expect("a Windows launch gets the preload");
+
+        let quoted = options
+            .split_once("--require ")
+            .map(|(_, rest)| rest.trim())
+            .expect("the option names --require");
+        let path = quoted.trim_matches('"');
+        assert!(
+            !path.contains('\\'),
+            "a backslash in a quoted NODE_OPTIONS value is an escape, not a separator: {options}"
+        );
+        assert!(
+            std::path::Path::new(path).exists(),
+            "the preload named in {options} must exist on disk"
+        );
+        let body = std::fs::read_to_string(path).expect("read the preload");
+        assert!(
+            body.contains("process.exit"),
+            "the preload must be the exit shim: {body}"
+        );
+    }
+
+    /// The exit-race preload preserves the exit status on BOTH of its paths,
+    /// and can never turn a crash into a hang.
+    ///
+    /// The two paths are the whole design, and each is asserted by running the
+    /// real preload under the real `node`:
+    ///
+    /// 1. *Nothing is holding the event loop open.* The backstop timer is
+    ///    `unref`'d, so it does not keep the process alive; Node exits by
+    ///    itself once its handles are gone — which is the point, because those
+    ///    handles include the `fetch()` socket whose teardown is what
+    ///    nodejs/node#56645 crashes on. The status must survive that route,
+    ///    since nothing calls `process.exit` on it.
+    /// 2. *Something IS holding it open* — which is why a CLI calls
+    ///    `process.exit()` at all. Here the backstop must fire and force the
+    ///    exit. Without it, "stop forcing the exit" would be a hang, which is
+    ///    worse than the crash it replaced.
+    ///
+    /// Asserted on the exit CODE rather than on elapsed time: which of the two
+    /// routes ran is not observable from a clock without making the test a
+    /// stopwatch, but a wrong status and a hang both are.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_exit_race_preload_keeps_the_status_and_never_hangs() {
+        let Ok(node) = which::which("node") else {
+            panic!("node is required to exercise the gemini exit-race preload");
+        };
+        let home = tempfile::tempdir().expect("temp home");
+        let options = windows_exit_race_node_options(home.path())
+            .await
+            .expect("a Windows launch gets the preload");
+        let shim = options
+            .split_once("--require ")
+            .map(|(_, rest)| rest.trim().trim_matches('"').to_string())
+            .expect("the option names --require");
+
+        let run = |script: &str| {
+            std::process::Command::new(&node)
+                .arg("--require")
+                .arg(&shim)
+                .arg("-e")
+                .arg(script)
+                .output()
+                .expect("run node under the preload")
+                .status
+                .code()
+        };
+
+        // (1) An idle loop exits naturally, carrying the requested status.
+        assert_eq!(
+            run("process.exit(3)"),
+            Some(3),
+            "the preload must not lose the exit status on the natural-exit path"
+        );
+
+        // (2) A loop held open by a live handle still exits, on the backstop,
+        //     with the same status. A one-hour interval outlives any timeout
+        //     this test could have, so a preload that only waited would hang
+        //     here rather than fail.
+        assert_eq!(
+            run("setInterval(() => {}, 3600000); process.exit(4)"),
+            Some(4),
+            "the backstop must force the exit when something else holds the loop open"
+        );
+    }
 
     /// Verifies version parsing from "gemini X.Y.Z" format.
     #[test]

@@ -142,6 +142,37 @@ describe('ah spec new --deep', () => {
     expect(printed).toContain('--output-dir=out');
   });
 
+  // M14: an agent named on the invocation must reach the campaign the handoff
+  // starts, not just the run that emits it.
+  //
+  // The `spec` workflow router forwards `--agent` for every action, so `ah exec
+  // spec new --deep --agent codex` arrives here with a name — and the handoff
+  // dropped it, leaving `agentic/spec-refine.js` to fall back to its own
+  // `claude` default and supervise the whole refinement campaign with an agent
+  // the operator did not ask for. Same shape as `agentic/design.ts` and the
+  // fixed refinement loops: named in the invocation, absent from the request.
+  it('forwards the campaign agent to the refinement handoff', async () => {
+    const log = vi.spyOn(console, 'log');
+    const { deps } = scripted('# Document');
+
+    await runSpec(deps, ['--deep', '--project-name=demo', '--agent=codex', 'Build a note app']);
+
+    const printed = log.mock.calls.flat().join('\n');
+    expect(printed).toContain('@run-script ah-lib/dist/loops/agentic/spec-refine.js');
+    expect(printed).toContain('--agent=codex');
+  });
+
+  // …and an UNNAMED agent stays absent rather than travelling as `--agent=`,
+  // which the campaign would read as an empty name and the SDK would reject.
+  it('omits the agent flag entirely when none was named', async () => {
+    const log = vi.spyOn(console, 'log');
+    const { deps } = scripted('# Document');
+
+    await runSpec(deps, ['--deep', '--project-name=demo', 'Build a note app']);
+
+    expect(log.mock.calls.flat().join('\n')).not.toContain('--agent=');
+  });
+
   it('makes no handoff in quick mode', async () => {
     const log = vi.spyOn(console, 'log');
     const { deps } = scripted('# Spec');

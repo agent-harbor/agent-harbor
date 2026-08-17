@@ -41,9 +41,24 @@ impl CliAskService {
     /// Build the service from a resolved [`Config`] and the deployment's LLM
     /// proxy URL (`execution.default_llm_provider_url`), if it has one.
     pub fn new(config: &Config, llm_provider_url: Option<String>) -> Self {
+        Self::with_model(config, llm_provider_url, None)
+    }
+
+    /// As [`Self::new`], plus the model that proxy serves
+    /// (`execution.default_model`).
+    ///
+    /// Separate constructor rather than a changed signature because most
+    /// callers have no model to declare, and the ones that do are the ones that
+    /// configured a proxy. See [`AgentLlmEndpoint::model`] for why a model is
+    /// not optional for every agent.
+    pub fn with_model(
+        config: &Config,
+        llm_provider_url: Option<String>,
+        model: Option<String>,
+    ) -> Self {
         Self {
             ask_config: config.ask().cloned().unwrap_or_default(),
-            agent_llm_endpoint: Self::endpoint(llm_provider_url),
+            agent_llm_endpoint: Self::endpoint(llm_provider_url, model),
         }
     }
 
@@ -54,17 +69,28 @@ impl CliAskService {
     /// asks then run on the documented defaults, which is what the CLI does for
     /// an absent `[ask]` section anyway.
     pub fn from_ambient_config(llm_provider_url: Option<String>) -> Self {
+        Self::from_ambient_config_with_model(llm_provider_url, None)
+    }
+
+    /// As [`Self::from_ambient_config`], plus the model that proxy serves.
+    pub fn from_ambient_config_with_model(
+        llm_provider_url: Option<String>,
+        model: Option<String>,
+    ) -> Self {
         let ask_config = crate::config::load_config(None, None, None)
             .ok()
             .and_then(|resolved| resolved.config.ask().cloned())
             .unwrap_or_default();
         Self {
             ask_config,
-            agent_llm_endpoint: Self::endpoint(llm_provider_url),
+            agent_llm_endpoint: Self::endpoint(llm_provider_url, model),
         }
     }
 
-    fn endpoint(llm_provider_url: Option<String>) -> Option<AgentLlmEndpoint> {
+    fn endpoint(
+        llm_provider_url: Option<String>,
+        model: Option<String>,
+    ) -> Option<AgentLlmEndpoint> {
         llm_provider_url
             .filter(|url| !url.trim().is_empty())
             .map(|base_url| AgentLlmEndpoint {
@@ -74,6 +100,7 @@ impl CliAskService {
                 // login no daemon can complete, so it gets a placeholder that only
                 // has to satisfy that check.
                 api_key: Some(PROXY_PLACEHOLDER_KEY.to_string()),
+                model: model.filter(|model| !model.trim().is_empty()),
             })
     }
 
@@ -275,7 +302,10 @@ mod tests {
     fn a_configured_proxy_is_what_makes_an_agent_usable() {
         let service = |url: Option<&str>| CliAskService {
             ask_config: AskConfig::default(),
-            agent_llm_endpoint: CliAskService::endpoint(url.map(str::to_string)),
+            // No model: what this test is about is that the URL alone decides
+            // usability. A deployment that names a proxy but no model is the
+            // common case, and it must still make its agents usable.
+            agent_llm_endpoint: CliAskService::endpoint(url.map(str::to_string), None),
         };
 
         let proxied = service(Some("http://127.0.0.1:9/v1"));

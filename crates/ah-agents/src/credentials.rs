@@ -27,6 +27,36 @@ pub async fn copy_files(files: &[PathBuf], src_base: &Path, dst_base: &Path) -> 
                 })?;
             }
 
+            // Copying a file onto itself is not a copy, and must not be an
+            // error.
+            //
+            // The destination genuinely can BE the source. GitHub Copilot CLI
+            // 1.0.80 performs an XDG migration on start-up: it MOVES
+            // `config.json` out of the session HOME the launcher gave it and
+            // leaves a symlink behind, so from the second launch onward the
+            // destination this function writes is a link back to the file it is
+            // reading. Windows refuses that with `os error 32` ("The process
+            // cannot access the file because it is being used by another
+            // process") and takes the whole session down before the agent
+            // starts — every `ah copilot` session after the first one in a
+            // given `AH_HOME` failed this way. POSIX is worse rather than
+            // better: `copy` there SUCCEEDS and truncates the file to nothing,
+            // silently discarding the configuration.
+            let same_file = match (
+                std::fs::canonicalize(&src_path),
+                std::fs::canonicalize(&dst_path),
+            ) {
+                (Ok(src), Ok(dst)) => src == dst,
+                _ => false,
+            };
+            if same_file {
+                debug!(
+                    "Skipped copying {:?}: the destination {:?} already resolves to it",
+                    src_path, dst_path
+                );
+                continue;
+            }
+
             // Copy the file
             fs::copy(&src_path, &dst_path).await.map_err(|e| {
                 AgentError::CredentialCopyFailed(format!(
@@ -182,6 +212,39 @@ mod tests {
 
         assert!(result.is_ok());
         assert!(dst.join(".claude/config.json").exists());
+    }
+
+    /// A destination that already resolves to the source is left alone.
+    ///
+    /// This is the shape GitHub Copilot CLI leaves behind: it migrates
+    /// `config.json` out of the session HOME the launcher gave it and puts a
+    /// symlink in its place, so the next launch's credential copy has a
+    /// destination that IS the source. Copying it must not fail (Windows
+    /// refuses with `os error 32` and the session dies at launch) and must not
+    /// truncate the file (POSIX `copy` onto the same path does exactly that).
+    #[tokio::test]
+    async fn a_destination_that_links_back_to_the_source_is_not_copied_over() {
+        let temp = TempDir::new().unwrap();
+        let src = temp.path().join("src");
+        let dst = temp.path().join("dst");
+        let files = vec![PathBuf::from(".copilot/config.json")];
+
+        fs::create_dir_all(src.join(".copilot")).await.unwrap();
+        write(src.join(".copilot/config.json"), r#"{"theme":"dark"}"#).unwrap();
+
+        // The agent's migration, reproduced: the destination becomes a link to
+        // the source.
+        symlink_files(&files, &src, &dst).await.unwrap();
+
+        copy_files(&files, &src, &dst)
+            .await
+            .expect("copying a file onto itself must succeed");
+
+        assert_eq!(
+            fs::read_to_string(src.join(".copilot/config.json")).await.unwrap(),
+            r#"{"theme":"dark"}"#,
+            "the file must survive the copy that had nothing to do"
+        );
     }
 
     /// Verifies symlinks are created pointing to source files.

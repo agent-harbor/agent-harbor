@@ -228,12 +228,17 @@ fn find_codex_rollout_files(root: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn codex_rollout_has_parent_task_complete(path: &Path) -> bool {
-    let Ok(contents) = std::fs::read_to_string(path) else {
-        return false;
-    };
+/// Whether `path` is a PARENT session's rollout, and whether it has completed.
+///
+/// `None` means the file is not a parent rollout at all — it is unreadable, or
+/// it belongs to a forked/sub-agent session, whose completion says nothing about
+/// the session that spawned it.
+fn codex_parent_rollout_completion(path: &Path) -> Option<bool> {
+    let contents = std::fs::read_to_string(path).ok()?;
 
     let mut parent_rollout = false;
+    let mut is_parent_rollout = false;
+    let mut completed = false;
     for line in contents.lines().filter(|line| !line.trim().is_empty()) {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
@@ -249,6 +254,7 @@ fn codex_rollout_has_parent_task_complete(path: &Path) -> bool {
                 let source_is_subagent =
                     payload.get("source").and_then(|source| source.get("subagent")).is_some();
                 parent_rollout = !has_parent && !source_is_subagent;
+                is_parent_rollout |= parent_rollout;
             }
             Some("event_msg") if parent_rollout => {
                 if value
@@ -257,26 +263,68 @@ fn codex_rollout_has_parent_task_complete(path: &Path) -> bool {
                     .and_then(|value| value.as_str())
                     == Some("task_complete")
                 {
-                    return true;
+                    completed = true;
                 }
             }
             _ => {}
         }
     }
 
-    false
+    is_parent_rollout.then_some(completed)
 }
 
-fn codex_parent_task_complete_seen(codex_home: &Path) -> bool {
+/// Every rollout file already in `codex_home` — i.e. every one that belongs to
+/// some EARLIER session rather than to the launch about to start.
+///
+/// A CODEX_HOME is shared by every Codex session Agent Harbor runs for an agent
+/// (`$AH_HOME/agents/codex/.codex`), and rollouts accumulate in it, so "some
+/// rollout under this home has completed" is true from the second session
+/// onwards no matter what the second session is doing. Taken before the child is
+/// spawned, this snapshot is what lets the completion probe below speak about
+/// THIS launch instead of about the home's history.
+fn codex_rollout_snapshot(codex_home: &Path) -> std::collections::HashSet<PathBuf> {
+    find_codex_rollout_files(&codex_home.join("sessions")).into_iter().collect()
+}
+
+/// Whether the rollout THIS launch created has recorded `task_complete`.
+///
+/// Deliberately silent rather than optimistic in the two cases where the rollout
+/// cannot be attributed: no new parent rollout yet, or more than one — which is
+/// what two Codex sessions launched concurrently into the same CODEX_HOME look
+/// like (the reviewer fan-out in `ah implement` does exactly that). Silence
+/// costs only the watchdog: the supervisor then waits for the child to exit on
+/// its own, which is what it did before the watchdog existed. Guessing costs a
+/// live session, killed mid-turn, five seconds after some unrelated session
+/// finished.
+fn codex_parent_task_complete_seen(
+    codex_home: &Path,
+    preexisting: &std::collections::HashSet<PathBuf>,
+) -> bool {
     let sessions_root = codex_home.join("sessions");
-    find_codex_rollout_files(&sessions_root)
-        .iter()
-        .any(|path| codex_rollout_has_parent_task_complete(path))
+    let mut own_rollout_completed: Option<bool> = None;
+    for path in find_codex_rollout_files(&sessions_root) {
+        if preexisting.contains(&path) {
+            continue;
+        }
+        let Some(completed) = codex_parent_rollout_completion(&path) else {
+            continue;
+        };
+        if own_rollout_completed.is_some() {
+            return false;
+        }
+        own_rollout_completed = Some(completed);
+    }
+
+    own_rollout_completed.unwrap_or(false)
 }
 
-async fn wait_for_codex_parent_task_complete(codex_home: PathBuf, poll_interval: Duration) {
+async fn wait_for_codex_parent_task_complete(
+    codex_home: PathBuf,
+    preexisting: std::collections::HashSet<PathBuf>,
+    poll_interval: Duration,
+) {
     loop {
-        if codex_parent_task_complete_seen(&codex_home) {
+        if codex_parent_task_complete_seen(&codex_home, &preexisting) {
             return;
         }
         tokio::time::sleep(poll_interval).await;
@@ -334,6 +382,11 @@ async fn run_codex_exec_with_completion_supervision(
         cmd.as_std_mut().process_group(0);
     }
 
+    // Snapshotted BEFORE the spawn: every rollout already on disk belongs to an
+    // earlier session, and the watchdog below must not read one of those as
+    // evidence that the child it is supervising has finished.
+    let preexisting_rollouts = codex_rollout_snapshot(&codex_home);
+
     let mut child = cmd.spawn().map_err(AgentError::ProcessSpawnFailed)?;
 
     tokio::select! {
@@ -341,7 +394,11 @@ async fn run_codex_exec_with_completion_supervision(
             let status = status.map_err(AgentError::ProcessSpawnFailed)?;
             Ok(status.code().unwrap_or(1))
         }
-        _ = wait_for_codex_parent_task_complete(codex_home, supervision.poll_interval) => {
+        _ = wait_for_codex_parent_task_complete(
+            codex_home,
+            preexisting_rollouts,
+            supervision.poll_interval,
+        ) => {
             match tokio::time::timeout(supervision.exit_grace, child.wait()).await {
                 Ok(status) => {
                     let status = status.map_err(AgentError::ProcessSpawnFailed)?;
@@ -2892,7 +2949,7 @@ mod tests {
         .unwrap();
 
         assert!(
-            !codex_parent_task_complete_seen(&codex_home),
+            !codex_parent_task_complete_seen(&codex_home, &Default::default()),
             "sub-agent completion must not complete the parent; log: {}",
             log_path.display()
         );
@@ -2908,9 +2965,113 @@ mod tests {
             .unwrap();
 
         assert!(
-            codex_parent_task_complete_seen(&codex_home),
+            codex_parent_task_complete_seen(&codex_home, &Default::default()),
             "parent task_complete should be detected; log: {}",
             log_path.display()
+        );
+    }
+
+    /// A rollout that was ALREADY complete when the launch started is not this
+    /// launch's completion.
+    ///
+    /// Every Codex session Agent Harbor runs for an agent shares one CODEX_HOME
+    /// (`$AH_HOME/agents/codex/.codex`) and leaves its rollout there, so from the
+    /// second session onwards "some rollout under this home has completed" is
+    /// true before the child has done anything at all. Read as this child's
+    /// completion it put every session after the first on a five-second
+    /// wall-clock budget — `exit_grace` — after which the supervisor killed it
+    /// mid-turn and reported exit 0 with no output: an `ah implement` phase that
+    /// reports through a file then reads a file its session never got to write.
+    #[test]
+    fn a_rollout_completed_before_the_launch_is_not_this_launchs_completion() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let codex_home = temp_dir.path().join(".codex");
+        let sessions = codex_home.join("sessions/2026/07/11");
+        std::fs::create_dir_all(&sessions).unwrap();
+
+        std::fs::write(
+            sessions.join("rollout-earlier-session.jsonl"),
+            r#"{"timestamp":"2026-07-11T00:00:00.000Z","type":"session_meta","payload":{"id":"earlier","source":"exec","cwd":"/workspace","originator":"codex_exec","cli_version":"test"}}
+{"timestamp":"2026-07-11T00:00:01.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"earlier-turn","last_agent_message":"done"}}
+"#,
+        )
+        .unwrap();
+
+        // What the supervisor captures at spawn time.
+        let preexisting = codex_rollout_snapshot(&codex_home);
+        assert!(
+            !codex_parent_task_complete_seen(&codex_home, &preexisting),
+            "an earlier session's completed rollout must not complete this launch"
+        );
+
+        // This launch's own rollout, still mid-turn.
+        let own = sessions.join("rollout-this-session.jsonl");
+        std::fs::write(
+            &own,
+            r#"{"timestamp":"2026-07-11T00:01:00.000Z","type":"session_meta","payload":{"id":"this","source":"exec","cwd":"/workspace","originator":"codex_exec","cli_version":"test"}}
+"#,
+        )
+        .unwrap();
+        assert!(
+            !codex_parent_task_complete_seen(&codex_home, &preexisting),
+            "a launch that has not completed must not be reported complete"
+        );
+
+        // …and now it finishes.
+        {
+            use std::io::Write as _;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&own)
+                .unwrap()
+                .write_all(
+                    br#"{"timestamp":"2026-07-11T00:01:05.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"this-turn","last_agent_message":"done"}}
+"#,
+                )
+                .unwrap();
+        }
+        assert!(
+            codex_parent_task_complete_seen(&codex_home, &preexisting),
+            "this launch's own completion must still be detected"
+        );
+    }
+
+    /// Two sessions launched CONCURRENTLY into one CODEX_HOME claim nothing.
+    ///
+    /// `ah implement` fans its reviewers out in parallel, so both rollouts are
+    /// new to both supervisors and neither can tell which is its own. The
+    /// watchdog stays silent, and each supervisor falls back to waiting for its
+    /// own child — the behaviour that predates the watchdog. The alternative,
+    /// guessing, kills a live session five seconds after its sibling finishes.
+    #[test]
+    fn concurrent_launches_sharing_a_codex_home_do_not_claim_each_others_completion() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let codex_home = temp_dir.path().join(".codex");
+        let sessions = codex_home.join("sessions/2026/07/11");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let preexisting = codex_rollout_snapshot(&codex_home);
+
+        std::fs::write(
+            sessions.join("rollout-reviewer-one.jsonl"),
+            r#"{"timestamp":"2026-07-11T00:00:00.000Z","type":"session_meta","payload":{"id":"one","source":"exec","cwd":"/workspace","originator":"codex_exec","cli_version":"test"}}
+{"timestamp":"2026-07-11T00:00:01.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"one-turn","last_agent_message":"done"}}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            sessions.join("rollout-reviewer-two.jsonl"),
+            r#"{"timestamp":"2026-07-11T00:00:00.500Z","type":"session_meta","payload":{"id":"two","source":"exec","cwd":"/workspace","originator":"codex_exec","cli_version":"test"}}
+"#,
+        )
+        .unwrap();
+
+        assert!(
+            !codex_parent_task_complete_seen(&codex_home, &preexisting),
+            "an ambiguous pair of new rollouts must not complete either launch"
         );
     }
 

@@ -47,7 +47,21 @@ async function executeLoop(): Promise<void> {
     ? `## Skill: ${conventions.skill}\n\n${readAhLibAsset('skills', `${conventions.skill}.md`).trim()}`
     : '';
 
+  // `--agent` is BOTH the campaign's own agent and the roster the Manager is
+  // told about, and it has to be threaded to the session as well as into the
+  // prose.
+  //
+  // Naming the agent only in the prompt was the whole defect: the campaign said
+  // "the developer asked for codex" and then spawned the session with no agent
+  // field, so the Manager took the daemon's default and `ah design --loop
+  // agentic --agent codex` ran Claude while reading a brief about codex. The
+  // same defect `ah implement --agent` had and the same one `rigid/design.ts`
+  // had — the SESSION is what decides which binary runs, not the prompt.
   const agents = flagList(args, 'agent');
+  // The FIRST name, when several are given: `--agent` is one campaign session
+  // here (the Manager), while the rest of the roster is the Manager's own
+  // choice of implementation agents to spawn, which is what the prose carries.
+  const agent = agents[0];
   const campaignPrompt = renderWorkflowTemplate('design/campaign.md', {
     PLAYBOOK: playbook,
     BRIEF: brief || '(none given)',
@@ -77,6 +91,7 @@ async function executeLoop(): Promise<void> {
   // task-scoped SDK credential the Manager needs to spawn its own implementation
   // agents. The run would report success over a campaign that had not started.
   const session = await runSession('design campaign', {
+    ...(agent ? { agent } : {}),
     role: 'supervisor',
     prompt: campaignPrompt,
     metadata: { target, loopMode: 'agentic', flags: args.flags },
