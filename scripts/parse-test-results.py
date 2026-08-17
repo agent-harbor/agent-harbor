@@ -32,8 +32,10 @@ from __future__ import annotations
 import argparse
 import sys
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import List, Optional
+from typing import Iterator, List, Optional, Tuple
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -67,6 +69,37 @@ _PROFILE_DIRS = {
 }
 _KNOWN_PROFILES = tuple(_PROFILE_DIRS)
 
+# `just test-rust` runs TWO nextest legs — this workspace, then the commercial
+# platform workspace — and each writes its own report under its own profile
+# directory. Neither overwrites the other, but a reader that picks a single file
+# reports only one leg, and because the platform leg runs second it always wins
+# an mtime comparison. That silently hid this workspace's failures behind a
+# green platform summary. Reports are therefore grouped by workspace so the
+# default is to aggregate the newest report from each.
+_WORKSPACE_FOR_PROFILE = {
+    "default": "agent-harbor",
+    "single": "agent-harbor",
+    "platform": "platform",
+    "platform-single": "platform",
+}
+# Report order, matching the order `just test-rust` runs the legs.
+_WORKSPACE_ORDER = ("agent-harbor", "platform")
+
+
+@dataclass(frozen=True)
+class Report:
+    """One nextest JUnit report, with the provenance needed to label it."""
+
+    profile: str
+    workspace: str
+    path: Path
+    mtime: float
+    tree: ET.ElementTree
+
+    @property
+    def written(self) -> str:
+        return datetime.fromtimestamp(self.mtime).strftime("%Y-%m-%d %H:%M:%S")
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -83,21 +116,37 @@ def _junit_path_for_profile(profile: str) -> Path:
     return _PROFILE_DIRS.get(profile, _NEXTEST_DIR) / profile / "junit.xml"
 
 
-def _resolve_junit_path(
+def _workspace_for(profile: str) -> str:
+    """The workspace a profile's report belongs to (unknown → this workspace)."""
+    return _WORKSPACE_FOR_PROFILE.get(profile, "agent-harbor")
+
+
+def _load_report(profile: str, path: Path) -> Report:
+    return Report(
+        profile=profile,
+        workspace=_workspace_for(profile),
+        path=path,
+        mtime=path.stat().st_mtime,
+        tree=_parse_xml(path),
+    )
+
+
+def _resolve_reports(
     explicit_path: Optional[str], profile: Optional[str]
-) -> Path:
-    """Determine which JUnit XML file to read.
+) -> List[Report]:
+    """Determine which JUnit XML reports to read.
 
     Priority:
-      1. ``--junit-path`` (explicit file)
-      2. ``--profile``    (known nextest profile name)
-      3. Auto-detect: compare mtime of known profiles, pick the newest.
+      1. ``--junit-path`` (explicit file) — exactly one report.
+      2. ``--profile``    (known nextest profile) — exactly one report.
+      3. Auto-detect: the newest report from EACH workspace, so a `just
+         test-rust` run is reported in full rather than only its last leg.
     """
     if explicit_path is not None:
         path = Path(explicit_path)
         if not path.is_file():
             _die(f"JUnit XML file not found: {path}")
-        return path
+        return [_load_report(path.parent.name, path)]
 
     if profile is not None:
         path = _junit_path_for_profile(profile)
@@ -106,29 +155,65 @@ def _resolve_junit_path(
                 f"JUnit XML file not found for profile '{profile}': {path}\n"
                 "Have you run tests with this profile yet?"
             )
-        return path
+        return [_load_report(profile, path)]
 
-    # Auto-detect: pick newest file among known profiles.
-    candidates: list[tuple[float, Path]] = []
-    for p in _KNOWN_PROFILES:
-        candidate = _junit_path_for_profile(p)
-        if candidate.is_file():
-            candidates.append((candidate.stat().st_mtime, candidate))
+    # Newest existing report per workspace. Picking per workspace rather than
+    # globally is the point: a single global "newest" is always the platform
+    # leg after `just test-rust`.
+    newest: dict[str, Tuple[float, str, Path]] = {}
+    for candidate_profile in _KNOWN_PROFILES:
+        candidate = _junit_path_for_profile(candidate_profile)
+        if not candidate.is_file():
+            continue
+        workspace = _workspace_for(candidate_profile)
+        mtime = candidate.stat().st_mtime
+        if workspace not in newest or mtime > newest[workspace][0]:
+            newest[workspace] = (mtime, candidate_profile, candidate)
 
-    if not candidates:
+    if not newest:
         _die(
             "No JUnit XML files found under target/nextest/ or "
             "platform/target/nextest/.\n"
             "Run tests first (e.g. 'just test-rust' or 'just test-rust-single <name>')."
         )
 
-    # Sort by mtime descending and pick the newest.
-    candidates.sort(key=lambda t: t[0], reverse=True)
-    chosen = candidates[0][1]
-    # Inform the user which file was auto-selected so there is no ambiguity.
-    profile_name = chosen.parent.name
-    print(f"[auto-detected profile: {profile_name}]", file=sys.stderr)
-    return chosen
+    reports = [
+        _load_report(newest[ws][1], newest[ws][2])
+        for ws in _WORKSPACE_ORDER
+        if ws in newest
+    ]
+    # Any workspace not in _WORKSPACE_ORDER (a profile added later) still shows.
+    reports.extend(
+        _load_report(entry[1], entry[2])
+        for ws, entry in newest.items()
+        if ws not in _WORKSPACE_ORDER
+    )
+    return reports
+
+
+def _print_provenance(reports: List[Report]) -> None:
+    """Announce which reports were read, on stderr so piped output stays clean.
+
+    The write time is included because the legs are independent files: if one is
+    left over from an earlier run, the timestamps are what reveal it.
+    """
+    for report in reports:
+        print(
+            f"[{report.workspace}: profile '{report.profile}', written {report.written}]",
+            file=sys.stderr,
+        )
+
+
+def _iter_reported(reports: List[Report]) -> Iterator[Tuple[Report, ET.Element]]:
+    """Yield every ``<testcase>`` across *reports*, paired with its report."""
+    for report in reports:
+        for tc in report.tree.iter("testcase"):
+            yield report, tc
+
+
+def _label(report: Report, reports: List[Report]) -> str:
+    """A workspace prefix, only when more than one report is in play."""
+    return f"[{report.workspace}] " if len(reports) > 1 else ""
 
 
 def _die(message: str) -> None:
@@ -216,23 +301,68 @@ def _captured_output(tc: ET.Element) -> str:
 # ---------------------------------------------------------------------------
 
 
-def cmd_summary(tree: ET.ElementTree, _args: argparse.Namespace) -> None:
-    """Print a summary table: pass / fail / skip / error counts."""
+# Rank used when the same test appears in more than one leg: the worst outcome
+# wins, so a failure in either leg is never masked by a pass in the other.
+_STATUS_RANK = {"pass": 0, "skip": 1, "fail": 2, "error": 3}
+
+
+def _status(tc: ET.Element) -> str:
+    if _is_error(tc):
+        return "error"
+    if _is_failure(tc):
+        return "fail"
+    if _is_skipped(tc):
+        return "skip"
+    return "pass"
+
+
+def _dedup_key(tc: ET.Element) -> str:
+    return f"{tc.get('classname', '')}::{tc.get('name', '')}"
+
+
+def _deduped(reports: List[Report]) -> Tuple[List[Tuple[Report, ET.Element]], int]:
+    """Collapse tests that appear in more than one leg.
+
+    The legs are NOT disjoint: `just test-rust` runs this workspace with
+    `--workspace`, which already covers many platform crates, and the platform
+    leg then re-runs them against a real PostgreSQL. Summing the legs therefore
+    double-counts every shared test — 448 of the platform leg's 506 on a
+    representative run, which inflated the reported total by that much.
+
+    Returns the collapsed (report, testcase) pairs plus the number of tests that
+    were present in more than one leg, so callers can say so rather than leaving
+    a total that silently disagrees with the per-leg blocks.
+    """
+    chosen: dict[str, Tuple[Report, ET.Element]] = {}
+    duplicates = 0
+    for report, tc in _iter_reported(reports):
+        key = _dedup_key(tc)
+        existing = chosen.get(key)
+        if existing is None:
+            chosen[key] = (report, tc)
+            continue
+        duplicates += 1
+        # Worst status wins; on a tie the later leg wins, which is the
+        # dedicated platform run for the `*_pg` corpus (it runs against real
+        # PostgreSQL, where this workspace's copy would skip).
+        if _STATUS_RANK[_status(tc)] >= _STATUS_RANK[_status(existing[1])]:
+            chosen[key] = (report, tc)
+    return list(chosen.values()), duplicates
+
+
+def _tally(testcases) -> Tuple[int, int, int, int, float, dict]:
     passed = failed = skipped = errors = 0
     total_time = 0.0
     suite_stats: dict[str, dict[str, int]] = {}
-
-    for tc in _iter_testcases(tree):
+    for tc in testcases:
         suite = tc.get("classname", "<unknown>")
         stats = suite_stats.setdefault(suite, {"pass": 0, "fail": 0, "skip": 0, "error": 0})
-
         raw_time = tc.get("time")
         if raw_time:
             try:
                 total_time += float(raw_time)
             except ValueError:
                 pass
-
         if _is_error(tc):
             errors += 1
             stats["error"] += 1
@@ -245,62 +375,94 @@ def cmd_summary(tree: ET.ElementTree, _args: argparse.Namespace) -> None:
         else:
             passed += 1
             stats["pass"] += 1
+    return passed, failed, skipped, errors, total_time, suite_stats
 
-    total = passed + failed + skipped + errors
-    print(f"Total : {total}")
+
+def _print_counts(passed: int, failed: int, skipped: int, errors: int, total_time: float) -> None:
+    print(f"Total : {passed + failed + skipped + errors}")
     print(f"Passed: {passed}")
     print(f"Failed: {failed}")
     print(f"Errors: {errors}")
     print(f"Skipped: {skipped}")
     print(f"Time  : {total_time:.2f}s")
 
-    if len(suite_stats) > 1:
-        print("\nPer-suite breakdown:")
-        for suite, s in sorted(suite_stats.items()):
-            counts = ", ".join(
-                f"{k}={v}" for k, v in s.items() if v > 0
+
+def cmd_summary(reports: List[Report], _args: argparse.Namespace) -> None:
+    """Print pass/fail/skip/error counts, per workspace and combined.
+
+    With more than one report the COMBINED block comes first: after a
+    `just test-rust` the question being asked is almost always "did the whole
+    run pass", and a per-leg-only summary answers that wrongly when one leg is
+    green and the other is not.
+    """
+    per_report = [(r, _tally(r.tree.iter("testcase"))) for r in reports]
+
+    if len(reports) > 1:
+        collapsed, duplicates = _deduped(reports)
+        c_passed, c_failed, c_skipped, c_errors, c_time, _ = _tally(tc for _r, tc in collapsed)
+        print("COMBINED (all workspaces, deduplicated)")
+        _print_counts(c_passed, c_failed, c_skipped, c_errors, c_time)
+        if duplicates:
+            print(
+                f"Note  : {duplicates} test(s) ran in both legs and are counted once "
+                "(worst outcome wins)."
             )
-            print(f"  {suite}: {counts}")
+        print()
+
+    for report, (passed, failed, skipped, errors, total_time, suite_stats) in per_report:
+        if len(reports) > 1:
+            print(f"--- {report.workspace} (profile '{report.profile}', {report.written}) ---")
+        _print_counts(passed, failed, skipped, errors, total_time)
+        if len(suite_stats) > 1:
+            print("\nPer-suite breakdown:")
+            for suite, s in sorted(suite_stats.items()):
+                counts = ", ".join(f"{k}={v}" for k, v in s.items() if v > 0)
+                print(f"  {suite}: {counts}")
+        if len(reports) > 1:
+            print()
 
 
-def cmd_failed(tree: ET.ElementTree, _args: argparse.Namespace) -> None:
-    """List failed tests with their failure message (first line)."""
+def cmd_failed(reports: List[Report], _args: argparse.Namespace) -> None:
+    """List failed and errored tests across every selected report."""
     found = False
-    for tc in _iter_testcases(tree):
+    for report, tc in _deduped(reports)[0]:
         if _is_failure(tc) or _is_error(tc):
             found = True
             tag = "FAIL" if _is_failure(tc) else "ERROR"
-            name = _full_name(tc)
-            # Extract first line of failure/error message for a quick summary.
-            elem = tc.find("failure") or tc.find("error")
+            # `find(a) or find(b)` is wrong for Elements: an element with no
+            # children is falsy, so a childless <failure> silently fell through
+            # to <error>. Test explicitly for None.
+            elem = tc.find("failure")
+            if elem is None:
+                elem = tc.find("error")
             message = (elem.get("message", "") if elem is not None else "").split("\n")[0]
-            print(f"[{tag}] {name}")
+            print(f"{_label(report, reports)}[{tag}] {_full_name(tc)}")
             if message:
                 print(f"       {message}")
     if not found:
         print("No failed tests.")
 
 
-def cmd_passed(tree: ET.ElementTree, _args: argparse.Namespace) -> None:
+def cmd_passed(reports: List[Report], _args: argparse.Namespace) -> None:
     """List passed tests with their execution time."""
     found = False
-    for tc in _iter_testcases(tree):
+    for report, tc in _deduped(reports)[0]:
         if _is_passed(tc):
             found = True
-            print(f"{_full_name(tc)}  ({_time_str(tc)})")
+            print(f"{_label(report, reports)}{_full_name(tc)}  ({_time_str(tc)})")
     if not found:
         print("No passed tests.")
 
 
-def cmd_skipped(tree: ET.ElementTree, _args: argparse.Namespace) -> None:
+def cmd_skipped(reports: List[Report], _args: argparse.Namespace) -> None:
     """List skipped tests."""
     found = False
-    for tc in _iter_testcases(tree):
+    for report, tc in _deduped(reports)[0]:
         if _is_skipped(tc):
             found = True
             msg_elem = tc.find("skipped")
             reason = msg_elem.get("message", "") if msg_elem is not None else ""
-            line = _full_name(tc)
+            line = f"{_label(report, reports)}{_full_name(tc)}"
             if reason:
                 line += f"  ({reason})"
             print(line)
@@ -308,34 +470,41 @@ def cmd_skipped(tree: ET.ElementTree, _args: argparse.Namespace) -> None:
         print("No skipped tests.")
 
 
-def cmd_failure_output(tree: ET.ElementTree, _args: argparse.Namespace) -> None:
+def cmd_failure_output(reports: List[Report], _args: argparse.Namespace) -> None:
     """Print captured stdout/stderr for every failed test."""
     found = False
-    for tc in _iter_testcases(tree):
+    for report, tc in _deduped(reports)[0]:
         if _is_failure(tc) or _is_error(tc):
             found = True
-            name = _full_name(tc)
             output = _captured_output(tc)
             print(f"{'=' * 72}")
-            print(f"TEST: {name}")
+            print(f"TEST: {_label(report, reports)}{_full_name(tc)}")
             print(f"{'=' * 72}")
-            if output.strip():
-                print(output)
-            else:
-                print("(no captured output)")
+            print(output if output.strip() else "(no captured output)")
             print()
     if not found:
         print("No failed tests.")
 
 
-def cmd_rerun_filter(tree: ET.ElementTree, _args: argparse.Namespace) -> None:
-    """Print a nextest -E filter expression that selects all failed/errored tests."""
+def cmd_rerun_filter(reports: List[Report], _args: argparse.Namespace) -> None:
+    """Print a nextest -E filter expression selecting all failed/errored tests.
+
+    Deliberately NOT aggregated: the filter is fed to a nextest invocation
+    against ONE workspace, and platform package names match nothing here (nextest
+    exits 4 on an empty selection). When the auto-detected set spans workspaces
+    this narrows to `agent-harbor`, which is the workspace
+    `just test-rust-rerun-failed` runs in; use `--profile` for the other.
+    """
+    selected = [r for r in reports if r.workspace == "agent-harbor"] if len(reports) > 1 else reports
+    if not selected:
+        selected = reports
+
     clauses: List[str] = []
-    for tc in _iter_testcases(tree):
+    for _report, tc in _iter_reported(selected):
         if _is_failure(tc) or _is_error(tc):
             classname = tc.get("classname", "")
             name = tc.get("name", "")
-            # classname is "package::binary" in nextest JUnit; we need just the package.
+            # classname is "package::binary" in nextest JUnit; we need the package.
             pkg = classname.split("::")[0] if classname else ""
             if pkg and name:
                 clauses.append(f"package(={pkg}) & test(={name})")
@@ -346,28 +515,37 @@ def cmd_rerun_filter(tree: ET.ElementTree, _args: argparse.Namespace) -> None:
     print(" | ".join(clauses))
 
 
-def cmd_test_output(tree: ET.ElementTree, args: argparse.Namespace) -> None:
-    """Print captured stdout/stderr for a specific test (substring match)."""
-    needle = args.name.lower()
-    matches: List[ET.Element] = []
-    for tc in _iter_testcases(tree):
-        if needle in _full_name(tc).lower():
-            matches.append(tc)
+def cmd_test_output(reports: List[Report], args: argparse.Namespace) -> None:
+    """Print captured stdout/stderr for a specific test (substring match).
 
+    Deliberately NOT deduplicated: when a test ran in both legs, seeing each
+    leg's output is the point — the platform leg runs the `*_pg` corpus against
+    real PostgreSQL where this workspace's copy does not.
+    """
+    needle = args.name.lower()
+    matches = [
+        (report, tc)
+        for report, tc in _iter_reported(reports)
+        if needle in _full_name(tc).lower()
+    ]
     if not matches:
         _die(f"No test matching '{args.name}' found in the JUnit XML.")
 
-    for tc in matches:
-        name = _full_name(tc)
+    for report, tc in matches:
         output = _captured_output(tc)
+        status = (
+            "FAIL"
+            if _is_failure(tc)
+            else "ERROR"
+            if _is_error(tc)
+            else "SKIP"
+            if _is_skipped(tc)
+            else "PASS"
+        )
         print(f"{'=' * 72}")
-        status = "FAIL" if _is_failure(tc) else "ERROR" if _is_error(tc) else "SKIP" if _is_skipped(tc) else "PASS"
-        print(f"TEST: {name}  [{status}]")
+        print(f"TEST: {_label(report, reports)}{_full_name(tc)}  [{status}]")
         print(f"{'=' * 72}")
-        if output.strip():
-            print(output)
-        else:
-            print("(no captured output)")
+        print(output if output.strip() else "(no captured output)")
         print()
 
 
@@ -385,7 +563,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--profile",
         choices=list(_KNOWN_PROFILES),
         default=None,
-        help="Nextest profile whose JUnit XML to read (default: auto-detect newest).",
+        help=(
+            "Nextest profile whose JUnit XML to read. Default: aggregate the "
+            "newest report from EACH workspace (this one and platform/)."
+        ),
     )
     parser.add_argument(
         "--junit-path",
@@ -426,15 +607,19 @@ def main() -> None:
     parser = _build_parser()
     args = parser.parse_args()
 
-    junit_path = _resolve_junit_path(args.junit_path, args.profile)
-    tree = _parse_xml(junit_path)
+    reports = _resolve_reports(args.junit_path, args.profile)
 
     handler = _DISPATCH.get(args.command)
     if handler is None:
         parser.print_help()
         sys.exit(1)
 
-    handler(tree, args)
+    # rerun-filter emits a shell-consumed expression; keep its stdout clean and
+    # its provenance quiet.
+    if args.command != "rerun-filter":
+        _print_provenance(reports)
+
+    handler(reports, args)
 
 
 if __name__ == "__main__":
