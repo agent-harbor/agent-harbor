@@ -97,6 +97,16 @@ repos:
         files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/run-rustfmt|test_run_rustfmt)\.py)$
         pass_filenames: false
 
+      - id: verify-test-result-aggregation
+        name: verify test-result reader aggregates both workspaces
+        # `just test-rust` runs two nextest legs; the reader must report both.
+        # Reading only the newest file reported the platform leg alone, hiding
+        # this workspace's failures behind a green summary.
+        entry: python3 -m unittest scripts/test_parse_test_results.py
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:parse-test-results|test_parse_test_results)\.py)$
+        pass_filenames: false
+
       # ========================================================================
       # Rust linting
       # ========================================================================
