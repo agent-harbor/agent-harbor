@@ -552,6 +552,62 @@ This document is the **methodology + Phase-1 baseline + 2026-06-01
 measurement pass (partial)** deliverable for M33, extended in M37 with
 the resource-caps + host-starvation guard section above.
 
+### 2026-08-18 production WebUI scheduling evidence
+
+Independent verification used the locally installed cargo-nextest 0.9.143 and
+the immutable source tree resolved by
+`nix eval --raw nixpkgs#cargo-nextest.src.outPath`. Its local documentation at
+`site/src/docs/configuration/per-test-overrides.md` states that each setting
+comes from the first matching override that configures it. The implementation
+at `nextest-runner/src/config/overrides.rs` confirms this by walking overrides
+in order and assigning each still-unset setting once before falling back to the
+profile default.
+
+The exact production selector is now the sole match at global override index
+zero and reserves `num-test-threads`. It defines no local `slow-timeout`: the
+strict profile default remains 30 seconds x 2, exactly 60 seconds, while the
+loop-modes override remains at index two with six workers and its existing
+300-second budget.
+
+Focused verification passed the scheduler regression 1/1 in 0.02 seconds and
+the real offline production build 1/1 in 17.78 seconds, with no timeout. The
+full resource-config target ran 56 tests (55 passed, one failed) and the full
+`cargo-test-catalog` package ran 814 tests (813 passed, one failed); both had
+the same independently known
+`signed_context_postgres_fixtures_share_one_exact_cluster_authority_group`
+assertion, which expects only the production selector rather than both the
+production and loop-modes selectors ahead of its authority allowlist.
+
+The mandatory unqualified `just test-rust` main workspace ran 21,979 tests:
+21,971 passed, eight failed, 93 were skipped by nextest, and 17 were slow. Its
+three setup scripts also passed. The exact failures were
+`e2e_native_tui_question_human_path_claude`,
+`e2e_native_tui_question_human_path_codex`,
+`matrix_native_tui_simple_text`,
+`live_copilot_direct_pty_send_prompt_projects_session_events`,
+`test_native_tui_multi_agent`, `snapshot_indicator_qwen_tui`, the signed-context
+authority-grouping assertion above, and `loop_mode_implement_smart_copilot`.
+No case was terminated by nextest; the live Copilot failure exhausted its own
+90-second direct-PTY deadline. The production build and scheduler regression
+passed again in 7.242 seconds and 0.011 seconds respectively. The platform leg
+was fully green: 505/505 tests passed with zero skipped.
+
+Rustfmt, main and platform Clippy, Taplo parse, and Taplo format checks passed.
+The retained evidence is under
+`target/verification/webui-scheduler-20260818/`: focused regression JUnit
+SHA-256 `4cbd6fab655651973fce66f03c25b343bb433e75b4b758b208be8e62aafe4f8f`,
+real-build JUnit `ef7654bb9d4a9cf823c385ace465990887df02dfdf866f1e7facf5b2e49b0e42`,
+resource-target JUnit
+`44be47ac878f9232bc4a5a00208d9cddef37f2c1e01a728377dca6fb835e1c59`,
+package JUnit `cb75e02ac8c5b2892dc2008153753ca718e0acf037ce6ed13f3e5c7e0b70f7d9`,
+full-run transcript
+`6d5cc43bc6eff58dca5c007eaad53dfa945b861adda04554ac2ecb44aeab6c19`,
+main JUnit `cd340ec18eac8c2923929e2650f57bf76eef07b3923f899f92c80415886253ae`,
+and platform JUnit
+`c38f3196b3f1d4945871ca70702db9b9532c058342e53959ea7f3c85a214c94b`.
+**Status:** independently verified; the production WebUI scheduler fix is
+correct, and no production WebUI regression or nextest timeout remains.
+
 ### What was measured on 2026-06-01
 
 The Tart Ubuntu 24.04 ARM guest (M34 fallback per the doc's

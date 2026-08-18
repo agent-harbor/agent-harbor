@@ -1003,18 +1003,54 @@ fn production_webui_csr_build_is_exclusive_without_weakening_timeout() {
     let root = workspace_root();
     let config = read_nextest_config(&root);
     let overrides = profile_overrides(&config, "default");
+    let exact_matches = overrides
+        .iter()
+        .enumerate()
+        .filter(|(_, override_table)| {
+            override_table.get("filter").and_then(toml::Value::as_str)
+                == Some(PRODUCTION_WEBUI_CSR_BUILD_SELECTOR)
+        })
+        .collect::<Vec<_>>();
+    let loop_modes_matches = overrides
+        .iter()
+        .enumerate()
+        .filter(|(_, override_table)| {
+            override_table.get("filter").and_then(toml::Value::as_str)
+                == Some("package(loop-modes-e2e)")
+        })
+        .collect::<Vec<_>>();
+    let default_timeout = config
+        .get("profile")
+        .and_then(toml::Value::as_table)
+        .and_then(|profiles| profiles.get("default"))
+        .and_then(toml::Value::as_table)
+        .and_then(|profile| profile.get("slow-timeout"));
+    let loop_modes_max_threads = config
+        .get("test-groups")
+        .and_then(toml::Value::as_table)
+        .and_then(|groups| groups.get("loop-modes-e2e"))
+        .and_then(toml::Value::as_table)
+        .and_then(|group| group.get("max-threads"));
     let evidence = format!(
-        "profile.default.slow-timeout = {:#?}\nfirst override = {:#?}\n",
-        config
-            .get("profile")
-            .and_then(toml::Value::as_table)
-            .and_then(|profiles| profiles.get("default"))
-            .and_then(toml::Value::as_table)
-            .and_then(|profile| profile.get("slow-timeout")),
-        overrides.first()
+        "profile.default.slow-timeout = {default_timeout:#?}\n\
+         exact selector indexes = {:?}\nfirst override = {:#?}\n\
+         loop-modes indexes = {:?}\nloop-modes max-threads = {loop_modes_max_threads:#?}\n",
+        exact_matches.iter().map(|(index, _)| index).collect::<Vec<_>>(),
+        overrides.first(),
+        loop_modes_matches.iter().map(|(index, _)| index).collect::<Vec<_>>(),
     );
     let log = write_resource_config_log(&root, "production-webui-csr-build", evidence);
     let context = test_log_context(&log);
+
+    assert_eq!(
+        exact_matches.len(),
+        1,
+        "profile.default must define exactly one exact production WebUI build selector; {context}"
+    );
+    assert_eq!(
+        exact_matches[0].0, 0,
+        "the exact production WebUI build selector must remain at index zero; {context}"
+    );
 
     let override_table = overrides.first().unwrap_or_else(|| {
         panic!("profile.default must define the production WebUI build override; {context}")
@@ -1029,19 +1065,39 @@ fn production_webui_csr_build_is_exclusive_without_weakening_timeout() {
         Some("num-test-threads"),
         "the real Nix production build must run without competing nextest workers; {context}"
     );
+    assert_eq!(
+        override_table.len(),
+        2,
+        "the production WebUI override must configure only its exact filter and all-worker reservation; {context}"
+    );
     assert!(
         !override_table.contains_key("slow-timeout"),
         "the scheduler fix must not extend the production-build timeout; {context}"
     );
 
-    let default_timeout = config
-        .get("profile")
+    let default_timeout = default_timeout
         .and_then(toml::Value::as_table)
-        .and_then(|profiles| profiles.get("default"))
-        .and_then(toml::Value::as_table)
-        .and_then(|profile| profile.get("slow-timeout"))
-        .and_then(toml::Value::as_table)
-        .expect("profile.default slow-timeout must be configured");
+        .unwrap_or_else(|| panic!("profile.default slow-timeout must be configured; {context}"));
+    assert_eq!(
+        default_timeout.len(),
+        3,
+        "profile.default slow-timeout must retain only period, termination count, and grace period; {context}"
+    );
+    assert_eq!(
+        default_timeout.get("period").and_then(toml::Value::as_str),
+        Some("30s"),
+        "profile.default must still mark the production build slow after 30s; {context}"
+    );
+    assert_eq!(
+        default_timeout.get("terminate-after").and_then(toml::Value::as_integer),
+        Some(2),
+        "profile.default must still terminate the production build after two 30s periods; {context}"
+    );
+    assert_eq!(
+        default_timeout.get("grace-period").and_then(toml::Value::as_str),
+        Some("10s"),
+        "profile.default must retain its 10s termination grace period; {context}"
+    );
     let period = default_timeout
         .get("period")
         .and_then(toml::Value::as_str)
@@ -1055,6 +1111,70 @@ fn production_webui_csr_build_is_exclusive_without_weakening_timeout() {
         period.as_secs().saturating_mul(terminate_after as u64),
         60,
         "the production-build scheduler fix must preserve the strict 60s ceiling; {context}"
+    );
+
+    assert_eq!(
+        loop_modes_matches.len(),
+        1,
+        "profile.default must retain exactly one loop-modes override; {context}"
+    );
+    assert_eq!(
+        loop_modes_matches[0].0, 2,
+        "the loop-modes override must remain after the production WebUI and pgcrypto authority rules; {context}"
+    );
+    let loop_modes_override = loop_modes_matches[0].1;
+    assert_eq!(
+        loop_modes_override.len(),
+        3,
+        "the loop-modes override must retain only its filter, resource group, and timeout; {context}"
+    );
+    assert_eq!(
+        loop_modes_override.get("test-group").and_then(toml::Value::as_str),
+        Some("loop-modes-e2e"),
+        "the scheduler move must preserve the loop-modes resource group; {context}"
+    );
+    assert_eq!(
+        loop_modes_max_threads.and_then(toml::Value::as_integer),
+        Some(6),
+        "the scheduler move must preserve the loop-modes group capacity; {context}"
+    );
+    let loop_modes_timeout = loop_modes_override
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .unwrap_or_else(|| panic!("loop-modes slow-timeout must remain configured; {context}"));
+    assert_eq!(
+        loop_modes_timeout.len(),
+        3,
+        "loop-modes slow-timeout must retain only period, termination count, and grace period; {context}"
+    );
+    assert_eq!(
+        loop_modes_timeout.get("period").and_then(toml::Value::as_str),
+        Some("60s"),
+        "loop-modes must retain its 60s timeout period; {context}"
+    );
+    assert_eq!(
+        loop_modes_timeout.get("terminate-after").and_then(toml::Value::as_integer),
+        Some(5),
+        "loop-modes must retain its five-period timeout; {context}"
+    );
+    assert_eq!(
+        loop_modes_timeout.get("grace-period").and_then(toml::Value::as_str),
+        Some("10s"),
+        "loop-modes must retain its 10s termination grace period; {context}"
+    );
+    let loop_modes_period = loop_modes_timeout
+        .get("period")
+        .and_then(toml::Value::as_str)
+        .and_then(|value| parse_timeout_duration(value).ok())
+        .expect("loop-modes slow-timeout period must parse");
+    let loop_modes_terminate_after = loop_modes_timeout
+        .get("terminate-after")
+        .and_then(toml::Value::as_integer)
+        .expect("loop-modes slow-timeout terminate-after missing");
+    assert_eq!(
+        loop_modes_period.as_secs().saturating_mul(loop_modes_terminate_after as u64),
+        300,
+        "the scheduler move must preserve the loop-modes 300s budget; {context}"
     );
 }
 

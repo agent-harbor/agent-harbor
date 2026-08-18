@@ -236,7 +236,8 @@ loop-modes-e2e = { max-threads = 6 }
 # core and the shared Nix store with unrelated process-heavy tests until this
 # strict 60s test timeout expires. Reserve the scheduler while this one exact
 # production build runs; keep the default timeout so a stalled Nix build still
-# fails promptly.
+# fails promptly. This exact selector stays first so no present or future
+# broader override can preempt its full-worker reservation.
 filter = 'package(ah-vm-recipe) & binary(agent_harbor_recipe) & test(production_webui_csr_builds_offline_with_complete_yarn_cache)'
 threads-required = "num-test-threads"
 
