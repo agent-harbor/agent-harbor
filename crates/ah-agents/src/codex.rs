@@ -712,15 +712,19 @@ fn collect_codex_auth_api_key_material(
 /// auth from the presence of a key, and without one falls back to ChatGPT OAuth
 /// — whose endpoints are fixed, so the base-URL override would be ignored and
 /// the traffic would go to OpenAI. Listed in
-/// [`codex_api_key_is_known_placeholder`] so it can never be mistaken for a
-/// usable credential against the real provider.
-pub(crate) const CODEX_PLACEHOLDER_API_KEY: &str = "ah-mock-api-key";
+/// [`crate::llm_credentials::KNOWN_PLACEHOLDER_API_KEYS`] so it can never be
+/// mistaken for a usable credential against the real provider.
+pub(crate) use crate::llm_credentials::CODEX_PLACEHOLDER_API_KEY;
 
+/// The one list lives in [`crate::llm_credentials`].
+///
+/// This was a second copy of the same strings, kept in step with `ah-cli`'s
+/// `api_key_is_known_placeholder` by hand. A security-relevant list with two
+/// owners drifts, and the copy that drifts LOW is the one that lets a
+/// placeholder through as a usable credential — so the values have one owner
+/// and both callers ask it.
 fn codex_api_key_is_known_placeholder(api_key: &str) -> bool {
-    matches!(
-        api_key.trim(),
-        "test-api-key" | CODEX_PLACEHOLDER_API_KEY | "mock-key" | "agent-harbor-custom-llm-api-key"
-    )
+    crate::llm_credentials::is_known_placeholder_api_key(api_key)
 }
 
 /// Codex CLI agent executor
@@ -1432,8 +1436,18 @@ impl AgentExecutor for CodexAgent {
         // Extra-contributed skills). Finalizing it here — rather than deep in
         // the custom-API branch — is what lets `configure_mcp_servers` and the
         // skill installer target the correct home.
+        // M11: the same fence Claude has had. An explicit auth input — a key
+        // configured for this launch, or one the operator exported in any form
+        // Codex accepts — makes the session self-contained, so the developer's
+        // real `~/.codex` must not also be projected into the session home.
+        // Without this, every proxied Codex session copied `auth.json` and
+        // `config.toml` out of the developer's home into a temporary directory
+        // it had no need for.
+        let should_copy_credentials = config.copy_credentials
+            && config.api_key.is_none()
+            && !config.has_operator_auth_env("codex");
         let codex_home = if using_custom_home {
-            prepare_session_codex_home(&config.home_dir, config.copy_credentials).await?
+            prepare_session_codex_home(&config.home_dir, should_copy_credentials).await?
         } else if api_server.is_some() {
             host_home_custom_api_codex_home(&config.home_dir)?
         } else {

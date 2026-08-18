@@ -416,6 +416,19 @@ pub fn read_check_as_user(user: &str, path: &Path) -> std::result::Result<(), St
     probe.map_err(|err| err.to_string())
 }
 
+/// Map the `--identity-source` tag back onto the enum, for the diagnostic.
+///
+/// The flag is informational to the wrapper, so an unrecognised value is not an
+/// error: it falls back to `Configured`, the tag's own default.
+fn identity_source_tag_to_source(tag: &str) -> ah_core::session_identity::SessionIdentitySource {
+    use ah_core::session_identity::SessionIdentitySource;
+    match tag.trim() {
+        "local-requester" => SessionIdentitySource::LocalRequester,
+        "inferred-from-workspace" => SessionIdentitySource::InferredFromWorkspace,
+        _ => SessionIdentitySource::Configured,
+    }
+}
+
 /// `ah server run-as-user` — internal helper, hidden from `--help`.
 #[derive(Debug, Clone, Args)]
 pub struct RunAsUserArgs {
@@ -463,6 +476,24 @@ impl RunAsUserArgs {
     pub fn run_sync(self) -> Result<()> {
         if self.command.is_empty() {
             bail!("run-as-user: command is empty");
+        }
+
+        // M13: the wrapper is the privilege boundary, so it asks the question
+        // itself rather than trusting its caller to have asked. `--user SYSTEM`
+        // used to fail late and incidentally — no WTS logon session belongs to
+        // a service account, so the token lookup happened to fail — and
+        // `BUILTIN\Administrators` failed with "no logon session for that
+        // name" when the real fault is that it is a GROUP. Both are now
+        // refused up front, by name, with a diagnostic that says which.
+        if let Some(principal) = ah_core::session_identity::privileged_principal(&self.user) {
+            bail!(
+                "{}",
+                ah_core::session_identity::SessionIdentityError::PrivilegedIdentityRefused {
+                    user: self.user.clone(),
+                    source: identity_source_tag_to_source(&self.identity_source),
+                    principal,
+                }
+            );
         }
 
         let token = primary_token_for_user(&self.user)

@@ -110,9 +110,37 @@ purposes — Copilot's GitHub identity (`GH_TOKEN`) versus its BYOK provider key
 (`COPILOT_PROVIDER_API_KEY`) — each is decided on its own, so a user with only
 one of them still gets a launchable session.
 
-This precedence is a property of the launch, not of one entry point: `ah ask`'s
-agent dispatch and `ah agent start`'s session must apply it identically, and an
-agent that one of them can pin must be pinnable by the other.
+**Placeholders are a named, closed set.** A value invented so a binary will
+start is only distinguishable from a credential if the code can tell which one
+it is holding, and the value crosses process boundaries: the REST server
+assembles `ah agent start --llm-api-key <key>`, and the flag arrives at the
+launcher as an ordinary string with nothing beside it saying what kind of value
+it is. So Agent Harbor keeps **one registry** of the placeholders it issues —
+the ask dispatch's, the custom-endpoint one, Codex's ApiKey-selection one, and
+the REST server's `default-llm-provider-url` stand-in — and a key matching it is
+typed as a placeholder however it arrived. The same registry decides what may be
+sent to a remote executor, and what an unattended Codex launch may present to
+the real provider; a second copy of a list like that drifts, and the copy that
+drifts low is the one that lets a fake credential be treated as a real one.
+
+Note what the REST server's stand-in means: a deployment that declares a default
+**endpoint** (`execution.default-llm-provider-url`) has not thereby declared a
+default **credential**. The injected key is a placeholder, so it does not
+displace one the operator exported.
+
+**An explicit auth input also stops the session home being seeded from the real
+one.** When a launch has a credential — configured for it, or exported by the
+operator in any form the CLI accepts — it is self-contained, so the launcher
+does **not** copy the developer's real agent home (`~/.claude`, `~/.codex`,
+`~/.gemini`, Copilot's and Amp's state) into the session's isolated home. Doing
+so would add a second, unasked-for credential to a session that already has one.
+This fence is asked off the same per-agent table as the precedence above, so it
+holds for every agent rather than for whichever one it was first written for.
+
+This precedence is a property of the launch, not of one entry point: all three
+launch paths — `ah ask`'s agent dispatch, `ah agent start`'s session, and the
+REST server's task executor — must apply it identically, and an agent that one
+of them can pin must be pinnable by the others.
 
 See also [Credentials Management](Credentials-Management.md#credential-precedence-for-proxied-agent-sessions).
 

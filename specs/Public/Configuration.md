@@ -127,6 +127,10 @@ Configuration keys are therefore split into two classes:
     automatically: it is reported by `ah config --explain-security` as coming
     from an untrusted scope, and hosts that clone untrusted repositories should
     pin it with `enforced = ["agent-session-user"]` at the system or user scope.
+    What _is_ automatic is a deny-list: a value naming a machine service
+    account, the superuser, or a group is refused outright and unconditionally,
+    at every identity source and with no configuration switch that could turn
+    the refusal off.
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
@@ -1262,6 +1266,46 @@ escalation attempt; treat a repo-scoped value as a request, and pin the key with
 `enforced = ["agent-session-user"]` at the system or user scope on any host where
 untrusted repositories are cloned. See
 [Non-overridable pins](#non-overridable-pins-generalized).
+
+**Privileged principals are refused outright.** Account names have no lattice
+ordering — "is `alice` less privileged than `bob`?" is not a question
+configuration can answer — so there is no monotonic floor for this key of the
+kind `sandbox.mode` gets. What there _is_ is a deny-list of the principals that
+are never a correct answer, and a resolved identity matching it is **refused
+with a diagnostic**, at every one of the three sources:
+
+- **machine service accounts** — `NT AUTHORITY\SYSTEM` (and the bare `SYSTEM`,
+  `LocalSystem`, the SID `S-1-5-18`), `LOCAL SERVICE`, `NETWORK SERVICE`, and
+  any `NT SERVICE\*` identity;
+- **the superuser** — `root`, and on Unix any account whose uid is 0 whatever it
+  is named (an alias entry in `/etc/passwd` is caught by the passwd lookup, not
+  by the name);
+- **groups and aliases** — `BUILTIN\Administrators`, `Domain Admins`,
+  `Everyone`, `wheel`, and their SIDs. No process can be created as a group, and
+  this is the value source 3 produces routinely: a directory created by a
+  LocalSystem service has `BUILTIN\Administrators` as its owner, because that is
+  a LocalSystem token's default owner. It is now diagnosed as the category error
+  it is rather than failing later with "no logon session for that name".
+
+Matching is case-insensitive and ignores a `DOMAIN\` qualifier, so no spelling
+of a denied principal gets through. A _named human administrator_ (`alice`,
+`Administrator`, `admin`) is **not** refused: it is a real, spawnable account,
+refusing it would break the single-account Windows workstation where the
+logged-on user is the machine's administrator, and deciding it is "too
+privileged" is exactly the judgement configuration cannot make.
+
+**The refusal is unconditional and has no configuration switch.** That is
+deliberate: the value it guards can come from a repository-scoped
+`.agents/config.toml`, and a refusal that the same untrusted layer could turn
+off would not be a refusal. It is enforced in four places, so no single caller
+can skip it — the identity resolver, the `run-as-user` wrapper, the
+`drop-privs-exec` wrapper, and the privilege-drop target used by the daemon's
+ancillary `git` invocations, which narrows to the built-in `agent` account
+rather than honouring a denied name.
+
+The deny-list bounds the damage; it does not replace the pin. A repo-scoped
+value naming another _ordinary_ account on the host is still a redirection, and
+`enforced = ["agent-session-user"]` is still the answer to it.
 
 **Platform behaviour**:
 

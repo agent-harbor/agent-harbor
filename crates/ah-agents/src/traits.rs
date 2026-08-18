@@ -619,13 +619,55 @@ impl AgentLaunchConfig {
     }
 
     /// What this launch has to offer the agent as its provider credential.
+    ///
+    /// A key that is one of [`crate::llm_credentials::KNOWN_PLACEHOLDER_API_KEYS`]
+    /// is a placeholder WHOEVER SET IT and however it arrived — through
+    /// [`Self::placeholder_api_key`], through [`Self::api_key`], or through a
+    /// `--llm-api-key` on a command line assembled by another Agent Harbor
+    /// component. That matters because the value crosses a process boundary on
+    /// the way here: the REST executor's `--llm-api-key default-key` reaches
+    /// this builder as an ordinary string, and typing it from the string is the
+    /// only way the "a placeholder never displaces the operator's credential"
+    /// rule survives the trip.
     pub fn credential(&self) -> crate::llm_credentials::AgentCredential {
         use crate::llm_credentials::AgentCredential;
         match &self.api_key {
             None => AgentCredential::Inherit,
-            Some(key) if self.api_key_is_placeholder => AgentCredential::Placeholder(key.clone()),
+            Some(key)
+                if self.api_key_is_placeholder
+                    || crate::llm_credentials::is_known_placeholder_api_key(key) =>
+            {
+                AgentCredential::Placeholder(key.clone())
+            }
             Some(key) => AgentCredential::Configured(key.clone()),
         }
+    }
+
+    /// True when the operator has already supplied `agent_name`'s credential in
+    /// any form its CLI accepts — this launch's own `env_vars` first, then the
+    /// process environment.
+    ///
+    /// The launcher's fence against projecting the developer's REAL agent home
+    /// into an isolated session home: an explicit auth input makes the launch
+    /// self-contained, so copying `~/.codex` / `~/.gemini` / … into it adds a
+    /// second credential nobody asked for. See
+    /// [`crate::llm_credentials::operator_supplied_credential`].
+    pub fn has_operator_auth_env(&self, agent_name: &str) -> bool {
+        crate::llm_credentials::operator_supplied_credential(agent_name, &|name| {
+            self.exported_credential(name)
+        })
+    }
+
+    /// What the operator put in `name` — this launch's `env_vars` (which are
+    /// applied to the child after the credential) first, then the process
+    /// environment. Blank counts as unset.
+    fn exported_credential(&self, name: &str) -> Option<String> {
+        self.env_vars
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .or_else(|| crate::llm_credentials::exported_in_process_env(name))
     }
 
     /// The value to export for `var` when launching `agent_name`, or `None` to
@@ -637,12 +679,7 @@ impl AgentLaunchConfig {
     pub fn credential_for_var(&self, agent_name: &str, var: &str) -> Option<String> {
         let credential = self.credential();
         crate::llm_credentials::credential_for_var(agent_name, var, &credential, &|name| {
-            self.env_vars
-                .iter()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-                .or_else(|| crate::llm_credentials::exported_in_process_env(name))
+            self.exported_credential(name)
         })
     }
 
@@ -820,5 +857,51 @@ mod tests {
             configured.credential_for_var("amp", "AMP_API_KEY"),
             Some("sk-deployment".to_string())
         );
+    }
+
+    /// A known placeholder set through `api_key` is still a placeholder.
+    ///
+    /// The REST executor assembles `ah agent start --llm-api-key default-key`,
+    /// and the flag lands in `api_key` with no flag beside it saying what kind
+    /// of value it is. Typing it from the VALUE is what stops the third launch
+    /// path from silently overwriting the operator's own credential with the
+    /// stand-in the deployment injected for a key it never configured.
+    #[test]
+    fn a_known_placeholder_is_typed_as_one_however_it_arrived() {
+        use crate::llm_credentials::{AgentCredential, KNOWN_PLACEHOLDER_API_KEYS};
+
+        for placeholder in KNOWN_PLACEHOLDER_API_KEYS {
+            assert_eq!(
+                AgentLaunchConfig::new("/tmp/h").api_key(*placeholder).credential(),
+                AgentCredential::Placeholder(placeholder.to_string()),
+                "{placeholder} reached `api_key` as a bare string and must still be a placeholder"
+            );
+        }
+
+        // …and it therefore does not displace a credential the operator named.
+        let config = AgentLaunchConfig::new("/tmp/h")
+            .api_key("default-key")
+            .env("ANTHROPIC_API_KEY", "sk-ant-the-operators-own");
+        assert_eq!(
+            config.credential_for_var("claude", "ANTHROPIC_API_KEY").as_deref(),
+            Some("sk-ant-the-operators-own")
+        );
+    }
+
+    /// The copy fence sees this launch's own `env_vars` as well as the process
+    /// environment, so a credential named for THIS launch counts.
+    ///
+    /// The negative direction is asserted against the pure predicate in
+    /// `llm_credentials`, which takes the environment as a parameter: this one
+    /// reads the real process environment, and a developer box that exports
+    /// `OPENAI_API_KEY` would make "nothing is supplied" untrue for reasons
+    /// that have nothing to do with the code under test.
+    #[test]
+    fn a_launch_env_credential_counts_as_an_explicit_auth_input() {
+        let config = AgentLaunchConfig::new("/tmp/h").env("CODEX_API_KEY", "theirs");
+        assert!(config.has_operator_auth_env("codex"));
+        // An agent with no credential role table has nothing to have supplied,
+        // whatever the ambient environment holds.
+        assert!(!config.has_operator_auth_env("bogus-agent"));
     }
 }

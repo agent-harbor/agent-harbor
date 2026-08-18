@@ -1058,7 +1058,7 @@ and a milestone closed through =ah milestone complete=.
 - [X] No test asserts less than it did before this milestone
 
 *** Outstanding Tasks
-- [ ] The placeholder-key fence is CLAUDE's only. =claude.rs= gates the
+- [X] The placeholder-key fence is CLAUDE's only. =claude.rs= gates the
   credential projection on an explicit auth input
   (=has_auth_env_override= over =ANTHROPIC_API_KEY= and its siblings), so
   the placeholder key genuinely stops =prepare_session_claude_home=
@@ -1073,7 +1073,24 @@ and a milestone closed through =ah milestone complete=.
   process is the scripted shim), so this leaks no credential off the
   machine, but the fence is one agent wide where the text above reads as
   five. Closing it means giving codex — and gemini, copilot and amp —
-  claude's auth-override check
+  claude's auth-override check.
+
+  CLOSED. Not resolved by =32bf5f047=: that commit reworked which VALUE
+  goes into a credential variable, and this item is about whether the
+  developer's real agent HOME is copied — a different decision, in a
+  different place, which =32bf5f047= did not touch. It is resolved now.
+  The predicate moved onto the role table
+  (=llm_credentials::operator_supplied_credential=, reached through
+  =AgentLaunchConfig::has_operator_auth_env=), so the fence and the
+  credential decision consult the SAME per-agent table and cannot disagree
+  about which variables count as "the operator supplied one". =claude.rs='s
+  hand-rolled four-name list is gone — the role table's =vars= +
+  =equivalents= for =claude= are exactly those four names — and
+  =codex.rs=, =gemini.rs=, =copilot.rs= and =amp.rs= now apply the same
+  =copy_credentials && api_key.is_none() && !has_operator_auth_env(agent)=
+  gate claude always had. The matrix exports every credential the CLI would
+  accept (=provider_pinning_env=), so under this fence no matrix case
+  copies a real agent home at all
 - [ ] =final_task_status_from_session_records= keys "this session does not
   decide the task" on =role.is_some()=, which is BROADER than "SDK
   sub-session". Two other things carry a role: the executor startup anchor
@@ -1573,7 +1590,7 @@ cost six added feature flags on =ah-cli= (=Win32_Security_Authorization=,
   recorder callers rather than the tree. Closing this properly means either
   routing those paths through a common guarded spawn, or calling
   =guard_agent_spawn= from each of them.
-- *Nothing rejects a service/privileged account as the RESOLVED identity.*
+- *[CLOSED] Nothing rejects a service/privileged account as the RESOLVED identity.*
   The guard asks whether the *spawning* process holds a service token; it
   does not ask whether the account it was told to run as is one.
   =resolve_session_identity= returns whatever name it is given, and
@@ -1595,6 +1612,49 @@ cost six added feature flags on =ah-cli= (=Win32_Security_Authorization=,
   accounts (=S-1-5-18/19/20=, uid 0) in =resolve_session_identity= is the
   cheap fix and belongs with the allowed-account-set design the clamp item
   below describes.
+
+  RESOLVED. =ah_core::session_identity::privileged_principal= is the
+  deny-list, classifying a name as =ServiceAccount= (=SYSTEM=,
+  =NT AUTHORITY\SYSTEM=, =LocalSystem=, =LOCAL SERVICE=,
+  =NETWORK SERVICE=, =NT SERVICE\*=, =S-1-5-18/19/20=), =Superuser=
+  (=root=) or =GroupOrAlias= (=BUILTIN\Administrators=, =Domain Admins=,
+  =Everyone=, =wheel=, =S-1-5-32-544=, …). Matching is case-insensitive and
+  domain-qualifier-insensitive, so no spelling gets through; a NAMED human
+  administrator (=Administrator=, =admin=, =alice=) is deliberately NOT
+  refused, because it is a real spawnable account and "too privileged" is
+  the judgement configuration cannot make. It is applied in four places, so
+  no single caller can skip it:
+  1. =resolve_session_identity= — at EVERY source, not only source 1. Source
+     3 produces =BUILTIN\Administrators= routinely without any attacker, and
+     it is now diagnosed as the category error it is rather than failing
+     later with "no logon session for that name".
+  2. =resolve_for_agent_spawn= — additionally asks the passwd database
+     whether the resolved account is uid 0 under another name, because on
+     Unix the privilege is in the uid, not the string. This is what closes
+     the =agent-session-user = "root"= hole: the spawn is refused before
+     =should_drop_to_agent= is ever consulted.
+  3. =run-as-user= (Windows) and =drop-privs-exec= (Unix) — each wrapper IS
+     a privilege boundary, so each asks for itself rather than trusting its
+     caller; =drop-privs-exec= also refuses uid 0.
+  4. =drop_privs_target_account= — the daemon's ancillary =git= invocations
+     and credential-file writes NARROW to the built-in =agent= account when
+     the configured value is denied, rather than failing: a repo-scoped
+     =root= there was an escalation relative to the unset key, and narrowing
+     is the safe direction for a path that is not spawning an agent.
+  The refusal has no configuration switch, deliberately: the value it guards
+  is settable from a repository-scoped =.agents/config.toml=, so a switch
+  the same untrusted layer could flip would not be a refusal. =enforced= is
+  still the right lever for the case the deny-list cannot cover — a repo
+  redirecting the session to another ORDINARY account — and
+  =specs/Public/Configuration.md= §"Agent session identity" now says both.
+  Tests: =a_privileged_configured_identity_is_refused_rather_than_honoured=,
+  =an_inferred_or_requested_privileged_identity_is_refused_too=,
+  =the_production_entry_point_refuses_a_privileged_identity=,
+  =an_ordinary_configured_identity_still_resolves=,
+  =a_privileged_session_user_never_becomes_the_drop_privs_target= (compiled
+  and run on Windows although it guards a Unix arm — see the "Unix path is
+  neither compiled nor run" item), plus the deny-list's own spelling and
+  diagnostic tests in =ah-core=. Each fails if the refusal is removed.
 - *A headless Windows executor cannot run any session at all.* Fail-closed
   is correct, but note what it costs. The daemon's origin is =Remote= by
   default, so source 3 infers the workspace owner, and =run-as-user= then
@@ -1645,6 +1705,13 @@ cost six added feature flags on =ah-cli= (=Win32_Security_Authorization=,
   =enforced = ["agent-session-user"]= at the system or user scope. A real
   clamp would need a notion of an allowed-account set, which is a design
   decision beyond M13's scope.
+
+  PARTIALLY ADDRESSED. The item above adds the protection that IS available
+  without a lattice: an unconditional deny-list of the principals that are
+  never a correct answer. What remains open is exactly the part that needs
+  the ordering — a repo-scoped value naming another ORDINARY account is
+  still a redirection the deny-list cannot judge, and =enforced= is still
+  the answer to it. The allowed-account set remains the design decision.
 - *Only the =ExecuteAgent= pull-RPC path resolves an identity.* That is the
   daemon's sole agent-spawn path and it is always =Remote=, so identity source
   2 has no *production* call site yet — it is implemented, unit-tested, and
@@ -2273,6 +2340,68 @@ developers whose accounts would be spent. It is now opt-IN
 (`AH_RUN_LIVE_BROWSER_TESTS`), which the `test:live*` scripts set.
 
 *** Outstanding Tasks
+
+**** CLOSED — the REST executor was the third launch path, and was left out of the credential precedence
+`32bf5f047` gave `ah ask`'s dispatch and `ah agent start`'s session one
+shared decision about which credential a proxied agent presents
+(`ah_agents::llm_credentials`), and left the REST server's task executor
+— `configure_llm_provider_env_vars`, the same function defect 8 above is
+about — writing `llm_provider.api_key` into every credential variable
+unconditionally. Its key is `"default-key"` whenever the deployment
+declared only `execution.default-llm-provider-url`, injected at
+`handlers/tasks.rs`: a deployment that declares a default ENDPOINT has
+not thereby declared a default CREDENTIAL, and that literal was being
+typed as one.
+
+*The claim that its behaviour was unchanged holds, but not for the
+reason recorded.* The executor's `env_vars` do not reach the launcher as
+`AgentLaunchConfig::env_vars` — they are set on the `ah agent record`
+process (`agent_executor.rs`, `cmd.env` per entry) and reach the agent by
+INHERITANCE, and the launcher's own `cmd.env("ANTHROPIC_API_KEY", …)`
+overrides an inherited value rather than losing to it. The behaviour was
+unchanged because the two values were IDENTICAL: the executor also passes
+`--llm-api-key <same key>`, which the launcher typed as `Configured`. So
+the ordering was not what preserved it, and the second half of the fix
+follows from that: the flag has to be typed too.
+
+Both halves are in:
+- `configure_llm_provider_env_vars` now routes every credential variable
+  through `llm_credentials::credential_for_var`, off an `AgentCredential`
+  built from the value (`provider_credential`) — so `default-key` is a
+  `Placeholder` and a key a caller actually named is `Configured`. Agents
+  with no role table (`opencode`, `goose`, `grok`, the generic arm) keep
+  the unconditional write rather than being handed a guess about which of
+  their variables are aliases.
+- `AgentLaunchConfig::credential()` types a key as a placeholder when the
+  VALUE is one, not only when the builder said so. The value crosses a
+  process boundary — the REST executor assembles a command line — and a
+  flag arriving as a bare string is the form the rule has to survive.
+
+**** CLOSED — two independent copies of the placeholder list
+`ah-cli`'s `api_key_is_known_placeholder` and `ah-agents`'
+`codex_api_key_is_known_placeholder` each carried their own copy of the
+same strings. The list decides whether a value may be sent to a remote
+executor, whether an unattended Codex launch may proceed against the real
+provider, and (now) whether a value may displace an operator's
+credential; two owners drift, and the copy that drifts LOW is the one
+that lets a fake credential be treated as a real one.
+
+There is now one registry, in `ah_agents::llm_credentials`, and both
+callers ask it. It also names the placeholders that had been bare
+literals scattered across three crates — the ask dispatch's
+`ah-proxy-managed`, the custom-endpoint `agent-harbor-custom-llm-api-key`,
+Codex's `ah-mock-api-key` and the REST server's `default-key` — and
+distinguishes the ones Agent Harbor ISSUES from the generic test values.
+
+*The remote-executor DECISION is preserved, not merged.* A remote agent
+runs on another machine where the local operator's environment does not
+apply, so passing the placeholder there is correct and stays correct.
+What changed is only which values that covers: it was a literal equality
+against the one AH-issued placeholder that existed at the time, and is
+now "any placeholder Agent Harbor issued", which is the same reasoning
+applied to the same set. Generic test values are still refused
+(`remote_credentials_for_config_rejects_qwen_generic_placeholder_with_custom_api`),
+and a placeholder with no custom endpoint is still refused.
 
 **** CLOSED — eight cases passed while running an agent they did not name
 Found by reading the mock's request log for every case in a full run

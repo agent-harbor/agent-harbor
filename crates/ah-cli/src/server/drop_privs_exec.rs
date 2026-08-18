@@ -89,9 +89,34 @@ impl DropPrivsExecArgs {
             bail!("drop-privs-exec: command is empty");
         }
 
+        // M13: this wrapper IS the privilege boundary, so it asks the question
+        // itself rather than trusting its caller to have asked. A "drop" to
+        // root is not a drop, and `agent-session-user` — the value that decides
+        // the target — is settable by a repository-scoped `.agents/config.toml`.
+        if let Some(principal) = ah_core::session_identity::privileged_principal(&self.user) {
+            bail!(
+                "drop-privs-exec: refusing to run as '{}': that is {}. See \
+                 specs/Public/Configuration.md 'Agent session identity'.",
+                self.user,
+                principal.explanation()
+            );
+        }
+
         let user = User::from_name(self.user.as_str())
             .with_context(|| format!("look up user '{}' in passwd db", self.user))?
             .ok_or_else(|| anyhow::anyhow!("user '{}' not found in passwd database", self.user))?;
+
+        // …and the same question of the passwd database, because on Unix the
+        // privilege is in the uid rather than in the string: an account spelled
+        // anything at all with uid 0 is the superuser.
+        if user.uid.is_root() {
+            bail!(
+                "drop-privs-exec: refusing to run as '{}': it is uid 0, so this would not be a \
+                 privilege drop at all. See specs/Public/Configuration.md 'Agent session \
+                 identity'.",
+                self.user
+            );
+        }
 
         // Resolve HOME (override > passwd entry).
         let home_path = self.home.clone().unwrap_or_else(|| user.dir.clone());

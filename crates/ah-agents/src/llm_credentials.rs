@@ -6,8 +6,9 @@
 //! Pinning an agent at Agent Harbor's LLM proxy is unconditional: the base-URL
 //! variables in `specs/Public/LLM-Request-Capture.md` are always set, so the
 //! traffic always reaches the proxy. The CREDENTIAL is not unconditional, and
-//! this module is the one place that decides it — for both launch paths, so
-//! `ah ask`'s dispatch and `ah agent start`'s session cannot drift apart.
+//! this module is the one place that decides it — for all three launch paths,
+//! so `ah ask`'s dispatch, `ah agent start`'s session and the REST server's
+//! task executor cannot drift apart.
 //!
 //! The precedence, stated in
 //! `specs/Public/LLM-Request-Capture.md` §"Credential precedence for a proxied
@@ -29,6 +30,72 @@
 //! The distinction between (1) and (3) is why this is not an `Option<String>`.
 //! A placeholder is not a credential; treating the two alike is what silently
 //! replaced an operator's real key with the literal `ah-proxy-managed`.
+
+/// The placeholder `ah ask`'s dispatch hands a proxied agent CLI.
+pub const PROXY_PLACEHOLDER_API_KEY: &str = "ah-proxy-managed";
+
+/// The placeholder `ah agent start` hands a session pinned at a custom
+/// `--llm-api` endpoint for which no credential was configured.
+pub const CUSTOM_LLM_API_PLACEHOLDER_KEY: &str = "agent-harbor-custom-llm-api-key";
+
+/// The placeholder `ah-agents`' Codex launcher writes so Codex selects ApiKey
+/// auth (and therefore honours the base-URL override) rather than falling back
+/// to ChatGPT OAuth, whose endpoints are fixed.
+pub const CODEX_PLACEHOLDER_API_KEY: &str = "ah-mock-api-key";
+
+/// The placeholder the REST server injects with its
+/// `execution.default-llm-provider-url`. A deployment that declares a default
+/// ENDPOINT has not thereby declared a default CREDENTIAL, and this literal is
+/// what stands in for the one it did not declare.
+pub const REST_DEFAULT_PROVIDER_PLACEHOLDER_KEY: &str = "default-key";
+
+/// Every placeholder Agent Harbor ISSUES ITSELF when it pins an agent at an
+/// endpoint of its own choosing.
+///
+/// Distinguished from the generic test values in [`KNOWN_PLACEHOLDER_API_KEYS`]
+/// because these travel WITH an explicit endpoint: sending one to a remote
+/// executor that was also told which endpoint to use is coherent, whereas
+/// sending `test-api-key` is a launch that will fail at the provider.
+pub const AH_ISSUED_PLACEHOLDER_API_KEYS: &[&str] = &[
+    PROXY_PLACEHOLDER_API_KEY,
+    CUSTOM_LLM_API_PLACEHOLDER_KEY,
+    CODEX_PLACEHOLDER_API_KEY,
+    REST_DEFAULT_PROVIDER_PLACEHOLDER_KEY,
+];
+
+/// Every value that is a start-it-up PLACEHOLDER wherever it appears, and
+/// therefore never a credential.
+///
+/// **One list, deliberately.** This is a security-relevant set — it decides
+/// whether a value may be sent to a remote executor, whether an unattended
+/// Codex launch is allowed to proceed against the real provider, and whether a
+/// value may displace a credential the operator exported. It was previously
+/// duplicated in `ah-cli`'s `api_key_is_known_placeholder` and `ah-agents`'
+/// `codex_api_key_is_known_placeholder`; two copies of a list like this drift,
+/// and the copy that drifts LOW is the one that lets a fake credential be
+/// treated as a real one.
+pub const KNOWN_PLACEHOLDER_API_KEYS: &[&str] = &[
+    PROXY_PLACEHOLDER_API_KEY,
+    CUSTOM_LLM_API_PLACEHOLDER_KEY,
+    CODEX_PLACEHOLDER_API_KEY,
+    REST_DEFAULT_PROVIDER_PLACEHOLDER_KEY,
+    // Values the test suites and older harnesses use. They are not issued by
+    // any production path, but they must never be mistaken for credentials.
+    "test-api-key",
+    "mock-key",
+];
+
+/// True when `api_key` is one of [`KNOWN_PLACEHOLDER_API_KEYS`].
+pub fn is_known_placeholder_api_key(api_key: &str) -> bool {
+    let trimmed = api_key.trim();
+    KNOWN_PLACEHOLDER_API_KEYS.contains(&trimmed)
+}
+
+/// True when `api_key` is one of [`AH_ISSUED_PLACEHOLDER_API_KEYS`].
+pub fn is_ah_issued_placeholder_api_key(api_key: &str) -> bool {
+    let trimmed = api_key.trim();
+    AH_ISSUED_PLACEHOLDER_API_KEYS.contains(&trimmed)
+}
 
 /// What Agent Harbor has to offer an agent CLI as its provider credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,7 +238,7 @@ pub const AGENTS_WITH_KNOWN_CREDENTIALS: &[&str] = &["claude", "codex", "copilot
 
 /// Read `name` from the process environment, treating blank as unset.
 ///
-/// The default lookup for both launch paths. Taken as a parameter elsewhere in
+/// The default lookup for every launch path. Taken as a parameter elsewhere in
 /// this module so the decision is testable without mutating global state.
 pub fn exported_in_process_env(name: &str) -> Option<String> {
     std::env::var(name)
@@ -219,6 +286,30 @@ pub fn credential_for_var(
             Some(key.clone())
         }
     }
+}
+
+/// True when the operator has already supplied `agent_name`'s credential — in
+/// ANY form its CLI accepts, including forms Agent Harbor never writes.
+///
+/// This is the "explicit auth input" question, and it is asked for two
+/// different decisions:
+///
+/// * which value goes into a credential variable ([`credential_for_var`]), and
+/// * whether the launcher may project the developer's REAL agent home
+///   (`~/.claude`, `~/.codex`, `~/.gemini`, …) into the session's isolated home.
+///
+/// The second is the fence M11 recorded as "CLAUDE's only": an explicit auth
+/// input makes the launch self-contained, so copying shared real-home state
+/// into it adds a second, unasked-for credential to a session that already has
+/// one. Asking the question HERE — off the same role table that decides the
+/// first — is what keeps the fence from being one agent wide.
+pub fn operator_supplied_credential(
+    agent_name: &str,
+    exported: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    credential_roles(agent_name)
+        .iter()
+        .any(|role| role.is_supplied_by_operator(exported))
 }
 
 /// Every credential variable to export for `agent_name`, in role order.
@@ -429,6 +520,70 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    /// Every placeholder Agent Harbor issues is recognised AS a placeholder.
+    ///
+    /// A placeholder that is not on the list is one that can displace an
+    /// operator's real credential, be shipped to a remote executor as if it
+    /// were usable, and pass the Codex real-provider fence.
+    #[test]
+    fn every_ah_issued_placeholder_is_a_known_placeholder() {
+        for issued in AH_ISSUED_PLACEHOLDER_API_KEYS {
+            assert!(
+                is_known_placeholder_api_key(issued),
+                "{issued} is issued by Agent Harbor but is not on the known-placeholder list"
+            );
+            assert!(is_ah_issued_placeholder_api_key(issued));
+        }
+        // The generic test values are placeholders but are NOT AH-issued: they
+        // travel with no endpoint of ours, so nothing may treat them as a
+        // coherent credential for a remote launch.
+        for generic in ["test-api-key", "mock-key"] {
+            assert!(is_known_placeholder_api_key(generic));
+            assert!(!is_ah_issued_placeholder_api_key(generic));
+        }
+        // Surrounding whitespace does not launder a placeholder into a key.
+        assert!(is_known_placeholder_api_key("  default-key\n"));
+        // …and a real credential is not caught by either.
+        assert!(!is_known_placeholder_api_key("sk-ant-the-operators-own"));
+        assert!(!is_ah_issued_placeholder_api_key(
+            "sk-ant-the-operators-own"
+        ));
+    }
+
+    /// The copy fence asks the SAME table as the variable decision, so an
+    /// alternative credential form counts for both.
+    #[test]
+    fn an_operator_credential_in_any_form_counts_as_supplied() {
+        for form in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_API_KEY_FILE",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ] {
+            assert!(
+                operator_supplied_credential("claude", &lookup(&[(form, "already-logged-in")])),
+                "{form} is Claude's credential in one of the forms its CLI accepts"
+            );
+        }
+        // One of Copilot's two roles is enough to count as "an explicit auth
+        // input was given" for the copy fence — the developer named a
+        // credential, so the session is not relying on projected home state.
+        assert!(operator_supplied_credential(
+            "copilot",
+            &lookup(&[("GH_TOKEN", "ghp-theirs")])
+        ));
+        assert!(!operator_supplied_credential("claude", &lookup(&[])));
+        assert!(!operator_supplied_credential(
+            "claude",
+            &lookup(&[("ANTHROPIC_API_KEY", "   ")])
+        ));
+        // An agent with no role table has no credential to have been supplied.
+        assert!(!operator_supplied_credential(
+            "bogus-agent",
+            &lookup(&[("ANTHROPIC_API_KEY", "theirs")])
+        ));
     }
 
     /// The roster and the table say the same thing.

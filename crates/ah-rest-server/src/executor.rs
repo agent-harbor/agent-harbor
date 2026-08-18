@@ -11,6 +11,7 @@ use crate::starting_point_image_launcher::{
     ProviderNativeImageLaunchHandoff, ProviderNativeImageLaunchOutcome,
     ProviderNativeImageLaunchRequest, ProviderNativeImageLauncher,
 };
+use ah_agents::llm_credentials::AgentCredential;
 use ah_agents::{CommandTraceBridge, CommandTraceBridgeConfig};
 use ah_command_trace_proto::messages::{
     CommandChunk as ProtoCommandChunk, CommandEnd as ProtoCommandEnd,
@@ -839,6 +840,84 @@ fn grok_max_turns_setting(session: &Session) -> Option<u64> {
         .filter(|turns| *turns > 0)
 }
 
+/// What this session's provider configuration has to offer the agent as its
+/// credential, in the vocabulary of [`ah_agents::llm_credentials`].
+///
+/// `LlmProviderConfig::api_key` is a bare `String`, so the KIND of value it
+/// holds has to be read off the value itself. Most of the time it is a real
+/// credential a caller named in the task request. But when the deployment
+/// declares only `execution.default-llm-provider-url`, the handler injects a
+/// provider whose key is the literal `default-key`
+/// ([`ah_agents::llm_credentials::REST_DEFAULT_PROVIDER_PLACEHOLDER_KEY`]) — a
+/// deployment that declared a default ENDPOINT has not thereby declared a
+/// default CREDENTIAL, and that
+/// literal is a stand-in for the one it did not declare. Typing it as a
+/// configured credential is what let it displace a key the operator exported
+/// for themselves.
+fn provider_credential(llm_provider: &LlmProviderConfig) -> AgentCredential {
+    if ah_agents::llm_credentials::is_known_placeholder_api_key(&llm_provider.api_key) {
+        AgentCredential::Placeholder(llm_provider.api_key.clone())
+    } else {
+        AgentCredential::Configured(llm_provider.api_key.clone())
+    }
+}
+
+/// The name [`ah_agents::llm_credentials`] knows this agent by, when it knows
+/// it at all.
+///
+/// `None` for an agent with no credential role table there. Those keep the
+/// pre-policy behaviour — the key is written into their variables
+/// unconditionally — rather than being handed a guess about which variables are
+/// aliases of one another, which is what the role table exists to know.
+fn credential_policy_agent_name(agent_software: &AgentSoftware) -> Option<&'static str> {
+    match agent_software {
+        AgentSoftware::Claude => Some("claude"),
+        AgentSoftware::Codex => Some("codex"),
+        AgentSoftware::Copilot => Some("copilot"),
+        AgentSoftware::Gemini => Some("gemini"),
+        AgentSoftware::Amp => Some("amp"),
+        _ => None,
+    }
+}
+
+/// Append `var` with the value the credential precedence chooses for it.
+///
+/// The precedence is the one in `specs/Public/LLM-Request-Capture.md`
+/// §"Credential precedence for a proxied agent", applied here for the same
+/// reason it is applied in `ah ask`'s dispatch and `ah agent start`'s session:
+/// a credential configured FOR THE DEPLOYMENT wins; otherwise one the operator
+/// exported is left exactly as they exported it and reaches the endpoint
+/// verbatim; otherwise the placeholder, because several CLIs refuse to launch
+/// without some key. The BASE URL is pushed unconditionally either way —
+/// keeping the operator's credential does not take the agent off the endpoint.
+///
+/// "The operator exported it" means this launch's own environment entries
+/// first (`agent_env_overrides` and anything pushed above) and then the REST
+/// server's process environment.
+fn push_provider_credential(
+    agent_software: &AgentSoftware,
+    credential: &AgentCredential,
+    var: &str,
+    env_vars: &mut Vec<(String, String)>,
+) {
+    let value = match credential_policy_agent_name(agent_software) {
+        Some(agent_name) => {
+            ah_agents::llm_credentials::credential_for_var(agent_name, var, credential, &|name| {
+                env_vars
+                    .iter()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| ah_agents::llm_credentials::exported_in_process_env(name))
+            })
+        }
+        None => credential.value().map(str::to_string),
+    };
+    if let Some(value) = value {
+        env_vars.push((var.to_string(), value));
+    }
+}
+
 /// Configure agent-specific environment variables based on LLM provider configuration.
 ///
 /// Different agents require different environment variables for LLM backend configuration:
@@ -872,6 +951,10 @@ fn configure_llm_provider_env_vars(
     env_vars: &mut Vec<(String, String)>,
 ) {
     let base_url = llm_provider.base_url.as_str();
+    // The credential, typed. Every `push_provider_credential` below applies the
+    // precedence to it; the base-URL pushes stay unconditional.
+    let credential = provider_credential(llm_provider);
+    let key = &credential;
 
     match agent_software {
         AgentSoftware::Opencode => {
@@ -879,7 +962,7 @@ fn configure_llm_provider_env_vars(
             // described in config, not only via generic OpenAI environment vars.
             let url = ensure_v1_suffix(base_url);
             env_vars.push(("OPENAI_BASE_URL".to_string(), url));
-            env_vars.push(("OPENAI_API_KEY".to_string(), llm_provider.api_key.clone()));
+            push_provider_credential(agent_software, key, "OPENAI_API_KEY", env_vars);
             env_vars.extend(opencode_llm_provider_env_vars(llm_provider));
             debug!("Configured OpenCode with inline provider config and OpenAI env fallback");
         }
@@ -890,25 +973,22 @@ fn configure_llm_provider_env_vars(
             env_vars.push(("OPENAI_BASE_URL".to_string(), url.clone()));
             env_vars.push(("OPENAI_API_BASE".to_string(), url.clone()));
             env_vars.push(("CODEX_API_BASE".to_string(), url));
-            env_vars.push(("OPENAI_API_KEY".to_string(), llm_provider.api_key.clone()));
-            env_vars.push(("CODEX_API_KEY".to_string(), llm_provider.api_key.clone()));
+            push_provider_credential(agent_software, key, "OPENAI_API_KEY", env_vars);
+            push_provider_credential(agent_software, key, "CODEX_API_KEY", env_vars);
             debug!("Configured Codex with OpenAI and Codex-compatible API env vars");
         }
         AgentSoftware::Claude => {
             // Claude Code uses ANTHROPIC_BASE_URL (without /v1 suffix) and ANTHROPIC_API_KEY
             let url = strip_v1_suffix(base_url);
             env_vars.push(("ANTHROPIC_BASE_URL".to_string(), url));
-            env_vars.push((
-                "ANTHROPIC_API_KEY".to_string(),
-                llm_provider.api_key.clone(),
-            ));
+            push_provider_credential(agent_software, key, "ANTHROPIC_API_KEY", env_vars);
             debug!("Configured Claude Code with ANTHROPIC_BASE_URL and ANTHROPIC_API_KEY");
         }
         AgentSoftware::Goose => {
             // Goose uses OPENAI_HOST (host-only URL) and OPENAI_API_KEY
             let url = extract_host_url(base_url);
             env_vars.push(("OPENAI_HOST".to_string(), url));
-            env_vars.push(("OPENAI_API_KEY".to_string(), llm_provider.api_key.clone()));
+            push_provider_credential(agent_software, key, "OPENAI_API_KEY", env_vars);
             // Also set Goose-specific provider and model env vars
             env_vars.push(("GOOSE_PROVIDER".to_string(), "openai".to_string()));
             if let Some(ref model) = llm_provider.model {
@@ -923,7 +1003,7 @@ fn configure_llm_provider_env_vars(
             ));
             env_vars.push(("GROK_API_BASE_URL".to_string(), base_url.to_string()));
             env_vars.push(("GROK_MODELS_BASE_URL".to_string(), base_url.to_string()));
-            env_vars.push(("XAI_API_KEY".to_string(), llm_provider.api_key.clone()));
+            push_provider_credential(agent_software, key, "XAI_API_KEY", env_vars);
             debug!(
                 "Configured Grok with GROK_CLI_CHAT_PROXY_BASE_URL, GROK_API_BASE_URL, GROK_MODELS_BASE_URL, and XAI_API_KEY"
             );
@@ -942,14 +1022,12 @@ fn configure_llm_provider_env_vars(
                 ensure_v1_suffix(base_url),
             ));
             env_vars.push(("COPILOT_PROVIDER_TYPE".to_string(), "openai".to_string()));
-            env_vars.push((
-                "COPILOT_PROVIDER_API_KEY".to_string(),
-                llm_provider.api_key.clone(),
-            ));
             // Copilot authenticates as GitHub separately from its BYOK
-            // provider, and refuses to start unauthenticated.
-            env_vars.push(("GH_TOKEN".to_string(), llm_provider.api_key.clone()));
-            env_vars.push(("GITHUB_TOKEN".to_string(), llm_provider.api_key.clone()));
+            // provider, and refuses to start unauthenticated. The two are
+            // separate credential ROLES, decided independently.
+            push_provider_credential(agent_software, key, "GH_TOKEN", env_vars);
+            push_provider_credential(agent_software, key, "GITHUB_TOKEN", env_vars);
+            push_provider_credential(agent_software, key, "COPILOT_PROVIDER_API_KEY", env_vars);
             if let Some(ref model) = llm_provider.model {
                 // Not a preference — BYOK exits with "BYOK providers require an
                 // explicit model" without it.
@@ -967,20 +1045,20 @@ fn configure_llm_provider_env_vars(
                 "GOOGLE_GEMINI_BASE_URL".to_string(),
                 strip_v1_suffix(base_url),
             ));
-            env_vars.push(("GEMINI_API_KEY".to_string(), llm_provider.api_key.clone()));
-            env_vars.push(("GOOGLE_API_KEY".to_string(), llm_provider.api_key.clone()));
+            push_provider_credential(agent_software, key, "GEMINI_API_KEY", env_vars);
+            push_provider_credential(agent_software, key, "GOOGLE_API_KEY", env_vars);
             debug!("Configured Gemini with GOOGLE_GEMINI_BASE_URL and both key aliases");
         }
         AgentSoftware::Amp => {
             env_vars.push(("AMP_URL".to_string(), strip_v1_suffix(base_url)));
-            env_vars.push(("AMP_API_KEY".to_string(), llm_provider.api_key.clone()));
+            push_provider_credential(agent_software, key, "AMP_API_KEY", env_vars);
             debug!("Configured Amp with AMP_URL and AMP_API_KEY");
         }
         _ => {
             // For other agents, fall back to generic OpenAI-style env vars
             let url = ensure_v1_suffix(base_url);
             env_vars.push(("OPENAI_BASE_URL".to_string(), url));
-            env_vars.push(("OPENAI_API_KEY".to_string(), llm_provider.api_key.clone()));
+            push_provider_credential(agent_software, key, "OPENAI_API_KEY", env_vars);
             debug!(agent = ?agent_software, "Configured agent with generic OpenAI env vars");
         }
     }
@@ -7880,6 +7958,119 @@ mod tests {
         assert_eq!(
             env.get("CODEX_API_KEY").map(String::as_str),
             Some("test-key")
+        );
+    }
+
+    /// The default-provider stand-in is a PLACEHOLDER and must not displace a
+    /// credential the operator supplied for this launch.
+    ///
+    /// This is the third launch path — `ah ask`'s dispatch and `ah agent
+    /// start`'s session are the other two — and it had been left out of the
+    /// credential-precedence rework. A deployment that sets only
+    /// `execution.default-llm-provider-url` gets `default-key` injected as its
+    /// provider's key; writing that over a real credential means the endpoint
+    /// is handed a fake one and bring-your-own-key through the deployment's own
+    /// proxy is impossible by construction.
+    #[test]
+    fn the_default_provider_placeholder_does_not_displace_an_exported_credential() {
+        let mut provider = test_llm_provider(None);
+        provider.api_key =
+            ah_agents::llm_credentials::REST_DEFAULT_PROVIDER_PLACEHOLDER_KEY.to_string();
+
+        // The operator's own credential, as this launch's environment already
+        // carries it (`agent_env_overrides`, or the REST server's own env).
+        let mut env_vars = vec![(
+            "ANTHROPIC_API_KEY".to_string(),
+            "sk-ant-the-operators-own".to_string(),
+        )];
+        configure_llm_provider_env_vars(&AgentSoftware::Claude, &provider, &mut env_vars);
+
+        let env: HashMap<_, _> = env_vars.into_iter().collect();
+        assert_eq!(
+            env.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("sk-ant-the-operators-own"),
+            "a placeholder must reach the endpoint only when the operator has no credential"
+        );
+        // Base-URL pinning is unconditional: keeping the operator's credential
+        // does not take the agent off the deployment's endpoint.
+        assert_eq!(
+            env.get("ANTHROPIC_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:18081")
+        );
+    }
+
+    /// A credential the deployment actually configured still wins, because that
+    /// is a deliberate choice by whoever configured the deployment.
+    #[test]
+    fn a_configured_provider_key_still_displaces_an_exported_credential() {
+        let provider = test_llm_provider(None); // api_key: "test-key" — a real one here
+        let mut env_vars = vec![(
+            "ANTHROPIC_API_KEY".to_string(),
+            "sk-ant-the-operators-own".to_string(),
+        )];
+        configure_llm_provider_env_vars(&AgentSoftware::Claude, &provider, &mut env_vars);
+
+        let env: HashMap<_, _> = env_vars.into_iter().collect();
+        assert_eq!(
+            env.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("test-key")
+        );
+    }
+
+    /// Gemini's two key variables are aliases of ONE credential, so they are
+    /// decided together — the placeholder must reach neither when the operator
+    /// filled in either one. Gemini prefers `GOOGLE_API_KEY`, so writing the
+    /// placeholder into whichever alias happened to be empty would make the
+    /// outcome a coin toss.
+    #[test]
+    fn gemini_key_aliases_are_decided_as_one_credential() {
+        let mut provider = test_llm_provider(None);
+        provider.api_key =
+            ah_agents::llm_credentials::REST_DEFAULT_PROVIDER_PLACEHOLDER_KEY.to_string();
+
+        let mut env_vars = vec![(
+            "GEMINI_API_KEY".to_string(),
+            "the-operators-own".to_string(),
+        )];
+        configure_llm_provider_env_vars(&AgentSoftware::Gemini, &provider, &mut env_vars);
+
+        let env: HashMap<_, _> = env_vars.into_iter().collect();
+        assert_eq!(
+            env.get("GEMINI_API_KEY").map(String::as_str),
+            Some("the-operators-own")
+        );
+        assert_eq!(
+            env.get("GOOGLE_API_KEY").map(String::as_str),
+            Some("the-operators-own"),
+            "the alias must carry the same credential, not the placeholder"
+        );
+    }
+
+    /// Copilot's GitHub identity and its BYOK provider key are separate roles:
+    /// a `GH_TOKEN` the operator supplied satisfies the first and none of the
+    /// second, and Copilot refuses to start without the second.
+    #[test]
+    fn copilot_github_identity_and_byok_key_stay_separate() {
+        let mut provider = test_llm_provider(Some("test-model"));
+        provider.api_key =
+            ah_agents::llm_credentials::REST_DEFAULT_PROVIDER_PLACEHOLDER_KEY.to_string();
+
+        let mut env_vars = vec![("GH_TOKEN".to_string(), "ghp-the-operators-own".to_string())];
+        configure_llm_provider_env_vars(&AgentSoftware::Copilot, &provider, &mut env_vars);
+
+        let env: HashMap<_, _> = env_vars.into_iter().collect();
+        assert_eq!(
+            env.get("GH_TOKEN").map(String::as_str),
+            Some("ghp-the-operators-own")
+        );
+        assert_eq!(
+            env.get("GITHUB_TOKEN").map(String::as_str),
+            Some("ghp-the-operators-own")
+        );
+        assert_eq!(
+            env.get("COPILOT_PROVIDER_API_KEY").map(String::as_str),
+            Some(ah_agents::llm_credentials::REST_DEFAULT_PROVIDER_PLACEHOLDER_KEY),
+            "the BYOK key is still needed; the GitHub token is not ours to replace"
         );
     }
 

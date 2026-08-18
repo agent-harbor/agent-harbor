@@ -45,8 +45,8 @@
 use std::path::Path;
 
 use ah_core::session_identity::{
-    ResolvedSessionIdentity, SessionIdentityError, SessionIdentitySource, SpawnIdentity,
-    service_account_kind,
+    PrivilegedPrincipal, ResolvedSessionIdentity, SessionIdentityError, SessionIdentitySource,
+    SpawnIdentity, privileged_principal, service_account_kind,
 };
 use tracing::{info, warn};
 
@@ -141,21 +141,13 @@ pub fn resolve_session_identity(
 ) -> Result<ResolvedSessionIdentity, SessionIdentityError> {
     // ---- Source 1: configuration. Authoritative; ends the search. ----
     if let Some(configured) = input.configured.map(str::trim).filter(|u| !u.is_empty()) {
-        return Ok(ResolvedSessionIdentity::new(
-            configured,
-            SessionIdentitySource::Configured,
-            None,
-        ));
+        return resolved_unless_privileged(configured, SessionIdentitySource::Configured);
     }
 
     // ---- Source 2: the requesting user, when the request is local. ----
     if let RequestOrigin::Local { requester } = input.origin {
         if let Some(requester) = requester.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
-            return Ok(ResolvedSessionIdentity::new(
-                requester,
-                SessionIdentitySource::LocalRequester,
-                None,
-            ));
+            return resolved_unless_privileged(requester, SessionIdentitySource::LocalRequester);
         }
         // The transport did not name the peer. The machine's active
         // console session is the remaining credential-free answer to
@@ -164,11 +156,10 @@ pub fn resolve_session_identity(
             .map(|u| u.trim().to_string())
             .filter(|u| !u.is_empty())
         {
-            return Ok(ResolvedSessionIdentity::new(
-                console_user,
+            return resolved_unless_privileged(
+                &console_user,
                 SessionIdentitySource::LocalRequester,
-                None,
-            ));
+            );
         }
         return Err(SessionIdentityError::Unresolvable {
             reason: "the request is local but neither the transport nor the active console \
@@ -191,11 +182,9 @@ pub fn resolve_session_identity(
         .map(|u| u.trim().to_string())
         .filter(|u| !u.is_empty());
     match owner {
-        Some(owner) => Ok(ResolvedSessionIdentity::new(
-            owner,
-            SessionIdentitySource::InferredFromWorkspace,
-            None,
-        )),
+        Some(owner) => {
+            resolved_unless_privileged(&owner, SessionIdentitySource::InferredFromWorkspace)
+        }
         None => Err(SessionIdentityError::Unresolvable {
             reason: format!(
                 "the request is remote, so there is no local logon session to duplicate, and \
@@ -205,6 +194,55 @@ pub fn resolve_session_identity(
                 workspace.display()
             ),
         }),
+    }
+}
+
+/// Build the resolved identity, unless the name is one no session may run as.
+///
+/// Applied to **every** source, not only to configuration. Source 1 is the one
+/// an untrusted repository can reach — `.agents/config.toml` is the `Repo`
+/// layer, and `agent-session-user` is settable there — but source 3 produces a
+/// refusable name routinely without any attacker at all: a directory created by
+/// a LocalSystem service reports `BUILTIN\Administrators` as its owner, so the
+/// workspace-owner inference hands back a GROUP. Checking one source and not
+/// the others would leave the common case undiagnosed and the attack half open.
+///
+/// The check is a deny-list rather than a monotonic floor because account names
+/// have no lattice ordering; see [`privileged_principal`].
+fn resolved_unless_privileged(
+    user: &str,
+    source: SessionIdentitySource,
+) -> Result<ResolvedSessionIdentity, SessionIdentityError> {
+    if let Some(principal) = privileged_principal(user) {
+        return Err(SessionIdentityError::PrivilegedIdentityRefused {
+            user: user.to_string(),
+            source,
+            principal,
+        });
+    }
+    Ok(ResolvedSessionIdentity::new(user, source, None))
+}
+
+/// True when `name` is the superuser on this host under a name the deny-list
+/// cannot recognise — an account whose uid is 0 but which is not spelled
+/// `root` (the BSD `toor` convention, or a second uid-0 entry added to
+/// `/etc/passwd`).
+///
+/// A passwd lookup, so it lives here rather than in `ah-core`, and it is asked
+/// only once an identity has been resolved. Always `false` off Unix, where uid
+/// 0 has no meaning and the service-account names carry the same weight.
+pub fn resolves_to_superuser(name: &str) -> bool {
+    #[cfg(unix)]
+    {
+        nix::unistd::User::from_name(name)
+            .ok()
+            .flatten()
+            .is_some_and(|user| user.uid.is_root())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = name;
+        false
     }
 }
 
@@ -240,6 +278,27 @@ pub fn resolve_for_agent_spawn(
                 "M13: failing closed — an agent session will NOT be spawned"
             );
         })?;
+
+    // The name passed the deny-list; ask the passwd database whether it is the
+    // superuser under another name. `root` is refused above by name — this
+    // catches a uid-0 account spelled something else, which is the form the
+    // check has to take on Unix because the privilege lives in the uid, not in
+    // the string.
+    if resolves_to_superuser(identity.user()) {
+        let err = SessionIdentityError::PrivilegedIdentityRefused {
+            user: identity.user().to_string(),
+            source: identity.source(),
+            principal: PrivilegedPrincipal::Superuser,
+        };
+        warn!(
+            component = "session-identity",
+            user = %identity.user(),
+            source = %identity.source().tag(),
+            error = %err,
+            "M13: failing closed — the resolved account is uid 0 under another name"
+        );
+        return Err(err);
+    }
 
     // Which step applied must be visible to an operator. An inference is
     // logged AS an inference, at WARN, because it is a guess about
@@ -587,6 +646,158 @@ mod tests {
             rendered.contains("ah-m13-definitely-not-here"),
             "{rendered}"
         );
+    }
+
+    /// **The hole this closes.** `agent-session-user` is repo-scopeable, so an
+    /// untrusted `.agents/config.toml` in a cloned repository can set it. Set
+    /// to `root` on a root-running Unix daemon, `should_drop_to_agent` saw
+    /// matching uids, answered "no drop needed", and the agent ran as root with
+    /// no wrapper and no diagnostic. Nothing anywhere asked whether the account
+    /// it had been told to run as was one it should refuse.
+    ///
+    /// Deleting the refusal makes this test fail.
+    #[test]
+    fn a_privileged_configured_identity_is_refused_rather_than_honoured() {
+        let origin = RequestOrigin::Remote { principal: None };
+        for (name, expected) in [
+            ("root", PrivilegedPrincipal::Superuser),
+            (r"NT AUTHORITY\SYSTEM", PrivilegedPrincipal::ServiceAccount),
+            ("LocalSystem", PrivilegedPrincipal::ServiceAccount),
+            (r"BUILTIN\Administrators", PrivilegedPrincipal::GroupOrAlias),
+        ] {
+            let err = resolve_session_identity(
+                &IdentityResolutionInput {
+                    configured: Some(name),
+                    origin: &origin,
+                    workspace: None,
+                },
+                no_owner,
+                no_console,
+            )
+            .expect_err("a privileged account must never be honoured as a session identity");
+            match &err {
+                SessionIdentityError::PrivilegedIdentityRefused {
+                    user,
+                    source,
+                    principal,
+                } => {
+                    assert_eq!(user, name);
+                    assert_eq!(*source, SessionIdentitySource::Configured);
+                    assert_eq!(*principal, expected);
+                }
+                other => panic!("expected a privileged-identity refusal for {name}, got {other:?}"),
+            }
+            // The diagnostic must say it cannot be switched off: the same
+            // untrusted config layer that can set the key must not be able to
+            // set something that turns the refusal off.
+            assert!(err.to_string().contains("cannot be configured off"));
+        }
+    }
+
+    /// The refusal applies to every source, not only to configuration.
+    ///
+    /// Source 3 produces one WITHOUT an attacker: a LocalSystem service that
+    /// creates a workspace directory leaves `BUILTIN\Administrators` as its
+    /// owner — a LocalSystem token's default owner is the group, not
+    /// `NT AUTHORITY\SYSTEM` — so every workspace the daemon itself created
+    /// infers to a name that cannot be spawned as. Refusing it here diagnoses
+    /// the category error instead of failing later with "no logon session".
+    #[test]
+    fn an_inferred_or_requested_privileged_identity_is_refused_too() {
+        let remote = RequestOrigin::Remote { principal: None };
+        let workspace = PathBuf::from("/srv/ws");
+        let err = resolve_session_identity(
+            &IdentityResolutionInput {
+                configured: None,
+                origin: &remote,
+                workspace: Some(&workspace),
+            },
+            |_| Some(r"BUILTIN\Administrators".to_string()),
+            no_console,
+        )
+        .expect_err("a workspace owned by a GROUP is not a spawnable identity");
+        assert!(matches!(
+            err,
+            SessionIdentityError::PrivilegedIdentityRefused {
+                principal: PrivilegedPrincipal::GroupOrAlias,
+                ..
+            }
+        ));
+        assert!(err.to_string().contains("inferred-from-workspace"), "{err}");
+
+        // Source 2, both of its forms.
+        let local = RequestOrigin::Local {
+            requester: Some("SYSTEM".to_string()),
+        };
+        assert!(matches!(
+            resolve_session_identity(
+                &IdentityResolutionInput {
+                    configured: None,
+                    origin: &local,
+                    workspace: None,
+                },
+                no_owner,
+                no_console,
+            )
+            .expect_err("a service-account requester is not a session identity"),
+            SessionIdentityError::PrivilegedIdentityRefused {
+                principal: PrivilegedPrincipal::ServiceAccount,
+                ..
+            }
+        ));
+
+        let unnamed_local = RequestOrigin::Local { requester: None };
+        assert!(matches!(
+            resolve_session_identity(
+                &IdentityResolutionInput {
+                    configured: None,
+                    origin: &unnamed_local,
+                    workspace: None,
+                },
+                no_owner,
+                || Some("root".to_string()),
+            )
+            .expect_err("a console fallback naming root is not a session identity"),
+            SessionIdentityError::PrivilegedIdentityRefused {
+                principal: PrivilegedPrincipal::Superuser,
+                ..
+            }
+        ));
+    }
+
+    /// An ordinary account still resolves — the deny-list must not have turned
+    /// into "refuse everything".
+    #[test]
+    fn an_ordinary_configured_identity_still_resolves() {
+        let origin = RequestOrigin::Remote { principal: None };
+        let resolved = resolve_session_identity(
+            &IdentityResolutionInput {
+                configured: Some("alice"),
+                origin: &origin,
+                workspace: None,
+            },
+            no_owner,
+            no_console,
+        )
+        .expect("an ordinary account is exactly what this key is for");
+        assert_eq!(resolved.user(), "alice");
+    }
+
+    /// `resolve_for_agent_spawn` — the production entry point — refuses too,
+    /// not only the pure resolver underneath it.
+    #[test]
+    fn the_production_entry_point_refuses_a_privileged_identity() {
+        let origin = RequestOrigin::Remote { principal: None };
+        let err = resolve_for_agent_spawn(&IdentityResolutionInput {
+            configured: Some("root"),
+            origin: &origin,
+            workspace: None,
+        })
+        .expect_err("a configured superuser must not produce a SpawnIdentity");
+        assert!(matches!(
+            err,
+            SessionIdentityError::PrivilegedIdentityRefused { .. }
+        ));
     }
 
     #[test]
