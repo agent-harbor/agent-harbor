@@ -15,11 +15,19 @@ fn harness_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ah-harness-vm-test"))
 }
 
+/// Repository root, in a form that survives being handed to a shell.
+///
+/// `std::fs::canonicalize` returns a `\\?\`-prefixed *verbatim* path on
+/// Windows, and the tests below pass this root (or paths under it) into `bash`
+/// and `just`. A verbatim path does not survive that trip — the shell strips
+/// the prefix and the separators, leaving
+/// `?D:ahdevagent-harborscriptslibdetect-fuse.sh: No such file or directory`.
+/// `dunce::canonicalize` returns the plain `D:\...` form whenever that names
+/// the same file, and falls back to the verbatim form only for paths that
+/// genuinely require it. On Unix it is a re-export of `fs::canonicalize`, so
+/// the value is unchanged there.
 fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .canonicalize()
+    dunce::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join(".."))
         .expect("workspace root canonicalises")
 }
 

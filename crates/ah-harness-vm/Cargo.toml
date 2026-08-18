@@ -53,8 +53,24 @@ ah-recorder.workspace = true
 ah-remote-exec.workspace = true
 ah-remote-session.workspace = true
 assert_cmd = "2.0"
+# `tests/test_in_vm_cli.rs` hands the repository root to `bash` and `just`;
+# `dunce::canonicalize` keeps that root out of Windows `\\?\` verbatim form,
+# which a shell cannot consume.
+dunce = "1.0"
 regex = "1"
 serde_yaml.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tokio-test = "0.4"
 tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# The host-capacity lease needs a filesystem identity and an advisory lock.
+# `GetFileInformationByHandle` supplies the Windows analogue of `st_dev`
+# (`dwVolumeSerialNumber`), and `LockFileEx` the analogue of `flock` — see
+# `filesystem_device_id` / `try_lock_capacity_lease` in
+# `src/test_isolation.rs` for why neither can be spelled portably.
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+] }

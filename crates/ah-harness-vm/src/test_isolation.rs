@@ -1466,7 +1466,6 @@ pub mod mock {
 pub mod local_vm {
     use super::*;
     use crate::{VMConfig, VMInstance, build_isolated_git_snapshot, shell_escape};
-    use fs2::FileExt;
     use std::fs::OpenOptions;
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::net::TcpListener;
@@ -2123,12 +2122,126 @@ pub mod local_vm {
         Ok(std::fs::metadata(path)?.dev())
     }
 
-    #[cfg(not(unix))]
+    /// Windows counterpart of `st_dev`: the volume serial number reported by
+    /// [`GetFileInformationByHandle`], which is what identifies "the same
+    /// filesystem" on Windows the way `st_dev` does on Unix.
+    ///
+    /// `std::os::windows::fs::MetadataExt::volume_serial_number` exposes the
+    /// same field but is nightly-only behind the `windows_by_handle` library
+    /// feature (<https://github.com/rust-lang/rust/issues/63010>), so the
+    /// documented Win32 call is used instead — the same reasoning, and the
+    /// same call, as `ah-agents`' native session-file identity.
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfileinformationbyhandle>
+    ///
+    /// The handle is opened with zero desired access (a metadata query needs
+    /// no read permission) plus `FILE_FLAG_BACKUP_SEMANTICS`, which is what
+    /// permits opening a *directory* — `runtime_root` always is one.
+    #[cfg(windows)]
+    fn filesystem_device_id(path: &Path) -> std::io::Result<u64> {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use std::os::windows::io::AsRawHandle as _;
+
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
+        };
+
+        let directory = OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain-old-data struct of
+        // integers, for which an all-zero bit pattern is a valid value.
+        #[allow(unsafe_code)]
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `directory` owns a live handle for the duration of the call
+        // and `info` is a correctly sized, properly aligned out-parameter.
+        #[allow(unsafe_code)]
+        let queried =
+            unsafe { GetFileInformationByHandle(directory.as_raw_handle() as _, &raw mut info) };
+        if queried == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(u64::from(info.dwVolumeSerialNumber))
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn filesystem_device_id(_path: &Path) -> std::io::Result<u64> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "the local QEMU capacity lease requires a Unix filesystem identity",
         ))
+    }
+
+    /// Byte offset of the sentinel range the Windows lease locks.
+    ///
+    /// Far past any plausible end of the holder record, so the lock never
+    /// overlaps the bytes the contention path has to read back.
+    #[cfg(windows)]
+    const CAPACITY_LEASE_SENTINEL_OFFSET: u64 = 1 << 62;
+
+    #[cfg(unix)]
+    fn try_lock_capacity_lease(file: &std::fs::File) -> std::io::Result<()> {
+        use fs2::FileExt as _;
+
+        file.try_lock_exclusive()
+    }
+
+    /// Windows counterpart of the Unix `flock`.
+    ///
+    /// `fs2::FileExt::try_lock_exclusive` maps to `LockFileEx` over the whole
+    /// file on Windows, and a Windows byte-range lock is *mandatory*: while it
+    /// is held, `ReadFile` inside the range fails with `ERROR_LOCK_VIOLATION`
+    /// (33) through every other handle, including handles in the same process.
+    /// A whole-file lock would therefore make the holder record unreadable and
+    /// strip the holder identity out of the contention error this lease exists
+    /// to report. Locking one byte at a sentinel offset gives exactly the same
+    /// mutual exclusion — both contenders lock the same range — while leaving
+    /// the record at the start of the file readable.
+    ///
+    /// Contention is normalised to [`std::io::ErrorKind::WouldBlock`] so the
+    /// caller sees the same kind Unix `flock` reports; Rust does not
+    /// categorise `ERROR_LOCK_VIOLATION` on its own.
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex>
+    #[cfg(windows)]
+    fn try_lock_capacity_lease(file: &std::fs::File) -> std::io::Result<()> {
+        use std::os::windows::io::AsRawHandle as _;
+
+        use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+        use windows_sys::Win32::Storage::FileSystem::{
+            LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+        };
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+
+        // SAFETY: `file` owns a live handle for the duration of the call, and
+        // `overlapped` is a zeroed stack value (`OVERLAPPED` is plain-old data,
+        // so all-zero is a valid bit pattern) naming the one-byte sentinel
+        // range as `LockFileEx` requires for a synchronous handle.
+        #[allow(unsafe_code)]
+        let locked = unsafe {
+            let mut overlapped: OVERLAPPED = std::mem::zeroed();
+            overlapped.Anonymous.Anonymous.Offset = CAPACITY_LEASE_SENTINEL_OFFSET as u32;
+            overlapped.Anonymous.Anonymous.OffsetHigh =
+                (CAPACITY_LEASE_SENTINEL_OFFSET >> 32) as u32;
+            LockFileEx(
+                file.as_raw_handle() as _,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &raw mut overlapped,
+            )
+        };
+        if locked != 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error().map(|code| code as u32) {
+            Some(ERROR_LOCK_VIOLATION) | Some(ERROR_SHARING_VIOLATION) => Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                error.to_string(),
+            )),
+            _ => Err(error),
+        }
     }
 
     fn acquire_host_storage_lease(
@@ -2145,7 +2258,7 @@ pub mod local_vm {
             .write(true)
             .open(&lock_path)?;
 
-        if let Err(error) = file.try_lock_exclusive() {
+        if let Err(error) = try_lock_capacity_lease(&file) {
             let mut holder = String::new();
             let _ = (&file).take(4096).read_to_string(&mut holder);
             let holder = holder.trim();
@@ -2535,8 +2648,29 @@ done | tar -C {host_workspace} --null --verbatim-files-from --no-recursion --fil
         )
     }
 
+    /// Validate a path that will name a workspace **inside the guest**.
+    ///
+    /// The guest is always a POSIX system, so absoluteness has to be judged
+    /// with POSIX rules regardless of what the host runs.
+    /// [`Path::is_absolute`] applies *host* rules: on Windows it is `false`
+    /// for `/home/agent/agent-harbor` because there is no drive prefix, so
+    /// driving the harness from a Windows host rejected every legitimate
+    /// guest path. `Path::components()` is the portable equivalent — for a
+    /// prefix-free, `/`-separated path it yields the identical
+    /// `[RootDir, Normal(..), ..]` sequence on both platforms, and it is
+    /// already the shape this function requires below. A host-style
+    /// `C:\...` path still fails, because its leading
+    /// [`std::path::Component::Prefix`] is not an accepted component.
+    ///
+    /// On Unix `path.is_absolute()` is exactly "the first component is
+    /// `RootDir`", so the accepted set and the error messages are unchanged
+    /// there.
     fn validate_guest_workspace_path(path: &Path) -> std::io::Result<()> {
-        if !path.is_absolute() || path.parent().is_none() {
+        let posix_absolute = matches!(
+            path.components().next(),
+            Some(std::path::Component::RootDir)
+        );
+        if !posix_absolute || path.parent().is_none() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!(
@@ -3606,7 +3740,12 @@ fi"#
             let platform_origin = root.path().join("platform-origin");
             let extracted = root.path().join("extracted");
             let archive_path = root.path().join("workspace.tar");
-            let log_path = root.path().join("tracked-submodule-regression.log");
+            // The diagnostic log must outlive the failure it explains. Keeping
+            // it under `root` made it die with the `TempDir` during unwind, so
+            // the path the panic message advertised was already gone by the
+            // time anyone looked. `write_unique_test_log` puts it in the
+            // crate's durable `tests/logs` directory instead.
+            let log_path = write_unique_test_log("tracked-submodule-regression", "");
             std::fs::create_dir(&workspace).expect("workspace directory");
             std::fs::create_dir(&platform_origin).expect("platform origin directory");
             std::fs::create_dir(&extracted).expect("extraction directory");
@@ -3724,13 +3863,29 @@ fi"#
                     shell_escape(&archive_path.display().to_string())
                 )),
             );
+            // Extract with the same shell — and therefore the same `tar` — that
+            // produced the archive. `Command::new("tar")` resolves against the
+            // host `PATH`, which on Windows finds `C:\Windows\System32\tar.exe`
+            // (bsdtar) before the GNU tar the archive command used, and bsdtar
+            // rejects the GNU-only flag this regression pins:
+            // "tar.exe: Option --no-overwrite-dir is not supported".
+            // Going back through `bash` makes create and extract provably the
+            // same binary; on Unix both spellings already resolve to GNU tar,
+            // so the executed command is unchanged there.
+            //
+            // `--force-local` is needed for the same reason: GNU tar reads
+            // `host:path` in `-f` as a remote rmt archive, so a Windows
+            // `C:\...\workspace.tar` is otherwise dialled as the host "C"
+            // ("tar: Cannot connect to C: resolve failed"). The flag is a
+            // no-op for the colon-free paths a Unix `tempdir()` produces.
+            // <https://www.gnu.org/software/tar/manual/tar.html#index-force_002dlocal>
             run(
                 "archive extraction",
-                std::process::Command::new("tar")
-                    .arg("-C")
-                    .arg(&extracted)
-                    .args(["--no-same-owner", "--no-overwrite-dir", "-xf"])
-                    .arg(&archive_path),
+                std::process::Command::new("bash").arg("-lc").arg(format!(
+                    "tar -C {} --no-same-owner --no-overwrite-dir --force-local -xf {}",
+                    shell_escape(&extracted.display().to_string()),
+                    shell_escape(&archive_path.display().to_string()),
+                )),
             );
 
             let manifest = String::from_utf8_lossy(&manifest.stdout);
