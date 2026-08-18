@@ -2674,3 +2674,163 @@ be checked against the matrix.
 - =crates/ah-agents/src/gemini.rs= — the Windows exit-race preload
 - =tests/e2e-tests/acp-client-runs-scenario/tests/agent_session_capture_matrix.rs= (reference)
 - =tests/ide-e2e/harness/src/harness/llm_mock.rs= (reference)
+
+** M15: a sub-session's answer has a declared shape
+:PROPERTIES:
+:status: planned
+:depends_on: M8
+:END:
+
+Every loop in =ah-lib/= that consumes a sub-session's output parses it
+back out of prose. =refinement.ts= reads reviewer verdicts by matching
+text; the convergence gate counts "clean rounds" from the same parse.
+A Manager that parses free text eventually mis-parses it, and the
+failure is silent and directional: an unparseable verdict reads as no
+findings, which advances the gate. The one parse bug that matters is
+the one that makes a campaign declare itself done.
+
+The fix is that a session declares what it produced and the server
+validates it, per [[file:Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]]
+§Structured results.
+
+*** Deliverables
+- [ ] =spawnSession= accepts =outputSchema= and =outputRepairAttempts= (default 2)
+- [ ] =POST /api/v1/sessions/{id}/result= validates synchronously and returns 422 with per-path errors while the session is STILL RUNNING, so the agent repairs in the context that produced the output rather than in a fresh session that has to reconstruct why it was wrong
+- [ ] Exhausted repair attempts terminate the session =failed= with reason =output_schema_unsatisfied= — never =succeeded= with an absent result
+- [ ] =SessionInfo.result= carries the validated value; =null= when unsubmitted or unsuccessful
+- [ ] =submitResult= is NOT role-gated (it writes only the caller's own record) and this is asserted, not merely omitted
+- [ ] =POST /api/v1/ask= accepts =schema=; the server requests structured output natively per provider and validates before returning
+- [ ] A provider that cannot satisfy the schema comes back as a result carrying =error=, so a 3-of-4 fan-out is still a success and names the one that could not
+- [ ] =sdk.ask= and =spawnSession= TypeScript types infer the result type from the schema, so a loop that reads a field the schema does not declare fails to compile
+- [ ] =refinement.ts= and the convergence gate consume =result=, not prose
+
+*** Verification
+- [ ] Integration test: a session submitting a non-conforming result gets 422 with the failing paths, submits a corrected one, and succeeds — asserting the session was still running for the retry
+- [ ] Integration test: repair attempts exhausted ⇒ session status =failed=, reason =output_schema_unsatisfied=, =result= null
+- [ ] Regression test: an unparseable/absent reviewer verdict does NOT count as a clean round (this is the bug the milestone exists for; assert on the gate's count, not on the parse)
+- [ ] Scenario test: =ask= with a schema against the MITM proxy, scripted to return in-shape, out-of-shape-then-repaired, and never-in-shape — the last asserting an =error= result rather than a thrown call
+- [ ] Type test: reading an undeclared field from a schema'd result is a compile error
+- [ ] No test in this milestone reaches a real provider; all provider behaviour is scripted through =llm-api-proxy= scenarios (campaign test policy, M14)
+
+*** Implementation Details
+The repair loop is the same shape as M9's voice-lint repair: bounded
+attempts, errors fed back verbatim, terminal failure rather than silent
+acceptance. Reuse it rather than writing a second one.
+
+Schema validation belongs in one place on the server, shared by =ask=
+and =submitResult=; two validators disagreeing about the same JSON
+Schema dialect is exactly the class of bug =shim_artifact= was created
+to remove elsewhere in the tree.
+
+** M16: the plan is a durable graph, not a call stack
+:PROPERTIES:
+:status: planned
+:depends_on: M15
+:END:
+
+The Manager is stateless across invocations by design — it rebuilds its
+situation from =readLoopState= and =readTaskSessions= on every wake-up.
+A plan expressed as =await= and =Promise.all= cannot survive that, so
+today the loops re-derive their position from session records, which is
+both lossy and the reason a restarted campaign sometimes re-runs work
+it had already finished.
+
+The plan becomes a document the server schedules, per
+[[file:Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]] §Task graphs.
+
+*** Deliverables
+- [ ] =GET/PUT /api/v1/tasks/{tid}/graph= with =If-Match= optimistic concurrency, matching loop-state's contract
+- [ ] Node fields: =id=, =role=, =prompt=, =dependsOn=, =outputSchema=, =onFailure=, =maxAttempts=, =onExhausted=
+- [ ] A cycle is rejected at submission with 400 =graph_cycle= NAMING the cycle — never a scheduler that spins
+- [ ] =dependsOn= binds data as well as order: =inputs.<depId>= in a prompt template resolves to that dependency's validated =result=
+- [ ] Per-node =onFailure=: =fail= (default, halts admission), =retry= (to =maxAttempts=, then =onExhausted=), =skip= (marks the node and every transitive dependent =skipped=)
+- [ ] A =skipped= node's result is ABSENT, not null-shaped, and a dependent template referencing it is an error rather than an empty string
+- [ ] The convergence gate counts =succeeded= reviewer nodes ONLY; =skipped=, =failed= and =deferred= are neither clean nor dirty and do not satisfy the >=2-distinct-reviewers requirement
+- [ ] Graph nodes inherit the task's infrastructure envelope; a node cannot name an agent, model, executor or sandbox
+- [ ] =putGraph= is role-gated to ={manager, supervisor}=; =readGraph= is not
+- [ ] =sdk.pipeline= and =sdk.parallel= as CLIENT-SIDE constructors emitting a =TaskGraph= — no server surface of their own
+- [ ] Limits enforced and reported by =GET /sdk=: =graphNodes= 512, =graphDepth= 32
+
+*** Verification
+- [ ] Integration test: submit a graph, kill and restart the Manager, assert it resumes from =readGraph= without re-running any =succeeded= node
+- [ ] Integration test: a cycle is refused with the cycle's node ids in the response
+- [ ] SECURITY test: a graph whose reviewers all =skip= does NOT reach convergence — the gate stalls and reports why. This is the milestone's load-bearing assertion: =onFailure: skip= must not be a route to manufacturing a clean round
+- [ ] Integration test: =deferred= (budget) and =failed= reviewers are likewise excluded from the clean count — asserted separately from =skipped=, because they arrive by different paths
+- [ ] Integration test: a sub-session token can =readGraph= and is refused =putGraph=
+- [ ] Wall-clock test: =pipeline= over items of deliberately unequal duration finishes strictly before the equivalent staged =parallel=, proving the absent barrier is real and not merely documented
+- [ ] Integration test: a node naming an agent/model/executor is refused, mirroring the existing =spawnSession= envelope assertions
+- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+
+*** Implementation Details
+=.milestones.org= =:depends_on:= is ALREADY a durable task graph and
+this must not replace it: it is the campaign's git-tracked, reviewable
+plan of record and an API-only structure would lose that. The
+relationship is one level down — a milestone is a campaign unit, a
+graph is the plan for executing one milestone. The =ah implement=
+hardcoded scheduler becomes one graph among several.
+
+Iteration is expressed by submitting a NEW graph per round rather than
+by a cyclic graph, which keeps each round's plan individually
+inspectable and keeps the scheduler's termination argument trivial.
+
+** M17: spend has a ceiling the loop can see before it hits it
+:PROPERTIES:
+:status: planned
+:depends_on: M16
+:END:
+
+=AskAccounting= already caps asks per task and returns =asksSpent= /
+=askLimit= on every response. Sub-session token spend has no equivalent,
+so a long campaign has exactly two available behaviors: stop far too
+early, or take a 429 in the middle of a review round and lose the round.
+
+*** Deliverables
+- [ ] =GET /api/v1/tasks/{tid}/budget= returning =unit=, =total= (null = uncapped), =spent=, =remaining=, =reserved=, =breakdown.{asks,sessions}=
+- [ ] The ceiling is set at task creation and there is NO SDK route that raises it — a Manager asks the user via =feedback.ask=, consistent with every other infrastructure knob
+- [ ] Admission is checked BEFORE work starts: =spawnSession= and =ask= consult =remaining - reserved= and 429 with ={remaining, required}=; an admitted session runs to completion rather than being killed mid-flight
+- [ ] =reserved= holds a per-role estimate on admission, settled against actual on completion
+- [ ] A graph node that cannot be funded becomes =deferred=, not =failed=, and the Manager is notified
+- [ ] =sdk.budget()= in both language wrappers; =BudgetExhausted= as a typed error
+
+*** Verification
+- [ ] Integration test: a session admitted just under the ceiling runs to completion; the NEXT one is refused. The assertion is that nothing was killed mid-flight — a half-finished implementation session is worse than none, because someone has to work out which half
+- [ ] Integration test: =reserved= is released and settled to actual on completion, and a task whose estimates all overshot can still admit work afterwards
+- [ ] Integration test: a =deferred= reviewer node is excluded from the convergence gate's clean count (the M16 rule, re-asserted at the path budget exhaustion actually takes — late in a long campaign, which is exactly when a thinner review is most tempting)
+- [ ] Integration test: no SDK call raises the ceiling; the attempt is refused with the same shape as other envelope violations
+
+** M18: the program-mode Manager is given the SDK and the loops, not a URL
+:PROPERTIES:
+:status: planned
+:depends_on: M16
+:END:
+
+[[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]]
+§Axis A specifies that the =program=-mode Manager is handed the
+automation SDK, the loop-driver code and the workflow examples. The
+implementation does not: =ah-lib/workflows/milestone-execution/program-authoring.md=
+gives it the =ah= CLI and raw HTTP, and no loop-driver workspace. M5
+deliverable 136 is therefore unmet, and the observable consequence is
+authored loops that call endpoints which do not exist.
+
+*** Deliverables
+- [ ] The authoring Manager is launched in a workspace with =@agent-harbor/sdk= and =@agent-harbor/workflow-sdk= INSTALLED and =ah-lib/loops/= checked out
+- [ ] The authoring prompt's standing instruction is choose then adapt then author, in that order, and names the shipped loops as the first place to look
+- [ ] The example set spans the intended space — single-shot, curated-backlog, review-fan-out, research-first — because a shape absent from =ah-lib/loops/= is a shape the authored loop will almost never have
+- [ ] Authored loops express their plan as a task graph (M16) rather than in-process control flow
+- [ ] The authored program is written to the SESSION workspace, never to a repo-committed path, and runs under the same credential policy as any other loop (no live credential in a committed file — the =program= mode defect found in M11)
+- [ ] The prompt is derived from the same material as the shipped loop-design guidance rather than written separately, so the two cannot drift
+
+*** Verification
+- [ ] E2E test: =--loop program= on a task whose shape matches a shipped loop results in that loop being CHOSEN or adapted, not reimplemented — asserted on the authored program's content, not on the run's success
+- [ ] E2E test: the authored program calls only endpoints that exist; a call to a non-existent one fails the test rather than being retried
+- [ ] Test: every SDK package the prompt references resolves in the authoring workspace (the regression: the prompt names a package the workspace does not install)
+- [ ] SECURITY test: the authored program is not written to a git-tracked path and carries no credential
+- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+
+*** Implementation Details
+The pairing of the two directories is the mechanism, not decoration:
+the =ah-lib= loops ARE SDK consumers, so they cannot drift from the
+surface they demonstrate — they are the shipped loops the loop-mode
+matrix tests. That property is worth protecting: an example directory
+populated with hand-written samples instead of the real loops would rot
+exactly the way the raw-HTTP prompt did.

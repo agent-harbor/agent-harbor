@@ -1049,6 +1049,46 @@ workflow orchestration exposes the same choices for the phase loop
    what `smart` offers. In other words, `smart` is one of the reference examples
    the `program` author is given.
 
+   **The authoring step is "choose, adapt, or write" — in that order.** The
+   Manager is launched in a workspace where the
+   [TaskOrchestrationSDK](Task-Orchestration-SDK.md) packages and `ah-lib/loops/`
+   are checked out together, and its standing instruction is to first look for a
+   shipped loop that already fits the task, then for one it can adapt, and only
+   then to author a new one. Framing it as authoring-from-scratch is a mistake:
+   the shipped loops encode decisions — the convergence gate, role assignment,
+   the feedback hand-off — that a from-scratch loop tends to omit precisely
+   because their absence is not visible until a campaign has been running for
+   hours.
+
+   The pairing of the two directories is what makes this work. `ah-lib`'s loops
+   **are** SDK consumers, so they cannot drift from the surface they demonstrate:
+   they are the shipped loops the loop-mode matrix tests, not documentation
+   samples. A Manager reading them learns which shapes survive contact with this
+   system's agents, roles, and gates — the part an API reference cannot convey,
+   and the part a model's general familiarity with workflow engines does not
+   supply.
+
+   Two properties of the handed-over surface are therefore load-bearing, and both
+   have been violated by implementations that looked correct:
+   - The Manager gets the **typed SDK packages** (`@agent-harbor/sdk`,
+     `@agent-harbor/workflow-sdk`), not a base URL and a bearer token. Handed raw
+     HTTP, an authoring Manager spends its budget rediscovering request shapes
+     instead of designing a loop, and produces loops that call endpoints that do
+     not exist.
+   - The example set **is** the design. A Manager given five loops will
+     overwhelmingly pick or lightly edit one rather than invent a sixth — which is
+     mostly the desired behaviour, but it means a shape absent from `ah-lib/loops/`
+     is a shape the authored loop will almost never have. The examples must span
+     the intended space (single-shot, curated-backlog, review-fan-out,
+     research-first), and adding a shape to the space means adding an example, not
+     documenting it.
+
+   An authored loop expresses its plan as a
+   [task graph](Task-Orchestration-SDK.md#task-graphs) rather than as in-process
+   control flow, for the same reason the Manager is stateless: a plan held in a
+   JavaScript call stack does not survive the Manager's own restart, and a
+   long-horizon loop will be restarted.
+
 The spectrum applies at **both** levels: to the Level 1 task workflow
 orchestration (how the research/plan/implement/deploy phases are sequenced and
 supervised) **and** to the Level 2 `ah implement` outer loop (how milestones and
