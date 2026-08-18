@@ -788,8 +788,17 @@ impl AgentExecutor for GeminiAgent {
             true // If no system HOME, we're definitely using custom
         };
 
-        // Copy credentials if requested and home_dir differs from system HOME
-        if config.copy_credentials && using_custom_home {
+        // Copy credentials if requested and home_dir differs from system HOME.
+        //
+        // M11: an explicit auth input — a key configured for this launch, or a
+        // `GEMINI_API_KEY` / `GOOGLE_API_KEY` the operator exported — makes the
+        // session self-contained, so the developer's real `~/.gemini` is not
+        // projected into the session home beside it. The same fence Claude has
+        // had.
+        let should_copy_credentials = config.copy_credentials
+            && config.api_key.is_none()
+            && !config.has_operator_auth_env("gemini");
+        if should_copy_credentials && using_custom_home {
             if let Ok(system_home) = std::env::var("HOME") {
                 let system_home = PathBuf::from(system_home);
                 debug!(

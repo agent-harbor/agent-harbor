@@ -1,7 +1,7 @@
 ---
 title: Task Orchestration SDK
 status: Draft
-last_updated: 2026-05-12
+last_updated: 2026-08-18
 ---
 
 # Task Orchestration SDK
@@ -123,7 +123,9 @@ The Manager Agent never sees `sandbox`, `fleet`, `runtime`, `output`,
 | Output format / flavor                | Task creation | No                  |
 | LLM provider URL + API key            | Task creation | No                  |
 | Delivery mode (PR / branch / archive) | Task creation | No                  |
+| Spend ceiling                         | Task creation | Yes (read-only)     |
 | Execution **strategy** (planning, …)  | Manager       | Yes                 |
+| Task **graph** (nodes, edges, …)      | Manager       | Yes (read+write)    |
 | Sub-session **role**                  | Manager       | Yes                 |
 | Sub-session **prompt**                | Manager       | Yes                 |
 | Sub-session **parent / branch point** | Manager       | Yes                 |
@@ -166,7 +168,9 @@ Body:
     "compactionPrompt": string?,       // injected at the start of a continuation
     "labels":           Record<string,string>?,
     "metadata":         object?,       // free-form, surfaced on the session record
-    "timeoutMinutes":   number?
+    "timeoutMinutes":   number?,
+    "outputSchema":     JSONSchema?,   // see Structured results
+    "outputRepairAttempts": number?    // default 2
   }
 ```
 
@@ -178,6 +182,86 @@ body with the parent task's `agents`, `sandbox`, `fleet`, `runtime`,
 `role` is required and is the _one_ discriminator the Manager cares
 about — it picks the prompt template, the timeout class, and the
 post-completion handler on the server side.
+
+### Structured results
+
+A sub-session's useful output is rarely its transcript. A reviewer
+produces a verdict, a triage pass produces a list of findings, a
+research session produces a set of claims with sources. Without a
+declared shape the Manager has to parse that back out of free text —
+and a Manager that parses free text is a Manager that eventually
+mis-parses it, silently, in the direction that lets the loop proceed.
+
+Two capabilities close that. They are deliberately the _same_
+mechanism seen from the two ends of a session.
+
+#### `submitResult`
+
+```
+POST /api/v1/sessions/{id}/result
+Body: any JSON
+→ 200 { accepted: true }
+→ 422 { accepted: false, errors: [{ path, message }], attemptsRemaining: number }
+```
+
+The **callee's** end. A session declares what it produced. If the
+session was spawned with an `outputSchema`, the server validates the
+body against it **synchronously** and a failure comes back to the
+still-running session as a `422` carrying the concrete validation
+errors. The agent gets to fix its own output in the context that
+produced it, which is both cheaper and more likely to work than
+spawning a repair session that has to reconstruct why the shape was
+wrong in the first place.
+
+Retries are bounded by `outputRepairAttempts` (default 2). When they
+are exhausted the session terminates with status `failed` and reason
+`output_schema_unsatisfied` — **not** `succeeded` with a missing
+result. This distinction is load-bearing: see
+[Failure semantics](#failure-semantics).
+
+`submitResult` is **not** role-gated. It writes only the calling
+session's own record, so a prompt-injected implementer can lie about
+its own result — which it could already do in prose — but cannot
+touch another session's.
+
+#### Reading a result
+
+`SessionInfo` gains a `result` field: the validated value, or `null`
+if the session has not submitted one or did not succeed. The Manager
+reads it through `readTaskSessions` or the value returned by
+`awaitSession`. There is no separate endpoint.
+
+#### `ask` with a schema
+
+The same idea one level down, where it is cheapest to enforce:
+
+```typescript
+const triage = await sdk.ask('Classify this failure.', {
+  service: 'claude',
+  schema: {
+    type: 'object',
+    required: ['category', 'confidence'],
+    properties: {
+      category: { enum: ['flake', 'regression', 'infra'] },
+      confidence: { type: 'number', minimum: 0, maximum: 1 },
+    },
+  },
+});
+triage.results[0].value.category; // typed, validated
+```
+
+When `schema` is present the server asks the provider for structured
+output using whatever the provider supports natively — a forced tool
+call, a response-format constraint, a grammar — and validates the
+result before returning it. A provider that cannot satisfy the schema
+after its repair budget comes back as a result carrying `error`,
+consistent with the existing fan-out contract: three of four providers
+answering in-shape is still a success, and the caller can see which
+one could not.
+
+The schema **never** widens what `ask` can reach. It constrains the
+answer's shape and nothing else — no provider selection, no
+credential, no endpoint. It is a parsing contract, not a capability.
 
 #### `pauseSession` / `resumeSession` / `stopSession` / `cancelSession`
 
@@ -363,7 +447,8 @@ Body:
     "timeoutSeconds": number?,
     "stream":      boolean?,
     "modality":    "instant" | "deep-think" | "deep-research"?,
-    "incognito":   boolean?
+    "incognito":   boolean?,
+    "schema":      JSONSchema?   // see Structured results
   }
 Returns:
   { "results": AskProviderResult[], "asksSpent": number, "askLimit": number }
@@ -407,6 +492,48 @@ task's runaway loop never silences another's.
 
 This is the _outbound_ counterpart to a feedback request. Use a
 notification when no response is needed; use feedback when one is.
+
+### Spend budget
+
+`askLimit` / `asksSpent` above are the first instance of a more general
+need. A long-horizon campaign spends on two things — asks and
+sub-session tokens — and a Manager that cannot see the ceiling has
+exactly two behaviors available to it: stop far too early, or run
+into a `429` in the middle of a review round and lose the round.
+
+```
+GET /api/v1/tasks/{taskId}/budget
+→ 200 {
+    "unit":       "usd" | "tokens",
+    "total":      number | null,     // null = uncapped
+    "spent":      number,
+    "remaining":  number,            // Infinity when total is null
+    "reserved":   number,            // admitted-but-unfinished work
+    "breakdown":  { "asks": number, "sessions": number }
+  }
+```
+
+Exposed as `sdk.budget()`. Two rules make it useful rather than
+decorative:
+
+**The ceiling is set at task creation and the Manager cannot raise
+it.** This follows directly from
+[What the SDK is — and is not](#what-the-sdk-is--and-is-not): spend is
+an infrastructure decision, like the fleet or the model. A Manager
+that wants more asks the user for it through `feedback.ask`, and the
+user issues the increase. There is no SDK call that writes the budget.
+
+**Admission is checked before work starts, not after.** `spawnSession`
+and `ask` both consult `remaining - reserved` and return `429` with
+`{ remaining, required }` when the work would not fit. A session that
+is admitted is admitted for its whole reservation, so the failure mode
+is "the next thing did not start" rather than "the thing that was
+running got killed halfway" — a half-finished implementation session
+is worse than no session, because someone has to work out which half.
+
+`reserved` exists because sub-session spend is only known when the
+session ends. The scheduler reserves a per-role estimate on admission
+and settles the difference on completion.
 
 ### Context budget hints
 
@@ -482,6 +609,9 @@ following orchestration capabilities unless the caller's role ∈
 `{manager, supervisor}`:
 
 - `spawnSession` — only a manager/supervisor may spawn sub-sessions;
+- `putGraph` — a graph is a spawn fan-out with a scheduler attached, so
+  it is gated exactly as `spawnSession` is (`readGraph` remains
+  available to sub-sessions, which need to see the plan they are in);
 - `channels.notify` — only a manager/supervisor may emit user
   notifications (an implementer must not spoof the user's channel);
 - `writeLoopState` — only a manager/supervisor may mutate loop-driver
@@ -581,6 +711,234 @@ reviewers])`. The supervisor decides CONTINUE / NEW_REVIEW_ROUND /
 
 None of these need an endpoint not listed above.
 
+## Task graphs
+
+Every pattern in the list above has the same skeleton: some units of
+work, some ordering constraints between them, and a rule for what to
+do when one of them fails. Written out by hand in a loop driver, that
+skeleton is `await` statements and `Promise.all` — and it lives in the
+loop driver's process, which means a driver restart loses it.
+
+That is the wrong place for it, for a reason specific to this system:
+**the Manager is stateless across invocations by design.** It
+reconstructs its situation on every wake-up from `readLoopState` and
+`readTaskSessions` ([Manager-Agent.md §Session
+Lifecycle](Manager-Agent.md#session-lifecycle)). A plan expressed as
+JavaScript control flow cannot survive that; a plan expressed as data
+can.
+
+So the SDK takes the graph as a **document the server schedules**,
+rather than as a call pattern the client drives.
+
+```
+PUT  /api/v1/tasks/{taskId}/graph
+Headers: If-Match: "<etag>"          // same optimistic concurrency as loop-state
+Body: TaskGraph
+→ 200 { etag, nodes: NodeState[] }
+→ 400 { error: "graph_cycle", cycle: [nodeId, ...] }
+
+GET  /api/v1/tasks/{taskId}/graph
+→ 200 { graph: TaskGraph, etag, nodes: NodeState[] }
+```
+
+A `TaskGraph` is a set of nodes and their dependencies:
+
+```jsonc
+{
+  "nodes": [
+    {
+      "id": "impl-M2",
+      "role": "implementation",
+      "prompt": "Complete milestone M2: OAuth2 refresh-token rotation.",
+      "dependsOn": [],
+      "outputSchema": { "$ref": "#/schemas/ImplReport" },
+      "onFailure": "retry",
+      "maxAttempts": 2,
+      "onExhausted": "fail",
+    },
+    {
+      "id": "review-correctness",
+      "role": "reviewer",
+      "prompt": "Review {{ inputs.impl.summary }} for correctness.",
+      "dependsOn": ["impl-M2"],
+      "outputSchema": { "$ref": "#/schemas/Findings" },
+      "onFailure": "skip",
+    },
+    {
+      "id": "review-security",
+      "role": "reviewer",
+      "prompt": "Review {{ inputs.impl.summary }} for security.",
+      "dependsOn": ["impl-M2"],
+      "outputSchema": { "$ref": "#/schemas/Findings" },
+      "onFailure": "skip",
+    },
+    {
+      "id": "supervise",
+      "role": "supervisor",
+      "prompt": "Decide CONTINUE / NEW_REVIEW_ROUND / COMPLETE.",
+      "dependsOn": ["review-correctness", "review-security"],
+      "outputSchema": { "$ref": "#/schemas/Verdict" },
+    },
+  ],
+  "schemas": { "ImplReport": {}, "Findings": {}, "Verdict": {} },
+}
+```
+
+`dependsOn` is both the ordering constraint **and** the data binding: a
+node's prompt template sees `inputs.<depId>` bound to that dependency's
+validated `result`. This is why [Structured results](#structured-results)
+comes first — without a declared shape, an edge can only carry prose,
+and the graph degenerates into "run these in an order" with the
+Manager still doing the parsing.
+
+The graph is **acyclic**, validated on submission; a cycle is a `400`
+naming the cycle rather than a scheduler that spins. Iteration — which
+is genuinely cyclic — is expressed by the Manager submitting a _new_
+graph for the next round, which is also what makes each round's plan
+individually inspectable.
+
+Nodes carry the same infrastructure envelope as `spawnSession`: the
+server fills `agents`, `sandbox`, `fleet`, `runtime`, `output`,
+`llmProvider`, `delivery` from the parent task. A graph node cannot
+name a model or an executor, for exactly the reasons in
+[What the SDK is — and is not](#what-the-sdk-is--and-is-not).
+
+### Failure semantics
+
+Each node declares what its own failure means. This is the part that
+has to be got right, because the permissive option is also the one a
+stuck loop will reach for.
+
+| `onFailure` | Effect                                                                                                                               |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `fail`      | **Default.** The graph halts. Running nodes are left to finish; nothing new is admitted. The Manager is woken with the failing node. |
+| `retry`     | Re-run up to `maxAttempts`, then apply `onExhausted` (default `fail`).                                                               |
+| `skip`      | Mark the node `skipped` and continue. Every node transitively depending on it is also `skipped`.                                     |
+
+A `skipped` node's `result` is **absent**, not empty or `null`-shaped.
+A dependent that could tolerate the absence would have had to say so;
+since it cannot, propagating the skip is the only safe reading.
+
+Nodes reach terminal status `succeeded`, `failed`, `skipped`, or
+`deferred` (admitted-but-unfunded, see [Spend budget](#spend-budget)).
+
+#### Two things that are true of task graphs elsewhere and false here
+
+This graph looks enough like Airflow's, Temporal's, or a CI job graph
+that a reader — human or Manager — will import their assumptions. Two
+of those assumptions do not hold, and both fail silently.
+
+**A node is not a pure function of its inputs.** Nodes are agent
+sessions that mutate a shared workspace. Two nodes with no edge between
+them are therefore not necessarily safe to run concurrently, even
+though the graph says nothing forbids it: they may edit the same files.
+Independence in the graph means _no data dependency_, not _no
+interference_. Nodes that must not overlap need an edge even when
+neither reads the other's `result` — the edge is the only ordering
+primitive there is. (Where the runtime gives each session its own
+snapshot the interference disappears, which is exactly why the
+`runtime` the task was created with changes what is safe to fan out.)
+
+**A retry is not free.** `onFailure: "retry"` re-runs a session that
+may already have pushed a commit, opened a PR, or sent a notification —
+side effects that live outside the graph and are not undone by the
+retry. `retry` is correct for a node whose only output is its `result`
+(review, triage, research) and wrong for one that acts on the world.
+The default is `fail` rather than `retry` for this reason, and a node
+that acts outward should keep the default and let the Manager decide,
+which is a decision with context the scheduler does not have.
+
+**The convergence gate counts `succeeded` nodes only.** From
+[Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md), a
+round is clean when ≥2 _distinct_ reviewers report no findings. Under a
+graph that rule needs one addition, stated here because it is a safety
+property and not an implementation detail:
+
+> A `skipped`, `failed`, or `deferred` reviewer node counts as
+> **neither a clean review nor a dirty one**. It does not contribute to
+> the ≥2-distinct-reviewers requirement, and it does not satisfy it.
+
+Without that, `onFailure: "skip"` becomes a way to manufacture
+convergence: a campaign whose reviewers keep timing out would skip its
+way to two "clean" rounds and declare the work done. With it, skipping
+reviewers can only ever _fail to advance_ the gate — the campaign
+stalls and the Manager is told why, which is the correct outcome.
+`deferred` is called out separately from `skipped` because budget
+exhaustion arrives late in a long campaign, precisely when the
+temptation to accept a thinner review is highest.
+
+### `pipeline` and `parallel`
+
+These are **client-side graph constructors**. They add no server
+surface — they emit a `TaskGraph` and hand it to `putGraph`. They exist
+because the two shapes are common enough that writing their node lists
+by hand is where the mistakes go.
+
+```typescript
+// Each item runs through every stage independently. No barrier between
+// stages: item A can be in review while item B is still implementing.
+const graph = sdk.pipeline(
+  milestones,
+  m => ({ id: `impl-${m.id}`, role: 'implementation', prompt: implPrompt(m) }),
+  (prev, m) => ({ id: `review-${m.id}`, role: 'reviewer', prompt: reviewPrompt(prev, m) }),
+);
+
+// A barrier: `decide` depends on all of them.
+const graph2 = sdk.parallel(reviewers, { then: supervisorNode });
+```
+
+`pipeline` is the default and `parallel` is the exception, and the
+reason is wall-clock rather than taste. Sub-session durations vary by
+an order of magnitude — a trivial milestone and a hard one are not the
+same job — so a barrier between stages costs the difference between
+the fastest and slowest item in the round, repeated per stage, for
+every item. A barrier earns that cost only when a stage genuinely needs
+_all_ of the previous stage at once: deduplicating findings across
+reviewers before verification, or an early exit when the total count is
+zero. "I need to flatten the results first" is not such a case, and it
+is the most common reason a barrier gets written.
+
+### What this replaces, and what it does not
+
+The `.milestones.org` `:depends_on:` property is **already a durable
+task graph** — an acyclic dependency set over units of work, persisted
+in the repository, that `ah implement` walks. The graph endpoint does
+not replace it and must not: the milestone file is the campaign's
+human-readable, reviewable, git-tracked plan of record, and turning it
+into an API-only structure would lose the property that makes it worth
+having.
+
+The relationship is one level down. A milestone is a unit of the
+campaign; a graph is the plan for executing _one_ milestone. The
+scheduler that `ah implement` hardcodes — pick a ready milestone, run
+implement, run review, decide — becomes one graph among several the
+Manager can choose or author, which is the point of
+[program mode](#program-mode-and-the-graph).
+
+### Program mode and the graph
+
+In `program` mode (see
+[ah-workflow-commands.md](ah-workflow-commands.md)) the Manager does
+not merely _use_ a graph; it **authors** the loop that produces one,
+having been given a workspace containing the SDK and the shipped loop
+implementations in `ah-lib/loops/` as worked examples.
+
+That workspace pairing is deliberate and it is not merely pedagogical.
+`ah-lib`'s loops are themselves SDK consumers — `ask.ts` calls
+`sdk.ask`, the rigid loop's phases are `spawnSession` calls — so the
+examples cannot drift from the API surface they demonstrate: they are
+the shipped, matrix-tested loops, not a documentation sample that
+compiles once and rots. A Manager reading them sees which shapes
+actually survive contact with this system's agents, roles, and
+convergence gate, which is the part no amount of API reference
+conveys.
+
+The Manager gets the **typed SDK packages** — `@agent-harbor/sdk` and
+`@agent-harbor/workflow-sdk` — not raw HTTP. A Manager asked to author
+an orchestration program while holding only a URL and a bearer token
+will spend its budget rediscovering request shapes rather than
+designing a loop.
+
 ## Language wrappers
 
 Two thin wrappers ship with the platform. They are the same idea as
@@ -621,6 +979,79 @@ await sdk.memory.append(
   'decisions.md',
   '\n## 2026-05-12 M2 OAuth2\nUser approved refresh-token rotation.\n',
 );
+```
+
+The same round expressed as a graph, so it survives a Manager restart
+and the reviewers do not wait on each other:
+
+```typescript
+import { sdk } from '@agent-harbor/sdk';
+
+const Findings = {
+  type: 'object',
+  required: ['findings'],
+  properties: {
+    findings: {
+      type: 'array',
+      items: {
+        type: 'object',
+        required: ['file', 'summary', 'severity'],
+        properties: {
+          file: { type: 'string' },
+          summary: { type: 'string' },
+          severity: { enum: ['low', 'medium', 'high'] },
+        },
+      },
+    },
+  },
+} as const;
+
+const { remaining } = await sdk.budget();
+if (remaining < estimateFor(milestones)) {
+  await sdk.feedback.ask({
+    type: 'confirmation',
+    question: `Budget left is ${remaining}; this round needs more. Raise it?`,
+  });
+}
+
+// Each milestone implements, then reviews, on its own schedule.
+const graph = sdk.pipeline(
+  milestones,
+  m => ({
+    id: `impl-${m.id}`,
+    role: 'implementation',
+    prompt: `Complete milestone ${m.id}: ${m.title}`,
+    onFailure: 'retry',
+    maxAttempts: 2,
+  }),
+  (prev, m) => ({
+    id: `review-${m.id}`,
+    role: 'reviewer',
+    prompt: `Review ${prev.id}'s changes for correctness.`,
+    outputSchema: Findings,
+  }),
+);
+
+const { etag } = await sdk.putGraph(graph);
+
+// The Manager may now end its session. On its next wake-up it reads the
+// graph rather than reconstructing a call stack it no longer has.
+const { nodes } = await sdk.readGraph();
+const clean = nodes.filter(
+  n => n.role === 'reviewer' && n.status === 'succeeded' && n.result.findings.length === 0,
+);
+// `skipped` / `failed` / `deferred` reviewers are absent from `clean` by
+// construction — they are neither clean rounds nor dirty ones.
+```
+
+And the callee's end of the same contract, inside a reviewer session:
+
+```typescript
+await sdk.submitResult({
+  findings: [
+    { file: 'src/auth.rs', summary: 'Refresh token is not rotated on reuse.', severity: 'high' },
+  ],
+});
 ```
 
 ### Python
@@ -691,6 +1122,10 @@ debugging any REST client.
 | `memory.*`                         | `GET/PUT/POST /api/v1/tasks/{tid}/memory/*`                  | —                                                                |
 | `channels.notify`                  | `POST /api/v1/manager/notifications`                         | server resolves user's active channel                            |
 | `ask`                              | `POST /api/v1/ask`                                           | provider discovery, browser profiles, login, agent LLM endpoint  |
+| `submitResult`                     | `POST /api/v1/sessions/{id}/result`                          | —                                                                |
+| `readGraph` / `putGraph`           | `GET/PUT /api/v1/tasks/{tid}/graph`                          | per-node `agents`, `sandbox`, `fleet`, `runtime`, `llmProvider`  |
+| `budget`                           | `GET  /api/v1/tasks/{tid}/budget`                            | —                                                                |
+| `pipeline` / `parallel`            | none — client-side constructors over `putGraph`              | —                                                                |
 
 ## Capability discovery
 
@@ -727,15 +1162,29 @@ convenience, not the boundary).
     "feedback",
     "memory",
     "channels.notify",
-    "ask"
+    "ask",
+    "submitResult",
+    "readGraph",
+    "putGraph",
+    "budget"
   ],
   "limits": {
     "memoryPerFileBytes": 1048576,
     "memoryTotalBytes": 52428800,
-    "feedbackTotalContentBytes": 524288000
+    "feedbackTotalContentBytes": 524288000,
+    "graphNodes": 512,
+    "graphDepth": 32
   }
 }
 ```
+
+`putGraph` is **role-gated** to `{manager, supervisor}` for the same
+reason `spawnSession` is — a graph is a spawn fan-out with a scheduler
+attached, so gating one and not the other would leave the gate open.
+`readGraph`, `budget`, and `submitResult` are available to every
+session: a sub-session legitimately needs to see the plan it is part
+of, the ceiling it is spending against, and a way to return its own
+answer.
 
 ## Out of scope (and where to find it)
 

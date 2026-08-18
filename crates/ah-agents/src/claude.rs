@@ -1418,25 +1418,11 @@ impl AgentExecutor for ClaudeAgent {
             })?;
         }
 
-        let mut has_auth_env_override = {
-            const KEYS: &[&str] = &[
-                "ANTHROPIC_API_KEY",
-                "ANTHROPIC_API_KEY_FILE",
-                "ANTHROPIC_AUTH_TOKEN",
-                "CLAUDE_CODE_OAUTH_TOKEN",
-            ];
-
-            KEYS.iter().any(|key| {
-                config
-                    .env_vars
-                    .iter()
-                    .find(|(k, _)| k == *key)
-                    .map(|(_, v)| !v.trim().is_empty())
-                    .unwrap_or_else(|| {
-                        std::env::var(key).map(|v| !v.trim().is_empty()).unwrap_or(false)
-                    })
-            })
-        };
+        // The variables are `crate::llm_credentials`' role table for `claude`,
+        // asked through the same helper the other launchers use: the fence and
+        // the credential decision must not be able to disagree about which
+        // variables count as "the operator supplied a credential".
+        let mut has_auth_env_override = config.has_operator_auth_env("claude");
 
         // Copy credentials if requested and using custom HOME. Explicit auth
         // inputs already make the launch self-contained, so do not project

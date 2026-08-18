@@ -1058,7 +1058,7 @@ and a milestone closed through =ah milestone complete=.
 - [X] No test asserts less than it did before this milestone
 
 *** Outstanding Tasks
-- [ ] The placeholder-key fence is CLAUDE's only. =claude.rs= gates the
+- [X] The placeholder-key fence is CLAUDE's only. =claude.rs= gates the
   credential projection on an explicit auth input
   (=has_auth_env_override= over =ANTHROPIC_API_KEY= and its siblings), so
   the placeholder key genuinely stops =prepare_session_claude_home=
@@ -1073,7 +1073,24 @@ and a milestone closed through =ah milestone complete=.
   process is the scripted shim), so this leaks no credential off the
   machine, but the fence is one agent wide where the text above reads as
   five. Closing it means giving codex — and gemini, copilot and amp —
-  claude's auth-override check
+  claude's auth-override check.
+
+  CLOSED. Not resolved by =32bf5f047=: that commit reworked which VALUE
+  goes into a credential variable, and this item is about whether the
+  developer's real agent HOME is copied — a different decision, in a
+  different place, which =32bf5f047= did not touch. It is resolved now.
+  The predicate moved onto the role table
+  (=llm_credentials::operator_supplied_credential=, reached through
+  =AgentLaunchConfig::has_operator_auth_env=), so the fence and the
+  credential decision consult the SAME per-agent table and cannot disagree
+  about which variables count as "the operator supplied one". =claude.rs='s
+  hand-rolled four-name list is gone — the role table's =vars= +
+  =equivalents= for =claude= are exactly those four names — and
+  =codex.rs=, =gemini.rs=, =copilot.rs= and =amp.rs= now apply the same
+  =copy_credentials && api_key.is_none() && !has_operator_auth_env(agent)=
+  gate claude always had. The matrix exports every credential the CLI would
+  accept (=provider_pinning_env=), so under this fence no matrix case
+  copies a real agent home at all
 - [ ] =final_task_status_from_session_records= keys "this session does not
   decide the task" on =role.is_some()=, which is BROADER than "SDK
   sub-session". Two other things carry a role: the executor startup anchor
@@ -1573,7 +1590,7 @@ cost six added feature flags on =ah-cli= (=Win32_Security_Authorization=,
   recorder callers rather than the tree. Closing this properly means either
   routing those paths through a common guarded spawn, or calling
   =guard_agent_spawn= from each of them.
-- *Nothing rejects a service/privileged account as the RESOLVED identity.*
+- *[CLOSED] Nothing rejects a service/privileged account as the RESOLVED identity.*
   The guard asks whether the *spawning* process holds a service token; it
   does not ask whether the account it was told to run as is one.
   =resolve_session_identity= returns whatever name it is given, and
@@ -1595,6 +1612,49 @@ cost six added feature flags on =ah-cli= (=Win32_Security_Authorization=,
   accounts (=S-1-5-18/19/20=, uid 0) in =resolve_session_identity= is the
   cheap fix and belongs with the allowed-account-set design the clamp item
   below describes.
+
+  RESOLVED. =ah_core::session_identity::privileged_principal= is the
+  deny-list, classifying a name as =ServiceAccount= (=SYSTEM=,
+  =NT AUTHORITY\SYSTEM=, =LocalSystem=, =LOCAL SERVICE=,
+  =NETWORK SERVICE=, =NT SERVICE\*=, =S-1-5-18/19/20=), =Superuser=
+  (=root=) or =GroupOrAlias= (=BUILTIN\Administrators=, =Domain Admins=,
+  =Everyone=, =wheel=, =S-1-5-32-544=, …). Matching is case-insensitive and
+  domain-qualifier-insensitive, so no spelling gets through; a NAMED human
+  administrator (=Administrator=, =admin=, =alice=) is deliberately NOT
+  refused, because it is a real spawnable account and "too privileged" is
+  the judgement configuration cannot make. It is applied in four places, so
+  no single caller can skip it:
+  1. =resolve_session_identity= — at EVERY source, not only source 1. Source
+     3 produces =BUILTIN\Administrators= routinely without any attacker, and
+     it is now diagnosed as the category error it is rather than failing
+     later with "no logon session for that name".
+  2. =resolve_for_agent_spawn= — additionally asks the passwd database
+     whether the resolved account is uid 0 under another name, because on
+     Unix the privilege is in the uid, not the string. This is what closes
+     the =agent-session-user = "root"= hole: the spawn is refused before
+     =should_drop_to_agent= is ever consulted.
+  3. =run-as-user= (Windows) and =drop-privs-exec= (Unix) — each wrapper IS
+     a privilege boundary, so each asks for itself rather than trusting its
+     caller; =drop-privs-exec= also refuses uid 0.
+  4. =drop_privs_target_account= — the daemon's ancillary =git= invocations
+     and credential-file writes NARROW to the built-in =agent= account when
+     the configured value is denied, rather than failing: a repo-scoped
+     =root= there was an escalation relative to the unset key, and narrowing
+     is the safe direction for a path that is not spawning an agent.
+  The refusal has no configuration switch, deliberately: the value it guards
+  is settable from a repository-scoped =.agents/config.toml=, so a switch
+  the same untrusted layer could flip would not be a refusal. =enforced= is
+  still the right lever for the case the deny-list cannot cover — a repo
+  redirecting the session to another ORDINARY account — and
+  =specs/Public/Configuration.md= §"Agent session identity" now says both.
+  Tests: =a_privileged_configured_identity_is_refused_rather_than_honoured=,
+  =an_inferred_or_requested_privileged_identity_is_refused_too=,
+  =the_production_entry_point_refuses_a_privileged_identity=,
+  =an_ordinary_configured_identity_still_resolves=,
+  =a_privileged_session_user_never_becomes_the_drop_privs_target= (compiled
+  and run on Windows although it guards a Unix arm — see the "Unix path is
+  neither compiled nor run" item), plus the deny-list's own spelling and
+  diagnostic tests in =ah-core=. Each fails if the refusal is removed.
 - *A headless Windows executor cannot run any session at all.* Fail-closed
   is correct, but note what it costs. The daemon's origin is =Remote= by
   default, so source 3 infers the workspace owner, and =run-as-user= then
@@ -1645,6 +1705,13 @@ cost six added feature flags on =ah-cli= (=Win32_Security_Authorization=,
   =enforced = ["agent-session-user"]= at the system or user scope. A real
   clamp would need a notion of an allowed-account set, which is a design
   decision beyond M13's scope.
+
+  PARTIALLY ADDRESSED. The item above adds the protection that IS available
+  without a lattice: an unconditional deny-list of the principals that are
+  never a correct answer. What remains open is exactly the part that needs
+  the ordering — a repo-scoped value naming another ORDINARY account is
+  still a redirection the deny-list cannot judge, and =enforced= is still
+  the answer to it. The allowed-account set remains the design decision.
 - *Only the =ExecuteAgent= pull-RPC path resolves an identity.* That is the
   daemon's sole agent-spawn path and it is always =Remote=, so identity source
   2 has no *production* call site yet — it is implemented, unit-tested, and
@@ -2274,6 +2341,68 @@ developers whose accounts would be spent. It is now opt-IN
 
 *** Outstanding Tasks
 
+**** CLOSED — the REST executor was the third launch path, and was left out of the credential precedence
+`32bf5f047` gave `ah ask`'s dispatch and `ah agent start`'s session one
+shared decision about which credential a proxied agent presents
+(`ah_agents::llm_credentials`), and left the REST server's task executor
+— `configure_llm_provider_env_vars`, the same function defect 8 above is
+about — writing `llm_provider.api_key` into every credential variable
+unconditionally. Its key is `"default-key"` whenever the deployment
+declared only `execution.default-llm-provider-url`, injected at
+`handlers/tasks.rs`: a deployment that declares a default ENDPOINT has
+not thereby declared a default CREDENTIAL, and that literal was being
+typed as one.
+
+*The claim that its behaviour was unchanged holds, but not for the
+reason recorded.* The executor's `env_vars` do not reach the launcher as
+`AgentLaunchConfig::env_vars` — they are set on the `ah agent record`
+process (`agent_executor.rs`, `cmd.env` per entry) and reach the agent by
+INHERITANCE, and the launcher's own `cmd.env("ANTHROPIC_API_KEY", …)`
+overrides an inherited value rather than losing to it. The behaviour was
+unchanged because the two values were IDENTICAL: the executor also passes
+`--llm-api-key <same key>`, which the launcher typed as `Configured`. So
+the ordering was not what preserved it, and the second half of the fix
+follows from that: the flag has to be typed too.
+
+Both halves are in:
+- `configure_llm_provider_env_vars` now routes every credential variable
+  through `llm_credentials::credential_for_var`, off an `AgentCredential`
+  built from the value (`provider_credential`) — so `default-key` is a
+  `Placeholder` and a key a caller actually named is `Configured`. Agents
+  with no role table (`opencode`, `goose`, `grok`, the generic arm) keep
+  the unconditional write rather than being handed a guess about which of
+  their variables are aliases.
+- `AgentLaunchConfig::credential()` types a key as a placeholder when the
+  VALUE is one, not only when the builder said so. The value crosses a
+  process boundary — the REST executor assembles a command line — and a
+  flag arriving as a bare string is the form the rule has to survive.
+
+**** CLOSED — two independent copies of the placeholder list
+`ah-cli`'s `api_key_is_known_placeholder` and `ah-agents`'
+`codex_api_key_is_known_placeholder` each carried their own copy of the
+same strings. The list decides whether a value may be sent to a remote
+executor, whether an unattended Codex launch may proceed against the real
+provider, and (now) whether a value may displace an operator's
+credential; two owners drift, and the copy that drifts LOW is the one
+that lets a fake credential be treated as a real one.
+
+There is now one registry, in `ah_agents::llm_credentials`, and both
+callers ask it. It also names the placeholders that had been bare
+literals scattered across three crates — the ask dispatch's
+`ah-proxy-managed`, the custom-endpoint `agent-harbor-custom-llm-api-key`,
+Codex's `ah-mock-api-key` and the REST server's `default-key` — and
+distinguishes the ones Agent Harbor ISSUES from the generic test values.
+
+*The remote-executor DECISION is preserved, not merged.* A remote agent
+runs on another machine where the local operator's environment does not
+apply, so passing the placeholder there is correct and stays correct.
+What changed is only which values that covers: it was a literal equality
+against the one AH-issued placeholder that existed at the time, and is
+now "any placeholder Agent Harbor issued", which is the same reasoning
+applied to the same set. Generic test values are still refused
+(`remote_credentials_for_config_rejects_qwen_generic_placeholder_with_custom_api`),
+and a placeholder with no custom endpoint is still refused.
+
 **** CLOSED — eight cases passed while running an agent they did not name
 Found by reading the mock's request log for every case in a full run
 rather than the pass count, and attributing each request to the CLI that
@@ -2545,3 +2674,165 @@ be checked against the matrix.
 - =crates/ah-agents/src/gemini.rs= — the Windows exit-race preload
 - =tests/e2e-tests/acp-client-runs-scenario/tests/agent_session_capture_matrix.rs= (reference)
 - =tests/ide-e2e/harness/src/harness/llm_mock.rs= (reference)
+
+** M15: a sub-session's answer has a declared shape
+:PROPERTIES:
+:status: planned
+:depends_on: M8
+:END:
+
+Every loop in =ah-lib/= that consumes a sub-session's output parses it
+back out of prose. =refinement.ts= reads reviewer verdicts by matching
+text; the convergence gate counts "clean rounds" from the same parse.
+A Manager that parses free text eventually mis-parses it, and the
+failure is silent and directional: an unparseable verdict reads as no
+findings, which advances the gate. The one parse bug that matters is
+the one that makes a campaign declare itself done.
+
+The fix is that a session declares what it produced and the server
+validates it, per [[file:Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]]
+§Structured results.
+
+*** Deliverables
+- [ ] =spawnSession= accepts =outputSchema= and =outputRepairAttempts= (default 2)
+- [ ] =POST /api/v1/sessions/{id}/result= validates synchronously and returns 422 with per-path errors while the session is STILL RUNNING, so the agent repairs in the context that produced the output rather than in a fresh session that has to reconstruct why it was wrong
+- [ ] Exhausted repair attempts terminate the session =failed= with reason =output_schema_unsatisfied= — never =succeeded= with an absent result
+- [ ] =SessionInfo.result= carries the validated value; =null= when unsubmitted or unsuccessful
+- [ ] =submitResult= is NOT role-gated (it writes only the caller's own record) and this is asserted, not merely omitted
+- [ ] =POST /api/v1/ask= accepts =schema=; the server requests structured output natively per provider and validates before returning
+- [ ] A provider that cannot satisfy the schema comes back as a result carrying =error=, so a 3-of-4 fan-out is still a success and names the one that could not
+- [ ] =sdk.ask= and =spawnSession= TypeScript types infer the result type from the schema, so a loop that reads a field the schema does not declare fails to compile
+- [ ] =refinement.ts= and the convergence gate consume =result=, not prose
+
+*** Verification
+- [ ] Integration test: a session submitting a non-conforming result gets 422 with the failing paths, submits a corrected one, and succeeds — asserting the session was still running for the retry
+- [ ] Integration test: repair attempts exhausted ⇒ session status =failed=, reason =output_schema_unsatisfied=, =result= null
+- [ ] Regression test: an unparseable/absent reviewer verdict does NOT count as a clean round (this is the bug the milestone exists for; assert on the gate's count, not on the parse)
+- [ ] Scenario test: =ask= with a schema against the MITM proxy, scripted to return in-shape, out-of-shape-then-repaired, and never-in-shape — the last asserting an =error= result rather than a thrown call
+- [ ] Type test: reading an undeclared field from a schema'd result is a compile error
+- [ ] No test in this milestone reaches a real provider; all provider behaviour is scripted through =llm-api-proxy= scenarios (campaign test policy, M14)
+
+*** Implementation Details
+The repair loop is the same shape as M9's voice-lint repair: bounded
+attempts, errors fed back verbatim, terminal failure rather than silent
+acceptance. Reuse it rather than writing a second one.
+
+Schema validation belongs in one place on the server, shared by =ask=
+and =submitResult=; two validators disagreeing about the same JSON
+Schema dialect is exactly the class of bug =shim_artifact= was created
+to remove elsewhere in the tree.
+
+** M16: the plan is a durable graph, not a call stack
+:PROPERTIES:
+:status: planned
+:depends_on: M15
+:END:
+
+The Manager is stateless across invocations by design — it rebuilds its
+situation from =readLoopState= and =readTaskSessions= on every wake-up.
+A plan expressed as =await= and =Promise.all= cannot survive that, so
+today the loops re-derive their position from session records, which is
+both lossy and the reason a restarted campaign sometimes re-runs work
+it had already finished.
+
+The plan becomes a document the server schedules, per
+[[file:Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]] §Task graphs.
+
+*** Deliverables
+- [ ] =GET/PUT /api/v1/tasks/{tid}/graph= with =If-Match= optimistic concurrency, matching loop-state's contract
+- [ ] Node fields: =id=, =role=, =prompt=, =dependsOn=, =outputSchema=, =onFailure=, =maxAttempts=, =onExhausted=
+- [ ] A cycle is rejected at submission with 400 =graph_cycle= NAMING the cycle — never a scheduler that spins
+- [ ] =dependsOn= binds data as well as order: =inputs.<depId>= in a prompt template resolves to that dependency's validated =result=
+- [ ] Per-node =onFailure=: =fail= (default, halts admission), =retry= (to =maxAttempts=, then =onExhausted=), =skip= (marks the node and every transitive dependent =skipped=)
+- [ ] A =skipped= node's result is ABSENT, not null-shaped, and a dependent template referencing it is an error rather than an empty string
+- [ ] The convergence gate counts =succeeded= reviewer nodes ONLY; =skipped=, =failed= and =deferred= are neither clean nor dirty and do not satisfy the >=2-distinct-reviewers requirement
+- [ ] Graph nodes inherit the task's infrastructure envelope; a node cannot name an agent, model, executor or sandbox
+- [ ] =putGraph= is role-gated to ={manager, supervisor}=; =readGraph= is not
+- [ ] =sdk.pipeline= and =sdk.parallel= as CLIENT-SIDE constructors emitting a =TaskGraph= — no server surface of their own
+- [ ] Limits enforced and reported by =GET /sdk=: =graphNodes= 512, =graphDepth= 32
+
+*** Verification
+- [ ] Integration test: submit a graph, kill and restart the Manager, assert it resumes from =readGraph= without re-running any =succeeded= node
+- [ ] Integration test: a cycle is refused with the cycle's node ids in the response
+- [ ] SECURITY test: a graph whose reviewers all =skip= does NOT reach convergence — the gate stalls and reports why. This is the milestone's load-bearing assertion: =onFailure: skip= must not be a route to manufacturing a clean round
+- [ ] Integration test: =deferred= (budget) and =failed= reviewers are likewise excluded from the clean count — asserted separately from =skipped=, because they arrive by different paths
+- [ ] Integration test: a sub-session token can =readGraph= and is refused =putGraph=
+- [ ] Wall-clock test: =pipeline= over items of deliberately unequal duration finishes strictly before the equivalent staged =parallel=, proving the absent barrier is real and not merely documented
+- [ ] Integration test: a node naming an agent/model/executor is refused, mirroring the existing =spawnSession= envelope assertions
+- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+
+*** Implementation Details
+=.milestones.org= =:depends_on:= is ALREADY a durable task graph and
+this must not replace it: it is the campaign's git-tracked, reviewable
+plan of record and an API-only structure would lose that. The
+relationship is one level down — a milestone is a campaign unit, a
+graph is the plan for executing one milestone. The =ah implement=
+hardcoded scheduler becomes one graph among several.
+
+Iteration is expressed by submitting a NEW graph per round rather than
+by a cyclic graph, which keeps each round's plan individually
+inspectable and keeps the scheduler's termination argument trivial.
+
+** M17: spend has a ceiling the loop can see before it hits it
+:PROPERTIES:
+:status: planned
+:depends_on: M16
+:END:
+
+=AskAccounting= already caps asks per task and returns =asksSpent= /
+=askLimit= on every response. Sub-session token spend has no equivalent,
+so a long campaign has exactly two available behaviors: stop far too
+early, or take a 429 in the middle of a review round and lose the round.
+
+*** Deliverables
+- [ ] =GET /api/v1/tasks/{tid}/budget= returning =unit=, =total= (null = uncapped), =spent=, =remaining=, =reserved=, =breakdown.{asks,sessions}=
+- [ ] The ceiling is set at task creation and there is NO SDK route that raises it — a Manager asks the user via =feedback.ask=, consistent with every other infrastructure knob
+- [ ] Admission is checked BEFORE work starts: =spawnSession= and =ask= consult =remaining - reserved= and 429 with ={remaining, required}=; an admitted session runs to completion rather than being killed mid-flight
+- [ ] =reserved= holds a per-role estimate on admission, settled against actual on completion
+- [ ] A graph node that cannot be funded becomes =deferred=, not =failed=, and the Manager is notified
+- [ ] =sdk.budget()= in both language wrappers; =BudgetExhausted= as a typed error
+
+*** Verification
+- [ ] Integration test: a session admitted just under the ceiling runs to completion; the NEXT one is refused. The assertion is that nothing was killed mid-flight — a half-finished implementation session is worse than none, because someone has to work out which half
+- [ ] Integration test: =reserved= is released and settled to actual on completion, and a task whose estimates all overshot can still admit work afterwards
+- [ ] Integration test: a =deferred= reviewer node is excluded from the convergence gate's clean count (the M16 rule, re-asserted at the path budget exhaustion actually takes — late in a long campaign, which is exactly when a thinner review is most tempting)
+- [ ] Integration test: no SDK call raises the ceiling; the attempt is refused with the same shape as other envelope violations
+
+** M18: the program-mode Manager is given the SDK and the loops, not a URL
+:PROPERTIES:
+:status: planned
+:depends_on: M16
+:END:
+
+[[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]]
+§Axis A specifies that the =program=-mode Manager is handed the
+automation SDK, the loop-driver code and the workflow examples. The
+implementation does not: =ah-lib/workflows/milestone-execution/program-authoring.md=
+gives it the =ah= CLI and raw HTTP, and no loop-driver workspace. M5
+deliverable 136 is therefore unmet, and the observable consequence is
+authored loops that call endpoints which do not exist.
+
+*** Deliverables
+- [ ] The authoring Manager is launched in a workspace with =@agent-harbor/sdk= and =@agent-harbor/workflow-sdk= INSTALLED and =ah-lib/loops/= checked out
+- [ ] The authoring prompt's standing instruction is choose then adapt then author, in that order, and names the shipped loops as the first place to look
+- [ ] The example set spans the intended space — single-shot, curated-backlog, review-fan-out, research-first — because a shape absent from =ah-lib/loops/= is a shape the authored loop will almost never have
+- [ ] Authored loops express their plan as a task graph (M16) rather than in-process control flow
+- [ ] The prompt and at least one example make the TWO false imports explicit, because a Manager that recognizes this domain will import them from the nearest engine it knows and be confidently wrong: (a) a node is NOT a pure function of its inputs — agents mutate a shared workspace, so two nodes that a scheduler is free to run concurrently may not be; (b) a retry is NOT free — re-running a node that already pushed a commit, opened a PR or sent a notification repeats the side effect. Both hold in Airflow/Temporal-shaped engines and neither holds here
+- [ ] The authored program is written to the SESSION workspace, never to a repo-committed path, and runs under the same credential policy as any other loop (no live credential in a committed file — the =program= mode defect found in M11)
+- [ ] The prompt is derived from the same material as the shipped loop-design guidance rather than written separately, so the two cannot drift
+
+*** Verification
+- [ ] E2E test: =--loop program= on a task whose shape matches a shipped loop results in that loop being CHOSEN or adapted, not reimplemented — asserted on the authored program's content, not on the run's success
+- [ ] E2E test: the authored program calls only endpoints that exist; a call to a non-existent one fails the test rather than being retried
+- [ ] Test: every SDK package the prompt references resolves in the authoring workspace (the regression: the prompt names a package the workspace does not install)
+- [ ] E2E test: given a task whose implementation node has an outward-facing side effect, the authored program does NOT put =onFailure: retry= on it. This is the concrete form of the false-import hazard and the reason it is a test rather than a prompt line — the mistake is invisible until the second push
+- [ ] SECURITY test: the authored program is not written to a git-tracked path and carries no credential
+- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+
+*** Implementation Details
+The pairing of the two directories is the mechanism, not decoration:
+the =ah-lib= loops ARE SDK consumers, so they cannot drift from the
+surface they demonstrate — they are the shipped loops the loop-mode
+matrix tests. That property is worth protecting: an example directory
+populated with hand-written samples instead of the real loops would rot
+exactly the way the raw-HTTP prompt did.

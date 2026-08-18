@@ -886,7 +886,16 @@ pub async fn create_task(
                 base_url: default_url
                     .parse()
                     .expect("default-llm-provider-url must be a valid URL"),
-                api_key: "default-key".to_string(),
+                // A PLACEHOLDER, not a credential — and named as one, so the
+                // launch path can tell. A deployment that declared a default
+                // ENDPOINT has not thereby declared a default CREDENTIAL: this
+                // literal stands in for the key it did not configure, and
+                // `ah_agents::llm_credentials` lists it so it can never
+                // displace a credential the operator exported for themselves.
+                // See specs/Public/LLM-Request-Capture.md §"Credential
+                // precedence for a proxied agent".
+                api_key: ah_agents::llm_credentials::REST_DEFAULT_PROVIDER_PLACEHOLDER_KEY
+                    .to_string(),
                 // The operator's `execution.default_model`, not `None`.
                 //
                 // For most agents the model is optional and the endpoint

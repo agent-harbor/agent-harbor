@@ -453,9 +453,17 @@ impl AgentExecutor for AmpAgent {
             true
         };
 
-        // Prepare Amp home directories and copy credentials if needed
+        // Prepare Amp home directories and copy credentials if needed.
+        //
+        // M11: an explicit auth input — a key configured for this launch, or an
+        // `AMP_API_KEY` the operator exported — makes the session
+        // self-contained, so the developer's real Amp state is not projected
+        // into the session home beside it. The same fence Claude has had.
         if using_custom_home {
-            prepare_session_amp_home(&config.home_dir, config.copy_credentials).await?;
+            let should_copy_credentials = config.copy_credentials
+                && config.api_key.is_none()
+                && !config.has_operator_auth_env("amp");
+            prepare_session_amp_home(&config.home_dir, should_copy_credentials).await?;
         }
 
         // Determine output format and add appropriate flags

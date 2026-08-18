@@ -280,6 +280,154 @@ impl ServiceAccount {
     }
 }
 
+/// Why a resolved account name may not be the identity an agent session runs
+/// as.
+///
+/// The guard above asks what the SPAWNING process is; this asks what the
+/// resolved TARGET is. They are different questions and both have to be
+/// answered: `agent-session-user = "root"` on a root-running Unix daemon makes
+/// [`crate::session_identity`]'s Windows guard irrelevant and
+/// `should_drop_to_agent` return "no drop needed" — because the uids match —
+/// and the agent then runs as root with no wrapper and no diagnostic.
+///
+/// Account names have no lattice ordering ("is `alice` less privileged than
+/// `bob`?" is not a question configuration can answer), so there is no
+/// monotonic floor of the kind `sandbox.mode` gets. What IS available is a
+/// deny-list of the principals that are *never* a correct answer, and that is
+/// what this is: it is not a general privilege comparison, it is a refusal of
+/// the specific names that mean "machine", "superuser", or "not an account at
+/// all".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivilegedPrincipal {
+    /// A machine service account — `NT AUTHORITY\SYSTEM`, `LOCAL SERVICE`,
+    /// `NETWORK SERVICE`, or a per-service `NT SERVICE\*` identity. Running an
+    /// agent as one is precisely what M13 exists to prevent, and resolving one
+    /// as the TARGET reaches the same place by the other door.
+    ServiceAccount,
+    /// The Unix superuser: `root`, or any account whose uid is 0.
+    Superuser,
+    /// A group or alias rather than a user — `BUILTIN\Administrators`,
+    /// `Domain Admins`, `Everyone`. Not spawnable at all, so this is a category
+    /// error as well as a privilege one, and it is the answer identity source 3
+    /// routinely infers: a directory created by a LocalSystem service has
+    /// `BUILTIN\Administrators` as its owner, because that is a LocalSystem
+    /// token's default owner. Diagnosing it as what it is beats failing later
+    /// with "no logon session for that name".
+    GroupOrAlias,
+}
+
+impl PrivilegedPrincipal {
+    /// Operator-facing explanation of why this principal is refused.
+    pub fn explanation(&self) -> &'static str {
+        match self {
+            PrivilegedPrincipal::ServiceAccount => {
+                "a machine service account. An agent session must run as the human (or the \
+                 unprivileged service user) whose workspace it is editing, never as the account \
+                 the daemon itself runs under"
+            }
+            PrivilegedPrincipal::Superuser => {
+                "the superuser. An agent session running as root has unrestricted access to the \
+                 whole machine, and the privilege drop that exists to prevent that becomes a \
+                 no-op when the target and the daemon are the same uid"
+            }
+            PrivilegedPrincipal::GroupOrAlias => {
+                "a group or alias, not a user account. No process can be created as a group; a \
+                 LocalSystem-created directory reports `BUILTIN\\Administrators` as its owner, so \
+                 a workspace-owner inference produces this routinely"
+            }
+        }
+    }
+}
+
+/// A name matched against the deny-list, normalised.
+///
+/// Case-insensitive, whitespace-trimmed, and with any `DOMAIN\` / `DOMAIN/`
+/// qualifier taken into account: `NT AUTHORITY\SYSTEM`, `nt authority\system`
+/// and a bare `SYSTEM` are the same principal, and a deny-list that only knew
+/// one spelling would be defeated by writing another.
+fn normalised_principal(name: &str) -> (String, String) {
+    let trimmed = name.trim().trim_matches('"').to_ascii_lowercase();
+    let bare = trimmed
+        .rsplit_once('\\')
+        .or_else(|| trimmed.rsplit_once('/'))
+        .map(|(_, tail)| tail.to_string())
+        .unwrap_or_else(|| trimmed.clone());
+    (trimmed, bare)
+}
+
+/// Classify `name` against the deny-list of principals no agent session may run
+/// as. `None` for an ordinary account.
+///
+/// **Deliberately not a general "is this account privileged" test.** A named
+/// human administrator (`Administrator`, `alice` in the admins group) is a real,
+/// spawnable account and is NOT refused: refusing it would break the
+/// single-account Windows workstation where the logged-on user is the machine's
+/// administrator, and it would be a privilege judgement configuration cannot
+/// make. What is refused is the set of names that are never a correct answer.
+pub fn privileged_principal(name: &str) -> Option<PrivilegedPrincipal> {
+    let (qualified, bare) = normalised_principal(name);
+    if qualified.is_empty() {
+        return None;
+    }
+
+    // Per-service identities: `NT SERVICE\MSSQLSERVER` and friends.
+    if qualified.starts_with("nt service\\") || qualified.starts_with("nt service/") {
+        return Some(PrivilegedPrincipal::ServiceAccount);
+    }
+
+    // The three machine service accounts, by name and by SID. `localsystem` is
+    // the spelling `CreateServiceW` / `sc.exe` use for the same principal.
+    const SERVICE_ACCOUNTS: &[&str] = &[
+        "system",
+        "localsystem",
+        "local system",
+        "local service",
+        "localservice",
+        "network service",
+        "networkservice",
+        "s-1-5-18",
+        "s-1-5-19",
+        "s-1-5-20",
+    ];
+    if SERVICE_ACCOUNTS.contains(&bare.as_str()) || SERVICE_ACCOUNTS.contains(&qualified.as_str()) {
+        return Some(PrivilegedPrincipal::ServiceAccount);
+    }
+
+    // `root` by name. An account that is uid 0 under ANOTHER name (the BSD
+    // `toor` convention, a second entry added to /etc/passwd) is not
+    // name-detectable and is caught by the uid probe in
+    // `ah_cli::server::session_identity`, which is where a passwd lookup
+    // belongs.
+    if bare == "root" {
+        return Some(PrivilegedPrincipal::Superuser);
+    }
+
+    // Groups and aliases. `administrators` (plural) is the BUILTIN group;
+    // `administrator` (singular) is a real, spawnable account and is
+    // deliberately absent, as is `admin` — a perfectly ordinary user name on
+    // macOS deployments.
+    const GROUPS_AND_ALIASES: &[&str] = &[
+        "administrators",
+        "domain admins",
+        "enterprise admins",
+        "schema admins",
+        "everyone",
+        "authenticated users",
+        "wheel",
+        "sudo",
+        "s-1-5-32-544",
+        "s-1-1-0",
+        "s-1-5-11",
+    ];
+    if GROUPS_AND_ALIASES.contains(&bare.as_str())
+        || GROUPS_AND_ALIASES.contains(&qualified.as_str())
+    {
+        return Some(PrivilegedPrincipal::GroupOrAlias);
+    }
+
+    None
+}
+
 /// Failure modes of identity resolution and of the spawn guard.
 ///
 /// Every variant is a **refusal**, never a downgrade: M13's rule is that
@@ -300,6 +448,22 @@ pub enum SessionIdentityError {
     Unresolvable {
         /// Human-readable account of everything that was tried.
         reason: String,
+    },
+    /// The identity resolved to a principal no agent session may run as.
+    ///
+    /// Unconditional and not configurable: the deny-list has no off switch,
+    /// because the value that reaches it can come from a repository-scoped
+    /// `.agents/config.toml` and a refusal an attacker can also disable is not
+    /// a refusal. See [`PrivilegedPrincipal`].
+    PrivilegedIdentityRefused {
+        /// The account name that was resolved.
+        user: String,
+        /// Which precedence step produced it — a repo-scoped configuration
+        /// value and a workspace-owner inference are very different bugs, and
+        /// the diagnostic has to say which one happened.
+        source: SessionIdentitySource,
+        /// What kind of principal it turned out to be.
+        principal: PrivilegedPrincipal,
     },
     /// A resolved user cannot read the workspace it was asked to work
     /// in. Names both the user and the path, per M13's deliverable.
@@ -330,6 +494,24 @@ impl fmt::Display for SessionIdentityError {
                 "M13: could not resolve the user this agent session must run as, and \
                  the caller is a service account, so falling back would run the agent \
                  with machine privilege. Failing closed. {reason}"
+            ),
+            SessionIdentityError::PrivilegedIdentityRefused {
+                user,
+                source,
+                principal,
+            } => write!(
+                f,
+                "M13: refusing to run an agent session as '{user}': that is {}. The identity \
+                 came from source '{}' ({}). This refusal is unconditional and cannot be \
+                 configured off — a repository-scoped `.agents/config.toml` can set \
+                 `agent-session-user`, so a switch that turned this check off would be \
+                 reachable by whatever set the value. Name an ordinary, unprivileged account \
+                 instead, and pin the key with `enforced = [\"agent-session-user\"]` at the \
+                 system or user scope on any host that clones untrusted repositories; see \
+                 specs/Public/Configuration.md 'Agent session identity'.",
+                principal.explanation(),
+                source.tag(),
+                source.explanation()
             ),
             SessionIdentityError::WorkspaceUnreadable { user, path, detail } => write!(
                 f,
@@ -711,6 +893,105 @@ mod tests {
             "the per-spawn service-account probe leaked handles: {before} -> {after} over \
              10000 calls"
         );
+    }
+
+    /// The deny-list, in every spelling an attacker or an OS probe can produce.
+    ///
+    /// A list that only knew `NT AUTHORITY\SYSTEM` would be walked around by
+    /// writing `system`, `SYSTEM`, `nt authority/system` or the SID.
+    #[test]
+    fn the_service_accounts_are_refused_however_they_are_spelled() {
+        for spelling in [
+            "SYSTEM",
+            "system",
+            r"NT AUTHORITY\SYSTEM",
+            r"nt authority\system",
+            "NT AUTHORITY/SYSTEM",
+            "  NT AUTHORITY\\SYSTEM  ",
+            "LocalSystem",
+            r"NT AUTHORITY\LOCAL SERVICE",
+            "NETWORK SERVICE",
+            "S-1-5-18",
+            "s-1-5-19",
+            "S-1-5-20",
+            r"NT SERVICE\MSSQLSERVER",
+        ] {
+            assert_eq!(
+                privileged_principal(spelling),
+                Some(PrivilegedPrincipal::ServiceAccount),
+                "{spelling} is a machine service account"
+            );
+        }
+    }
+
+    /// The Unix superuser, and the group names identity source 3 produces.
+    #[test]
+    fn root_and_the_well_known_groups_are_refused() {
+        for spelling in ["root", "ROOT", "  root  "] {
+            assert_eq!(
+                privileged_principal(spelling),
+                Some(PrivilegedPrincipal::Superuser),
+                "{spelling} is the superuser"
+            );
+        }
+        for spelling in [
+            r"BUILTIN\Administrators",
+            "Administrators",
+            "administrators",
+            r"CORP\Domain Admins",
+            "Everyone",
+            "S-1-5-32-544",
+            "wheel",
+        ] {
+            assert_eq!(
+                privileged_principal(spelling),
+                Some(PrivilegedPrincipal::GroupOrAlias),
+                "{spelling} is a group or alias, and no process can be created as one"
+            );
+        }
+    }
+
+    /// The deny-list is not a general privilege judgement. Refusing every
+    /// account that happens to be an administrator would break the
+    /// single-account Windows workstation — where the logged-on user IS the
+    /// machine's administrator — and would be a judgement configuration cannot
+    /// make. Only names that are never a correct answer are refused.
+    #[test]
+    fn ordinary_accounts_including_named_administrators_are_not_refused() {
+        for name in [
+            "alice",
+            "Administrator",
+            r"CORP\Administrator",
+            "admin",
+            "ah-enroll",
+            "agent",
+            "systemd-network",
+            "",
+            "   ",
+        ] {
+            assert_eq!(
+                privileged_principal(name),
+                None,
+                "{name:?} is an ordinary account name and must resolve normally"
+            );
+        }
+    }
+
+    /// The diagnostic has to name the account, the category, the precedence
+    /// step it came from, and the fact that it cannot be switched off.
+    #[test]
+    fn the_privileged_refusal_diagnostic_says_what_happened_and_that_it_is_unconditional() {
+        let err = SessionIdentityError::PrivilegedIdentityRefused {
+            user: "root".to_string(),
+            source: SessionIdentitySource::Configured,
+            principal: PrivilegedPrincipal::Superuser,
+        };
+        let rendered = err.to_string();
+        assert!(rendered.contains("root"), "{rendered}");
+        assert!(rendered.contains("superuser"), "{rendered}");
+        assert!(rendered.contains("configured"), "{rendered}");
+        assert!(rendered.contains("cannot be configured off"), "{rendered}");
+        assert!(rendered.contains("enforced"), "{rendered}");
     }
 
     #[test]

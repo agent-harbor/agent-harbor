@@ -61,7 +61,12 @@ use ah_rest_api_contract::{
     StartingPointBuildMetadata, StartingPointBuildStatus, StartingPointSelection,
 };
 
-const CUSTOM_LLM_API_PLACEHOLDER_KEY: &str = "agent-harbor-custom-llm-api-key";
+/// The placeholder this command hands a session pinned at a custom `--llm-api`
+/// endpoint for which nothing configured a credential.
+///
+/// Defined in [`ah_agents::llm_credentials`], which owns the whole placeholder
+/// registry, and re-exported here so the literal has exactly one home.
+use ah_agents::llm_credentials::CUSTOM_LLM_API_PLACEHOLDER_KEY;
 /// Internal handoff used by orchestrators that isolate `AH_HOME` but still need
 /// account resolution to use a narrowly projected credential registry.
 ///
@@ -2578,8 +2583,23 @@ impl AgentStartArgs {
         }
     }
 
+    /// A placeholder may travel to a REMOTE executor, but only Agent Harbor's
+    /// own and only beside an endpoint of Agent Harbor's own choosing.
+    ///
+    /// The remote case is legitimately different from the local one: a remote
+    /// agent runs on another machine, where the local operator's exported
+    /// environment does not apply and cannot be substituted for a missing key.
+    /// Sending the placeholder is then correct — it is what makes a CLI that
+    /// refuses to start without a key start, and the pinned base URL is what
+    /// makes it harmless.
+    ///
+    /// That reasoning covers every placeholder Agent Harbor ISSUES (the ask
+    /// dispatch's, the custom-endpoint one, Codex's, and the REST server's
+    /// default-provider stand-in) and none of the generic test values, which
+    /// pair with no endpoint of ours and would simply fail at the provider.
     fn remote_api_key_placeholder_allowed(config: &AgentLaunchConfig, value: &str) -> bool {
-        config.api_server.is_some() && value.trim() == CUSTOM_LLM_API_PLACEHOLDER_KEY
+        config.api_server.is_some()
+            && ah_agents::llm_credentials::is_ah_issued_placeholder_api_key(value)
     }
 
     fn push_remote_credential_env(
@@ -2954,11 +2974,15 @@ impl AgentStartArgs {
         }
     }
 
+    /// The one list lives in [`ah_agents::llm_credentials`].
+    ///
+    /// This was a second copy of the same strings, kept in step with
+    /// `ah-agents`' `codex_api_key_is_known_placeholder` by hand. A
+    /// security-relevant list with two owners drifts, and the copy that drifts
+    /// LOW is the one that lets a placeholder through as a usable credential —
+    /// so the values have one owner and both callers ask it.
     fn api_key_is_known_placeholder(api_key: &str) -> bool {
-        matches!(
-            api_key.trim(),
-            "test-api-key" | "ah-mock-api-key" | "mock-key" | CUSTOM_LLM_API_PLACEHOLDER_KEY
-        )
+        ah_agents::llm_credentials::is_known_placeholder_api_key(api_key)
     }
 
     fn remote_credential_env_has_agent_auth(

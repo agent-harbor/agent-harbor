@@ -867,6 +867,52 @@ fn agent_privilege_wrapper_for(
     None
 }
 
+/// The account the SC21 drop-privs wrapper targets, given the merged
+/// `agent-session-user` value.
+///
+/// `None` — the pre-M13 universe — is the hard-coded `agent` account this path
+/// always used, so the Unix behaviour is byte-for-byte what it was.
+///
+/// A configured value naming a principal no session may run as is **ignored**,
+/// with a warning, and the built-in account is used instead. Ignoring rather
+/// than failing is right *here* because this is the ancillary path — the `git`
+/// invocations and credential-file writes that must run as the same account the
+/// agent does. The agent spawn itself refuses outright, in
+/// `session_identity::resolve_for_agent_spawn`; if this path also refused, a
+/// repo-scoped `agent-session-user = "root"` would turn every `git` the daemon
+/// runs into an error instead of a narrowing. Narrowing is the safe direction:
+/// the wrapper drops to the unprivileged built-in account rather than leaving
+/// the command running as the (possibly root) daemon.
+///
+/// Platform-independent on purpose: the Unix arm of `should_drop_to_agent` is
+/// not compiled on a Windows host, and this decision is the security-relevant
+/// half of it. Keeping it here means it is compiled and unit-tested everywhere
+/// — which is also why it is `allow(dead_code)` off Unix rather than
+/// `cfg(unix)`: gating it would put it back out of reach of the compiler on the
+/// hosts M13 is actually developed on.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn drop_privs_target_account(configured: Option<&str>) -> &str {
+    const BUILT_IN: &str = "agent";
+    match configured.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => match ah_core::session_identity::privileged_principal(name) {
+            None => name,
+            Some(principal) => {
+                warn!(
+                    component = "in-vm-local-services",
+                    configured = %name,
+                    "M13: ignoring `agent-session-user` = '{name}' for the privilege-drop \
+                     wrapper: that is {}. Using the built-in '{BUILT_IN}' account instead. \
+                     The agent session itself is refused outright — see \
+                     specs/Public/Configuration.md 'Agent session identity'.",
+                    principal.explanation()
+                );
+                BUILT_IN
+            }
+        },
+        None => BUILT_IN,
+    }
+}
+
 /// M13: `configured` is the merged `agent-session-user` value.
 ///
 /// `None` — the pre-M13 universe — looks up the same hard-coded `agent`
@@ -876,8 +922,21 @@ fn agent_privilege_wrapper_for(
 /// a refusal rather than silently running as the daemon.
 #[cfg(unix)]
 fn should_drop_to_agent(configured: Option<&str>) -> Option<AgentPrivilegeWrapper> {
-    let target_user = configured.unwrap_or("agent");
+    let target_user = drop_privs_target_account(configured);
     let user = nix::unistd::User::from_name(target_user).ok().flatten()?;
+    // uid 0 under another name. `root` is refused by name in
+    // `drop_privs_target_account`; this is the same refusal asked of the passwd
+    // database, because on Unix the privilege is in the uid, not the string.
+    // No wrapper at all beats a wrapper that "drops" to the superuser.
+    if user.uid.is_root() {
+        warn!(
+            component = "in-vm-local-services",
+            user = %target_user,
+            "M13: refusing to drop privileges to '{target_user}': it is uid 0. No privilege \
+             wrapper will be used."
+        );
+        return None;
+    }
     let current_uid = nix::unistd::geteuid();
     let current_user = nix::unistd::User::from_uid(current_uid).ok().flatten();
     agent_privilege_wrapper_for(
@@ -9542,6 +9601,39 @@ mod tests {
                 home,
             })
         );
+    }
+
+    /// A repo-scoped `agent-session-user` naming a privileged principal must
+    /// not redirect the daemon's ancillary Unix helpers at it.
+    ///
+    /// This is the second half of the hole: even with the agent spawn refused,
+    /// `unix_drop_target_for` feeds the same configured value to the `git`
+    /// invocations and credential-file writes the daemon runs in the workspace.
+    /// With `agent-session-user = "root"` on a root daemon, the old code saw
+    /// matching uids, produced no wrapper, and ran them as root — a repo-scoped
+    /// ESCALATION relative to the unset key, which drops to `agent`.
+    ///
+    /// Not `#[cfg(unix)]`: the decision is compiled and asserted on every host,
+    /// precisely because the Unix arm around it is not.
+    #[test]
+    fn a_privileged_session_user_never_becomes_the_drop_privs_target() {
+        assert_eq!(drop_privs_target_account(None), "agent");
+        assert_eq!(drop_privs_target_account(Some("alice")), "alice");
+        assert_eq!(drop_privs_target_account(Some("  ")), "agent");
+        for privileged in [
+            "root",
+            "ROOT",
+            r"NT AUTHORITY\SYSTEM",
+            "LocalSystem",
+            r"BUILTIN\Administrators",
+            "wheel",
+        ] {
+            assert_eq!(
+                drop_privs_target_account(Some(privileged)),
+                "agent",
+                "{privileged} must never become the privilege-drop target"
+            );
+        }
     }
 
     #[cfg(unix)]
