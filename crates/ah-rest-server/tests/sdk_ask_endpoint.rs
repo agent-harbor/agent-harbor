@@ -29,6 +29,13 @@ use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
+#[path = "common/failure_log.rs"]
+mod failure_log;
+use failure_log::FailureLog;
+
+const COMPLETE_REST_SCENARIO: &str = "complete-rest-workflow-sdk-credential-lifecycle";
+const WORKFLOW_REST_API_KEY: &str = "complete-rest-workflow-owner";
+
 struct RunningServer {
     base_url: String,
     sdk_issuer: Arc<SdkTokenIssuer>,
@@ -55,10 +62,19 @@ async fn start_server(
     temp: &Path,
     install: impl FnOnce(&mut AppState),
 ) -> anyhow::Result<RunningServer> {
+    start_server_with_api_key(temp, None, install).await
+}
+
+async fn start_server_with_api_key(
+    temp: &Path,
+    api_key: Option<&str>,
+    install: impl FnOnce(&mut AppState),
+) -> anyhow::Result<RunningServer> {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse()?,
         database_path: temp.join("rest.sqlite").to_string_lossy().to_string(),
         recordings_dir: Some(temp.join("recordings")),
+        api_key: api_key.map(str::to_string),
         enable_cors: true,
         ..ServerConfig::default()
     };
@@ -120,6 +136,15 @@ async fn create_task_with_agents(
     workspace: &Path,
     agents: Vec<AgentChoice>,
 ) -> anyhow::Result<String> {
+    create_task_with_agents_and_auth(server, workspace, agents, AuthConfig::default()).await
+}
+
+async fn create_task_with_agents_and_auth(
+    server: &RunningServer,
+    workspace: &Path,
+    agents: Vec<AgentChoice>,
+    auth: AuthConfig,
+) -> anyhow::Result<String> {
     std::fs::create_dir_all(workspace)?;
     let request = CreateTaskRequest {
         org_id: None,
@@ -160,7 +185,7 @@ async fn create_task_with_agents(
         allow_desktop_sharing: false,
         parent_session_id: None,
     };
-    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let client = RestClient::from_url(&server.base_url, auth)?;
     let created: CreateTaskResponse = client.create_task(&request).await?;
     Ok(created.task_id)
 }
@@ -207,6 +232,382 @@ async fn ask(
         .json(&body)
         .send()
         .await?)
+}
+
+async fn send_logged(
+    http: &Client,
+    log: &mut FailureLog,
+    label: &str,
+    request: reqwest::RequestBuilder,
+) -> anyhow::Result<(StatusCode, String)> {
+    let request = request.build()?;
+    log.record(format_args!(
+        "request {label}: {} {}",
+        request.method(),
+        request.url()
+    ));
+    let response = http.execute(request).await?;
+    let status = response.status();
+    let body = response.text().await?;
+    log.record(format_args!(
+        "{}",
+        safe_response_log_entry(label, status, &body)
+    ));
+    Ok((status, body))
+}
+
+/// Keep retained HTTP evidence useful without persisting response bodies.
+///
+/// Response bodies are not a safe logging surface: the mint route returns a
+/// live SDK credential, and future endpoints may add other secret-bearing
+/// fields. Status and size are enough to correlate the transcript with an
+/// assertion failure, whose in-memory body remains available to the test.
+fn safe_response_log_entry(label: &str, status: StatusCode, body: &str) -> String {
+    format!(
+        "response {label}: {status}; body omitted ({} bytes)",
+        body.len()
+    )
+}
+
+#[test]
+fn retained_response_transcript_omits_credential_bearing_bodies() {
+    let credential = "eyJhbGciOiJIUzI1NiJ9.attack-signature.payload";
+    let body = json!({
+        "token": credential,
+        "taskId": "task-secret-regression",
+        "diagnostic": "body-content-must-also-stay-out"
+    })
+    .to_string();
+    let entry = safe_response_log_entry("mint-sdk-token", StatusCode::CREATED, &body);
+
+    assert!(entry.contains("201 Created"));
+    assert!(entry.contains("body omitted"));
+    assert!(
+        !entry.contains(credential),
+        "retained evidence leaked the SDK credential"
+    );
+    assert!(
+        !entry.contains("body-content-must-also-stay-out"),
+        "retained evidence must omit the entire response body, not redact one known field"
+    );
+
+    let mut log = FailureLog::new("ah-rest-server", "sdk-response-body-omission");
+    log.record(format_args!("{entry}"));
+}
+
+fn verify_complete_rest_scenario_linkage() -> anyhow::Result<()> {
+    let matrix_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/unified-e2e/complete-rest-coverage.yaml");
+    let matrix: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&matrix_path)?)?;
+    let endpoints = matrix["endpoints"]
+        .as_sequence()
+        .ok_or_else(|| anyhow::anyhow!("{} has no endpoint sequence", matrix_path.display()))?;
+
+    for expected in [
+        "POST /api/v1/ask",
+        "POST /api/v1/tasks/{id}/sdk-token",
+        "POST /api/v1/tasks/{id}/close",
+    ] {
+        let entry = endpoints
+            .iter()
+            .find(|entry| entry["endpoint"].as_str() == Some(expected))
+            .ok_or_else(|| anyhow::anyhow!("coverage matrix is missing {expected}"))?;
+        let linked = entry["scenarios"].as_sequence().is_some_and(|scenarios| {
+            scenarios
+                .iter()
+                .any(|scenario| scenario.as_str() == Some(COMPLETE_REST_SCENARIO))
+        });
+        anyhow::ensure!(
+            linked,
+            "{expected} is not linked to the production lifecycle scenario {COMPLETE_REST_SCENARIO}"
+        );
+    }
+
+    Ok(())
+}
+
+/// Exercises the trusted REST-to-SDK credential lifecycle through the bound
+/// production router, including each privilege boundary and early revocation.
+///
+/// @tag complete-rest
+/// @tag rest
+/// @tag security
+/// @spec specs/Public/Task-Orchestration-SDK.md
+#[tokio::test]
+async fn e2e_complete_rest_workflow_sdk_credential_lifecycle() {
+    let mut log = FailureLog::new("ah-rest-server", "sdk-workflow-credential-lifecycle");
+    if let Err(error) = run_complete_rest_workflow_sdk_credential_lifecycle(&mut log).await {
+        panic!("Complete REST workflow SDK lifecycle failed: {error:#}");
+    }
+}
+
+async fn run_complete_rest_workflow_sdk_credential_lifecycle(
+    log: &mut FailureLog,
+) -> anyhow::Result<()> {
+    verify_complete_rest_scenario_linkage()?;
+    let temp = tempfile::tempdir()?;
+    let engine = StubAskService::answering("review answer");
+    let installed = Arc::clone(&engine);
+    let server =
+        start_server_with_api_key(temp.path(), Some(WORKFLOW_REST_API_KEY), move |state| {
+            state.ask_service = installed;
+        })
+        .await?;
+    let task_id = create_task_with_agents_and_auth(
+        &server,
+        &temp.path().join("workflow-ws"),
+        Vec::new(),
+        AuthConfig::with_api_key(WORKFLOW_REST_API_KEY),
+    )
+    .await?;
+    let http = Client::new();
+    log.record(format_args!("task_id={task_id}"));
+
+    let (unauthenticated_mint_status, unauthenticated_mint_body) = send_logged(
+        &http,
+        log,
+        "mint-sdk-token-without-rest-auth",
+        http.post(server.api_url(&format!("/tasks/{task_id}/sdk-token")))
+            .json(&json!({})),
+    )
+    .await?;
+    assert_eq!(
+        unauthenticated_mint_status,
+        StatusCode::UNAUTHORIZED,
+        "body: {unauthenticated_mint_body}"
+    );
+
+    let (mint_status, mint_body) = send_logged(
+        &http,
+        log,
+        "mint-sdk-token",
+        http.post(server.api_url(&format!("/tasks/{task_id}/sdk-token")))
+            .header("Authorization", format!("ApiKey {WORKFLOW_REST_API_KEY}"))
+            .json(&json!({})),
+    )
+    .await?;
+    assert_eq!(
+        mint_status,
+        StatusCode::CREATED,
+        "mint response body omitted because it may contain a live SDK credential"
+    );
+    let minted: Value = serde_json::from_str(&mint_body)?;
+    assert_eq!(minted["taskId"], task_id);
+    let token = minted["token"]
+        .as_str()
+        .expect("mint response must include a token")
+        .to_string();
+
+    let (invalid_token_status, invalid_token_body) = send_logged(
+        &http,
+        log,
+        "ask-invalid-sdk-token",
+        http.post(server.api_url("/ask"))
+            .header("Authorization", "AhSdkToken invalid-sdk-credential")
+            .json(&json!({"prompt": "must not run"})),
+    )
+    .await?;
+    assert_eq!(
+        invalid_token_status,
+        StatusCode::UNAUTHORIZED,
+        "body: {invalid_token_body}"
+    );
+    assert!(
+        engine.calls.lock().await.is_empty(),
+        "an invalid SDK credential must not reach a provider"
+    );
+
+    // A derived SDK credential must not mint another credential, even for its
+    // own task. Otherwise a compromised workflow could refresh its authority.
+    let (sdk_mint_status, sdk_mint_body) = send_logged(
+        &http,
+        log,
+        "sdk-token-cannot-mint",
+        http.post(server.api_url(&format!("/tasks/{task_id}/sdk-token")))
+            .header("Authorization", format!("AhSdkToken {token}"))
+            .json(&json!({})),
+    )
+    .await?;
+    assert_eq!(
+        sdk_mint_status,
+        StatusCode::FORBIDDEN,
+        "body: {sdk_mint_body}"
+    );
+    assert!(
+        !sdk_mint_body.contains("\"token\"") && !sdk_mint_body.contains("eyJ"),
+        "a mint refusal must not contain a credential: {sdk_mint_body}"
+    );
+
+    let (ask_status, ask_body) = send_logged(
+        &http,
+        log,
+        "ask-success",
+        http.post(server.api_url("/ask"))
+            .header("Authorization", format!("AhSdkToken {token}"))
+            .json(&json!({
+                "prompt": "Review the credential lifecycle",
+                "onlyAgents": true,
+                "include": ["claude"],
+                "incognito": true
+            })),
+    )
+    .await?;
+    assert_eq!(ask_status, StatusCode::OK, "body: {ask_body}");
+    let ask_body: Value = serde_json::from_str(&ask_body)?;
+    assert_eq!(ask_body["results"][0]["content"], "review answer");
+    assert_eq!(ask_body["asksSpent"], 1);
+    let calls = engine.calls.lock().await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].prompt, "Review the credential lifecycle");
+    assert!(calls[0].only_agents);
+    assert_eq!(calls[0].include, vec!["claude".to_string()]);
+    assert!(calls[0].incognito);
+    drop(calls);
+
+    let (invalid_ask_status, invalid_ask_body) = send_logged(
+        &http,
+        log,
+        "ask-empty-prompt",
+        http.post(server.api_url("/ask"))
+            .header("Authorization", format!("AhSdkToken {token}"))
+            .json(&json!({"prompt": "   "})),
+    )
+    .await?;
+    assert_eq!(
+        invalid_ask_status,
+        StatusCode::BAD_REQUEST,
+        "body: {invalid_ask_body}"
+    );
+    assert!(
+        invalid_ask_body.to_ascii_lowercase().contains("prompt"),
+        "the invalid-ask response must identify the prompt: {invalid_ask_body}"
+    );
+    assert_eq!(
+        engine.calls.lock().await.len(),
+        1,
+        "an invalid ask must not reach a provider"
+    );
+
+    // The close route stays behind normal REST authority. Test this while the
+    // task is live so the refusal cannot be explained by terminal revocation.
+    let (sdk_close_status, sdk_close_body) = send_logged(
+        &http,
+        log,
+        "sdk-token-cannot-close",
+        http.post(server.api_url(&format!("/tasks/{task_id}/close")))
+            .header("Authorization", format!("AhSdkToken {token}"))
+            .json(&json!({"status": "completed"})),
+    )
+    .await?;
+    assert_eq!(
+        sdk_close_status,
+        StatusCode::FORBIDDEN,
+        "body: {sdk_close_body}"
+    );
+
+    let (invalid_close_status, invalid_close_body) = send_logged(
+        &http,
+        log,
+        "close-non-terminal",
+        http.post(server.api_url(&format!("/tasks/{task_id}/close")))
+            .header("Authorization", format!("ApiKey {WORKFLOW_REST_API_KEY}"))
+            .json(&json!({"status": "running"})),
+    )
+    .await?;
+    assert_eq!(
+        invalid_close_status,
+        StatusCode::BAD_REQUEST,
+        "body: {invalid_close_body}"
+    );
+    assert!(
+        invalid_close_body.contains("terminal"),
+        "the close refusal must explain the terminal-status contract: {invalid_close_body}"
+    );
+
+    let (unauthenticated_close_status, unauthenticated_close_body) = send_logged(
+        &http,
+        log,
+        "close-without-rest-auth",
+        http.post(server.api_url(&format!("/tasks/{task_id}/close")))
+            .json(&json!({"status": "completed"})),
+    )
+    .await?;
+    assert_eq!(
+        unauthenticated_close_status,
+        StatusCode::UNAUTHORIZED,
+        "body: {unauthenticated_close_body}"
+    );
+
+    let (close_status, close_body) = send_logged(
+        &http,
+        log,
+        "close-completed",
+        http.post(server.api_url(&format!("/tasks/{task_id}/close")))
+            .header("Authorization", format!("ApiKey {WORKFLOW_REST_API_KEY}"))
+            .json(&json!({"status": "completed"})),
+    )
+    .await?;
+    assert_eq!(close_status, StatusCode::OK, "body: {close_body}");
+    let closed: Value = serde_json::from_str(&close_body)?;
+    assert_eq!(closed["id"], task_id);
+    assert_eq!(closed["status"], "completed");
+    assert_eq!(closed["changed"], true);
+
+    let (persisted_status, persisted_body) = send_logged(
+        &http,
+        log,
+        "read-persisted-closed-task",
+        http.get(server.api_url(&format!("/tasks/{task_id}")))
+            .header("Authorization", format!("ApiKey {WORKFLOW_REST_API_KEY}")),
+    )
+    .await?;
+    assert_eq!(persisted_status, StatusCode::OK, "body: {persisted_body}");
+    let persisted: Value = serde_json::from_str(&persisted_body)?;
+    assert_eq!(persisted["id"], task_id);
+    assert_eq!(persisted["status"], "completed");
+
+    // Retrying after a lost response is idempotent and cannot rewrite the
+    // outcome reached by the first close.
+    let (retry_status, retry_body) = send_logged(
+        &http,
+        log,
+        "close-idempotent-retry",
+        http.post(server.api_url(&format!("/tasks/{task_id}/close")))
+            .header("Authorization", format!("ApiKey {WORKFLOW_REST_API_KEY}"))
+            .json(&json!({"status": "failed"})),
+    )
+    .await?;
+    assert_eq!(retry_status, StatusCode::OK, "body: {retry_body}");
+    let retried: Value = serde_json::from_str(&retry_body)?;
+    assert_eq!(retried["status"], "completed");
+    assert_eq!(retried["changed"], false);
+
+    let (revoked_status, revoked_body) = send_logged(
+        &http,
+        log,
+        "ask-after-close",
+        http.post(server.api_url("/ask"))
+            .header("Authorization", format!("AhSdkToken {token}"))
+            .json(&json!({"prompt": "must not run"})),
+    )
+    .await?;
+    assert_eq!(
+        revoked_status,
+        StatusCode::FORBIDDEN,
+        "body: {revoked_body}"
+    );
+    assert!(
+        revoked_body.contains("terminal"),
+        "the revoked-token response must identify terminal task state: {revoked_body}"
+    );
+    assert_eq!(
+        engine.calls.lock().await.len(),
+        1,
+        "a revoked credential must not reach a provider"
+    );
+
+    server.stop().await;
+    Ok(())
 }
 
 #[tokio::test]
