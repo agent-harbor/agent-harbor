@@ -78,6 +78,14 @@ if [[ -n "$_wt_root" ]]; then
   _wt_name=$(basename "$_wt_root")
 fi
 TARGET_ROOT="${CARGO_TARGET_DIR:-${_wt_root:-$PWD}/target}"
+_inherited_suite_run_id="${AH_TEST_SUITE_RUN_ID:-}"
+_inherited_test_tmpdir="${AH_TEST_TMPDIR:-}"
+_inherited_ah_home="${AH_HOME:-}"
+_inherited_daemon_pid_file="${AH_DAEMON_PID_FILE:-}"
+_inherited_daemon_control_sock="${AH_DAEMON_CONTROL_SOCK:-}"
+_inherited_webui_pid_file="${AH_WEBUI_PID_FILE:-}"
+_inherited_socket_dir="${AH_SOCKET_DIR:-}"
+_inherited_chroot_staging="${AH_SANDBOX_CHROOT_STAGING:-}"
 
 # ── Worktree-specific tmux test socket ────────────────────────────────────
 # Derive a unique TMUX_TEST_SOCKET per git worktree to prevent cross-fire
@@ -145,7 +153,14 @@ echo "AH_TEST_SUITE_RUN_ID=$AH_TEST_SUITE_RUN_ID"
 cleanup_test_processes() {
   local phase="${1:-cleanup}"
   if [[ -n "${_wt_root:-}" ]]; then
-    AH_TEST_WORKTREE_ROOT="$_wt_root" bash "$(dirname "$0")/cleanup-test-processes.sh" "$phase" || true
+    if [[ "$phase" == "startup" ]]; then
+      # A nested wrapper inherits the outer suite's temp root. Startup cleanup
+      # is a stale-process scan, not a claim on that live outer namespace.
+      AH_TEST_TMPDIR="" AH_TEST_WORKTREE_ROOT="$_wt_root" \
+        bash "$(dirname "$0")/cleanup-test-processes.sh" "$phase" || true
+    else
+      AH_TEST_WORKTREE_ROOT="$_wt_root" bash "$(dirname "$0")/cleanup-test-processes.sh" "$phase" || true
+    fi
   fi
 }
 
@@ -210,7 +225,7 @@ fi
 # the current repo.
 if [[ -n "${_wt_root:-}" ]]; then
   _default_test_tmpdir=""
-  if [[ -z "${AH_TEST_TMPDIR:-}" ]]; then
+  if [[ -z "${AH_TEST_TMPDIR:-}" || -n "$_inherited_suite_run_id" ]]; then
     if [[ -n "${AH_TEST_TMPDIR_BASE:-}" ]]; then
       _test_tmp_base="$AH_TEST_TMPDIR_BASE"
     elif [[ "$(uname -s)" == "Darwin" ]]; then
@@ -248,23 +263,35 @@ if [[ -n "${_wt_root:-}" ]]; then
   # developer daemon database: AH_DAEMON_DB_PATH takes precedence over
   # AH_HOME in the daemon and an inherited value would mix test migrations
   # with persistent host state.
-  if [[ -z "${AH_HOME:-}" ]]; then
+  if [[ -z "${AH_HOME:-}" ||
+    (-n "$_inherited_suite_run_id" && -n "$_inherited_test_tmpdir" &&
+    "${AH_HOME:-}" == "$_inherited_test_tmpdir/ah-home") ]]; then
     export AH_HOME="$AH_TEST_TMPDIR/ah-home"
   fi
-  if [[ -z "${AH_DAEMON_PID_FILE:-}" ]]; then
+  if [[ -z "${AH_DAEMON_PID_FILE:-}" ||
+    (-n "$_inherited_suite_run_id" && -n "$_inherited_ah_home" &&
+    "$_inherited_daemon_pid_file" == "$_inherited_ah_home/server.pid") ]]; then
     export AH_DAEMON_PID_FILE="$AH_HOME/server.pid"
   fi
-  if [[ -z "${AH_DAEMON_CONTROL_SOCK:-}" ]]; then
+  if [[ -z "${AH_DAEMON_CONTROL_SOCK:-}" ||
+    (-n "$_inherited_suite_run_id" && -n "$_inherited_test_tmpdir" &&
+    "$_inherited_daemon_control_sock" == "$_inherited_test_tmpdir/agentharbor/daemon.sock") ]]; then
     export AH_DAEMON_CONTROL_SOCK="$AH_TEST_TMPDIR/agentharbor/daemon.sock"
   fi
   export AH_DAEMON_DB_PATH="$AH_HOME/daemon.sqlite"
-  if [[ -z "${AH_WEBUI_PID_FILE:-}" ]]; then
+  if [[ -z "${AH_WEBUI_PID_FILE:-}" ||
+    (-n "$_inherited_suite_run_id" && -n "$_inherited_ah_home" &&
+    "$_inherited_webui_pid_file" == "$_inherited_ah_home/webui.pid") ]]; then
     export AH_WEBUI_PID_FILE="$AH_HOME/webui.pid"
   fi
-  if [[ -z "${AH_SOCKET_DIR:-}" ]]; then
+  if [[ -z "${AH_SOCKET_DIR:-}" ||
+    (-n "$_inherited_suite_run_id" && -n "$_inherited_test_tmpdir" &&
+    "$_inherited_socket_dir" == "$_inherited_test_tmpdir/sockets") ]]; then
     export AH_SOCKET_DIR="$AH_TEST_TMPDIR/sockets"
   fi
-  if [[ -z "${AH_SANDBOX_CHROOT_STAGING:-}" ]]; then
+  if [[ -z "${AH_SANDBOX_CHROOT_STAGING:-}" ||
+    (-n "$_inherited_suite_run_id" && -n "$_inherited_test_tmpdir" &&
+    "$_inherited_chroot_staging" == "$_inherited_test_tmpdir/ah-sandbox-chroot") ]]; then
     export AH_SANDBOX_CHROOT_STAGING="$AH_TEST_TMPDIR/ah-sandbox-chroot"
   fi
   mkdir -p \

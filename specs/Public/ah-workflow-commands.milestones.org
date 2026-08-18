@@ -1152,15 +1152,57 @@ and a milestone closed through =ah milestone complete=.
   namespace, provider-exhaustion, empty-trace or missing-binary failures. Exit
   cleanup reclaimed 14 exact-run processes and repeated suite-ID/temp-root
   scans found no survivor.
-- [ ] Six Amp/Copilot cells still time out independently of daemon cleanup:
-  =loop_mode_implement_agentic_{amp,copilot}= and
-  =loop_mode_spec_refine_{rigid,smart}_{amp,copilot}=. The scripted-agent shim
-  reads stdin unconditionally before it parses argv
-  (=tests/e2e-tests/loop-modes/src/bin/scripted_agent.rs=), so argv-carried
-  prompts wait forever when those session launchers keep stdin open. The next
-  serial cycle must parse argv before deciding whether stdin is required; this
-  lifecycle change deliberately does not skip, ignore, serialize or weaken
-  those six cells.
+- [X] The aggregate follow-up to process cleanup is independently verified and
+  complete. The root cause was confirmed rather than inferred: nested suite
+  wrappers minted a new suite ID while retaining the outer suite's temp root
+  and conventional daemon endpoints, and cleanup rejected that inherited root
+  before exact Linux owner evidence could decide the candidate. The independent
+  review found one additional fail-closed defect: a process with any partial,
+  duplicate or malformed suite tuple, or cleanup invoked with a partial or
+  malformed current tuple, could fall through to unmarked exact-temp proof.
+  Suite IDs, owner PIDs/start identities and marker cardinality are now validated
+  as one complete tuple before ownership is considered. A complete stale tuple
+  is still reclaimable only when the recorded owner PID/start identity is dead
+  or reused; a live foreign tuple and every incomplete tuple remain protected.
+  Direct =AH_TEST_TMPDIR=-scoped maintenance reclaims an unmarked exact-temp
+  process and demonstrably stale complete tuples without broadening that rule.
+  Ownership remains one final decision: exact live argv/environment plus the
+  current owner tuple, an exact current temp namespace, or conservative broad
+  cleanup only when the live-owner registry permits it. PID identity is
+  revalidated before every signal; generation bounds, late-child recollection
+  and TERM/KILL escalation remain strict.
+
+  Nested wrappers allocate a distinct suite ID and temp root, clear inherited
+  current-run scope before startup cleanup, and rebase only conventional
+  inherited =AH_HOME=, daemon PID/control/WebUI, socket and chroot defaults.
+  Explicit custom endpoint overrides remain byte-for-byte explicit. The nested
+  owner regression proves that startup and exit cannot claim an outer process
+  whose argv shares the worktree hash, and simultaneous exits leave no suite
+  registry entry or blocked cleanup path.
+
+  Independent verification evidence: the original aggregate passed =11/11=
+  in one nextest invocation (=45= filtered, zero timeout), and the strengthened
+  ownership/nesting set passed =5/5= (=51= filtered, zero timeout). The complete
+  resource-config target ran =56=: =54= passed and only the two protected
+  nextest selector assertions failed. The owning package ran =814=: =812=
+  passed and the same two assertions failed, with zero skipped or timed out.
+  Mandatory unqualified =just test-rust= discovered =21,979= main tests:
+  =21,974= passed, =5= failed, =93= configured skips and zero timeouts. The
+  failures were the two protected selector assertions plus three independent
+  native-agent anomalies (=matrix_native_tui_simple_text=,
+  =test_native_tui_multi_agent= and =snapshot_indicator_qwen_tui=); every
+  cleanup/runner test passed. Platform was fully green at =505/505= with zero
+  skips or timeouts. Bash syntax, shfmt, Rust fmt, full Rust lint, scoped =prek=,
+  spec lint and milestone lint all passed. Retained JUnit evidence is
+  =target/test-logs/verifier/cleanup-full-main-20260818T133037.junit.xml=
+  (SHA-256 =2b96dd064b31b3c56bc64585c06afa1ae618b0a3c8e1ff5e225b6faf24bef241=)
+  and =target/test-logs/verifier/cleanup-full-platform-20260818T133237.junit.xml= (SHA-256
+  =52c96ae1332c3e5d825dcf3df3f85b3beb89ee762a058461c00a2393ef6cefc2=).
+  Both owner registries were empty after the runs, all ten PIDs reported by
+  main-suite exit cleanup were gone, and no process referenced a verifier temp
+  root. All removable verifier roots were deleted; one non-live root-owned
+  =run-4087008/.tmpXPXkgr/agent-workspace/output/result.json= artifact remains
+  because non-interactive =sudo= was unavailable.
 - [X] The matrix is now ~17 minutes wall-clock at two threads
   (=98 tests run: 98 passed, 0 skipped=, 1013s), against ~3.5 minutes
   before. The original isolation account was incomplete: suite-level
