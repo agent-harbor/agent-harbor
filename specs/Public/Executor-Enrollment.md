@@ -290,6 +290,24 @@ into `enrollments.toml` from the cloud-init payload. Adding more
 enrollments to a live cloud VM later uses the same `ah enroll
 install` path as any other host.
 
+#### 2.3.3 The identity an agent session runs as
+
+The daemon's own service account (`ah-enroll` on Unix, **LocalSystem**
+on Windows once `ah enroll daemon enable` has registered the SCM
+service) is deliberately **not** the identity an agent session runs as.
+A LocalSystem child would have full machine privilege, and neither
+account is right for the workspace repositories the agent edits.
+
+The session identity is resolved from three sources in strict
+precedence — configuration, then the requesting user for a local
+request, then the workspace owner (a logged inference) for a remote one
+— and applied by `ah server drop-privs-exec` on Unix and
+`ah server run-as-user` on Windows. When it cannot be resolved, the
+session **fails closed**; a workspace the resolved user cannot read also
+fails closed, with a diagnostic naming the user and the path. The full
+rules, the `agent-session-user` key and its scoping are in
+[Configuration.md §Agent session identity](Configuration.md#agent-session-identity).
+
 ### 2.4 Transports at a glance
 
 - **Executor ↔ Server:** QUIC (UDP/443) via `quinn`, with **mTLS** using SPIFFE SVIDs. Multiplex **many independent streams** (control/RPC/tunnels) over one connection.

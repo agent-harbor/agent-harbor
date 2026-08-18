@@ -22,6 +22,7 @@
 use crate::config::Config;
 use crate::parallel_query::{self, AgentLlmEndpoint, QueryConfig};
 use crate::provider_discovery::{self, AgentAuthPolicy, SelectionMode};
+use ah_agents::llm_credentials::AgentCredential;
 use ah_config_types::ask::{AskConfig, ThinkingLevel};
 use ah_rest_server::ask_service::{AskModality, AskProviderResult, AskRequest, AskService};
 use async_trait::async_trait;
@@ -32,8 +33,9 @@ use tracing::debug;
 pub struct CliAskService {
     ask_config: AskConfig,
     /// The deployment's LLM proxy, if it configured one. Local agent CLIs are
-    /// pinned at it so their credentials are the deployment's, not the
-    /// caller's — this is what lets an ask carry no secret at any layer above.
+    /// pinned at it so an ask carries no secret at any layer above — the proxy
+    /// authenticates upstream. Pinning is unconditional; which credential the
+    /// agent presents to the proxy is not (see [`AgentLlmEndpoint::api_key`]).
     agent_llm_endpoint: Option<AgentLlmEndpoint>,
 }
 
@@ -56,9 +58,15 @@ impl CliAskService {
         llm_provider_url: Option<String>,
         model: Option<String>,
     ) -> Self {
+        let configured_key =
+            Self::configured_key_for(config.llm_provider(), llm_provider_url.as_deref());
         Self {
             ask_config: config.ask().cloned().unwrap_or_default(),
-            agent_llm_endpoint: Self::endpoint(llm_provider_url, model),
+            agent_llm_endpoint: Self::endpoint_with_credential(
+                llm_provider_url,
+                model,
+                configured_key,
+            ),
         }
     }
 
@@ -77,30 +85,91 @@ impl CliAskService {
         llm_provider_url: Option<String>,
         model: Option<String>,
     ) -> Self {
-        let ask_config = crate::config::load_config(None, None, None)
-            .ok()
+        let resolved = crate::config::load_config(None, None, None).ok();
+        let ask_config = resolved
+            .as_ref()
             .and_then(|resolved| resolved.config.ask().cloned())
             .unwrap_or_default();
+        // The deployment's own credential for this endpoint, if its config
+        // declares one. Absent a config file there is none, and the operator's
+        // exported credential (or the placeholder) applies instead.
+        let configured_key = resolved.as_ref().and_then(|resolved| {
+            Self::configured_key_for(resolved.config.llm_provider(), llm_provider_url.as_deref())
+        });
         Self {
             ask_config,
-            agent_llm_endpoint: Self::endpoint(llm_provider_url, model),
+            agent_llm_endpoint: Self::endpoint_with_credential(
+                llm_provider_url,
+                model,
+                configured_key,
+            ),
         }
     }
 
-    fn endpoint(
+    /// The endpoint local agent CLIs are pinned to, plus the credential the
+    /// DEPLOYMENT configured for it, if it configured one.
+    ///
+    /// `configured_key` is a real credential — an `[[llm-provider]]` preset's
+    /// `api-key-file` / `api-key-env` / `api-key` for this base URL. It is a
+    /// deliberate deployment choice and therefore displaces whatever the
+    /// operator exported. With no such preset the agent keeps the operator's
+    /// own credential and only falls back to [`PROXY_PLACEHOLDER_KEY`] when
+    /// there is none — see [`ah_agents::llm_credentials`] and
+    /// `specs/Public/LLM-Request-Capture.md`.
+    fn endpoint_with_credential(
         llm_provider_url: Option<String>,
         model: Option<String>,
+        configured_key: Option<String>,
     ) -> Option<AgentLlmEndpoint> {
         llm_provider_url
             .filter(|url| !url.trim().is_empty())
             .map(|base_url| AgentLlmEndpoint {
                 base_url,
-                // The proxy holds the real provider credential. The agent still
-                // needs *some* key present or it falls back to an interactive
-                // login no daemon can complete, so it gets a placeholder that only
-                // has to satisfy that check.
-                api_key: Some(PROXY_PLACEHOLDER_KEY.to_string()),
+                api_key: match configured_key
+                    .map(|key| key.trim().to_string())
+                    .filter(|key| !key.is_empty())
+                {
+                    Some(key) => AgentCredential::Configured(key),
+                    // No deployment credential. The agent still needs *some*
+                    // key present or it falls back to an interactive login no
+                    // daemon can complete, so it gets a placeholder that only
+                    // has to satisfy that check — and only where the operator
+                    // has not exported a credential of their own.
+                    None => AgentCredential::Placeholder(PROXY_PLACEHOLDER_KEY.to_string()),
+                },
                 model: model.filter(|model| !model.trim().is_empty()),
+            })
+    }
+
+    /// The credential a `[[llm-provider]]` preset declares for `base_url`.
+    ///
+    /// The presets are the documented place a deployment names a real provider
+    /// credential (`specs/Public/Configuration.md` §"LLM Provider Presets",
+    /// resolution order `api-key-file > api-key-env > api-key`). Matched by base
+    /// URL rather than by name because the ask fan-out is handed a URL — the
+    /// deployment's proxy — and not the alias it may have been written as.
+    ///
+    /// A preset that cannot be read is not an error here: the ask still runs,
+    /// with the operator's own credential or the placeholder.
+    fn configured_key_for(
+        presets: &[ah_config_types::llm_provider::LlmProviderPreset],
+        base_url: Option<&str>,
+    ) -> Option<String> {
+        let base_url = base_url?.trim().trim_end_matches('/');
+        presets
+            .iter()
+            .find(|preset| preset.base_url.trim().trim_end_matches('/') == base_url)
+            .and_then(|preset| match preset.resolve_api_key() {
+                Ok(key) => key,
+                Err(error) => {
+                    debug!(
+                        preset = %preset.name,
+                        %error,
+                        "could not resolve the [[llm-provider]] preset's api key; \
+                         falling back to the operator's own credential"
+                    );
+                    None
+                }
             })
     }
 
@@ -114,8 +183,14 @@ impl CliAskService {
     }
 }
 
-/// The key handed to a proxied agent CLI. Not a secret and not treated as one:
-/// the proxy authenticates upstream on the deployment's behalf.
+/// The LAST-RESORT value handed to a proxied agent CLI.
+///
+/// Not a secret, not a credential, and not treated as one: it exists only
+/// because several CLIs refuse to launch without *some* key and fall back to an
+/// interactive login no daemon can complete. It is used when the deployment
+/// configured no credential AND the operator exported none — an operator who
+/// exported one keeps it, and it reaches the proxy verbatim. See
+/// [`ah_agents::llm_credentials`].
 const PROXY_PLACEHOLDER_KEY: &str = "ah-proxy-managed";
 
 /// Map the SDK's modality to the browser adapter's reasoning level.
@@ -305,15 +380,21 @@ mod tests {
             // No model: what this test is about is that the URL alone decides
             // usability. A deployment that names a proxy but no model is the
             // common case, and it must still make its agents usable.
-            agent_llm_endpoint: CliAskService::endpoint(url.map(str::to_string), None),
+            agent_llm_endpoint: CliAskService::endpoint_with_credential(
+                url.map(str::to_string),
+                None,
+                None,
+            ),
         };
 
         let proxied = service(Some("http://127.0.0.1:9/v1"));
         assert_eq!(proxied.auth_policy(), AgentAuthPolicy::ProvidedByProxy);
-        // The agent is handed the proxy's placeholder, never a real secret.
+        // The agent is handed the proxy's placeholder, never a real secret —
+        // and it is marked AS a placeholder, which is what keeps it from
+        // displacing a credential the operator exported for themselves.
         assert_eq!(
-            proxied.agent_llm_endpoint.as_ref().unwrap().api_key.as_deref(),
-            Some(PROXY_PLACEHOLDER_KEY)
+            proxied.agent_llm_endpoint.as_ref().unwrap().api_key,
+            AgentCredential::Placeholder(PROXY_PLACEHOLDER_KEY.to_string())
         );
 
         assert_eq!(
@@ -329,6 +410,66 @@ mod tests {
             AgentAuthPolicy::RequireLocalCredentials
         );
         assert!(blank.agent_llm_endpoint.is_none());
+    }
+
+    /// A `[[llm-provider]]` preset for the deployment's endpoint supplies a
+    /// REAL credential, and a real credential is not a placeholder.
+    ///
+    /// That is the whole difference: the deployment's key is a deliberate
+    /// choice and displaces whatever the caller exported, while the placeholder
+    /// exists only so a CLI that demands a key will start and must never
+    /// displace anything. See `ah_agents::llm_credentials`.
+    #[test]
+    fn a_preset_for_the_endpoint_supplies_a_real_credential() {
+        use ah_config_types::llm_provider::LlmProviderPreset;
+
+        let presets = vec![
+            LlmProviderPreset::new("other", "https://elsewhere.example/v1")
+                .with_api_key("not-this-one"),
+            LlmProviderPreset::new("work-proxy", "http://127.0.0.1:9/v1")
+                .with_api_key("sk-deployment"),
+        ];
+
+        assert_eq!(
+            CliAskService::endpoint_with_credential(
+                Some("http://127.0.0.1:9/v1".to_string()),
+                None,
+                CliAskService::configured_key_for(&presets, Some("http://127.0.0.1:9/v1")),
+            )
+            .unwrap()
+            .api_key,
+            AgentCredential::Configured("sk-deployment".to_string())
+        );
+
+        // A trailing slash is the same endpoint, not a different one.
+        assert_eq!(
+            CliAskService::configured_key_for(&presets, Some("http://127.0.0.1:9/v1/")).as_deref(),
+            Some("sk-deployment")
+        );
+
+        // No preset for this endpoint: the caller's own credential stands, and
+        // the placeholder is only a fallback for when they have none.
+        assert_eq!(
+            CliAskService::configured_key_for(&presets, Some("http://127.0.0.1:10/v1")),
+            None
+        );
+        assert_eq!(
+            CliAskService::endpoint_with_credential(
+                Some("http://127.0.0.1:10/v1".to_string()),
+                None,
+                None,
+            )
+            .unwrap()
+            .api_key,
+            AgentCredential::Placeholder(PROXY_PLACEHOLDER_KEY.to_string())
+        );
+
+        // A preset that declares no key is not a credential.
+        let keyless = vec![LlmProviderPreset::new("local", "http://127.0.0.1:9/v1")];
+        assert_eq!(
+            CliAskService::configured_key_for(&keyless, Some("http://127.0.0.1:9/v1")),
+            None
+        );
     }
 
     // `--deep-research` raises the reasoning level as well as turning on the

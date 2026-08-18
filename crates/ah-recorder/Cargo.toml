@@ -53,6 +53,9 @@ vt100 = { workspace = true }
 
 [dev-dependencies]
 ah-passthrough-protocol = { workspace = true }
+# M13: `tests/m13_service_token_guard.rs` toggles a process-global env
+# var to simulate a service token, so its three cases must not interleave.
+serial_test = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 

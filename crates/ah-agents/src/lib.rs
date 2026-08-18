@@ -143,6 +143,7 @@ pub mod extras_fixture;
 pub mod extras_install;
 pub mod extras_translate;
 pub mod fake_agent_cli;
+pub mod llm_credentials;
 pub mod mcp_config;
 pub mod message_rewriter;
 pub mod message_router;

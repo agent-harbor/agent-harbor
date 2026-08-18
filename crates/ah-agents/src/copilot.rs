@@ -448,11 +448,16 @@ impl AgentExecutor for CopilotAgent {
             cmd.env("COPILOT_PROVIDER_TYPE", "openai");
         }
 
-        if let Some(api_key) = &config.api_key {
-            cmd.env("GH_TOKEN", api_key);
-            cmd.env("GITHUB_TOKEN", api_key);
-            // BYOK mode uses COPILOT_PROVIDER_API_KEY for authentication
-            cmd.env("COPILOT_PROVIDER_API_KEY", api_key);
+        // Copilot authenticates as GitHub AND, separately, at its BYOK
+        // provider, so it has TWO credential roles and they are decided
+        // independently: a developer with `GH_TOKEN` exported keeps it, and
+        // still gets the placeholder for `COPILOT_PROVIDER_API_KEY` — without
+        // which BYOK mode will not start at all. A deployment-configured key
+        // fills both. See `crate::llm_credentials`.
+        for var in ["GH_TOKEN", "GITHUB_TOKEN", "COPILOT_PROVIDER_API_KEY"] {
+            if let Some(api_key) = config.credential_for_var("copilot", var) {
+                cmd.env(var, api_key);
+            }
         }
 
         // Additional environment variables from config
@@ -792,6 +797,7 @@ mod tests {
             model: Some("gpt-4".to_string()),
             api_server: None,
             api_key: Some("test-key".to_string()),
+            api_key_is_placeholder: false,
             copy_credentials: false,
             env_vars: vec![],
             unrestricted: false,
@@ -1561,6 +1567,7 @@ mod tests {
             model: None,
             api_server: None,
             api_key: Some("test-key".to_string()),
+            api_key_is_placeholder: false,
             copy_credentials: false,
             env_vars: vec![],
             unrestricted: false,
@@ -1681,6 +1688,7 @@ mod tests {
             model: None,
             api_server: None,
             api_key: Some("test-key".to_string()),
+            api_key_is_placeholder: false,
             copy_credentials: false,
             env_vars: vec![],
             unrestricted: false,
@@ -1730,6 +1738,7 @@ mod tests {
             model: None,
             api_server: None,
             api_key: Some("test-key".to_string()),
+            api_key_is_placeholder: false,
             copy_credentials: false,
             env_vars: vec![],
             unrestricted: false,

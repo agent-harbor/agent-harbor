@@ -22,6 +22,10 @@ Configuration keys:
   - **Sources**: Configuration.md (lines 35, 67, 163), CLI.md (lines 65, 127, 372), Handling-AH-URL-Scheme.md (line 314)
 - `remote-server` (string) - Remote server name/URL (determines local vs remote mode)
   - **Sources**: Configuration.md (lines 72, 123, 161), CLI.md (lines 67, 88, 372)
+- `agent-session-user` (string) - M13: the OS account agent sessions are spawned as; the
+  first and most authoritative of the three identity sources. Security-critical; no CLI
+  flag by design. ENV: `AH_AGENT_SESSION_USER`.
+  - **Sources**: Configuration.md §"Agent session identity", Executor-Enrollment.md §2.3.3
 
 **Subsystem Config Type**: `StartupConfig`
 

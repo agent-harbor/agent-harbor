@@ -400,6 +400,35 @@ fn resolve_account(
 
 **Note**: Since the same account name can exist for different agents, the `--agent` flag is required to disambiguate. The account name alone is not sufficient for lookup.
 
+### Credential Precedence for Proxied Agent Sessions
+
+When a session is routed through Agent Harbor's LLM proxy, the agent's base URL
+is pinned unconditionally, but its **credential** is resolved by precedence:
+
+1. **A credential configured for the deployment** — an `[[llm-provider]]`
+   preset's `api-key-file` / `api-key-env` / `api-key` for that endpoint, an
+   explicit `--llm-api-key`, a resolved account, or a key the proxy issued for
+   the session. A deliberate deployment choice wins.
+2. **A credential the user has already exported.** `ANTHROPIC_API_KEY`,
+   `OPENAI_API_KEY` / `CODEX_API_KEY`, `GEMINI_API_KEY` / `GOOGLE_API_KEY`,
+   `AMP_API_KEY`, `GH_TOKEN` / `GITHUB_TOKEN` / `COPILOT_PROVIDER_API_KEY`, and
+   the subscription forms `ANTHROPIC_AUTH_TOKEN` / `CLAUDE_CODE_OAUTH_TOKEN`,
+   are **left untouched** when the user has set them. Agent Harbor recreates the
+   effect those variables would have had on the agent, and the credential
+   reaches the proxy verbatim.
+3. **A start-up placeholder**, only when neither of the above applies, because
+   several agent CLIs refuse to launch without a credential present. A
+   placeholder is not a credential and never displaces one.
+
+**The user can always override the credentials, and doing so does not take the
+agent off the proxy.** Pinning and capture stay in force; only which credential
+the proxy is asked to forward or substitute changes.
+
+The same precedence applies to the `ah ask` agent dispatch, which shares the
+per-agent variable table with the session launchers. The full statement,
+including how credential aliases are grouped, lives in
+[LLM Request Capture](LLM-Request-Capture.md#credential-precedence-for-a-proxied-agent).
+
 ### AH-Managed Agent Homes and Subscription Token Refresh
 
 As of 2026-05-22, isolated runtime homes are not treated as throwaway session scratch space. Agent

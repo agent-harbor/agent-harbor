@@ -1472,8 +1472,15 @@ impl AgentExecutor for ClaudeAgent {
             cmd.env("ANTHROPIC_BASE_URL", api_server);
         }
 
-        // Add API key if specified
-        if let Some(api_key) = &config.api_key {
+        // Add API key if specified.
+        //
+        // `credential_for_var` rather than `config.api_key` directly: a key
+        // that is only a start-it-up PLACEHOLDER must not overwrite a
+        // credential the operator exported for themselves — theirs travels to
+        // the proxy verbatim, and the base URL above keeps the traffic on the
+        // proxy either way. A deployment-configured key still wins. See
+        // `crate::llm_credentials` and `specs/Public/LLM-Request-Capture.md`.
+        if let Some(api_key) = config.credential_for_var("claude", "ANTHROPIC_API_KEY") {
             cmd.env("ANTHROPIC_API_KEY", api_key);
         }
 
@@ -2339,6 +2346,7 @@ mod tests {
             working_dir: temp_work.path().to_path_buf(),
             prompt: Some(yaml_prompt.to_string()),
             api_key: None,
+            api_key_is_placeholder: false,
             api_server: None,
             model: None,
             interactive: false,
@@ -2452,6 +2460,7 @@ mod tests {
                 working_dir: temp_work.path().to_path_buf(),
                 prompt: Some(sensitive_prompt.to_string()),
                 api_key: Some("test-key".to_string()),
+                api_key_is_placeholder: false,
                 api_server: None,
                 model: None,
                 interactive: false,
@@ -2624,6 +2633,7 @@ mod tests {
             working_dir: temp_work.path().to_path_buf(),
             prompt: Some("test".to_string()),
             api_key: None,
+            api_key_is_placeholder: false,
             api_server: None,
             model: None,
             interactive: false,
@@ -2686,6 +2696,7 @@ mod tests {
             working_dir: temp_work.path().to_path_buf(),
             prompt: Some("test".to_string()),
             api_key: None,
+            api_key_is_placeholder: false,
             api_server: None,
             model: None,
             interactive: false,
@@ -2753,6 +2764,7 @@ mod tests {
             working_dir: temp_work.path().to_path_buf(),
             prompt: Some("test".to_string()),
             api_key: None,
+            api_key_is_placeholder: false,
             api_server: None,
             model: None,
             interactive: false,
@@ -2816,6 +2828,7 @@ mod tests {
             working_dir: temp_work.path().to_path_buf(),
             prompt: Some("test".to_string()),
             api_key: None,
+            api_key_is_placeholder: false,
             api_server: None,
             model: None,
             interactive: false,
@@ -3416,6 +3429,7 @@ mod tests {
             working_dir: temp_work.path().to_path_buf(),
             prompt: Some("test".to_string()),
             api_key: Some("test-key".to_string()),
+            api_key_is_placeholder: false,
             api_server: None,
             model: None,
             interactive: false,
@@ -3487,6 +3501,7 @@ mod tests {
             working_dir: temp_work.path().to_path_buf(),
             prompt: Some("test".to_string()),
             api_key: Some("test-key".to_string()),
+            api_key_is_placeholder: false,
             api_server: None,
             model: None,
             interactive: false,
@@ -3547,6 +3562,7 @@ mod tests {
             working_dir: temp_work.path().to_path_buf(),
             prompt: Some("test".to_string()),
             api_key: Some("test-key".to_string()),
+            api_key_is_placeholder: false,
             api_server: None,
             model: None,
             interactive: false,
@@ -3616,6 +3632,7 @@ mod tests {
             working_dir: temp_work.path().to_path_buf(),
             prompt: Some("test".to_string()),
             api_key: Some("test-key".to_string()),
+            api_key_is_placeholder: false,
             api_server: None,
             model: None,
             interactive: false,
@@ -3702,6 +3719,7 @@ mod tests {
             working_dir: temp_work.path().to_path_buf(),
             prompt: Some("test".to_string()),
             api_key: Some("test-key".to_string()),
+            api_key_is_placeholder: false,
             api_server: None,
             model: None,
             interactive: false,
@@ -3752,6 +3770,7 @@ mod tests {
             working_dir: temp_work.path().to_path_buf(),
             prompt: Some("test".to_string()),
             api_key: Some("test-key".to_string()),
+            api_key_is_placeholder: false,
             api_server: None,
             model: None,
             interactive: false,
@@ -3900,6 +3919,7 @@ mod tests {
                 working_dir: temp_work.path().to_path_buf(),
                 prompt: Some("test".to_string()),
                 api_key: None,
+                api_key_is_placeholder: false,
                 api_server: None,
                 model: None,
                 interactive: false,

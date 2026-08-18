@@ -14,9 +14,17 @@
 pub mod bootstrap_from_carrier;
 #[cfg(unix)]
 pub mod drop_privs_exec;
+// M13 — the Windows counterpart of `drop-privs-exec`: obtain a primary
+// token for the resolved user (no stored credential), load their
+// profile, and `CreateProcessAsUserW` the agent.
 pub mod enrollment_agent;
 pub mod enrollment_ipc;
 pub mod enrollment_pool;
+#[cfg(windows)]
+pub mod run_as_user;
+// M13 — the policy half: which user an agent session runs as, resolved
+// through the three decided sources in strict precedence.
+pub mod session_identity;
 // SC22 C2 — `ah server install --launch-at-login | --system`.
 #[cfg(target_os = "macos")]
 pub mod install;
@@ -104,6 +112,17 @@ pub enum ServerCommands {
     #[cfg(unix)]
     #[command(name = "drop-privs-exec", hide = true)]
     DropPrivsExec(drop_privs_exec::DropPrivsExecArgs),
+    /// M13 — Internal wrapper, the Windows counterpart of
+    /// `drop-privs-exec`: obtain a primary token for the resolved user
+    /// by duplicating their existing logon session's (no stored
+    /// credential), load their profile so agent state lands in their
+    /// home rather than the service account's, and
+    /// `CreateProcessAsUserW` the agent. Invoked by
+    /// `InVmLocalServices::execute_agent` so a service-hosted daemon
+    /// never runs an agent as LocalSystem. NOT user-facing.
+    #[cfg(windows)]
+    #[command(name = "run-as-user", hide = true)]
+    RunAsUser(run_as_user::RunAsUserArgs),
     /// SC8 — Internal helper: read agent-native session files as the
     /// agent user and stream parsed session events as JSON lines on
     /// stdout. Invoked by the in-VM enrollment daemon through
@@ -143,6 +162,8 @@ impl ServerArgs {
             Some(ServerCommands::BootstrapFromCarrier(args)) => args.run().await,
             #[cfg(unix)]
             Some(ServerCommands::DropPrivsExec(args)) => args.run().await,
+            #[cfg(windows)]
+            Some(ServerCommands::RunAsUser(args)) => args.run().await,
             Some(ServerCommands::NativeSessionEvents(args)) => args.run().await,
             Some(ServerCommands::CollectOutputFiles(args)) => args.run().await,
             Some(ServerCommands::ReadWorkspaceFile(args)) => args.run().await,

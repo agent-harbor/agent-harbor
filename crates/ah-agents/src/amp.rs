@@ -516,8 +516,13 @@ impl AgentExecutor for AmpAgent {
 
         // Add API key - either from config or inherit from parent environment
         // This ensures AMP_API_KEY is passed through even when the user has it
-        // set in their shell but not explicitly passed via config.api_key
-        if let Some(api_key) = &config.api_key {
+        // set in their shell but not explicitly passed via config.api_key.
+        //
+        // `credential_for_var` decides which of the two applies: a
+        // deployment-configured key wins, but a start-it-up PLACEHOLDER does
+        // not displace an exported `AMP_API_KEY` — that one is passed through
+        // to the proxy verbatim. See `crate::llm_credentials`.
+        if let Some(api_key) = config.credential_for_var("amp", "AMP_API_KEY") {
             cmd.env("AMP_API_KEY", api_key);
             debug!("Using AMP_API_KEY from config");
         } else if let Ok(api_key) = std::env::var("AMP_API_KEY") {
@@ -804,6 +809,7 @@ mod tests {
             working_dir: working_dir.to_path_buf(),
             prompt: None,
             api_key: None,
+            api_key_is_placeholder: false,
             api_server: None,
             model: None,
             interactive: false,

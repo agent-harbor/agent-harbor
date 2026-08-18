@@ -188,6 +188,10 @@
     "static-syscall-interception-method": {
       "description": "Mechanism used to intercept tool-command execve()s from a static (LD_PRELOAD-immune) agent under remote command routing. `supervisor` (default) = persistent ptrace exec-supervisor (robust, linkage-agnostic); `hybrid` = inject shim + body-patch + seccomp backstop + detach (near-zero steady-state overhead, x86_64-linux only; falls back to supervisor if arming fails). Precedence-participating; the default (supervisor) is applied after config merge, so it is intentionally not encoded as a schema default. See Configuration.md.",
       "$ref": "#/$defs/StaticSyscallInterceptionMethod"
+    },
+    "agent-session-user": {
+      "description": "M13 — the OS account agent sessions are spawned as ('alice' or 'DOMAIN\\alice' on Windows, a passwd entry name on Unix). The first and most authoritative of the three identity sources: when set at any layer, the requesting user and the workspace owner are not consulted. Unset (the default) means 'consult those sources'; the default is therefore intentionally not encoded here. Settable system-wide or narrowed to a workspace/repo. Security-critical: it selects the privilege an agent runs with. ENV: AH_AGENT_SESSION_USER. See Configuration.md §'Agent session identity'.",
+      "type": "string"
     }
   }
 }

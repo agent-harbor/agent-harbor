@@ -119,6 +119,14 @@ Configuration keys are therefore split into two classes:
     request runtime network domains, which _widens_ egress, so a lower scope may
     only turn it off, never self-grant it (see
     [Sandboxing/Egress-Broker.md](Sandboxing/Egress-Broker.md)).
+  - `agent-session-user` — it selects the OS identity an agent session runs as,
+    so a repo-scoped value naming a more privileged account is a
+    privilege-escalation attempt (see
+    [Agent session identity](#agent-session-identity)). There is no
+    lattice ordering over account names, so it is **not** clamped
+    automatically: it is reported by `ah config --explain-security` as coming
+    from an untrusted scope, and hosts that clone untrusted repositories should
+    pin it with `enforced = ["agent-session-user"]` at the system or user scope.
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
@@ -479,6 +487,7 @@ Examples:
 - `experimental-features`: array — experimental features to enable.
 - `tui-font-style`: string — TUI symbol style (values: `"nerdfont"` | `"unicode"` | `"ascii"`). Auto-detected based on terminal capabilities.
 - `tui-font`: string — TUI font name for advanced terminal font customization.
+- `agent-session-user`: string — the OS account agent sessions are spawned as. See [Agent session identity](#agent-session-identity). Security-critical.
 - `acp.daemonize`: string — controls `ah acp` behavior when no server is running (`auto` = start daemon with idle timeout, default; `never` = run inline; `disabled` = fail if absent).
 - `acp.socket-path` / `acp.uds_path`: string — preferred Unix-domain socket path for ACP server discovery (overrides platform default). When set, the server listens on this socket in addition to WebSocket.
 - `acp.transport`: `websocket` (default) or `stdio`. Stdio is only used by embedded/inline launchers (e.g. `ah acp --daemonize=never`) and is not exposed by `ah server` CLI flags.
@@ -1036,6 +1045,16 @@ api-style = "openai"
 permissions (e.g., `chmod 600`). This is simpler than environment variables and keeps
 secrets out of shell history and configuration files.
 
+**Precedence against the environment:** a preset's key is a deliberate deployment
+choice, so it _does_ displace a credential you have exported for the agent. A
+preset with **no** key does not: the credential you exported
+(`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GH_TOKEN`, …) is left
+exactly as you set it and reaches the endpoint verbatim, and Agent Harbor falls
+back to a start-up placeholder only when there is nothing else. Overriding the
+credential never takes the agent off the LLM proxy — the base URL is pinned
+either way. See
+[LLM Request Capture](LLM-Request-Capture.md#credential-precedence-for-a-proxied-agent).
+
 **Built-in `--llm-api` aliases:** in addition to your presets, these names
 resolve without any config — `ollama` (`http://localhost:11434/v1`), `llamacpp`
 (`http://localhost:8080/v1`), and the cloud providers `openai`, `anthropic`,
@@ -1182,6 +1201,78 @@ env > repo-user > repo > user > system > default `supervisor`. After the merge,
 `AH_STATIC_SYSCALL_INTERCEPTION_METHOD=<resolved>` into the launched agent/proxy
 child environment, which both the in-process PTY launcher and the LLM-proxy
 subprocess read.
+
+### Agent session identity
+
+Which **OS account** an agent session is spawned as.
+
+The question only becomes interesting when Agent Harbor is running as a
+service. A Windows service registered with a NULL `lpServiceStartName` — which
+is how `ah enroll daemon enable` registers the enrollment daemon — runs as
+**LocalSystem**, and a child process inherits its parent's token unless it is
+explicitly given another one. Without an answer here, every agent session such a
+daemon spawns would run with full machine privilege, and with the wrong identity
+for the workspace repositories it is meant to edit.
+
+The identity is resolved from **three sources, in strict precedence**, ordered by
+decreasing certainty:
+
+1. **Configuration** — the `agent-session-user` key below. Most deployments pin
+   the identity explicitly, so configuration is the first and most authoritative
+   source. When any layer sets it, **nothing below is consulted**.
+2. **The requesting user, when the request is local.** Absent configuration, the
+   person asking is identifiable on this machine, so the session runs as them.
+   On Windows this duplicates the token of the requester's existing logon
+   session (`WTSQueryUserToken`, which needs `SE_TCB_NAME` — LocalSystem has it)
+   and therefore needs **no stored credential**.
+3. **Inferred from the repo/workspace, when the requester is remote.** A remote
+   principal has no local logon session to duplicate, so the owner of the
+   workspace is the best available guess. It **is** a guess: it is logged as one,
+   and when it cannot be made the session **fails closed** rather than silently
+   falling back to the service account.
+
+Which step applied is recorded in the session log
+(`source=configured|local-requester|inferred-from-workspace`, with
+`inferred=true` and a `WARN` for step 3), so an operator can tell how much to
+trust the answer.
+
+TOML key (top-level):
+
+```toml
+agent-session-user = "alice"          # or "DOMAIN\\alice" on Windows
+```
+
+- `agent-session-user`: string — an OS account name. On Windows either `alice`
+  or `DOMAIN\alice`; on Unix a passwd entry name. Unset (the default) means
+  "consult sources 2 and 3".
+
+ENV: `AH_AGENT_SESSION_USER`. There is deliberately **no CLI flag**: the key
+selects the privilege an agent runs with, and a per-invocation flag would let
+anything that can compose an `ah` command line choose its own identity.
+
+**Precedence**: the standard chain — `AH_AGENT_SESSION_USER` env > repo-user >
+repo > user > system. Being settable at the repo scope is the point: a fleet pins
+one account system-wide and an individual workspace narrows it.
+
+**Security-critical.** `agent-session-user` selects the identity an agent runs
+as, so `ah config --explain-security` lists it and reports a repo/repo-user
+winner as coming from an untrusted scope. A repository that ships an
+`.agents/config.toml` naming a *more* privileged account is a privilege-
+escalation attempt; treat a repo-scoped value as a request, and pin the key with
+`enforced = ["agent-session-user"]` at the system or user scope on any host where
+untrusted repositories are cloned. See
+[Non-overridable pins](#non-overridable-pins-generalized).
+
+**Platform behaviour**:
+
+- **Windows** — the resolved identity is applied by `ah server run-as-user`,
+  which obtains a *primary* token for the account, calls `LoadUserProfileW` (so
+  `%USERPROFILE%` / `%APPDATA%` resolve to the user's home rather than
+  `C:\Windows\System32\config\systemprofile`), and creates the agent with
+  `CreateProcessAsUserW`.
+- **Unix** — the resolved identity replaces the hard-coded `agent` account the
+  existing `ah server drop-privs-exec` wrapper drops to. With the key unset the
+  Unix path is unchanged.
 
 ### `[branch]` Section
 

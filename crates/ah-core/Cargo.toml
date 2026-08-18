@@ -84,4 +84,9 @@ libc = { workspace = true }
 windows-sys = { version = "0.60", features = [
   "Win32_System_Threading",
   "Win32_Foundation",
+  # M13: `OpenProcessToken` + `GetTokenInformation(TokenUser)` so the
+  # agent-spawn chokepoint can ask the OS whether the current process is
+  # holding a machine service token (`S-1-5-18/19/20`). See
+  # `session_identity::service_account_kind`.
+  "Win32_Security",
 ] }

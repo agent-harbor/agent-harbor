@@ -101,6 +101,8 @@ use ah_command_trace_server::CommandTraceServer;
 use ah_core::task_manager::SessionEvent;
 
 use crate::server::pull_rpc_dispatcher::{ExecuteAgentRequest, LocalServices};
+// M13 — resolve which OS user an agent session runs as, before spawning it.
+use crate::server::session_identity::{self, RequestOrigin};
 
 const AGENT_FAILURE_OUTPUT_TAIL_BYTES: usize = 16 * 1024;
 const GIT_WORKSPACE_INSPECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
@@ -236,6 +238,16 @@ pub struct InVmLocalServices {
     /// git-backed implementations when the session never bound a
     /// branch.
     pub agentfs_sessions: Arc<RwLock<HashMap<String, InVmAgentFsSession>>>,
+    /// M13: where `ExecuteAgent` requests reaching this instance come
+    /// from, which selects between identity source 2 (the local
+    /// requesting user) and source 3 (the inferred workspace owner).
+    ///
+    /// Defaults to [`RequestOrigin::Remote`], which is both the truth
+    /// for the production daemon — pull-RPCs arrive over the enrollment
+    /// QUIC channel from the remote server — and the conservative
+    /// choice, since remote is the branch that must infer and may fail
+    /// closed.
+    pub request_origin: RequestOrigin,
 }
 
 impl std::fmt::Debug for InVmLocalServices {
@@ -387,6 +399,19 @@ impl InVmLocalServices {
     /// host does not send an explicit launch session id.
     pub fn with_vm_id(mut self, vm_id: String) -> Self {
         self.vm_id = Some(vm_id);
+        self
+    }
+
+    /// M13: declare where the `ExecuteAgent` requests this instance
+    /// serves come from.
+    ///
+    /// The origin is a property of the transport, never of the request
+    /// payload — a payload field naming the requester would be
+    /// attacker-controlled, and identity source 2 is only trustworthy
+    /// because *this machine* identifies the requester rather than
+    /// taking their word for it.
+    pub fn with_request_origin(mut self, origin: RequestOrigin) -> Self {
+        self.request_origin = origin;
         self
     }
 
@@ -821,11 +846,12 @@ fn agent_privilege_wrapper_for(
     current_user_name: Option<&str>,
     agent_uid: nix::unistd::Uid,
     agent_home: PathBuf,
+    target_user: &str,
 ) -> Option<AgentPrivilegeWrapper> {
     if current_uid == agent_uid {
         return None;
     }
-    let user = "agent".to_string();
+    let user = target_user.to_string();
     if current_uid.is_root() {
         return Some(AgentPrivilegeWrapper::DirectDrop {
             user,
@@ -841,9 +867,17 @@ fn agent_privilege_wrapper_for(
     None
 }
 
+/// M13: `configured` is the merged `agent-session-user` value.
+///
+/// `None` — the pre-M13 universe — looks up the same hard-coded `agent`
+/// account this function always looked up, so the Unix path is
+/// byte-for-byte what it was. `Some(name)` drops to that account
+/// instead; when it cannot be resolved the caller turns the `None` into
+/// a refusal rather than silently running as the daemon.
 #[cfg(unix)]
-fn should_drop_to_agent() -> Option<AgentPrivilegeWrapper> {
-    let user = nix::unistd::User::from_name("agent").ok().flatten()?;
+fn should_drop_to_agent(configured: Option<&str>) -> Option<AgentPrivilegeWrapper> {
+    let target_user = configured.unwrap_or("agent");
+    let user = nix::unistd::User::from_name(target_user).ok().flatten()?;
     let current_uid = nix::unistd::geteuid();
     let current_user = nix::unistd::User::from_uid(current_uid).ok().flatten();
     agent_privilege_wrapper_for(
@@ -851,12 +885,57 @@ fn should_drop_to_agent() -> Option<AgentPrivilegeWrapper> {
         current_user.as_ref().map(|u| u.name.as_str()),
         user.uid,
         user.dir,
+        target_user,
     )
 }
 
+/// Windows has no `setuid`, so the SC21 drop-privs wrapper does not
+/// exist there and this stays `None`. The Windows identity switch is
+/// M13's `ah server run-as-user`
+/// ([`crate::server::run_as_user`]), applied further down
+/// `execute_agent` from the resolved `SpawnIdentity`.
 #[cfg(not(unix))]
-fn should_drop_to_agent() -> Option<AgentPrivilegeWrapper> {
+fn should_drop_to_agent(_configured: Option<&str>) -> Option<AgentPrivilegeWrapper> {
     None
+}
+
+/// M13: does `name` exist in the passwd database?
+///
+/// Deliberately distinct from "did `should_drop_to_agent` produce a
+/// wrapper": that returns `None` both when the account is unknown *and*
+/// when the daemon is already running as it, and only the first is a
+/// failure. Always `true` off Unix, where the account is validated by
+/// `ah server run-as-user`'s own token lookup instead — which fails
+/// closed with a better message than a passwd probe could give.
+#[cfg(unix)]
+fn unix_account_is_resolvable(name: &str) -> bool {
+    nix::unistd::User::from_name(name).ok().flatten().is_some()
+}
+
+#[cfg(not(unix))]
+fn unix_account_is_resolvable(_name: &str) -> bool {
+    true
+}
+
+/// M13: the SC21 drop-privs target for the *ancillary* Unix helpers
+/// (`git`, session-file reads) that must run as the same account the
+/// agent does.
+///
+/// Consults `agent-session-user` at the workspace's own configuration
+/// scope so a host that redirects the agent to a different account does
+/// not leave its git inspections running as `agent`. With the key unset
+/// — today's universe — this is exactly `should_drop_to_agent(None)`,
+/// i.e. the pre-M13 behaviour, byte for byte.
+fn unix_drop_target_for(cwd: Option<&Path>) -> Option<AgentPrivilegeWrapper> {
+    // `should_drop_to_agent` is unconditionally `None` off Unix, so
+    // reading the configuration there would be a file-system round trip
+    // per `git` invocation for an answer that cannot change.
+    if !cfg!(unix) {
+        let _ = cwd;
+        return None;
+    }
+    let configured = session_identity::configured_agent_session_user(cwd);
+    should_drop_to_agent(configured.as_deref())
 }
 
 fn agent_home_for_credentials(drop_target: Option<&AgentPrivilegeWrapper>) -> PathBuf {
@@ -4242,9 +4321,12 @@ impl LocalServices for InVmLocalServices {
         })?;
         let rel = safe_in_vm_workspace_relative_path(path)?;
         let path_for_git = relative_path_for_git(&rel);
-        let bytes =
-            read_regular_file_no_follow_for_session(&cwd, &rel, should_drop_to_agent().as_ref())
-                .await?;
+        let bytes = read_regular_file_no_follow_for_session(
+            &cwd,
+            &rel,
+            unix_drop_target_for(Some(&cwd)).as_ref(),
+        )
+        .await?;
         let head = run_git_rev_parse(&cwd, "HEAD").await.unwrap_or_else(|_| "git-worktree".into());
         let size_bytes = bytes.len() as u64;
         let content_type = if std::str::from_utf8(&bytes).is_ok() {
@@ -4585,15 +4667,55 @@ impl LocalServices for InVmLocalServices {
         // running as the developer's uid), pinning HOME prevents
         // codex's `$HOME/.codex/state_5.sqlite` open from inheriting
         // the daemon's bogus value.
-        let drop_target = should_drop_to_agent();
+        // M13: decide, before anything is spawned, which OS user this
+        // session runs as. Configuration first (authoritative), then the
+        // requesting user for a local request, then — for a remote
+        // request — the workspace owner, logged as the inference it is.
+        // A failure here is a refusal: no agent is spawned at all.
+        let configured_session_user =
+            session_identity::configured_agent_session_user(cwd_override.as_deref());
+        let spawn_identity =
+            session_identity::resolve_for_agent_spawn(&session_identity::IdentityResolutionInput {
+                configured: configured_session_user.as_deref(),
+                origin: &self.request_origin,
+                workspace: cwd_override.as_deref(),
+            })
+            .map_err(|err| PullRpcError::internal(err.to_string()))?;
+
+        // SC21 E1+E2 is unchanged when `agent-session-user` is unset:
+        // `should_drop_to_agent(None)` looks up the same hard-coded
+        // `agent` account it always did. When the key IS set, the Unix
+        // wrapper drops to the configured user instead of `agent` —
+        // the only Unix-visible behaviour change in M13, and inert
+        // until an operator opts in.
+        //
+        // A configured account that does not exist must fail closed
+        // rather than quietly leaving the agent as the daemon. Note this
+        // asks whether the ACCOUNT resolves, not whether a wrapper was
+        // produced: `should_drop_to_agent` legitimately returns `None`
+        // when the daemon is *already* running as the configured user,
+        // and that is a success, not a missing account.
+        if let Some(user) = configured_session_user.as_deref() {
+            if !unix_account_is_resolvable(user) {
+                return Err(PullRpcError::internal(format!(
+                    "M13: `agent-session-user` is set to '{user}' but no such account exists \
+                     in the passwd database on this host. Failing closed rather than running \
+                     the agent as the daemon's own identity."
+                )));
+            }
+        }
+        let drop_target = should_drop_to_agent(configured_session_user.as_deref());
         if let Some(ref target) = drop_target {
-            let home = match target {
-                AgentPrivilegeWrapper::DirectDrop { home, .. }
-                | AgentPrivilegeWrapper::SudoDrop { home, .. } => home,
+            // M13: name the account the wrapper actually drops to rather
+            // than the literal "agent" — identical output when
+            // `agent-session-user` is unset, correct when it is set.
+            let (user, home) = match target {
+                AgentPrivilegeWrapper::DirectDrop { user, home }
+                | AgentPrivilegeWrapper::SudoDrop { user, home } => (user, home),
             };
             env_vars.push(("HOME".to_string(), home.display().to_string()));
-            env_vars.push(("USER".to_string(), "agent".to_string()));
-            env_vars.push(("LOGNAME".to_string(), "agent".to_string()));
+            env_vars.push(("USER".to_string(), user.clone()));
+            env_vars.push(("LOGNAME".to_string(), user.clone()));
         }
 
         let agent_home = agent_home_for_credentials(drop_target.as_ref());
@@ -4963,10 +5085,47 @@ impl LocalServices for InVmLocalServices {
             (agent_program, agent_argv)
         };
 
+        // M13 (Windows): there is no fork/exec, so the identity switch is
+        // a process creation. `ah server run-as-user` obtains a primary
+        // token for the resolved user by duplicating their existing logon
+        // session's (no stored credential), loads their profile so agent
+        // state lands in their home rather than the service account's,
+        // and `CreateProcessAsUserW`s the agent with this wrapper's own
+        // std handles — so the recorder's pipes, reader threads and
+        // child killer are all unchanged.
+        #[cfg(windows)]
+        let (spawn_command, spawn_args) = match spawn_identity.resolved() {
+            None => (spawn_command, spawn_args),
+            Some(identity) => {
+                let mut wrapped = crate::server::run_as_user::run_as_user_command_args(
+                    &locate_ah_binary(),
+                    identity.user(),
+                    identity.source().tag(),
+                    cwd_override.as_deref(),
+                    cwd_override.as_deref(),
+                );
+                wrapped.push(spawn_command.clone());
+                wrapped.extend(spawn_args);
+                info!(
+                    component = "in-vm-local-services",
+                    session_id = %session_id,
+                    user = %identity.user(),
+                    identity_source = %identity.source().tag(),
+                    inferred = identity.source().is_inference(),
+                    binary = %spawn_command,
+                    "M13: wrapping agent spawn in run-as-user; the agent will NOT run as \
+                     the service account"
+                );
+                let command = wrapped.remove(0);
+                (command, wrapped)
+            }
+        };
+
         let output_buffer: Arc<StdMutex<Vec<u8>>> = Arc::new(StdMutex::new(Vec::new()));
         let config = PassthroughRecorderConfig {
             command: spawn_command,
             args: spawn_args,
+            spawn_identity,
             env_vars,
             session_socket_path: None,
             pty_cols: cols,
@@ -5306,7 +5465,7 @@ fn git_command_parts_for_workspace(
 }
 
 fn git_command_for_workspace(cwd: &Path) -> tokio::process::Command {
-    let drop_target = should_drop_to_agent();
+    let drop_target = unix_drop_target_for(Some(cwd));
     let (program, args) = git_command_parts_for_workspace(cwd, drop_target.as_ref());
     let mut command = tokio::process::Command::new(program);
     command.args(args);
@@ -5601,7 +5760,7 @@ impl IntentToAddIndex {
 }
 
 fn git_inspection_drops_privileges() -> bool {
-    should_drop_to_agent().is_some()
+    unix_drop_target_for(None).is_some()
 }
 
 fn copy_git_index_for_dropped_user(source: &Path, destination: &Path) -> std::io::Result<()> {
@@ -9292,6 +9451,7 @@ mod tests {
                 Some("root"),
                 nix::unistd::Uid::from_raw(605),
                 home.clone(),
+                "agent",
             ),
             Some(AgentPrivilegeWrapper::DirectDrop {
                 user: "agent".to_string(),
@@ -9310,6 +9470,7 @@ mod tests {
                 Some("ah-enroll"),
                 nix::unistd::Uid::from_raw(605),
                 home.clone(),
+                "agent",
             ),
             Some(AgentPrivilegeWrapper::SudoDrop {
                 user: "agent".to_string(),
@@ -9328,6 +9489,7 @@ mod tests {
                 Some("agent"),
                 nix::unistd::Uid::from_raw(605),
                 home.clone(),
+                "agent",
             ),
             None
         );
@@ -9337,8 +9499,48 @@ mod tests {
                 Some("developer"),
                 nix::unistd::Uid::from_raw(605),
                 home,
+                "agent",
             ),
             None
+        );
+    }
+
+    /// M13 on Unix: `agent-session-user` redirects the SC21 wrapper to
+    /// the configured account instead of the hard-coded `agent`, and
+    /// nothing else about the wrapper changes.
+    ///
+    /// The companion assertion — that an unset key still produces
+    /// `agent` — is the three tests above, which pass `"agent"` because
+    /// that is what `should_drop_to_agent(None)` passes.
+    #[cfg(unix)]
+    #[test]
+    fn agent_privilege_wrapper_honours_a_configured_session_user() {
+        let home = PathBuf::from("/home/alice");
+        assert_eq!(
+            agent_privilege_wrapper_for(
+                nix::unistd::Uid::from_raw(0),
+                Some("root"),
+                nix::unistd::Uid::from_raw(1001),
+                home.clone(),
+                "alice",
+            ),
+            Some(AgentPrivilegeWrapper::DirectDrop {
+                user: "alice".to_string(),
+                home: home.clone(),
+            })
+        );
+        assert_eq!(
+            agent_privilege_wrapper_for(
+                nix::unistd::Uid::from_raw(602),
+                Some("ah-enroll"),
+                nix::unistd::Uid::from_raw(1001),
+                home.clone(),
+                "alice",
+            ),
+            Some(AgentPrivilegeWrapper::SudoDrop {
+                user: "alice".to_string(),
+                home,
+            })
         );
     }
 

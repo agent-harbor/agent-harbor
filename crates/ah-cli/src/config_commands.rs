@@ -607,6 +607,14 @@ const SECURITY_CRITICAL_KEYS: &[&str] = &[
     // dynamic-domain capability above the user/org floor. See
     // `specs/Public/Sandboxing/Egress-Broker.md`.
     "network.allow-dynamic-domains",
+    // M13: `agent-session-user` selects the OS identity an agent session is
+    // spawned as. It is the most authoritative of the three identity sources,
+    // so a repo-scoped value naming a more privileged account is a
+    // privilege-escalation vector and must be visible to an operator running
+    // `ah config --explain-security`. See
+    // `crate::server::session_identity` and
+    // `specs/Public/Configuration.md` §"Agent session identity".
+    "agent-session-user",
 ];
 
 /// Whether the winning scope is an untrusted workspace scope (repo/repo-user)

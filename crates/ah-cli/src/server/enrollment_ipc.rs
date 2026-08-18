@@ -65,6 +65,22 @@ pub enum RoutedResponse {
 /// socket so operators only have to whitelist one directory in
 /// AppArmor / launchd profiles.
 pub fn router_socket_path(control_socket: &Path) -> PathBuf {
+    // M12: on Windows the control socket is an `ah-ipc` named pipe, and
+    // `\\.\pipe` is a flat, machine-global namespace — it has no
+    // per-instance directory for the router pipe to sit inside the way
+    // `$XDG_RUNTIME_DIR/agent-harbor/` does on Unix. Joining a constant
+    // name onto that "parent" gives every enrollment daemon on the host
+    // the *same* `\\.\pipe\enrollment-router.sock`, so a second daemon
+    // (an SCM-hosted service alongside a developer's foreground one, or
+    // two service instances) fails to bind and exits. Derive the router
+    // pipe from the control pipe's own name instead, which keeps the
+    // two adjacent while making the pair unique per instance.
+    #[cfg(windows)]
+    if let Some(name) = control_socket.file_name().and_then(|n| n.to_str()) {
+        let parent = control_socket.parent().unwrap_or_else(|| Path::new(r"\\.\pipe"));
+        let stem = name.strip_suffix(".sock").unwrap_or(name);
+        return parent.join(format!("{stem}.enrollment-router.sock"));
+    }
     let parent = control_socket.parent().unwrap_or_else(|| Path::new("/"));
     parent.join("enrollment-router.sock")
 }
@@ -201,4 +217,81 @@ async fn read_frame<T: serde::de::DeserializeOwned>(stream: &mut BoxedIpcStream)
     stream.read_exact(&mut payload).await.context("read frame payload")?;
     let parsed = serde_json::from_slice(&payload).context("parse router frame")?;
     Ok(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::router_socket_path;
+    use std::path::Path;
+
+    /// Unix keeps the M10 layout: a constant sibling name inside the
+    /// per-instance runtime directory.
+    #[cfg(unix)]
+    #[test]
+    fn router_socket_is_a_constant_sibling_of_the_control_socket_on_unix() {
+        assert_eq!(
+            router_socket_path(Path::new("/run/agent-harbor/enrollment-daemon.ctl.sock")),
+            Path::new("/run/agent-harbor/enrollment-router.sock")
+        );
+    }
+
+    /// M12 regression: `\\.\pipe` is a flat machine-global namespace,
+    /// so two daemons must not derive the same router pipe name.
+    ///
+    /// The literal `\\.\pipe\` prefix matters: Rust parses it as a
+    /// `Prefix::DeviceNS` rather than as ordinary path components, so a
+    /// test written against a lookalike such as `\.\pipe\…` would
+    /// exercise a completely different `parent()` / `file_name()` split
+    /// from the one the daemon actually hits.
+    #[cfg(windows)]
+    #[test]
+    fn router_pipe_is_unique_per_control_pipe_on_windows() {
+        let a = router_socket_path(Path::new(r"\\.\pipe\ah-a.ctl"));
+        let b = router_socket_path(Path::new(r"\\.\pipe\ah-b.ctl"));
+        assert_ne!(
+            a, b,
+            "two enrollment daemons must not fight over one router pipe"
+        );
+        assert_eq!(
+            a,
+            Path::new(r"\\.\pipe\ah-a.ctl.enrollment-router.sock").to_path_buf()
+        );
+        // The pre-M12 behaviour, pinned as the thing that must not come
+        // back: joining a constant name onto the "parent" of a pipe
+        // path yields one machine-global name for every daemon.
+        let old = |p: &Path| p.parent().unwrap().join("enrollment-router.sock");
+        assert_eq!(
+            old(Path::new(r"\\.\pipe\ah-a.ctl")),
+            old(Path::new(r"\\.\pipe\ah-b.ctl")),
+            "if these ever differ the constant-sibling scheme was safe after all"
+        );
+    }
+
+    /// The `.sock` suffix is stripped so the derived name does not read
+    /// `x.sock.enrollment-router.sock`.
+    #[cfg(windows)]
+    #[test]
+    fn router_pipe_strips_a_trailing_sock_suffix() {
+        assert_eq!(
+            router_socket_path(Path::new(r"\\.\pipe\enrollment-daemon.ctl.sock")),
+            Path::new(r"\\.\pipe\enrollment-daemon.ctl.enrollment-router.sock").to_path_buf()
+        );
+    }
+
+    /// `ah-ipc` maps *any* Windows path onto `\\.\pipe\<sanitized>`, so
+    /// the default control socket is an ordinary filesystem path under a
+    /// per-user runtime directory. Two daemons sharing that directory
+    /// still collided under the constant-sibling scheme, so the derived
+    /// name must be per-instance there too.
+    #[cfg(windows)]
+    #[test]
+    fn router_name_is_per_instance_for_a_filesystem_control_socket_too() {
+        let a = router_socket_path(Path::new(r"C:\Temp\agent-harbor-0\a.ctl.sock"));
+        let b = router_socket_path(Path::new(r"C:\Temp\agent-harbor-0\b.ctl.sock"));
+        assert_ne!(a, b, "{a:?} vs {b:?}");
+        assert_eq!(
+            a,
+            Path::new(r"C:\Temp\agent-harbor-0\a.ctl.enrollment-router.sock").to_path_buf()
+        );
+    }
 }
