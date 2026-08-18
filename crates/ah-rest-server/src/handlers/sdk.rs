@@ -1273,8 +1273,11 @@ fn default_agent() -> AgentChoice {
 /// spawning the documented fallback, and the warning names the typo.
 fn configured_default_agent(execution: &crate::config::ExecutionConfig) -> AgentChoice {
     let mut choice = default_agent();
-    if let Some(name) =
-        execution.default_agent.as_deref().map(str::trim).filter(|name| !name.is_empty())
+    if let Some(name) = execution
+        .default_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
     {
         match AgentSoftware::from_str_flexible(name) {
             Some(software) => {
@@ -1288,8 +1291,11 @@ fn configured_default_agent(execution: &crate::config::ExecutionConfig) -> Agent
             ),
         }
     }
-    if let Some(model) =
-        execution.default_model.as_deref().map(str::trim).filter(|model| !model.is_empty())
+    if let Some(model) = execution
+        .default_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
     {
         choice.model = model.to_string();
     }
@@ -1629,8 +1635,7 @@ mod tests {
     fn a_sub_session_may_name_its_agent_by_name_or_by_full_choice() {
         let by_name: SubSessionAgent =
             serde_json::from_value(serde_json::json!("codex")).expect("a bare name deserializes");
-        let resolved =
-            by_name.resolve(&default_agent()).expect("`codex` is a supported agent");
+        let resolved = by_name.resolve(&default_agent()).expect("`codex` is a supported agent");
         assert_eq!(resolved.agent.software, AgentSoftware::Codex);
         assert_eq!(resolved.display_name.as_deref(), Some("codex"));
 
