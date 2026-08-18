@@ -10,6 +10,11 @@
 //! Messages are serialized using genuine SSZ binary protocol.
 
 pub mod messages;
+/// What the built command-trace shim artifact is called, on each platform.
+/// Shared so the launcher, the proxy, the PTY runner and the ACP client cannot
+/// disagree — they did, and a `lib`-prefixed pattern silently never matched the
+/// Windows cdylib.
+pub mod shim_artifact;
 
 // Re-export key types
 pub use messages::{
