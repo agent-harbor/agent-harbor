@@ -834,23 +834,13 @@ fn find_command_trace_shim() -> Option<PathBuf> {
         }
     }
 
-    let (prefix, suffix) = if cfg!(target_os = "macos") {
-        ("libah_command_trace_shim", ".dylib")
-    } else {
-        ("libah_command_trace_shim", ".so")
-    };
-    for dir in search_dirs {
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if name.starts_with(prefix) && name.ends_with(suffix) {
-                    return Some(entry.path());
-                }
-            }
-        }
-    }
-    None
+    // Artifact naming is owned by `ah_command_trace_proto::shim_artifact` so this
+    // scan agrees with the CLI launcher and the proxy — in particular it now
+    // recognizes the Windows cdylib (`ah_command_trace_shim.dll`), which the
+    // previous `lib`-prefixed `.so`/`.dylib` test could never match.
+    search_dirs
+        .iter()
+        .find_map(|dir| ah_command_trace_proto::shim_artifact::find_in_dir(dir))
 }
 
 /// Build the SINGLE-SOURCE set of environment overrides that make an agent

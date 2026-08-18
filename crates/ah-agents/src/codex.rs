@@ -111,18 +111,12 @@ fn wrap_command_with_prompt_stdin(original: Command, prompt_file: &Path) -> Comm
         // as mutable so the redirect can be installed on the owned value we
         // ultimately return.
         let mut original = original;
-        match std::fs::File::open(prompt_file) {
-            Ok(file) => {
-                original.stdin(std::process::Stdio::from(file));
-            }
-            Err(e) => {
-                warn!(
-                    prompt_file = %prompt_file.display(),
-                    error = %e,
-                    "Failed to open Codex prompt file for stdin redirection"
-                );
-            }
-        }
+        // Records the prompt file in the child ENV as well as installing the
+        // redirect, so a launcher that rebuilds this command (the transparent
+        // request-capture wrapper in `ah agent start` copies program/args/cwd/env
+        // but cannot read back stdio) can reproduce it. See
+        // `crate::prompt_stdin`.
+        crate::prompt_stdin::apply_prompt_stdin_redirect(&mut original, prompt_file);
         original
     }
 
@@ -2920,6 +2914,36 @@ mod tests {
             !prompt_file.exists(),
             "prompt file should be removed after the wrapped command exits"
         );
+    }
+
+    /// Regression (Windows): the prompt-stdin redirect must ALSO be advertised in
+    /// the child environment so a re-wrapping launcher can restore it.
+    ///
+    /// `ah agent start` rebuilds the command when wrapping it with the
+    /// transparent request-capture proxy and re-applies stdio just before
+    /// spawning; a `Stdio::from(File)` redirect has no getter and survives
+    /// neither step. Without the marker, Codex starts with empty stdin and never
+    /// issues an inference request, so transparent capture records nothing.
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn test_prompt_stdin_wrapper_advertises_prompt_file_for_relaunch() {
+        use tempfile::TempDir;
+
+        let temp_home = TempDir::new().unwrap();
+        let prompt = "sensitive codex review context\n";
+        let prompt_file = write_prompt_stdin_file(temp_home.path(), prompt).await.unwrap();
+
+        let wrapped = wrap_command_with_prompt_stdin(Command::new("codex"), &prompt_file);
+
+        let advertised = wrapped
+            .as_std()
+            .get_envs()
+            .find(|(key, _)| {
+                *key == std::ffi::OsStr::new(crate::prompt_stdin::PROMPT_STDIN_FILE_ENV)
+            })
+            .and_then(|(_, value)| value)
+            .expect("the prompt-stdin redirect must be recoverable by a re-wrapping launcher");
+        assert_eq!(std::path::Path::new(advertised), prompt_file);
     }
 
     #[test]

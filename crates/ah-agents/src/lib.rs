@@ -151,6 +151,7 @@ pub mod oauth_key_exchange;
 pub(crate) mod paths;
 pub mod pending_request;
 pub mod process_pool;
+pub mod prompt_stdin;
 pub mod pty_running_agent;
 pub mod session;
 pub mod session_entry;

@@ -244,7 +244,10 @@ fn scenario_for(target_doc: &str, evidence: &Path) -> PathBuf {
 
 /// A monotonic-enough suffix for a per-campaign path or IPC name.
 fn nonce() -> u128 {
-    SystemTime::now().duration_since(UNIX_EPOCH).expect("system clock predates Unix epoch").as_nanos()
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock predates Unix epoch")
+        .as_nanos()
 }
 
 /// Where a campaign's mocked provider writes its request log, beside the test's

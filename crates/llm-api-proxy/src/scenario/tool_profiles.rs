@@ -1354,14 +1354,17 @@ impl ToolProfiles {
     /// Gemini's `write_file` / `read_file` / `replace` take an ABSOLUTE
     /// `file_path` and then check it against the workspace root the CLI
     /// computed for itself, which on Windows is the ordinary `C:\…` spelling.
-    /// [`Self::resolve_workspace_relative_path`] hands back a path built on a
-    /// root that has been through `std::fs::canonicalize`, and on Windows that
-    /// is the VERBATIM form `\\?\C:\…`. Gemini's check is a prefix comparison,
-    /// so the verbatim spelling of the very directory the session is running in
-    /// is refused with `Path not in workspace: … resolves outside the allowed
-    /// workspace directories`, and the file the loop is about to read is never
-    /// written. Stripping the prefix is what makes the two spellings the same
-    /// path again.
+    /// A root produced by `std::fs::canonicalize` is, on Windows, the VERBATIM
+    /// form `\\?\C:\…`. Gemini's check is a prefix comparison, so the verbatim
+    /// spelling of the very directory the session is running in is refused with
+    /// `Path not in workspace: … resolves outside the allowed workspace
+    /// directories`, and the file the loop is about to read is never written.
+    ///
+    /// [`Self::canonicalize_workspace_root`] now keeps the root non-verbatim for
+    /// EVERY agent, so this strip is normally a no-op. It is retained because a
+    /// scenario may declare an already-ABSOLUTE path, which
+    /// [`Self::resolve_workspace_relative_path`] passes through untouched — such
+    /// a path can still carry the verbatim prefix.
     fn resolve_workspace_relative_path_for_gemini(&self, path: &str) -> String {
         Self::strip_windows_verbatim_prefix(&self.resolve_workspace_relative_path(path))
     }
@@ -1376,6 +1379,22 @@ impl ToolProfiles {
             .unwrap_or_else(|| path.to_string())
     }
 
+    /// Resolve a scenario path the way OpenCode's file tools need it.
+    ///
+    /// OpenCode's `read` / `write` / `edit` take an absolute `filePath` and
+    /// classify it against the project directory it computed for itself
+    /// (`--dir`, i.e. the ordinary `C:\…` spelling on Windows). Anything that
+    /// does not prefix-match that directory is treated as an
+    /// `external_directory` access, which non-interactive `opencode run`
+    /// AUTO-REJECTS — so the tool call fails with "The user rejected permission
+    /// to use this specific tool call" and the run ends there. The root must
+    /// therefore stay in the same spelling OpenCode uses; see
+    /// [`Self::canonicalize_workspace_root`].
+    ///
+    /// Differs from [`Self::resolve_workspace_relative_path`] only in
+    /// re-canonicalizing at CALL time: construction-time canonicalization falls
+    /// back to a lexical normalization if the workspace did not exist yet, and
+    /// OpenCode's containment check is unforgiving of that difference.
     fn resolve_workspace_relative_path_for_opencode(&self, path: &str) -> String {
         if path.is_empty() || path.contains('\0') || Path::new(path).is_absolute() {
             return path.to_string();
@@ -1385,8 +1404,7 @@ impl ToolProfiles {
             return path.to_string();
         };
 
-        let workspace_root = std::fs::canonicalize(workspace_root)
-            .unwrap_or_else(|_| Self::lexically_normalize_path(workspace_root));
+        let workspace_root = Self::canonicalize_workspace_root(workspace_root);
         Self::join_workspace_relative_path(&workspace_root, path)
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string())
@@ -1400,8 +1418,33 @@ impl ToolProfiles {
         } else {
             workspace_root
         };
-        std::fs::canonicalize(&absolute_root)
-            .unwrap_or_else(|_| Self::lexically_normalize_path(&absolute_root))
+        Self::canonicalize_workspace_root(&absolute_root)
+    }
+
+    /// Canonicalize a workspace root into the spelling the AGENT will use.
+    ///
+    /// Canonicalization is required on macOS, where the session's `/tmp/…`
+    /// working directory is a symlink to `/private/tmp/…`: an agent reports the
+    /// resolved form, so a scenario path built on the unresolved root never
+    /// matches. `std::fs::canonicalize` resolves that, but on Windows it also
+    /// rewrites `C:\x` into the VERBATIM form `\\?\C:\x`.
+    ///
+    /// No agent produces or accepts that spelling for its own project root:
+    /// every one of them compares tool paths against the plain `C:\…` directory
+    /// it was launched in, using a prefix/containment test. Handing an agent a
+    /// verbatim path therefore says "this file is OUTSIDE your workspace" about
+    /// a file that is plainly inside it — OpenCode auto-rejects the write as an
+    /// `external_directory` access and aborts the run; Gemini refuses with
+    /// "Path not in workspace".
+    ///
+    /// `dunce::canonicalize` performs the identical resolution and then returns
+    /// the shortest spelling Windows APIs still accept, i.e. it drops the
+    /// `\\?\` prefix whenever the result is a normal path. On every non-Windows
+    /// target `dunce::canonicalize` IS `std::fs::canonicalize` (re-exported), so
+    /// unix and macOS behaviour is byte-identical to before.
+    fn canonicalize_workspace_root(workspace_root: &Path) -> PathBuf {
+        dunce::canonicalize(workspace_root)
+            .unwrap_or_else(|_| Self::lexically_normalize_path(workspace_root))
     }
 
     fn join_workspace_relative_path(workspace_root: &Path, relative_path: &str) -> Option<PathBuf> {
@@ -4279,9 +4322,10 @@ mod tests {
     fn test_tool_profiles_claude_file_tools_resolve_workspace_relative_paths() {
         let workspace = tempfile::tempdir().expect("workspace tempdir");
         let profiles = ToolProfiles::with_workspace_root(workspace.path());
-        let expected_path = workspace
-            .path()
-            .canonicalize()
+        // `dunce`, not `Path::canonicalize`: the mapper must hand the agent the
+        // plain `C:\…` spelling of its own workspace, never the `\\?\C:\…`
+        // verbatim form (see `canonicalize_workspace_root`). Identical on unix.
+        let expected_path = dunce::canonicalize(workspace.path())
             .expect("workspace tempdir should canonicalize")
             .join("hello.py")
             .to_string_lossy()
@@ -4352,7 +4396,10 @@ mod tests {
             )
             .expect("editFile should map for OpenCode");
 
-        let expected = std::fs::canonicalize(&workspace_root)
+        // `dunce`, not `std::fs`: the mapper must hand OpenCode the plain
+        // `C:\…` spelling of the workspace, never the `\\?\C:\…` verbatim form
+        // (see `canonicalize_workspace_root`). Identical on unix.
+        let expected = dunce::canonicalize(&workspace_root)
             .unwrap_or(workspace_root)
             .join("hello.py")
             .to_string_lossy()
@@ -4431,6 +4478,74 @@ mod tests {
 
         let expected = temp_dir.path().join("Cargo.toml").to_string_lossy().into_owned();
         assert_eq!(read.args.get("filePath"), Some(&string_arg(&expected)));
+    }
+
+    /// Regression: scenario file-tool paths must never carry the Windows
+    /// `\\?\` verbatim prefix.
+    ///
+    /// A verbatim root reaches the agent as a path that does not prefix-match
+    /// the project directory the agent was launched in, so the agent decides
+    /// the file lies OUTSIDE its workspace. Non-interactive `opencode run`
+    /// auto-rejects that as an `external_directory` permission request and
+    /// aborts the whole run — observed as `opencode_all_events.yaml` stopping
+    /// after `write` with 5 of its 9 tool events. Gemini refuses the same
+    /// spelling with "Path not in workspace".
+    ///
+    /// Asserted for EVERY agent whose profile resolves relative scenario paths
+    /// against the workspace root, because the root is shared. The
+    /// prefix-match assertion is the real contract and is meaningful on unix
+    /// too, where it simply always held.
+    #[test]
+    fn test_tool_profiles_workspace_paths_are_never_windows_verbatim() {
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let profiles = ToolProfiles::with_workspace_root(workspace.path());
+        // The spelling the agent itself uses for its project directory.
+        let agent_root = dunce::canonicalize(workspace.path())
+            .expect("canonicalize temp workspace")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            !agent_root.starts_with(r"\\?\"),
+            "dunce::canonicalize must not return a verbatim root: {agent_root}"
+        );
+
+        for (software, tool, path_key) in [
+            (AgentSoftware::Opencode, "writeFile", "filePath"),
+            (AgentSoftware::Opencode, "readFile", "filePath"),
+            (AgentSoftware::Opencode, "editFile", "filePath"),
+            (AgentSoftware::Claude, "writeFile", "file_path"),
+            (AgentSoftware::Gemini, "writeFile", "file_path"),
+            (AgentSoftware::Qwen, "writeFile", "file_path"),
+        ] {
+            let mut args = HashMap::new();
+            args.insert("path".to_string(), string_arg("src/strings.rs"));
+            args.insert("file_path".to_string(), string_arg("src/strings.rs"));
+            args.insert("content".to_string(), string_arg("pub fn helper() {}"));
+            args.insert("text".to_string(), string_arg("pub fn helper() {}"));
+            args.insert("old_string".to_string(), string_arg("pub fn helper"));
+            args.insert("new_string".to_string(), string_arg("pub fn helper2"));
+
+            let call = profiles
+                .map_tool_call_with_id(software, tool, &args, Some("verbatim-probe"))
+                .unwrap_or_else(|| panic!("{tool} should map for {software:?}"));
+            let resolved = call
+                .args
+                .get(path_key)
+                .and_then(|value| value.as_str())
+                .unwrap_or_else(|| panic!("{software:?}/{tool} must carry `{path_key}`"))
+                .to_string();
+
+            assert!(
+                !resolved.starts_with(r"\\?\"),
+                "{software:?}/{tool} handed the agent a Windows verbatim path: {resolved}"
+            );
+            assert!(
+                resolved.starts_with(&agent_root),
+                "{software:?}/{tool} path {resolved} does not prefix-match the project \
+                 directory the agent computes for itself ({agent_root}); the agent will \
+                 treat it as an external-directory access"
+            );
+        }
     }
 
     #[test]
@@ -4837,7 +4952,7 @@ mod tests {
         // `test_tool_profiles_claude_file_tools_resolve_workspace_relative_paths`.
         let workspace = tempfile::tempdir().expect("workspace tempdir");
         let profiles = ToolProfiles::with_workspace_root(workspace.path());
-        let expected_path = std::fs::canonicalize(workspace.path())
+        let expected_path = dunce::canonicalize(workspace.path())
             .expect("canonicalize temp workspace")
             .join("src")
             .join("test.txt")
@@ -5087,7 +5202,7 @@ mod tests {
         // on Windows.
         let workspace = tempfile::tempdir().expect("workspace tempdir");
         let profiles = ToolProfiles::with_workspace_root(workspace.path());
-        let expected_read_path = std::fs::canonicalize(workspace.path())
+        let expected_read_path = dunce::canonicalize(workspace.path())
             .expect("canonicalize temp workspace")
             .join("test.txt")
             .to_string_lossy()

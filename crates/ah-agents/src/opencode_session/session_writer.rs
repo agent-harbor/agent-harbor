@@ -81,10 +81,19 @@ const SQLITE_MIME_TYPE: &str = "application/x-sqlite3";
 /// File extension for the OpenCode native session store.
 const FILE_EXTENSION: &str = "db";
 
-/// Default provider embedded in synthesized messages.
+/// Default provider embedded when the session metadata does not carry one.
+///
+/// Only a FALLBACK. A resuming opencode binary resolves the model of a session
+/// it is continuing from the `providerID`/`modelID` recorded on that session's
+/// own messages — its `--model` / `-m` flag does NOT override them (verified
+/// against opencode 1.14.51 … 1.17.18). Writing a provider the caller never
+/// asked for therefore makes the resumed session unusable: opencode raises
+/// `ProviderModelNotFoundError` and exits(1) before issuing a single request.
+/// Always propagate [`SessionMetadata::provider`] when the caller supplied one.
 const DEFAULT_PROVIDER: &str = "openai";
 
 /// Default model embedded when the session metadata does not carry one.
+/// Same caveat as [`DEFAULT_PROVIDER`]: a fallback, never an override.
 const DEFAULT_MODEL: &str = "gpt-4";
 
 // ============================================================================
@@ -224,6 +233,26 @@ struct OcMessage {
     role: &'static str,
     /// Ordered `part.data` JSON blocks for this message.
     parts: Vec<serde_json::Value>,
+}
+
+/// Everything [`OpenCodeSessionWriter::read_database`] recovers from an
+/// existing `opencode.db` so a rebuild can reproduce it faithfully.
+#[derive(Debug, Clone)]
+struct OcStoredSession {
+    /// `session.id` of the most recently updated session row.
+    session_id: String,
+    /// `session.directory` (opencode's POSIX-slash worktree spelling).
+    directory: String,
+    /// `session.version` — the opencode release that wrote the store.
+    version: String,
+    /// Provider recorded on the session's messages. A rebuild MUST preserve it:
+    /// a resuming opencode binary takes the session's model from these fields
+    /// and `--model` does not override them (see [`DEFAULT_PROVIDER`]).
+    provider: String,
+    /// Model recorded on the session's messages. Same caveat as `provider`.
+    model: String,
+    /// The session's messages with their ordered parts.
+    messages: Vec<OcMessage>,
 }
 
 /// Build a `text` part block.
@@ -391,6 +420,7 @@ impl OpenCodeSessionWriter {
         role: &str,
         parent_id: Option<&str>,
         directory: &str,
+        provider: &str,
         model: &str,
         created_ms: i64,
     ) -> serde_json::Value {
@@ -398,7 +428,7 @@ impl OpenCodeSessionWriter {
             serde_json::json!({
                 "role": "user",
                 "agent": "build",
-                "model": { "providerID": DEFAULT_PROVIDER, "modelID": model },
+                "model": { "providerID": provider, "modelID": model },
                 "time": { "created": created_ms },
             })
         } else {
@@ -414,7 +444,7 @@ impl OpenCodeSessionWriter {
                     "cache": { "read": 0, "write": 0 },
                 },
                 "modelID": model,
-                "providerID": DEFAULT_PROVIDER,
+                "providerID": provider,
                 "time": { "created": created_ms, "completed": created_ms },
                 "finish": "stop",
             })
@@ -463,11 +493,13 @@ impl OpenCodeSessionWriter {
     }
 
     /// Populate `project`/`session`/`message`/`part` rows for the session.
+    #[allow(clippy::too_many_arguments)]
     fn insert_session(
         conn: &Connection,
         session_id: &str,
         directory: &str,
         version: &str,
+        provider: &str,
         model: &str,
         base_ms: i64,
         messages: &[OcMessage],
@@ -542,6 +574,7 @@ impl OpenCodeSessionWriter {
                 message.role,
                 last_user_id.as_deref(),
                 directory,
+                provider,
                 model,
                 created,
             );
@@ -588,11 +621,13 @@ impl OpenCodeSessionWriter {
     }
 
     /// Build a complete `opencode.db` (bytes) for one session.
+    #[allow(clippy::too_many_arguments)]
     fn build_database(
         &self,
         session_id: &str,
         directory: &str,
         version: &str,
+        provider: &str,
         model: &str,
         base_ms: i64,
         messages: &[OcMessage],
@@ -632,7 +667,7 @@ impl OpenCodeSessionWriter {
             }
 
             Self::insert_session(
-                &conn, session_id, directory, version, model, base_ms, messages,
+                &conn, session_id, directory, version, provider, model, base_ms, messages,
             )?;
             // Collapse the WAL so the returned bytes are a single self-contained
             // file the harness can drop in place.
@@ -644,11 +679,17 @@ impl OpenCodeSessionWriter {
         })
     }
 
-    /// Read `(session_id, directory, version, Vec<OcMessage>)` back out of an
-    /// `opencode.db`. Used by [`Self::trim_session_file`] and
-    /// [`Self::inject_message`] to rebuild from an existing database while
-    /// preserving its (version-exact) schema.
-    fn read_database(db_bytes: &[u8]) -> AhResult<(String, String, String, Vec<OcMessage>)> {
+    /// Read an [`OcStoredSession`] back out of an `opencode.db`. Used by
+    /// [`Self::trim_session_file`] and [`Self::inject_message`] to rebuild from
+    /// an existing database while preserving its (version-exact) schema.
+    ///
+    /// The provider/model pair is read back — rather than reset to
+    /// [`DEFAULT_PROVIDER`]/[`DEFAULT_MODEL`] — because a resuming opencode
+    /// binary takes the session's model from these very fields (see
+    /// [`DEFAULT_PROVIDER`]). Rebuilding a trimmed or extended database under a
+    /// different provider would silently retarget the session at a model its
+    /// owner never selected, and typically at one no configured provider serves.
+    fn read_database(db_bytes: &[u8]) -> AhResult<OcStoredSession> {
         let temp_dir = tempfile::tempdir().map_err(|e| {
             ah_core::Error::generic(format!("Failed to create temp dir for opencode read: {e}"))
         })?;
@@ -682,6 +723,13 @@ impl OpenCodeSessionWriter {
             .map_err(|e| ah_core::Error::generic(format!("query opencode messages: {e}")))?;
 
         let mut messages = Vec::new();
+        // The provider/model the stored session actually runs on. Assistant rows
+        // carry them at the top level, user rows under `model`; the first row
+        // that names one wins, and the constants are only a last resort for a
+        // database that records neither.
+        let mut provider = DEFAULT_PROVIDER.to_string();
+        let mut model = DEFAULT_MODEL.to_string();
+        let mut model_seen = false;
         for row in msg_rows {
             let (message_id, data) =
                 row.map_err(|e| ah_core::Error::generic(format!("read opencode message: {e}")))?;
@@ -693,6 +741,21 @@ impl OpenCodeSessionWriter {
             } else {
                 "assistant"
             };
+            if !model_seen {
+                let (found_provider, found_model) = (
+                    role_json["providerID"]
+                        .as_str()
+                        .or_else(|| role_json["model"]["providerID"].as_str()),
+                    role_json["modelID"]
+                        .as_str()
+                        .or_else(|| role_json["model"]["modelID"].as_str()),
+                );
+                if let (Some(found_provider), Some(found_model)) = (found_provider, found_model) {
+                    provider = found_provider.to_string();
+                    model = found_model.to_string();
+                    model_seen = true;
+                }
+            }
 
             let mut part_stmt = conn
                 .prepare("SELECT data FROM part WHERE message_id = ?1 ORDER BY time_created, id")
@@ -712,7 +775,14 @@ impl OpenCodeSessionWriter {
             messages.push(OcMessage { role, parts });
         }
 
-        Ok((session_id, directory, version, messages))
+        Ok(OcStoredSession {
+            session_id,
+            directory,
+            version,
+            provider,
+            model,
+            messages,
+        })
     }
 }
 
@@ -737,13 +807,29 @@ impl AgentSessionWriter for OpenCodeSessionWriter {
 
         let session_id = Self::resolve_session_id(session_metadata);
         let directory = session_metadata.cwd.to_string_lossy().to_string();
+        // Propagate BOTH halves of the caller's model reference. Dropping the
+        // provider (as this used to, hardcoding `openai`) makes the synthesized
+        // session name a provider/model pair the caller never selected, and a
+        // resuming opencode binary reads its model from exactly these fields —
+        // see [`DEFAULT_PROVIDER`].
+        let provider = session_metadata
+            .provider
+            .clone()
+            .unwrap_or_else(|| DEFAULT_PROVIDER.to_string());
         let model = session_metadata.model.clone().unwrap_or_else(|| DEFAULT_MODEL.to_string());
         let version = "0.0.0";
         let base_ms = session_metadata.started_at.timestamp_millis().max(0);
         let messages = self.events_to_messages(timeline, up_to_event_index, base_ms);
 
-        let bytes =
-            self.build_database(&session_id, &directory, version, &model, base_ms, &messages)?;
+        let bytes = self.build_database(
+            &session_id,
+            &directory,
+            version,
+            &provider,
+            &model,
+            base_ms,
+            &messages,
+        )?;
         Ok(SessionFileContent::with_auto_checksum(
             bytes,
             SQLITE_MIME_TYPE,
@@ -764,15 +850,23 @@ impl AgentSessionWriter for OpenCodeSessionWriter {
             ))
         })?;
 
-        let (session_id, directory, version, messages) = Self::read_database(&db_bytes)?;
-        let keep = std::cmp::min(up_to_event_index, messages.len());
-        let trimmed = &messages[..keep];
+        let stored = Self::read_database(&db_bytes)?;
+        let keep = std::cmp::min(up_to_event_index, stored.messages.len());
+        let trimmed = &stored.messages[..keep];
 
         // Reuse the original database as the schema template so trimming
-        // preserves the version-exact schema.
+        // preserves the version-exact schema, and its own provider/model so the
+        // trimmed session still resumes against the model it was recorded on.
         let writer = OpenCodeSessionWriter::with_schema_template(db_bytes);
-        let bytes =
-            writer.build_database(&session_id, &directory, &version, DEFAULT_MODEL, 0, trimmed)?;
+        let bytes = writer.build_database(
+            &stored.session_id,
+            &stored.directory,
+            &stored.version,
+            &stored.provider,
+            &stored.model,
+            0,
+            trimmed,
+        )?;
         Ok(SessionFileContent::with_auto_checksum(
             bytes,
             SQLITE_MIME_TYPE,
@@ -784,21 +878,21 @@ impl AgentSessionWriter for OpenCodeSessionWriter {
         session_content: &mut SessionFileContent,
         message: &str,
     ) -> AhResult<()> {
-        let (session_id, directory, version, mut messages) =
-            Self::read_database(&session_content.bytes)?;
-        messages.push(OcMessage {
+        let mut stored = Self::read_database(&session_content.bytes)?;
+        stored.messages.push(OcMessage {
             role: "user",
             parts: vec![text_part(message)],
         });
 
         let writer = OpenCodeSessionWriter::with_schema_template(session_content.bytes.clone());
         let bytes = writer.build_database(
-            &session_id,
-            &directory,
-            &version,
-            DEFAULT_MODEL,
+            &stored.session_id,
+            &stored.directory,
+            &stored.version,
+            &stored.provider,
+            &stored.model,
             0,
-            &messages,
+            &stored.messages,
         )?;
         session_content.bytes = bytes;
         session_content.checksum = SessionFileContent::compute_checksum(&session_content.bytes);
@@ -882,10 +976,130 @@ mod tests {
 
     /// Read back `(session_id, Vec<(role, parts)>)` from the SQLite bytes.
     fn read_back(bytes: &[u8]) -> (String, Vec<(&'static str, Vec<serde_json::Value>)>) {
-        let (session_id, _dir, _ver, messages) =
-            OpenCodeSessionWriter::read_database(bytes).expect("read back synthesized db");
-        let mapped = messages.into_iter().map(|m| (m.role, m.parts)).collect();
-        (session_id, mapped)
+        let stored = OpenCodeSessionWriter::read_database(bytes).expect("read back synthesized db");
+        let mapped = stored.messages.into_iter().map(|m| (m.role, m.parts)).collect();
+        (stored.session_id, mapped)
+    }
+
+    /// Every `providerID`/`modelID` pair recorded on the messages of a
+    /// synthesized database.
+    fn message_model_refs(bytes: &[u8]) -> Vec<(String, String)> {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("opencode.db");
+        std::fs::write(&path, bytes).expect("stage db");
+        let conn = Connection::open(&path).expect("open db");
+        let mut stmt = conn.prepare("SELECT data FROM message").expect("prepare");
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("query")
+            .map(|row| {
+                let data: serde_json::Value =
+                    serde_json::from_str(&row.expect("row")).expect("parse message.data");
+                let provider = data["providerID"]
+                    .as_str()
+                    .or_else(|| data["model"]["providerID"].as_str())
+                    .expect("message carries a providerID")
+                    .to_string();
+                let model = data["modelID"]
+                    .as_str()
+                    .or_else(|| data["model"]["modelID"].as_str())
+                    .expect("message carries a modelID")
+                    .to_string();
+                (provider, model)
+            })
+            .collect::<Vec<_>>();
+        rows
+    }
+
+    /// Regression: the caller's provider must reach the synthesized messages.
+    ///
+    /// This used to hardcode `openai`, so a session recorded on any other
+    /// provider was written out claiming a provider its owner never selected.
+    /// A resuming opencode binary reads the session's model from exactly these
+    /// fields and does NOT let `--model` override them, so the mismatch aborts
+    /// the resume with `ProviderModelNotFoundError` before the first request.
+    #[test]
+    fn test_generated_db_carries_metadata_provider_and_model() {
+        let metadata = SessionMetadata::new(
+            "ses_provider01".to_string(),
+            PathBuf::from("/home/user/project"),
+        )
+        .with_model("test-model")
+        .with_provider("test-proxy");
+        let mut timeline = ObservedEventTimeline::new(AgentType::OpenCode, metadata.clone());
+        timeline.push_event(ObservedEvent::new(
+            "event-000".to_string(),
+            ObservedEventKind::UserMessage {
+                content: "hello".to_string(),
+            },
+            0,
+        ));
+        timeline.push_event(ObservedEvent::new(
+            "event-001".to_string(),
+            ObservedEventKind::AgentMessage {
+                content: "hi".to_string(),
+                is_thinking: false,
+            },
+            10,
+        ));
+
+        let writer = OpenCodeSessionWriter::new();
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &metadata)
+            .expect("generate session file");
+
+        let refs = message_model_refs(&content.bytes);
+        assert!(!refs.is_empty(), "expected synthesized messages");
+        for (provider, model) in &refs {
+            assert_eq!(
+                (provider.as_str(), model.as_str()),
+                ("test-proxy", "test-model"),
+                "synthesized message must carry the metadata provider/model, not a hardcoded default"
+            );
+        }
+
+        // A rebuild (trim / inject) must preserve that pair rather than reset it
+        // to the fallback constants.
+        let staging = tempfile::tempdir().expect("temp dir");
+        let staged = staging.path().join("opencode.db");
+        std::fs::write(&staged, &content.bytes).expect("stage db for trim");
+        let trimmed = writer
+            .trim_session_file(&staged, timeline.len(), &timeline)
+            .expect("trim rebuild");
+        for (provider, model) in message_model_refs(&trimmed.bytes) {
+            assert_eq!(
+                (provider.as_str(), model.as_str()),
+                ("test-proxy", "test-model"),
+                "rebuilding a database must preserve its provider/model"
+            );
+        }
+    }
+
+    /// Falls back to the documented defaults only when metadata carries none.
+    #[test]
+    fn test_generated_db_falls_back_to_default_provider_when_metadata_has_none() {
+        let metadata = SessionMetadata::new(
+            "ses_provider02".to_string(),
+            PathBuf::from("/home/user/project"),
+        );
+        let mut timeline = ObservedEventTimeline::new(AgentType::OpenCode, metadata.clone());
+        timeline.push_event(ObservedEvent::new(
+            "event-000".to_string(),
+            ObservedEventKind::UserMessage {
+                content: "hello".to_string(),
+            },
+            0,
+        ));
+
+        let content = OpenCodeSessionWriter::new()
+            .generate_session_file(&timeline, timeline.len(), &metadata)
+            .expect("generate session file");
+        for (provider, model) in message_model_refs(&content.bytes) {
+            assert_eq!(
+                (provider.as_str(), model.as_str()),
+                (DEFAULT_PROVIDER, DEFAULT_MODEL)
+            );
+        }
     }
 
     #[test]

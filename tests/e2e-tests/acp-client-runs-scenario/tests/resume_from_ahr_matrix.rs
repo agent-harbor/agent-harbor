@@ -40,7 +40,8 @@
 
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::config_gen::{
-    OPENCODE_TEST_MODEL_ID, generate_opencode_config, opencode_test_env,
+    OPENCODE_TEST_MODEL_ID, OPENCODE_TEST_MODEL_NAME, OPENCODE_TEST_PROVIDER_ID,
+    generate_opencode_config, opencode_test_env,
 };
 use acp_client_runs_scenario::native_tui_harness::write_claude_onboarding_skip;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
@@ -3221,9 +3222,20 @@ fn ahr_events_to_opencode_timeline(
     session_id: &str,
     cwd: &str,
 ) -> ObservedEventTimeline {
+    // The synthesized session must name the SAME provider/model the resume is
+    // launched against (`generate_opencode_config` registers exactly this pair
+    // and points it at the mock proxy).
+    //
+    // opencode resolves the model of a session it is continuing from the
+    // `providerID`/`modelID` recorded on that session's own messages; `-m` does
+    // NOT override them. Naming a foreign pair here (this used to say
+    // `openai`/`gpt-4`) makes every resume die with `ProviderModelNotFoundError`
+    // before a single request reaches the proxy — and a pair that DID resolve
+    // would be worse, sending the migrated history to a real vendor endpoint
+    // instead of the mock. Verified across opencode 1.14.51 … 1.17.18.
     let metadata = SessionMetadata::new(session_id.to_string(), PathBuf::from(cwd))
-        .with_model("gpt-4")
-        .with_provider("openai");
+        .with_model(OPENCODE_TEST_MODEL_NAME)
+        .with_provider(OPENCODE_TEST_PROVIDER_ID);
     let mut timeline = ObservedEventTimeline::new(CoreAgentType::OpenCode, metadata);
 
     let mut results: HashMap<String, (String, bool)> = HashMap::new();
@@ -3327,6 +3339,51 @@ fn assert_opencode_db_contains_required_history(db_path: &Path) {
     assert!(
         missing.is_empty(),
         "Synthesized opencode.db is missing required AHR history markers: {missing:?}"
+    );
+}
+
+/// Assert the synthesized `opencode.db` names the hermetic test provider on
+/// EVERY message, and never a real vendor.
+///
+/// A resuming opencode binary takes the session's model from the
+/// `providerID`/`modelID` recorded on the session's own messages — `-m` does not
+/// override them. If those name something else, one of two things happens and
+/// both invalidate the arm: an unresolvable pair kills the process with
+/// `ProviderModelNotFoundError` before any request is issued (the observed
+/// failure across opencode 1.14.51 … 1.17.18), and a RESOLVABLE foreign pair
+/// silently ships the migrated conversation to a real vendor endpoint instead of
+/// the mock proxy. Fail loudly on the synthesized artifact rather than let the
+/// downstream request-log assertion report a confusing absence.
+fn assert_opencode_db_targets_test_provider(db_path: &Path) {
+    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("open synthesized opencode.db");
+    let mut stmt = conn.prepare("SELECT data FROM message").expect("prepare message read");
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0)).expect("query message data");
+    let mut checked = 0usize;
+    for row in rows {
+        let data = row.expect("message data row");
+        let json: serde_json::Value =
+            serde_json::from_str(&data).expect("parse synthesized message.data");
+        let provider = json["providerID"]
+            .as_str()
+            .or_else(|| json["model"]["providerID"].as_str())
+            .unwrap_or_else(|| panic!("synthesized message carries no providerID: {data}"));
+        let model = json["modelID"]
+            .as_str()
+            .or_else(|| json["model"]["modelID"].as_str())
+            .unwrap_or_else(|| panic!("synthesized message carries no modelID: {data}"));
+        assert_eq!(
+            (provider, model),
+            (OPENCODE_TEST_PROVIDER_ID, OPENCODE_TEST_MODEL_NAME),
+            "Synthesized opencode.db targets {provider}/{model}, but the resume is launched \
+             against the hermetic {OPENCODE_TEST_PROVIDER_ID}/{OPENCODE_TEST_MODEL_NAME} \
+             provider registered by generate_opencode_config"
+        );
+        checked += 1;
+    }
+    assert!(
+        checked > 0,
+        "Synthesized opencode.db has no message rows to check"
     );
 }
 
@@ -3530,6 +3587,7 @@ async fn run_resume_from_ahr_opencode_impl(
     let db_path = opencode_data.join("opencode.db");
     std::fs::write(&db_path, &session_content.bytes)?;
     assert_opencode_db_contains_required_history(&db_path);
+    assert_opencode_db_targets_test_provider(&db_path);
 
     tracing::info!(
         "Wrote opencode.db: {} ({} bytes, session id {})",
@@ -3612,6 +3670,13 @@ async fn run_resume_from_ahr_opencode_impl(
         .arg(&resume_session_id)
         .arg("-m")
         .arg(OPENCODE_TEST_MODEL_ID)
+        // Without this, a failing resume prints only opencode's opaque
+        // `{"name":"UnknownError","message":"Unexpected server error. Check
+        // server logs for details."}` envelope and the actual cause stays in a
+        // log file inside the temp HOME that this test deletes on teardown.
+        // Both streams are already redirected into `opencode_log`, so the
+        // diagnosis lands in the artifact the failure message points at.
+        .arg("--print-logs")
         .arg("Continue from where you left off")
         .env("HOME", &resume_home)
         .env("USERPROFILE", &resume_home)

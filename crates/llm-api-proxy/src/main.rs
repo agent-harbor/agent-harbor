@@ -2143,33 +2143,39 @@ fn resolve_command_trace_shim(
     .into())
 }
 
+/// Fallback resolution for `--shim` when the caller did not pass an explicit
+/// path. The naming convention (including the Windows `ah_command_trace_shim
+/// .dll`, which has no `lib` prefix and which the previous hand-rolled
+/// `libah_command_trace_shim*` test could never match) is owned by
+/// [`ah_command_trace_proto::shim_artifact`] so that this fallback and
+/// `ah-cli`'s `scan_for_command_trace_shim` cannot drift apart.
 fn find_shim_in_dir(dir: &std::path::Path) -> Result<Option<PathBuf>, std::io::Error> {
     if !dir.is_dir() {
         return Ok(None);
     }
-    #[cfg(target_os = "macos")]
-    const SHIM_EXT: &str = ".dylib";
-    #[cfg(target_os = "linux")]
-    const SHIM_EXT: &str = ".so";
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    const SHIM_EXT: &str = ".dll";
-
-    let mut candidates = std::fs::read_dir(dir)?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .map(|name| {
-                    name.starts_with("libah_command_trace_shim") && name.ends_with(SHIM_EXT)
-                })
-                .unwrap_or(false)
-        })
-        .collect::<Vec<_>>();
-    candidates.sort();
-    Ok(candidates.into_iter().find(|path| path.is_file()))
+    Ok(ah_command_trace_proto::shim_artifact::find_in_dir(dir))
 }
 
+/// Load the interposition shim into the child being launched.
+///
+/// Unix uses the dynamic loader's preload variables. Windows has NO equivalent
+/// environment-variable preload; Detours-based libraries are injected at
+/// `CreateProcess` time via `DetourCreateProcessWithDllsW`, which this launcher
+/// does not (yet) call — it spawns through `tokio::process::Command`. So on
+/// Windows this is deliberately a no-op and the child runs WITHOUT the shim.
+///
+/// That is currently harmless for the agents this proxy captures on Windows,
+/// because none of them depend on the shim for redirection: Claude is pointed at
+/// the MITM with `ANTHROPIC_BASE_URL`, Codex/Grok/AntiGravity with
+/// `HTTPS_PROXY`/`OPENAI_BASE_URL`, and the Node clients use the
+/// `NODE_OPTIONS` connect shim (the [`Redirector::Node`] arm, which never calls
+/// this function). It DOES mean Windows gets no command-trace events and no
+/// native `connect()` redirection from the shim — and the shim itself has no
+/// Windows connect backend to offer yet either
+/// (`crates/ah-command-trace-shim/src/lib.rs` gates `net_redirect`/`posix` to
+/// macOS+Linux, and `platform/windows.rs::initialize_shim` marks the
+/// connect-redirect branch as an unimplemented TODO). Wiring one requires BOTH
+/// halves: a Detours spawn here and Winsock `connect`/`WSAConnect` hooks there.
 fn inject_command_trace_shim(command: &mut tokio::process::Command, shim_path: &std::path::Path) {
     #[cfg(target_os = "linux")]
     {
@@ -2183,9 +2189,8 @@ fn inject_command_trace_shim(command: &mut tokio::process::Command, shim_path: &
         command.env("DYLD_INSERT_LIBRARIES", value);
     }
 
-    // Silence unused-parameter warnings on platforms where the shim isn't
-    // wired (Windows uses Detours-based injection at spawn time, not env
-    // var preload). The function is still called from cross-platform code.
+    // Silence unused-parameter warnings on platforms with no preload mechanism.
+    // The function is still called from cross-platform code.
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = command;

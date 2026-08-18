@@ -51,6 +51,10 @@ clap = { version = "4.0", features = ["derive"] }
 
 # Configuration
 config = "0.15"
+# Canonicalize scenario workspace roots WITHOUT the Windows `\\?\` verbatim
+# prefix, which no agent accepts for its own project directory. Aliases
+# std::fs::canonicalize on every non-Windows target.
+dunce = "1.0"
 # gzip/deflate Content-Encoding handling on the outbound request body (M5).
 flate2 = "1"
 futures = "0.3"
