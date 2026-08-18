@@ -2429,6 +2429,7 @@
     "systemextensions",
     "systemextensionsctl",
     "systempreferences",
+    "systemprofile",
     "tablename",
     "tabnew",
     "Tabnine",
