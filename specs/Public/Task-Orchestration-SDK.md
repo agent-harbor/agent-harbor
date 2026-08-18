@@ -822,6 +822,32 @@ since it cannot, propagating the skip is the only safe reading.
 Nodes reach terminal status `succeeded`, `failed`, `skipped`, or
 `deferred` (admitted-but-unfunded, see [Spend budget](#spend-budget)).
 
+#### Two things that are true of task graphs elsewhere and false here
+
+This graph looks enough like Airflow's, Temporal's, or a CI job graph
+that a reader — human or Manager — will import their assumptions. Two
+of those assumptions do not hold, and both fail silently.
+
+**A node is not a pure function of its inputs.** Nodes are agent
+sessions that mutate a shared workspace. Two nodes with no edge between
+them are therefore not necessarily safe to run concurrently, even
+though the graph says nothing forbids it: they may edit the same files.
+Independence in the graph means _no data dependency_, not _no
+interference_. Nodes that must not overlap need an edge even when
+neither reads the other's `result` — the edge is the only ordering
+primitive there is. (Where the runtime gives each session its own
+snapshot the interference disappears, which is exactly why the
+`runtime` the task was created with changes what is safe to fan out.)
+
+**A retry is not free.** `onFailure: "retry"` re-runs a session that
+may already have pushed a commit, opened a PR, or sent a notification —
+side effects that live outside the graph and are not undone by the
+retry. `retry` is correct for a node whose only output is its `result`
+(review, triage, research) and wrong for one that acts on the world.
+The default is `fail` rather than `retry` for this reason, and a node
+that acts outward should keep the default and let the Manager decide,
+which is a decision with context the scheduler does not have.
+
 **The convergence gate counts `succeeded` nodes only.** From
 [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md), a
 round is clean when ≥2 _distinct_ reviewers report no findings. Under a

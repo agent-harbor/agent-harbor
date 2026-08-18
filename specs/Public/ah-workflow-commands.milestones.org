@@ -2817,6 +2817,7 @@ authored loops that call endpoints which do not exist.
 - [ ] The authoring prompt's standing instruction is choose then adapt then author, in that order, and names the shipped loops as the first place to look
 - [ ] The example set spans the intended space — single-shot, curated-backlog, review-fan-out, research-first — because a shape absent from =ah-lib/loops/= is a shape the authored loop will almost never have
 - [ ] Authored loops express their plan as a task graph (M16) rather than in-process control flow
+- [ ] The prompt and at least one example make the TWO false imports explicit, because a Manager that recognizes this domain will import them from the nearest engine it knows and be confidently wrong: (a) a node is NOT a pure function of its inputs — agents mutate a shared workspace, so two nodes that a scheduler is free to run concurrently may not be; (b) a retry is NOT free — re-running a node that already pushed a commit, opened a PR or sent a notification repeats the side effect. Both hold in Airflow/Temporal-shaped engines and neither holds here
 - [ ] The authored program is written to the SESSION workspace, never to a repo-committed path, and runs under the same credential policy as any other loop (no live credential in a committed file — the =program= mode defect found in M11)
 - [ ] The prompt is derived from the same material as the shipped loop-design guidance rather than written separately, so the two cannot drift
 
@@ -2824,6 +2825,7 @@ authored loops that call endpoints which do not exist.
 - [ ] E2E test: =--loop program= on a task whose shape matches a shipped loop results in that loop being CHOSEN or adapted, not reimplemented — asserted on the authored program's content, not on the run's success
 - [ ] E2E test: the authored program calls only endpoints that exist; a call to a non-existent one fails the test rather than being retried
 - [ ] Test: every SDK package the prompt references resolves in the authoring workspace (the regression: the prompt names a package the workspace does not install)
+- [ ] E2E test: given a task whose implementation node has an outward-facing side effect, the authored program does NOT put =onFailure: retry= on it. This is the concrete form of the false-import hazard and the reason it is a test rather than a prompt line — the mistake is invisible until the second push
 - [ ] SECURITY test: the authored program is not written to a git-tracked path and carries no credential
 - [ ] Scenario-driven only — no real provider (campaign test policy, M14)
 
