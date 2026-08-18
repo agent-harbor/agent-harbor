@@ -1918,13 +1918,32 @@ impl AgentStartArgs {
         if let Some(log_path) = ah_logging::get_current_log_file_path() {
             cmd.env(ah_logging::AH_LOG_FILE_ENV, log_path);
         }
-        let status = cmd
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .await
-            .with_context(|| format!("Failed to execute {context}"))?;
+        cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        // Stdin is the one stream that must NOT be blindly inherited: agents that
+        // take their prompt on stdin (Claude Code / Codex in `--print` mode) have
+        // a redirect to a prompt file, and an unconditional `Stdio::inherit()`
+        // here overwrites it — the agent then starts with this process's stdin
+        // and dies with "Input must be provided either through stdin or as a
+        // prompt argument when using --print".
+        //
+        // On Unix the redirect is an `sh -c '… < $file'` argv wrapper, so it is
+        // immune to this and the marker env is never set. On Windows it is a
+        // `Stdio::from(File)` on the `Command`, which both the request-capture
+        // wrapper rebuild and this call would drop; `ah_agents::prompt_stdin`
+        // records the prompt file in the child env so it can be re-established
+        // here, at the single point where the command is finally spawned.
+        let command_envs: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| (key.to_os_string(), value.map(|v| v.to_os_string())))
+            .collect();
+        if !ah_agents::prompt_stdin::inherit_prompt_stdin_redirect(
+            &mut cmd,
+            command_envs.iter().map(|(key, value)| (key.as_os_str(), value.as_deref())),
+        ) {
+            cmd.stdin(Stdio::inherit());
+        }
+        let status = cmd.status().await.with_context(|| format!("Failed to execute {context}"))?;
         if let Some((agent, home_dir)) = agent_home_cleanup {
             Self::prune_agent_home_session_artifacts(agent, &home_dir).await;
         }
@@ -2069,6 +2088,18 @@ impl AgentStartArgs {
                 wrapper.env_remove(key);
             }
         }
+        // NOTE: the env copy above is load-bearing beyond plain environment
+        // propagation. A `Command` exposes getters for program/args/cwd/env but
+        // NOT for its stdio, so rebuilding the command here silently drops any
+        // stdin redirect the agent installed. Claude Code and Codex feed their
+        // prompt on stdin in `--print`/non-interactive mode; on Unix that
+        // redirect lives in an `sh -c '… < $file'` argv wrapper and survives the
+        // rebuild, but on Windows it is a `Stdio::from(File)` on the command
+        // itself and is lost. `ah_agents::prompt_stdin` therefore also records
+        // the prompt file in the child ENV, which the copy above carries onto the
+        // wrapper, and `run_prepared_command_and_exit` re-establishes the
+        // redirect from it just before spawning.
+        // @spec specs/Public/LLM-Request-Capture.md
         if let Some(log_path) = ah_logging::get_current_log_file_path() {
             wrapper.env(ah_logging::AH_LOG_FILE_ENV, log_path);
         }
@@ -10973,9 +11004,10 @@ fn scan_for_shim(dir: &Path) -> Option<PathBuf> {
         let Some(name) = path.file_name().and_then(OsStr::to_str) else {
             continue;
         };
-        let is_shim = name.starts_with("libah_command_trace_shim")
-            && (name.ends_with(".so") || name.ends_with(".dylib"));
-        if is_shim {
+        // Shared predicate (see `ah_command_trace_proto::shim_artifact`) so this
+        // scan recognizes the same artifacts as the launcher on every platform,
+        // including the Windows `ah_command_trace_shim.dll`.
+        if ah_command_trace_proto::shim_artifact::is_shim_file_name(name) {
             return Some(path);
         }
     }

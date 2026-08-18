@@ -2730,26 +2730,52 @@ on a clean checkout, with the strict anti-pattern rules below.
         exonerated: the same 89-byte prompt round-trips byte-exact
         through a ConPTY probe, and the identical scenario and
         prompt pass with real claude on the same host.
-      - The five `e2e_native_tui_question_human_path_*` tests
-        (gated once, in the shared
-        `run_native_tui_human_question_agent` helper) — the
-        human-path round-trip fails per-agent for four distinct
-        non-PTY reasons: `ah agent record` launches the agent
-        through `sh -c` and git-bash `sh` does not honour Windows
-        PATHEXT, so the `.cmd`-only gemini/qwen shims are
-        "command not found" (exit 127) and the session socket is
-        never created; codex exits 1 under the recorder after
-        "WARNING: proceeding, even though we could not create PATH
-        aliases"; grok hits the composer corruption above; and
-        claude never issues a proxy request at all
-        (phase=agent-startup-or-input). The auto-answer siblings are
-        deliberately left without a gate and do run.
+      - The `e2e_native_tui_question_human_path_*` tests (gated
+        once, in the shared `run_native_tui_human_question_agent`
+        helper). Re-audited on Windows 11 on 2026-08-17: **three of
+        the five original gates were stale or misattributed and have
+        been REMOVED**, and gemini, qwen and claude now RUN and PASS.
+        - gemini / qwen: the old reason (`ah agent record` launched
+          through `sh -c`, and git-bash `sh` ignores Windows
+          PATHEXT, so `.cmd`-only shims were "command not found")
+          was fixed by `b182490e7` —
+          `recorder_handle::push_recorded_child_command` hands the
+          recorder a plain argv and
+          `ah_agents::binary_resolver::node_launch_for_command`
+          resolves a launcher shim to the `node <js-entry>` it
+          performs.
+        - claude: the old reason ("never issues a proxy request")
+          blamed the agent for a harness defect. The FIRST prompt
+          injection into real claude's already-mounted composer is
+          silently swallowed — nothing echoes, no turn starts, the
+          recording stops growing. It is a delivery race, not a
+          readiness one: an extra 10s settle does not fix it, a
+          second injection does.
+          `NativeTuiHarness::send_prompt_until_agent_requests` now
+          re-injects on a bounded schedule, gated on the proxy
+          having seen no agent request at all.
+        - codex: the old reason (exits 1 after "could not create
+          PATH aliases") was also a harness defect, and the warning
+          was unrelated noise — codex emits it on every platform
+          when `CODEX_HOME` sits under the temp dir, and proceeds.
+          The real exit-1 was a malformed `config.toml` the harness
+          wrote: a Windows project path interpolated into a TOML
+          *basic* string makes `C:\Users\…` contain the invalid
+          escape `\U…`. `codex_trust_config_contents` now serializes
+          the key through `toml` and resolves the path with
+          `dunce::canonicalize`. Codex now starts, submits and
+          reaches the proxy — and hits a genuinely codex-side
+          blocker, so its gate REMAINS with that new reason: codex's
+          own composer drops the em dash from the injected prompt,
+          so the proxy's hard `userInputs[].input` match never
+          fires. Transit is exonerated: the identical prompt reaches
+          gemini and qwen byte-exact over the same path.
+        - grok: still gated, unchanged (composer corruption above).
+        The auto-answer siblings are deliberately left without a
+        gate and do run.
       - `e2e_native_tui_question_real_agent_mock_llm_only` (not
-        gated) — real codex exits 1 under `ah agent record` on
-        Windows, so the recorder's session socket is never
-        connectable. The test's PRE-EXISTING soft-skip already
-        records this as a tracked skip; it reproduces in isolation,
-        so it is a genuine blocker rather than host contention.
+        gated) — its recorded blocker was the codex exit-1 above,
+        which the malformed-`config.toml` fix removes.
       - `e2e_native_tui_question_real_agent_{gemini,qwen}`,
         `e2e_native_tui_consent_real_agent_{copilot,cursor}`, and
         `e2e_native_tui_amp_approval_real_agent` (not gated) —
@@ -2758,10 +2784,11 @@ on a clean checkout, with the strict anti-pattern rules below.
         blocker), so removing the PTY gate did not turn any of them
         red.
 
-      The `sh -c` PATHEXT limitation in `ah agent record` is the
-      single highest-value follow-up: fixing it (resolving the agent
-      to a real executable path instead of relying on `sh` name
-      lookup) would unblock the gemini/qwen legs directly.
+      The `sh -c` PATHEXT limitation in `ah agent record` WAS the
+      single highest-value follow-up, and it has since been fixed in
+      `b182490e7`: resolving the agent to a real executable path
+      instead of relying on `sh` name lookup unblocked the
+      gemini/qwen legs directly.
 
 - [x] O5 After M14: re-tick A5/B8/C6/D5/E5/F4/G4/H5/I4/J4/K3 to
       represent the strict gate (full suite passing) and remove

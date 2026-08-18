@@ -891,23 +891,18 @@ fn request_capture_node_connect_shim(agent: AgentSoftware) -> Option<PathBuf> {
     .flatten()
 }
 
+/// Scan `dir` for the `ah-command-trace-shim` cdylib built for THIS platform.
+///
+/// The naming convention is owned by
+/// [`ah_command_trace_proto::shim_artifact`] so that every consumer (this
+/// launcher, `llm-api-proxy`'s own `--shim` fallback resolution, the PTY agent
+/// runner, the ACP client) agrees on what the artifact is called. Notably a
+/// Windows cdylib is `ah_command_trace_shim.dll` — no `lib` prefix, `.dll`
+/// extension — which the previous hand-rolled `libah_command_trace_shim*.{so,
+/// dylib}` test could never match, making the whole native-redirect path fail
+/// closed on Windows even though the shim builds there.
 fn scan_for_command_trace_shim(dir: &std::path::Path) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if name.starts_with("libah_command_trace_shim")
-            && (name.ends_with(".so") || name.ends_with(".dylib"))
-        {
-            return Some(path);
-        }
-    }
-    None
+    ah_command_trace_proto::shim_artifact::find_in_dir(dir)
 }
 
 fn find_native_command_trace_shim_for_proxy(proxy_bin: &str) -> Option<PathBuf> {
@@ -1028,14 +1023,39 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     // child-env templates intercepts and DECRYPTS every
     // `daily-cloudcode-pa.googleapis.com/v1internal:*` exchange the CLI makes.
     //
-    // What is genuinely Unix-only is the NATIVE preload connect shim
-    // (`LD_PRELOAD`/`DYLD_INSERT_LIBRARIES`). That requirement fails closed on its
-    // own a few lines below: `find_native_command_trace_shim_for_proxy` only
-    // matches `libah_command_trace_shim*.{so,dylib}`, so on a host without one the
-    // `?` returns `None` here and the caller degrades to an unwrapped launch
-    // exactly as before. Agents that redirect WITHOUT the native preload (the
-    // Node-connect-shim set, which is also the set AntiGravity belongs to) are the
-    // only ones that newly gain capture on Windows.
+    // The remaining redirect family is the NATIVE shim
+    // (`LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` on Unix). An earlier revision of this
+    // comment claimed that family — and therefore this whole path for
+    // preload-dependent agents — is "genuinely Unix-only". That was WRONG about
+    // the artifact and right only about one layer, so state both precisely:
+    //
+    //   * The shim crate DOES build on Windows: `crates/ah-command-trace-shim`
+    //     is `crate-type = ["cdylib"]` with a real, compiled-in
+    //     `src/platform/windows.rs` (Detours via `stackable-hooks`). The artifact
+    //     is `ah_command_trace_shim.dll`. Discovery used to hard-code
+    //     `libah_command_trace_shim*.{so,dylib}`, which a PE cdylib can never
+    //     match, so `find_native_command_trace_shim_for_proxy` returned `None`
+    //     and this function bailed for reasons that never applied. That naming
+    //     bug is fixed — the predicate now lives in
+    //     `ah_command_trace_proto::shim_artifact` and knows every platform.
+    //   * What is genuinely NOT implemented on Windows yet is the shim's
+    //     `connect()` REDIRECTION: `net_redirect`/`posix` are
+    //     `#[cfg(any(target_os = "macos", target_os = "linux"))]` in
+    //     `crates/ah-command-trace-shim/src/lib.rs`, and
+    //     `platform/windows.rs::initialize_shim` documents the
+    //     `connect_redirect_hooks` branch as an unimplemented TODO. There is also
+    //     no bootstrap injector: `llm-api-proxy`'s `inject_command_trace_shim` is
+    //     a no-op on Windows because Detours injects at CreateProcess time, not
+    //     via an environment variable.
+    //
+    // The consequence is agent-specific, NOT platform-wide, which is why the gate
+    // below stays open for Windows: agents whose OWN transport is redirected by
+    // environment (Claude via `ANTHROPIC_BASE_URL={mitm_url}`, Codex/Grok via
+    // `HTTPS_PROXY` + `OPENAI_BASE_URL`, AntiGravity via `HTTPS_PROXY`) are
+    // captured on Windows without the native connect hook ever firing. Agents that
+    // depend on the connect hook alone (e.g. Goose) get the wrapper but no
+    // redirection until the Windows connect backend lands; that is a missing shim
+    // feature to implement, not a reason to refuse the wrapper for everyone.
     if !(cfg!(target_os = "macos") || cfg!(target_os = "linux") || cfg!(target_os = "windows")) {
         return None;
     }
@@ -1858,6 +1878,99 @@ mod tests {
             .to_string()
     }
 
+    /// Plant a synthetic `llm-api-proxy` install tree containing the host
+    /// platform's real shim artifact name, returning `(tempdir, proxy_bin,
+    /// shim_path)`. The shim file name comes from the SHARED naming rule, so this
+    /// fixture is automatically correct on Linux (`libah_command_trace_shim.so`),
+    /// macOS (`.dylib`) and Windows (`ah_command_trace_shim.dll`).
+    fn plant_proxy_tree_with_shim() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin_dir = dir.path().join("bin");
+        let deps_dir = bin_dir.join("deps");
+        std::fs::create_dir_all(&deps_dir).expect("create deps dir");
+
+        let proxy_bin = bin_dir.join(if cfg!(windows) {
+            "llm-api-proxy.exe"
+        } else {
+            "llm-api-proxy"
+        });
+        std::fs::write(&proxy_bin, b"#!/bin/sh\n").expect("write fake proxy binary");
+
+        let shim_path = deps_dir.join(ah_command_trace_proto::shim_artifact::canonical_file_name());
+        std::fs::write(&shim_path, b"\x7fELF-or-MZ").expect("write fake shim artifact");
+
+        // A decoy that shares the stem: the SBI-M1 static-injection shim lands in
+        // the very same directory and must never be selected in its place.
+        let decoy = if cfg!(windows) {
+            "ah_command_trace_shim_static.dll"
+        } else if cfg!(target_os = "macos") {
+            "libah_command_trace_shim_static.dylib"
+        } else {
+            "libah_command_trace_shim_static.so"
+        };
+        std::fs::write(deps_dir.join(decoy), b"decoy").expect("write decoy artifact");
+
+        (dir, proxy_bin, shim_path)
+    }
+
+    /// Regression: native shim discovery must resolve the artifact Cargo actually
+    /// produces on THIS platform. Before the shared naming rule landed, the scan
+    /// hard-coded `libah_command_trace_shim*.{so,dylib}`, so on Windows — where a
+    /// cdylib is `ah_command_trace_shim.dll`, with no `lib` prefix — it returned
+    /// `None` and every preload-family agent silently lost transparent capture.
+    #[test]
+    #[serial_test::serial(env)]
+    fn native_shim_discovery_resolves_the_host_platform_artifact() {
+        let _shim_env = EnvGuard::unset("AH_CMDTRACE_SHIM_PATH");
+        let _shim_env_alt = EnvGuard::unset("AH_COMMAND_TRACE_SHIM");
+        let (_dir, proxy_bin, shim_path) = plant_proxy_tree_with_shim();
+
+        let found = find_native_command_trace_shim_for_proxy(&proxy_bin.to_string_lossy())
+            .expect("native command-trace shim must be discoverable next to the proxy");
+
+        assert_eq!(
+            found, shim_path,
+            "discovery must select the ah-command-trace-shim cdylib, not a stem-sharing neighbour"
+        );
+    }
+
+    /// The discovery fix is only useful if it reaches the launcher: assert the
+    /// Claude wrapper resolves `--shim` by SCANNING (no `AH_CMDTRACE_SHIM_PATH`
+    /// override), which is the path a real `ah claude` run takes.
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_discovers_native_shim_without_env_override() {
+        let (_dir, proxy_bin, shim_path) = plant_proxy_tree_with_shim();
+        let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &proxy_bin.to_string_lossy());
+        let _shim_env = EnvGuard::unset("AH_CMDTRACE_SHIM_PATH");
+        let _shim_env_alt = EnvGuard::unset("AH_COMMAND_TRACE_SHIM");
+        let _route = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTE");
+        let _routes = EnvGuard::set(
+            "AH_REQUEST_CAPTURE_ROUTES",
+            "api.anthropic.com=https://api.anthropic.com",
+        );
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+
+        let (_program, args, _socket) = wrap_command_with_transparent_request_capture(
+            AgentSoftware::Claude,
+            "claude".to_string(),
+            vec!["--print".to_string(), "say hi".to_string()],
+            "session",
+            None,
+        )
+        .expect(
+            "transparent capture must engage once the native shim is discoverable on this platform",
+        );
+
+        assert!(
+            args.windows(2)
+                .any(|pair| { pair[0] == "--shim" && pair[1] == shim_path.to_string_lossy() }),
+            "wrapper must pass the discovered shim path: {args:?}"
+        );
+    }
+
     #[test]
     fn no_record_command_with_ah_bin_drops_original_argv0() {
         let log = write_test_log(
@@ -2451,11 +2564,8 @@ mod tests {
         );
     }
 
-    // Transparent request capture wraps agents with the raw-TLS MITM proxy,
-    // which serves its notification channel over a Unix-domain socket; the
-    // wrapper is therefore only configured on Unix (see
-    // `wrap_command_with_transparent_request_capture`).
-    #[cfg(unix)]
+    // Runs on every supported host: the transparent-capture wrapper is configured
+    // on macOS, Linux AND Windows, and this asserts the wrapper ARGV shape.
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_uses_recorder_notification_socket() {
@@ -2494,7 +2604,6 @@ mod tests {
     // (`--agent`/`--agent-version`/`--request-log`) so the real path feeds the
     // consolidated `requests.jsonl` sink `capture-agent-request-fixtures from-log`
     // consumes — closing the deferred TODO from the MITM-tee change.
-    #[cfg(unix)]
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_threads_request_recorder_tee_flags() {
@@ -2543,7 +2652,6 @@ mod tests {
 
     // Without a resolvable version the tee still activates (agent + sink), the
     // version is simply omitted rather than stamped empty.
-    #[cfg(unix)]
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_omits_agent_version_when_unknown() {
@@ -2578,7 +2686,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_keeps_codex_websockets_interceptable() {
@@ -2642,7 +2749,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_allows_codex_test_api_key_override() {
@@ -2682,11 +2788,10 @@ mod tests {
         }
     }
 
-    // Unix-only: the transparent-capture wrapper is only configured on Unix.
     // When secret-shielding is active (`AH_SECRET_SHIELD_MODE != off`) the
     // launcher threads the shielding flags into the proxy's `raw-tls-mitm-launch`
-    // args, so the M1 request transform + M2 response rehydration go live.
-    #[cfg(unix)]
+    // args, so the M1 request transform + M2 response rehydration go live. Runs on
+    // every supported host — the wrapper is configured on Windows too.
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_threads_secret_shielding_flags() {
@@ -2839,9 +2944,10 @@ mod tests {
         assert_eq!(recording_notification_socket("session"), socket);
     }
 
-    // Unix-only: transparent request capture wraps agents with the raw-TLS
-    // MITM proxy, whose notification channel is a Unix-domain socket.
-    #[cfg(unix)]
+    // Runs on every supported host: transparent request capture is configured on
+    // macOS, Linux AND Windows, and this asserts the wrapper ARGV shape, which is
+    // platform-independent. (The `--notification-socket` value is just a path
+    // here; whether that channel is a Unix-domain socket is the proxy's concern.)
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_uses_short_default_notification_socket() {
@@ -2890,9 +2996,10 @@ mod tests {
         );
     }
 
-    // Unix-only: transparent request capture wraps agents with the raw-TLS
-    // MITM proxy, whose notification channel is a Unix-domain socket.
-    #[cfg(unix)]
+    // Runs on every supported host: transparent request capture is configured on
+    // macOS, Linux AND Windows, and this asserts the wrapper ARGV shape, which is
+    // platform-independent. (The `--notification-socket` value is just a path
+    // here; whether that channel is a Unix-domain socket is the proxy's concern.)
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_uses_agent_specific_ca_injection() {
@@ -2923,9 +3030,10 @@ mod tests {
         assert!(!args.iter().any(|arg| arg == "--inject-codex-ca"));
     }
 
-    // Unix-only: transparent request capture wraps agents with the raw-TLS
-    // MITM proxy, whose notification channel is a Unix-domain socket.
-    #[cfg(unix)]
+    // Runs on every supported host: transparent request capture is configured on
+    // macOS, Linux AND Windows, and this asserts the wrapper ARGV shape, which is
+    // platform-independent. (The `--notification-socket` value is just a path
+    // here; whether that channel is a Unix-domain socket is the proxy's concern.)
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_uses_node_connect_shim_for_node_agents() {
@@ -2967,7 +3075,6 @@ mod tests {
         assert!(!args.iter().any(|arg| arg == "--shim"));
     }
 
-    #[cfg(unix)]
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_applies_cursor_transport_to_acp_nested_agent() {
@@ -3011,10 +3118,12 @@ mod tests {
         );
     }
 
-    // Unix-only: Grok Build is a Rust/native binary. Its transparent capture
-    // path must use native connect redirection plus SSL_CERT_FILE/CURL_CA_BUNDLE
-    // injection, not the Node connect shim or NODE_EXTRA_CA_CERTS policy.
-    #[cfg(unix)]
+    // Grok Build is a Rust/native binary. Its transparent capture path must use
+    // native connect redirection plus SSL_CERT_FILE/CURL_CA_BUNDLE injection, not
+    // the Node connect shim or NODE_EXTRA_CA_CERTS policy. Runs on every supported
+    // host now that shim discovery is platform-aware; note that on Windows grok is
+    // still redirected by the `HTTPS_PROXY` child env asserted here, because the
+    // shim has no Windows `connect()` backend yet.
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_uses_grok_native_redirect_and_curl_ca() {
@@ -3152,13 +3261,19 @@ mod tests {
         }
     }
 
-    // Claude is redirected with the NATIVE preload connect shim
-    // (`LD_PRELOAD`/`DYLD_INSERT_LIBRARIES`). That redirect family is only wired
-    // on macOS/Linux — the launcher's shim discovery deliberately matches just
-    // `libah_command_trace_shim*.{so,dylib}` — so this wrapper-shape assertion
-    // stays scoped to those platforms, like the rest of the preload-family
-    // assertions in this module.
-    #[cfg(unix)]
+    // Claude selects the NATIVE shim redirector (not the Node connect shim). This
+    // assertion used to be `#[cfg(unix)]` because shim discovery hard-coded
+    // `libah_command_trace_shim*.{so,dylib}` and could never resolve on Windows,
+    // so the whole wrapper returned `None` there. Discovery is now platform-aware
+    // (`ah_command_trace_proto::shim_artifact`), so the wrapper SHAPE is identical
+    // on every supported host and the test runs everywhere.
+    //
+    // Note what this does and does not prove on Windows: Claude's traffic reaches
+    // the MITM via the `ANTHROPIC_BASE_URL={mitm_url}` child-env template asserted
+    // below, which is a plain environment variable. The `--shim` argument is
+    // passed, but the proxy cannot yet LOAD that DLL into the child on Windows
+    // (`inject_command_trace_shim` has no Detours spawn) and the shim has no
+    // Windows `connect()` backend, so the native hook contributes nothing there.
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_keeps_native_redirect_for_claude_wrapper_chain() {
@@ -3199,9 +3314,10 @@ mod tests {
         );
     }
 
-    // Unix-only: transparent request capture wraps agents with the raw-TLS
-    // MITM proxy, whose notification channel is a Unix-domain socket.
-    #[cfg(unix)]
+    // Runs on every supported host: transparent request capture is configured on
+    // macOS, Linux AND Windows, and this asserts the wrapper ARGV shape, which is
+    // platform-independent. (The `--notification-socket` value is just a path
+    // here; whether that channel is a Unix-domain socket is the proxy's concern.)
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_injects_codex_specific_ca_env() {
@@ -3232,9 +3348,10 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "--inject-codex-ca"));
     }
 
-    // Unix-only: transparent request capture wraps agents with the raw-TLS
-    // MITM proxy, whose notification channel is a Unix-domain socket.
-    #[cfg(unix)]
+    // Runs on every supported host: transparent request capture is configured on
+    // macOS, Linux AND Windows, and this asserts the wrapper ARGV shape, which is
+    // platform-independent. (The `--notification-socket` value is just a path
+    // here; whether that channel is a Unix-domain socket is the proxy's concern.)
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_passes_custom_upstream_ca_when_configured() {

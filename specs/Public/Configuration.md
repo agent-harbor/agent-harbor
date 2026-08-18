@@ -1257,7 +1257,7 @@ one account system-wide and an individual workspace narrows it.
 **Security-critical.** `agent-session-user` selects the identity an agent runs
 as, so `ah config --explain-security` lists it and reports a repo/repo-user
 winner as coming from an untrusted scope. A repository that ships an
-`.agents/config.toml` naming a *more* privileged account is a privilege-
+`.agents/config.toml` naming a _more_ privileged account is a privilege-
 escalation attempt; treat a repo-scoped value as a request, and pin the key with
 `enforced = ["agent-session-user"]` at the system or user scope on any host where
 untrusted repositories are cloned. See
@@ -1266,7 +1266,7 @@ untrusted repositories are cloned. See
 **Platform behaviour**:
 
 - **Windows** — the resolved identity is applied by `ah server run-as-user`,
-  which obtains a *primary* token for the account, calls `LoadUserProfileW` (so
+  which obtains a _primary_ token for the account, calls `LoadUserProfileW` (so
   `%USERPROFILE%` / `%APPDATA%` resolve to the user's home rather than
   `C:\Windows\System32\config\systemprofile`), and creates the agent with
   `CreateProcessAsUserW`.

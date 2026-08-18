@@ -83,12 +83,18 @@ impl SubSessionAgent {
     /// agent — which is a request error rather than a silent fallback to the
     /// default, since a caller that asked for `codex` and got Claude has been
     /// answered by something it did not ask for.
-    fn resolve(&self) -> Option<AgentChoice> {
+    ///
+    /// `base` supplies everything a bare NAME cannot: the version, the model
+    /// and the settings map. It is the deployment's own default rather than a
+    /// constant, because a name-only sub-session that inherited a hardcoded
+    /// `sonnet` would launch `gemini --model sonnet` — an agent the operator
+    /// asked for, running a model from a different vendor.
+    fn resolve(&self, base: &AgentChoice) -> Option<AgentChoice> {
         match self {
             Self::Choice(choice) => Some((**choice).clone()),
             Self::Name(name) => {
                 let software = AgentSoftware::from_str_flexible(name)?;
-                let mut choice = default_agent();
+                let mut choice = base.clone();
                 choice.agent.software = software;
                 choice.display_name = Some(name.clone());
                 Some(choice)
@@ -341,8 +347,9 @@ pub async fn spawn_sub_session(
         .as_ref()
         .map(|compaction| format!("{compaction}\n\n{}", request.prompt))
         .unwrap_or_else(|| request.prompt.clone());
+    let fallback_agent = configured_default_agent(&state.config.execution);
     let agent = match request.agent.as_ref() {
-        Some(named) => named.resolve().ok_or_else(|| {
+        Some(named) => named.resolve(&fallback_agent).ok_or_else(|| {
             ServerError::BadRequest(format!(
                 "sub-session names an unknown agent: {}",
                 match named {
@@ -351,7 +358,22 @@ pub async fn spawn_sub_session(
                 }
             ))
         })?,
-        None => template.map(|session| session.agent.clone()).unwrap_or_else(default_agent),
+        None => match template {
+            Some(session) => session.agent.clone(),
+            // Nothing named an agent — not the loop, not the task. This is the
+            // silent substitution `assert_only_the_named_agent_spoke` exists to
+            // catch, so it is at least recorded where an operator can find it.
+            None => {
+                tracing::warn!(
+                    task_id = %task_id,
+                    role = %request.role,
+                    agent = %fallback_agent.agent.software,
+                    "sub-session names no agent and its task has no session to \
+                     inherit one from; running the deployment default"
+                );
+                fallback_agent.clone()
+            }
+        },
     };
 
     let session = Session {
@@ -977,7 +999,9 @@ async fn record_ask_session(
     // is not an `AgentSoftware`, so those keep the template's agent and are
     // identified by the `ask.provider` label instead — the label is the
     // authority, the agent field only a convenience for existing session views.
-    let mut agent = template.map(|session| session.agent.clone()).unwrap_or_else(default_agent);
+    let mut agent = template
+        .map(|session| session.agent.clone())
+        .unwrap_or_else(|| configured_default_agent(&state.config.execution));
     if let Some(first) = results.first() {
         if let Ok(software) = first.provider.parse::<AgentSoftware>() {
             agent.agent = AgentSoftwareBuild {
@@ -1212,6 +1236,11 @@ async fn task_sessions(
         .map_err(|err| ServerError::Internal(format!("failed to list task sessions: {err}")))
 }
 
+/// The LAST-RESORT agent: what a session runs when neither the request, nor
+/// the task, nor the deployment's configuration names one.
+///
+/// Prefer [`configured_default_agent`] at every call site that has an
+/// [`AppState`] — this is the floor beneath it, not the default itself.
 fn default_agent() -> AgentChoice {
     AgentChoice {
         agent: AgentSoftwareBuild {
@@ -1224,6 +1253,47 @@ fn default_agent() -> AgentChoice {
         display_name: Some("Claude Sonnet".to_string()),
         acp_stdio_launch_command: None,
     }
+}
+
+/// The agent a session falls back to, as the DEPLOYMENT configured it.
+///
+/// `execution.default-agent` / `execution.default-model` are documented in
+/// `specs/Public/Configuration.md` as "the default agent to use when not
+/// specified in [the] task creation request", and a sub-session is exactly
+/// that case: `specs/Public/Task-Orchestration-SDK.md` §`spawnSession` says
+/// the server fills the rest of the request in "from the parent task's
+/// `agents`" — and an `ah exec` workflow task deliberately carries NONE
+/// (`ah-cli/src/exec_cmd.rs`: a workflow run must not launch an agent
+/// session), so that merge has nothing to contribute and this is what
+/// answers instead. Reading a hardcoded Claude there meant an operator who
+/// configured `default-agent` still got Claude and nothing said so.
+///
+/// A configured name that is not a supported agent is reported and ignored
+/// rather than failing the request: refusing to spawn is a worse answer than
+/// spawning the documented fallback, and the warning names the typo.
+fn configured_default_agent(execution: &crate::config::ExecutionConfig) -> AgentChoice {
+    let mut choice = default_agent();
+    if let Some(name) =
+        execution.default_agent.as_deref().map(str::trim).filter(|name| !name.is_empty())
+    {
+        match AgentSoftware::from_str_flexible(name) {
+            Some(software) => {
+                choice.agent.software = software;
+                choice.display_name = Some(name.to_string());
+            }
+            None => tracing::warn!(
+                configured = %name,
+                "execution.default-agent names an agent this build does not know; \
+                 falling back to the built-in default"
+            ),
+        }
+    }
+    if let Some(model) =
+        execution.default_model.as_deref().map(str::trim).filter(|model| !model.is_empty())
+    {
+        choice.model = model.to_string();
+    }
+    choice
 }
 
 fn default_runtime() -> RuntimeConfig {
@@ -1559,7 +1629,8 @@ mod tests {
     fn a_sub_session_may_name_its_agent_by_name_or_by_full_choice() {
         let by_name: SubSessionAgent =
             serde_json::from_value(serde_json::json!("codex")).expect("a bare name deserializes");
-        let resolved = by_name.resolve().expect("`codex` is a supported agent");
+        let resolved =
+            by_name.resolve(&default_agent()).expect("`codex` is a supported agent");
         assert_eq!(resolved.agent.software, AgentSoftware::Codex);
         assert_eq!(resolved.display_name.as_deref(), Some("codex"));
 
@@ -1569,7 +1640,53 @@ mod tests {
         let by_choice: SubSessionAgent =
             serde_json::from_value(full).expect("a full choice deserializes");
         assert_eq!(
-            by_choice.resolve().expect("a full choice always resolves").agent.software,
+            by_choice
+                .resolve(&default_agent())
+                .expect("a full choice always resolves")
+                .agent
+                .software,
+            default_agent().agent.software
+        );
+    }
+
+    /// The deployment's configured default is the fallback, not a constant.
+    ///
+    /// `execution.default-agent` / `default-model` were read for task creation
+    /// and ignored here, so a sub-session that named no agent ran Claude on an
+    /// installation whose whole point was that it does not. The same values
+    /// also complete a NAME-only choice, because otherwise
+    /// `{"agent": "gemini"}` inherited Claude's `sonnet` and launched Gemini
+    /// against a model no Gemini deployment serves.
+    #[test]
+    fn the_deployment_default_agent_is_what_an_unnamed_sub_session_falls_back_to() {
+        let execution = crate::config::ExecutionConfig {
+            default_agent: Some("codex".to_string()),
+            default_model: Some("gpt-5".to_string()),
+            ..Default::default()
+        };
+
+        let fallback = configured_default_agent(&execution);
+        assert_eq!(fallback.agent.software, AgentSoftware::Codex);
+        assert_eq!(fallback.model, "gpt-5");
+
+        // …and a name-only request keeps the configured model rather than the
+        // built-in one.
+        let by_name = SubSessionAgent::Name("gemini".to_string());
+        let resolved = by_name.resolve(&fallback).expect("`gemini` is a supported agent");
+        assert_eq!(resolved.agent.software, AgentSoftware::Gemini);
+        assert_eq!(resolved.model, "gpt-5");
+    }
+
+    /// A configured name this build does not know does not take the server
+    /// down with it: the documented fallback still answers.
+    #[test]
+    fn an_unknown_configured_default_agent_falls_back_rather_than_failing() {
+        let execution = crate::config::ExecutionConfig {
+            default_agent: Some("not-an-agent".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            configured_default_agent(&execution).agent.software,
             default_agent().agent.software
         );
     }
@@ -1583,7 +1700,7 @@ mod tests {
     fn a_sub_session_naming_an_unknown_agent_does_not_fall_back_to_the_default() {
         let unknown = SubSessionAgent::Name("not-an-agent".to_string());
         assert!(
-            unknown.resolve().is_none(),
+            unknown.resolve(&default_agent()).is_none(),
             "an unknown agent name must be a request error, not the default agent"
         );
     }

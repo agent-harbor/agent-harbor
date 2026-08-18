@@ -1,4 +1,4 @@
-2901
+2911
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -245,6 +245,7 @@ Georgi
 Getattr
 Ghostty
 Gitea
+Glassmorphism
 Groq
 Gstatus
 HKCU
@@ -279,6 +280,7 @@ IPSW
 Ilib
 Imagen
 Implementability
+Inkscape
 Inspircd
 Interruptibility
 Ioctls
@@ -410,6 +412,7 @@ Optimisation
 Orbstack
 Organisation
 PASSCRED
+PATHEXT
 PAYG
 PAYGO
 PEERCRED
@@ -1118,6 +1121,7 @@ devstack
 dhall
 diagnosability
 didchange
+diegetic
 diffable
 diffthis
 dired
@@ -1311,6 +1315,7 @@ foodev
 footgun
 fopen
 forkpty
+formedness
 fpath
 fprintf
 framelog
@@ -1733,6 +1738,7 @@ millicores
 minibuffer
 minisign
 mintty
+misattributed
 misconfig
 misframing
 misroute
@@ -2106,6 +2112,7 @@ proxytunnel
 pseudoterminal
 pslurp
 psql
+psuedocon
 psutil
 psycopg
 pthread
@@ -2529,6 +2536,7 @@ systemextension
 systemextensions
 systemextensionsctl
 systempreferences
+systemprofile
 tablename
 tabnew
 tagid
@@ -2650,6 +2658,7 @@ unattend
 unbuilt
 uncollectible
 unconfigured
+unconverged
 unddownloaded
 underspecified
 undock
@@ -2683,6 +2692,7 @@ unsets
 unshares
 unshelve
 unsynchronized
+unticked
 untrusted
 unvalidated
 unwired

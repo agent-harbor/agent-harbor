@@ -405,9 +405,44 @@ pub fn hermetic_agent_env(
     // so a daemon is required — and it must be THIS test's, because it
     // carries this test's provider pinning. Sharing the host daemon would
     // answer every test from whatever the developer's daemon is configured
-    // with, real credentials included. `AH_HOME` moves the PID file, the
-    // control socket and the rest of the daemon's state together.
+    // with, real credentials included.
     env.insert("AH_HOME".to_string(), ah_home.display().to_string());
+
+    // …and the three daemon paths `AH_HOME` alone does NOT settle, because an
+    // explicit override beats it.
+    //
+    // `ah_daemon::paths` resolves each of the pid file, the control socket and
+    // the database as "explicit flag > `AH_DAEMON_*` env > platform default
+    // (which itself honors `AH_HOME`)" — and `scripts/run-test-suite.sh`
+    // EXPORTS all three for the whole suite, to keep stray daemons out of the
+    // developer's real state. Inherited, they outrank this test's `AH_HOME`,
+    // so every case discovered the same pid file and control socket and the
+    // second case simply REUSED the first case's daemon.
+    //
+    // That is not a slow-test problem, it is a correctness one, and it is
+    // exactly what `assert_only_the_named_agent_spoke` catches. The daemon
+    // reads `AH_DEFAULT_LLM_PROVIDER_URL` once, at start-up, to wire the ask
+    // fan-out — so a shared daemon dispatches EVERY case's asks at the proxy
+    // of whichever case happened to start it. Cases running beside that one
+    // then find their own agent's traffic in ITS request log, which reads as
+    // "case `x` also sent traffic as [the other four agents]", while their own
+    // log stays empty. `Drop` could not clean up either: it reads the pid back
+    // from `<ah_home>/server.pid`, which the daemon never wrote.
+    //
+    // Set to the values `AH_HOME` would have produced, so the daemon keeps
+    // living exactly where the rest of this test's state does.
+    env.insert(
+        "AH_DAEMON_PID_FILE".to_string(),
+        ah_home.join("server.pid").display().to_string(),
+    );
+    env.insert(
+        "AH_DAEMON_CONTROL_SOCK".to_string(),
+        ah_home.join("daemon.sock").display().to_string(),
+    );
+    env.insert(
+        "AH_DAEMON_DB_PATH".to_string(),
+        ah_home.join("daemon.sqlite").display().to_string(),
+    );
 
     // …and this test's own IPC endpoints, which `AH_HOME` does NOT cover.
     //
