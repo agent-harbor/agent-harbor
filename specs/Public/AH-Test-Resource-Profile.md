@@ -608,6 +608,84 @@ and platform JUnit
 **Status:** independently verified; the production WebUI scheduler fix is
 correct, and no production WebUI regression or nextest timeout remains.
 
+### 2026-08-18 signed-context authority independent verification
+
+Independent verification used the installed cargo-nextest 0.9.143 and an exact
+checkout of its `60fa45f638ffc3f35e74afa65737f45fcd32db2a` source. The local
+override documentation, `nextest-runner/src/config/overrides/imp.rs`, and its
+`first_override_wins` test agree: settings are resolved independently, and
+`test-group` comes from the first matching override that configures that
+setting. An earlier matching override without `test-group` is irrelevant.
+
+The production WebUI override remains index zero and configures only its
+all-worker reservation and 60-second budget. Loop-modes remains the sole
+preceding `test-group` override at index one, with the exact
+`package(loop-modes-e2e)` selector, six workers, and its 300-second budget. That
+package is disjoint from all signed-context targets. The shared singleton
+authority remains at default index two, single index zero, and index zero in
+both production platform profiles. No semantic `.config/nextest.toml` change is
+part of this repair.
+
+The verifier rejected the implementation's manual selector model because it
+restated the reviewed constants rather than exercising cargo-nextest. The
+regression now runs `cargo nextest show-config test-groups` for every one of the
+five root targets under both root profiles and verifies the resolved singleton
+group. Independent platform `show-config` runs enumerate all twenty platform
+API targets under both platform profiles. The source audit scans all root Rust
+targets and every platform API integration target, treats generic migration
+entry points as PostgreSQL unless the target proves it is SQLite-only, and
+fails closed if either the exact five-target root catalog or exact twenty-target
+platform catalog changes. Any new preceding override that configures
+`test-group` also fails closed unless it is the reviewed exact, package-disjoint
+loop-modes override.
+
+Final-source focused verification passed 1/1 in 120.150 seconds. The full
+resource-config target passed 56/56 in 172.952 seconds, and the full
+`cargo-test-catalog` package passed 814/814 in 255.023 seconds. Each had one slow
+authority test, zero failures, and zero nextest timeouts. The two unfiltered
+targets had zero skips; the focused command reported 22,071 unselected
+workspace tests while its selected JUnit suite had zero skips.
+
+The mandatory unqualified `just test-rust` main leg ran 21,979 tests in
+4,828.994 seconds: 21,975 passed, four failed, 93 were skipped, and 17 passing
+tests were slow. All three setup scripts passed. The exact failures were
+`e2e_native_tui_question_human_path_codex`,
+`matrix_native_tui_simple_text`, `test_native_tui_multi_agent`, and
+`snapshot_indicator_qwen_tui`. They are a subset of the eight-failure parent
+baseline; there was no new failure, the signed-context regression passed, and
+no test was terminated by nextest. The failed multi-agent test also crossed a
+slow-reporting threshold but is not included in nextest's 17-slow summary. The
+platform leg passed 505/505 in 95.421 seconds with zero failures, skips, slow
+tests, or timeouts.
+
+Rustfmt, final main/platform Clippy, test-enabled scoped Clippy, Taplo parse and
+format checks, Markdown lint, scoped pre-commit hooks, and `git diff --check`
+passed. Retained verifier evidence is under
+`target/verification/signed-context-authority-verifier-20260818/`. Key SHA-256
+values are: nextest source review
+`5d93114add3a75a0664cf6d5a3dc33a03afa24e3f941ec0967a192d43c00feae`;
+focused JUnit `84cc2903051b17360423747a5ba198565ffdf6c2c9bbc132b2621af5aaf697ad`;
+authority catalog `c2bc6708e3ac68c9f86719839188bf3ed62f54e344d0ede141bf30b6287cb2e3`;
+resource JUnit `4c18188f1752a1092ed68a18397be2cfc8c16e9334f22a2d1a1fcb37ed03f768`;
+package JUnit `7cb2eeeee21b5fc051791c53116d0681b525056e99cf41b104ea7803529d6113`;
+root-resolution hash manifest
+`ac644db76fe1e5d6ba9e04e4c65abecc37be670c18025a2f60a4c05a65da47de`;
+platform/default and platform/single resolution logs
+`2c36d000cfdfda60bd8b7847e89b8ab5fde273e00358f3f761873df3a6e3f08d`
+and `738a204124c5e23761b51a96ce0fb1d94c003ddfa70f0614770a208a797a7bce`;
+full transcript `e6a8a0ed0eba73e1df516042cad66cce8a8b15ea09e63537c2ef501b4457a2e4`;
+main and platform JUnit
+`c702879b2190a28e46a5f9675c363aeff9511d7f717aece2c243f489f31e1040`
+and `c21ba113fdc3bd74fd494bc2af34ba17a2bfeed4f339ecd7ad473b8f3d7578b7`;
+main failure output
+`f4b3d1df74551032207f88926b0a321b9aefbb65992d53018868d8809c45dcfe`;
+slow-event list `d4a0f5ed584000b03b0c69deaac888aea122aa38b240e5a488dbe4739643d19d`;
+and skip list `75db3f91e3ef810c713200ca29128b6ddb02862cf09fdce84b3f024a55e5d0eb`.
+The implementation pre-fix failure remains retained at SHA-256
+`11c3b22858fa955aa6706a67bfbf9c5d7d90014f45084f18288d73805ee6fb6c`.
+**Status:** independently verified; the signed-context authority repair is
+correct, and no authority overlap or nextest timeout remains.
+
 ### What was measured on 2026-06-01
 
 The Tart Ubuntu 24.04 ARM guest (M34 fallback per the doc's

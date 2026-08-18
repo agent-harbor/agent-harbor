@@ -40,6 +40,7 @@ const VM_STARTING_POINT_GROUP: &str = "vm-starting-point-contract";
 const DEVCONTAINER_IMAGE_LAUNCH_LIVE_GROUP: &str = "devcontainer-image-launch-live";
 const DEVCONTAINER_IMAGE_LAUNCH_LIVE_SELECTOR: &str = "package(ah-rest-server) & binary(devcontainer_image_task_launch_live)\n| package(ah-cli) & test(vm::recipe::tests::e2e_image_backed_starting_points_devcontainer)\n";
 const PRODUCTION_WEBUI_CSR_BUILD_SELECTOR: &str = "package(ah-vm-recipe) & binary(agent_harbor_recipe) & test(production_webui_csr_builds_offline_with_complete_yarn_cache)";
+const LOOP_MODES_SELECTOR: &str = "package(loop-modes-e2e)";
 const SHARED_PGCRYPTO_AUTHORITY_GROUP: &str = "shared-pgcrypto-authority";
 const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
     "package(ah-admin-api) & test(registered_admin_tables_use_signed_request_role_transactions)",
@@ -72,6 +73,59 @@ const SHARED_PGCRYPTO_AUTHORITY_PLATFORM_BINARIES: &[&str] = &[
     "team_integration",
     "ws15_share_backends_pg",
 ];
+const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
+    PgcryptoMutationTarget {
+        source: "crates/ah-admin-api/src/request_role_pg_tests.rs",
+        package: "ah-admin-api",
+        cargo_target_args: &["--lib"],
+        nextest_target: "ah-admin-api",
+    },
+    PgcryptoMutationTarget {
+        source: "crates/ah-m16-redteam-check/tests/m16_redteam.rs",
+        package: "ah-m16-redteam-check",
+        cargo_target_args: &["--test", "m16_redteam"],
+        nextest_target: "ah-m16-redteam-check::m16_redteam",
+    },
+    PgcryptoMutationTarget {
+        source: "crates/ah-migrate/tests/migration_pg.rs",
+        package: "ah-migrate",
+        cargo_target_args: &["--test", "migration_pg"],
+        nextest_target: "ah-migrate::migration_pg",
+    },
+    PgcryptoMutationTarget {
+        source: "crates/ah-rest-server/tests/hosted_boot_pg.rs",
+        package: "ah-rest-server",
+        cargo_target_args: &["--test", "hosted_boot_pg"],
+        nextest_target: "ah-rest-server::hosted_boot_pg",
+    },
+    PgcryptoMutationTarget {
+        source: "crates/ah-rest-server/tests/hosted_rls_boot.rs",
+        package: "ah-rest-server",
+        cargo_target_args: &["--test", "hosted_rls_boot"],
+        nextest_target: "ah-rest-server::hosted_rls_boot",
+    },
+];
+const REVIEWED_PRECEDING_PGCRYPTO_TEST_GROUP_OVERRIDES: &[ReviewedPrecedingGroupOverride] =
+    &[ReviewedPrecedingGroupOverride {
+        filter: LOOP_MODES_SELECTOR,
+        test_group: "loop-modes-e2e",
+        required_package: "loop-modes-e2e",
+    }];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PgcryptoMutationTarget {
+    source: &'static str,
+    package: &'static str,
+    cargo_target_args: &'static [&'static str],
+    nextest_target: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ReviewedPrecedingGroupOverride {
+    filter: &'static str,
+    test_group: &'static str,
+    required_package: &'static str,
+}
 const VM_STARTING_POINT_SELECTOR: &str = "package(ah-cli) & test(/^vm::recipe::tests::(e2e_dirty_starting_point_reuses_only_identical_materialization|e2e_image_backed_starting_points_qemu)$/)";
 const COMMAND_TRACE_PASSTHROUGH_SELECTOR: &str =
     "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)";
@@ -1015,8 +1069,7 @@ fn production_webui_csr_build_is_exclusive_without_weakening_timeout() {
         .iter()
         .enumerate()
         .filter(|(_, override_table)| {
-            override_table.get("filter").and_then(toml::Value::as_str)
-                == Some("package(loop-modes-e2e)")
+            override_table.get("filter").and_then(toml::Value::as_str) == Some(LOOP_MODES_SELECTOR)
         })
         .collect::<Vec<_>>();
     let default_timeout = config
@@ -1179,9 +1232,22 @@ fn production_webui_csr_build_is_exclusive_without_weakening_timeout() {
 }
 
 #[test]
-fn signed_context_postgres_fixtures_share_one_exact_cluster_authority_group() {
+fn e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group() {
     let root = workspace_root();
     let config = read_nextest_config(&root);
+    let platform_config = read_toml_config(&root.join(".config/nextest-platform.toml"));
+    let expected_root_sources = ROOT_PGCRYPTO_MUTATION_TARGETS
+        .iter()
+        .map(|target| target.source.to_string())
+        .collect::<BTreeSet<_>>();
+    let discovered_root_sources = discover_root_pgcrypto_mutation_targets(&root);
+    let expected_platform_binaries = SHARED_PGCRYPTO_AUTHORITY_PLATFORM_BINARIES
+        .iter()
+        .map(|binary| (*binary).to_string())
+        .collect::<BTreeSet<_>>();
+    let discovered_platform_binaries = discover_platform_pgcrypto_mutation_targets(&root);
+    let mutation_target_count =
+        ROOT_PGCRYPTO_MUTATION_TARGETS.len() + discovered_platform_binaries.len();
     let max_threads = config
         .get("test-groups")
         .and_then(toml::Value::as_table)
@@ -1189,12 +1255,49 @@ fn signed_context_postgres_fixtures_share_one_exact_cluster_authority_group() {
         .and_then(toml::Value::as_table)
         .and_then(|group| group.get("max-threads"))
         .and_then(toml::Value::as_integer);
-    let evidence = format!(
+    let mut evidence = format!(
         "group={SHARED_PGCRYPTO_AUTHORITY_GROUP}\nmax_threads={max_threads:?}\n\
-         default_filter={}\nsingle_filter={}\n",
+         root_sources={discovered_root_sources:#?}\n\
+         platform_binaries={discovered_platform_binaries:#?}\n\
+         mutation_target_count={}\ndefault_filter={}\nsingle_filter={}\n",
+        mutation_target_count,
         filter_for_group(&config, "default", SHARED_PGCRYPTO_AUTHORITY_GROUP),
         filter_for_group(&config, "single", SHARED_PGCRYPTO_AUTHORITY_GROUP),
     );
+    for profile in ["default", "single"] {
+        let profile_overrides = profile_overrides(&config, profile);
+        let authority_indexes = profile_overrides
+            .iter()
+            .enumerate()
+            .filter_map(|(index, override_table)| {
+                (override_table.get("test-group").and_then(toml::Value::as_str)
+                    == Some(SHARED_PGCRYPTO_AUTHORITY_GROUP))
+                .then_some(index)
+            })
+            .collect::<Vec<_>>();
+        let preceding_group_overrides = authority_indexes
+            .first()
+            .map(|index| preceding_test_group_overrides(&profile_overrides, *index))
+            .unwrap_or_default();
+        evidence.push_str(&format!(
+            "profile.{profile}.authority_indexes={authority_indexes:?}\n\
+             profile.{profile}.preceding_test_group_overrides={preceding_group_overrides:#?}\n",
+        ));
+    }
+    for profile in ["platform", "platform-single"] {
+        let authority_indexes = profile_overrides(&platform_config, profile)
+            .iter()
+            .enumerate()
+            .filter_map(|(index, override_table)| {
+                (override_table.get("test-group").and_then(toml::Value::as_str)
+                    == Some(SHARED_PGCRYPTO_AUTHORITY_GROUP))
+                .then_some(index)
+            })
+            .collect::<Vec<_>>();
+        evidence.push_str(&format!(
+            "profile.{profile}.authority_indexes={authority_indexes:?}\n"
+        ));
+    }
     let log = write_resource_config_log(&root, "shared-pgcrypto-authority", evidence);
     let context = test_log_context(&log);
 
@@ -1210,42 +1313,118 @@ fn signed_context_postgres_fixtures_share_one_exact_cluster_authority_group() {
             .is_some_and(|groups| groups.contains_key("hosted-rls-boot")),
         "hosted_rls_boot must not use a private group that can overlap the shared crypto authority; {context}"
     );
+    assert_eq!(
+        discovered_root_sources, expected_root_sources,
+        "the exact root mutation-source catalog must cover every test target that installs the signed-context PostgreSQL layer; {context}"
+    );
+    assert_eq!(
+        discovered_platform_binaries, expected_platform_binaries,
+        "the root nextest allowlist must cover every platform integration target whose source can install or upgrade the signed-context PostgreSQL layer; {context}"
+    );
+    assert_eq!(
+        platform_config
+            .get("test-groups")
+            .and_then(toml::Value::as_table)
+            .and_then(|groups| groups.get(SHARED_PGCRYPTO_AUTHORITY_GROUP))
+            .and_then(toml::Value::as_table)
+            .and_then(|group| group.get("max-threads"))
+            .and_then(toml::Value::as_integer),
+        Some(1),
+        "the production platform runner must use the same singleton authority; {context}"
+    );
 
-    for profile in ["default", "single"] {
-        let profile_overrides = profile_overrides(&config, profile);
-        let group_override_index = profile_overrides
+    for profile in ["platform", "platform-single"] {
+        let profile_overrides = profile_overrides(&platform_config, profile);
+        let authority_overrides = profile_overrides
             .iter()
-            .position(|override_table| {
+            .enumerate()
+            .filter(|(_, override_table)| {
                 override_table.get("test-group").and_then(toml::Value::as_str)
                     == Some(SHARED_PGCRYPTO_AUTHORITY_GROUP)
             })
-            .expect("shared PostgreSQL authority override must exist");
-        let preceding_filters = profile_overrides[..group_override_index]
-            .iter()
-            .filter_map(|override_table| override_table.get("filter").and_then(toml::Value::as_str))
             .collect::<Vec<_>>();
-        let expected_preceding_filters = if profile == "default" {
-            vec![PRODUCTION_WEBUI_CSR_BUILD_SELECTOR]
+        assert_eq!(
+            authority_overrides.len(),
+            1,
+            "profile.{profile} must define one shared authority override; {context}"
+        );
+        assert_eq!(
+            authority_overrides[0].0, 0,
+            "profile.{profile} authority must be first, so no earlier test-group can preempt it; {context}"
+        );
+        let filter = authority_overrides[0]
+            .1
+            .get("filter")
+            .and_then(toml::Value::as_str)
+            .expect("platform authority override must have a filter");
+        assert!(
+            filter
+                .lines()
+                .map(str::trim)
+                .any(|line| { line == SHARED_PGCRYPTO_AUTHORITY_PLATFORM_SELECTORS[0] }),
+            "profile.{profile} must keep its platform API selector synchronized with the root authority selector; {context}"
+        );
+    }
+
+    for profile in ["default", "single"] {
+        let profile_overrides = profile_overrides(&config, profile);
+        let group_overrides = profile_overrides
+            .iter()
+            .enumerate()
+            .filter(|(_, override_table)| {
+                override_table.get("test-group").and_then(toml::Value::as_str)
+                    == Some(SHARED_PGCRYPTO_AUTHORITY_GROUP)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            group_overrides.len(),
+            1,
+            "profile.{profile} must bind the complete allowlist through one first-match override; {context}"
+        );
+        let (group_override_index, group_override) = group_overrides[0];
+
+        let preceding_group_overrides =
+            preceding_test_group_overrides(&profile_overrides, group_override_index);
+        let expected_preceding_group_overrides = if profile == "default" {
+            REVIEWED_PRECEDING_PGCRYPTO_TEST_GROUP_OVERRIDES
+                .iter()
+                .map(|review| (Some(review.filter), review.test_group))
+                .collect::<Vec<_>>()
         } else {
             Vec::new()
         };
         assert_eq!(
-            preceding_filters, expected_preceding_filters,
-            "profile.{profile} must not place another override ahead of the shared authority allowlist without reviewing nextest first-match semantics; {context}"
+            preceding_group_overrides, expected_preceding_group_overrides,
+            "profile.{profile} has an unreviewed test-group override ahead of the shared authority allowlist; nextest resolves test-group from the first matching override that configures that setting; {context}"
         );
+        for (filter, test_group) in &preceding_group_overrides {
+            let review = REVIEWED_PRECEDING_PGCRYPTO_TEST_GROUP_OVERRIDES
+                .iter()
+                .find(|review| Some(review.filter) == *filter && review.test_group == *test_group)
+                .expect("preceding test-group overrides were checked against the review allowlist");
+            assert_eq!(
+                review.filter,
+                format!("package({})", review.required_package),
+                "the reviewed preceding selector must remain an exact package constraint so disjointness is provable; {context}"
+            );
+            for target in ROOT_PGCRYPTO_MUTATION_TARGETS {
+                assert_ne!(
+                    target.package, review.required_package,
+                    "profile.{profile} preceding {test_group} override can preempt signed-context target {target:?}; {context}"
+                );
+            }
+            assert_ne!(
+                "ah-platform-api", review.required_package,
+                "profile.{profile} preceding {test_group} override can preempt the platform signed-context targets; {context}"
+            );
+        }
 
-        let overrides = overrides_for_group(&config, profile, SHARED_PGCRYPTO_AUTHORITY_GROUP);
-        assert_eq!(
-            overrides.len(),
-            1,
-            "profile.{profile} must bind the complete allowlist through one first-match override; {context}"
-        );
         assert_group_does_not_reserve_all_nextest_threads(
             &config,
             profile,
             SHARED_PGCRYPTO_AUTHORITY_GROUP,
         );
-        let filter = overrides[0]
+        let filter = group_override
             .get("filter")
             .and_then(toml::Value::as_str)
             .expect("shared PostgreSQL authority override must have a filter");
@@ -1264,17 +1443,41 @@ fn signed_context_postgres_fixtures_share_one_exact_cluster_authority_group() {
             actual, expected,
             "profile.{profile} shared authority selector must be the exact reviewed binary/test allowlist; {context}"
         );
+        for target in ROOT_PGCRYPTO_MUTATION_TARGETS {
+            let output_result =
+                run_pgcrypto_nextest_group_resolution(&root, profile, target, filter);
+            let resolution_log =
+                write_pgcrypto_nextest_resolution_log(&root, profile, target, &output_result);
+            let resolution_context = test_log_context(&resolution_log);
+            let output = output_result.unwrap_or_else(|error| {
+                panic_with_log(
+                    &format!(
+                        "failed to execute cargo nextest show-config for profile {profile} and target {target:?}: {error}"
+                    ),
+                    &resolution_log,
+                )
+            });
+            assert!(
+                output.status.success(),
+                "cargo nextest show-config must resolve profile.{profile} target {target:?}; {resolution_context}"
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains(&format!(
+                    "group: {SHARED_PGCRYPTO_AUTHORITY_GROUP} (max threads = 1)"
+                )),
+                "profile.{profile} target {target:?} did not resolve to the singleton authority group; {resolution_context}"
+            );
+            assert!(
+                stdout.contains(&format!("override for {profile} profile")),
+                "profile.{profile} target {target:?} did not resolve from that profile's authority override; {resolution_context}"
+            );
+            assert!(
+                stdout.contains(&format!("      {}:", target.nextest_target)),
+                "profile.{profile} authority output did not enumerate target {target:?}; {resolution_context}"
+            );
+        }
     }
-
-    let expected_platform_binaries = SHARED_PGCRYPTO_AUTHORITY_PLATFORM_BINARIES
-        .iter()
-        .map(|binary| (*binary).to_string())
-        .collect::<BTreeSet<_>>();
-    let discovered_platform_binaries = discover_platform_pgcrypto_mutation_targets(&root);
-    assert_eq!(
-        discovered_platform_binaries, expected_platform_binaries,
-        "the root nextest allowlist must cover every platform integration target whose source can install or upgrade the signed-context PostgreSQL layer; {context}"
-    );
 }
 
 #[test]
@@ -5691,11 +5894,78 @@ fn workspace_root() -> PathBuf {
 }
 
 fn read_nextest_config(root: &Path) -> toml::Value {
-    let path = root.join(".config/nextest.toml");
-    let contents = fs::read_to_string(&path)
+    read_toml_config(&root.join(".config/nextest.toml"))
+}
+
+fn read_toml_config(path: &Path) -> toml::Value {
+    let contents = fs::read_to_string(path)
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
     toml::from_str(&contents)
         .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()))
+}
+
+fn preceding_test_group_overrides<'a>(
+    profile_overrides: &[&'a toml::Table],
+    end: usize,
+) -> Vec<(Option<&'a str>, &'a str)> {
+    // Nextest resolves every setting independently, so an earlier override
+    // without `test-group` cannot preempt this setting. See
+    // https://nexte.st/docs/configuration/per-test-overrides/#override-precedence.
+    profile_overrides[..end]
+        .iter()
+        .filter_map(|override_table| {
+            override_table
+                .get("test-group")
+                .and_then(toml::Value::as_str)
+                .map(|test_group| {
+                    (
+                        override_table.get("filter").and_then(toml::Value::as_str),
+                        test_group,
+                    )
+                })
+        })
+        .collect()
+}
+
+fn discover_root_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> {
+    let mut files = Vec::new();
+    for directory in ["bins", "crates", "tests"] {
+        collect_rust_files(&root.join(directory), &mut files);
+    }
+    let mutation_markers = [
+        "HostedCellUnderTest::boot(",
+        "boot_hosted_cell(",
+        "boot_hosted_cell_in(",
+        "migrate_hosted_database(",
+        "run_migration(",
+        "run_postgres_crypto_bootstrap_in(",
+        "run_postgres_migrations_in(",
+        "run_postgres_rls_layer_in(",
+        "upgrade_legacy_signed_org_context_",
+    ];
+
+    // Integration targets map one source file to one nextest binary. The only
+    // unit-test target is kept in its dedicated `request_role_pg_tests.rs`
+    // module, so test-named source files cover both target shapes.
+    files
+        .into_iter()
+        .filter_map(|path| {
+            let relative = normalize_path(path.strip_prefix(root).expect("file under workspace"));
+            if relative == "crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs" {
+                return None;
+            }
+            let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+            if !relative.contains("/tests/") && !file_name.contains("test") {
+                return None;
+            }
+            let source = fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
+            mutation_markers
+                .iter()
+                .any(|marker| source.contains(marker))
+                .then_some(relative)
+        })
+        .collect()
 }
 
 fn discover_platform_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> {
@@ -5710,21 +5980,6 @@ fn discover_platform_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> 
         "upgrade_legacy_signed_org_context_",
     ];
 
-    for &binary in SHARED_PGCRYPTO_AUTHORITY_PLATFORM_BINARIES {
-        let path = tests.join(format!("{binary}.rs"));
-        let source = fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
-        let directly_mutates = direct_mutation_markers.iter().any(|marker| source.contains(marker));
-        let generic_postgres_migration = source.contains("run_migrations(")
-            && (source.contains("DATABASE_URL") || source.contains("postgres_url"));
-        if directly_mutates || generic_postgres_migration {
-            discovered.insert(binary.to_string());
-        }
-    }
-
-    // Discovering only from the expected names would miss a newly added target.
-    // Scan every integration source and fail when another mutation-bearing file
-    // appears without a reviewed selector.
     for entry in fs::read_dir(&tests)
         .unwrap_or_else(|error| panic!("failed to read {}: {error}", tests.display()))
     {
@@ -5735,8 +5990,12 @@ fn discover_platform_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> 
         let source = fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
         let directly_mutates = direct_mutation_markers.iter().any(|marker| source.contains(marker));
-        let generic_postgres_migration = source.contains("run_migrations(")
-            && (source.contains("DATABASE_URL") || source.contains("postgres_url"));
+        // Generic `run_migrations` is dual-dialect. Treat it as PostgreSQL
+        // unless the target proves it only constructs SQLite URLs; this makes a
+        // newly added database target fail closed even if it uses a novel
+        // PostgreSQL environment-variable or helper name.
+        let generic_postgres_migration =
+            source.contains("run_migrations(") && !source.contains("\"sqlite:");
         if directly_mutates || generic_postgres_migration {
             let binary = path
                 .file_stem()
@@ -5746,6 +6005,67 @@ fn discover_platform_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> 
         }
     }
     discovered
+}
+
+fn run_pgcrypto_nextest_group_resolution(
+    root: &Path,
+    profile: &str,
+    target: &PgcryptoMutationTarget,
+    selector: &str,
+) -> io::Result<Output> {
+    let mut command = Command::new("cargo");
+    command
+        .current_dir(root)
+        .args([
+            "nextest",
+            "show-config",
+            "test-groups",
+            "--cargo-quiet",
+            "--no-pager",
+            "--offline",
+            "--groups",
+            SHARED_PGCRYPTO_AUTHORITY_GROUP,
+            "--manifest-path",
+        ])
+        .arg(root.join("Cargo.toml"))
+        .args(["-P", profile, "-p", target.package])
+        .args(target.cargo_target_args)
+        .args(["-E", selector]);
+    command.output()
+}
+
+fn write_pgcrypto_nextest_resolution_log(
+    root: &Path,
+    profile: &str,
+    target: &PgcryptoMutationTarget,
+    output: &io::Result<Output>,
+) -> PathBuf {
+    let mut evidence = format!(
+        "profile={profile}\npackage={}\ntarget_args={:?}\nnextest_target={}\n",
+        target.package, target.cargo_target_args, target.nextest_target
+    )
+    .into_bytes();
+    match output {
+        Ok(output) => {
+            evidence.extend_from_slice(
+                format!("status={}\n--- stdout ---\n", output.status).as_bytes(),
+            );
+            evidence.extend_from_slice(&output.stdout);
+            evidence.extend_from_slice(b"\n--- stderr ---\n");
+            evidence.extend_from_slice(&output.stderr);
+        }
+        Err(error) => {
+            evidence.extend_from_slice(format!("command error={error}\n").as_bytes());
+        }
+    }
+    write_resource_config_log(
+        root,
+        &format!(
+            "shared-pgcrypto-authority-{profile}-{}",
+            target.nextest_target.replace("::", "-")
+        ),
+        evidence,
+    )
 }
 
 fn run_nextest_test_group_semantics_check(
