@@ -63,6 +63,59 @@ path because official configuration overrides can alter the agent's behavior.
 Some clients skip auth/bootstrap flows, switch provider modes, or disable
 normal service traffic when pointed at a custom endpoint.
 
+#### Credential precedence for a proxied agent
+
+Redirecting an agent's **endpoint** and choosing its **credential** are two
+separate decisions, and only the first is unconditional.
+
+**The base URL is always pinned.** Every launch that routes an agent through
+Agent Harbor's LLM proxy sets that agent's own base-URL variables, whatever
+credential the agent ends up presenting. Overriding the credential does not take
+the agent off the proxy.
+
+**The credential is chosen by this precedence**, highest first:
+
+1. **A credential configured for the deployment.** An `[[llm-provider]]` preset's
+   `api-key-file` / `api-key-env` / `api-key` for this endpoint (see
+   [Configuration](Configuration.md#llm-provider-presets)), a key given as
+   `--llm-api-key`, or one the proxy issued for the session. This is a
+   deliberate deployment choice and it displaces anything in the environment.
+2. **A credential the user has already exported.** If the user has set
+   `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `AMP_API_KEY`,
+   `GH_TOKEN`, or any equivalent for the agent being launched, **Agent Harbor
+   leaves it exactly as they set it**. It travels to the proxy verbatim, and the
+   proxy decides whether to forward it upstream or substitute its own. This is
+   what makes bring-your-own-key work _through_ the proxy rather than instead of
+   it: **the user can always override the credentials, and doing so does not
+   take the agent off the proxy or out of capture.**
+3. **A placeholder.** Only when neither of the above applies. Several agent CLIs
+   refuse to launch without _some_ credential present — GitHub Copilot is the
+   clearest — and fall back to an interactive login that an unattended session
+   cannot complete. The placeholder exists for that reason alone. It is not a
+   secret, it is never sent to a real provider, and it must never be treated as
+   a configured credential.
+
+The distinction between (1) and (3) is load-bearing: a value invented so a
+binary will start is not a credential, and conflating the two silently replaces
+a user's explicit choice.
+
+**Credential aliases are decided as a group, never one variable at a time.**
+Where a CLI accepts several spellings of one credential — `GEMINI_API_KEY` and
+`GOOGLE_API_KEY`, `OPENAI_API_KEY` and `CODEX_API_KEY`, or Claude Code's
+`ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` / `CLAUDE_CODE_OAUTH_TOKEN` — a
+credential in any one of them satisfies the whole group, because the CLI's own
+preference order otherwise decides whether the placeholder or the user's real
+key wins. Where a CLI holds genuinely _different_ credentials for different
+purposes — Copilot's GitHub identity (`GH_TOKEN`) versus its BYOK provider key
+(`COPILOT_PROVIDER_API_KEY`) — each is decided on its own, so a user with only
+one of them still gets a launchable session.
+
+This precedence is a property of the launch, not of one entry point: `ah ask`'s
+agent dispatch and `ah agent start`'s session must apply it identically, and an
+agent that one of them can pin must be pinnable by the other.
+
+See also [Credentials Management](Credentials-Management.md#credential-precedence-for-proxied-agent-sessions).
+
 ### Transparent interpose/MITM path
 
 The production-grade path is transparent capture:

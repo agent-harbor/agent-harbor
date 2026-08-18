@@ -922,7 +922,17 @@ impl AgentExecutor for GeminiAgent {
                 }
             }
 
-            cmd.env(env_var_name, config_api_key);
+            // A start-it-up PLACEHOLDER does not displace a credential the
+            // operator exported — theirs is written back and reaches the
+            // endpoint verbatim; a deployment-configured key does displace it.
+            // Decided over BOTH aliases at once, because the CLI announces
+            // "Both are set. Using GOOGLE_API_KEY" and prefers whichever one
+            // was left alone — so writing a placeholder into the empty alias
+            // would silently outrank the operator's real key. See
+            // `crate::llm_credentials`.
+            if let Some(api_key) = config.credential_for_var("gemini", env_var_name) {
+                cmd.env(env_var_name, api_key);
+            }
         }
 
         // Add additional environment variables

@@ -9,6 +9,7 @@ use crate::browser_engine::BrowserEngine;
 use crate::cloud_coding::{self, ChatContinuation, ProviderResult};
 use crate::display_session::DisplaySession;
 use crate::provider_discovery::Provider;
+use ah_agents::llm_credentials::{self, AgentCredential};
 use ah_config_types::ask::ThinkingLevel;
 use anyhow::Result;
 use std::process::Command;
@@ -58,12 +59,20 @@ pub(crate) struct QueryConfig {
 /// An LLM endpoint a local agent CLI is pinned to.
 #[derive(Debug, Clone)]
 pub(crate) struct AgentLlmEndpoint {
-    /// Base URL — the deployment's LLM proxy.
+    /// Base URL — the deployment's LLM proxy. Always applied: pinning is
+    /// unconditional, whichever credential ends up being used.
     pub base_url: String,
-    /// The key presented to that proxy. The proxy, not the agent, holds the
-    /// real provider credential, so this is frequently a placeholder that only
-    /// has to satisfy the CLI's "am I configured?" check.
-    pub api_key: Option<String>,
+    /// The credential presented to that proxy.
+    ///
+    /// Three-valued rather than `Option<String>` on purpose. The proxy, not the
+    /// agent, usually holds the real provider credential, so this is frequently
+    /// a [`AgentCredential::Placeholder`] that only has to satisfy the CLI's
+    /// "am I configured?" check — and a placeholder must not behave like a
+    /// credential. Conflating the two is what overwrote an operator's exported
+    /// key with the literal `ah-proxy-managed`, so the proxy never saw the
+    /// credential they had explicitly chosen. See
+    /// [`ah_agents::llm_credentials`].
+    pub api_key: AgentCredential,
     /// The model the deployment's proxy serves, when it declared one
     /// (`execution.default_model`, or its `AH_DEFAULT_LLM_PROVIDER_MODEL` env
     /// form).
@@ -322,6 +331,23 @@ fn toml_string_literal(value: &str) -> String {
 ///
 /// A pure function so the mapping is unit-testable without spawning anything.
 fn agent_llm_env(agent_name: &str, endpoint: &AgentLlmEndpoint) -> Vec<(String, String)> {
+    agent_llm_env_with_exports(
+        agent_name,
+        endpoint,
+        &llm_credentials::exported_in_process_env,
+    )
+}
+
+/// [`agent_llm_env`], with the operator's exported environment as a parameter.
+///
+/// Whether a placeholder is injected depends on what the operator has already
+/// exported, and a unit test must be able to state that without mutating the
+/// process environment out from under every other test in the binary.
+fn agent_llm_env_with_exports(
+    agent_name: &str,
+    endpoint: &AgentLlmEndpoint,
+    exported: &dyn Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
     let url = endpoint.base_url.as_str();
     let mut env: Vec<(&str, String)> = match agent_name {
         "claude" => vec![("ANTHROPIC_BASE_URL", url.to_string())],
@@ -371,26 +397,26 @@ fn agent_llm_env(agent_name: &str, endpoint: &AgentLlmEndpoint) -> Vec<(String, 
         env.extend(model_vars.iter().map(|name| (*name, model.clone())));
     }
 
-    if let Some(key) = &endpoint.api_key {
-        let key_vars: &[&str] = match agent_name {
-            "claude" => &["ANTHROPIC_API_KEY"],
-            "codex" => &["OPENAI_API_KEY", "CODEX_API_KEY"],
-            // Copilot authenticates as GitHub and separately as a BYOK
-            // provider; the session path sets all three, so this does too.
-            "copilot" => &["GH_TOKEN", "GITHUB_TOKEN", "COPILOT_PROVIDER_API_KEY"],
-            // `GOOGLE_API_KEY` is an ALIAS the Gemini CLI accepts for
-            // `GEMINI_API_KEY` (it announces "Both are set. Using
-            // GOOGLE_API_KEY" when it sees both). Setting only one leaves a
-            // developer's real key in the other, and the CLI prefers exactly
-            // the one that was left alone.
-            "gemini" => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-            "amp" => &["AMP_API_KEY"],
-            _ => &[],
-        };
-        env.extend(key_vars.iter().map(|name| (*name, key.clone())));
-    }
+    let mut env: Vec<(String, String)> =
+        env.into_iter().map(|(name, value)| (name.to_string(), value)).collect();
 
-    env.into_iter().map(|(name, value)| (name.to_string(), value)).collect()
+    // …and the credential, under the precedence in `ah_agents::llm_credentials`
+    // (which owns the per-agent variable table, so the session launchers in
+    // `ah-agents` and this dispatch cannot disagree about which variables an
+    // agent reads): a credential configured for the deployment wins; otherwise
+    // one the operator exported is left exactly as they exported it and reaches
+    // the proxy verbatim; otherwise a placeholder, because several CLIs will
+    // not start without one.
+    //
+    // The BASE URL above is set either way — overriding the credential does not
+    // take the agent off the proxy.
+    env.extend(llm_credentials::credential_env(
+        agent_name,
+        &endpoint.api_key,
+        exported,
+    ));
+
+    env
 }
 
 /// `url` with a `/v1` path segment, added only if it has none.
@@ -664,7 +690,7 @@ mod tests {
     fn each_agent_is_pinned_through_its_own_base_url_variable() {
         let endpoint = AgentLlmEndpoint {
             base_url: "http://127.0.0.1:8080/v1".to_string(),
-            api_key: None,
+            api_key: AgentCredential::Inherit,
             model: None,
         };
         let names = |agent: &str| -> Vec<String> {
@@ -749,7 +775,9 @@ mod tests {
     fn the_proxy_key_reaches_every_variable_the_agent_reads() {
         let endpoint = AgentLlmEndpoint {
             base_url: "http://127.0.0.1:8080/v1".to_string(),
-            api_key: Some("proxy-placeholder".to_string()),
+            // A credential the DEPLOYMENT configured. That is a deliberate
+            // choice and reaches every variable, exported or not.
+            api_key: AgentCredential::Configured("deployment-key".to_string()),
             model: None,
         };
         let env = agent_llm_env("copilot", &endpoint);
@@ -757,7 +785,7 @@ mod tests {
         // either leaves it prompting for a login no daemon can complete.
         for expected in ["GH_TOKEN", "GITHUB_TOKEN", "COPILOT_PROVIDER_API_KEY"] {
             assert!(
-                env.iter().any(|(name, value)| name == expected && value == "proxy-placeholder"),
+                env.iter().any(|(name, value)| name == expected && value == "deployment-key"),
                 "copilot must receive {expected}: {env:?}"
             );
         }
@@ -767,12 +795,72 @@ mod tests {
         // developer running `ah ask` locally wants.
         let keyless = AgentLlmEndpoint {
             base_url: endpoint.base_url.clone(),
-            api_key: None,
+            api_key: AgentCredential::Inherit,
             model: None,
         };
         assert!(
             !agent_llm_env("claude", &keyless).iter().any(|(name, _)| name.contains("KEY")),
             "no key must be invented"
+        );
+    }
+
+    /// A credential the operator exported survives the dispatch, and the agent
+    /// stays on the proxy regardless.
+    ///
+    /// The defect this closes: `ah-proxy-managed` was written over
+    /// `ANTHROPIC_API_KEY` (and every sibling) unconditionally, so an operator
+    /// who deliberately exported their own key had it replaced before the agent
+    /// started and the proxy only ever saw the placeholder — making
+    /// bring-your-own-key-through-the-proxy impossible by construction.
+    #[test]
+    fn an_exported_credential_survives_the_dispatch_and_the_agent_stays_pinned() {
+        let endpoint = AgentLlmEndpoint {
+            base_url: "http://127.0.0.1:8080/v1".to_string(),
+            api_key: AgentCredential::Placeholder("ah-proxy-managed".to_string()),
+            model: None,
+        };
+        let operators_own = |name: &str| {
+            (name == "ANTHROPIC_API_KEY").then(|| "sk-ant-the-operators-own".to_string())
+        };
+
+        let env = agent_llm_env_with_exports("claude", &endpoint, &operators_own);
+        assert!(
+            env.iter()
+                .any(|(name, value)| name == "ANTHROPIC_API_KEY"
+                    && value == "sk-ant-the-operators-own"),
+            "the operator's own credential must reach the proxy exactly as they exported it, \
+             written back explicitly rather than left to inheritance: {env:?}"
+        );
+        // Pinning is unconditional: overriding the credential does not take the
+        // agent off the proxy, it only changes which credential the proxy is
+        // asked to forward.
+        assert!(
+            env.iter()
+                .any(|(name, value)| name == "ANTHROPIC_BASE_URL"
+                    && value == "http://127.0.0.1:8080/v1"),
+            "the base URL must still be pinned: {env:?}"
+        );
+
+        // …and with nothing exported, the placeholder is injected after all,
+        // because several CLIs will not start without one.
+        let bare = agent_llm_env_with_exports("claude", &endpoint, &|_| None);
+        assert!(
+            bare.iter()
+                .any(|(name, value)| name == "ANTHROPIC_API_KEY" && value == "ah-proxy-managed"),
+            "a CLI that needs some key must still get one: {bare:?}"
+        );
+
+        // A credential the DEPLOYMENT configured is a deliberate choice and
+        // outranks the operator's export.
+        let configured = AgentLlmEndpoint {
+            api_key: AgentCredential::Configured("deployment-key".to_string()),
+            ..endpoint.clone()
+        };
+        assert!(
+            agent_llm_env_with_exports("claude", &configured, &operators_own)
+                .iter()
+                .any(|(name, value)| name == "ANTHROPIC_API_KEY" && value == "deployment-key"),
+            "a configured deployment credential must win"
         );
     }
 
@@ -817,7 +905,7 @@ mod tests {
     fn a_proxied_codex_dispatch_declares_the_provider_on_the_command_line() {
         let endpoint = AgentLlmEndpoint {
             base_url: "http://127.0.0.1:8080/v1".to_string(),
-            api_key: Some("proxy-placeholder".to_string()),
+            api_key: AgentCredential::Placeholder("proxy-placeholder".to_string()),
             model: None,
         };
         let (command, args) =
@@ -849,6 +937,83 @@ mod tests {
         // their own machine keeps codex's own provider configuration.
         let (_, plain) = agent_cli_invocation("codex", "q", None).unwrap();
         assert_eq!(plain, vec!["exec".to_string(), "q".to_string()]);
+    }
+
+    /// An agent this dispatch can RUN is an agent this dispatch can PIN.
+    ///
+    /// `agent_cli_invocation` ends in `_ => None` and `agent_llm_env` ends in
+    /// `_ => Vec::new()`. They happen to cover the same five agents today, and
+    /// nothing but this test says they must: an agent added to the invocation
+    /// map and forgotten in the pinning map would launch, work, and talk
+    /// straight to the real provider with whatever credential the developer
+    /// has lying around — the one failure mode that SUCCEEDS, and therefore the
+    /// one no other test can catch.
+    ///
+    /// Driven off `AgentSoftware::all()` rather than a list written here, so
+    /// the question asked is "does every agent Agent Harbor knows about agree
+    /// in both maps?" and not "do the two lists I copied match each other?".
+    /// The credential table in `ah_agents::llm_credentials` is checked in the
+    /// same breath, for the same reason: an agent that is pinned but whose
+    /// credential variables are unknown gets the operator's real key sent to
+    /// the proxy — harmless — while an agent that is dispatched with neither
+    /// is unpinned and unwatched.
+    #[test]
+    fn every_dispatchable_agent_is_a_pinnable_agent() {
+        let endpoint = AgentLlmEndpoint {
+            base_url: "http://127.0.0.1:8080/v1".to_string(),
+            api_key: AgentCredential::Placeholder("ah-proxy-managed".to_string()),
+            model: None,
+        };
+
+        let mut dispatchable = Vec::new();
+        let mut pinnable = Vec::new();
+        let mut with_credentials = Vec::new();
+        for agent in ah_domain_types::AgentSoftware::all() {
+            let name = agent.cli_arg();
+            if agent_cli_invocation(name, "q", None).is_some() {
+                dispatchable.push(name);
+            }
+            if !agent_llm_env(name, &endpoint).is_empty() {
+                pinnable.push(name);
+            }
+            if !llm_credentials::credential_roles(name).is_empty() {
+                with_credentials.push(name);
+            }
+        }
+
+        // Compared as SETS: the two maps are read in different orders and the
+        // question is membership, not the order the arms happen to be written.
+        fn sorted(mut names: Vec<&str>) -> Vec<&str> {
+            names.sort_unstable();
+            names
+        }
+        let dispatchable = sorted(dispatchable);
+
+        assert_eq!(
+            dispatchable,
+            sorted(pinnable),
+            "an agent `ah ask` can dispatch but cannot pin would reach the real provider \
+             unproxied; add it to `agent_llm_env` (or remove it from `agent_cli_invocation`)"
+        );
+        assert_eq!(
+            dispatchable,
+            sorted(with_credentials),
+            "`ah_agents::llm_credentials::credential_roles` must know the credential variables \
+             of every agent this dispatch runs, or the credential precedence cannot be applied \
+             to it"
+        );
+        assert_eq!(
+            dispatchable,
+            sorted(llm_credentials::AGENTS_WITH_KNOWN_CREDENTIALS.to_vec()),
+            "the shared roster and this dispatch must name the same agents"
+        );
+
+        // Not vacuous: the assertions above hold trivially for two empty sets.
+        assert_eq!(
+            dispatchable,
+            sorted(vec!["claude", "codex", "copilot", "gemini", "amp"]),
+            "the covered set changed; that is fine, but it must be deliberate"
+        );
     }
 
     /// A base URL with TOML-significant characters is quoted, not interpolated.

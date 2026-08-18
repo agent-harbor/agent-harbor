@@ -1045,6 +1045,16 @@ api-style = "openai"
 permissions (e.g., `chmod 600`). This is simpler than environment variables and keeps
 secrets out of shell history and configuration files.
 
+**Precedence against the environment:** a preset's key is a deliberate deployment
+choice, so it _does_ displace a credential you have exported for the agent. A
+preset with **no** key does not: the credential you exported
+(`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GH_TOKEN`, …) is left
+exactly as you set it and reaches the endpoint verbatim, and Agent Harbor falls
+back to a start-up placeholder only when there is nothing else. Overriding the
+credential never takes the agent off the LLM proxy — the base URL is pinned
+either way. See
+[LLM Request Capture](LLM-Request-Capture.md#credential-precedence-for-a-proxied-agent).
+
 **Built-in `--llm-api` aliases:** in addition to your presets, these names
 resolve without any config — `ollama` (`http://localhost:11434/v1`), `llamacpp`
 (`http://localhost:8080/v1`), and the cloud providers `openai`, `anthropic`,

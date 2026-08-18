@@ -5990,7 +5990,15 @@ impl AgentStartArgs {
             // Custom endpoints are explicit backend overrides. Do not require
             // ambient provider credentials for local mocks, and do not leak
             // stored user credentials to arbitrary compatible endpoints.
-            config = config.api_key(CUSTOM_LLM_API_PLACEHOLDER_KEY);
+            //
+            // `placeholder_api_key`, not `api_key`: this is a start-it-up value
+            // for CLIs that refuse to launch without one, not a credential. It
+            // is handed to the agent only when the operator exported none of
+            // their own — an operator who explicitly set `ANTHROPIC_API_KEY`
+            // (or the agent's equivalent) keeps it, and it reaches the endpoint
+            // verbatim while the base-URL pinning above stays in force. See
+            // `ah_agents::llm_credentials`.
+            config = config.placeholder_api_key(CUSTOM_LLM_API_PLACEHOLDER_KEY);
         }
 
         // Set working directory

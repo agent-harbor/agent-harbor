@@ -851,6 +851,7 @@ mod tests {
             interactive: false,
             api_server: None,
             api_key: None,
+            api_key_is_placeholder: false,
             mcp_servers: Vec::new(),
             env_vars: Vec::new(),
             working_dir: work.to_path_buf(),

@@ -43,6 +43,18 @@ pub struct AgentLaunchConfig {
     /// Optional API key for authentication with the LLM service
     pub api_key: Option<String>,
 
+    /// True when [`Self::api_key`] is only a start-it-up PLACEHOLDER rather
+    /// than a credential anybody configured.
+    ///
+    /// Several agent CLIs refuse to launch without *some* key and fall back to
+    /// an interactive login no daemon can complete, so Agent Harbor hands them
+    /// one when it is routing them through its own LLM proxy. That value is not
+    /// a credential and must not behave like one: it never displaces a
+    /// credential the operator exported for themselves. See
+    /// [`crate::llm_credentials`] for the precedence and why conflating the two
+    /// made bring-your-own-key-through-the-proxy impossible.
+    pub api_key_is_placeholder: bool,
+
     /// List of MCP (Model Context Protocol) servers to configure
     pub mcp_servers: Vec<McpServerConfig>,
 
@@ -537,6 +549,7 @@ impl AgentLaunchConfig {
             interactive: false,
             api_server: None,
             api_key: None,
+            api_key_is_placeholder: false,
             mcp_servers: Vec::new(),
             env_vars: Vec::new(),
             working_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
@@ -582,13 +595,55 @@ impl AgentLaunchConfig {
 
     pub fn api_key(mut self, key: impl Into<String>) -> Self {
         self.api_key = Some(key.into());
+        self.api_key_is_placeholder = false;
         self
     }
 
     /// Set the API key for the custom LLM API (alias for api_key)
     pub fn llm_api_key(mut self, key: impl Into<String>) -> Self {
         self.api_key = Some(key.into());
+        self.api_key_is_placeholder = false;
         self
+    }
+
+    /// Set a start-it-up PLACEHOLDER rather than a credential.
+    ///
+    /// Use this — never [`Self::api_key`] — for a value invented so the CLI
+    /// will launch. It is handed to the agent only when the operator has not
+    /// exported a credential of their own; theirs is otherwise passed through
+    /// to the proxy untouched. See [`crate::llm_credentials`].
+    pub fn placeholder_api_key(mut self, key: impl Into<String>) -> Self {
+        self.api_key = Some(key.into());
+        self.api_key_is_placeholder = true;
+        self
+    }
+
+    /// What this launch has to offer the agent as its provider credential.
+    pub fn credential(&self) -> crate::llm_credentials::AgentCredential {
+        use crate::llm_credentials::AgentCredential;
+        match &self.api_key {
+            None => AgentCredential::Inherit,
+            Some(key) if self.api_key_is_placeholder => AgentCredential::Placeholder(key.clone()),
+            Some(key) => AgentCredential::Configured(key.clone()),
+        }
+    }
+
+    /// The value to export for `var` when launching `agent_name`, or `None` to
+    /// leave whatever the operator exported alone.
+    ///
+    /// Consults this launch's own `env_vars` before the process environment:
+    /// those are applied to the child after the credential is set, so a
+    /// credential named there is already the operator's answer for that role.
+    pub fn credential_for_var(&self, agent_name: &str, var: &str) -> Option<String> {
+        let credential = self.credential();
+        crate::llm_credentials::credential_for_var(agent_name, var, &credential, &|name| {
+            self.env_vars
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .or_else(|| crate::llm_credentials::exported_in_process_env(name))
+        })
     }
 
     pub fn mcp_server(mut self, server: McpServerConfig) -> Self {
@@ -699,5 +754,71 @@ mod tests {
         let config = AgentLaunchConfig::new("/tmp/agent-home").interactive(true);
 
         assert!(!should_pipe_exec_stdio("cursor-cli", &config));
+    }
+
+    /// A placeholder and a configured credential are different things, and the
+    /// launch config says which it is holding.
+    #[test]
+    fn a_placeholder_is_not_a_configured_credential() {
+        use crate::llm_credentials::AgentCredential;
+
+        assert_eq!(
+            AgentLaunchConfig::new("/tmp/h").api_key("sk-real").credential(),
+            AgentCredential::Configured("sk-real".to_string())
+        );
+        assert_eq!(
+            AgentLaunchConfig::new("/tmp/h")
+                .placeholder_api_key("ah-proxy-managed")
+                .credential(),
+            AgentCredential::Placeholder("ah-proxy-managed".to_string())
+        );
+        assert_eq!(
+            AgentLaunchConfig::new("/tmp/h").credential(),
+            AgentCredential::Inherit
+        );
+
+        // Setting a real key after a placeholder clears the placeholder flag,
+        // and vice versa — the two builders are alternatives, not layers.
+        assert_eq!(
+            AgentLaunchConfig::new("/tmp/h")
+                .placeholder_api_key("ah-proxy-managed")
+                .api_key("sk-real")
+                .credential(),
+            AgentCredential::Configured("sk-real".to_string())
+        );
+    }
+
+    /// A credential named for THIS launch counts as the operator's answer, so a
+    /// placeholder does not overwrite it.
+    ///
+    /// `env_vars` are applied to the child after the credential is set, so one
+    /// named there would win anyway — but it must also SUPPRESS the placeholder,
+    /// or the agent is handed a fake credential in one alias of a role and a
+    /// real one in another and picks whichever it prefers.
+    #[test]
+    fn a_launchs_own_env_vars_count_as_the_operators_credential() {
+        let config = AgentLaunchConfig::new("/tmp/h")
+            .placeholder_api_key("ah-proxy-managed")
+            .env("GEMINI_API_KEY", "the-operators-own");
+
+        assert_eq!(
+            config.credential_for_var("gemini", "GEMINI_API_KEY").as_deref(),
+            Some("the-operators-own")
+        );
+        assert_eq!(
+            config.credential_for_var("gemini", "GOOGLE_API_KEY").as_deref(),
+            Some("the-operators-own"),
+            "the two are aliases of one credential; the placeholder must reach neither"
+        );
+
+        // A deployment-configured credential is a deliberate choice and wins
+        // over anything the operator supplied.
+        let configured = AgentLaunchConfig::new("/tmp/h")
+            .api_key("sk-deployment")
+            .env("AMP_API_KEY", "theirs");
+        assert_eq!(
+            configured.credential_for_var("amp", "AMP_API_KEY"),
+            Some("sk-deployment".to_string())
+        );
     }
 }

@@ -412,6 +412,7 @@ mod tests {
             interactive: false,
             api_server: Some("http://127.0.0.1:12345/v1".to_string()),
             api_key: Some("test-key".to_string()),
+            api_key_is_placeholder: false,
             mcp_servers: Vec::new(),
             env_vars: Vec::new(),
             working_dir: work.to_path_buf(),

@@ -711,10 +711,21 @@ fn collect_codex_auth_api_key_material(
     }
 }
 
+/// The start-it-up value Codex is given for a custom endpoint when nobody
+/// configured a credential and the operator exported none.
+///
+/// Not a secret and not a credential: it exists because Codex selects ApiKey
+/// auth from the presence of a key, and without one falls back to ChatGPT OAuth
+/// — whose endpoints are fixed, so the base-URL override would be ignored and
+/// the traffic would go to OpenAI. Listed in
+/// [`codex_api_key_is_known_placeholder`] so it can never be mistaken for a
+/// usable credential against the real provider.
+pub(crate) const CODEX_PLACEHOLDER_API_KEY: &str = "ah-mock-api-key";
+
 fn codex_api_key_is_known_placeholder(api_key: &str) -> bool {
     matches!(
         api_key.trim(),
-        "test-api-key" | "ah-mock-api-key" | "mock-key" | "agent-harbor-custom-llm-api-key"
+        "test-api-key" | CODEX_PLACEHOLDER_API_KEY | "mock-key" | "agent-harbor-custom-llm-api-key"
     )
 }
 
@@ -1525,9 +1536,20 @@ impl AgentExecutor for CodexAgent {
                     }
                 }
             }
-            if config.api_key.is_none() {
-                cmd.env("OPENAI_API_KEY", "ah-mock-api-key");
-                cmd.env("CODEX_API_KEY", "ah-mock-api-key");
+            // Codex selects ApiKey auth from the PRESENCE of a key, so a custom
+            // endpoint needs one even when nobody configured a credential —
+            // otherwise it falls back to ChatGPT OAuth, whose endpoints are
+            // fixed and which would ignore the base URL just set. That is all
+            // `CODEX_PLACEHOLDER_API_KEY` is: a start-it-up value, not a
+            // credential (`codex_api_key_is_known_placeholder` refuses to let
+            // it near the real provider).
+            //
+            // It is therefore written only when the operator exported nothing
+            // of their own. A key they exported is theirs, and reaches the
+            // endpoint above verbatim.
+            if config.api_key.is_none() && Self::inherited_api_key().is_none() {
+                cmd.env("OPENAI_API_KEY", CODEX_PLACEHOLDER_API_KEY);
+                cmd.env("CODEX_API_KEY", CODEX_PLACEHOLDER_API_KEY);
             }
         }
 
@@ -1542,9 +1564,20 @@ impl AgentExecutor for CodexAgent {
             api_key.as_deref(),
         )
         .await?;
-        if let Some(api_key) = &api_key {
-            cmd.env("OPENAI_API_KEY", api_key);
-            cmd.env("CODEX_API_KEY", api_key);
+        // A deployment-configured key wins; a start-it-up PLACEHOLDER does not
+        // displace one the operator exported, which travels to the endpoint
+        // unchanged. See `crate::llm_credentials`.
+        for var in ["OPENAI_API_KEY", "CODEX_API_KEY"] {
+            if let Some(value) = config.credential_for_var("codex", var) {
+                cmd.env(var, value);
+            } else if let Some(inherited) = Self::inherited_api_key() {
+                // Re-export the operator's own value rather than relying on the
+                // child inheriting it: `OPENAI_API_KEY` and `CODEX_API_KEY` are
+                // two spellings of one credential, so an operator who exported
+                // only one of them must have both — otherwise Codex reads the
+                // other and finds nothing.
+                cmd.env(var, inherited);
+            }
         }
 
         // Add additional environment variables
@@ -2487,6 +2520,7 @@ mod tests {
             working_dir: temp_work.path().to_path_buf(),
             prompt: Some("test".to_string()),
             api_key: None,
+            api_key_is_placeholder: false,
             api_server: None,
             model: Some("gpt-5.2-codex/high".to_string()),
             interactive: false,
@@ -2541,6 +2575,7 @@ mod tests {
             working_dir: temp_work.path().to_path_buf(),
             prompt: Some("test".to_string()),
             api_key: None,
+            api_key_is_placeholder: false,
             api_server: None,
             model: Some("gpt-5.2-codex/xhigh".to_string()),
             interactive: false,
@@ -3498,6 +3533,7 @@ exit 17
             working_dir: temp_work.path().to_path_buf(),
             prompt: Some("test".to_string()),
             api_key: Some("test-key".to_string()),
+            api_key_is_placeholder: false,
             api_server: None,
             model: None,
             interactive: false,
