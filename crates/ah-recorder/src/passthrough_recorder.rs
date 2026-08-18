@@ -81,6 +81,7 @@ use crate::pty_utils::{PtyMasterHandle, PtyMasterReader, PtyMasterWriter};
 use crate::{AhrWriter, PtyEvent, RecordingSession, WriterConfig};
 #[cfg(not(windows))]
 use crate::{PtyRecorder, PtyRecorderConfig};
+use ah_core::session_identity::{SpawnIdentity, guard_agent_spawn};
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_ipc::IpcListener;
 use ah_passthrough_protocol::{FollowerToServer, ServerToFollower};
@@ -242,6 +243,26 @@ pub struct PassthroughRecorderConfig {
     /// contract.
     pub trace_shim_path: Option<PathBuf>,
 
+    /// M13: the OS identity the spawned child must run as.
+    ///
+    /// [`SpawnIdentity::InheritCallerToken`] — the default, and correct
+    /// for every caller that is already running as the right user (a
+    /// developer's `ah task`, the test suite, the whole Unix path).
+    ///
+    /// [`SpawnIdentity::RunAs`] carries an identity resolved by
+    /// `ah_cli::server::session_identity` through M13's three-source
+    /// precedence, and is what a service-hosted daemon must supply.
+    ///
+    /// The field is deliberately not an `Option`: [`PassthroughRecorder::start`]
+    /// asks the operating system whether *it* is holding a machine
+    /// service token and refuses to spawn when the answer is yes and no
+    /// identity was resolved. That check is the structural form of
+    /// M13's "no code path spawns an agent with the service token" — a
+    /// call site added tomorrow is covered without being enumerated,
+    /// because the refusal does not depend on the call site telling the
+    /// truth. See `ah_core::session_identity`.
+    pub spawn_identity: SpawnIdentity,
+
     /// M4: workspace root for the executor-side eager file-link resolver.
     ///
     /// When set, the recorder builds a workspace filename index (honoring
@@ -296,6 +317,7 @@ impl Default for PassthroughRecorderConfig {
             mitm_proxy_listen: None,
             mitm_proxy_env: None,
             trace_shim_path: None,
+            spawn_identity: SpawnIdentity::InheritCallerToken,
             link_resolver_root: None,
         }
     }
@@ -1174,9 +1196,32 @@ impl PassthroughRecorder {
         // Validate before creating a socket/file or spawning the child. This is
         // the public library boundary for both the PTY and Windows piped paths.
         crate::validate_terminal_dimensions(config.pty_cols, config.pty_rows)?;
+
+        // M13 — the structural half of "no code path spawns an agent with
+        // the service token".
+        //
+        // Every agent process the enrollment daemon creates is born here:
+        // `spawn_pty_backend` on Unix and `spawn_piped_backend` on Windows
+        // are the only two backends, and both are reached only through this
+        // function. The guard asks the *operating system* which account the
+        // spawning process is holding rather than trusting the call site, so
+        // a caller added tomorrow that forgets to resolve an identity gets a
+        // hard refusal instead of a silently-SYSTEM agent.
+        //
+        // It is a no-op for every non-service caller — a developer's
+        // `ah task`, CI, and the entire Unix path — because
+        // `service_account_kind()` reports `NotAService` there.
+        guard_agent_spawn(&config.spawn_identity, &config.command)
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+
         info!(
             command = %config.command,
             args = ?config.args,
+            spawn_identity = %config
+                .spawn_identity
+                .resolved()
+                .map(|identity| format!("{}({})", identity.user(), identity.source().tag()))
+                .unwrap_or_else(|| "inherit-caller-token".to_string()),
             "Starting passthrough recorder"
         );
 

@@ -57,6 +57,21 @@ pub struct UiRoot {
     pub editor_placement: Option<String>,
     /// `[session-viewer]` configuration section (Click-To-Open-File M5).
     pub session_viewer: Option<SessionViewer>,
+    /// M13 — the OS account agent sessions are spawned as
+    /// (`agent-session-user`).
+    ///
+    /// The **first and most authoritative** of the three identity
+    /// sources: when any layer sets it, the requesting user and the
+    /// workspace owner are not consulted at all. Set it system-wide, or
+    /// narrow it to one workspace/repo through the normal layer
+    /// precedence.
+    ///
+    /// The value is an OS account name — `alice` or `DOMAIN\alice` on
+    /// Windows, a passwd entry name on Unix. Security-critical: it
+    /// selects the identity an agent runs as, so `ah config
+    /// --explain-security` lists it and repo-scoped settings are
+    /// reported as coming from an untrusted scope.
+    pub agent_session_user: Option<String>,
 }
 
 /// `[session-viewer]` configuration (Click-To-Open-File M5 / Session-Viewer-UI

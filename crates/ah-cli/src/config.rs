@@ -73,6 +73,26 @@ pub struct Config {
     pub static_syscall_interception_method:
         Option<ah_domain_types::StaticSyscallInterceptionMethod>,
 
+    /// M13 — the OS account agent sessions are spawned as
+    /// (`agent-session-user` top-level key, `AH_AGENT_SESSION_USER`).
+    ///
+    /// Precedence-participating with **no default here**, exactly like
+    /// `static-syscall-interception-method`: `None` means "no layer set it",
+    /// which is the signal for
+    /// [`crate::server::session_identity::resolve_session_identity`] to fall
+    /// through to source 2 (the local requester) and then source 3 (the
+    /// workspace owner). A value here is source 1 and wins outright.
+    ///
+    /// Deliberately settable at every scope — system-wide for a fleet, or
+    /// narrowed to one workspace/repo — because M13's decided resolution
+    /// makes configuration the most authoritative source.
+    #[serde(
+        rename = "agent-session-user",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent_session_user: Option<String>,
+
     // Network configuration
     #[serde(flatten)]
     pub network: NetworkConfig,
@@ -440,6 +460,21 @@ impl Config {
         self.static_syscall_interception_method
     }
 
+    /// M13 — the `agent-session-user` value from the merged config, if any
+    /// layer set it.
+    ///
+    /// `None` means no layer pinned the identity, which is what makes the
+    /// resolver fall through to the local requester and then to the
+    /// workspace owner. Empty and whitespace-only values are normalized to
+    /// `None` so an `agent-session-user = ""` in a lower layer cannot be
+    /// mistaken for an explicit pin.
+    pub fn agent_session_user(&self) -> Option<&str> {
+        self.agent_session_user
+            .as_deref()
+            .map(str::trim)
+            .filter(|user| !user.is_empty())
+    }
+
     /// Get network configuration
     pub fn network(&self) -> &NetworkConfig {
         &self.network
@@ -644,6 +679,7 @@ mod tests {
                 working_copy: Some("worktree".to_string()),
             },
             static_syscall_interception_method: None,
+            agent_session_user: None,
             network: NetworkConfig {
                 service_base_url: Some("https://service.example.com".to_string()),
             },
@@ -1963,6 +1999,96 @@ editor = "vim"
             unsafe {
                 std::env::remove_var("AH_STATIC_SYSCALL_INTERCEPTION_METHOD");
             }
+        }
+    }
+
+    /// M13 — `agent-session-user` is identity source **1**, the most
+    /// authoritative of the three, so the layer precedence it resolves
+    /// through is load-bearing rather than cosmetic: it is what lets a
+    /// fleet pin the identity system-wide while one workspace narrows it.
+    ///
+    /// Four claims:
+    ///
+    /// * unset at every layer → `None`, which is the signal that makes
+    ///   the resolver fall through to sources 2 and 3;
+    /// * a system-scope value is read;
+    /// * a **repo**-scope value narrows the system-wide one — the
+    ///   "settable system-wide or narrowed to a specific workspace/repo"
+    ///   deliverable, stated as a test;
+    /// * `AH_AGENT_SESSION_USER` outranks both, and a blank value is not
+    ///   mistaken for an explicit pin.
+    #[test]
+    #[serial]
+    fn test_agent_session_user_precedence_system_repo_and_env() {
+        use std::fs;
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let system_path = temp_dir.path().join("system.toml");
+        let repo_path = temp_dir.path().join("repo.toml");
+
+        let paths_system_only = |system: &std::path::Path| config_core::paths::Paths {
+            system: system.to_path_buf(),
+            user: Default::default(),
+            repo: None,
+            repo_user: None,
+            cli_config: None,
+        };
+
+        // --- Unset everywhere → None (fall through to sources 2 and 3) -------
+        fs::write(&system_path, "ui = \"tui\"\n").unwrap();
+        let resolved = load_all(&paths_system_only(&system_path), None).unwrap();
+        let config: Config = serde_json::from_value(resolved.json).unwrap();
+        assert_eq!(
+            config.agent_session_user(),
+            None,
+            "an unset key must stay unset so the resolver can fall through"
+        );
+
+        // --- System scope is read --------------------------------------------
+        fs::write(&system_path, "agent-session-user = \"fleet-agent\"\n").unwrap();
+        let resolved = load_all(&paths_system_only(&system_path), None).unwrap();
+        let config: Config = serde_json::from_value(resolved.json).unwrap();
+        assert_eq!(config.agent_session_user(), Some("fleet-agent"));
+
+        // --- Repo scope narrows the system-wide value ------------------------
+        fs::write(&repo_path, "agent-session-user = \"repo-agent\"\n").unwrap();
+        let paths = config_core::paths::Paths {
+            system: system_path.clone(),
+            user: Default::default(),
+            repo: Some(repo_path.clone()),
+            repo_user: None,
+            cli_config: None,
+        };
+        let resolved = load_all(&paths, None).unwrap();
+        let config: Config = serde_json::from_value(resolved.json).unwrap();
+        assert_eq!(
+            config.agent_session_user(),
+            Some("repo-agent"),
+            "a repo-scoped value must narrow the system-wide one"
+        );
+
+        // --- ENV outranks both ------------------------------------------------
+        unsafe {
+            std::env::set_var("AH_AGENT_SESSION_USER", "env-agent");
+        }
+        let resolved = load_all(&paths, None).unwrap();
+        let config: Config = serde_json::from_value(resolved.json).unwrap();
+        assert_eq!(config.agent_session_user(), Some("env-agent"));
+
+        // --- A blank value is not a pin ---------------------------------------
+        unsafe {
+            std::env::set_var("AH_AGENT_SESSION_USER", "   ");
+        }
+        let resolved = load_all(&paths, None).unwrap();
+        let config: Config = serde_json::from_value(resolved.json).unwrap();
+        assert_eq!(
+            config.agent_session_user(),
+            None,
+            "a blank value must not be mistaken for an explicit identity pin"
+        );
+        unsafe {
+            std::env::remove_var("AH_AGENT_SESSION_USER");
         }
     }
 }

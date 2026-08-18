@@ -2,10 +2,10 @@
 
 * Document
 :PROPERTIES:
-:next_steps: M14 is COMPLETE — both blocking Outstanding Tasks are closed, and a second independent pass reproduced the evidence and found two more instances of the same defect, both fixed. The matrix runs 101 tests, 0 skipped, in ~725s; three recorded full runs are 101/101, 99/101 and 101/101, the two failures being contention flakes that pass alone rather than attribution failures. Every case now attributes the mock's request log to the CLI that sent it, and on every full run dumped so far all 86 evidence logs carry traffic from their own agent, none from another, and nothing unattributable. Five call sites named an agent in prose but not in the request and all five are fixed: `agentic/design.ts`, the fixed-loop refinement campaign's sessions, `subcommands/spec-apply-findings.ts`, `ah spec new --deep`'s handoff, plus the driver that named its agent only as a reviewer. The `amp` pin is inside its Nix window with its own baseline archive, so `check-agent-archive-coverage` exits 0. Next: M12 (OS service install — unimplemented on every platform, not just Windows), then M13 (identity resolution now decided: configuration, then local requesting user, then inferred from the workspace).
+:next_steps: M8-M12 and M14 are complete. M13 is partially_completed: every deliverable and all three of its own verifications are demonstrated end to end on a real LocalSystem service, but two claims do not hold as written — the spawn chokepoint covers the DAEMON, not the repository (~10 other sites create agent processes without the guard), and the Unix path has never been through a compiler on this Windows-only host. Both are recorded under M13 Outstanding Tasks, together with the unclamped privileged-identity hole and the headless-executor inertness.
 :last_updated: 2026-08-18
-:current_milestone: M12
-:executive_summary: M1-M7 delivered the phase-oriented commands (research, spec, plan, implement). M8-M11 finish moving their loop bodies out of Rust and into overridable ah-lib TypeScript: generation already routes through the workflow engine and asks providers via POST /api/v1/ask, `ah exec` now runs as a task holding that endpoint's task-scoped SDK token (M8), and every `ah spec refine` loop mode plus `ah spec consolidate` and `ah spec status` run the ah-lib loop (M9). `ah implement` still runs a native runtime (M10), and fifteen matrix tests stay ignored until the harness scripts the agent-SESSION seam as well as the agent-CLI one (M11). M12-M13 are a separate track: install Agent Harbor as an OS service — unimplemented on every platform, not just Windows — and, because a service runs as LocalSystem, spawn agent sessions as the requesting user rather than the service account.
+:current_milestone: M13
+:executive_summary: M1-M7 delivered the phase-oriented commands (research, spec, plan, implement). M8-M11 moved their loop bodies out of Rust into overridable ah-lib TypeScript: generation routes through the workflow engine and asks providers via POST /api/v1/ask, `ah exec` runs as a task holding that endpoint's task-scoped SDK token (M8), every `ah spec refine` loop mode plus consolidate and status run the ah-lib loop (M9), `ah implement` runs all four documented loop modes on the engine (M10), and the loop-mode matrix carries no ignored tests (M11). M14 then corrected how that matrix tests: only the LLM PROVIDER is mocked, never the agent, so all five agent CLIs run for real against `llm-api-proxy test-server` and each case proves which agent actually spoke. M12 installs Agent Harbor as an OS service — SCM, systemd and launchd, previously TODO stubs on every platform. M13 makes a service-hosted daemon spawn sessions as the requesting user rather than LocalSystem, resolving identity by configuration, then the local requester, then an inference from the workspace that is logged as a guess and fails closed.
 :END:
 
 This milestone plan covers adding phase-oriented workflow commands to the
@@ -1283,6 +1283,16 @@ can bring it back, which is the whole point of LR1.
   makes an agent session spawned by that service run as the requesting user
   rather than SYSTEM; until it lands, a service-hosted daemon on Windows
   should not be pointed at a production enrollment.
+  *DISCHARGED BY M13, with a condition.* The SYSTEM-agent failure mode is
+  closed: under a service token =execute_agent= either resolves an identity
+  and spawns through =ah server run-as-user=, or refuses — there is no
+  branch that inherits the service token. What replaces it is an
+  availability constraint, not a privilege one: the resolved user must have
+  a live interactive logon session, so a *headless* Windows executor now
+  fails every session closed rather than running it as SYSTEM. Point a
+  service-hosted daemon at a production enrollment only where the target
+  account stays logged on (or =agent-session-user= names one that does);
+  see M13's Outstanding Tasks.
 - The generated systemd unit is the "I just enrolled this laptop" form, not
   the hardened image-baked unit in
   =packaging/sc27-base-images/ubuntu/ah-server-enrollment-agent.service=. It
@@ -1303,7 +1313,7 @@ can bring it back, which is the whole point of LR1.
 
 ** M13: spawn agent sessions as the requesting user, not the service account
 :PROPERTIES:
-:status: planned
+:status: partially_completed
 :depends_on: M12
 :END:
 
@@ -1351,25 +1361,334 @@ applied.
 
 *** Deliverables
 - [X] The identity source is decided and written down here before any code is written
-- [ ] Configuration key(s) for the identity, honouring system-wide and workspace/repo scope with the documented layer precedence
-- [ ] Local requests resolve to the requesting user without a stored credential
-- [ ] Remote requests infer from the repo/workspace, log the inference as an inference, and fail closed when it cannot be made
-- [ ] A session spawned by the service runs as the resolved user, never as LocalSystem
-- [ ] The user's profile is loaded, so agent state lands in their home rather than the service account's
-- [ ] A workspace path the resolved user cannot read fails closed, with a diagnostic naming the user and the path
-- [ ] The identity source is documented, and configurable if both are legitimate
-- [ ] The Unix path keeps behaving exactly as it does today
+- [X] Configuration key(s) for the identity, honouring system-wide and workspace/repo scope with the documented layer precedence — =agent-session-user=, a top-level key on =UiRoot= / =ah_cli::config::Config=, ENV =AH_AGENT_SESSION_USER=, pinned by =test_agent_session_user_precedence_system_repo_and_env= (unset → =None=; system scope read; repo scope narrows it; ENV outranks both; a blank value is not a pin). Listed in =SECURITY_CRITICAL_KEYS=, so =ah config --explain-security= reports a repo-scope winner as untrusted
+- [X] Local requests resolve to the requesting user without a stored credential — =WTSEnumerateSessionsW= locates the requester's EXISTING logon session and =WTSQueryUserToken= + =DuplicateTokenEx(TokenPrimary)= duplicates its token. There is deliberately NO =LogonUser= fallback anywhere in the tree: it would need a password, no decided source supplies one, and a credential store to reach a *less* certain identity is a step backwards
+- [X] Remote requests infer from the repo/workspace, log the inference as an inference, and fail closed when it cannot be made — =GetNamedSecurityInfoW(OWNER_SECURITY_INFORMATION)= + =LookupAccountSidW= on Windows, the owning uid's passwd name on Unix; logged at =WARN= with =inferred=true= and the words "INFERRED (a guess)"; an undeterminable owner is =Unresolvable=, never a fallback
+- [X] A session spawned by the service runs as the resolved user, never as LocalSystem — verified from inside a real LocalSystem service, see Verification below
+- [X] The user's profile is loaded, so agent state lands in their home rather than the service account's — =LoadUserProfileW= before the spawn, =CreateEnvironmentBlock= off the loaded token for the child's environment, =UnloadUserProfile= after. A failure is not silent: it warns that =%USERPROFILE%= / =%APPDATA%= may resolve against the service hive
+- [X] A workspace path the resolved user cannot read fails closed, with a diagnostic naming the user and the path — and the check is made *as the user* (=ImpersonateLoggedOnUser=), which is the only honest form of the question; see the note below
+- [X] The identity source is documented, and configurable if both are legitimate — [[file:Configuration.md::### Agent session identity][Configuration.md §Agent session identity]] (precedence, scoping, ENV, the security-critical status and the =enforced= recommendation), [[file:Executor-Enrollment.md][Executor-Enrollment.md §2.3.3]], =specs/Public/Schemas/config.schema.json=, and the =ah server run-as-user= row in =docs/Component-Architecture.md=
+- [ ] The Unix path keeps behaving exactly as it does today — with =agent-session-user= unset, =should_drop_to_agent(None)= looks up the same hard-coded =agent= account it always did and =agent_privilege_wrapper_for= produces the same =DirectDrop= / =SudoDrop= values, pinned by the three pre-existing wrapper tests (unchanged except for the new explicit ="agent"= argument). =service_account_kind()= is =NotAService= on every non-Windows target, so the spawn guard is inert there **Unticked: never compiled.** This host has only `x86_64-pc-windows-msvc`, so the Unix arms of `workspace_owner`, `should_drop_to_agent(Some(user))`, `unix_account_is_resolvable` and `agent_privilege_wrapper_honours_a_configured_session_user` have not been through a compiler. M12 found a real defect in exactly this kind of gap, so the reasoning is recorded as reasoning, not as evidence.
 
 *** Verification
-- [ ] E2E: a session spawned via the service writes a file owned by the requesting user, not by SYSTEM
-- [ ] E2E: a session whose resolved user cannot read the workspace fails with the diagnostic rather than succeeding with elevated rights
-- [ ] Negative test: no code path spawns an agent with the service token
+- [X] E2E: a session spawned via the service writes a file owned by the requesting user, not by SYSTEM — =a_session_spawned_by_the_service_runs_as_the_requesting_user=. Observed on an elevated Windows 11 host: the harness reported =nt authority\system=, the agent it spawned through =ah server run-as-user= reported =windows-ci-001\zahary=, the wrapper exited 0, and the file the agent wrote is not SYSTEM-owned
+- [X] E2E: a session whose resolved user cannot read the workspace fails with the diagnostic rather than succeeding with elevated rights — =a_workspace_the_resolved_user_cannot_read_fails_closed=. Observed verbatim: =M13: resolved session user 'windows-ci-001\zahary' cannot read the workspace at '...\denied-workspace': Access is denied. (os error 5). Failing closed rather than running the session with the elevated rights of the service account.= The agent's marker file was never created, and the test first asserts the LocalSystem harness CAN read that directory, so the refusal is provably about the resolved user
+- [X] Negative test: no code path *the service-hosted daemon uses* spawns an agent with the service token — structural, at the daemon's single spawn chokepoint; see below. Verification review confirmed the chokepoint claim for the daemon and found it does *not* hold for the repository as a whole; the audited exceptions are recorded under Outstanding Tasks
+
+*** Implementation Notes
+
+**** The negative requirement is enforced structurally, not by a grep
+"No code path spawns an agent with the service token" is the load-bearing
+claim, and a test that enumerates call sites is defeated by the next call
+site somebody adds. So the invariant lives where the process is actually
+born.
+
+Every agent process the enrollment daemon creates passes through
+=PassthroughRecorder::start=: =spawn_pty_backend= (Unix) and
+=spawn_piped_backend= (Windows) are the only two backends, they are
+mutually exclusive by =cfg=, and both are reachable only through =start=.
+=InVmLocalServices::execute_agent= builds a =PassthroughRecorderConfig=
+and hands it straight to =start=; an independent sweep of the daemon
+found every other child it spawns is a non-agent helper (=git=,
+=drop-privs-exec=, =read-workspace-file=, =collect-output-files=,
+=native-session-events=) and all of those are Unix-only.
+
+=start= therefore calls =ah_core::session_identity::guard_agent_spawn=,
+which asks the *operating system* — =OpenProcessToken= +
+=GetTokenInformation(TokenUser)=, compared against =S-1-5-18/19/20= — what
+account the spawning process holds, and refuses when it is a service
+account and the caller supplied no resolved identity. The refusal does
+not depend on the call site telling the truth, so a call site added
+tomorrow is covered without being named. =PassthroughRecorderConfig=
+gained a non-=Option= =spawn_identity: SpawnIdentity= whose two variants
+spell out the legal states; the illegal third state — a service spawning
+with nothing decided — is what the guard rejects.
+
+The guard is inert for every non-service caller: a developer's
+=ah task=, CI, and the whole Unix path get =NotAService= and proceed
+untouched.
+
+Note the guard is a *token* boundary, not a process boundary, and that is
+why it is sufficient for the daemon: whatever the wrapper's child goes on
+to spawn — an in-VM ACP agent launched by =ah tui acp-client=, an ACP
+=terminal/create= tool command — inherits the **resolved user's** token,
+because that is the token the child was created with. Guarding the first
+process born under the service token covers the subtree.
+
+What the chokepoint does *not* cover is the rest of the repository; see
+Outstanding Tasks.
+
+**** The invariant is only observable from SYSTEM, so there is a one-way seam
+=AH_M13_FORCE_SERVICE_ACCOUNT=1= makes =service_account_kind()= report
+=LocalSystem= on a process that is not one. It is consulted **only on the
+=NotAService= answer**, so it can turn "not a service" into "a service"
+and never the reverse — a real LocalSystem process reports =LocalSystem=
+whatever the variable says, and no value of it can disable the guard.
+=the_force_override_can_only_tighten_never_relax= pins that
+one-directionality as a property rather than a comment. Without the seam
+the invariant would only be testable from inside a Windows service, and a
+test that can only run as SYSTEM is a test that does not run.
+=m13_service_token_guard.rs= then drives the REAL chokepoint three ways:
+refused without an identity (and no child created), spawns normally WITH
+one, and untouched when not a service.
+
+**** A wrapper subcommand on Windows too, for a stronger reason than on Unix
+Unix needs =drop-privs-exec= to be a subcommand because =portable_pty=
+already installs a =pre_exec= hook and Rust's does not chain. Windows has
+no fork/exec at all: an identity switch *is* a process creation, so it
+cannot be expressed as a modification of a =std::process::Command= —
+=Command= will always call =CreateProcessW= with the caller's token.
+
+Rather than fork the recorder's Windows piped backend into a second,
+token-aware spawn path (plus a second =ChildKiller= and a second stdio
+pumping implementation), the recorder keeps spawning
+=std::process::Command= exactly as before; it just spawns
+=ah server run-as-user=, which inherits the recorder's three std handles,
+creates the agent under the resolved token with those same handles, waits,
+and exits with the agent's code. Pipes, reader threads, the =.ahr= writer,
+the follower socket and the child killer are all byte-identical to the
+pre-M13 path.
+
+The child is created =CREATE_SUSPENDED=, assigned to a job object
+carrying =JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE=, and only then resumed.
+Without the job, the recorder's =ChildKiller= — which kills the *wrapper*
+— would leave the agent orphaned and still running under a user's
+identity, which is the worst of both worlds.
+
+=lpDesktop= is set to =winsta0\default= rather than left NULL: a NULL
+=lpDesktop= inherits the *service's* window station (=Service-0x0-3e7$=),
+which the target user's token cannot open.
+
+**** Readability is checked as the user, because SYSTEM can read anything
+A LocalSystem process can read nearly every path on the machine, so
+"can the workspace be read?" asked by the service answers yes
+unconditionally and the fail-closed deliverable would be vacuous. The
+wrapper obtains the token the same credential-free way the spawn will,
+=ImpersonateLoggedOnUser=s it, opens the directory, and reverts. The E2E
+proves the distinction is real: it asserts the elevated harness CAN still
+read the directory that the resolved user cannot.
+
+When the token cannot be obtained at all the check reports "readable"
+rather than "unreadable" — the spawn fails closed on the same condition
+moments later, with a better message, and reporting "cannot check" as
+"cannot read" would mislabel the failure.
+
+**** The origin is a property of the transport, never of the payload
+=RequestOrigin= is carried on =InVmLocalServices=, set by whoever
+constructs it, and defaults to =Remote=. A request payload naming its own
+requester would be attacker-controlled, and source 2 is only trustworthy
+because *this machine* identifies the requester rather than taking their
+word for it. =Remote= is also the conservative default: it is the branch
+that must infer and may fail closed, whereas a default of =Local= would
+have let an unclassified request silently claim to know who asked.
+
+**** How the E2E gets a genuine LocalSystem context
+It registers a throwaway SCM service with a NULL =lpServiceStartName= —
+byte for byte how M12 registers the enrollment daemon — and each script
+records its own =whoami= so the test can assert the harness really is
+=nt authority\system= before asserting anything else.
+
+One wrinkle is recorded because it cost time: a =cmd.exe= ImagePath is
+not an SCM-aware service, so the SCM answers
+=ERROR_SERVICE_REQUEST_TIMEOUT= and terminates the process — and that
+termination *races the payload*. Run directly, the script completed on
+some attempts and was killed mid-way on others. The ImagePath is
+therefore a two-line stub that =start /b=s the real work as a detached
+grandchild and exits immediately: the SCM gets its prompt process exit
+and has nothing left to kill, and the grandchild inherits the LocalSystem
+token and runs to completion. The identity under test is unaffected —
+what matters is that the process invoking =ah server run-as-user= holds
+the service token, and it does.
+
+**** =windows-sys=, again zero new =Cargo.lock= entries
+=windows-sys 0.60= was already a =[target.'cfg(windows)'.dependencies]=
+entry of both =ah-cli= and =ah-core=, so the whole surface —
+=CreateProcessAsUserW=, =WTSQueryUserToken=, =LoadUserProfileW=,
+=CreateEnvironmentBlock=, =GetNamedSecurityInfoW=, the job-object calls —
+cost six added feature flags on =ah-cli= (=Win32_Security_Authorization=,
+=Win32_System_Console=, =Win32_System_Environment=,
+=Win32_System_JobObjects=, =Win32_System_RemoteDesktop=,
+=Win32_System_Threading=, =Win32_UI_Shell=) and one on =ah-core=
+(=Win32_Security=). =cargo metadata --locked= exits 0.
+
+*** Outstanding Tasks
+- *Read the matrix numbers with the confound in mind — it cost four runs to
+  find.* The gate is 101 passed / 0 skipped and the milestone MEETS it:
+  **101 passed, 0 failed, 0 skipped in 725 s**, zero requests unattributable,
+  and zero stray processes left behind. That measurement was taken on a
+  process table verified empty before the run and re-verified empty after.
+
+  Four earlier samples did NOT reach it — 96/101, 83/101, one run that
+  aborted without printing a summary, and 98/101 — and a baseline sample with
+  M13 fully reverted came back 101/101, which looked like a regression caused
+  by this milestone. It was not. A stray =cargo nextest run -p loop-modes-e2e=
+  from earlier in the session was still executing, and its 38 live processes
+  were competing with every one of those runs for the same six-way
+  concurrency budget; the baseline sample happened to land in a gap. The
+  tells were all there and all misread at first: the failing SET was
+  different every run, every individual failure passed in isolation (5/5,
+  5/5, 3/3), and no run ever contained a single "produced no request
+  attributable to".
+
+  Two lessons worth keeping. First, this suite's own instruction to run it
+  ALONE means verifying the process table, not merely refraining from
+  starting something — check for a live =cargo=/=cargo-nextest= and for
+  =ah.exe= / =llm-api-proxy.exe= / =loop_modes-*.exe= before and after.
+  Second, a red matrix here is not evidence against the change under test
+  until that check has been done: the correct first move is to read the
+  failure MESSAGE (a contention flake says =terminated= / "Session … failed";
+  the failure this suite exists to catch says "produced no request
+  attributable to"), not to bisect the diff.
+
+  What was independently excluded along the way, and is worth keeping: the
+  only M13 code on this suite's hot path is =guard_agent_spawn= inside
+  =PassthroughRecorder::start=. Its refusal text appears ZERO times in every
+  failing run's log, so it never blocked a spawn, and
+  =the_service_account_probe_leaks_no_handles= pins that 10 000 probes leak
+  no kernel handles and cost microseconds. Everything else M13 touches is not
+  reached by these tests at all.
+- *The spawn chokepoint is the daemon's, not the repository's.* Verification
+  review swept the tree and confirmed the narrow claims —
+  =spawn_pty_backend= / =spawn_piped_backend= are private, =cfg=-exclusive
+  and called only from =PassthroughRecorder::start=; =guard_agent_spawn=
+  has exactly one call site; =from_pty_master= and
+  =from_remote_command_exec= adopt an already-created child rather than
+  creating one; and =execute_agent= is the daemon's only agent-spawn path.
+  It also found the broader phrasing false: the repository creates agent
+  processes in several other places, none of which pass the guard —
+  =ah_tui::record::execute= → =PtyRecorder::spawn= (the *default*,
+  non-headless =ah agent record=), =ah_agents::traits::AgentExecutor::{exec,
+  launch}= behind =ah agent start=, =ah_agents::agent_init::
+  spawn_and_initialize= (the whole ACP stack, including =acp_pool= and the
+  access point), =parallel_query::run_agent_command= (=ah ask=),
+  =llm-api-proxy='s =raw-tls-mitm-launch= wrapper,
+  =ah-fs-snapshots-daemon='s macOS sandbox launch, the =ah-static-inject=
+  =fork=+=execve= supervisors, the =launch_for_login_with_env= credential
+  flows, and the per-agent =detect_version= probes. **No live hole
+  today**: the M12 service starts =ah server enrollment-agent=, whose only
+  agent path is =execute_agent=, so nothing running under a service token
+  reaches those paths. The residual risk is the one the structural argument
+  was meant to retire — a *future* service-hosted entry point that spawns
+  through any of the paths above is not covered, because the guard protects
+  recorder callers rather than the tree. Closing this properly means either
+  routing those paths through a common guarded spawn, or calling
+  =guard_agent_spawn= from each of them.
+- *Nothing rejects a service/privileged account as the RESOLVED identity.*
+  The guard asks whether the *spawning* process holds a service token; it
+  does not ask whether the account it was told to run as is one.
+  =resolve_session_identity= returns whatever name it is given, and
+  =guard_agent_spawn= is satisfied by =resolved().is_some()=. On Windows
+  this fails late but safely — no WTS logon session belongs to such a name,
+  so the wrapper refuses. It matters because source 3 will routinely
+  produce one: verification review had a LocalSystem service create a
+  directory and read back its owner, and the answer was
+  =BUILTIN\Administrators= (a LocalSystem token's default owner is the
+  Administrators group, not =NT AUTHORITY\SYSTEM=). So every workspace the
+  daemon itself creates infers to a *group* name — never a spawnable
+  identity, and never diagnosed as the category error it is.
+  On **Unix** it does not fail at all: with =agent-session-user = "root"=
+  on a root-running daemon, =should_drop_to_agent(Some("root"))= resolves
+  uid 0, sees =current_uid == agent_uid=, returns =None= — "no drop
+  needed" — and the agent runs as root with no wrapper and no diagnostic.
+  Since the key is repo-scoped and unclamped, that is reachable from an
+  untrusted =.agents/config.toml=. A deny-list of the well-known service
+  accounts (=S-1-5-18/19/20=, uid 0) in =resolve_session_identity= is the
+  cheap fix and belongs with the allowed-account-set design the clamp item
+  below describes.
+- *A headless Windows executor cannot run any session at all.* Fail-closed
+  is correct, but note what it costs. The daemon's origin is =Remote= by
+  default, so source 3 infers the workspace owner, and =run-as-user= then
+  needs that owner to have a **live interactive WTS logon session** —
+  =WTSQueryUserToken= duplicates an existing session's token and there is
+  deliberately no =LogonUser=. With nobody logged on, there is nothing to
+  duplicate. Source 2's console fallback does not rescue it either:
+  =WTSGetActiveConsoleSessionId= names the *console* session, so on an
+  RDP-only host it reports no user (empirically confirmed here — the
+  =obtaining_a_token_without_se_tcb_name_fails_with_a_useful_message= unit
+  test recorded "no active console session on this host" on a box where
+  =query user= plainly lists an active =rdp-tcp#0= session). So a
+  service-hosted Windows daemon is *safe* but *inert* unless an operator
+  keeps a session logged on or pins =agent-session-user= to an account that
+  is. Making it genuinely headless needs a credentialed or service-managed
+  token source, which M13 ruled out on purpose — so this is a scope
+  decision to revisit, not a defect.
+- *=unix_drop_target_for= loads the configuration on every =git= invocation.*
+  Pre-M13, =git_command_for_workspace= called =should_drop_to_agent()=,
+  which was a passwd lookup. It now calls =unix_drop_target_for=, which
+  first calls =configured_agent_session_user= — a full layered config load
+  (system + user + repo TOML) — for every git command the daemon runs, and
+  the daemon runs many. The *result* is identical with =agent-session-user=
+  unset, so behaviour is unchanged; the I/O is not. Worth a cache keyed on
+  the workspace, and worth measuring, on the first host that runs the Unix
+  path (see the next item).
+- *The Unix path is neither compiled nor run.* (The heading previously said
+  "compile-checked", which its own body contradicts; verification review
+  confirmed =rustup target list --installed= reports only
+  =x86_64-pc-windows-msvc=, so no Unix arm has been through a compiler.)
+  The implementing host was
+  Windows and only the =x86_64-pc-windows-msvc= target is installed, so the
+  Unix arms of =workspace_owner=, =should_drop_to_agent(Some(user))= and
+  =unix_drop_target_for= have NOT been built by a compiler, let alone
+  executed. Treat that as load-bearing: M12's own review found a real defect
+  in exactly the equivalent gap. The Unix arms are small and the pre-existing
+  =agent_privilege_wrapper_for= tests cover the =None= case, but the
+  =Some(user)= case is covered only by
+  =agent_privilege_wrapper_honours_a_configured_session_user=, which has also
+  never been compiled.
+- *=agent-session-user= is security-critical but not clamped.* It is in
+  =SECURITY_CRITICAL_KEYS= so =ah config --explain-security= reports a
+  repo-scope winner as untrusted, but unlike =sandbox.mode= or
+  =extras.trust.*= there is no monotonic floor narrowing it, because account
+  names have no lattice ordering — "is =alice= less privileged than =bob=?"
+  has no answer configuration can compute. A host that clones untrusted
+  repositories should pin the key with
+  =enforced = ["agent-session-user"]= at the system or user scope. A real
+  clamp would need a notion of an allowed-account set, which is a design
+  decision beyond M13's scope.
+- *Only the =ExecuteAgent= pull-RPC path resolves an identity.* That is the
+  daemon's sole agent-spawn path and it is always =Remote=, so identity source
+  2 has no *production* call site yet — it is implemented, unit-tested, and
+  exercised end-to-end through =ah server run-as-user --identity-source
+  local-requester=, but nothing in the tree constructs
+  =RequestOrigin::Local= outside tests. It becomes live the moment a local
+  transport can ask the daemon to run a session; the seam
+  (=InVmLocalServices::with_request_origin=) is in place for that.
+- *The named-pipe peer is not yet identified.* =RequestOrigin::Local= carries
+  an optional requester name, and when it is =None= the resolver falls back to
+  the machine's active console session. The precise answer —
+  =ImpersonateNamedPipeClient= on the control pipe, =SO_PEERCRED= on Unix —
+  is not wired, because there is no local transport carrying agent-execution
+  requests to wire it to (see above). The console fallback is correct for a
+  single-user workstation and wrong for a multi-session server, so this must
+  land with the local transport, not after it.
+- *The E2E switches SYSTEM → the logged-on user, not SYSTEM → a THIRD account.*
+  That is a genuine cross-identity switch and it is the switch the milestone is
+  about (service account → requesting user), but it does not prove that
+  =session_id_for_user= picks the right session out of several. Proving that
+  needs a second local account with a live *interactive* session, and while
+  =net user= can create the account, =WTSQueryUserToken= only sees WTS sessions
+  — which need a real console or RDP logon that cannot be established
+  headlessly. No second account was created, and none was left behind. The
+  matching logic is covered instead by =domain_qualified_names_match_bare_ones=
+  and =an_unknown_user_fails_closed=; a multi-session host is where this should
+  be re-verified.
+- *=LoadUserProfileW= is best-effort.* A roaming or mandatory profile can
+  refuse to load; the wrapper warns loudly and continues rather than failing
+  the session, on the grounds that a session with a slightly wrong
+  =%APPDATA%= is better than no session. If a deployment needs the opposite,
+  that should become a configuration knob rather than a silent change.
 
 *** Key Source Files
-- =crates/ah-cli/src/server/drop_privs_exec.rs=
-- =crates/ah-cli/src/server/mod.rs=
-- =crates/ah-agents/src/session.rs=
-- =specs/Public/Executor-Enrollment.md=
+- =crates/ah-core/src/session_identity.rs= — the vocabulary, the service-token probe, and =guard_agent_spawn=
+- =crates/ah-recorder/src/passthrough_recorder.rs= — =spawn_identity= on the config and the guard at the single spawn chokepoint
+- =crates/ah-cli/src/server/session_identity.rs= — the three-source resolver, the logging, and =verify_workspace_readable=
+- =crates/ah-cli/src/server/run_as_user.rs= — the Windows wrapper: token, profile, environment, job object, =CreateProcessAsUserW=
+- =crates/ah-cli/src/server/drop_privs_exec.rs=, =crates/ah-cli/src/server/mod.rs= — the Unix counterpart and the subcommand wiring
+- =crates/ah-cli/src/server/in_vm_local_services.rs= — =execute_agent= resolves before it spawns; =should_drop_to_agent= takes the configured account
+- =crates/ah-cli/src/config.rs=, =crates/ah-config-types/src/ui.rs=, =crates/ah-cli/src/config_commands.rs= — the =agent-session-user= key
+- =crates/ah-recorder/tests/m13_service_token_guard.rs= — the structural negative test
+- =crates/ah-cli/tests/session_identity_m13.rs= — the two LocalSystem E2Es
+- =specs/Public/Configuration.md= §"Agent session identity", =specs/Public/Executor-Enrollment.md= §2.3.3
 
 ** M14: every E2E test mocks the LLM provider, never the agent
 :PROPERTIES:

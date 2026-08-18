@@ -98,6 +98,25 @@ windows-sys = { version = "0.60", features = [
   # flag on the crate we already depend on rather than the
   # `windows-service` wrapper crate.
   "Win32_System_Services",
+  # M13: spawn an agent session as the resolved user instead of as the
+  # service account. `Win32_Security_Authorization` for
+  # `GetNamedSecurityInfoW` (the workspace-owner inference),
+  # `Win32_System_RemoteDesktop` for `WTSQueryUserToken` /
+  # `WTSEnumerateSessionsW` (the local-requester token, no stored
+  # credential), `Win32_UI_Shell` for `LoadUserProfileW` (so agent state
+  # lands in the user's hive, not the service account's),
+  # `Win32_System_Environment` for `CreateEnvironmentBlock`,
+  # `Win32_System_JobObjects` so killing the wrapper kills the agent, and
+  # `Win32_System_Console` for the std handles the wrapper hands down.
+  # `CreateProcessAsUserW` itself lives in `Win32_System_Threading`. See
+  # `src/server/run_as_user.rs`.
+  "Win32_Security_Authorization",
+  "Win32_System_Console",
+  "Win32_System_Environment",
+  "Win32_System_JobObjects",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_Threading",
+  "Win32_UI_Shell",
 ] }
 
 # Windows-only test helper used by
