@@ -198,6 +198,13 @@ fn terminate_grok_descendants(pid: u32) {
 fn grok_timed_out_after_plain_output(stdout: &str, stderr: &str) -> bool {
     !stdout.trim().is_empty() && stderr.trim().is_empty()
 }
+
+fn uses_recorder_screen_gate(agent_type: AgentType) -> bool {
+    matches!(
+        agent_type,
+        AgentType::Codex | AgentType::ClaudeCode | AgentType::AntiGravity
+    )
+}
 use crate::test_harness::{TestEvent, TestHarness, TestState};
 use agent_client_protocol::StopReason;
 use ah_agents::grok::MINIMAL_CONFIG_TOML as GROK_MINIMAL_CONFIG_TOML;
@@ -278,6 +285,10 @@ pub const CODEX_NATIVE_SMOKE_MODEL: &str = "gpt-5.2-codex";
 /// visible without depending on an external model catalog.
 pub const CLAUDE_NATIVE_SMOKE_MODEL: &str = "test-model";
 
+/// Model displayed by Copilot's mounted composer and served by the local
+/// OpenAI-compatible smoke scenario.
+pub const COPILOT_NATIVE_SMOKE_MODEL: &str = "gpt-4o";
+
 /// Model served by the deterministic Gemini native-TUI smoke scenario.
 ///
 /// Pinning the model keeps Gemini's direct and recorder request contracts
@@ -300,13 +311,22 @@ pub const QWEN_NATIVE_SMOKE_MODEL: &str = "qwen3.5-plus";
 /// outer interaction timeout expires.
 const COMPOSER_READINESS_CAPTURE_LIMIT: usize = 256 * 1024;
 
-/// Gemini 0.40.1 treats bracketed paste as untrusted when the headless PTY does
-/// not negotiate Kitty keyboard support. Its input component intentionally
-/// turns Enter into a newline for 40 ms after that paste, so rendered text alone
-/// is not yet proof that submission is enabled. This duration is the package's
-/// own quarantine, not a startup estimate:
+/// Gemini 0.40.1 treats bracketed paste as unsafe for 40 ms when Kitty keyboard
+/// support is unavailable, and its key parser separately turns Enter into
+/// Shift+Enter for 30 ms after an insertable key. Both comparisons include the
+/// boundary, so the harness crosses each package-owned interval by one
+/// millisecond. The paste interval is followed by an observable suffix/backspace
+/// round trip; the Enter interval starts only after the restored prompt renders:
 /// https://github.com/google-gemini/gemini-cli/blob/v0.40.1/packages/cli/src/ui/components/InputPrompt.tsx
-const GEMINI_UNTRUSTED_PASTE_SUBMIT_GUARD: Duration = Duration::from_millis(40);
+/// https://github.com/google-gemini/gemini-cli/blob/v0.40.1/packages/cli/src/ui/contexts/KeypressContext.tsx
+const GEMINI_UNSAFE_PASTE_TIMEOUT: Duration = Duration::from_millis(40);
+const GEMINI_PASTE_ACK_GUARD: Duration =
+    GEMINI_UNSAFE_PASTE_TIMEOUT.saturating_add(Duration::from_millis(1));
+const GEMINI_FAST_RETURN_TIMEOUT: Duration = Duration::from_millis(30);
+const GEMINI_TYPED_SUBMIT_GUARD: Duration =
+    GEMINI_FAST_RETURN_TIMEOUT.saturating_add(Duration::from_millis(1));
+const GEMINI_PASTE_ACK_SUFFIX: &str = "~";
+const INK_BACKSPACE: &[u8] = b"\x7f";
 
 /// One native agent launch represented independently of either PTY transport.
 ///
@@ -1512,6 +1532,40 @@ pub struct NativeTuiHarness {
     qwen_session_id: String,
 }
 
+impl Drop for NativeTuiHarness {
+    fn drop(&mut self) {
+        // Normal callers use `cleanup()`, which reports failures and reaps every
+        // component. This synchronous fallback exists for cancellation and panic:
+        // a lifecycle timeout can drop the harness before async cleanup starts,
+        // and portable-pty children are not kill-on-drop.
+        let reader_thread = self.pty_output_thread.get_mut().ok().and_then(Option::take);
+        if let Some(reader_thread) = reader_thread.as_ref() {
+            reader_thread.request_stop();
+        }
+
+        if let Some(mut child) = self.pty_child.get_mut().ok().and_then(Option::take) {
+            if let Some(pid) = child.process_id() {
+                #[cfg(unix)]
+                let _ = ah_recorder::signal_pty_process(pid, libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        self.pty_writer.get_mut().ok().and_then(Option::take);
+        self.pty_master.get_mut().ok().and_then(Option::take);
+        if let Some(reader_thread) = reader_thread {
+            let _ = reader_thread.join();
+        }
+
+        // RecorderHandle and ProxyHandle both provide process-tree-aware Drop
+        // fallbacks. Taking them here ensures those fallbacks run before any
+        // remaining harness fields are discarded.
+        self.recorder.get_mut().ok().and_then(Option::take);
+        self.proxy.get_mut().ok().and_then(Option::take);
+    }
+}
+
 impl NativeTuiHarness {
     /// Create a new NativeTuiHarness.
     #[allow(clippy::too_many_arguments)]
@@ -1759,6 +1813,69 @@ impl NativeTuiHarness {
         self.captured_output.lock().unwrap().clone()
     }
 
+    /// Project a finalized recorder-backed PTY stream into the same line buffer
+    /// consumed by [`Self::get_output_matcher_events`].
+    ///
+    /// Recorder mode owns the agent PTY, so the direct reader cannot observe its
+    /// bytes. The `.ahr` records are the durable, byte-perfect source. Replay them
+    /// through the recorder's production terminal state so cursor-addressed
+    /// repaints, scrollback, resize events, and alternate-screen exit are projected
+    /// as settled terminal rows rather than raw write fragments. Call this only
+    /// after recorder cleanup has finalized the file.
+    fn project_finalized_recorder_output(&self) -> Result<usize> {
+        anyhow::ensure!(
+            self.use_recorder,
+            "recorder output projection requires recorder mode"
+        );
+        let path = self
+            .ahr_output_file
+            .as_deref()
+            .context("recorder output projection requires an AHR output file")?;
+        let mut reader = ah_recorder::AhrReader::new(path)
+            .with_context(|| format!("open finalized recorder output {}", path.display()))?;
+        let events = reader
+            .read_all_events()
+            .with_context(|| format!("read finalized recorder output {}", path.display()))?;
+        let mut terminal = ah_recorder::TerminalState::new(
+            ah_agents::native_tui_question::SCREEN_ROWS,
+            ah_agents::native_tui_question::SCREEN_COLS,
+        );
+        let mut data_bytes = 0usize;
+        for event in events {
+            match event {
+                ah_recorder::AhrEvent::Data { data, .. } => {
+                    data_bytes += data.len();
+                    terminal.process_data(&data);
+                }
+                ah_recorder::AhrEvent::Resize { cols, rows, .. } => {
+                    terminal.resize(cols, rows);
+                }
+                _ => {}
+            }
+        }
+        anyhow::ensure!(
+            data_bytes > 0,
+            "finalized recorder output contained no PTY data: {}",
+            path.display()
+        );
+
+        let lines = (0..terminal.total_output_lines_in_memory())
+            .map(ah_recorder::InMemoryLineIndex)
+            .map(|index| terminal.line_content(index))
+            .filter(|line| !line.trim().is_empty())
+            .collect::<Vec<_>>();
+        let line_count = lines.len();
+        *self.captured_output.lock().unwrap() = lines;
+        Ok(line_count)
+    }
+
+    /// Clear process-specific terminal state before starting another run.
+    fn reset_terminal_capture(&self) {
+        self.captured_output.lock().unwrap().clear();
+        self.captured_output_bytes.lock().unwrap().clear();
+        *self.pty_output_status.lock().unwrap() = None;
+    }
+
     /// Initialize the harness (spawn proxy and agent).
     ///
     /// Note: Session watcher is NOT started here. It's started lazily in
@@ -1769,6 +1886,11 @@ impl NativeTuiHarness {
         if self.initialized.load(Ordering::Relaxed) {
             return Ok(());
         }
+
+        // Reset before any agent-specific early return. In particular, Grok's
+        // single-turn piped path never reaches direct PTY setup and must not
+        // retain output from a previous initialization of this harness.
+        self.reset_terminal_capture();
 
         info!(
             "Initializing NativeTuiHarness for agent {:?}",
@@ -1899,7 +2021,11 @@ impl NativeTuiHarness {
         if self.native_tui_question_flow
             || matches!(
                 self.agent_type,
-                AgentType::Codex | AgentType::ClaudeCode | AgentType::Gemini | AgentType::Qwen
+                AgentType::Codex
+                    | AgentType::ClaudeCode
+                    | AgentType::Gemini
+                    | AgentType::Qwen
+                    | AgentType::AntiGravity
             )
         {
             std_cmd
@@ -2067,13 +2193,17 @@ impl NativeTuiHarness {
         // Set the current directory
         cmd.cwd(&self.working_dir);
 
-        // Direct Codex, Claude, Gemini, and Qwen input is readiness-gated on the
-        // rendered composer, so each needs a reader even when callers did not
-        // request general output matching. The captured bytes remain isolated
+        // Direct Codex, Claude, Gemini, Qwen, and Copilot input is readiness-gated
+        // on the rendered composer, so each needs a reader even when callers did
+        // not request general output matching. The captured bytes remain isolated
         // inside this harness.
         let needs_composer_readiness_reader = matches!(
             self.agent_type,
-            AgentType::Codex | AgentType::ClaudeCode | AgentType::Gemini | AgentType::Qwen
+            AgentType::Codex
+                | AgentType::ClaudeCode
+                | AgentType::Gemini
+                | AgentType::Qwen
+                | AgentType::Copilot
         );
         let needs_output_reader = self.capture_terminal_output || needs_composer_readiness_reader;
 
@@ -2088,12 +2218,6 @@ impl NativeTuiHarness {
         let reader = needs_output_reader
             .then(|| pair.master.try_clone_reader().context("Failed to get PTY reader"))
             .transpose()?;
-
-        // A harness may be initialized again after cleanup. Never let an old
-        // rendered composer or reader failure satisfy/poison the new process.
-        self.captured_output.lock().unwrap().clear();
-        self.captured_output_bytes.lock().unwrap().clear();
-        *self.pty_output_status.lock().unwrap() = None;
 
         // Start the reader before the agent so no startup paint is lost. The
         // explicit child-spawn error arm below stops and joins it before any
@@ -2350,11 +2474,10 @@ impl NativeTuiHarness {
             // Gemini joins Codex and Claude on the rendered-screen gate below;
             // correctness no longer depends on a guessed Ink startup delay.
             AgentType::Gemini | AgentType::Qwen => Duration::ZERO,
-            // Copilot's Ink TUI runs offline detection, workspace init (session
-            // store), IDE-lock scan, and skill/LSP setup before its composer
-            // accepts input; under the recorder it needs a generous settle or the
-            // injected prompt is dropped and no turn is ever started.
-            AgentType::Copilot => Duration::from_millis(12000),
+            // Copilot joins the rendered-screen gate below; correctness no
+            // longer depends on waiting a guessed amount of time for its Ink
+            // composer to mount.
+            AgentType::Copilot => Duration::ZERO,
             // OpenCode's interactive TUI (RA-OpenCode consent path, recorder only)
             // performs a one-time SQLite DB migration on a fresh HOME and boots its
             // Bubble Tea UI before the composer accepts input; under the recorder it
@@ -2403,6 +2526,12 @@ impl NativeTuiHarness {
     fn drain_pty_output(&self) {
         let text = {
             let mut bytes = self.captured_output_bytes.lock().unwrap();
+            // OpenCode and Grok use native single-turn subprocesses with piped
+            // stdout/stderr instead of a PTY reader. Their output is already in
+            // `captured_output`; an empty PTY projection must not erase it.
+            if bytes.is_empty() {
+                return;
+            }
             String::from_utf8_lossy(bytes.make_contiguous()).into_owned()
         };
         let lines = text.lines().map(str::to_string).collect::<Vec<_>>();
@@ -2533,7 +2662,7 @@ impl NativeTuiHarness {
                 cmd.env("USERPROFILE", &self.working_dir);
                 cmd.env("COPILOT_PROVIDER_BASE_URL", &base_url);
                 cmd.env("COPILOT_PROVIDER_API_KEY", "test");
-                cmd.env("COPILOT_MODEL", "gpt-4o");
+                cmd.env("COPILOT_MODEL", COPILOT_NATIVE_SMOKE_MODEL);
                 cmd.env("COPILOT_PROVIDER_WIRE_API", "completions");
                 cmd.env("COPILOT_OFFLINE", "true");
             }
@@ -2804,7 +2933,7 @@ impl NativeTuiHarness {
                 let home_str = self.working_dir.to_string_lossy().to_string();
                 Ok(format!(
                     "HOME={} USERPROFILE={} COPILOT_PROVIDER_BASE_URL={} \
-                     COPILOT_PROVIDER_API_KEY=test COPILOT_MODEL=gpt-4o \
+                     COPILOT_PROVIDER_API_KEY=test COPILOT_MODEL={COPILOT_NATIVE_SMOKE_MODEL} \
                      COPILOT_PROVIDER_WIRE_API=completions COPILOT_OFFLINE=true \
                      {} --allow-all-paths --no-color",
                     shell_escape::escape(home_str.clone().into()),
@@ -5053,33 +5182,46 @@ impl NativeTuiHarness {
         }
     }
 
-    fn ink_bracketed_paste(input: &str) -> Result<Vec<u8>> {
+    fn terminal_prompt_text(input: &str) -> Result<Vec<u8>> {
         anyhow::ensure!(
             input.chars().all(|character| !character.is_control()),
             "native Ink prompt contains a terminal control character"
         );
+        Ok(input.as_bytes().to_vec())
+    }
+
+    fn ink_bracketed_paste(input: &str) -> Result<Vec<u8>> {
+        let input = Self::terminal_prompt_text(input)?;
         let mut bytes = Vec::with_capacity(input.len() + 12);
         bytes.extend_from_slice(b"\x1b[200~");
-        bytes.extend_from_slice(input.as_bytes());
+        bytes.extend_from_slice(&input);
         bytes.extend_from_slice(b"\x1b[201~");
         Ok(bytes)
     }
 
-    fn write_ink_prompt_paste(&self, input: &str) -> Result<()> {
+    fn ink_prompt_input(agent_type: AgentType, input: &str) -> Result<Vec<u8>> {
+        anyhow::ensure!(
+            matches!(agent_type, AgentType::Gemini | AgentType::Qwen),
+            "Ink prompt input is unsupported for {:?}",
+            agent_type
+        );
+        Self::ink_bracketed_paste(input)
+    }
+
+    fn write_ink_input_bytes(&self, input: &[u8], action: &str) -> Result<()> {
         anyhow::ensure!(
             matches!(self.agent_type, AgentType::Gemini | AgentType::Qwen),
-            "bracketed Ink paste is unsupported for {:?}",
+            "Ink input is unsupported for {:?}",
             self.agent_type
         );
-        let paste = Self::ink_bracketed_paste(input)?;
         let label = if matches!(self.agent_type, AgentType::Qwen) {
             "Qwen"
         } else {
             "Gemini"
         };
         if self.use_recorder {
-            self.inject_bytes_via_recorder(paste)?;
-            debug!("Sent {label} bracketed paste via recorder");
+            self.inject_bytes_via_recorder(input.to_vec())?;
+            debug!("Sent {label} {action} via recorder");
             return Ok(());
         }
 
@@ -5089,43 +5231,120 @@ impl NativeTuiHarness {
             .with_context(|| format!("{label} PTY writer not available"))?;
         write_all_pty(
             writer.as_mut(),
-            &paste,
-            &format!("Failed to paste {label} prompt to PTY"),
+            input,
+            &format!("Failed to write {label} {action} to PTY"),
         )?;
         flush_pty(
             writer.as_mut(),
-            &format!("Failed to flush {label} prompt paste"),
+            &format!("Failed to flush {label} {action}"),
         )?;
-        debug!("Sent {label} bracketed paste to direct PTY");
+        debug!("Sent {label} {action} to direct PTY");
         Ok(())
     }
 
-    fn submit_ink_prompt(&self) -> Result<()> {
-        let label = if matches!(self.agent_type, AgentType::Qwen) {
-            "Qwen"
-        } else {
-            "Gemini"
-        };
-        if self.use_recorder {
-            self.inject_bytes_via_recorder(vec![b'\r'])?;
-            debug!("Sent {label} terminal Enter via recorder");
-            return Ok(());
-        }
+    fn write_ink_prompt_paste(&self, input: &str) -> Result<()> {
+        let paste = Self::ink_prompt_input(self.agent_type, input)?;
+        self.write_ink_input_bytes(&paste, "bracketed prompt paste")
+    }
 
-        let mut writer_guard = self.pty_writer.lock().unwrap();
-        let writer = writer_guard
-            .as_mut()
-            .with_context(|| format!("{label} PTY writer not available"))?;
-        write_all_pty(
-            writer.as_mut(),
-            b"\r",
-            &format!("Failed to submit {label} prompt to PTY"),
-        )?;
-        flush_pty(
-            writer.as_mut(),
-            &format!("Failed to flush {label} terminal Enter"),
-        )?;
-        debug!("Sent {label} terminal Enter to direct PTY");
+    fn write_gemini_paste_ack_suffix(&self) -> Result<()> {
+        anyhow::ensure!(
+            matches!(self.agent_type, AgentType::Gemini),
+            "paste acknowledgement is only supported for Gemini"
+        );
+        self.write_ink_input_bytes(GEMINI_PASTE_ACK_SUFFIX.as_bytes(), "paste acknowledgement")
+    }
+
+    fn erase_gemini_paste_ack_suffix(&self) -> Result<()> {
+        anyhow::ensure!(
+            matches!(self.agent_type, AgentType::Gemini),
+            "paste acknowledgement is only supported for Gemini"
+        );
+        self.write_ink_input_bytes(INK_BACKSPACE, "paste acknowledgement backspace")
+    }
+
+    fn submit_ink_prompt(&self) -> Result<()> {
+        self.write_ink_input_bytes(b"\r", "terminal Enter")
+    }
+
+    fn gemini_acknowledged_prompt(input: &str) -> String {
+        let mut acknowledged = String::with_capacity(input.len() + GEMINI_PASTE_ACK_SUFFIX.len());
+        acknowledged.push_str(input);
+        acknowledged.push_str(GEMINI_PASTE_ACK_SUFFIX);
+        acknowledged
+    }
+
+    fn ink_paste_ack_guard(agent_type: AgentType) -> Duration {
+        if matches!(agent_type, AgentType::Gemini) {
+            GEMINI_PASTE_ACK_GUARD
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    fn ink_submit_guard(agent_type: AgentType) -> Duration {
+        if matches!(agent_type, AgentType::Gemini) {
+            GEMINI_TYPED_SUBMIT_GUARD
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    async fn wait_for_ink_prompt_render(
+        &self,
+        label: &str,
+        visible: &str,
+        absent: Option<&str>,
+        deadline: Instant,
+        phase: &str,
+    ) -> Result<()> {
+        loop {
+            let screen = self.current_terminal_screen_text().unwrap_or_default();
+            let visible_now = Self::rendered_prompt_visible(&screen, visible);
+            let absent_now =
+                absent.map(|text| !Self::rendered_prompt_visible(&screen, text)).unwrap_or(true);
+            if visible_now && absent_now {
+                return Ok(());
+            }
+            self.ensure_ink_runtime_alive(phase).await?;
+            if Instant::now() >= deadline {
+                anyhow::bail!(
+                    "{label} did not render its {phase} within 15s; latest screen:\n{screen}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn acknowledge_gemini_paste(&self, input: &str, deadline: Instant) -> Result<()> {
+        let guard = Self::ink_paste_ack_guard(self.agent_type);
+        tokio::time::sleep(guard).await;
+        self.ensure_ink_runtime_alive("after its unsafe-paste quarantine").await?;
+        let screen = self.current_terminal_screen_text().unwrap_or_default();
+        anyhow::ensure!(
+            Self::rendered_prompt_visible(&screen, input),
+            "Gemini changed its composer during the unsafe-paste quarantine; latest screen:\n{screen}"
+        );
+
+        let acknowledged = Self::gemini_acknowledged_prompt(input);
+        self.write_gemini_paste_ack_suffix()?;
+        self.wait_for_ink_prompt_render(
+            "Gemini",
+            &acknowledged,
+            None,
+            deadline,
+            "paste acknowledgement suffix",
+        )
+        .await?;
+        self.erase_gemini_paste_ack_suffix()?;
+        self.wait_for_ink_prompt_render(
+            "Gemini",
+            input,
+            Some(&acknowledged),
+            deadline,
+            "restored prompt after paste acknowledgement",
+        )
+        .await?;
         Ok(())
     }
 
@@ -5228,7 +5447,7 @@ impl NativeTuiHarness {
                 info!("injecting native mode-entry slash command: {}", cmd);
                 if matches!(self.agent_type, AgentType::Gemini | AgentType::Qwen) {
                     self.wait_for_native_composer().await?;
-                    self.send_ink_bracketed_prompt(cmd).await
+                    self.send_ink_prompt(cmd).await
                 } else {
                     self.send_pty_input(cmd)
                 }
@@ -5592,6 +5811,14 @@ impl NativeTuiHarness {
         Self::terminal_screen_text(&acc, size)
     }
 
+    fn current_terminal_screen_text(&self) -> Option<String> {
+        if self.use_recorder {
+            self.recorder_screen_text()
+        } else {
+            self.direct_screen_text()
+        }
+    }
+
     fn direct_screen_text(&self) -> Option<String> {
         use ah_agents::native_tui_question::ScreenSize;
 
@@ -5666,7 +5893,7 @@ impl NativeTuiHarness {
             && rejected.iter().all(|message| !lower.contains(message))
     }
 
-    fn ink_pasted_prompt_visible(screen: &str, input: &str) -> bool {
+    fn rendered_prompt_visible(screen: &str, input: &str) -> bool {
         let compact = |text: &str| {
             text.chars().filter(|character| !character.is_whitespace()).collect::<String>()
         };
@@ -5674,18 +5901,12 @@ impl NativeTuiHarness {
         !input.is_empty() && compact(screen).contains(&input)
     }
 
-    fn ink_submit_guard(agent_type: AgentType) -> Duration {
-        if matches!(agent_type, AgentType::Gemini) {
-            GEMINI_UNTRUSTED_PASTE_SUBMIT_GUARD
-        } else {
-            Duration::ZERO
-        }
-    }
-
-    /// Paste through Ink's bracketed-paste path, then submit only after the
-    /// current rendered screen proves that Ink committed the text. This keeps
-    /// punctuation intact without relying on an inter-key scheduling delay.
-    async fn send_ink_bracketed_prompt(&self, input: &str) -> Result<()> {
+    /// Bracket-paste through the agent's validated Ink input path, then submit
+    /// only after the current rendered screen proves that Ink committed the
+    /// exact text. Gemini additionally performs a rendered suffix/backspace
+    /// acknowledgement after its unsafe-paste quarantine; Qwen has no such
+    /// quarantine in the pinned client and retains the direct rendered gate.
+    async fn send_ink_prompt(&self, input: &str) -> Result<()> {
         let label = if matches!(self.agent_type, AgentType::Qwen) {
             "Qwen"
         } else {
@@ -5693,39 +5914,25 @@ impl NativeTuiHarness {
         };
         self.write_ink_prompt_paste(input)?;
         let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            let screen = if self.use_recorder {
-                self.recorder_screen_text().unwrap_or_default()
-            } else {
-                self.direct_screen_text().unwrap_or_default()
-            };
-            if Self::ink_pasted_prompt_visible(&screen, input) {
-                let submit_guard = Self::ink_submit_guard(self.agent_type);
-                if !submit_guard.is_zero() {
-                    tokio::time::sleep(submit_guard).await;
-                    self.ensure_ink_runtime_alive("after its pasted-prompt submit guard").await?;
-                    let guarded_screen = if self.use_recorder {
-                        self.recorder_screen_text().unwrap_or_default()
-                    } else {
-                        self.direct_screen_text().unwrap_or_default()
-                    };
-                    anyhow::ensure!(
-                        Self::ink_pasted_prompt_visible(&guarded_screen, input),
-                        "{label} changed its composer before the pasted prompt became submittable; \
-                         latest screen:\n{guarded_screen}"
-                    );
-                }
-                self.submit_ink_prompt()?;
-                return Ok(());
-            }
-            self.ensure_ink_runtime_alive("while committing its pasted prompt").await?;
-            if Instant::now() >= deadline {
-                anyhow::bail!(
-                    "{label} did not render its bracketed-paste prompt within 15s; latest screen:\n{screen}"
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        self.wait_for_ink_prompt_render(label, input, None, deadline, "bracketed-paste prompt")
+            .await?;
+
+        if matches!(self.agent_type, AgentType::Gemini) {
+            self.acknowledge_gemini_paste(input, deadline).await?;
         }
+
+        let submit_guard = Self::ink_submit_guard(self.agent_type);
+        if !submit_guard.is_zero() {
+            tokio::time::sleep(submit_guard).await;
+            self.ensure_ink_runtime_alive("after its restored-prompt submit guard").await?;
+            let guarded_screen = self.current_terminal_screen_text().unwrap_or_default();
+            anyhow::ensure!(
+                Self::rendered_prompt_visible(&guarded_screen, input),
+                "{label} changed its composer before the restored prompt became submittable; \
+                 latest screen:\n{guarded_screen}"
+            );
+        }
+        self.submit_ink_prompt()
     }
 
     fn codex_composer_ready_in_output(output: &str) -> bool {
@@ -5753,18 +5960,175 @@ impl NativeTuiHarness {
             && !lower.contains("error:")
     }
 
+    fn copilot_composer_ready_in_output(output: &str) -> bool {
+        let lower = output.to_ascii_lowercase();
+        output.contains("GitHub Copilot v1.0.40")
+            && output.contains("Describe a task to get started.")
+            && output.contains("/ commands")
+            && output.contains("? help")
+            && output.contains(COPILOT_NATIVE_SMOKE_MODEL)
+            && !lower.contains("confirm folder trust")
+            && !lower.contains("do you trust the files")
+            && !lower.contains("authentication failed")
+            && !lower.contains("error:")
+    }
+
     fn native_composer_visible(&self) -> bool {
         let ready = |output: &str| match self.agent_type {
             AgentType::Codex => Self::codex_composer_ready_in_output(output),
             AgentType::ClaudeCode => Self::claude_composer_ready_in_output(output),
             AgentType::Gemini => Self::gemini_composer_ready_on_screen(output),
             AgentType::Qwen => Self::qwen_composer_ready_on_screen(output),
+            AgentType::Copilot => Self::copilot_composer_ready_in_output(output),
             _ => false,
         };
+        self.current_terminal_screen_text().as_deref().map(ready).unwrap_or(false)
+    }
+
+    fn ensure_screen_gated_runtime_alive(&self, label: &str, phase: &str) -> Result<()> {
         if self.use_recorder {
-            self.recorder_screen_text().as_deref().map(ready).unwrap_or(false)
-        } else {
-            self.direct_screen_text().as_deref().map(ready).unwrap_or(false)
+            let failure = {
+                let mut recorder = self.recorder.lock().unwrap();
+                match recorder.as_mut() {
+                    Some(recorder) => {
+                        if recorder.is_running() {
+                            None
+                        } else {
+                            Some(format!(
+                                "{label} recorder exited {phase}; {}",
+                                recorder.output_log_hint()
+                            ))
+                        }
+                    }
+                    None => Some(format!("{label} recorder handle disappeared {phase}")),
+                }
+            };
+            if let Some(failure) = failure {
+                let screen = self.recorder_screen_text().unwrap_or_default();
+                anyhow::bail!(
+                    "{failure}\nAHR: {}\nlatest recorder screen:\n{screen}",
+                    self.ahr_output_file
+                        .as_deref()
+                        .map(Path::display)
+                        .map(|path| path.to_string())
+                        .unwrap_or_else(|| "<not configured>".to_string())
+                );
+            }
+            return Ok(());
+        }
+
+        let child_status = {
+            let mut child = self.pty_child.lock().unwrap();
+            child
+                .as_mut()
+                .map(|child| child.try_wait())
+                .transpose()
+                .with_context(|| format!("poll native {label} child {phase}"))?
+                .flatten()
+        };
+        if let Some(status) = child_status {
+            self.drain_pty_output();
+            let output = self.captured_output.lock().unwrap().join("\n");
+            anyhow::bail!(
+                "native {label} exited {phase}: {status:?}\ncaptured terminal output:\n{output}"
+            );
+        }
+
+        if let Some(reader_status) = self.pty_output_status.lock().unwrap().clone() {
+            self.drain_pty_output();
+            let output = self.captured_output.lock().unwrap().join("\n");
+            match reader_status {
+                Ok(()) => anyhow::bail!(
+                    "native {label} PTY output closed {phase}\ncaptured terminal output:\n{output}"
+                ),
+                Err(error) => anyhow::bail!(
+                    "native {label} PTY reader failed {phase}: {error}\n\
+                     captured terminal output:\n{output}"
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    fn write_screen_gated_prompt_text(&self, input: &str) -> Result<()> {
+        if self.use_recorder {
+            return self.inject_bytes_via_recorder(input.as_bytes().to_vec());
+        }
+
+        let mut writer_guard = self.pty_writer.lock().unwrap();
+        let writer = writer_guard.as_mut().context("screen-gated PTY writer not available")?;
+        write_all_pty(
+            writer.as_mut(),
+            input.as_bytes(),
+            "write screen-gated prompt text",
+        )?;
+        flush_pty(writer.as_mut(), "flush screen-gated prompt text")
+    }
+
+    fn submit_screen_gated_prompt(&self) -> Result<()> {
+        if self.use_recorder {
+            return self.inject_bytes_via_recorder(vec![b'\r']);
+        }
+
+        let mut writer_guard = self.pty_writer.lock().unwrap();
+        let writer = writer_guard.as_mut().context("screen-gated PTY writer not available")?;
+        write_all_pty(writer.as_mut(), b"\r", "submit screen-gated prompt")?;
+        flush_pty(writer.as_mut(), "flush screen-gated prompt submit")
+    }
+
+    /// Type into a mounted Codex/Claude/Copilot/AntiGravity composer and submit
+    /// only after the current rendered screen proves the complete prompt was
+    /// accepted.
+    async fn send_screen_gated_prompt(&self, input: &str) -> Result<()> {
+        self.send_screen_gated_prompt_until(input, Instant::now() + Duration::from_secs(15))
+            .await
+    }
+
+    async fn send_screen_gated_prompt_until(
+        &self,
+        input: &str,
+        operation_deadline: Instant,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            matches!(
+                self.agent_type,
+                AgentType::Codex
+                    | AgentType::ClaudeCode
+                    | AgentType::Copilot
+                    | AgentType::AntiGravity
+            ),
+            "rendered prompt gate is unsupported for {:?}",
+            self.agent_type
+        );
+        let label = match self.agent_type {
+            AgentType::Codex => "Codex",
+            AgentType::ClaudeCode => "Claude",
+            AgentType::Copilot => "Copilot",
+            AgentType::AntiGravity => "AntiGravity",
+            _ => unreachable!("validated screen-gated prompt agent"),
+        };
+        self.write_screen_gated_prompt_text(input)?;
+
+        let deadline = std::cmp::min(operation_deadline, Instant::now() + Duration::from_secs(15));
+        let wait_budget = deadline.saturating_duration_since(Instant::now());
+        loop {
+            let screen = self.current_terminal_screen_text().unwrap_or_default();
+            if Self::rendered_prompt_visible(&screen, input) {
+                self.submit_screen_gated_prompt()?;
+                info!("{label} rendered the complete prompt before terminal Enter submission");
+                return Ok(());
+            }
+            self.ensure_screen_gated_runtime_alive(
+                label,
+                "before the typed prompt became visible",
+            )?;
+            if Instant::now() >= deadline {
+                anyhow::bail!(
+                    "{label} did not render the complete typed prompt within {wait_budget:?}; \
+                     latest screen:\n{screen}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -5780,7 +6144,11 @@ impl NativeTuiHarness {
         anyhow::ensure!(
             matches!(
                 self.agent_type,
-                AgentType::Codex | AgentType::ClaudeCode | AgentType::Gemini | AgentType::Qwen
+                AgentType::Codex
+                    | AgentType::ClaudeCode
+                    | AgentType::Gemini
+                    | AgentType::Qwen
+                    | AgentType::Copilot
             ),
             "native composer gate is unsupported for {:?}",
             self.agent_type
@@ -5790,6 +6158,7 @@ impl NativeTuiHarness {
             AgentType::ClaudeCode => "Claude",
             AgentType::Gemini => "Gemini",
             AgentType::Qwen => "Qwen",
+            AgentType::Copilot => "Copilot",
             _ => unreachable!("validated composer-gated agent"),
         };
         let wait_budget = deadline.saturating_duration_since(Instant::now());
@@ -5801,73 +6170,8 @@ impl NativeTuiHarness {
 
             if matches!(self.agent_type, AgentType::Gemini | AgentType::Qwen) {
                 self.ensure_ink_runtime_alive("before composer readiness").await?;
-            } else if self.use_recorder {
-                let recorder_failure = {
-                    let mut recorder = self.recorder.lock().unwrap();
-                    match recorder.as_mut() {
-                        Some(recorder) => {
-                            if recorder.is_running() {
-                                None
-                            } else {
-                                Some(format!(
-                                    "{label} recorder exited before its composer became ready; {}",
-                                    recorder.output_log_hint()
-                                ))
-                            }
-                        }
-                        None => Some(format!(
-                            "{label} recorder handle disappeared before composer readiness"
-                        )),
-                    }
-                };
-                if let Some(failure) = recorder_failure {
-                    let screen = self.recorder_screen_text().unwrap_or_default();
-                    anyhow::bail!(
-                        "{failure}\nAHR: {}\nlatest recorder screen:\n{screen}",
-                        self.ahr_output_file
-                            .as_deref()
-                            .map(Path::display)
-                            .map(|path| path.to_string())
-                            .unwrap_or_else(|| "<not configured>".to_string())
-                    );
-                }
             } else {
-                let child_status = {
-                    let mut child = self.pty_child.lock().unwrap();
-                    child
-                        .as_mut()
-                        .map(|child| child.try_wait())
-                        .transpose()
-                        .with_context(|| {
-                            format!("poll native {label} child during composer readiness")
-                        })?
-                        .flatten()
-                };
-                if let Some(status) = child_status {
-                    self.drain_pty_output();
-                    let output = self.captured_output.lock().unwrap().join("\n");
-                    anyhow::bail!(
-                        "native {label} exited before its composer became ready: {status:?}\n\
-                     captured terminal output:\n{output}"
-                    );
-                }
-
-                let reader_status = self.pty_output_status.lock().unwrap().clone();
-                if let Some(reader_status) = reader_status {
-                    self.drain_pty_output();
-                    let output = self.captured_output.lock().unwrap().join("\n");
-                    match reader_status {
-                        Ok(()) => anyhow::bail!(
-                            "native {label} PTY output closed before its composer became ready\n\
-                         captured terminal output:\n{output}"
-                        ),
-                        Err(error) => anyhow::bail!(
-                            "native {label} PTY reader failed before its composer became ready: \
-                         {error}\n\
-                        captured terminal output:\n{output}"
-                        ),
-                    }
-                }
+                self.ensure_screen_gated_runtime_alive(label, "before composer readiness")?;
             }
 
             if Instant::now() >= deadline {
@@ -6032,10 +6336,15 @@ impl NativeTuiHarness {
                 info!("AntiGravity native-TUI composer is mounted and ready for input");
                 return Ok(());
             }
+            self.ensure_screen_gated_runtime_alive(
+                "AntiGravity",
+                "before its composer became ready",
+            )?;
             if Instant::now() >= deadline {
+                let screen = self.recorder_screen_text().unwrap_or_default();
                 anyhow::bail!(
                     "AntiGravity native-TUI composer did not become ready within 45s \
-                     (ahr={}, request_capture={})",
+                     (ahr={}, request_capture={})\nlatest recorder screen:\n{screen}",
                     self.ahr_output_file
                         .as_deref()
                         .map(|path| path.display().to_string())
@@ -6057,135 +6366,6 @@ impl NativeTuiHarness {
             self.agent_type
         );
         self.wait_for_native_composer_until(deadline).await
-    }
-
-    /// True when real Claude Code's native TUI has MOUNTED its input composer.
-    ///
-    /// Claude paints its welcome banner ("Welcome back!", the tips panel, the
-    /// model line) several seconds before the composer exists, and keystrokes
-    /// delivered in that window are silently discarded: the composer stays empty,
-    /// no turn ever starts, and the proxy never sees a request. The composer's
-    /// prompt glyph `❯` — drawn between the two full-width rules of the input box
-    /// — is the first on-screen evidence that input is accepted. Captured
-    /// first-hand from claude-code 2.1.220 driven under `ah agent record` on
-    /// Windows 11 (2026-08-17), where the blind 5s settle lost the race and the
-    /// final screen showed the banner with an EMPTY composer.
-    fn claude_composer_ready_on_screen(screen: &str) -> bool {
-        screen.contains('❯')
-    }
-
-    fn claude_composer_visible(&self) -> bool {
-        self.recorder_screen_text()
-            .as_deref()
-            .map(Self::claude_composer_ready_on_screen)
-            .unwrap_or(false)
-    }
-
-    /// Wait for real Claude's composer to finish mounting before injecting the
-    /// prompt. The caller owns the deadline so startup readiness and question
-    /// recognition share ONE bounded interaction budget instead of stacking
-    /// independent waits (same contract as [`Self::wait_for_qwen_composer_until`]).
-    async fn wait_for_claude_composer_until(&self, deadline: Instant) -> Result<()> {
-        loop {
-            if self.claude_composer_visible() {
-                info!("Claude native-TUI composer is mounted and ready for input");
-                return Ok(());
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                anyhow::bail!(
-                    "Claude native-TUI composer did not become ready before the interaction \
-                     deadline (proxy_received_request={}, ahr={}, request_log={})",
-                    self.proxy_received_agent_request(),
-                    self.ahr_output_file
-                        .as_deref()
-                        .map(|path| path.display().to_string())
-                        .unwrap_or_else(|| "<none>".to_string()),
-                    self.proxy_request_log_path().display(),
-                );
-            }
-            tokio::time::sleep(std::cmp::min(
-                Duration::from_millis(100),
-                deadline.saturating_duration_since(now),
-            ))
-            .await;
-        }
-    }
-
-    /// Inject `prompt` and CONFIRM the agent actually started a turn, re-injecting
-    /// on a bounded schedule until it does.
-    ///
-    /// A native TUI can silently swallow injected keystrokes even after its
-    /// composer has painted: nothing echoes, no turn starts, and the recording
-    /// simply stops growing. Observed first-hand for real claude-code 2.1.220
-    /// under `ah agent record` on Windows 11 (2026-08-17) — the composer was
-    /// mounted (its `❯` glyph on screen), the recorder accepted the `InjectInput`
-    /// frames, and claude neither echoed the text nor called the LLM. The same
-    /// binary, command line and injection timing work on the sibling drive, so
-    /// this is a delivery race rather than a readiness one, and an extra settle
-    /// does NOT fix it (verified with a 10s extra settle).
-    ///
-    /// The authoritative proof that the prompt landed is the mock LLM proxy
-    /// receiving the agent's request — the same signal the drive's failure
-    /// message already reports as `phase`. Re-injecting is safe precisely because
-    /// it is gated on that signal being ABSENT: if nothing reached the model, no
-    /// turn is in flight to duplicate.
-    async fn send_prompt_until_agent_requests(
-        &self,
-        prompt: &str,
-        deadline: Instant,
-    ) -> Result<()> {
-        // Long enough to cover a healthy inject → submit → first request (~3s for
-        // claude on this host) without stalling the shared interaction budget.
-        const ATTEMPT_WINDOW: Duration = Duration::from_secs(8);
-        let mut attempt = 0usize;
-        loop {
-            attempt += 1;
-            self.send_pty_input(prompt)?;
-            let window_end = std::cmp::min(Instant::now() + ATTEMPT_WINDOW, deadline);
-            loop {
-                if self.proxy_received_agent_request() {
-                    if attempt > 1 {
-                        info!(
-                            attempt,
-                            "prompt injection started a turn after re-injection"
-                        );
-                    }
-                    return Ok(());
-                }
-                let now = Instant::now();
-                if now >= window_end {
-                    break;
-                }
-                tokio::time::sleep(std::cmp::min(
-                    Duration::from_millis(200),
-                    window_end.saturating_duration_since(now),
-                ))
-                .await;
-            }
-            if Instant::now() >= deadline {
-                anyhow::bail!(
-                    "{:?} did not start a turn after {attempt} prompt injection(s) before the \
-                     interaction deadline (request_log={})",
-                    self.agent_type,
-                    self.proxy_request_log_path().display(),
-                );
-            }
-            warn!(
-                attempt,
-                agent = ?self.agent_type,
-                "injected prompt did not start a turn (no agent request); re-injecting"
-            );
-        }
-    }
-
-    /// Whether this harness can observe the agent's live screen at all — the
-    /// recorder must be in use AND writing an `.ahr`, since
-    /// [`Self::recorder_screen_text`] replays that file. Screen-gated readiness
-    /// waits must be skipped otherwise, or they would spin to their deadline on
-    /// the plain (non-recorder) paths that other native-TUI tests drive.
-    fn can_observe_recorder_screen(&self) -> bool {
-        self.use_recorder && self.ahr_output_file.is_some()
     }
 
     /// True when the recorder's live screen shows amp's MOUNTED interactive
@@ -7036,9 +7216,6 @@ impl TestHarness for NativeTuiHarness {
 
         let qwen_interaction_deadline =
             matches!(self.agent_type, AgentType::Qwen).then(|| Instant::now() + self.timeout);
-        let claude_interaction_deadline =
-            matches!(self.agent_type, AgentType::ClaudeCode).then(|| Instant::now() + self.timeout);
-
         // Capture the initial prompt BEFORE spawning the agent so command builders
         // that bake the prompt into the launch command line (RA-Goose:
         // `goose run --interactive --text "<prompt>"`) can read it. Only the first
@@ -7089,26 +7266,16 @@ impl TestHarness for NativeTuiHarness {
             } else {
                 self.wait_for_native_composer().await?;
             }
-            self.send_ink_bracketed_prompt(prompt).await?;
-        } else if matches!(self.agent_type, AgentType::Codex) {
+            self.send_ink_prompt(prompt).await?;
+        } else if matches!(
+            self.agent_type,
+            AgentType::Codex | AgentType::ClaudeCode | AgentType::Copilot
+        ) {
             self.wait_for_native_composer().await?;
-            self.send_pty_input(prompt)?;
+            self.send_screen_gated_prompt(prompt).await?;
         } else if matches!(self.agent_type, AgentType::AntiGravity) {
             self.wait_for_antigravity_composer().await?;
-            self.send_pty_input(prompt)?;
-        } else if matches!(self.agent_type, AgentType::ClaudeCode)
-            && self.can_observe_recorder_screen()
-        {
-            // Real Claude's composer mounts several seconds after its banner is
-            // painted; a blind settle races that and the prompt is dropped (empty
-            // composer, no turn, no proxy request). Gate on the composer the same
-            // way the amp/cursor/qwen arms do.
-            self.wait_for_claude_composer_until(
-                claude_interaction_deadline
-                    .context("Claude interaction deadline was not initialized")?,
-            )
-            .await?;
-            self.send_pty_input(prompt)?;
+            self.send_screen_gated_prompt(prompt).await?;
         } else if matches!(self.agent_type, AgentType::Goose)
             && self.use_recorder
             && self.native_tui_auto_answer
@@ -7205,6 +7372,11 @@ impl TestHarness for NativeTuiHarness {
         if let Err(error) = self.kill_agent().await {
             failures.push(format!("agent: {error:#}"));
         }
+        if self.capture_terminal_output && self.use_recorder {
+            if let Err(error) = self.project_finalized_recorder_output() {
+                failures.push(format!("recorder output projection: {error:#}"));
+            }
+        }
         if let Err(error) = self.kill_proxy().await {
             failures.push(format!("proxy: {error:#}"));
         }
@@ -7258,16 +7430,10 @@ impl NativeTuiHarness {
 
         if matches!(self.agent_type, AgentType::Gemini | AgentType::Qwen) {
             self.wait_for_native_composer_until(deadline).await?;
-            self.send_ink_bracketed_prompt(prompt).await?;
-        } else if matches!(self.agent_type, AgentType::ClaudeCode)
-            && self.can_observe_recorder_screen()
-        {
-            // Real Claude needs BOTH gates: its composer mounts after the banner
-            // (readiness), and even a mounted composer can silently swallow the
-            // injected keystrokes (delivery). See
-            // `send_prompt_until_agent_requests`.
-            self.wait_for_claude_composer_until(deadline).await?;
-            self.send_prompt_until_agent_requests(prompt, deadline).await?;
+            self.send_ink_prompt(prompt).await?;
+        } else if matches!(self.agent_type, AgentType::Codex | AgentType::ClaudeCode) {
+            self.wait_for_native_composer_until(deadline).await?;
+            self.send_screen_gated_prompt_until(prompt, deadline).await?;
         } else {
             self.send_pty_input(prompt)?;
         }
@@ -7277,9 +7443,12 @@ impl NativeTuiHarness {
         // and finish as soon as the current screen advances away from it. This
         // replaces the unrelated 90-second transcript search and fixed retry
         // sleeps that previously consumed the matrix timeout.
+        let mut saw_proxy_request = false;
         let mut saw_question = false;
+        let mut delivered_answer = false;
         let mut next_delivery_at = Instant::now();
         loop {
+            saw_proxy_request |= self.proxy_received_agent_request();
             let read_error = match self.current_recorded_question() {
                 Ok(Some(question)) => {
                     if !saw_question {
@@ -7293,12 +7462,16 @@ impl NativeTuiHarness {
                         self.deliver_human_answer(answer)
                             .await
                             .context("deliver answer to parked native-TUI question")?;
+                        delivered_answer = true;
                         next_delivery_at = Instant::now() + Duration::from_millis(300);
                     }
                     None
                 }
-                Ok(None) if saw_question => {
-                    info!("human native-TUI answer accepted; question surface advanced");
+                Ok(None) if saw_question && delivered_answer && saw_proxy_request => {
+                    info!(
+                        "human native-TUI prompt reached the proxy, question rendered, answer was \
+                         delivered, and the question surface advanced"
+                    );
                     return Ok(Vec::new());
                 }
                 Ok(None) => None,
@@ -7309,14 +7482,15 @@ impl NativeTuiHarness {
                 let detail = read_error
                     .map(|error| format!("; last live-recording error: {error:#}"))
                     .unwrap_or_default();
-                let phase = if self.proxy_received_agent_request() {
+                let phase = if saw_proxy_request {
                     "question-render-or-recognition (proxy received an agent request)"
                 } else {
                     "agent-startup-or-input (proxy received no agent request; parser detection was not reached)"
                 };
                 anyhow::bail!(
                     "native-TUI human question did not complete within {:?} \
-                     (rendered={saw_question}, phase={phase}){detail}",
+                     (proxy_request={saw_proxy_request}, rendered={saw_question}, \
+                      answer_delivered={delivered_answer}, phase={phase}){detail}",
                     self.timeout,
                 );
             }
@@ -7625,7 +7799,7 @@ impl NativeTuiHarnessBuilder {
             || self.agent_type.native_tui_requires_recorder();
 
         // Composer-driven prompt injection is gated on the recorder's live
-        // vt100 screen for both Codex and Claude.
+        // vt100 screen for Codex, Claude, and AntiGravity.
         // Always retain an AHR for that gate, including implicit Windows
         // recorder fallback paths whose callers did not request a recording.
         // The generated path is unique and remains inside the isolated test
@@ -7645,7 +7819,7 @@ impl NativeTuiHarnessBuilder {
             }
             Some(path) => Some(path),
             None if use_recorder
-                && matches!(self.agent_type, AgentType::Codex | AgentType::ClaudeCode) =>
+                && (uses_recorder_screen_gate(self.agent_type) || self.capture_terminal_output) =>
             {
                 let canonical_working_dir =
                     dunce::canonicalize(&working_dir).with_context(|| {
@@ -8179,7 +8353,9 @@ mod tests {
         let ready = "Gemini CLI\n? for shortcuts\n> Type your message or @path/to/file";
         let compact_ready = "press tab twice for more\n> Type your message or @path/to/file";
         let exact_paste = NativeTuiHarness::ink_bracketed_paste("What is 2+2?")?;
+        let gemini_paste_guard = NativeTuiHarness::ink_paste_ack_guard(AgentType::Gemini);
         let gemini_submit_guard = NativeTuiHarness::ink_submit_guard(AgentType::Gemini);
+        let qwen_paste_guard = NativeTuiHarness::ink_paste_ack_guard(AgentType::Qwen);
         let qwen_submit_guard = NativeTuiHarness::ink_submit_guard(AgentType::Qwen);
         let wrapped_prompt = "Gemini CLI\n> What is 2+\n2?\n? for shortcuts";
         let control_prompts = [
@@ -8206,7 +8382,9 @@ mod tests {
         log.append(format!(
             "ready={ready:?}\ncompact_ready={compact_ready:?}\nwrapped_prompt={wrapped_prompt:?}\n\
              rejected={rejected:?}\nexact_paste={exact_paste:?}\n\
+             gemini_paste_guard={gemini_paste_guard:?}\n\
              gemini_submit_guard={gemini_submit_guard:?}\n\
+             qwen_paste_guard={qwen_paste_guard:?}\n\
              qwen_submit_guard={qwen_submit_guard:?}\ncontrol_results={control_results:#?}"
         ))?;
         anyhow::ensure!(
@@ -8216,12 +8394,60 @@ mod tests {
                     .iter()
                     .all(|frame| !NativeTuiHarness::gemini_composer_ready_on_screen(frame))
                 && exact_paste == b"\x1b[200~What is 2+2?\x1b[201~"
-                && gemini_submit_guard == GEMINI_UNTRUSTED_PASTE_SUBMIT_GUARD
+                && gemini_paste_guard == GEMINI_PASTE_ACK_GUARD
+                && gemini_submit_guard == GEMINI_TYPED_SUBMIT_GUARD
+                && qwen_paste_guard.is_zero()
                 && qwen_submit_guard.is_zero()
-                && NativeTuiHarness::ink_pasted_prompt_visible(wrapped_prompt, "What is 2+2?")
-                && !NativeTuiHarness::ink_pasted_prompt_visible(wrapped_prompt, "What is 2+3?")
+                && NativeTuiHarness::rendered_prompt_visible(wrapped_prompt, "What is 2+2?")
+                && !NativeTuiHarness::rendered_prompt_visible(wrapped_prompt, "What is 2+3?")
                 && control_results.iter().all(Result::is_err),
             "Gemini readiness or terminal-interaction contract drifted; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn gemini_bracketed_paste_acknowledges_submit_races() -> Result<()> {
+        let log = NativeTuiTestLog::new("gemini_bracketed_paste_acknowledges_submit_races")?;
+        let prompt = "What is 2+2? punctuation !?[]{}";
+        let gemini_paste = NativeTuiHarness::ink_prompt_input(AgentType::Gemini, prompt)?;
+        let qwen_paste = NativeTuiHarness::ink_prompt_input(AgentType::Qwen, prompt)?;
+        let bracketed = NativeTuiHarness::ink_bracketed_paste(prompt)?;
+        let acknowledged = NativeTuiHarness::gemini_acknowledged_prompt(prompt);
+        let gemini_paste_guard = NativeTuiHarness::ink_paste_ack_guard(AgentType::Gemini);
+        let gemini_submit_guard = NativeTuiHarness::ink_submit_guard(AgentType::Gemini);
+        let acknowledged_screen = format!("Gemini CLI\n* {acknowledged}\nYOLO Ctrl+Y");
+        let restored_screen = format!("Gemini CLI\n* {prompt}\nYOLO Ctrl+Y");
+        let rejected_controls = ["line\nbreak", "escape\u{1b}[201~", "tab\tkey"]
+            .map(|input| NativeTuiHarness::ink_prompt_input(AgentType::Gemini, input));
+
+        log.append(format!(
+            "prompt={prompt:?}\ngemini_paste={gemini_paste:?}\nqwen_paste={qwen_paste:?}\n\
+             bracketed={bracketed:?}\nacknowledged={acknowledged:?}\n\
+             acknowledged_screen={acknowledged_screen:?}\nrestored_screen={restored_screen:?}\n\
+             unsafe_paste_timeout={GEMINI_UNSAFE_PASTE_TIMEOUT:?}\n\
+             gemini_paste_guard={gemini_paste_guard:?}\n\
+             fast_return_timeout={GEMINI_FAST_RETURN_TIMEOUT:?}\n\
+             gemini_submit_guard={gemini_submit_guard:?}\n\
+             acknowledgement_suffix={GEMINI_PASTE_ACK_SUFFIX:?}\n\
+             acknowledgement_backspace={INK_BACKSPACE:?}\n\
+             rejected_controls={rejected_controls:#?}"
+        ))?;
+        anyhow::ensure!(
+            gemini_paste == bracketed
+                && qwen_paste == bracketed
+                && acknowledged == format!("{prompt}{GEMINI_PASTE_ACK_SUFFIX}")
+                && GEMINI_PASTE_ACK_SUFFIX.chars().all(|character| !character.is_control())
+                && INK_BACKSPACE == b"\x7f"
+                && NativeTuiHarness::rendered_prompt_visible(&acknowledged_screen, &acknowledged,)
+                && NativeTuiHarness::rendered_prompt_visible(&restored_screen, prompt)
+                && !NativeTuiHarness::rendered_prompt_visible(&restored_screen, &acknowledged)
+                && gemini_paste_guard > GEMINI_UNSAFE_PASTE_TIMEOUT
+                && gemini_submit_guard > GEMINI_FAST_RETURN_TIMEOUT
+                && rejected_controls.iter().all(Result::is_err),
+            "Gemini paste acknowledgement could race unsafe-paste or fast-return state; {}",
             log.failure_hint()
         );
         log.append("result=ok")?;
@@ -9825,11 +10051,72 @@ mod tests {
         Ok(())
     }
 
+    /// AntiGravity always uses the recorder two-hop, and its prompt driver reads
+    /// that recorder's live screen. An omitted explicit output path must still
+    /// allocate the AHR that makes the readiness predicate observable.
+    #[tokio::test]
+    async fn antigravity_recorder_allocates_unique_workspace_readiness_ahr() -> Result<()> {
+        let log =
+            NativeTuiTestLog::new("antigravity_recorder_allocates_unique_workspace_readiness_ahr")?;
+        let temp_dir = TempDir::new().context("create AntiGravity recorder-readiness workspace")?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+
+        let first = NativeTuiHarnessBuilder::new(scenario_path.clone())
+            .agent_type(AgentType::AntiGravity)
+            .working_dir(temp_dir.path().to_path_buf())
+            .build()
+            .await
+            .with_context(|| format!("build first AntiGravity harness; {}", log.failure_hint()))?;
+        let second = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::AntiGravity)
+            .working_dir(temp_dir.path().to_path_buf())
+            .build()
+            .await
+            .with_context(|| format!("build second AntiGravity harness; {}", log.failure_hint()))?;
+        let first_ahr = first.ahr_output_file().with_context(|| {
+            format!(
+                "first recorder-backed AntiGravity harness omitted readiness AHR; {}",
+                log.failure_hint()
+            )
+        })?;
+        let second_ahr = second.ahr_output_file().with_context(|| {
+            format!(
+                "second recorder-backed AntiGravity harness omitted readiness AHR; {}",
+                log.failure_hint()
+            )
+        })?;
+        log.append(format!(
+            "first_ahr={}\nsecond_ahr={}",
+            first_ahr.display(),
+            second_ahr.display()
+        ))?;
+        anyhow::ensure!(
+            first_ahr.starts_with(temp_dir.path())
+                && second_ahr.starts_with(temp_dir.path())
+                && first_ahr.extension() == Some(std::ffi::OsStr::new("ahr"))
+                && second_ahr.extension() == Some(std::ffi::OsStr::new("ahr"))
+                && first_ahr != second_ahr,
+            "generated AntiGravity readiness AHRs were not unique workspace-contained files: \
+             first={} second={}; {}",
+            first_ahr.display(),
+            second_ahr.display(),
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
     #[test]
     fn codex_composer_readiness_rejects_partial_or_blocked_frames() -> Result<()> {
         let log =
             NativeTuiTestLog::new("codex_composer_readiness_rejects_partial_or_blocked_frames")?;
-        let ready = format!("OpenAI Codex\nmodel: {CODEX_NATIVE_SMOKE_MODEL}\n›");
+        let ready = format!(
+            "OpenAI Codex (v0.144.1)\nmodel: {CODEX_NATIVE_SMOKE_MODEL}\n› Implement {{feature}}"
+        );
+        let inserted_prompt = "Add authentication to the API - pick the approach you think is best";
+        let prompt_screen = format!(
+            "OpenAI Codex (v0.144.1)\nmodel: {CODEX_NATIVE_SMOKE_MODEL}\n› {inserted_prompt}"
+        );
         let rejected = [
             "OpenAI Codex\n›".to_string(),
             format!("model: {CODEX_NATIVE_SMOKE_MODEL}\n›"),
@@ -9839,13 +10126,63 @@ mod tests {
             ),
             format!("OpenAI Codex\nmodel: {CODEX_NATIVE_SMOKE_MODEL}\n›\nShutting down..."),
         ];
-        log.append(format!("ready={ready:?}\nrejected={rejected:?}"))?;
+        log.append(format!(
+            "ready={ready:?}\nprompt_screen={prompt_screen:?}\nrejected={rejected:?}"
+        ))?;
         anyhow::ensure!(
             NativeTuiHarness::codex_composer_ready_in_output(&ready)
+                && !NativeTuiHarness::rendered_prompt_visible(&ready, inserted_prompt)
+                && NativeTuiHarness::rendered_prompt_visible(&prompt_screen, inserted_prompt)
                 && rejected
                     .iter()
                     .all(|frame| !NativeTuiHarness::codex_composer_ready_in_output(frame)),
             "Codex readiness predicate accepted an incomplete/blocked frame; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn copilot_composer_readiness_rejects_partial_or_blocked_frames() -> Result<()> {
+        let log =
+            NativeTuiTestLog::new("copilot_composer_readiness_rejects_partial_or_blocked_frames")?;
+        let ready = format!(
+            "GitHub Copilot v1.0.40\nDescribe a task to get started.\n\
+             / commands\n? help\n{COPILOT_NATIVE_SMOKE_MODEL}"
+        );
+        let prompt = "What is 2+2?";
+        let prompt_screen = format!("{ready}\n{prompt}");
+        let rejected = [
+            format!(
+                "Describe a task to get started.\n/ commands\n? help\n\
+                 {COPILOT_NATIVE_SMOKE_MODEL}"
+            ),
+            "GitHub Copilot v1.0.40\nDescribe a task to get started.".to_string(),
+            format!(
+                "GitHub Copilot v1.0.40\nDescribe a task to get started.\n/ commands\n\
+                 ? help\n{COPILOT_NATIVE_SMOKE_MODEL}\nConfirm folder trust"
+            ),
+            format!(
+                "GitHub Copilot v1.0.40\nDescribe a task to get started.\n/ commands\n\
+                 ? help\n{COPILOT_NATIVE_SMOKE_MODEL}\nAuthentication failed"
+            ),
+            format!(
+                "GitHub Copilot v1.0.40\nDescribe a task to get started.\n/ commands\n\
+                 ? help\n{COPILOT_NATIVE_SMOKE_MODEL}\nError: provider unavailable"
+            ),
+        ];
+        log.append(format!(
+            "ready={ready:?}\nprompt_screen={prompt_screen:?}\nrejected={rejected:?}"
+        ))?;
+        anyhow::ensure!(
+            NativeTuiHarness::copilot_composer_ready_in_output(&ready)
+                && !NativeTuiHarness::rendered_prompt_visible(&ready, prompt)
+                && NativeTuiHarness::rendered_prompt_visible(&prompt_screen, prompt)
+                && rejected
+                    .iter()
+                    .all(|frame| !NativeTuiHarness::copilot_composer_ready_in_output(frame)),
+            "Copilot readiness predicate accepted an incomplete/blocked frame; {}",
             log.failure_hint()
         );
         log.append("result=ok")?;
@@ -10436,11 +10773,11 @@ mod tests {
         );
         anyhow::ensure!(
             exact_paste == b"\x1b[200~Qwen punctuation !?[]{}\x1b[201~"
-                && NativeTuiHarness::ink_pasted_prompt_visible(
+                && NativeTuiHarness::rendered_prompt_visible(
                     wrapped_prompt,
                     "Qwen punctuation !?[]{}"
                 )
-                && !NativeTuiHarness::ink_pasted_prompt_visible(
+                && !NativeTuiHarness::rendered_prompt_visible(
                     wrapped_prompt,
                     "Qwen punctuation !?[]()"
                 )
@@ -10459,11 +10796,17 @@ mod tests {
         let wrapper_only = "[stackable-hooks] resolved connect\nWhat is 2+2?";
         let signing_in = "Welcome to the Antigravity CLI. You are currently not signed in.\n\
                           Signing in...";
-        let ready = "Antigravity CLI 1.0.15\nagent-harbor@example.invalid\n\
+        let ready = "Antigravity CLI 1.1.10\nagent-harbor@example.invalid\n\
                      Agent Harbor Test\n>\n? for shortcuts";
+        let prompt = "What is 2+2?";
+        let prompt_screen = format!(
+            "Antigravity CLI 1.1.10\nagent-harbor@example.invalid\n\
+             Agent Harbor Test\n> {prompt}\n? for shortcuts"
+        );
         log.append(format!("wrapper_only={wrapper_only:?}"))?;
         log.append(format!("signing_in={signing_in:?}"))?;
         log.append(format!("ready={ready:?}"))?;
+        log.append(format!("prompt_screen={prompt_screen:?}"))?;
 
         anyhow::ensure!(
             !NativeTuiHarness::antigravity_composer_ready_on_screen(wrapper_only),
@@ -10476,8 +10819,10 @@ mod tests {
             log.failure_hint()
         );
         anyhow::ensure!(
-            NativeTuiHarness::antigravity_composer_ready_on_screen(ready),
-            "agy's signed-in composer was not recognized; {}",
+            NativeTuiHarness::antigravity_composer_ready_on_screen(ready)
+                && !NativeTuiHarness::rendered_prompt_visible(ready, prompt)
+                && NativeTuiHarness::rendered_prompt_visible(&prompt_screen, prompt),
+            "agy's signed-in composer/prompt screen was not recognized; {}",
             log.failure_hint()
         );
         log.append("result=ok")?;
@@ -10889,6 +11234,165 @@ mod tests {
             "The answer is 4.\n",
             "error\n"
         ));
+    }
+
+    #[tokio::test]
+    async fn grok_command_output_survives_empty_pty_projection() -> Result<()> {
+        let log = NativeTuiTestLog::new("grok_command_output_survives_empty_pty_projection")?;
+        let temp_dir = TempDir::new().context("create Grok command-output workspace")?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Grok)
+            .working_dir(temp_dir.path().to_path_buf())
+            .capture_terminal_output(true)
+            .build()
+            .await
+            .with_context(|| format!("build Grok output harness; {}", log.failure_hint()))?;
+
+        harness.capture_grok_output("The answer is 4.\n", "");
+        let captured = harness.get_captured_output();
+        let matcher_events = harness.get_output_matcher_events();
+        log.append(format!(
+            "captured={captured:?}\nmatcher_events={matcher_events:#?}"
+        ))?;
+        anyhow::ensure!(
+            captured == ["The answer is 4."]
+                && matcher_events.iter().any(|event| {
+                    matches!(event, TestEvent::Text { content, .. } if content.contains("The answer is 4."))
+                }),
+            "Grok's piped command output was erased or not matched; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn grok_capture_reset_discards_output_from_the_previous_run() -> Result<()> {
+        let log =
+            NativeTuiTestLog::new("grok_capture_reset_discards_output_from_the_previous_run")?;
+        let temp_dir = TempDir::new().context("create Grok capture-reset workspace")?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Grok)
+            .working_dir(temp_dir.path().to_path_buf())
+            .capture_terminal_output(true)
+            .build()
+            .await
+            .with_context(|| format!("build Grok capture-reset harness; {}", log.failure_hint()))?;
+
+        harness.capture_grok_output("stale first-run output\n", "");
+        harness.reset_terminal_capture();
+        harness.capture_grok_output("The answer is 4.\n", "");
+        let captured = harness.get_captured_output();
+        let matcher_events = harness.get_output_matcher_events();
+        log.append(format!(
+            "captured={captured:?}\nmatcher_events={matcher_events:#?}"
+        ))?;
+        anyhow::ensure!(
+            captured == ["The answer is 4."]
+                && matcher_events.iter().any(|event| {
+                    matches!(event, TestEvent::Text { content, .. } if content.contains("The answer is 4."))
+                }),
+            "Grok capture reset retained stale output or lost the new run; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recorder_ahr_output_projects_into_antigravity_matcher() -> Result<()> {
+        let log = NativeTuiTestLog::new("recorder_ahr_output_projects_into_antigravity_matcher")?;
+        let temp_dir = TempDir::new().context("create recorder projection workspace")?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let ahr_path = temp_dir.path().join("recorder-output-projection.ahr");
+        let mut writer =
+            ah_recorder::AhrWriter::create(&ahr_path, ah_recorder::WriterConfig::default())
+                .with_context(|| format!("create projection AHR; {}", log.failure_hint()))?;
+        writer.append_record(ah_recorder::Record::Resize(
+            ah_recorder::format::RecResize::new(1, 80, 24),
+        ))?;
+        writer.append_record(ah_recorder::Record::Data(ah_recorder::RecData::new(
+            2,
+            0,
+            b"\x1b[?1049h\x1b[2J\x1b[H\x1b[32m\xe2\x8f\xba The answer i\x1b[0m".to_vec(),
+        )))?;
+        writer.append_record(ah_recorder::Record::Data(ah_recorder::RecData::new(
+            3,
+            42,
+            b"\r\x1b[2K\x1b[32m\xe2\x8f\xba The answer is 4.\x1b[0m".to_vec(),
+        )))?;
+        writer.append_record(ah_recorder::Record::Data(ah_recorder::RecData::new(
+            4,
+            87,
+            b"\x1b[?1049l\r\nResume with -c".to_vec(),
+        )))?;
+        writer.finalize()?;
+
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::AntiGravity)
+            .working_dir(temp_dir.path().to_path_buf())
+            .use_recorder(true)
+            .capture_terminal_output(true)
+            .ahr_output_file(&ahr_path)
+            .build()
+            .await
+            .with_context(|| {
+                format!("build recorder projection harness; {}", log.failure_hint())
+            })?;
+        let line_count = harness
+            .project_finalized_recorder_output()
+            .with_context(|| format!("project recorder output; {}", log.failure_hint()))?;
+        let captured = harness.get_captured_output();
+        let matcher_events = harness.get_output_matcher_events();
+        log.append(format!(
+            "line_count={line_count}\ncaptured={captured:?}\nmatcher_events={matcher_events:#?}"
+        ))?;
+        anyhow::ensure!(
+            line_count >= 2
+                && captured.iter().any(|line| line.contains("⏺ The answer is 4."))
+                && captured.iter().all(|line| line.trim() != "⏺ The answer i")
+                && matcher_events.iter().any(|event| {
+                    matches!(event, TestEvent::Text { content, .. } if content == "The answer is 4.")
+                }),
+            "finalized recorder bytes did not reach the AntiGravity output matcher; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_unclosed_harness_terminates_direct_child() -> Result<()> {
+        use std::os::unix::process::CommandExt;
+
+        let log = NativeTuiTestLog::new("dropping_unclosed_harness_terminates_direct_child")?;
+        let temp_dir = TempDir::new().context("create drop-fallback workspace")?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Codex)
+            .working_dir(temp_dir.path().to_path_buf())
+            .build()
+            .await
+            .with_context(|| format!("build drop-fallback harness; {}", log.failure_hint()))?;
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "exec sleep 30"]).process_group(0);
+        let child = command.spawn().context("spawn drop-fallback child")?;
+        let pid = child.id();
+        *harness.pty_child.lock().unwrap() = Some(Box::new(WaitableChild::new(child)));
+        drop(harness);
+
+        let probe = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None);
+        log.append(format!("pid={pid}\npost_drop_probe={probe:?}"))?;
+        anyhow::ensure!(
+            matches!(probe, Err(nix::errno::Errno::ESRCH)),
+            "NativeTuiHarness Drop left direct child {pid} alive; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
     }
 
     #[tokio::test]

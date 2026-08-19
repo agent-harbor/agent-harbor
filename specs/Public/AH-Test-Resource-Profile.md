@@ -10,6 +10,65 @@ Milestone reference: **M33** in
 > `just test-in-vm` when validating the VM harness or reproducing behavior that
 > specifically requires guest isolation.
 
+## 2026-08-19 strict native-TUI smoke independent verification
+
+**Status:** independently verified; milestone checks passed. The unqualified
+Rust baseline retained only the known, separately owned Qwen snapshot-indicator
+failure.
+
+- The `matrix_native_tui` resource group remains serial (`max-threads = 1`).
+  Its default and `single` profile overrides both use 16 periods of 60 seconds,
+  or 960 seconds. This is derived from nine sequential agents at a strict
+  100-second per-agent cap plus 30 seconds of aggregate headroom (930 seconds),
+  rounded to the next 60-second nextest period. The source contract requires
+  all nine agents and treats missing prerequisites, unavailable agents, and
+  every per-agent failure as fatal.
+- Codex 0.144.1 readiness waits for the actual composer, proves the full prompt
+  is rendered before submitting Enter, and keeps proxy-request,
+  rendered-question, delivered-answer, and continuation assertions inside the
+  existing 50-second operation deadline. The focused human-question test passed
+  twice consecutively.
+- Grok 0.2.82 native single-turn stdout is no longer erased by an empty PTY
+  projection, and capture is reset before harness reuse. The focused smoke
+  passed twice consecutively while requiring real terminal output and
+  independent session-watcher/output-matcher events.
+- AntiGravity 1.1.10 now receives a unique retained AHR for screen-gated
+  readiness. Its prompt is typed only after the signed-in composer renders and
+  submitted only after the complete prompt is visible. The dedicated strict
+  proxy/transcript/terminal smoke passed twice consecutively. Its recorder AHR
+  is replayed through the production terminal projection before the
+  AntiGravity output matcher is evaluated.
+- The strict all-nine live matrix passed twice consecutively in 146.68 seconds
+  and 145.81 seconds (nextest runs
+  `0475e094-715f-482a-ab60-f95e991d5682` and
+  `cabfb0ca-9fe6-46c0-93b4-e920ae12cd5c`). Each run reported exactly one event
+  for OpenCode, Codex, Claude Code, Goose, Grok, Gemini, Qwen, Copilot, and
+  AntiGravity, with
+  `tested=9`, `failed=0`, and `unavailable=0`; neither run reached a nextest
+  timeout.
+- The full `acp-client-runs-scenario` package supplied another clean Codex,
+  Grok, AntiGravity, and all-nine run. Nextest run
+  `f3623b3b-2769-4a2c-8328-466b34777204` passed 1,345/1,345 executed tests in
+  5,934.149 seconds, with 11 tests omitted by nextest selection and no runtime
+  skips or timeouts. `target/nextest/single/junit.xml` contains 1,346 passing
+  entries including the resource-guard setup script.
+- The directly changed resource-policy package passed 814/814 tests in 305.064
+  seconds, including the focused
+  `native_tui_smoke_matrix_and_profile_timeouts_stay_aligned` contract. Rust
+  formatting and `just lint-rust` passed. Taplo passed all 268 tracked TOML
+  files; the unscoped project recipe additionally traversed generated Nix
+  `.direnv/flake-inputs` fixtures and reported their intentionally invalid TOML.
+  The scoped seven-file `prek` run passed every applicable hook.
+- The mandatory unqualified `just test-rust` default run
+  (`756a219a-d08b-46dd-a1bc-036b6f594b6d`) passed 21,988/21,989 executed tests
+  in 4,856.882 seconds, with 93 tests omitted by nextest selection and 216 broad
+  environment/explicit-gap records in `.ci-skipped-tests/report.txt`. None of
+  the required native-TUI or resource-contract selectors used a skip path. The
+  sole failure was the known separate `snapshot_indicator_qwen_tui`
+  durable-marker line-drift assertion. The platform leg
+  (`65dfef9e-fb63-4913-88be-822e7b45f08e`) passed 505/505 tests in 61.061
+  seconds with zero skips.
+
 ## Scope
 
 This document characterizes the _resource peaks_ the AH test suite

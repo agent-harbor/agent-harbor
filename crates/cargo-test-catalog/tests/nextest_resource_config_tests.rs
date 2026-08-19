@@ -146,6 +146,21 @@ const SNAPSHOT_INDICATOR_GROUP: &str = "snapshot-indicator-heavy";
 const SNAPSHOT_INDICATOR_SELECTOR: &str =
     "package(ah-tui) & binary(snapshot_indicator_integration)";
 const REMOTE_AGENT_MATRIX_SELECTOR: &str = "package(ah-cli) & binary(remote_agent_matrix)";
+const NATIVE_TUI_MATRIX_SELECTOR: &str =
+    "package(acp-client-runs-scenario) & binary(matrix_native_tui)";
+const NATIVE_TUI_MATRIX_SOURCE: &str =
+    "tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs";
+const EXPECTED_NATIVE_TUI_SMOKE_AGENTS: &[&str] = &[
+    "OpenCode",
+    "Codex",
+    "ClaudeCode",
+    "Goose",
+    "Grok",
+    "Gemini",
+    "Qwen",
+    "Copilot",
+    "AntiGravity",
+];
 const GROK_SANDBOX_PROFILE_MATRIX_SELECTOR: &str = "package(acp-client-runs-scenario) & binary(sandboxed_matrix_sandbox_properties) & test(test_grok_sandbox_profile_matrix_cell)";
 const GROK_FS_ISOLATION_MATRIX_SELECTOR: &str = "package(acp-client-runs-scenario) & binary(sandboxed_matrix_fs_isolation) & test(test_grok_write_isolation_via_rest_api)";
 const BROAD_SANDBOXED_MATRIX_SELECTOR: &str =
@@ -5736,6 +5751,298 @@ fn default_profile_does_not_cancel_tests_waiting_in_resource_groups() {
 }
 
 #[test]
+fn native_tui_smoke_matrix_and_profile_timeouts_stay_aligned() {
+    let root = workspace_root();
+    let log = write_resource_config_log(
+        &root,
+        "native-tui-smoke-matrix-timeout-contract",
+        "collecting native-TUI matrix and timeout contract evidence\n",
+    );
+    let context = || test_log_context(&log);
+    let source_path = root.join(NATIVE_TUI_MATRIX_SOURCE);
+    let source = fs::read_to_string(&source_path).unwrap_or_else(|error| {
+        panic_with_log(
+            &format!("failed to read {}: {error}", source_path.display()),
+            &log,
+        )
+    });
+    let syntax = syn::parse_file(&source).unwrap_or_else(|error| {
+        panic_with_log(
+            &format!("failed to parse {} as Rust: {error}", source_path.display()),
+            &log,
+        )
+    });
+    let matrix_function = rust_function(&syntax, "native_tui_agents").unwrap_or_else(|| {
+        panic_with_log("native_tui_agents function is missing or malformed", &log)
+    });
+    let actual_agents = rust_agent_type_variants(matrix_function).unwrap_or_else(|| {
+        panic_with_log(
+            "native_tui_agents must return a literal AgentType variant array",
+            &log,
+        )
+    });
+    let smoke_function =
+        rust_function(&syntax, "test_native_tui_multi_agent").unwrap_or_else(|| {
+            panic_with_log(
+                "test_native_tui_multi_agent function is missing or malformed",
+                &log,
+            )
+        });
+    let smoke_matrix_initializer = rust_local_initializer(smoke_function, "agent_types");
+    let smoke_outcomes_initializer = rust_local_initializer(smoke_function, "outcomes");
+    let smoke_strict_success_initializer = rust_local_initializer(smoke_function, "strict_success");
+    let smoke_top_level_macros = rust_statement_macro_names(smoke_function);
+    let lifecycle_function = rust_function(&syntax, "run_native_tui_smoke_agent")
+        .unwrap_or_else(|| panic_with_log("native-TUI lifecycle helper is missing", &log));
+    let lifecycle_deadline_initializer =
+        rust_local_initializer(lifecycle_function, "lifecycle_deadline");
+    let work_deadline_initializer = rust_local_initializer(lifecycle_function, "work_deadline");
+    let build_result_initializer = rust_local_initializer(lifecycle_function, "build_result");
+    let prompt_result_initializer = rust_local_initializer(lifecycle_function, "prompt_result");
+    let cleanup_result_initializer = rust_local_initializer(lifecycle_function, "cleanup_result");
+    let lifecycle_top_level_macros = rust_statement_macro_names(lifecycle_function);
+
+    let max_concurrency = rust_usize_constant(&syntax, "NATIVE_TUI_SMOKE_MAX_CONCURRENCY")
+        .unwrap_or_else(|| {
+            panic_with_log(
+                "NATIVE_TUI_SMOKE_MAX_CONCURRENCY must be a literal usize",
+                &log,
+            )
+        });
+    let per_agent_cap = rust_duration_secs_constant(&syntax, "NATIVE_TUI_SMOKE_PER_AGENT_CAP")
+        .unwrap_or_else(|| {
+            panic_with_log(
+                "NATIVE_TUI_SMOKE_PER_AGENT_CAP must be a literal Duration::from_secs",
+                &log,
+            )
+        });
+    let cleanup_reserve = rust_duration_secs_constant(&syntax, "NATIVE_TUI_SMOKE_CLEANUP_RESERVE")
+        .unwrap_or_else(|| {
+            panic_with_log(
+                "NATIVE_TUI_SMOKE_CLEANUP_RESERVE must be a literal Duration::from_secs",
+                &log,
+            )
+        });
+    let aggregate_timeout =
+        rust_duration_secs_constant(&syntax, "NATIVE_TUI_SMOKE_PROFILE_TIMEOUT").unwrap_or_else(
+            || {
+                panic_with_log(
+                    "NATIVE_TUI_SMOKE_PROFILE_TIMEOUT must be a literal Duration::from_secs",
+                    &log,
+                )
+            },
+        );
+    let headroom = rust_duration_secs_constant(&syntax, "NATIVE_TUI_SMOKE_TIMEOUT_HEADROOM")
+        .unwrap_or_else(|| {
+            panic_with_log(
+                "NATIVE_TUI_SMOKE_TIMEOUT_HEADROOM must be a literal Duration::from_secs",
+                &log,
+            )
+        });
+    let waves = actual_agents.len().div_ceil(max_concurrency);
+    let worst_case = per_agent_cap.saturating_mul(waves as u64).saturating_add(headroom);
+
+    let config = read_nextest_config(&root);
+    let mut profile_budgets = Vec::new();
+    for profile in ["default", "single"] {
+        let overrides = profile_overrides(&config, profile);
+        let exact_matches = overrides
+            .iter()
+            .enumerate()
+            .filter(|(_, table)| {
+                table.get("filter").and_then(toml::Value::as_str)
+                    == Some(NATIVE_TUI_MATRIX_SELECTOR)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            exact_matches.len(),
+            1,
+            "profile.{profile} must define exactly one native-TUI matrix override; {}",
+            context()
+        );
+        let (exact_index, override_table) = exact_matches[0];
+        assert_eq!(
+            override_table.get("test-group").and_then(toml::Value::as_str),
+            Some(HOST_INTERACTIVE_GROUP),
+            "profile.{profile} native-TUI matrix must retain host-interactive scheduling; {}",
+            context()
+        );
+        let broad_native_tui_index = overrides
+            .iter()
+            .position(|table| {
+                table
+                    .get("filter")
+                    .and_then(toml::Value::as_str)
+                    .is_some_and(|filter| filter.contains("binary(/native_tui/)"))
+            })
+            .unwrap_or_else(|| {
+                panic_with_log(
+                    &format!("profile.{profile} broad native-TUI override is missing"),
+                    &log,
+                )
+            });
+        assert!(
+            exact_index < broad_native_tui_index,
+            "profile.{profile} exact native-TUI timeout must precede the broad first-match override; {}",
+            context()
+        );
+        let slow_timeout = override_table
+            .get("slow-timeout")
+            .and_then(toml::Value::as_table)
+            .unwrap_or_else(|| {
+                panic_with_log(
+                    &format!("profile.{profile} native-TUI override needs slow-timeout"),
+                    &log,
+                )
+            });
+        let (period, budget) = nextest_slow_timeout_budget(slow_timeout).unwrap_or_else(|| {
+            panic_with_log(
+                &format!("profile.{profile} native-TUI slow-timeout must be valid"),
+                &log,
+            )
+        });
+        profile_budgets.push((profile, period, budget, slow_timeout.clone()));
+    }
+
+    let evidence = format!(
+        "source={}\nagents={actual_agents:?}\nagent_count={}\nmax_concurrency={max_concurrency}\n\
+         per_agent_cap_secs={per_agent_cap}\nheadroom_secs={headroom}\nworst_case_secs={worst_case}\n\
+         cleanup_reserve_secs={cleanup_reserve}\n\
+         rust_profile_timeout_secs={aggregate_timeout}\nprofile_budgets={profile_budgets:#?}\n",
+        source_path.display(),
+        actual_agents.len(),
+    );
+    fs::write(&log, evidence)
+        .unwrap_or_else(|error| panic!("failed to write {}: {error}", log.display()));
+
+    assert_eq!(
+        actual_agents.iter().map(String::as_str).collect::<Vec<_>>(),
+        EXPECTED_NATIVE_TUI_SMOKE_AGENTS,
+        "native_tui_agents must retain the established full nine-agent matrix; {}",
+        context()
+    );
+    assert!(
+        smoke_matrix_initializer
+            .is_some_and(|expression| rust_call_is(expression, "native_tui_agents")),
+        "the generic smoke test must consume the full native_tui_agents matrix directly; {}",
+        context()
+    );
+    assert!(
+        smoke_outcomes_initializer
+            .and_then(|expression| rust_method_call_in_chain(expression, "buffer_unordered"))
+            .is_some_and(|call| {
+                call.args.len() == 1
+                    && rust_path_is(&call.args[0], "NATIVE_TUI_SMOKE_MAX_CONCURRENCY")
+            }),
+        "the generic smoke test must use its contract-checked concurrency limit; {}",
+        context()
+    );
+    assert!(
+        smoke_strict_success_initializer.is_some_and(|expression| {
+            rust_call_with_path_arguments(
+                expression,
+                "native_tui_smoke_passes_strictly",
+                &["failed_count", "unavailable_count"],
+            )
+        }),
+        "the generic smoke test must aggregate both failed and unavailable agents as fatal; {}",
+        context()
+    );
+    assert!(
+        !smoke_top_level_macros
+            .iter()
+            .any(|name| name == "skip_if_binary_unavailable" || name == "skip_if_path_missing"),
+        "the strict generic smoke test must not gracefully skip missing prerequisites; {}",
+        context()
+    );
+    assert!(
+        !lifecycle_top_level_macros
+            .iter()
+            .any(|name| name == "skip_if_binary_unavailable" || name == "skip_if_path_missing"),
+        "the provider lifecycle helper must not gracefully skip failures; {}",
+        context()
+    );
+    assert!(
+        lifecycle_deadline_initializer.is_some_and(|expression| {
+            rust_deadline_adds_constant(expression, "NATIVE_TUI_SMOKE_PER_AGENT_CAP")
+        }),
+        "the provider lifecycle deadline must begin before setup and derive from the per-agent cap; {}",
+        context()
+    );
+    assert!(
+        work_deadline_initializer.is_some_and(|expression| {
+            rust_method_call_on_path_with_path_argument(
+                expression,
+                "lifecycle_deadline",
+                "checked_sub",
+                "NATIVE_TUI_SMOKE_CLEANUP_RESERVE",
+            )
+        }),
+        "the provider work deadline must reserve cleanup inside the lifecycle cap; {}",
+        context()
+    );
+    assert!(
+        build_result_initializer.is_some_and(|expression| {
+            rust_awaited_timeout_at_method(expression, "work_deadline", "build")
+        }),
+        "native-TUI harness construction must be bounded by the provider work deadline; {}",
+        context()
+    );
+    assert!(
+        prompt_result_initializer.is_some_and(|expression| {
+            rust_awaited_timeout_at_method(expression, "work_deadline", "send_prompt")
+        }),
+        "native-TUI prompt execution must be bounded by the provider work deadline; {}",
+        context()
+    );
+    assert!(
+        cleanup_result_initializer.is_some_and(|expression| {
+            rust_awaited_timeout_at_method(expression, "lifecycle_deadline", "cleanup")
+        }),
+        "native-TUI cleanup must be included in the provider lifecycle deadline; {}",
+        context()
+    );
+    assert_eq!(
+        max_concurrency,
+        1,
+        "native-TUI smoke agents must execute serially; {}",
+        context()
+    );
+    assert!(
+        cleanup_reserve < per_agent_cap,
+        "native-TUI cleanup reserve must fit inside the per-agent cap; {}",
+        context()
+    );
+    assert!(
+        worst_case <= aggregate_timeout,
+        "the Rust aggregate timeout must cover every sequential per-agent cap plus headroom; {}",
+        context()
+    );
+    let default_period = profile_budgets[0].1;
+    let rounded_worst_case = worst_case.div_ceil(default_period) * default_period;
+    assert_eq!(
+        aggregate_timeout,
+        rounded_worst_case,
+        "the Rust aggregate timeout must be the first nextest period boundary covering the matrix; {}",
+        context()
+    );
+    assert_eq!(
+        profile_budgets[0].3,
+        profile_budgets[1].3,
+        "default and focused native-TUI slow-timeout tables must stay aligned; {}",
+        context()
+    );
+    for (profile, _, budget, _) in profile_budgets {
+        assert_eq!(
+            budget,
+            aggregate_timeout,
+            "profile.{profile} native-TUI timeout must match NATIVE_TUI_SMOKE_PROFILE_TIMEOUT; {}",
+            context()
+        );
+    }
+}
+
+#[test]
 fn detected_pty_test_sources_are_accounted_for_by_resource_group() {
     let root = workspace_root();
     let config = read_nextest_config(&root);
@@ -5902,6 +6209,206 @@ fn read_toml_config(path: &Path) -> toml::Value {
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
     toml::from_str(&contents)
         .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()))
+}
+
+fn rust_function<'a>(syntax: &'a syn::File, name: &str) -> Option<&'a syn::ItemFn> {
+    syntax.items.iter().find_map(|item| match item {
+        syn::Item::Fn(function) if function.sig.ident == name => Some(function),
+        _ => None,
+    })
+}
+
+fn rust_agent_type_variants(function: &syn::ItemFn) -> Option<Vec<String>> {
+    let syn::Stmt::Expr(syn::Expr::Array(array), None) = function.block.stmts.last()? else {
+        return None;
+    };
+    array
+        .elems
+        .iter()
+        .map(|expression| {
+            let syn::Expr::Path(path) = expression else {
+                return None;
+            };
+            let mut segments = path.path.segments.iter().rev();
+            let variant = segments.next()?;
+            let agent_type = segments.next()?;
+            (agent_type.ident == "AgentType").then(|| variant.ident.to_string())
+        })
+        .collect()
+}
+
+fn rust_constant<'a>(syntax: &'a syn::File, name: &str) -> Option<&'a syn::ItemConst> {
+    syntax.items.iter().find_map(|item| match item {
+        syn::Item::Const(constant) if constant.ident == name => Some(constant),
+        _ => None,
+    })
+}
+
+fn rust_usize_constant(syntax: &syn::File, name: &str) -> Option<usize> {
+    let syn::Expr::Lit(expression) = rust_constant(syntax, name)?.expr.as_ref() else {
+        return None;
+    };
+    let syn::Lit::Int(value) = &expression.lit else {
+        return None;
+    };
+    value.base10_parse().ok()
+}
+
+fn rust_duration_secs_constant(syntax: &syn::File, name: &str) -> Option<u64> {
+    let syn::Expr::Call(call) = rust_constant(syntax, name)?.expr.as_ref() else {
+        return None;
+    };
+    let syn::Expr::Path(function) = call.func.as_ref() else {
+        return None;
+    };
+    let mut segments = function.path.segments.iter().rev();
+    if segments.next()?.ident != "from_secs" || segments.next()?.ident != "Duration" {
+        return None;
+    }
+    let mut arguments = call.args.iter();
+    let syn::Expr::Lit(expression) = arguments.next()? else {
+        return None;
+    };
+    if arguments.next().is_some() {
+        return None;
+    }
+    let syn::Lit::Int(value) = &expression.lit else {
+        return None;
+    };
+    value.base10_parse().ok()
+}
+
+fn rust_local_initializer<'a>(function: &'a syn::ItemFn, name: &str) -> Option<&'a syn::Expr> {
+    function.block.stmts.iter().find_map(|statement| {
+        let syn::Stmt::Local(local) = statement else {
+            return None;
+        };
+        let syn::Pat::Ident(pattern) = &local.pat else {
+            return None;
+        };
+        (pattern.ident == name).then(|| local.init.as_ref().map(|init| init.expr.as_ref()))?
+    })
+}
+
+fn rust_call_is(expression: &syn::Expr, function_name: &str) -> bool {
+    let syn::Expr::Call(call) = expression else {
+        return false;
+    };
+    call.args.is_empty() && rust_path_is(call.func.as_ref(), function_name)
+}
+
+fn rust_call_with_path_arguments(
+    expression: &syn::Expr,
+    function_name: &str,
+    argument_names: &[&str],
+) -> bool {
+    let syn::Expr::Call(call) = expression else {
+        return false;
+    };
+    rust_path_is(call.func.as_ref(), function_name)
+        && call.args.len() == argument_names.len()
+        && call
+            .args
+            .iter()
+            .zip(argument_names)
+            .all(|(argument, name)| rust_path_is(argument, name))
+}
+
+fn rust_statement_macro_names(function: &syn::ItemFn) -> Vec<String> {
+    function
+        .block
+        .stmts
+        .iter()
+        .filter_map(|statement| {
+            let syn::Stmt::Macro(statement) = statement else {
+                return None;
+            };
+            statement.mac.path.segments.last().map(|segment| segment.ident.to_string())
+        })
+        .collect()
+}
+
+fn rust_path_is(expression: &syn::Expr, name: &str) -> bool {
+    let syn::Expr::Path(path) = expression else {
+        return false;
+    };
+    path.path.segments.last().is_some_and(|segment| segment.ident == name)
+}
+
+fn rust_method_call_in_chain<'a>(
+    expression: &'a syn::Expr,
+    method_name: &str,
+) -> Option<&'a syn::ExprMethodCall> {
+    match expression {
+        syn::Expr::Await(expression) => {
+            rust_method_call_in_chain(expression.base.as_ref(), method_name)
+        }
+        syn::Expr::MethodCall(call) if call.method == method_name => Some(call),
+        syn::Expr::MethodCall(call) => {
+            rust_method_call_in_chain(call.receiver.as_ref(), method_name)
+        }
+        syn::Expr::Group(expression) => {
+            rust_method_call_in_chain(expression.expr.as_ref(), method_name)
+        }
+        syn::Expr::Paren(expression) => {
+            rust_method_call_in_chain(expression.expr.as_ref(), method_name)
+        }
+        syn::Expr::Try(expression) => {
+            rust_method_call_in_chain(expression.expr.as_ref(), method_name)
+        }
+        _ => None,
+    }
+}
+
+fn rust_awaited_timeout_at_method(
+    expression: &syn::Expr,
+    deadline_name: &str,
+    method_name: &str,
+) -> bool {
+    let syn::Expr::Await(awaited) = expression else {
+        return false;
+    };
+    let syn::Expr::Call(call) = awaited.base.as_ref() else {
+        return false;
+    };
+    rust_path_is(call.func.as_ref(), "timeout_at")
+        && call.args.len() == 2
+        && rust_path_is(&call.args[0], deadline_name)
+        && rust_method_call_in_chain(&call.args[1], method_name).is_some()
+}
+
+fn rust_deadline_adds_constant(expression: &syn::Expr, constant_name: &str) -> bool {
+    let syn::Expr::Binary(binary) = expression else {
+        return false;
+    };
+    matches!(binary.op, syn::BinOp::Add(_))
+        && rust_call_is(binary.left.as_ref(), "now")
+        && rust_path_is(binary.right.as_ref(), constant_name)
+}
+
+fn rust_method_call_on_path_with_path_argument(
+    expression: &syn::Expr,
+    receiver_name: &str,
+    method_name: &str,
+    argument_name: &str,
+) -> bool {
+    let Some(call) = rust_method_call_in_chain(expression, method_name) else {
+        return false;
+    };
+    rust_path_is(call.receiver.as_ref(), receiver_name)
+        && call.args.len() == 1
+        && rust_path_is(&call.args[0], argument_name)
+}
+
+fn nextest_slow_timeout_budget(slow_timeout: &toml::Table) -> Option<(u64, u64)> {
+    let period = slow_timeout
+        .get("period")
+        .and_then(toml::Value::as_str)
+        .and_then(|value| parse_timeout_duration(value).ok())?
+        .as_secs();
+    let terminate_after = slow_timeout.get("terminate-after").and_then(toml::Value::as_integer)?;
+    let terminate_after = u64::try_from(terminate_after).ok()?;
+    Some((period, period.saturating_mul(terminate_after)))
 }
 
 fn preceding_test_group_overrides<'a>(

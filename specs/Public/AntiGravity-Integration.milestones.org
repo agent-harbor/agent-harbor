@@ -405,7 +405,9 @@
 
 ** M12: Native TUI Harness Matrix Extension
    :PROPERTIES:
-   :status: partially_completed
+   :status: done
+   :completed: 2026-08-19
+   :independent_verification: passed
    :depends_on: M8 M9 M10
    :END:
 
@@ -413,15 +415,14 @@
 
 *** Deliverables
     - [X] Add AntiGravity to `matrix_native_tui.rs` agent vectors.
-    - [ ] Verify session watcher + output matcher event parity in native mode —
-      NOT IMPLEMENTED for AntiGravity. Existing simple-text coverage targets
-      Grok, while the removed AntiGravity placeholder invoked no harness.
+    - [X] Verify session watcher + output matcher event parity in native mode.
 
 *** Verification
     - test_name: matrix_native_tui_simple_text_agy
       description: Native TUI harness captures AntiGravity session events for simple_text
-      status: pending
-      notes: NOT IMPLEMENTED. The removed placeholder invoked no harness and asserted nothing. agy exposes no endpoint override, so the test must exercise the recorder two-hop's transparent connect-redirect with a real agy and a PTY.
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
+      notes: Independently verified 2026-08-19 against agy 1.1.10. The strict test exercises the real recorder two-hop and transparent connect-redirect, requires a non-empty local proxy request log, and validates =The answer is 4.= independently from the AntiGravity transcript watcher and the AntiGravity output matcher over the finalized recorder PTY projection. Retained AHR terminal evidence remains additive. The dedicated test and strict all-nine matrix each passed twice consecutively in focused runs, then passed again in the full package and unqualified workspace runs.
 
 ** M13: Launcher, Recording, and Sandbox Matrix Extension
    :PROPERTIES:
