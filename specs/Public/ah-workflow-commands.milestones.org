@@ -2921,3 +2921,52 @@ judgment about the work, resolved against a mapping the user wrote.
 Keep the indirection even when a deployment has exactly one agent —
 collapsing it there would mean the API shape changes when a second
 agent is added.
+
+** M20: the scenario format can drive a full orchestration session
+:PROPERTIES:
+:status: planned
+:depends_on: M14
+:END:
+
+M15-M19 are tested by scripting the MANAGER'S DECISIONS, not by calling
+endpoints. Under the M14 policy the Manager is a real agent process
+against the MITM proxy, so the scenario file has to supply what the
+model would have thought and done. See
+[[file:E2E-Orchestration-SDK-Testing-Design.md][E2E-Orchestration-SDK-Testing-Design.md]]
+for the full design; this milestone closes the three format gaps that
+design identified by reading =ah-scenario-format= rather than assuming.
+
+Most of the machinery is already there and is NOT re-built here:
+=think= / =assistant= / =agentToolUse= / =agentEdits= / =toolResult= /
+=error= give scripted cognition; =promptContains= (all-of) and
+=promptExcludes= route by CONTENT rather than arrival order;
+=parentWaitsForTerminalAfterTool= + =parentRole= give a causal barrier
+across concurrent rollouts, already exercised with one parent and two
+children.
+
+*** Deliverables
+- [ ] Token usage becomes a DIRECTIVE, not only an assertion. =TokenUsage= today appears only in =AcpSessionAssertion= and =ExpectedPromptResponse= — what the agent is expected to REPORT — while the =usage= blocks =llm-api-proxy= emits are hardcoded literals. A scenario must be able to script "this turn burned N tokens", or no M17 budget test can be written at all
+- [ ] The causal barrier composes across MORE THAN ONE level, so a grandparent can wait on a grandchild through an intermediate role. Program mode is manager → authored program → graph nodes → sub-sessions, which is four levels with fan-out at the third and fourth
+- [ ] Whether it already composes is established BY A TEST THAT FAILS WITHOUT IT, not by reading the implementation and concluding it probably works
+- [ ] A role can match a dynamic sibling SET — =pipeline= over N milestones produces N structurally identical nodes differing only by an interpolated id — via generated roles or a pattern-matching role holding per-match state
+- [ ] The harness REFUSES a role that declares no content predicate rather than falling back to arrival order, so an ordinal match cannot be reintroduced by omission
+- [ ] Placement is observable to the test and NOT to the client: a scenario can assert which executor and tier ran a node, through the same server-side record M19 keeps hidden from SDK responses
+
+*** Verification
+- [ ] Test: a scenario scripts per-turn token usage and the task's =GET /budget= reflects exactly it — the gap that blocks every M17 case, asserted directly rather than through a budget behaviour that could pass for another reason
+- [ ] Test: a four-level rollout (manager → program → node → reviewer) completes deterministically, and the SAME scenario fails when the multi-level barrier is disabled. Both halves are the deliverable; the passing half alone would not distinguish a real barrier from a lucky scheduler
+- [ ] Test: a =pipeline= of N milestones is driven by ONE role definition and the graph's width comes from the input, asserted by running the same scenario at two widths without editing the role
+- [ ] Test: a role with neither =promptContains= nor =promptExcludes= is rejected at scenario load with a message naming the role
+- [ ] SOAK: the fan-out scenario passes repeatedly under the =single= nextest profile AND the default multi-threaded one. Arrival order differs between them, which is precisely what an ordinal match would hide — and is how the loop-mode matrix's 101/101 turned out to be luck rather than proof
+
+*** Implementation Details
+The determinism rule is CONTENT-KEYED, NEVER ARRIVAL-ORDER-KEYED, and
+the format is already built that way. The risk this milestone manages
+is regression by convenience: under fan-out the tempting shortcut is
+"answer the third request", which passes locally, flakes in CI, and
+gets fixed with a retry rather than a predicate.
+
+Genuine ordering that is part of the contract — a supervisor must not
+run before its reviewers — is expressed with the causal barrier, which
+states causality, rather than by relying on the scheduler to happen to
+produce it.
