@@ -162,8 +162,14 @@ mod tests {
 
     #[test]
     fn parses_quoted_and_unquoted_values() {
-        assert_eq!(parse_kv(r#"path = "C:\a b\x.exe""#), Some(("path", r"C:\a b\x.exe".into())));
-        assert_eq!(parse_kv("path = C:/x.exe"), Some(("path", "C:/x.exe".into())));
+        assert_eq!(
+            parse_kv(r#"path = "C:\a b\x.exe""#),
+            Some(("path", r"C:\a b\x.exe".into()))
+        );
+        assert_eq!(
+            parse_kv("path = C:/x.exe"),
+            Some(("path", "C:/x.exe".into()))
+        );
         assert_eq!(parse_kv("   "), None);
         assert_eq!(parse_kv("# comment"), None);
         assert_eq!(parse_kv("nonsense"), None);

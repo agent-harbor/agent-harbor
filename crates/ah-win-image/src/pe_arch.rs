@@ -144,10 +144,22 @@ mod tests {
 
     #[test]
     fn classifies_known_machine_values() {
-        assert_eq!(arch_from_machine(IMAGE_FILE_MACHINE_I386), ExecutableArch::Bits32);
-        assert_eq!(arch_from_machine(IMAGE_FILE_MACHINE_ARMNT), ExecutableArch::Bits32);
-        assert_eq!(arch_from_machine(IMAGE_FILE_MACHINE_AMD64), ExecutableArch::Bits64);
-        assert_eq!(arch_from_machine(IMAGE_FILE_MACHINE_ARM64), ExecutableArch::Bits64);
+        assert_eq!(
+            arch_from_machine(IMAGE_FILE_MACHINE_I386),
+            ExecutableArch::Bits32
+        );
+        assert_eq!(
+            arch_from_machine(IMAGE_FILE_MACHINE_ARMNT),
+            ExecutableArch::Bits32
+        );
+        assert_eq!(
+            arch_from_machine(IMAGE_FILE_MACHINE_AMD64),
+            ExecutableArch::Bits64
+        );
+        assert_eq!(
+            arch_from_machine(IMAGE_FILE_MACHINE_ARM64),
+            ExecutableArch::Bits64
+        );
         assert_eq!(arch_from_machine(0x1234), ExecutableArch::Unknown(0x1234));
     }
 
