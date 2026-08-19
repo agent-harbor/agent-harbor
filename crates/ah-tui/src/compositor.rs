@@ -287,7 +287,7 @@ impl ViewCompositor {
             if !h.interactive {
                 continue;
             }
-            if h.pane.master_fd().is_some() {
+            if h.pane.has_pty() {
                 // Drain all currently available output even after child exit:
                 // process status and final PTY delivery are independent events.
                 loop {

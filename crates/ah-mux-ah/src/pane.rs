@@ -441,6 +441,23 @@ impl AhPane {
         self.master_fd.as_ref().map(|fd| fd.as_raw_fd())
     }
 
+    /// Whether this pane currently owns a PTY master to read from.
+    ///
+    /// The descriptor itself (`master_fd`) is a Unix concept and only compiles
+    /// there, so callers that merely need "is there anything to drain" must ask
+    /// this instead — otherwise they build on Unix and fail to compile on
+    /// Windows. Non-Unix panes never spawn a PTY, so this is always false there.
+    pub fn has_pty(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.master_fd.is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
     /// Check if the pane process is running
     pub fn is_running(&self) -> bool {
         self.state == PaneState::Running
