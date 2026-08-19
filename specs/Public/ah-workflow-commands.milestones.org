@@ -2844,3 +2844,80 @@ surface they demonstrate — they are the shipped loops the loop-mode
 matrix tests. That property is worth protecting: an example directory
 populated with hand-written samples instead of the real loops would rot
 exactly the way the raw-HTTP prompt did.
+
+** M19: work declares what it needs; the server places it
+:PROPERTIES:
+:status: planned
+:depends_on: M16
+:END:
+
+Some work cannot run just anywhere. An MSI must be built on Windows, a
+Metal shader test needs =gpu.metal=, a desktop-automation check needs a
+display. Today a Manager cannot say so, and the failure is not that it
+is safely confined — it is that the Windows build lands on a Linux
+executor and the failure is reported as a code defect.
+
+The capability machinery already exists and is unreached from here.
+[[file:Executor-Enrollment.md][Executor-Enrollment.md]] §6.8 defines the
+feature catalog (=os.*=, =gpu.cuda=, =gpu.metal=, =vm.kvm=,
+=desktop.automation= with an =os= attribute, =container.docker=,
+=messaging.imessage=), =SessionSpec.required_features= with =version_req=
+and =attribute_constraints=, the placement loop, and
+=NoMatchingExecutor { unmet }=. Three layers above it cannot express a
+requirement, so none of it is reachable by a plan:
+
+1. The public REST create-task =fleet= block carries only =mode=,
+   =shape= (OS counts), =requiredHosts=, =optionalHosts=, =leader=. There
+   is no capability field, so not even the USER can say "this task needs
+   a CUDA executor" — only "give me a macOS one" or "give me host X".
+   =required_features= exists solely on the internal =SessionSpec=,
+   populated by the provisioning host from the sandbox profile and the
+   delegated-agent record.
+2. =POST /tasks/{id}/sub-sessions= inherits infrastructure wholesale, so
+   a sub-session cannot differ from its parent in placement.
+3. A milestone cannot declare a platform at all —
+   [[file:../../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
+   supports =:status:=, =:depends_on:=, =:external_prereqs:= and
+   =:complexity:=, and nothing else.
+
+The rule this milestone implements is REQUIREMENTS, NOT RESOURCES: work
+declares what it needs, never which machine or model to use. The
+envelope holds because the reachable set is fixed at task creation — a
+Manager requiring =gpu.cuda= on a CUDA-less fleet gets a placement
+failure naming the unmet feature, not a GPU. That is a materially
+weaker and more useful claim than the one this campaign's spec made
+until now, which was that a node may not name a model or an executor
+at all.
+
+*** Deliverables
+- [ ] =RequiredFeature= reaches the public API: create-task gains a capability constraint alongside =fleet=, so a USER can express "needs CUDA" and not only "needs macOS" or "needs host X"
+- [ ] =spawnSession= and graph nodes accept =requires: RequiredFeature[]=, matched against the fleet the task was created with, using the EXISTING placement loop rather than a second one
+- [ ] Unsatisfiable placement fails with =NoMatchingExecutor= naming the unmet feature and reaches the Manager as a typed error, not as a session that ran somewhere wrong
+- [ ] =spawnSession= and graph nodes accept =tier=, resolved through the task's =agents[]=; the Manager never learns which agent or model backs a tier and cannot name one directly
+- [ ] =agents[]= gains the tier mapping at task creation; a task that declares no tiers resolves every tier to its single agent, so existing tasks keep working unchanged
+- [ ] Milestone files gain =:requires:= (capability list) — the property set is deliberately minimal and Milestones-Files.md forbids effort/time properties, so this addition is justified in that file on the ground that a platform requirement is a property of the WORK rather than an estimate of it
+- [ ] =:complexity:= drives tier selection in addition to =--milestone-strategy=, via an operator-configured mapping rather than a hardcoded one — a =large= milestone gets the heavy tier, a =small= one the cheap tier
+- [ ] The Manager still cannot enumerate the fleet or the agent set: =requires= and =tier= are write-only inputs to placement, and no SDK response discloses which executor or model was chosen
+
+*** Verification
+- [ ] Integration test: a node requiring =os.windows= on a fleet with a Windows executor lands there; on a fleet without one it fails placement with =os.windows= named in =unmet=. Both halves are the milestone — the second is what today's silent mis-placement looks like when fixed
+- [ ] Integration test: a =large= milestone resolves to the heavy tier and a =small= one to the cheap tier, through the operator's mapping and not a hardcoded table
+- [ ] Integration test: a task declaring a single agent resolves EVERY tier to it, so no existing task changes behavior
+- [ ] SECURITY test: =requires= cannot extend the envelope — a node requiring a feature no fleet member advertises gets a placement failure, never a provisioned executor. This is the property that makes per-node selection safe, so it is asserted rather than argued
+- [ ] SECURITY test: =tier= cannot name a model outside =agents[]=; an unknown tier is refused rather than falling back to the most capable agent (a fallback to "best" would be a privilege escalation with a friendly name)
+- [ ] Integration test: no SDK response discloses the executor host or the model that ran a node
+- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+
+*** Implementation Details
+Reuse =Executor-Enrollment.md='s placement loop. A second matcher that
+disagrees with the first about =version_req= or =attribute_constraints=
+is the same failure mode as two implementations of a naming contract,
+and it would disagree in the direction that places work rather than
+refusing it.
+
+The tier indirection is what makes model selection safe to delegate. A
+Manager naming =o3= is an escalation; a Manager naming =heavy= is a
+judgment about the work, resolved against a mapping the user wrote.
+Keep the indirection even when a deployment has exactly one agent —
+collapsing it there would mean the API shape changes when a second
+agent is added.
