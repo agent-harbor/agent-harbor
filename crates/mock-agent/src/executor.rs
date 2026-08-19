@@ -1453,6 +1453,10 @@ fn push_actions_for_event(
                         },
                         meta: meta.clone(),
                     }),
+                    // A directive to the mocked PROVIDER about what the turn
+                    // cost. It has no ACP surface: the agent reports usage from
+                    // what the provider told it, and this mock is the agent.
+                    ResponseElement::Usage { .. } => {}
                 }
             }
         }

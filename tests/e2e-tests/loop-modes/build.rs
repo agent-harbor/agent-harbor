@@ -146,6 +146,16 @@ const MODES: &[Mode] = &[
         wired: true,
         blocked_on: "",
     },
+    // The same campaign as `design_rigid`, driven by ONE role definition per
+    // phase and run at two widths without editing the scenario. See
+    // `drive_design_fanout` for why a single width proves nothing about where
+    // the fan-out came from.
+    Mode {
+        ident: "design_fanout",
+        driver: "drive_design_fanout",
+        wired: true,
+        blocked_on: "",
+    },
 ];
 
 fn main() {

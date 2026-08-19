@@ -32,6 +32,11 @@ server:
   llmApiStyle: anthropic
   roles:
     main_agent:
+      # Routed by the harness's `test-key-main_agent` API key, NOT by what the
+      # prompt says. Declared explicitly because a role that names no predicate
+      # at all is refused at load: that omission is how ordinal matching gets
+      # back in.
+      matchApiKey: true
       llmApiStyle: anthropic
     sub_agent:
       llmApiStyle: anthropic

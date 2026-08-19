@@ -255,6 +255,31 @@ filter = '''
 test-group = 'shared-pgcrypto-authority'
 
 [[profile.default.overrides]]
+# `design_fanout` runs the SAME campaign twice, at two different widths, because
+# one width cannot show where the fan-out came from — a fixture with a role per
+# style agrees with a 2-wide input whether or not the loop read the flag. So it
+# is a 2-concept campaign plus a 3-concept one in a single case: five explore
+# sessions, ten reviews and five refinements, each a real agent launch. It lands
+# around 280s on a debug build against the mocked provider run alone, and 515s
+# for `copilot` with three of them in flight, so it gets three times the matrix's
+# budget rather than being split into two cases that could not compare their
+# results.
+#
+# Declared BEFORE the package-wide override below: nextest applies the FIRST
+# matching override, so a more specific one placed after it never runs.
+#
+# But NOT before the two overrides above it, and that is a checked invariant
+# rather than a preference: `nextest_resource_config_tests` asserts that the
+# production WebUI CSR build is override [0] and that nothing but it precedes
+# the `shared-pgcrypto-authority` allowlist. Putting these two loop-mode
+# overrides at the head of the list — which is the obvious way to satisfy the
+# "before the package-wide one" rule — fails both of those tests. The rule is
+# relative to the package-wide override, not absolute.
+filter = 'package(loop-modes-e2e) & test(/design_fanout/)'
+test-group = 'loop-modes-e2e'
+slow-timeout = { period = "60s", terminate-after = 15, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # See the `loop-modes-e2e` group above: a cold daemon plus a full loop is
 # comfortably a 30s test on a debug build, so the default "slow at 30s, dead at
 # 60s" would kill healthy cases. The cap still fails a genuinely wedged loop.
@@ -265,9 +290,18 @@ test-group = 'shared-pgcrypto-authority'
 # Manager heartbeat, each an agent session with its own launch, and
 # `ah spec refine --loop smart` runs four review rounds. Both land around 70-150s
 # on a debug build with the group at two threads.
+#
+# Raised from 5 periods to 8 after `design_fanout` joined the matrix. The budget
+# was never sized for a HEALTHY case under six-way contention: in a full 107-case
+# run `spec_refine_rigid_amp` and `spec_refine_smart_amp` finished at 224s and
+# 251s — inside 300s, but not by much — while their `claude`/`codex`/`copilot`/
+# `gemini` siblings were killed at exactly 300s and pass alone. That is the cap
+# firing on load rather than on a wedged loop, and a cap that reports a healthy
+# case as a failure teaches the suite's readers to ignore it. 480s still fails a
+# loop that is genuinely stuck: the slowest observed healthy case is 272s.
 filter = 'package(loop-modes-e2e)'
 test-group = 'loop-modes-e2e'
-slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # FUSE and FSKit tests in the agentfs package use pre-existing mounts with isolated

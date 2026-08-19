@@ -3077,6 +3077,23 @@ fn maybe_add_amp_backend(
         });
     state = state.with_prompt_resolver(resolver);
 
+    // …and the same for role matching, so `${match:…}` — the pattern that lets
+    // ONE role definition answer a dynamic sibling set — means the same thing
+    // for amp as for every other agent. amp is the one agent whose role routing
+    // is not the scenario player's, because it never sends an LLM request the
+    // player could answer, so without this it would silently be the only agent
+    // that could not run a fan-out scenario.
+    let matcher: amp_poc_backend::amp_proto::PromptMatcher =
+        Arc::new(|literals: &[String], prompt: &str| {
+            if literals.is_empty() {
+                return Some(Vec::new());
+            }
+            ah_scenario_format::PromptMatch::All(literals.to_vec())
+                .captures_in(prompt)
+                .map(|captures| captures.into_iter().collect())
+        });
+    state = state.with_prompt_matcher(matcher);
+
     // Route amp's registered tool schema through the ONE request-capture
     // mechanism: instead of amp writing its own `{"type":"request",...}` line,
     // it fires a hook and the proxy records a `CapturedRequest` (wire = amp)

@@ -1,0 +1,158 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# `ah design --loop rigid`, with the fan-out width coming from the INPUT.
+#
+# This is `design-logo.yaml`'s campaign with one thing changed, and the change
+# is the point. There, each style direction had its own pair of roles
+# (`explore_minimalist` / `explore_brutalist`, `review_minimalist` /
+# `review_brutalist`), so the scenario file itself decided how wide the fan-out
+# was: run the campaign with a third `--styles` and the third explorer has no
+# role to answer it. A test written against that fixture can assert that TWO
+# concepts were explored, but it cannot assert that two is what the developer
+# ASKED for — it would pass just as happily against a loop that ignored the flag
+# and always explored the two the fixture happened to name.
+#
+# Here each phase is ONE role whose `promptContains` carries a `${match:style}`
+# capture. The mocked provider instantiates the role once per distinct captured
+# value, each instance holding its own playback cursor — which is what lets the
+# per-concept score curve (6, then 9) run independently for every concept
+# without the file knowing how many there are. The same file therefore drives
+# the campaign at two, three or ten concepts, and the driver runs it at two
+# widths without editing a line of it.
+#
+# Everything else is as `design-logo.yaml`: the concept directory and the
+# reviewer's output path are chosen by the LOOP inside a temporary workspace, so
+# they are read back off the live prompt; nothing selects a winner, because
+# selection is the developer's and an unattended campaign ends at the hand-off.
+
+name: design-fanout
+description: one role definition per phase, fanned out to as many concepts as the input names
+
+server:
+  mode: mock
+  roles:
+    # `## Your assigned direction: <style>` is the one line of the exploration
+    # prompt that differs between siblings. The capture is a bare token, so it
+    # ends at the newline rather than swallowing the rest of the brief.
+    explore:
+      promptContains:
+        - 'exploring concurrent, deliberately different'
+        - '## Your assigned direction: ${match:style}'
+    review:
+      promptContains:
+        - 'You are a visual design reviewer'
+        - 'of the "${match:style}" logo'
+    refine:
+      promptContains: 'Refine the "${match:style}" logo concept'
+
+timeline:
+  # Phase 1 — concurrent exploration, one session per style direction.
+  #
+  # The sessions run at the same time and their requests interleave in no fixed
+  # order. Nothing below depends on that order: each instance is selected by
+  # what its own prompt says.
+  - role: explore
+    userInputs:
+      - relativeTime: 0
+        input: 'exploring concurrent, deliberately different'
+  - role: explore
+    agentEdits:
+      files:
+        - path: '${prompt_between:Write ONLY inside `|/`}/logo.svg'
+          content: |
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Mark">
+              <rect width="64" height="64" fill="#0f172a"/>
+              <circle cx="32" cy="32" r="14" fill="none" stroke="#f8fafc" stroke-width="4"/>
+            </svg>
+          mode: create
+          linesAdded: 4
+          linesRemoved: 0
+        # The concept names ITSELF in its preview, out of the capture, so the
+        # test can tell one sibling's artifact from another's.
+        - path: '${prompt_between:Write ONLY inside `|/`}/preview.html'
+          content: |
+            <main><h1>${match:style}</h1><img src="logo.svg" width="128" height="128" alt="Mark"></main>
+          mode: create
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+  - role: explore
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'The ${match:style} direction is on disk.'
+
+  # Phase 2 — screenshot-driven visual iteration. Round 1 is below the bar and
+  # carries findings; round 2, after the refinement, clears it.
+  #
+  # These two turns are written ONCE and walked once per concept, because each
+  # captured style gets its own cursor. Under the enumerated-roles fixture the
+  # same curve had to be copy-pasted per style, which is exactly the duplication
+  # that hardcodes the width.
+  - role: review
+    userInputs:
+      - relativeTime: 0
+        input: 'You are a visual design reviewer'
+  - role: review
+    agentEdits:
+      files:
+        - path: '${prompt_between:Write `|`}'
+          content: '{ "score": 6, "findings": ["The mark loses its counter at 16px.", "Stroke weight is uneven against the frame."] }'
+          mode: create
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+  - role: review
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Scored the ${match:style} concept 6.'
+
+  - role: review
+    userInputs:
+      - relativeTime: 0
+        input: 'You are a visual design reviewer'
+  - role: review
+    agentEdits:
+      files:
+        - path: '${prompt_between:Write `|`}'
+          content: '{ "score": 9, "findings": [] }'
+          mode: create
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+  - role: review
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Scored the ${match:style} concept 9.'
+
+  # The refinement acts on the findings in the concept's own directory, which is
+  # what the next review reads. Writing the marker file beside the artifact is
+  # how the test tells a refinement that RAN from one that only answered.
+  - role: refine
+    userInputs:
+      - relativeTime: 0
+        input: 'in response to a visual'
+  - role: refine
+    agentEdits:
+      files:
+        - path: '${prompt_between:concept in `|/`}/refined.txt'
+          content: "Acted on every finding for the ${match:style} concept.\n"
+          mode: create
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+  - role: refine
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Refined the ${match:style} concept against the findings.'
+      # What this turn cost, as a directive rather than an assertion. It is here
+      # so the E2E half of the token-usage deliverable is exercised through a
+      # REAL agent against the real proxy binary: the driver reads the mock's
+      # response log back and requires these exact numbers on the wire.
+      - usage:
+          inputTokens: 41000
+          outputTokens: 850

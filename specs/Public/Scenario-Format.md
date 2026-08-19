@@ -273,7 +273,57 @@ expect:
     defaults to `openai`).
   - `coalesceThinkingWithToolUse`: `true|false` (only used for Anthropic,
     defaults to `true`).
+  - `roles`: Map of role name → role configuration, for a scenario whose
+    timeline is played by more than one concurrent agent session. Each role
+    holds an INDEPENDENT playback cursor, which is what lets two reviewers that
+    run at the same time answer from their own positions instead of consuming
+    each other's turn. Timeline events are assigned to a role with `role:`.
+
+    A role **MUST** declare how a request is recognised as belonging to it.
+    Scenario load is refused, naming the offending roles, when it declares none
+    of the four below. This is not a style rule: under fan-out several
+    sub-sessions are in flight and their requests interleave in no fixed order,
+    so a role matched by nothing can only fall back to arrival order, which has
+    no defined behaviour. The refusal exists because that shortcut comes back by
+    OMISSION rather than by anyone choosing it.
+    - `promptContains`: a string, or a list of which **every** entry must appear
+      in the same text (the system prompt, or one user message). A list is what
+      separates two roles whose prompts share a header — an orchestration loop
+      dispatches the same reviewer template twice with only the lens differing.
+    - `promptExcludes`: a string or list, **none** of which may appear anywhere
+      in the request. Names the narrower of two roles by what it lacks, where
+      one's markers are a strict superset of the other's.
+    - `matchHeader`: `{ name, value }` — routed by a header the harness sets.
+    - `matchApiKey`: `true` — routed by the harness's `test-key-<role>` API key
+      or an `X-AH-E2E-Role` header. Declared explicitly so that "matched by
+      something other than content" is a statement rather than an omission.
+
+    A `promptContains` literal may carry **`${match:name}`**, which captures one
+    bare token (`[A-Za-z0-9._-]+`) out of the live prompt. A role whose
+    predicate matches with captures is instantiated once per distinct captured
+    value, and each instance holds its own cursor. That is how ONE role
+    definition answers a dynamic sibling SET — N structurally identical nodes
+    differing only by an id interpolated into the prompt — so a scenario does
+    not enumerate the fan-out and therefore does not hardcode its width. The
+    captured values are substitutable back into that instance's scripted turns
+    as `${match:name}` (assistant text, tool arguments, file-edit paths and
+    bodies); a name the predicate does not declare is an error rather than a
+    silent substitution.
+    - `parentWaitsForTerminalAfterTool` + `parentRole`: a causal barrier across
+      concurrent rollouts. The parent request carrying the named tool call's
+      result is held until this role reaches its terminal model response.
+      `parentRole` is required so a sibling whose request history happens to
+      contain the same result cannot release another role's barrier. The barrier
+      composes across more than one level: a grandparent waits on a grandchild
+      through an intermediate role, each hop on its own gate. A role that
+      declares a barrier **and** a `${match:…}` pattern is refused — one gate
+      between a parent and N siblings would release on whichever sibling
+      answered first, which is arrival order wearing a causal barrier's clothes.
+    - `holdUntilInterrupt`: hold this role's terminal, tool-free response until
+      the parent has executed `interrupt_agent`.
+
   - Optional seed objects for mock server endpoints.
+
 - **acp**: ACP-specific configuration for `AcpScenarioPlaybackAgent` testing (only used when testing ACP agents):
   - `capabilities`: Agent capabilities to advertise during initialization (interpreted by test runner to configure `mock-agent` launch):
     - `loadSession`: Whether the agent supports `session/load` method
@@ -330,6 +380,33 @@ longer supported.
   - `message`: Human-readable error message
   - `details`: Optional structured error details (JSON value)
   - `retryAfterSeconds`: Optional retry-after header value for rate limiting
+- `usage`: What this turn COST, as a **directive** to the mocked provider rather
+  than an assertion about what the agent reports. The `LlmMockServer` emits
+  exactly these numbers in the `usage` block of the response it serves, in
+  whichever dialect the client speaks. Without it the `usage` on the wire is a
+  fixed literal and no scenario can drive a task to a spend ceiling. Fields:
+  - `inputTokens`, `outputTokens`: Optional; each falls back to the mock's own
+    default when omitted.
+  - `totalTokens`: Optional. Defaults to `inputTokens + outputTokens` — a turn
+    that states its two halves and not their sum means the sum, and a fixed
+    default there would report a spend contradicting its own components. An
+    explicit total is honoured as written, because a provider counting cache
+    reads really does report one that is not the sum.
+  - Several `usage` elements coalesced into one API response ADD, because the
+    response really did carry both turns.
+  - Agents that run inference server-side (`amp`) never send an LLM request, so
+    there is no response for a `usage` block to ride on and the directive has no
+    effect for them.
+
+  ```yaml
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Refined the concept against the findings.'
+      - usage:
+          inputTokens: 41000
+          outputTokens: 850
+  ```
 
 #### Meta Fields in Timeline Events
 

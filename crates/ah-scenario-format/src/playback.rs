@@ -372,6 +372,10 @@ impl TimelineBuilder {
             ResponseElement::AgentPlan { agent_plan } => {
                 self.push_event(PlaybackEventKind::PlanUpdate(agent_plan.clone()));
             }
+            // A directive to the mocked PROVIDER about what the turn cost. It
+            // emits nothing into the playback timeline, which is a view of what
+            // the user and the agent see.
+            ResponseElement::Usage { .. } => {}
         }
         Ok(())
     }

@@ -868,6 +868,40 @@ impl LoopModeTest {
         proxy::read_request_log(self.proxy.request_log_path())
     }
 
+    /// Everything the mocked provider ANSWERED, one entry per response.
+    ///
+    /// The request log says what the agent sent; this says what it got back,
+    /// which is where a scripted directive that never appears in a prompt —
+    /// per-turn token usage — becomes observable end to end.
+    pub fn upstream_responses(&self) -> Vec<proxy::UpstreamResponse> {
+        proxy::read_response_log(self.proxy.request_log_path())
+    }
+
+    /// Every `(input, output)` pair the provider reported, deduplicated.
+    ///
+    /// Read off the wire rather than off the scenario file: the assertion is
+    /// that the mock EMITTED what the scenario scripted, and a reader that
+    /// consulted the scenario would assert nothing.
+    pub fn upstream_usage_pairs(&self) -> Vec<(u64, u64)> {
+        let mut pairs: Vec<(u64, u64)> = self
+            .upstream_responses()
+            .iter()
+            .flat_map(|response| response.usage_blocks())
+            .filter_map(|usage| {
+                let read = |names: [&str; 2]| {
+                    names.iter().find_map(|name| usage.get(*name).and_then(|v| v.as_u64()))
+                };
+                Some((
+                    read(["input_tokens", "prompt_tokens"])?,
+                    read(["output_tokens", "completion_tokens"])?,
+                ))
+            })
+            .collect();
+        pairs.sort_unstable();
+        pairs.dedup();
+        pairs
+    }
+
     /// Every prompt that opened an agent run, in order.
     ///
     /// This is the successor to the old harness's shim-side prompt trace, and

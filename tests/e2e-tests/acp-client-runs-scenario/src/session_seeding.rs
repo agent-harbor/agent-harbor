@@ -283,6 +283,14 @@ impl SessionSeeder {
                                 // Plans don't directly map to session entries
                                 debug!("Skipping agent_plan in session seeding");
                             }
+
+                            ResponseElement::Usage { .. } => {
+                                // A directive to the mocked PROVIDER about what
+                                // the turn cost. A seeded session file records
+                                // what the agent said, not what the provider
+                                // billed for it.
+                                debug!("Skipping usage directive in session seeding");
+                            }
                         }
                     }
                 }
