@@ -23,12 +23,20 @@ wrappers (TypeScript at `js-libs/rest-client/`, Python at
 ## What the TaskOrchestrationSDK is
 
 The TaskOrchestrationSDK is the surface a **Manager Agent** sees once
-it has been spawned. Infrastructure decisions — sandbox profile, fleet
-shape, executor host pinning, agent/model selection, runtime type,
+it has been spawned. Infrastructure decisions — sandbox profile, which
+executors exist, which agents and models are available, runtime type,
 output format, LLM provider, delivery strategy — were all made by the
-user when they created the task. The Manager Agent does not need to
-re-make those decisions; the server fills them in on every SDK call
-from the parent task's configuration.
+user when they created the task. The Manager Agent does not re-make
+those decisions; the server fills them in on every SDK call from the
+parent task's configuration.
+
+What the Manager _does_ decide is which of those provisioned resources
+a given piece of work needs — a Windows build needs a Windows
+executor, a large milestone needs the heavy tier. It expresses that as
+a **requirement** and the server places accordingly. See
+[Requirements, not resources](#requirements-not-resources); the
+distinction between selecting among what exists and reaching for what
+does not is what keeps the envelope intact.
 
 What the Manager _does_ need is a focused set of orchestration
 primitives: spawn a sub-session of a given role with a prompt, ask for
@@ -112,38 +120,53 @@ The Manager Agent never sees `sandbox`, `fleet`, `runtime`, `output`,
 
 ## What the SDK is — and is not
 
-| Concern                               | Set by        | Visible to Manager? |
-| ------------------------------------- | ------------- | ------------------- |
-| Repository / workspace                | Task creation | Yes (read-only)     |
-| Agents to use (claude / codex / …)    | Task creation | No                  |
-| Model selection (sonnet / o3 / …)     | Task creation | No                  |
-| Sandbox profile + limits              | Task creation | No                  |
-| Fleet shape / executor pinning        | Task creation | No                  |
-| Runtime type (devcontainer / local)   | Task creation | No                  |
-| Output format / flavor                | Task creation | No                  |
-| LLM provider URL + API key            | Task creation | No                  |
-| Delivery mode (PR / branch / archive) | Task creation | No                  |
-| Spend ceiling                         | Task creation | Yes (read-only)     |
-| Execution **strategy** (planning, …)  | Manager       | Yes                 |
-| Task **graph** (nodes, edges, …)      | Manager       | Yes (read+write)    |
-| Sub-session **role**                  | Manager       | Yes                 |
-| Sub-session **prompt**                | Manager       | Yes                 |
-| Sub-session **parent / branch point** | Manager       | Yes                 |
-| Feedback content + question           | Manager       | Yes                 |
-| Milestone file content                | Manager       | Yes (read+write)    |
-| Agent Memory                          | Manager       | Yes (read+write)    |
+| Concern                                 | Set by        | Visible to Manager?                             |
+| --------------------------------------- | ------------- | ----------------------------------------------- |
+| Repository / workspace                  | Task creation | Yes (read-only)                                 |
+| Agents/models **available** (the set)   | Task creation | No                                              |
+| Sandbox profile + limits                | Task creation | No                                              |
+| Fleet shape (the executors provisioned) | Task creation | No                                              |
+| Runtime type (devcontainer / local)     | Task creation | No                                              |
+| Output format / flavor                  | Task creation | No                                              |
+| LLM provider URL + API key              | Task creation | No                                              |
+| Delivery mode (PR / branch / archive)   | Task creation | No                                              |
+| Spend ceiling                           | Task creation | Yes (read-only)                                 |
+| Execution **strategy** (planning, …)    | Manager       | Yes                                             |
+| Node **requirements** (os, gpu, …)      | Manager       | Yes — selects among the fleet, cannot extend it |
+| Node **tier** (cheap / heavy)           | Manager       | Yes — resolves through the task's `agents[]`    |
+| Task **graph** (nodes, edges, …)        | Manager       | Yes (read+write)                                |
+| Sub-session **role**                    | Manager       | Yes                                             |
+| Sub-session **prompt**                  | Manager       | Yes                                             |
+| Sub-session **parent / branch point**   | Manager       | Yes                                             |
+| Feedback content + question             | Manager       | Yes                                             |
+| Milestone file content                  | Manager       | Yes (read+write)                                |
+| Agent Memory                            | Manager       | Yes (read+write)                                |
 
 The SDK is intentionally **not** a way for the Manager to escape the
-task's infrastructure envelope. A Manager that wants to run an extra
-implementation on a Windows follower or switch to a more expensive
-model cannot — those decisions belong to the user and live in the
+task's infrastructure envelope — but "escape the envelope" means
+_reach something the user did not provision_, not _choose among what
+they did_. The distinction is load-bearing and easy to get wrong in
+the restrictive direction.
+
+A Manager **can** say "this milestone builds an MSI, so it needs a
+Windows executor" or "this one is large, so use the heavy tier". If
+the task's fleet has a Windows executor, the work lands there; if it
+does not, placement fails with the unmet requirement named. If the
+task declared one agent, the heavy tier resolves to that agent. Either
+way the Manager learns nothing about which hosts or models exist and
+cannot add one. See
+[Requirements, not resources](#requirements-not-resources).
+
+A Manager **cannot** provision a Windows follower that the task's
+fleet does not contain, name a model outside the task's `agents[]`, or
+weaken its sandbox. Those decisions belong to the user and live in the
 task spec.
 
-A Manager that wants to ask the user "should we switch to a more
-expensive model for the next iteration?" _can_ — it issues a feedback
-request. If the user agrees, the user (or the platform) issues a
-follow-up task with the new config. The Manager doesn't reconfigure
-itself.
+A Manager that wants to ask the user "should we add a GPU executor, or
+switch to a more expensive model for the next iteration?" _can_ — it
+issues a feedback request. If the user agrees, the user (or the
+platform) issues a follow-up task with the new config. The Manager
+doesn't reconfigure itself.
 
 ## Capability surface
 
@@ -170,7 +193,9 @@ Body:
     "metadata":         object?,       // free-form, surfaced on the session record
     "timeoutMinutes":   number?,
     "outputSchema":     JSONSchema?,   // see Structured results
-    "outputRepairAttempts": number?    // default 2
+    "outputRepairAttempts": number?,   // default 2
+    "requires":         RequiredFeature[]?,  // see Requirements, not resources
+    "tier":             string?              // resolved through the task's agents[]
   }
 ```
 
@@ -797,11 +822,69 @@ is genuinely cyclic — is expressed by the Manager submitting a _new_
 graph for the next round, which is also what makes each round's plan
 individually inspectable.
 
-Nodes carry the same infrastructure envelope as `spawnSession`: the
-server fills `agents`, `sandbox`, `fleet`, `runtime`, `output`,
-`llmProvider`, `delivery` from the parent task. A graph node cannot
-name a model or an executor, for exactly the reasons in
-[What the SDK is — and is not](#what-the-sdk-is--and-is-not).
+### Requirements, not resources
+
+A node may declare **what it needs**. It may not name **what to use**.
+
+That distinction is the whole rule, and it is not the same as "the
+Manager cannot influence placement" — which would be wrong, because
+some work genuinely cannot run anywhere. A Windows installer must be
+built on Windows; a Metal shader test needs `gpu.metal`; a
+desktop-automation check needs a session with a display. A Manager
+that cannot express those requirements does not thereby become safe;
+it becomes a Manager that dispatches the Windows build to a Linux
+executor and reports the failure as a code defect.
+
+So a node carries `requires`, in the vocabulary the executor fleet
+already advertises
+([Executor-Enrollment.md §Capability advertisement](Executor-Enrollment.md)):
+
+```jsonc
+{
+  "id": "build-installer",
+  "role": "implementation",
+  "prompt": "Build and sign the MSI.",
+  "requires": [
+    { "feature": "os.windows" },
+    { "feature": "desktop.automation", "attributes": { "os": "windows" } },
+  ],
+  "tier": "heavy",
+}
+```
+
+`requires` entries are `RequiredFeature` values — the same shape
+`SessionSpec.required_features` already takes, with `version_req` and
+`attribute_constraints`. The server runs the existing placement match
+against the fleet **the user provisioned for this task**. A node whose
+requirements no fleet member satisfies fails placement with
+`NoMatchingExecutor { unmet }` and the Manager is told which feature
+was missing — which is a far better outcome than silently landing on
+the wrong host, and is exactly why the requirement has to be
+expressible.
+
+`tier` is the same idea for agent and model selection. The task's
+`agents[]` maps tiers to concrete agents and models; the Manager names
+a tier and the server resolves it. A `large` milestone can be given
+the heavy tier and a doc fix the cheap one — the decision the Manager
+is actually well-placed to make — without the Manager ever learning
+which model backs either, or being able to invent a third.
+
+**The envelope is preserved by construction, not by prohibition.**
+Requirements select _among_ what the user provisioned; they cannot add
+to it. A Manager asking for `gpu.cuda` on a task whose fleet has no
+CUDA executor gets a placement failure, not a GPU. A Manager asking
+for tier `heavy` on a task that declared only one agent gets that
+agent. The property that matters — a prompt-injected sub-session
+cannot escalate to hardware or a model the user did not authorize and
+pay for — holds because the set of reachable resources is fixed at
+task creation, which is a different and much weaker claim than "the
+Manager cannot express a requirement".
+
+The remaining fields — `sandbox`, `runtime`, `output`, `llmProvider`,
+`delivery` — are still filled from the parent task and not
+node-selectable. Those are policy rather than capability: a node that
+"needs" a weaker sandbox is describing a permission it wants, not a
+property of the work.
 
 ### Failure semantics
 
@@ -1106,26 +1189,26 @@ Every SDK call lands on exactly one full-REST endpoint. The mapping
 is intentionally transparent — debugging the Manager is the same as
 debugging any REST client.
 
-| SDK call                           | Full REST endpoint                                           | Hidden knobs filled by server                                    |
-| ---------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------- |
-| `spawnSession`                     | `POST /api/v1/tasks/{tid}/sub-sessions`                      | `agents`, `sandbox`, `fleet`, `runtime`, `output`, `llmProvider` |
-| `pauseSession` etc.                | `POST /api/v1/sessions/{id}/{pause,resume,stop}`             | —                                                                |
-| `branchSession`                    | `POST /api/v1/sessions/{id}/branch`                          | inherits source session's infrastructure config                  |
-| `subscribeEvents`                  | `GET  /api/v1/sessions/{id}/events`                          | —                                                                |
-| `readTask`                         | `GET  /api/v1/tasks/{tid}`                                   | —                                                                |
-| `readTaskSessions`                 | `GET  /api/v1/tasks/{tid}/sessions`                          | —                                                                |
-| `readMilestones`                   | `GET  /api/v1/tasks/{tid}/milestones`                        | —                                                                |
-| `appendMilestoneEntry`             | `POST /api/v1/tasks/{tid}/milestones/append`                 | —                                                                |
-| `readLoopState` / `writeLoopState` | `GET/PUT /api/v1/tasks/{tid}/loop-state`                     | —                                                                |
-| `contextFiles.*`                   | `GET/PUT/POST/DELETE /api/v1/tasks/{tid}/context-files/*`    | —                                                                |
-| `feedback.*`                       | the [feedback endpoint family](REST-Service/API.md#feedback) | —                                                                |
-| `memory.*`                         | `GET/PUT/POST /api/v1/tasks/{tid}/memory/*`                  | —                                                                |
-| `channels.notify`                  | `POST /api/v1/manager/notifications`                         | server resolves user's active channel                            |
-| `ask`                              | `POST /api/v1/ask`                                           | provider discovery, browser profiles, login, agent LLM endpoint  |
-| `submitResult`                     | `POST /api/v1/sessions/{id}/result`                          | —                                                                |
-| `readGraph` / `putGraph`           | `GET/PUT /api/v1/tasks/{tid}/graph`                          | per-node `agents`, `sandbox`, `fleet`, `runtime`, `llmProvider`  |
-| `budget`                           | `GET  /api/v1/tasks/{tid}/budget`                            | —                                                                |
-| `pipeline` / `parallel`            | none — client-side constructors over `putGraph`              | —                                                                |
+| SDK call                           | Full REST endpoint                                           | Hidden knobs filled by server                                                                               |
+| ---------------------------------- | ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- |
+| `spawnSession`                     | `POST /api/v1/tasks/{tid}/sub-sessions`                      | `sandbox`, `runtime`, `output`, `llmProvider`, `delivery`; `agents`/`fleet` RESOLVED from `tier`/`requires` |
+| `pauseSession` etc.                | `POST /api/v1/sessions/{id}/{pause,resume,stop}`             | —                                                                                                           |
+| `branchSession`                    | `POST /api/v1/sessions/{id}/branch`                          | inherits source session's infrastructure config                                                             |
+| `subscribeEvents`                  | `GET  /api/v1/sessions/{id}/events`                          | —                                                                                                           |
+| `readTask`                         | `GET  /api/v1/tasks/{tid}`                                   | —                                                                                                           |
+| `readTaskSessions`                 | `GET  /api/v1/tasks/{tid}/sessions`                          | —                                                                                                           |
+| `readMilestones`                   | `GET  /api/v1/tasks/{tid}/milestones`                        | —                                                                                                           |
+| `appendMilestoneEntry`             | `POST /api/v1/tasks/{tid}/milestones/append`                 | —                                                                                                           |
+| `readLoopState` / `writeLoopState` | `GET/PUT /api/v1/tasks/{tid}/loop-state`                     | —                                                                                                           |
+| `contextFiles.*`                   | `GET/PUT/POST/DELETE /api/v1/tasks/{tid}/context-files/*`    | —                                                                                                           |
+| `feedback.*`                       | the [feedback endpoint family](REST-Service/API.md#feedback) | —                                                                                                           |
+| `memory.*`                         | `GET/PUT/POST /api/v1/tasks/{tid}/memory/*`                  | —                                                                                                           |
+| `channels.notify`                  | `POST /api/v1/manager/notifications`                         | server resolves user's active channel                                                                       |
+| `ask`                              | `POST /api/v1/ask`                                           | provider discovery, browser profiles, login, agent LLM endpoint                                             |
+| `submitResult`                     | `POST /api/v1/sessions/{id}/result`                          | —                                                                                                           |
+| `readGraph` / `putGraph`           | `GET/PUT /api/v1/tasks/{tid}/graph`                          | same as `spawnSession`, per node                                                                            |
+| `budget`                           | `GET  /api/v1/tasks/{tid}/budget`                            | —                                                                                                           |
+| `pipeline` / `parallel`            | none — client-side constructors over `putGraph`              | —                                                                                                           |
 
 ## Capability discovery
 
@@ -1188,13 +1271,19 @@ answer.
 
 ## Out of scope (and where to find it)
 
-- **Picking agents / models for sub-sessions.** Set by the user at
-  task creation. The Manager picks a `role` and the server consults
-  the task's `agents[]` to find the agent configured for that role.
-  See [REST-Service/API.md §Create Task / Session](REST-Service/API.md#create-task--session).
-- **Provisioning executors or changing fleet shape.** Static for the
-  duration of the task. Managers that need different hardware must
-  ask the user via feedback for a new task.
+- **Naming a specific agent or model for a sub-session.** The _set_ is
+  set by the user at task creation. The Manager picks a `role` and a
+  `tier`; the server consults the task's `agents[]` to resolve both.
+  Choosing the heavy tier for a `large` milestone is in scope;
+  requesting `o3` by name is not.
+  See [REST-Service/API.md §Create Task / Session](REST-Service/API.md#create-task--session)
+  and [Requirements, not resources](#requirements-not-resources).
+- **Provisioning executors or changing fleet shape.** The fleet is
+  static for the duration of the task. A Manager may _require_
+  capabilities of it (`os.windows`, `gpu.cuda`) and the server places
+  accordingly or reports the unmet requirement; it may not add an
+  executor. A Manager that needs hardware the fleet lacks asks the
+  user via feedback for a new task.
 - **Reading other tasks' data.** Tokens are task-scoped. The
   workspace-scoped Manager state visible across tasks (e.g. shared
   memory) lives in workspace-scoped paths and is read through
