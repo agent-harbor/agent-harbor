@@ -13,6 +13,7 @@
 pub mod agent;
 pub mod browser_profile;
 pub mod cli;
+pub mod command_diagnostics;
 pub mod delegated_agent;
 pub mod desktop_artifacts;
 pub mod desktop_cadence;
@@ -41,6 +42,7 @@ pub use agent::{
     AgentSoftware, AgentSoftwareBuild, AgentSoftwareParseError, ExtraPieceSupport,
     ExtraTranslationCapability, ModelInfo,
 };
+pub use command_diagnostics::redact_cli_args_for_diagnostics;
 pub use executor_features::{
     AttributeConstraint, FeatureDescriptor, FeatureHealth, FeatureName, FeatureNameError,
     FeatureScope, FeatureSetHash, RequiredFeature, feature_set_hash,

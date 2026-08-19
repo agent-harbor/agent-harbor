@@ -647,7 +647,13 @@ impl AgentExecutor for AmpAgent {
             info!("Amp: Installed skill '{}' at {:?}", skill.name, skill_path);
         }
 
-        info!("Amp CLI command: {:?}", cmd);
+        let diagnostic_args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        info!(
+            program = %cmd.as_std().get_program().to_string_lossy(),
+            args = ?ah_domain_types::redact_cli_args_for_diagnostics(&diagnostic_args),
+            "Amp CLI command prepared"
+        );
 
         debug!("Amp CLI command prepared successfully");
         Ok(cmd)
@@ -807,6 +813,47 @@ mod tests {
 
     use super::*;
     use crate::test_support::HomeGuard;
+
+    struct TestLog {
+        path: PathBuf,
+        file: std::fs::File,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            use std::io::Write as _;
+
+            let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join("target/test-logs/ah-agents/amp");
+            std::fs::create_dir_all(&directory).expect("create Amp test log directory");
+            let path = directory.join(format!("{name}-{}.log", uuid::Uuid::new_v4()));
+            let mut file = std::fs::File::create(&path).expect("create Amp test log");
+            writeln!(file, "test={name}").expect("initialize Amp test log");
+            Self { path, file }
+        }
+
+        fn record(&mut self, message: impl std::fmt::Display) {
+            use std::io::Write as _;
+
+            writeln!(self.file, "{message}").expect("write Amp test log");
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write as _;
+
+                let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.path.display()
+                );
+            }
+        }
+    }
 
     // ===== Helper Functions =====
 
@@ -1765,6 +1812,91 @@ mod tests {
 
         assert!(args.contains(&"--execute".to_string()));
         assert!(args.contains(&"create test.txt".to_string()));
+    }
+
+    /// The production command must expose EOF, not an unwritten stdin pipe.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_prepare_launch_non_interactive_execute_observes_closed_stdin() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mut log = TestLog::new("non-interactive-execute-closes-stdin");
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_work = tempfile::TempDir::new().unwrap();
+        let stdin_result = temp_work.path().join("stdin-result");
+        let fake_amp = temp_work.path().join("amp-stdin-probe");
+        std::fs::write(
+            &fake_amp,
+            format!(
+                "#!/bin/sh\nif IFS= read -r line; then\n  printf 'read:%s\\n' \"$line\" > '{}'\n  exit 19\nfi\nprintf 'eof\\n' > '{}'\n",
+                stdin_result.display(),
+                stdin_result.display()
+            ),
+        )
+        .expect("write fake Amp stdin probe");
+        let mut permissions =
+            std::fs::metadata(&fake_amp).expect("fake Amp metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_amp, permissions).expect("make fake Amp executable");
+        let agent = AmpAgent {
+            binary_path: fake_amp.to_string_lossy().into_owned(),
+        };
+
+        let mut config = create_test_config(temp_home.path(), temp_work.path());
+        config.prompt = Some("create test.txt".to_string());
+        config.interactive = false;
+        config.output_config = AgentOutputConfig {
+            output_format: OutputFormat::Text,
+            non_interactive: true,
+            ..Default::default()
+        };
+
+        let mut cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
+        log.record(format!("args={args:?}"));
+        assert!(args.contains(&"--execute".to_string()));
+        assert!(args.contains(&"create test.txt".to_string()));
+
+        // This probe blocks in `read` while any writer owns fd 0, but records
+        // EOF and exits immediately for the production Stdio::null contract.
+        let mut child = cmd.spawn().expect("spawn fake Amp stdin probe");
+        assert!(
+            child.stdin.is_none(),
+            "execute-mode Amp must not expose a writable child stdin handle; log={}",
+            log.path.display()
+        );
+        let status =
+            match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
+                Ok(result) => result.expect("wait for fake Amp stdin probe"),
+                Err(_) => {
+                    log.record("timeout=child-still-waiting-for-stdin");
+                    let kill_result = child.start_kill();
+                    let reap_result =
+                        tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
+                    log.record(format!(
+                        "kill_result={kill_result:?} reap_result={reap_result:?}"
+                    ));
+                    panic!(
+                        "fake Amp remained blocked reading stdin instead of observing EOF; \
+                         kill_result={kill_result:?}; reap_result={reap_result:?}; log={}",
+                        log.path.display()
+                    );
+                }
+            };
+        let observed = std::fs::read_to_string(&stdin_result).expect("read stdin probe result");
+        log.record(format!("status={status} stdin={observed:?}"));
+        assert!(
+            status.success(),
+            "the fake Amp must exit cleanly after stdin EOF; log={}",
+            log.path.display()
+        );
+        assert_eq!(
+            observed,
+            "eof\n",
+            "a one-shot Amp launch must observe closed stdin; log={}",
+            log.path.display()
+        );
     }
 
     /// Verifies unrestricted launches use Amp's documented permission bypass flag.

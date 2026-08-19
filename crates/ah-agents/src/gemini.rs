@@ -2687,6 +2687,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn placeholder_after_agent_launch_config_preserves_and_normalizes_gemini_alias() {
+        let agent = GeminiAgent::new();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config = AgentLaunchConfig::new(temp_dir.path())
+            .working_dir(temp_dir.path())
+            .api_server("http://127.0.0.1:18081")
+            .placeholder_api_key("ah-proxy-managed")
+            .env("GOOGLE_API_KEY", "operator-google-key")
+            .copy_credentials(false);
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let envs: std::collections::HashMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.to_string_lossy().into_owned(),
+                    value?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        for name in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
+            assert_eq!(
+                envs.get(name).map(String::as_str),
+                Some("operator-google-key")
+            );
+        }
+        assert_eq!(
+            envs.get("GOOGLE_GEMINI_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:18081")
+        );
+        assert!(envs.values().all(|value| value != "ah-proxy-managed"));
+    }
+
+    #[tokio::test]
     async fn test_prepare_launch_preserves_existing_gemini_auth_selection() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();

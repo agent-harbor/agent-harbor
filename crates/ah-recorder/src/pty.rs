@@ -9,6 +9,7 @@ use crate::event_fusion::{EventFusionBuffer, FusionConfig, FusionOutput, Snapsho
 use crate::format::{EVENT_TAG_LINK_SPANS, RecAgentEvent, RecData, RecResize, RecSnapshot, Record};
 use crate::link_resolver::TerminalLinkScanner;
 use crate::writer::{AhrWriter, now_ns};
+use ah_domain_types::redact_cli_args_for_diagnostics;
 use anyhow::{Context, Result};
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
@@ -370,9 +371,10 @@ impl PtyRecorder {
             .spawn_command(cmd_builder)
             .context("Failed to spawn command in PTY")?;
 
+        let diagnostic_args = redact_cli_args_for_diagnostics(args);
         debug!(
             cmd = cmd,
-            args = ?args,
+            args = ?diagnostic_args,
             cols = config.cols,
             rows = config.rows,
             "Spawned command in PTY"

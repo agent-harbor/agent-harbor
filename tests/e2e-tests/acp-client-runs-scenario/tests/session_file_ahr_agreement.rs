@@ -2532,6 +2532,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         api_style: config.api_style,
         base_url: Url::parse(&proxy_url).context("Failed to parse proxy URL")?,
         api_key: agreement_api_key_for(&config),
+        api_key_is_placeholder: false,
         model: Some(launch_model.to_string()),
     };
 

@@ -2232,6 +2232,7 @@ async fn run_scenario_via_rest_api(
             .parse()
             .expect("valid URL"),
             api_key: "test-api-key".to_string(),
+            api_key_is_placeholder: false,
             model: match agent {
                 AgentType::OpenCode => Some(config_gen::OPENCODE_TEST_MODEL_ID.to_string()),
                 AgentType::Goose => Some("gpt-4o".to_string()),

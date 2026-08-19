@@ -83,6 +83,7 @@ use crate::{AhrWriter, PtyEvent, RecordingSession, WriterConfig};
 use crate::{PtyRecorder, PtyRecorderConfig};
 use ah_core::session_identity::{SpawnIdentity, guard_agent_spawn};
 use ah_core::task_manager_wire::TaskManagerMessage;
+use ah_domain_types::redact_cli_args_for_diagnostics;
 use ah_ipc::IpcListener;
 use ah_passthrough_protocol::{FollowerToServer, ServerToFollower};
 use anyhow::{Context, Result};
@@ -1214,9 +1215,10 @@ impl PassthroughRecorder {
         guard_agent_spawn(&config.spawn_identity, &config.command)
             .map_err(|err| anyhow::anyhow!("{err}"))?;
 
+        let diagnostic_args = redact_cli_args_for_diagnostics(&config.args);
         info!(
             command = %config.command,
-            args = ?config.args,
+            args = ?diagnostic_args,
             spawn_identity = %config
                 .spawn_identity
                 .resolved()
@@ -1697,9 +1699,10 @@ impl PassthroughRecorder {
         // The remote constructor creates local recording resources and sends a
         // spawn request, so dimensions must be rejected before either action.
         crate::validate_terminal_dimensions(config.pty_cols, config.pty_rows)?;
+        let diagnostic_args = redact_cli_args_for_diagnostics(&config.args);
         info!(
             command = %config.command,
-            args = ?config.args,
+            args = ?diagnostic_args,
             "Starting passthrough recorder with remote command-exec source"
         );
 

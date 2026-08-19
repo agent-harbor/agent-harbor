@@ -44,6 +44,18 @@ impl RestHarness {
             ..ServerConfig::default()
         };
 
+        Self::start_with_config(controller, config).await
+    }
+
+    /// Start a real REST server with caller-supplied production configuration.
+    ///
+    /// The bind address is still expected to use an ephemeral loopback port;
+    /// callers use this entrypoint to exercise config-dependent handler paths
+    /// while retaining the same in-memory session handoff as [`Self::start`].
+    pub async fn start_with_config(
+        controller: Arc<dyn TaskController>,
+        config: ServerConfig,
+    ) -> Self {
         let db = Arc::new(ah_local_db::Database::open_in_memory().await.expect("db"));
         let session_store = Arc::new(InMemorySessionStore::new());
         let cipher = Arc::new(ah_bot_manager::TokenCipher::generate());

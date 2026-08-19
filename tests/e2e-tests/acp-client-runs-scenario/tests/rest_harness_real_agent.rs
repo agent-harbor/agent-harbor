@@ -480,6 +480,7 @@ async fn test_opencode_real_agent() -> Result<()> {
         api_style: LlmApiStyle::OpenAi,
         base_url: format!("http://127.0.0.1:{}", proxy.port()).parse()?,
         api_key: "test-api-key".to_string(),
+        api_key_is_placeholder: false,
         model: Some(config_gen::OPENCODE_TEST_MODEL_ID.to_string()),
     };
 

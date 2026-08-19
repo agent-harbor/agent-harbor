@@ -1757,11 +1757,13 @@ impl AgentExecutor for CodexAgent {
         info!(
             "Executing agent command: {} {}",
             cmd.as_std().get_program().to_string_lossy(),
-            cmd.as_std()
-                .get_args()
-                .map(|arg| arg.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join(" ")
+            ah_domain_types::redact_cli_args_for_diagnostics(
+                &cmd.as_std()
+                    .get_args()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>(),
+            )
+            .join(" ")
         );
 
         if let Some(log_path) = ah_logging::get_current_log_file_path() {

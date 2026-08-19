@@ -2267,6 +2267,7 @@ mod tests {
             working_dir: temp_work.path().to_path_buf(),
             prompt: Some("test".to_string()),
             api_key: None, // No API key provided
+            api_key_is_placeholder: false,
             api_server: None,
             model: None,
             interactive: false,
