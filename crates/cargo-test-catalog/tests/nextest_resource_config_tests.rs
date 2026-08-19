@@ -273,6 +273,14 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         filter_fragments: &["package(ah-recorder) & binary(link_spans_persist)"],
     },
     CoveredPtySource {
+        // M13's service-token guard drives a real `PassthroughRecorder::start`,
+        // which spawns the PTY backend on unix (and the piped backend on
+        // Windows), so it belongs to the serialized PTY group like its
+        // `link_spans_persist` sibling above.
+        path: "crates/ah-recorder/tests/m13_service_token_guard.rs",
+        filter_fragments: &["package(ah-recorder) & binary(m13_service_token_guard)"],
+    },
+    CoveredPtySource {
         path: "crates/ah-mux/src/iterm2.rs",
         filter_fragments: &[
             "package(ah-mux)",
@@ -4808,6 +4816,7 @@ fn discover_pty_test_sources(root: &Path) -> BTreeSet<String> {
 
             let source = fs::read_to_string(&path).ok()?;
             let searchable = searchable_test_source(&relative, &source)?;
+            let searchable = searchable.as_str();
             let uses_known_pty_marker =
                 PTY_SOURCE_MARKERS.iter().any(|marker| searchable.contains(marker));
 
@@ -4838,15 +4847,45 @@ fn collect_rust_files(dir: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
-fn searchable_test_source<'a>(relative: &str, source: &'a str) -> Option<&'a str> {
+/// The portion of a test source the PTY-marker scan should look at, with LINE
+/// COMMENTS REMOVED.
+///
+/// Stripping comments is load-bearing, not tidiness. The markers are ordinary
+/// identifiers (`spawn_pty_backend`, `portable_pty`, …), so prose that merely
+/// NAMES them matches just as readily as code that calls them. That is a false
+/// positive with real cost: it reports a test as needing nextest resource
+/// control when it drives no terminal at all, and the only ways to quiet it are
+/// to list the file in `COVERED_PTY_SOURCES` — asserting coverage it does not
+/// need — or to reword a comment, which makes the guard dictate prose.
+///
+/// Concretely, `crates/ah-recorder/tests/m13_service_token_guard.rs` tripped
+/// this guard on a single `//!` line describing the backend it guards
+/// ("Its two backends — `spawn_pty_backend` on Unix, …"). It imports no PTY
+/// crate and opens no terminal.
+///
+/// Only line comments (`//`, `///`, `//!`) are stripped. Block comments are
+/// left alone deliberately: stripping them correctly requires tracking string
+/// literals, and no marker in `PTY_SOURCE_MARKERS` has ever appeared in one
+/// here. If that changes, this is the place to extend.
+fn searchable_test_source(relative: &str, source: &str) -> Option<String> {
+    let strip_line_comments = |text: &str| -> String {
+        text.lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            )
+    };
+
     if relative.contains("/tests/") {
-        return Some(source);
+        return Some(strip_line_comments(source));
     }
     if let Some(index) = source.find("#[cfg(test)]") {
-        return Some(&source[index..]);
+        return Some(strip_line_comments(&source[index..]));
     }
     if relative.ends_with("/src/integration_tests.rs") || relative.ends_with("/src/tests.rs") {
-        return Some(source);
+        return Some(strip_line_comments(source));
     }
     None
 }
