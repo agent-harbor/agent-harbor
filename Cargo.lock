@@ -14857,10 +14857,12 @@ dependencies = [
 name = "review-harness"
 version = "0.1.0"
 dependencies = [
+ "ah-credentials",
  "anyhow",
  "ci-skip-tracker",
  "serde_json",
  "tempfile",
+ "tokio",
  "tracing",
 ]
 

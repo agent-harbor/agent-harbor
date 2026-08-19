@@ -12,8 +12,8 @@
 //! - `--print` and any other flags from upstream Claude Code's CLI are
 //!   ignored except `--` which marks end-of-options. After `--`, the next
 //!   argv element is the prompt the launcher passed.
-//! - `FAKE_CLAUDE_BEHAVIOR=success|missing-commit|hallucination` selects the
-//!   scripted outcome. Defaults to `success`.
+//! - `FAKE_CLAUDE_BEHAVIOR=success|reviewer-failure|missing-commit|hallucination`
+//!   selects the scripted outcome. Defaults to `success`.
 //! - `FAKE_CLAUDE_REPORT_PATH=<abs-path>` selects the JSON report path the
 //!   shim writes to. When unset the shim parses the prompt for a
 //!   `target/ah-review/.../ah-review-<reviewer>.json` substring (the
@@ -24,6 +24,9 @@
 //! - `success`: write `src/fake_review_touch.rs`, `git add` + `git commit`,
 //!   emit a report with `verdict: "pass"` and one fix claiming
 //!   `src/fake_review_touch.rs`.
+//! - `reviewer-failure`: exit unsuccessfully before writing a report, after
+//!   launch-time credential projection has already happened in the real `ah`
+//!   parent process.
 //! - `missing-commit`: write the same file, skip `git commit`, emit the same
 //!   report. Review-harness asserts the fix-without-commit guard rejects.
 //! - `hallucination`: write AND commit a real file (`src/real_edit.rs`), but
@@ -38,11 +41,19 @@ use std::path::PathBuf;
 use std::process::Command;
 
 const SUCCESS: &str = "success";
+const REVIEWER_FAILURE: &str = "reviewer-failure";
 const MISSING_COMMIT: &str = "missing-commit";
 const HALLUCINATION: &str = "hallucination";
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    // Agent launch preparation probes `claude --version` before the actual
+    // non-interactive turn. Behave like the real CLI here so the probe cannot
+    // consume a scripted review outcome or mutate the test repository.
+    if args.iter().any(|arg| arg == "--version") {
+        println!("2.1.152 (Claude Code)");
+        return;
+    }
     let behavior = env::var("FAKE_CLAUDE_BEHAVIOR").unwrap_or_else(|_| SUCCESS.to_string());
 
     // Parse `claude --print -- <prompt>` (Issue 3442b3712 added the `--`
@@ -63,6 +74,7 @@ fn main() {
 
     let result = match behavior.as_str() {
         SUCCESS => run_success(&cwd, &report_path),
+        REVIEWER_FAILURE => Err("scripted reviewer failure".to_string()),
         MISSING_COMMIT => run_missing_commit(&cwd, &report_path),
         HALLUCINATION => run_hallucination(&cwd, &report_path),
         other => {

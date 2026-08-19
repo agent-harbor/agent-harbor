@@ -44,7 +44,7 @@ use ah_rest_client::{RestClient, auth::AuthConfig};
 use crate::agent::account_resolution::{
     AccountResolutionConfig, ResolvedCredentials, resolve_account,
 };
-use crate::agent::start::{CREDENTIALS_STORAGE_OVERRIDE_ENV, HomeIsolationMode};
+use crate::agent::start::{AgentStartArgs, CREDENTIALS_STORAGE_OVERRIDE_ENV, HomeIsolationMode};
 use crate::agent_launchers::REVIEW_ACCEPTED_REPORT_FILE_ENV;
 
 const DEFAULT_REVIEWERS: &[&str] = &[
@@ -583,113 +583,129 @@ impl ReviewInvocation {
         let run_dir = review_run_dir(&self.common, &repo_root);
         fs::create_dir_all(&run_dir)
             .with_context(|| format!("failed to create review output dir {}", run_dir.display()))?;
-        let _recording_daemon_guard = if self.common.dry_run {
+        let mut recording_daemon_guard = if self.common.dry_run {
             None
         } else {
-            Some(ReviewRecordingDaemonGuard::new(&run_dir))
+            Some(ReviewRecordingDaemonGuard::new(
+                &run_dir,
+                self.common.agent,
+            )?)
         };
-        if !self.common.dry_run {
-            validate_live_review_launch(&self.common, execution, &run_dir).await?;
-        }
 
-        println!("Review scope: {}", subject.scope_label());
-        println!("Review target:\n{}\n", subject.summary);
-        println!(
-            "Running {} reviewer(s) with concurrency {} via ah {}: {}",
-            reviewers.len(),
-            execution.concurrent_sessions,
-            launcher_for_agent(self.common.agent)?.subcommand,
-            reviewers.join(", ")
-        );
-        println!("Review artifacts: {}", run_dir.display());
-        println!(
-            "Completion policy: merge={}, push={}",
-            self.common.merge_policy.as_str(),
-            self.common.push_policy.as_str()
-        );
-
-        if execution.uses_prepared_workspaces() && !self.common.dry_run {
-            return self
-                .run_prepared_reviewers(
-                    &review_ah_lib,
-                    &subject,
-                    &reviewers,
-                    &run_dir,
-                    &repo_root,
-                    execution,
-                )
-                .await;
-        }
-
-        let prompt_package = build_prompt_package(
-            &review_ah_lib,
-            &subject,
-            &self.common,
-            &self.paths,
-            &run_dir,
-            &reviewers,
-        )?;
-        let reviewer_runs = write_prompt_files(&self.common, &run_dir, &prompt_package)?;
-
-        if self.common.print_prompts {
-            for prompt in &prompt_package {
-                println!("\n--- BEGIN {} PROMPT ---\n", prompt.reviewer);
-                println!("{}", prompt.body);
-                println!("\n--- END {} PROMPT ---\n", prompt.reviewer);
+        let review_result = async {
+            if !self.common.dry_run {
+                validate_live_review_launch(&self.common, execution, &run_dir).await?;
+                recording_daemon_guard
+                    .as_mut()
+                    .expect("live reviews create a recording-daemon guard")
+                    .capture_daemon_pid()?;
             }
-        }
 
-        if self.common.dry_run {
-            let per_reviewer_accounts = resolve_per_reviewer_accounts(
-                subject.kind,
+            println!("Review scope: {}", subject.scope_label());
+            println!("Review target:\n{}\n", subject.summary);
+            println!(
+                "Running {} reviewer(s) with concurrency {} via ah {}: {}",
+                reviewers.len(),
+                execution.concurrent_sessions,
+                launcher_for_agent(self.common.agent)?.subcommand,
+                reviewers.join(", ")
+            );
+            println!("Review artifacts: {}", run_dir.display());
+            println!(
+                "Completion policy: merge={}, push={}",
+                self.common.merge_policy.as_str(),
+                self.common.push_policy.as_str()
+            );
+
+            if execution.uses_prepared_workspaces() && !self.common.dry_run {
+                return self
+                    .run_prepared_reviewers(
+                        &review_ah_lib,
+                        &subject,
+                        &reviewers,
+                        &run_dir,
+                        &repo_root,
+                        execution,
+                    )
+                    .await;
+            }
+
+            let prompt_package = build_prompt_package(
+                &review_ah_lib,
+                &subject,
                 &self.common,
+                &self.paths,
+                &run_dir,
                 &reviewers,
-                chrono::Utc::now(),
-            )
-            .await?;
-            println!("\n--- Dry Run ---");
-            for (reviewer_index, run) in reviewer_runs.iter().enumerate() {
-                let dry_run_working_copy = if execution.uses_prepared_workspaces() {
-                    WorkingCopyMode::InPlace
-                } else {
-                    execution.working_copy
-                };
-                let dry_run_repo_root = if execution.uses_prepared_workspaces() {
-                    Path::new("<prepared-workspace>")
-                } else {
-                    &repo_root
-                };
-                if execution.uses_prepared_workspaces() {
-                    println!(
-                        "{} workspace: ah branch create --json --cwd {} --working-copy {}",
-                        run.reviewer,
-                        repo_root.display(),
-                        execution.working_copy.as_str()
-                    );
+            )?;
+            let reviewer_runs = write_prompt_files(&self.common, &run_dir, &prompt_package)?;
+
+            if self.common.print_prompts {
+                for prompt in &prompt_package {
+                    println!("\n--- BEGIN {} PROMPT ---\n", prompt.reviewer);
+                    println!("{}", prompt.body);
+                    println!("\n--- END {} PROMPT ---\n", prompt.reviewer);
                 }
-                let account_override =
-                    per_reviewer_accounts.get(reviewer_index).and_then(|opt| opt.as_deref());
-                let args = build_launcher_args_with_account(
-                    &self.common,
-                    &run.prompt_file,
-                    dry_run_repo_root,
-                    dry_run_working_copy,
-                    &[],
-                    account_override,
-                )?;
-                println!("{}: {}", run.reviewer, format_command_for_display(&args));
-                println!("  prompt: {}", run.prompt_file.display());
-                println!("  report: {}", run.output_file.display());
             }
-            return Ok(());
-        }
 
-        for run in reviewer_runs {
-            self.run_single_reviewer(&run, &repo_root, execution.working_copy).await?;
-        }
+            if self.common.dry_run {
+                let per_reviewer_accounts = resolve_per_reviewer_accounts(
+                    subject.kind,
+                    &self.common,
+                    &reviewers,
+                    chrono::Utc::now(),
+                )
+                .await?;
+                println!("\n--- Dry Run ---");
+                for (reviewer_index, run) in reviewer_runs.iter().enumerate() {
+                    let dry_run_working_copy = if execution.uses_prepared_workspaces() {
+                        WorkingCopyMode::InPlace
+                    } else {
+                        execution.working_copy
+                    };
+                    let dry_run_repo_root = if execution.uses_prepared_workspaces() {
+                        Path::new("<prepared-workspace>")
+                    } else {
+                        &repo_root
+                    };
+                    if execution.uses_prepared_workspaces() {
+                        println!(
+                            "{} workspace: ah branch create --json --cwd {} --working-copy {}",
+                            run.reviewer,
+                            repo_root.display(),
+                            execution.working_copy.as_str()
+                        );
+                    }
+                    let account_override =
+                        per_reviewer_accounts.get(reviewer_index).and_then(|opt| opt.as_deref());
+                    let args = build_launcher_args_with_account(
+                        &self.common,
+                        &run.prompt_file,
+                        dry_run_repo_root,
+                        dry_run_working_copy,
+                        &[],
+                        account_override,
+                    )?;
+                    println!("{}: {}", run.reviewer, format_command_for_display(&args));
+                    println!("  prompt: {}", run.prompt_file.display());
+                    println!("  report: {}", run.output_file.display());
+                }
+                return Ok(());
+            }
 
-        println!("All review agents completed with pass verdicts.");
-        Ok(())
+            for run in reviewer_runs {
+                self.run_single_reviewer(&run, &repo_root, execution.working_copy).await?;
+            }
+
+            println!("All review agents completed with pass verdicts.");
+            Ok(())
+        }
+        .await;
+
+        match recording_daemon_guard.as_mut() {
+            Some(guard) => finish_review_invocation(review_result, guard.cleanup()),
+            None => review_result,
+        }
     }
 
     fn review_subject(&self) -> anyhow::Result<ReviewSubject> {
@@ -1755,49 +1771,421 @@ async fn validate_live_review_launch(
     ensure_review_recording_daemon(run_dir).await
 }
 
+fn effective_review_launcher_agent(agent: AgentSoftware) -> AgentSoftware {
+    match agent {
+        // `ah cursor` is intentionally the Cursor CLI compatibility alias;
+        // `ah cursor-gui` is the separate GUI launcher.
+        AgentSoftware::Cursor => AgentSoftware::CursorCli,
+        other => other,
+    }
+}
+
 #[derive(Debug)]
 struct ReviewRecordingDaemonGuard {
+    run_dir: ReviewCleanupRoot,
+    runtime_root: ReviewCleanupRoot,
     pid_file_path: PathBuf,
-    control_sock_path: PathBuf,
+    pid_file_relative_path: PathBuf,
+    control_sock_relative_path: PathBuf,
+    daemon_home_relative_path: PathBuf,
+    agent: AgentSoftware,
+    daemon_pid: Option<u32>,
+    pid_file_precedes_reviewers: bool,
+    cleanup_attempted: bool,
 }
 
 impl ReviewRecordingDaemonGuard {
-    fn new(run_dir: &Path) -> Self {
+    fn new(run_dir: &Path, agent: AgentSoftware) -> anyhow::Result<Self> {
         let paths = review_recording_daemon_paths(run_dir);
-        Self {
+        let daemon_home_path = review_recording_daemon_home_path(&paths.pid_file_path);
+        let runtime_root_path = review_recording_daemon_runtime_root();
+        // macOS exposes `/tmp` as a symlink to `/private/tmp`. Resolve that
+        // trusted operating-system alias before opening the cleanup anchor;
+        // reviewer-controlled descendants are still traversed with NOFOLLOW.
+        let runtime_cleanup_root_path =
+            fs::canonicalize(&runtime_root_path).with_context(|| {
+                format!(
+                    "resolving review runtime root {} for cleanup",
+                    runtime_root_path.display()
+                )
+            })?;
+        let pid_file_relative_path = paths
+            .pid_file_path
+            .strip_prefix(run_dir)
+            .with_context(|| {
+                format!(
+                    "review daemon PID file {} is outside run directory {}",
+                    paths.pid_file_path.display(),
+                    run_dir.display()
+                )
+            })?
+            .to_path_buf();
+        let daemon_home_relative_path = daemon_home_path
+            .strip_prefix(run_dir)
+            .with_context(|| {
+                format!(
+                    "review daemon HOME {} is outside run directory {}",
+                    daemon_home_path.display(),
+                    run_dir.display()
+                )
+            })?
+            .to_path_buf();
+        let control_sock_relative_path = paths
+            .control_sock_path
+            .strip_prefix(&runtime_root_path)
+            .with_context(|| {
+                format!(
+                    "review daemon control socket {} is outside runtime root {}",
+                    paths.control_sock_path.display(),
+                    runtime_root_path.display()
+                )
+            })?
+            .to_path_buf();
+
+        Ok(Self {
+            run_dir: ReviewCleanupRoot::open(run_dir).with_context(|| {
+                format!(
+                    "opening review run directory {} for cleanup",
+                    run_dir.display()
+                )
+            })?,
+            runtime_root: ReviewCleanupRoot::open(&runtime_cleanup_root_path).with_context(
+                || {
+                    format!(
+                        "opening review runtime root {} for cleanup",
+                        runtime_cleanup_root_path.display()
+                    )
+                },
+            )?,
             pid_file_path: paths.pid_file_path,
-            control_sock_path: paths.control_sock_path,
+            pid_file_relative_path,
+            control_sock_relative_path,
+            daemon_home_relative_path,
+            agent: effective_review_launcher_agent(agent),
+            daemon_pid: None,
+            pid_file_precedes_reviewers: true,
+            cleanup_attempted: false,
+        })
+    }
+
+    /// Pin the daemon PID before any untrusted reviewer runs. Teardown must
+    /// never re-read a reviewer-writable PID file and signal an injected PID.
+    fn capture_daemon_pid(&mut self) -> anyhow::Result<()> {
+        self.daemon_pid =
+            review_recording_daemon_pid_for_shutdown(&self.pid_file_path, std::process::id())?;
+        if self.daemon_pid.is_none() {
+            anyhow::bail!(
+                "private review recording daemon did not publish a live owned PID in {}",
+                self.pid_file_path.display()
+            );
+        }
+        self.pid_file_precedes_reviewers = false;
+        Ok(())
+    }
+
+    fn cleanup(&mut self) -> anyhow::Result<()> {
+        if self.cleanup_attempted {
+            return Ok(());
+        }
+        self.cleanup_attempted = true;
+
+        let mut failures = Vec::new();
+        let daemon_pid = match self.daemon_pid.take() {
+            Some(pid) => Some(pid),
+            None if self.pid_file_precedes_reviewers => {
+                match review_recording_daemon_pid_for_shutdown(
+                    &self.pid_file_path,
+                    std::process::id(),
+                ) {
+                    Ok(pid) => pid,
+                    Err(error) => {
+                        failures.push(format!(
+                            "reading pre-review daemon PID file {}: {error:#}",
+                            self.pid_file_path.display()
+                        ));
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        if let Some(pid) = daemon_pid {
+            if let Err(error) = terminate_review_recording_daemon_process_for_cleanup(pid) {
+                failures.push(format!(
+                    "terminating private review recording daemon pid {pid}: {error:#}"
+                ));
+            }
+        }
+
+        if let Err(error) = scrub_review_recording_daemon_projected_credentials(
+            &self.run_dir,
+            &self.daemon_home_relative_path,
+            self.agent,
+        ) {
+            failures.push(format!(
+                "scrubbing projected {} credentials from {}: {error:#}",
+                self.agent,
+                self.run_dir.path().join(&self.daemon_home_relative_path).display()
+            ));
+        }
+
+        for (root, relative_path) in [
+            (
+                &self.runtime_root,
+                self.control_sock_relative_path.as_path(),
+            ),
+            (&self.run_dir, self.pid_file_relative_path.as_path()),
+        ] {
+            if let Err(error) = root.remove_file_if_present(relative_path) {
+                failures.push(format!(
+                    "removing review daemon runtime file {}: {error}",
+                    root.path().join(relative_path).display()
+                ));
+            }
+        }
+        let pid_lock_relative_path = self.pid_file_relative_path.with_extension("pid.lock");
+        if let Err(error) = self.run_dir.remove_file_if_present(&pid_lock_relative_path) {
+            failures.push(format!(
+                "removing review daemon PID lock {}: {error}",
+                self.run_dir.path().join(pid_lock_relative_path).display()
+            ));
+        }
+
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            anyhow::bail!(failures.join("; "))
         }
     }
 }
 
 impl Drop for ReviewRecordingDaemonGuard {
     fn drop(&mut self) {
-        let current_pid = std::process::id();
-        match review_recording_daemon_pid_for_shutdown(&self.pid_file_path, current_pid) {
-            Ok(Some(pid)) => {
-                if let Err(error) = terminate_review_recording_daemon_process_for_cleanup(pid) {
-                    tracing::warn!(
-                        pid,
-                        pid_file = %self.pid_file_path.display(),
-                        error = %error,
-                        "failed to terminate private review recording daemon"
-                    );
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::debug!(
-                    pid_file = %self.pid_file_path.display(),
-                    error = %error,
-                    "failed to inspect private review recording daemon PID file during cleanup"
-                );
+        if let Err(error) = self.cleanup() {
+            tracing::warn!(
+                daemon_home = %self.run_dir.path().join(&self.daemon_home_relative_path).display(),
+                agent = %self.agent,
+                error = %error,
+                "failed to clean up private review recording daemon"
+            );
+        }
+    }
+}
+
+fn finish_review_invocation(
+    review_result: anyhow::Result<()>,
+    cleanup_result: anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    match (review_result, cleanup_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(review_error), Ok(())) => Err(review_error),
+        (Ok(()), Err(cleanup_error)) => Err(cleanup_error)
+            .context("review completed but private recording-daemon cleanup failed"),
+        (Err(review_error), Err(cleanup_error)) => Err(review_error).context(format!(
+            "private recording-daemon cleanup also failed: {cleanup_error:#}"
+        )),
+    }
+}
+
+#[derive(Debug)]
+struct ReviewCleanupRoot {
+    path: PathBuf,
+    #[cfg(unix)]
+    directory: std::os::fd::OwnedFd,
+}
+
+impl ReviewCleanupRoot {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        let directory = {
+            use nix::fcntl::{OFlag, open};
+            use nix::sys::stat::Mode;
+
+            open(
+                path,
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(nix_error_to_io)?
+        };
+
+        #[cfg(not(unix))]
+        {
+            let metadata = fs::symlink_metadata(path)?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(std::io::Error::other(format!(
+                    "cleanup root {} is not a non-symlink directory",
+                    path.display()
+                )));
             }
         }
 
-        let _ = fs::remove_file(&self.control_sock_path);
-        let _ = fs::remove_file(&self.pid_file_path);
-        let _ = fs::remove_file(self.pid_file_path.with_extension("pid.lock"));
+        Ok(Self {
+            path: path.to_path_buf(),
+            #[cfg(unix)]
+            directory,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn remove_file_if_present(&self, relative_path: &Path) -> std::io::Result<()> {
+        self.remove_file_if_present_with_before_unlink(relative_path, || {})
+    }
+
+    /// Resolve every parent below the already-opened cleanup root without
+    /// following symlinks, then unlink relative to the pinned parent handle.
+    /// The callback exists so tests can deterministically replace the pathname
+    /// after resolution and prove that unlink remains bound to the opened tree.
+    fn remove_file_if_present_with_before_unlink<F>(
+        &self,
+        relative_path: &Path,
+        before_unlink: F,
+    ) -> std::io::Result<()>
+    where
+        F: FnOnce(),
+    {
+        let components = normalized_cleanup_components(relative_path)?;
+        let (file_name, parent_components) = components.split_last().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cleanup path must name a file below the review cleanup root",
+            )
+        })?;
+
+        #[cfg(unix)]
+        {
+            use nix::errno::Errno;
+            use nix::fcntl::{OFlag, openat};
+            use nix::sys::stat::Mode;
+            use nix::unistd::{UnlinkatFlags, unlinkat};
+
+            let mut parent = None;
+            for component in parent_components {
+                let opened = match parent.as_ref() {
+                    Some(parent) => openat(
+                        parent,
+                        *component,
+                        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                        Mode::empty(),
+                    ),
+                    None => openat(
+                        &self.directory,
+                        *component,
+                        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                        Mode::empty(),
+                    ),
+                };
+                match opened {
+                    Ok(opened) => parent = Some(opened),
+                    Err(Errno::ENOENT) => return Ok(()),
+                    Err(error) => return Err(nix_error_to_io(error)),
+                }
+            }
+
+            before_unlink();
+            let result = match parent.as_ref() {
+                Some(parent) => unlinkat(parent, *file_name, UnlinkatFlags::NoRemoveDir),
+                None => unlinkat(&self.directory, *file_name, UnlinkatFlags::NoRemoveDir),
+            };
+            match result {
+                Ok(()) | Err(Errno::ENOENT) => Ok(()),
+                Err(error) => Err(nix_error_to_io(error)),
+            }
+        }
+
+        #[cfg(not(unix))]
+        {
+            let mut current = self.path.clone();
+            for component in parent_components {
+                current.push(component);
+                match fs::symlink_metadata(&current) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        return Err(std::io::Error::other(format!(
+                            "cleanup parent {} is a symlink",
+                            current.display()
+                        )));
+                    }
+                    Ok(metadata) if !metadata.is_dir() => {
+                        return Err(std::io::Error::other(format!(
+                            "cleanup parent {} is not a directory",
+                            current.display()
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(error) => return Err(error),
+                }
+            }
+
+            before_unlink();
+            let path = current.join(file_name);
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_dir() => Err(std::io::Error::other(format!(
+                    "credential cleanup target {} is a directory",
+                    path.display()
+                ))),
+                Ok(_) => fs::remove_file(path),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            }
+        }
+    }
+}
+
+fn normalized_cleanup_components(path: &Path) -> std::io::Result<Vec<&OsStr>> {
+    path.components()
+        .map(|component| match component {
+            std::path::Component::Normal(name) => Ok(name),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "cleanup path {} is not a normalized relative path",
+                    path.display()
+                ),
+            )),
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn nix_error_to_io(error: nix::errno::Errno) -> std::io::Error {
+    std::io::Error::from_raw_os_error(error as i32)
+}
+
+/// Remove only the credentials projected into the selected review agent's
+/// isolated HOME. Recordings, the daemon database, and unrelated agent state
+/// deliberately remain available for postmortem inspection.
+fn scrub_review_recording_daemon_projected_credentials(
+    run_dir: &ReviewCleanupRoot,
+    daemon_home_relative_path: &Path,
+    agent: AgentSoftware,
+) -> anyhow::Result<()> {
+    let agent_home = AgentStartArgs::managed_agent_home_path(daemon_home_relative_path, agent);
+    let marker_path = AgentStartArgs::agent_home_projection_marker_path(&agent_home);
+    let mut cleanup_paths = AgentStartArgs::agent_home_projected_secret_relative_paths(agent)
+        .into_iter()
+        .map(|path| agent_home.join(path))
+        .collect::<Vec<_>>();
+    cleanup_paths.push(marker_path);
+    let mut failures = Vec::new();
+
+    // Try every path even if one removal fails. The guard runs on error paths,
+    // where preserving the original reviewer/coordinator result is more useful
+    // than abandoning later targets; the aggregate is returned to the
+    // invocation and also logged by the Drop fallback during unwinding.
+    for path in cleanup_paths {
+        if let Err(error) = run_dir.remove_file_if_present(&path) {
+            failures.push(format!("{}: {error}", run_dir.path().join(&path).display()));
+        }
+    }
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!(failures.join("; "))
     }
 }
 
@@ -2243,13 +2631,17 @@ fn review_recording_daemon_runtime_dir(run_dir: &Path) -> PathBuf {
     run_dir.hash(&mut hasher);
     let hash = hasher.finish();
     let name = format!("ahr-{hash:016x}");
+    review_recording_daemon_runtime_root().join(name)
+}
+
+fn review_recording_daemon_runtime_root() -> PathBuf {
     #[cfg(unix)]
     {
-        PathBuf::from("/tmp").join(name)
+        PathBuf::from("/tmp")
     }
     #[cfg(not(unix))]
     {
-        std::env::temp_dir().join(name)
+        std::env::temp_dir()
     }
 }
 
@@ -7601,6 +7993,374 @@ mod tests {
                 )
             ),
             None
+        );
+    }
+
+    /// The daemon identity is captured before reviewer execution. Replacing
+    /// the reviewer-writable PID file afterward must neither spare the owned
+    /// daemon nor redirect teardown to the injected process.
+    ///
+    /// @tag review
+    /// @tag security
+    #[cfg(unix)]
+    #[test]
+    fn review_recording_daemon_cleanup_uses_pre_reviewer_pid_capture() {
+        let log = write_test_log(
+            "review-recording-daemon-pid-capture",
+            "verifies reviewer PID-file replacement cannot redirect daemon teardown\n",
+        );
+        let dir = tempfile::tempdir().expect("temp dir");
+        let run_dir = dir.path().join("review-run");
+        let paths = review_recording_daemon_paths(&run_dir);
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "while :; do sleep 1; done"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap_or_else(|error| {
+                panic!("spawn daemon fixture: {error}; {}", log_failure_hint(&log))
+            });
+        write_review_recording_daemon_pid(&paths.pid_file_path, child.id());
+        let mut guard = ReviewRecordingDaemonGuard::new(&run_dir, AgentSoftware::Claude)
+            .expect("open review cleanup roots");
+        guard.capture_daemon_pid().unwrap_or_else(|error| {
+            let _ = child.kill();
+            panic!(
+                "capture owned daemon PID: {error:#}; {}",
+                log_failure_hint(&log)
+            )
+        });
+
+        write_review_recording_daemon_pid(&paths.pid_file_path, std::process::id());
+        guard.cleanup().unwrap_or_else(|error| {
+            let _ = child.kill();
+            panic!(
+                "cleanup must use the captured PID: {error:#}; {}",
+                log_failure_hint(&log)
+            )
+        });
+        let status = child.wait().unwrap_or_else(|error| {
+            panic!(
+                "wait for owned daemon fixture: {error}; {}",
+                log_failure_hint(&log)
+            )
+        });
+        assert!(
+            !status.success(),
+            "owned daemon fixture was not terminated after PID-file replacement; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    /// Projected credentials belong to the private review daemon's lifetime,
+    /// while its AHR recordings and non-secret agent state remain useful for
+    /// postmortem inspection after the review exits.
+    ///
+    /// @tag review
+    /// @tag security
+    #[test]
+    fn review_recording_daemon_shutdown_scrubs_credentials_and_preserves_recordings() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let run_dir = dir.path().join("target/ah-review/security-vm-exec-test");
+        let paths = review_recording_daemon_paths(&run_dir);
+        let daemon_home = review_recording_daemon_home_path(&paths.pid_file_path);
+        let agent_home = daemon_home.join("agents/claude");
+        let credential_file = agent_home.join(".claude/.credentials.json");
+        let helper_token_file = agent_home.join(".claude/agent-harbor-auth-token");
+        let projection_marker = agent_home.join(".agent-harbor/credential-projection.json");
+        let recording_file = daemon_home.join("recordings/session-test/events.ahr");
+        let postmortem_file = agent_home.join(".claude/projects/session-test.jsonl");
+        let log = write_test_log(
+            "review-recording-daemon-credential-cleanup",
+            "verifies shutdown removes projected credentials while preserving AHR recordings and non-secret agent state\n",
+        );
+
+        for file in [
+            &credential_file,
+            &helper_token_file,
+            &projection_marker,
+            &recording_file,
+            &postmortem_file,
+        ] {
+            fs::create_dir_all(file.parent().expect("fixture file parent")).unwrap_or_else(
+                |error| {
+                    panic!(
+                        "create fixture parent for {}: {error}; {}",
+                        file.display(),
+                        log_failure_hint(&log)
+                    )
+                },
+            );
+        }
+        fs::write(&credential_file, r#"{"accessToken":"review-secret"}"#)
+            .expect("write projected credential fixture");
+        fs::write(&helper_token_file, b"review-secret")
+            .expect("write derived credential token fixture");
+        fs::write(
+            &projection_marker,
+            r#"{"credential_path":".claude/.credentials.json","account_name":"work"}"#,
+        )
+        .expect("write credential projection marker fixture");
+        fs::write(&recording_file, b"durable ahr recording").expect("write recording fixture");
+        fs::write(&postmortem_file, b"non-secret postmortem state")
+            .expect("write postmortem fixture");
+
+        let guard = ReviewRecordingDaemonGuard::new(&run_dir, AgentSoftware::Claude)
+            .expect("open review cleanup roots");
+        assert!(
+            credential_file.exists() && helper_token_file.exists() && projection_marker.exists(),
+            "fixture must demonstrate credential residue before shutdown; {}",
+            log_failure_hint(&log)
+        );
+        drop(guard);
+
+        assert!(
+            !credential_file.exists(),
+            "private review daemon shutdown left projected credentials at {}; {}",
+            credential_file.display(),
+            log_failure_hint(&log)
+        );
+        assert!(
+            !helper_token_file.exists(),
+            "private review daemon shutdown left a derived auth-helper token at {}; {}",
+            helper_token_file.display(),
+            log_failure_hint(&log)
+        );
+        assert!(
+            !projection_marker.exists(),
+            "private review daemon shutdown left the credential projection marker at {}; {}",
+            projection_marker.display(),
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            fs::read(&recording_file).expect("recording must remain inspectable"),
+            b"durable ahr recording",
+            "{}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            fs::read(&postmortem_file).expect("postmortem state must remain inspectable"),
+            b"non-secret postmortem state",
+            "{}",
+            log_failure_hint(&log)
+        );
+    }
+
+    /// Every direct review launcher must retire the native credential location
+    /// selected by the nested `ah <agent>` invocation, including Cursor's CLI
+    /// alias and the cloud launcher variants.
+    ///
+    /// @tag review
+    /// @tag security
+    #[test]
+    fn review_recording_cleanup_covers_every_supported_agent_home() {
+        let log = write_test_log(
+            "review-recording-all-agent-credential-paths",
+            "verifies cleanup coverage for every supported direct review launcher\n",
+        );
+        let requested_agents = [
+            AgentSoftware::Codex,
+            AgentSoftware::Claude,
+            AgentSoftware::Copilot,
+            AgentSoftware::Gemini,
+            AgentSoftware::Opencode,
+            AgentSoftware::Qwen,
+            AgentSoftware::CursorCli,
+            AgentSoftware::Cursor,
+            AgentSoftware::Goose,
+            AgentSoftware::Grok,
+            AgentSoftware::AntiGravity,
+            AgentSoftware::Antigravity,
+            AgentSoftware::Amp,
+            AgentSoftware::CloudCodex,
+            AgentSoftware::CloudCopilot,
+            AgentSoftware::CloudCursor,
+            AgentSoftware::CloudJules,
+        ];
+
+        for requested_agent in requested_agents {
+            launcher_for_agent(requested_agent).unwrap_or_else(|error| {
+                panic!(
+                    "{requested_agent} must remain a supported review launcher: {error:#}; {}",
+                    log_failure_hint(&log)
+                )
+            });
+            let dir = tempfile::tempdir().expect("temp dir");
+            let run_dir = dir.path().join("review-run");
+            let daemon_home = run_dir.join("recording-daemon/review-recording-daemon");
+            let launched_agent = effective_review_launcher_agent(requested_agent);
+            let agent_home = AgentStartArgs::managed_agent_home_path(&daemon_home, launched_agent);
+            let credential_files =
+                AgentStartArgs::agent_home_projected_secret_relative_paths(launched_agent)
+                    .into_iter()
+                    .map(|path| agent_home.join(path))
+                    .collect::<Vec<_>>();
+            let projection_marker = AgentStartArgs::agent_home_projection_marker_path(&agent_home);
+            for file in credential_files.iter().chain(std::iter::once(&projection_marker)) {
+                fs::create_dir_all(file.parent().expect("credential fixture parent"))
+                    .expect("create credential fixture parent");
+                fs::write(file, format!("secret fixture for {requested_agent}"))
+                    .expect("write projected credential fixture");
+            }
+
+            let mut guard = ReviewRecordingDaemonGuard::new(&run_dir, requested_agent)
+                .expect("open review cleanup roots");
+            guard.cleanup().unwrap_or_else(|error| {
+                panic!(
+                    "cleanup failed for requested={requested_agent}, launched={launched_agent}: {error:#}; {}",
+                    log_failure_hint(&log)
+                )
+            });
+
+            assert!(
+                credential_files.iter().all(|path| !path.exists()) && !projection_marker.exists(),
+                "cleanup missed requested={requested_agent}, launched={launched_agent}; {}",
+                log_failure_hint(&log)
+            );
+        }
+    }
+
+    /// Cleanup must remain bound to the directory handles opened below the
+    /// review run even when an untrusted reviewer swaps a validated parent for
+    /// a symlink immediately before unlink.
+    ///
+    /// @tag review
+    /// @tag security
+    #[cfg(unix)]
+    #[test]
+    fn review_credential_unlink_resists_parent_swap_toctou() {
+        use std::os::unix::fs::symlink;
+
+        let log = write_test_log(
+            "review-recording-credential-parent-swap",
+            "verifies descriptor-relative unlink cannot be redirected by a parent symlink race\n",
+        );
+        let dir = tempfile::tempdir().expect("temp dir");
+        let run_dir = dir.path().join("review-run");
+        let credential_relative = PathBuf::from(
+            "recording-daemon/review-recording-daemon/agents/claude/.claude/.credentials.json",
+        );
+        let credential_path = run_dir.join(&credential_relative);
+        let original_parent = credential_path.parent().expect("credential parent").to_path_buf();
+        let moved_parent = original_parent.with_file_name(".claude-before-swap");
+        let external_parent = dir.path().join("external-claude");
+        let external_credential = external_parent.join(".credentials.json");
+        fs::create_dir_all(&original_parent).expect("create original credential parent");
+        fs::create_dir_all(&external_parent).expect("create external credential parent");
+        fs::write(&credential_path, b"owned projected credential").expect("write owned credential");
+        fs::write(&external_credential, b"external sentinel").expect("write external sentinel");
+
+        let cleanup_root =
+            ReviewCleanupRoot::open(&run_dir).expect("pin review cleanup root descriptor");
+        cleanup_root
+            .remove_file_if_present_with_before_unlink(&credential_relative, || {
+                fs::rename(&original_parent, &moved_parent).expect("move opened credential parent");
+                symlink(&external_parent, &original_parent)
+                    .expect("replace credential parent with symlink");
+            })
+            .unwrap_or_else(|error| {
+                panic!(
+                    "descriptor-relative cleanup failed: {error}; {}",
+                    log_failure_hint(&log)
+                )
+            });
+
+        assert!(
+            !moved_parent.join(".credentials.json").exists(),
+            "cleanup did not unlink from the pinned original parent; {}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            fs::read(&external_credential).expect("external sentinel must survive"),
+            b"external sentinel",
+            "cleanup followed the replacement symlink outside the review run; {}",
+            log_failure_hint(&log)
+        );
+
+        let marker_relative = PathBuf::from(
+            "recording-daemon/review-recording-daemon/agents/claude/.agent-harbor/credential-projection.json",
+        );
+        let marker_parent =
+            run_dir.join(&marker_relative).parent().expect("marker parent").to_path_buf();
+        let external_marker_parent = dir.path().join("external-marker");
+        let external_marker = external_marker_parent.join("credential-projection.json");
+        fs::create_dir_all(marker_parent.parent().expect("agent home"))
+            .expect("create marker ancestor");
+        fs::create_dir_all(&external_marker_parent).expect("create external marker parent");
+        fs::write(&external_marker, b"external marker sentinel")
+            .expect("write external marker sentinel");
+        symlink(&external_marker_parent, &marker_parent)
+            .expect("install pre-existing marker-parent symlink");
+        let error = cleanup_root
+            .remove_file_if_present(&marker_relative)
+            .expect_err("pre-existing symlink parent must fail closed");
+        assert!(
+            matches!(
+                error.raw_os_error(),
+                Some(libc::ELOOP) | Some(libc::ENOTDIR)
+            ),
+            "unexpected pre-existing symlink error {error}; {}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            fs::read(&external_marker).expect("external marker must survive"),
+            b"external marker sentinel",
+            "cleanup followed a pre-existing symlink outside the review run; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    /// Cleanup errors are part of the command result: success must never be
+    /// reported when a credential path could not be retired, and an existing
+    /// reviewer failure must remain visible alongside the cleanup failure.
+    ///
+    /// @tag review
+    /// @tag security
+    #[test]
+    fn review_cleanup_failures_are_terminal_and_preserve_primary_error() {
+        let log = write_test_log(
+            "review-recording-cleanup-error-semantics",
+            "verifies cleanup failure changes success to error and augments reviewer errors\n",
+        );
+        let dir = tempfile::tempdir().expect("temp dir");
+        let run_dir = dir.path().join("review-run");
+        let daemon_home = run_dir.join("recording-daemon/review-recording-daemon");
+        let agent_home = daemon_home.join("agents/claude");
+        let credential_path = agent_home.join(".claude/.credentials.json");
+        let marker_path = agent_home.join(".agent-harbor/credential-projection.json");
+        fs::create_dir_all(&credential_path).expect("create invalid credential directory");
+        fs::create_dir_all(marker_path.parent().expect("marker parent"))
+            .expect("create marker parent");
+        fs::write(&marker_path, b"projection marker").expect("write marker");
+        let mut guard = ReviewRecordingDaemonGuard::new(&run_dir, AgentSoftware::Claude)
+            .expect("open review cleanup roots");
+        let cleanup_only = finish_review_invocation(Ok(()), guard.cleanup())
+            .expect_err("cleanup failure must fail an otherwise successful review");
+        let cleanup_only_message = format!("{cleanup_only:#}");
+        assert!(
+            cleanup_only_message.contains("review completed")
+                && cleanup_only_message.contains(".credentials.json"),
+            "cleanup-only failure lost context: {cleanup_only_message}; {}",
+            log_failure_hint(&log)
+        );
+        assert!(
+            !marker_path.exists(),
+            "cleanup must continue to the marker after a credential-path failure; {}",
+            log_failure_hint(&log)
+        );
+
+        let combined = finish_review_invocation(
+            Err(anyhow::anyhow!("reviewer exited 17")),
+            Err(anyhow::anyhow!("credential target is a directory")),
+        )
+        .expect_err("combined review and cleanup failures must fail");
+        let combined_message = format!("{combined:#}");
+        assert!(
+            combined_message.contains("reviewer exited 17")
+                && combined_message.contains("credential target is a directory"),
+            "combined failure lost primary or cleanup context: {combined_message}; {}",
+            log_failure_hint(&log)
         );
     }
 

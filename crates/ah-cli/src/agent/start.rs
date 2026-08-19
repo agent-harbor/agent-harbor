@@ -6654,7 +6654,7 @@ impl AgentStartArgs {
     }
 
     /// Path to the native credential file inside an AH-managed agent HOME.
-    fn agent_home_credential_relative_path(agent: AgentSoftware) -> PathBuf {
+    pub(crate) fn agent_home_credential_relative_path(agent: AgentSoftware) -> PathBuf {
         match agent {
             AgentSoftware::Claude => PathBuf::from(".claude/.credentials.json"),
             AgentSoftware::Codex => PathBuf::from(".codex/auth.json"),
@@ -6667,12 +6667,105 @@ impl AgentStartArgs {
         }
     }
 
+    /// Secret-bearing native files that may be materialized inside an
+    /// AH-managed HOME while launching an agent.
+    ///
+    /// This includes both the canonical account-registry projection and
+    /// launcher-specific derivatives or host credential copies. Keep the list
+    /// deliberately narrower than general agent configuration/state paths so
+    /// callers can retire credentials without discarding non-secret postmortem
+    /// state. `ah review` consumes this list when its private recording daemon
+    /// reaches a terminal path.
+    pub(crate) fn agent_home_projected_secret_relative_paths(agent: AgentSoftware) -> Vec<PathBuf> {
+        let mut paths = vec![Self::agent_home_credential_relative_path(agent)];
+        match agent {
+            AgentSoftware::Claude => paths.extend([
+                PathBuf::from(".claude.json"),
+                PathBuf::from(".config/claude/.credentials.json"),
+                // `ah-agents::claude` derives this raw-token file for Claude
+                // Code's dynamic `apiKeyHelper` from the projected OAuth JSON.
+                PathBuf::from(".claude/agent-harbor-auth-token"),
+            ]),
+            AgentSoftware::Copilot => paths.extend([
+                PathBuf::from(".config/gh/hosts.yml"),
+                PathBuf::from(".copilot/config.json"),
+            ]),
+            AgentSoftware::Gemini => paths.extend([
+                PathBuf::from(".gemini/google_accounts.json"),
+                PathBuf::from(".gemini/oauth_creds.json"),
+                PathBuf::from(".gemini/settings.json"),
+            ]),
+            AgentSoftware::Opencode => {
+                paths.push(PathBuf::from(".local/share/opencode/auth.json"));
+            }
+            AgentSoftware::Qwen => paths.extend([
+                PathBuf::from(".qwen/settings.json"),
+                PathBuf::from(".qwen/oauth_creds.json"),
+            ]),
+            AgentSoftware::CursorCli | AgentSoftware::Cursor => paths.extend([
+                PathBuf::from(".config/cursor/auth.json"),
+                PathBuf::from(".cursor/cli-config.json"),
+                PathBuf::from(".cursor/agent-cli-state.json"),
+                PathBuf::from(".config/cursor/cli-config.json"),
+            ]),
+            AgentSoftware::Goose => paths.extend([
+                PathBuf::from(".config/goose/config.yaml"),
+                PathBuf::from(".config/goose/secrets.yaml"),
+                PathBuf::from(".config/goose/profiles.yaml"),
+            ]),
+            AgentSoftware::Amp => {
+                paths.push(PathBuf::from(".local/share/amp/secrets.json"));
+            }
+            AgentSoftware::AntiGravity => paths.push(PathBuf::from(
+                ".gemini/antigravity-cli/antigravity-oauth-token",
+            )),
+            AgentSoftware::Codex
+            | AgentSoftware::Grok
+            | AgentSoftware::Antigravity
+            | AgentSoftware::Acp
+            | AgentSoftware::CloudCodex
+            | AgentSoftware::CloudCopilot
+            | AgentSoftware::CloudCursor
+            | AgentSoftware::CloudJules => {}
+        }
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
     fn agent_home_credential_path(agent_home: &Path, agent: AgentSoftware) -> PathBuf {
         agent_home.join(Self::agent_home_credential_relative_path(agent))
     }
 
-    fn agent_home_projection_marker_path(agent_home: &Path) -> PathBuf {
+    pub(crate) fn agent_home_projection_marker_path(agent_home: &Path) -> PathBuf {
         agent_home.join(".agent-harbor").join("credential-projection.json")
+    }
+
+    /// Resolve the AH-managed HOME used by an isolated third-party agent.
+    ///
+    /// Review-session cleanup shares this derivation with launch-time
+    /// credential projection so cleanup cannot drift to a different agent
+    /// directory as new launchers are added.
+    pub(crate) fn managed_agent_home_path(
+        base_dir: &Path,
+        agent_software: AgentSoftware,
+    ) -> PathBuf {
+        let agent_name = match agent_software {
+            AgentSoftware::Claude => "claude",
+            AgentSoftware::Codex => "codex",
+            AgentSoftware::CursorCli => "cursor-cli",
+            AgentSoftware::Cursor => "cursor",
+            AgentSoftware::Copilot => "copilot",
+            AgentSoftware::Gemini => "gemini",
+            AgentSoftware::Goose => "goose",
+            AgentSoftware::Grok => "grok",
+            AgentSoftware::AntiGravity => "agy",
+            AgentSoftware::Acp => "acp",
+            AgentSoftware::Opencode => "opencode",
+            _ => "unknown",
+        };
+
+        base_dir.join("agents").join(agent_name)
     }
 
     async fn read_agent_home_projection_marker(
@@ -7878,22 +7971,7 @@ impl AgentStartArgs {
             dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join(".agent-harbor")
         });
 
-        let agent_name = match agent_software {
-            AgentSoftware::Claude => "claude",
-            AgentSoftware::Codex => "codex",
-            AgentSoftware::CursorCli => "cursor-cli",
-            AgentSoftware::Cursor => "cursor",
-            AgentSoftware::Copilot => "copilot",
-            AgentSoftware::Gemini => "gemini",
-            AgentSoftware::Goose => "goose",
-            AgentSoftware::Grok => "grok",
-            AgentSoftware::AntiGravity => "agy",
-            AgentSoftware::Acp => "acp",
-            AgentSoftware::Opencode => "opencode",
-            _ => "unknown",
-        };
-
-        Ok(base_dir.join("agents").join(agent_name))
+        Ok(Self::managed_agent_home_path(&base_dir, agent_software))
     }
 
     async fn prepare_direct_acp_session_launch(
