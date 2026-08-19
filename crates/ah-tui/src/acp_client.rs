@@ -2082,29 +2082,17 @@ async fn spawn_send_prompt_socket_reader(
 ///
 /// Returns None if the shim is not found (graceful fallback, no build invocation).
 fn find_installed_shim() -> Option<PathBuf> {
-    #[cfg(target_os = "linux")]
-    const SHIM_NAME: &str = "libah_command_trace_shim.so";
-    #[cfg(target_os = "macos")]
-    const SHIM_NAME: &str = "libah_command_trace_shim.dylib";
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    const SHIM_NAME: &str = "libah_command_trace_shim.so";
-
-    // Prefix pattern for finding the shim in deps/ directory
-    // Cargo may append hash like: libah_command_trace_shim-abc123.so
-    #[cfg(target_os = "linux")]
-    const SHIM_PREFIX: &str = "libah_command_trace_shim";
-    #[cfg(target_os = "macos")]
-    const SHIM_PREFIX: &str = "libah_command_trace_shim";
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    const SHIM_PREFIX: &str = "libah_command_trace_shim";
-
-    // Extension for the shim library (must match SHIM_NAME extension)
-    #[cfg(target_os = "linux")]
-    const SHIM_EXT: &str = ".so";
-    #[cfg(target_os = "macos")]
-    const SHIM_EXT: &str = ".dylib";
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    const SHIM_EXT: &str = ".so";
+    // The artifact name and the `deps/`-hash-tolerant matching rule live in
+    // `ah_command_trace_proto::shim_artifact`, shared with the CLI launcher, the
+    // PTY agent runner and `llm-api-proxy`. The three `cfg` ladders this replaced
+    // all fell back to `libah_command_trace_shim.so` on Windows, which Cargo never
+    // produces there (a PE cdylib is `ah_command_trace_shim.dll`, no `lib`
+    // prefix), so the shim was undiscoverable on Windows.
+    // `canonical_file_name()` builds the platform-correct artifact name at run
+    // time (`std::env::consts::DLL_PREFIX`/`DLL_SUFFIX`), so it returns a
+    // `String` and cannot initialize a `const`. A `let` binding is the fix; the
+    // two `join` sites below take it by reference.
+    let shim_name = ah_command_trace_proto::shim_artifact::canonical_file_name();
 
     // 1. Check environment variable override (works in all contexts)
     if let Ok(path) = std::env::var("AH_COMMAND_TRACE_SHIM") {
@@ -2142,22 +2130,15 @@ fn find_installed_shim() -> Option<PathBuf> {
     if is_dev_build {
         // In development, shim is in ./deps/ subdirectory
         let deps_dir = exe_dir.join("deps");
-        if let Ok(entries) = std::fs::read_dir(&deps_dir) {
-            // Find shim by prefix and extension (handles cargo hash suffixes)
-            // We must filter by extension to avoid matching .rmeta files which
-            // would cause DYLD_INSERT_LIBRARIES to fail with exit code 1.
-            for entry in entries.filter_map(Result::ok) {
-                let path = entry.path();
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if name.starts_with(SHIM_PREFIX) && name.ends_with(SHIM_EXT) && path.is_file() {
-                        tracing::debug!(
-                            path = %path.display(),
-                            "Found shim in development build deps/"
-                        );
-                        return Some(path);
-                    }
-                }
-            }
+        // Matches cargo's `-<hash>` suffixed copies while rejecting the sibling
+        // `.rmeta`/`.lib`/`.pdb` artifacts — feeding a non-loadable file to
+        // DYLD_INSERT_LIBRARIES makes the child exit 1.
+        if let Some(path) = ah_command_trace_proto::shim_artifact::find_in_dir(&deps_dir) {
+            tracing::debug!(
+                path = %path.display(),
+                "Found shim in development build deps/"
+            );
+            return Some(path);
         }
         tracing::debug!(
             deps_dir = %deps_dir.display(),
@@ -2166,7 +2147,7 @@ fn find_installed_shim() -> Option<PathBuf> {
     }
 
     // 3. Production installation: check alongside executable
-    let shim_path = exe_dir.join(SHIM_NAME);
+    let shim_path = exe_dir.join(&shim_name);
     if shim_path.exists() {
         tracing::debug!(path = %shim_path.display(), "Found shim alongside executable");
         return Some(shim_path);
@@ -2188,7 +2169,7 @@ fn find_installed_shim() -> Option<PathBuf> {
     let lib_dirs: Vec<PathBuf> = vec![];
 
     for dir in lib_dirs {
-        let shim_path = dir.join(SHIM_NAME);
+        let shim_path = dir.join(&shim_name);
         if shim_path.exists() {
             tracing::debug!(path = %shim_path.display(), "Found shim in system library path");
             return Some(shim_path);

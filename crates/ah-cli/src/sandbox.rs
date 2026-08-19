@@ -1980,6 +1980,141 @@ impl SandboxRunArgs {
                     );
                 }
             }
+
+            // ── Network isolation (spec §7.1 / §18) ──────────────────────
+            //
+            // `Local-Sandboxing-on-Windows.md` §3 makes the Detours-based
+            // interpose DLL "the primary isolation mechanism for filesystem,
+            // network, and process APIs", and §6 requires "no network
+            // capability unless `--allow-network` is set". §7.1 restates it:
+            // the session gets no network by default, and `--allow-network`
+            // "enables outbound networking, still subject to policy".
+            //
+            // The kernel-enforced alternative in §18 (WFP filters keyed to a
+            // per-session AppContainer SID) needs a privileged service —
+            // `ah_sandbox_windows::wfp::WfpRuleSet::install` still returns
+            // `NotImplemented` for exactly that reason — so the interpose
+            // hooks in `ah-sandbox-interpose-shim/src/hooks_net.rs` are the
+            // mechanism available to an unelevated `ah`. Those hooks
+            // (`connect`, `WSAConnect`, `bind`, `sendto`, `getaddrinfo`,
+            // `GetAddrInfoW`) are driven entirely by `AH_SANDBOX_NET_POLICY`.
+            //
+            // This DLL is injected for BOTH settings of `--allow-network`,
+            // not just the isolating one: the policy has to be stated
+            // explicitly. `SandboxConfig::from_env` deliberately defaults an
+            // unset/unknown `AH_SANDBOX_NET_POLICY` to `loopback_only`, so a
+            // sandbox that loads the shim without saying "allow" fails
+            // closed.
+            let sandbox_shim = find_sandbox_interpose_shim();
+
+            // Launcher stubs (every `scoop` shim is a 32-bit `PE32`) cannot
+            // take a 64-bit shim, and would then spawn the real program
+            // unhooked. Start the stub's target directly so the whole tree
+            // stays injectable. No-op when the program is not a stub.
+            let mut command = command;
+            if let Some((stub, target)) = resolve_unhookable_launcher_stub(&mut command) {
+                tracing::info!(
+                    target: "ah::sandbox::network",
+                    stub = %stub,
+                    resolved = %target,
+                    "resolved launcher stub to its target so the interpose shim \
+                     can be injected"
+                );
+            }
+
+            // A shim on disk is not enough: it must be loadable into the
+            // child. Windows refuses to load a DLL of a different bitness, and
+            // the failure is SILENT — the child simply starts unhooked. Detect
+            // that here so an unenforceable policy never masquerades as an
+            // enforced one.
+            if !allow_network {
+                if let Some(reason) =
+                    command.first().and_then(|program| sandbox_shim_injection_blocker(program))
+                {
+                    let execution = Err(anyhow::anyhow!(
+                        "network isolation was requested (--allow-network false) but it \
+                         cannot be enforced: {reason}\n\
+                         Refusing to run: proceeding would claim an isolation property the \
+                         sandbox does not enforce.\n\
+                         Workarounds: run the real executable directly instead of a launcher \
+                         stub, or pass --allow-network true to run without network isolation."
+                    ));
+                    return combine_sandbox_execution_and_workspace_cleanup(
+                        execution,
+                        prepared_workspace.cleanup(&workspace_path).await,
+                    );
+                }
+            }
+
+            match sandbox_shim {
+                Some(shim) => {
+                    tracing::info!(
+                        target: "ah::sandbox::network",
+                        shim = %shim.display(),
+                        allow_network = allow_network,
+                        "Injecting sandbox interpose shim via Detours for network policy"
+                    );
+                    interpose_dll_paths.push(shim);
+
+                    // `AH_SANDBOX_OVERLAY_DRIVE` is what
+                    // `SandboxConfig::from_env` keys "am I sandboxed?" on. An
+                    // EMPTY value is the documented "sandbox without
+                    // filesystem redirection" mode (see the shim's
+                    // `initialize_sandbox_shim`): the path rewriter stays
+                    // uninitialised — filesystem isolation on this path is
+                    // owned by AgentFS / the workspace provider — while the
+                    // network and process hooks come up.
+                    for key in [
+                        "AH_SANDBOX_OVERLAY_DRIVE",
+                        "AH_SANDBOX_NET_POLICY",
+                        "AH_SANDBOX_SESSION_ID",
+                    ] {
+                        env_vars.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
+                    }
+                    env_vars.push(("AH_SANDBOX_OVERLAY_DRIVE".to_string(), String::new()));
+                    env_vars.push((
+                        "AH_SANDBOX_NET_POLICY".to_string(),
+                        if allow_network {
+                            "allow_all"
+                        } else {
+                            "loopback_only"
+                        }
+                        .to_string(),
+                    ));
+                    env_vars.push(("AH_SANDBOX_SESSION_ID".to_string(), cleanup_token.clone()));
+                }
+                None if !allow_network => {
+                    // Network isolation was REQUESTED and we cannot enforce
+                    // it. Mirroring the AgentFS "no shim → fail loud" rule
+                    // above: silently running with the host's network would
+                    // present an isolation guarantee the sandbox does not
+                    // provide, which is a security hole, not a degraded mode.
+                    let execution = Err(anyhow::anyhow!(
+                        "network isolation was requested (--allow-network false) but the \
+                         sandbox interpose shim `ah_sandbox_interpose_shim.dll` was not \
+                         found in target/release or target/debug, so outbound network \
+                         access CANNOT be blocked.\n\
+                         Refusing to run: proceeding would claim an isolation property \
+                         the sandbox does not enforce.\n\
+                         Build it with: cargo build --release -p ah-sandbox-interpose-shim\n\
+                         Or pass --allow-network true to run without network isolation."
+                    ));
+                    return combine_sandbox_execution_and_workspace_cleanup(
+                        execution,
+                        prepared_workspace.cleanup(&workspace_path).await,
+                    );
+                }
+                None => {
+                    // `--allow-network true`: nothing to enforce, so a
+                    // missing shim is not fatal.
+                    tracing::debug!(
+                        target: "ah::sandbox::network",
+                        "sandbox interpose shim not found; --allow-network is true so \
+                         no network policy needs enforcing"
+                    );
+                }
+            }
+
             let interpose_dll_refs: Vec<&std::path::Path> =
                 interpose_dll_paths.iter().map(|p| p.as_path()).collect();
 
@@ -4752,21 +4887,68 @@ fn copy_dir_to_chroot(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Locate the AgentFS interpose shim library produced by the workspace build.
+/// Platform-specific `(prefix, suffix)` for a shim cdylib built from the
+/// Cargo crate named `crate_stem` (with `-` already replaced by `_`).
 ///
-/// On macOS: looks for `libagentfs_interpose_shim.dylib`
-/// On Windows: looks for `agentfs_interpose_shim.dll`
-pub(crate) fn find_agentfs_interpose_shim() -> Option<std::path::PathBuf> {
+/// Cargo names a `cdylib` `libfoo.so` / `libfoo.dylib` on Unix but plain
+/// `foo.dll` on Windows, so both spellings are derived here rather than
+/// hard-coded per shim.
+fn shim_library_parts(crate_stem: &str) -> (String, &'static str) {
+    #[cfg(target_os = "linux")]
+    let (prefix, suffix) = (format!("lib{crate_stem}"), ".so");
+    #[cfg(target_os = "macos")]
+    let (prefix, suffix) = (format!("lib{crate_stem}"), ".dylib");
+    #[cfg(target_os = "windows")]
+    let (prefix, suffix) = (crate_stem.to_string(), ".dll");
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    let (prefix, suffix) = (format!("lib{crate_stem}"), ".so");
+
+    (prefix, suffix)
+}
+
+/// Search a single directory for the shim cdylib built from `crate_stem`.
+fn find_shim_library_in_dir(dir: &std::path::Path, crate_stem: &str) -> Option<std::path::PathBuf> {
+    let (prefix, suffix) = shim_library_parts(crate_stem);
+
+    let direct = dir.join(format!("{prefix}{suffix}"));
+    if direct.is_file() {
+        return Some(direct);
+    }
+
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) {
+                if name.starts_with(prefix.as_str()) && name.ends_with(suffix) && path.is_file() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Locate an interpose shim cdylib produced by the workspace build.
+///
+/// `crate_stem` is the Cargo crate name with `-` replaced by `_` (e.g.
+/// `agentfs_interpose_shim`). `env_override` names an environment variable
+/// holding an explicit path, which wins over every search location.
+///
+/// The search order below is shared by every shim so that a packaged
+/// install, a Nix devshell, and an in-tree `cargo build` all resolve the
+/// same way.
+fn find_shim_library(crate_stem: &str, env_override: &str) -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
 
-    if let Some(path) = std::env::var_os("AGENTFS_INTERPOSE_SHIM_PATH").map(PathBuf::from) {
+    if let Some(path) = std::env::var_os(env_override).map(PathBuf::from) {
         if path.is_file() {
             return Some(path);
         }
     }
 
     if let Some(dir) = std::env::var_os("AH_SANDBOX_TOOLS_DIR").map(PathBuf::from) {
-        if let Some(path) = find_agentfs_interpose_shim_in_dir(&dir.join("lib")) {
+        if let Some(path) = find_shim_library_in_dir(&dir.join("lib"), crate_stem) {
             return Some(path);
         }
     }
@@ -4774,8 +4956,10 @@ pub(crate) fn find_agentfs_interpose_shim() -> Option<std::path::PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Ok(exe) = exe.canonicalize() {
             if let Some(bin_dir) = exe.parent() {
+                // Packaged layout: `<pkg>/bin/ah` next to `<pkg>/lib/<shim>`.
                 if let Some(package_dir) = bin_dir.parent() {
-                    if let Some(path) = find_agentfs_interpose_shim_in_dir(&package_dir.join("lib"))
+                    if let Some(path) =
+                        find_shim_library_in_dir(&package_dir.join("lib"), crate_stem)
                     {
                         return Some(path);
                     }
@@ -4784,12 +4968,14 @@ pub(crate) fn find_agentfs_interpose_shim() -> Option<std::path::PathBuf> {
         }
     }
 
-    if let Some(path) = find_agentfs_interpose_shim_in_dir(std::path::Path::new("/usr/local/lib")) {
+    if let Some(path) = find_shim_library_in_dir(std::path::Path::new("/usr/local/lib"), crate_stem)
+    {
         return Some(path);
     }
-    if let Some(path) =
-        find_agentfs_interpose_shim_in_dir(std::path::Path::new("/run/current-system/sw/lib"))
-    {
+    if let Some(path) = find_shim_library_in_dir(
+        std::path::Path::new("/run/current-system/sw/lib"),
+        crate_stem,
+    ) {
         return Some(path);
     }
 
@@ -4799,10 +4985,10 @@ pub(crate) fn find_agentfs_interpose_shim() -> Option<std::path::PathBuf> {
     // before was either absent or — worse — a stale copy that would inject an
     // obsolete shim.
     for root in crate::workspace_artifacts::profile_roots(&["release", "debug"]) {
-        if let Some(path) = find_agentfs_interpose_shim_in_dir(&root) {
+        if let Some(path) = find_shim_library_in_dir(&root, crate_stem) {
             return Some(path);
         }
-        if let Some(path) = find_agentfs_interpose_shim_in_dir(&root.join("deps")) {
+        if let Some(path) = find_shim_library_in_dir(&root.join("deps"), crate_stem) {
             return Some(path);
         }
     }
@@ -4810,41 +4996,130 @@ pub(crate) fn find_agentfs_interpose_shim() -> Option<std::path::PathBuf> {
     None
 }
 
-fn agentfs_interpose_shim_parts() -> (&'static str, &'static str) {
-    #[cfg(target_os = "linux")]
-    let (prefix, suffix) = ("libagentfs_interpose_shim", ".so");
-    #[cfg(target_os = "macos")]
-    let (prefix, suffix) = ("libagentfs_interpose_shim", ".dylib");
-    #[cfg(target_os = "windows")]
-    let (prefix, suffix) = ("agentfs_interpose_shim", ".dll");
-
-    (prefix, suffix)
+/// Locate the AgentFS interpose shim library produced by the workspace build.
+///
+/// On macOS: looks for `libagentfs_interpose_shim.dylib`
+/// On Windows: looks for `agentfs_interpose_shim.dll`
+pub(crate) fn find_agentfs_interpose_shim() -> Option<std::path::PathBuf> {
+    find_shim_library("agentfs_interpose_shim", "AGENTFS_INTERPOSE_SHIM_PATH")
 }
 
-fn agentfs_interpose_shim_file_name() -> String {
-    let (prefix, suffix) = agentfs_interpose_shim_parts();
-    format!("{prefix}{suffix}")
+/// Locate the **sandbox** interpose shim library (`ah-sandbox-interpose-shim`).
+///
+/// This is a different DLL from [`find_agentfs_interpose_shim`]: the AgentFS
+/// shim redirects filesystem paths into an AgentFS branch, whereas this one
+/// carries the sandbox's network policy (`hooks_net.rs`), process-visibility
+/// filtering (`hooks_proc.rs`) and path policy (`hooks_fs.rs`). Both can be
+/// injected into the same child; they hook disjoint API families.
+///
+/// On Windows: looks for `ah_sandbox_interpose_shim.dll`.
+#[cfg(target_os = "windows")]
+pub(crate) fn find_sandbox_interpose_shim() -> Option<std::path::PathBuf> {
+    find_shim_library(
+        "ah_sandbox_interpose_shim",
+        "AH_SANDBOX_INTERPOSE_SHIM_PATH",
+    )
 }
 
-fn find_agentfs_interpose_shim_in_dir(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let (prefix, suffix) = agentfs_interpose_shim_parts();
-    let direct = dir.join(agentfs_interpose_shim_file_name());
-    if direct.is_file() {
-        return Some(direct);
+/// Resolve the program `CreateProcess` would start for `program`.
+///
+/// An explicit path is used as-is; a bare name is looked up on `PATH`.
+#[cfg(target_os = "windows")]
+fn resolve_program_path(program: &str) -> Option<std::path::PathBuf> {
+    let candidate = std::path::Path::new(program);
+    if candidate.components().count() > 1 {
+        Some(candidate.to_path_buf())
+    } else {
+        which::which(program).ok()
+    }
+}
+
+/// Rewrite `command` in place so a launcher stub the sandbox cannot hook is
+/// replaced by the real executable it would have started.
+///
+/// Windows cannot load a DLL into a process of a different bitness, so a
+/// 32-bit launcher stub (every `scoop` shim is one) would start unhooked and
+/// then spawn the real agent — defeating the sandbox entirely. Starting the
+/// stub's target directly keeps the whole tree injectable.
+///
+/// Only rewrites when the stub is genuinely un-injectable AND the resolved
+/// target IS injectable, so a working launch is never redirected for no
+/// reason. Returns the substitution that was made, for logging.
+#[cfg(target_os = "windows")]
+pub(crate) fn resolve_unhookable_launcher_stub(
+    command: &mut Vec<String>,
+) -> Option<(String, String)> {
+    use ah_sandbox_windows::launcher_stub::resolve_launcher_stub;
+    use ah_sandbox_windows::pe_arch::{executable_arch, host_is_64bit};
+
+    let program = command.first()?.clone();
+    let stub_path = resolve_program_path(&program)?;
+
+    // Only intervene when the stub really cannot take the shim.
+    let stub_arch = executable_arch(&stub_path).ok().flatten()?;
+    if stub_arch.accepts_dll_for_host(host_is_64bit()) {
+        return None;
     }
 
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) {
-                if name.starts_with(prefix) && name.ends_with(suffix) && path.is_file() {
-                    return Some(path);
-                }
-            }
-        }
+    let resolved = resolve_launcher_stub(&stub_path)?;
+    let target_arch = executable_arch(&resolved.program).ok().flatten()?;
+    if !target_arch.accepts_dll_for_host(host_is_64bit()) {
+        // Target is no better than the stub; leave the command alone so the
+        // caller's fail-closed check reports the real problem.
+        return None;
     }
 
-    None
+    let target_display = resolved.program.display().to_string();
+    command[0] = target_display.clone();
+    // The stub would have prepended these before the user's own arguments.
+    for (offset, arg) in resolved.prepend_args.into_iter().enumerate() {
+        command.insert(1 + offset, arg);
+    }
+
+    Some((stub_path.display().to_string(), target_display))
+}
+
+/// Why the sandbox shim could not be injected into a given program.
+///
+/// `None` from [`sandbox_shim_injection_blocker`] means injection is expected
+/// to work; `Some(reason)` is a human-readable explanation suitable for an
+/// error message.
+#[cfg(target_os = "windows")]
+pub(crate) fn sandbox_shim_injection_blocker(program: &str) -> Option<String> {
+    use ah_sandbox_windows::pe_arch::{executable_arch, host_is_64bit};
+
+    let resolved = resolve_program_path(program)?;
+
+    match executable_arch(&resolved) {
+        // Not a PE at all (`.bat`/`.cmd` run via `cmd.exe`, or a shebang
+        // script). `cmd.exe` matches the host bitness, so injection reaches
+        // it and propagates from there.
+        Ok(None) => None,
+        Ok(Some(arch)) if arch.accepts_dll_for_host(host_is_64bit()) => None,
+        Ok(Some(arch)) => Some(format!(
+            "`{}` is a {} image but this build of `ah` only ships a {}-bit sandbox \
+             shim DLL. Windows cannot load a DLL of a different bitness into a \
+             process, so the shim would not be injected and NOTHING would enforce \
+             the policy — not for that process and not for anything it spawns \
+             (launcher stubs, e.g. every `scoop` shim, are 32-bit and immediately \
+             re-launch the real program).",
+            resolved.display(),
+            match arch {
+                ah_sandbox_windows::pe_arch::ExecutableArch::Bits32 => "32-bit".to_string(),
+                ah_sandbox_windows::pe_arch::ExecutableArch::Bits64 => "64-bit".to_string(),
+                ah_sandbox_windows::pe_arch::ExecutableArch::Unknown(machine) =>
+                    format!("unrecognized (IMAGE_FILE_MACHINE 0x{machine:04x})"),
+            },
+            if host_is_64bit() { 64 } else { 32 },
+        )),
+        // Unreadable: do not guess. Report it so the caller can fail closed
+        // when isolation is mandatory.
+        Err(err) => Some(format!(
+            "could not read `{}` to determine its architecture ({err}), so it is \
+             not possible to confirm the sandbox shim can be injected into it",
+            resolved.display()
+        )),
+    }
 }
 
 /// RAII wrapper for a Windows interpose mode `agentfs-daemon` instance.
@@ -5804,13 +6079,43 @@ mod tests {
         let tmp = tempfile::tempdir().expect("temp package root");
         let lib = tmp.path().join("lib");
         std::fs::create_dir_all(&lib).expect("create package lib dir");
-        let shim = lib.join(agentfs_interpose_shim_file_name());
+        let (prefix, suffix) = shim_library_parts("agentfs_interpose_shim");
+        let shim = lib.join(format!("{prefix}{suffix}"));
         std::fs::write(&shim, b"shim").expect("write fake shim");
 
         assert_eq!(
-            find_agentfs_interpose_shim_in_dir(&lib).as_deref(),
+            find_shim_library_in_dir(&lib, "agentfs_interpose_shim").as_deref(),
             Some(shim.as_path()),
             "AgentFS interpose lookup must find production package /usr/local/lib and Nix $out/lib layouts"
+        );
+    }
+
+    /// The sandbox interpose shim (which carries the network policy) must
+    /// resolve through the same package layout as the AgentFS shim, and must
+    /// NOT be confused with it — they are separate DLLs with disjoint hooks.
+    #[test]
+    fn sandbox_interpose_shim_lookup_is_distinct_from_agentfs_shim() {
+        let tmp = tempfile::tempdir().expect("temp package root");
+        let lib = tmp.path().join("lib");
+        std::fs::create_dir_all(&lib).expect("create package lib dir");
+
+        let (sandbox_prefix, suffix) = shim_library_parts("ah_sandbox_interpose_shim");
+        let sandbox_shim = lib.join(format!("{sandbox_prefix}{suffix}"));
+        std::fs::write(&sandbox_shim, b"sandbox shim").expect("write fake sandbox shim");
+
+        let (agentfs_prefix, _) = shim_library_parts("agentfs_interpose_shim");
+        let agentfs_shim = lib.join(format!("{agentfs_prefix}{suffix}"));
+        std::fs::write(&agentfs_shim, b"agentfs shim").expect("write fake agentfs shim");
+
+        assert_eq!(
+            find_shim_library_in_dir(&lib, "ah_sandbox_interpose_shim").as_deref(),
+            Some(sandbox_shim.as_path()),
+            "sandbox interpose lookup must return the sandbox shim"
+        );
+        assert_eq!(
+            find_shim_library_in_dir(&lib, "agentfs_interpose_shim").as_deref(),
+            Some(agentfs_shim.as_path()),
+            "AgentFS interpose lookup must not be captured by the sandbox shim"
         );
     }
 

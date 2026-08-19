@@ -112,6 +112,13 @@ fn main() {
             };
             cmd_bind_port(port)
         }
+        "spawn-connect" => {
+            if args.len() < 4 {
+                eprintln!("usage: sandbox_test_helper spawn-connect <ip> <port>");
+                std::process::exit(1);
+            }
+            cmd_spawn_connect(&args[2], &args[3])
+        }
         "echo" => {
             let msg = if args.len() >= 3 { &args[2] } else { "" };
             println!("{msg}");
@@ -420,6 +427,36 @@ fn cmd_openprocess(pid: u32) -> Result<(), String> {
         unsafe {
             CloseHandle(handle);
         }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+/// Re-execute this helper as a CHILD process running `connect <ip> <port>`,
+/// and relay the child's stdout.
+///
+/// This is the propagation probe for the sandbox interpose shim. Every
+/// isolation property the shim enforces lives in Detours trampolines inside
+/// ONE process image; a child created without the DLL runs completely
+/// unhooked. Without propagation, `connect` in this process is blocked while
+/// the identical `connect` one process deeper succeeds — which is how an
+/// agent escapes network isolation just by shelling out.
+///
+/// Output is the child's own `CONNECT:...` line, prefixed with `CHILD:` so a
+/// test cannot mistake the parent's result for the child's.
+fn cmd_spawn_connect(ip: &str, port: &str) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let output = std::process::Command::new(exe)
+        .args(["connect", ip, port])
+        .output()
+        .map_err(|e| format!("failed to spawn child: {e}"))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        println!("CHILD:{line}");
+    }
+    if !output.status.success() {
+        return Err(format!("child exited with {:?}", output.status.code()));
     }
     Ok(())
 }
@@ -961,6 +998,11 @@ fn cmd_concurrent_io(directory: &str, threads: usize, iterations: usize) -> Resu
 }
 
 // ── Non-Windows stubs ───────────────────────────────────────────────────────
+
+#[cfg(not(windows))]
+fn cmd_spawn_connect(_ip: &str, _port: &str) -> Result<(), String> {
+    Err("not supported on this platform".to_string())
+}
 
 #[cfg(not(windows))]
 fn cmd_createfile(_path: &str) -> Result<(), String> {

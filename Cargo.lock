@@ -3010,6 +3010,7 @@ name = "ah-sandbox-interpose-shim"
 version = "0.4.0"
 dependencies = [
  "ah-sandbox-supervisor-proto",
+ "ah-win-image",
  "ctor 0.2.9",
  "detours-rs",
  "once_cell",
@@ -3061,6 +3062,7 @@ dependencies = [
  "ah-proc-contain",
  "ah-sandbox",
  "ah-sandbox-supervisor-proto",
+ "ah-win-image",
  "async-trait",
  "detours-rs",
  "serde",
@@ -3344,6 +3346,7 @@ dependencies = [
  "ah-agents",
  "ah-analytics",
  "ah-client-api",
+ "ah-command-trace-proto",
  "ah-core",
  "ah-daemon",
  "ah-domain-types",
@@ -3638,6 +3641,13 @@ dependencies = [
  "tracing",
  "url",
  "whisper-rs",
+]
+
+[[package]]
+name = "ah-win-image"
+version = "0.4.0"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]
@@ -7301,6 +7311,7 @@ name = "detours-rs"
 version = "0.2.0"
 source = "git+https://github.com/blocksense-network/detours-rs.git?rev=d2551ceb4dc734f3f4fb36e3e6a0a533cdabd014#d2551ceb4dc734f3f4fb36e3e6a0a533cdabd014"
 dependencies = [
+ "cc",
  "windows 0.48.0",
 ]
 

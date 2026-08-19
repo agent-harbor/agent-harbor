@@ -18,7 +18,6 @@ pub mod platform;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub use platform::*;
 
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;
@@ -58,35 +57,11 @@ fn find_shim_in_root(root: &Path, profile: &str) -> Option<PathBuf> {
         return None;
     }
 
-    #[cfg(target_os = "macos")]
-    const DYLIB_EXT: &str = "dylib";
-    #[cfg(target_os = "linux")]
-    const DYLIB_EXT: &str = "so";
-    #[cfg(target_os = "windows")]
-    const DYLIB_EXT: &str = "dll";
-
-    #[cfg(target_os = "macos")]
-    const SHIM_PREFIX: &str = "libah_command_trace_shim";
-    #[cfg(target_os = "linux")]
-    const SHIM_PREFIX: &str = "libah_command_trace_shim";
-    #[cfg(target_os = "windows")]
-    const SHIM_PREFIX: &str = "ah_command_trace_shim";
-
-    let read_dir = std::fs::read_dir(&deps_dir).ok()?;
-
-    let mut candidates: Vec<PathBuf> = read_dir
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(OsStr::to_str)
-                .map(|name| name.starts_with(SHIM_PREFIX) && name.ends_with(DYLIB_EXT))
-                .unwrap_or(false)
-        })
-        .collect();
-
-    candidates.sort();
-    candidates.into_iter().find(|p| p.is_file())
+    // Shared naming rule (see `ah_command_trace_proto::shim_artifact`). Besides
+    // de-duplicating the per-platform `cfg` ladder this fixes a Windows-only
+    // mis-selection: the old prefix test also matched the DIFFERENT
+    // `ah_command_trace_shim_static.dll` (SBI-M1) that lands in the same `deps/`.
+    ah_command_trace_proto::shim_artifact::find_in_dir(&deps_dir)
 }
 
 fn locate_shim_artifact(profile: &str) -> PathBuf {

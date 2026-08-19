@@ -3712,12 +3712,6 @@ impl AgentStartArgs {
         // clean tree. Keep the guard mutable and in scope so those sites reach it.
         let (mut extras_teardown_guard, extras_sandbox_posture) =
             self.apply_launch_extras(agent_software, &mut config)?;
-        // Windows doesn't yet plumb the trust-tier sandbox posture through the
-        // Job-Object sandbox (see TODO below), so the binding is intentionally
-        // unread on Windows. Suppress the unused-variable lint without moving
-        // the destructure, so the Linux / macOS consumers keep their tight scope.
-        #[cfg(windows)]
-        let _ = &extras_sandbox_posture;
 
         // EX7/EX8: the effective `allow_network` after the trust-tier posture.
         // A third-party Extra set narrows network egress; this can only ever
@@ -3736,17 +3730,25 @@ impl AgentStartArgs {
         #[cfg(target_os = "linux")]
         let (extras_effective_allow_network, extras_egress_allowlist_hosts) =
             self.resolve_extras_egress(&extras_sandbox_posture);
-        // Only macOS consumes the coarse "any-network" clamp
-        // (`configure_macos_launcher` at line 3448). The Windows Job-Object
-        // sandbox path (line 3691) does NOT currently honour it — see
-        // TODO(agent-harbor#windows-egress-posture): threading the posture
-        // through `ah_sandbox_windows::run_in_job_object` is a real gap that
-        // must be wired before `--allow-network` / restricted postures can
-        // affect a Windows-hosted agent. Gating the binding to macOS keeps
-        // Windows clippy honest about that gap.
-        #[cfg(target_os = "macos")]
+        // macOS and Windows consume the coarse "any-network" clamp: neither has
+        // a per-host egress primitive (macOS SBPL `network-outbound` is
+        // IP-literal with no SNI; the Windows interpose hooks in
+        // `ah-sandbox-interpose-shim/src/hooks_net.rs` classify a destination
+        // only as loopback / not-loopback), so a restricted posture collapses
+        // to the coarse clamp on both rather than faking per-host enforcement.
+        //
+        // macOS consumes it in `configure_macos_launcher`; Windows consumes it
+        // in the Job-Object sandbox branch below, where it selects the
+        // `AH_SANDBOX_NET_POLICY` handed to the injected interpose shim.
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         let extras_effective_allow_network = extras_sandbox_posture
             .coarse_effective_allow_network(self.allow_network.unwrap_or(false));
+        // Linux binds its own `extras_effective_allow_network` above from
+        // `resolve_extras_egress`, so the posture is consumed on every platform
+        // that has a sandbox launcher. Keep the binding alive for any other
+        // target so the destructure above stays warning-free.
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        let _ = &extras_sandbox_posture;
 
         // If --with-desktop is set, generate MCP config and inject env vars
         #[cfg(target_os = "linux")]
@@ -4402,15 +4404,166 @@ impl AgentStartArgs {
                     env_vars.push(("AH_SESSION_ID".to_string(), session_id.clone()));
                 }
 
+                // ── Network isolation for the whole session tree ──────────
+                //
+                // `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §6
+                // requires the session get "no network capability unless
+                // `--allow-network` is set", and §7.1 makes that the default
+                // posture rather than an opt-in. §3/§4 name the Detours-based
+                // interpose DLL as the primary enforcement mechanism for
+                // filesystem, network and process APIs; the kernel-enforced
+                // alternative in §18 (WFP filters keyed to a per-session
+                // AppContainer SID) needs a privileged service that does not
+                // exist yet — `ah_sandbox_windows::wfp::WfpRuleSet::install`
+                // still returns `NotImplemented`.
+                //
+                // Injecting here — at the session boundary, rather than around
+                // each terminal command — is what makes the guarantee hold:
+                // the shim's `CreateProcessW` hook re-injects itself into every
+                // descendant, so the agent, the shell it spawns and any helper
+                // those spawn (e.g. `python3`, `curl`) all inherit the policy.
+                //
+                // The policy is `loopback_only` rather than `block_all` because
+                // the sandboxed agent must still reach the loopback LLM proxy
+                // (`--llm-api http://127.0.0.1:<port>`); §7.2 covers loopback
+                // semantics separately from egress.
+                //
+                // This closes TODO(agent-harbor#windows-egress-posture): the
+                // trust-tier posture computed above now reaches the Windows
+                // sandbox instead of being dropped.
+                let allow_network = extras_effective_allow_network;
+                let sandbox_shim = crate::sandbox::find_sandbox_interpose_shim();
+
+                // Launcher stubs (every `scoop` shim is a 32-bit `PE32`) cannot
+                // take a 64-bit shim, and would then spawn the real agent
+                // unhooked. Start the stub's target directly so the whole tree
+                // stays injectable. No-op when the program is not a stub.
+                if let Some((stub, target)) =
+                    crate::sandbox::resolve_unhookable_launcher_stub(&mut full_cmd)
+                {
+                    tracing::info!(
+                        target: "ah::sandbox::network",
+                        stub = %stub,
+                        resolved = %target,
+                        "Windows sandbox: resolved launcher stub to its target so the \
+                         interpose shim can be injected"
+                    );
+                }
+
+                // A shim on disk is not enough: it must actually be loadable
+                // into the child. Windows refuses to load a DLL into a process
+                // of a different bitness, and the injection failure is SILENT —
+                // the child just starts unhooked. Detect that before launching
+                // so an unenforceable policy never masquerades as an enforced
+                // one.
+                let injection_blocker = full_cmd
+                    .first()
+                    .and_then(|program| crate::sandbox::sandbox_shim_injection_blocker(program));
+
+                let interpose_dlls: Vec<std::path::PathBuf> = match sandbox_shim {
+                    _ if injection_blocker.is_some() && !allow_network => {
+                        let reason = injection_blocker.unwrap_or_default();
+                        return Err(anyhow::anyhow!(
+                            "network isolation is required for this session (--allow-network \
+                             is false) but it cannot be enforced: {reason}\n\
+                             Refusing to launch: proceeding would claim an isolation property \
+                             the sandbox does not enforce.\n\
+                             Workarounds: invoke the agent's real executable directly instead \
+                             of a launcher stub, or pass --allow-network true to run without \
+                             network isolation."
+                        ));
+                    }
+                    Some(_) if injection_blocker.is_some() => {
+                        // `--allow-network true`: there is no policy to
+                        // enforce, so an un-injectable child is harmless.
+                        tracing::debug!(
+                            target: "ah::sandbox::network",
+                            reason = %injection_blocker.unwrap_or_default(),
+                            "Windows sandbox: skipping shim injection; --allow-network is true"
+                        );
+                        Vec::new()
+                    }
+                    Some(shim) => {
+                        tracing::info!(
+                            target: "ah::sandbox::network",
+                            shim = %shim.display(),
+                            allow_network = allow_network,
+                            "Windows sandbox: injecting interpose shim to enforce network policy"
+                        );
+
+                        // An EMPTY `AH_SANDBOX_OVERLAY_DRIVE` is the shim's
+                        // documented "sandboxed, but no filesystem
+                        // redirection" mode: it is the variable
+                        // `SandboxConfig::from_env` keys "am I sandboxed?" on,
+                        // and leaving it empty brings up the network and
+                        // process hooks while the path rewriter stays
+                        // uninitialised (filesystem isolation on this path is
+                        // owned by the workspace provider).
+                        for key in [
+                            "AH_SANDBOX_OVERLAY_DRIVE",
+                            "AH_SANDBOX_NET_POLICY",
+                            "AH_SANDBOX_SESSION_ID",
+                        ] {
+                            env_vars.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
+                        }
+                        env_vars.push(("AH_SANDBOX_OVERLAY_DRIVE".to_string(), String::new()));
+                        env_vars.push((
+                            "AH_SANDBOX_NET_POLICY".to_string(),
+                            if allow_network {
+                                "allow_all"
+                            } else {
+                                "loopback_only"
+                            }
+                            .to_string(),
+                        ));
+                        if let Some(ref session_id) = self.session_id {
+                            env_vars
+                                .push(("AH_SANDBOX_SESSION_ID".to_string(), session_id.clone()));
+                        }
+
+                        vec![shim]
+                    }
+                    None if !allow_network => {
+                        // Network isolation was requested and cannot be
+                        // enforced. Running anyway would advertise an
+                        // isolation property the sandbox does not provide,
+                        // which is a security hole rather than a degraded
+                        // mode — so fail loud, exactly as the AgentFS
+                        // interpose path does when its shim is missing.
+                        return Err(anyhow::anyhow!(
+                            "network isolation is required for this session (--allow-network \
+                             is false) but the sandbox interpose shim \
+                             `ah_sandbox_interpose_shim.dll` was not found in target/release \
+                             or target/debug, so outbound network access CANNOT be blocked.\n\
+                             Refusing to launch: proceeding would claim an isolation property \
+                             the sandbox does not enforce.\n\
+                             Build it with: cargo build --release -p ah-sandbox-interpose-shim\n\
+                             Or pass --allow-network true to run without network isolation."
+                        ));
+                    }
+                    None => {
+                        tracing::debug!(
+                            target: "ah::sandbox::network",
+                            "Windows sandbox: interpose shim not found; --allow-network is \
+                             true so there is no network policy to enforce"
+                        );
+                        Vec::new()
+                    }
+                };
+
                 tracing::info!(
                     "Windows sandbox: starting sandboxed process execution (working_dir={:?})",
                     config.working_dir
                 );
 
-                let exit_code = ah_sandbox_windows::run_in_job_object(
+                let interpose_dll_refs: Vec<&std::path::Path> =
+                    interpose_dlls.iter().map(|p| p.as_path()).collect();
+
+                let exit_code = ah_sandbox_windows::run_in_job_object_with_dlls(
                     &full_cmd,
                     &config.working_dir,
                     &env_vars,
+                    &interpose_dll_refs,
                 )
                 .map_err(|e| anyhow::anyhow!("Windows sandbox failed: {e}"))?;
 

@@ -20,6 +20,9 @@ ah-agents = { workspace = true }
 # the Analytics screen view-model renders from rolled-up data.
 ah-analytics = { workspace = true }
 ah-client-api = { workspace = true }
+# Canonical `ah-command-trace-shim` artifact naming, shared with the CLI
+# launcher and llm-api-proxy so shim discovery cannot drift per platform.
+ah-command-trace-proto = { workspace = true }
 ah-core = { workspace = true }
 ah-daemon = { workspace = true }
 ah-domain-types = { workspace = true }

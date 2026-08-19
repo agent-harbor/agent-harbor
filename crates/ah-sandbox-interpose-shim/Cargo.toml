@@ -15,6 +15,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 ah-sandbox-supervisor-proto = { workspace = true }
+ah-win-image = { workspace = true }
 ctor = { workspace = true }
 once_cell = { workspace = true }
 serde = { workspace = true }

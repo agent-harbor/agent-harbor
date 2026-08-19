@@ -14,6 +14,18 @@ pub enum NetPolicy {
     LoopbackOnly,
     /// Allow connections to specific addresses (not yet implemented).
     AllowList,
+    /// Allow all outbound network access.
+    ///
+    /// This is the policy selected by `ah agent sandbox --allow-network true`
+    /// (spec `Local-Sandboxing-on-Windows.md` §7.1: "`--allow-network` enables
+    /// outbound networking, still subject to policy and auditing").
+    ///
+    /// It must be requested EXPLICITLY. The shim deliberately does not treat
+    /// "no policy configured" as "allow": [`NetPolicy::LoopbackOnly`] is the
+    /// default so that a launcher which forgets to set
+    /// `AH_SANDBOX_NET_POLICY` fails closed rather than silently granting the
+    /// sandboxed process the host's network.
+    AllowAll,
 }
 
 /// Configuration for the sandbox interpose shim, read from environment variables.
@@ -65,6 +77,8 @@ impl SandboxConfig {
             .map(|v| match v.as_str() {
                 "block_all" => NetPolicy::BlockAll,
                 "allow_list" => NetPolicy::AllowList,
+                "allow_all" => NetPolicy::AllowAll,
+                // Unknown / unset spellings fail CLOSED to loopback-only.
                 _ => NetPolicy::LoopbackOnly,
             })
             .unwrap_or(NetPolicy::LoopbackOnly);

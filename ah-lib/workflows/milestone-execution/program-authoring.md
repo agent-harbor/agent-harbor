@@ -81,5 +81,9 @@ iterations. Reproduce what it does well and improve on it where this specific pl
 something the fixed loop cannot express.
 
 ```typescript
-{{SMART_LOOP_REFERENCE}}
+{
+  {
+    SMART_LOOP_REFERENCE;
+  }
+}
 ```

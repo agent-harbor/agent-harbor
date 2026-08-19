@@ -211,9 +211,142 @@ mod windows_hooks {
         }
     }
 
-    // ── CreateProcessW hook for cohort tracking ──────────────────────────
-    // Note: This hooks CreateProcessW at a lower priority than the command-trace
-    // shim and auto-propagation hooks, solely to record child PIDs in the cohort.
+    // ── CreateProcessW hook: cohort tracking + shim propagation ──────────
+    //
+    // This hook does two things, and the second one is load-bearing for
+    // security:
+    //
+    // 1. Records the child's PID in the cohort so process-visibility and
+    //    kill filtering treat the sandboxed tree as one unit.
+    //
+    // 2. **Re-injects this DLL into the child.** Every isolation property
+    //    the shim provides (network policy in `hooks_net.rs`, path
+    //    rewriting in `hooks_fs.rs`, process filtering above) is enforced
+    //    in-process by Detours trampolines. Those trampolines live in the
+    //    parent's address space ONLY. A child process created without the
+    //    DLL therefore runs completely unhooked, so ANY policy the sandbox
+    //    claims to enforce is escaped by simply spawning a helper —
+    //    `bash -c 'python3 -c "...connect..."'` reaches the internet even
+    //    under `AH_SANDBOX_NET_POLICY=block_all` because the socket call
+    //    happens in `python3.exe`, not in `bash.exe`.
+    //
+    //    `initialize_sandbox_shim` calls
+    //    `stackable_hooks::enable_auto_propagation()`, which makes
+    //    `libraries_to_inject()` return this DLL's own path (resolved via
+    //    `GetModuleHandleExW(FROM_ADDRESS)`). We hand that to
+    //    `DetourCreateProcessWithDllsW` — the same mechanism the launcher
+    //    used to inject us in the first place, and the same one
+    //    `ah-command-trace-shim` uses for its own propagation
+    //    (`crates/ah-command-trace-shim/src/platform/windows.rs`).
+    //    Spec: `Local-Sandboxing-on-Windows.md` §4 — the interpose DLL is
+    //    the primary isolation mechanism for the whole sandboxed process
+    //    tree, not just its root.
+    //
+    // Priority 100 keeps us AFTER lower-priority CreateProcessW hooks
+    // (e.g. the command-trace shim's) in the stackable chain.
+
+    #[link(name = "detours", kind = "static")]
+    unsafe extern "system" {
+        fn DetourCreateProcessWithDllsW(
+            lpApplicationName: *const u16,
+            lpCommandLine: *mut u16,
+            lpProcessAttributes: *const c_void,
+            lpThreadAttributes: *const c_void,
+            bInheritHandles: i32,
+            dwCreationFlags: u32,
+            lpEnvironment: *const c_void,
+            lpCurrentDirectory: *const u16,
+            lpStartupInfo: *const c_void,
+            lpProcessInformation: *mut c_void,
+            nDlls: u32,
+            rlpDlls: *mut *const i8,
+            pfCreateProcessW: *const c_void,
+        ) -> i32;
+    }
+
+    thread_local! {
+        /// Re-entrancy guard: `DetourCreateProcessWithDllsW` calls
+        /// `CreateProcessW` internally, which would re-enter this hook and
+        /// recurse forever. Mirrors `IN_CREATE_WITH_DLLS` in
+        /// `ah-command-trace-shim`.
+        static IN_CREATE_WITH_DLLS: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
+
+    /// Decode a NUL-terminated UTF-16 string.
+    unsafe fn wide_to_string(ptr: *const u16) -> Option<String> {
+        if ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16(std::slice::from_raw_parts(ptr, len)).ok()
+    }
+
+    /// Encode a NUL-terminated UTF-16 buffer.
+    fn string_to_wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// If `lpApplicationName` names a launcher stub this shim cannot be
+    /// injected into, return the real executable to start instead.
+    ///
+    /// Windows refuses to load a DLL into a process of a different bitness,
+    /// so a 32-bit launcher stub (every `scoop` shim is one) would start
+    /// UNHOOKED and then spawn the real program — taking its whole subtree
+    /// outside the sandbox. This is not hypothetical: `llm-api-proxy`
+    /// launching `agy.exe` puts such a stub in the middle of the agent tree,
+    /// where only this hook can see it.
+    ///
+    /// Substituting the stub's target keeps the tree injectable. The stub's
+    /// own job — locate the target and exec it — is exactly what we do here,
+    /// so the observable behavior is unchanged apart from one fewer process.
+    ///
+    /// Returns `None` when there is nothing to fix: a null application name
+    /// (the command line alone names the program, which we do not attempt to
+    /// re-parse), an already-compatible image, or a stub that does not
+    /// resolve to a compatible target.
+    unsafe fn substitute_unhookable_stub(lpApplicationName: *const u16) -> Option<Vec<u16>> {
+        use ah_win_image::launcher_stub::resolve_launcher_stub;
+        use ah_win_image::pe_arch::{executable_arch, host_is_64bit};
+
+        let application = wide_to_string(lpApplicationName)?;
+        let path = std::path::Path::new(&application);
+
+        let arch = executable_arch(path).ok().flatten()?;
+        if arch.accepts_dll_for_host(host_is_64bit()) {
+            return None;
+        }
+
+        let resolved = resolve_launcher_stub(path)?;
+        let target_arch = executable_arch(&resolved.program).ok().flatten()?;
+        if !target_arch.accepts_dll_for_host(host_is_64bit()) {
+            return None;
+        }
+
+        // Only `lpApplicationName` is replaced; `lpCommandLine` is passed
+        // through untouched. A stub that also prepends arguments therefore
+        // cannot be substituted here without silently dropping them — and
+        // changing what a program is invoked with is far worse than leaving
+        // one subtree unhooked. Decline, and let the caller's normal path
+        // (and the launcher's fail-closed check) handle it.
+        if !resolved.prepend_args.is_empty() {
+            crate::debug(&format!(
+                "CreateProcessW: launcher stub {application} declares args; not substituting"
+            ));
+            return None;
+        }
+
+        crate::debug(&format!(
+            "CreateProcessW: launcher stub {} is not injectable; starting {} instead",
+            application,
+            resolved.program.display()
+        ));
+
+        Some(string_to_wide(&resolved.program.to_string_lossy()))
+    }
 
     stackable_hooks::hook! {
         priority: 100,
@@ -229,13 +362,85 @@ mod windows_hooks {
             lpStartupInfo: *const c_void,
             lpProcessInformation: *mut c_void
         ) -> i32 => sandbox_cohort_CreateProcessW {
-            let result = stackable_hooks::call_next!(
-                lpApplicationName, lpCommandLine,
-                lpProcessAttributes, lpThreadAttributes,
-                bInheritHandles, dwCreationFlags,
-                lpEnvironment, lpCurrentDirectory,
-                lpStartupInfo, lpProcessInformation
-            );
+            let result = IN_CREATE_WITH_DLLS.with(|in_progress| {
+                // Build the DLL list first. `libraries_to_inject()` is empty
+                // when auto-propagation was never enabled (i.e. the shim
+                // decided this process is not sandboxed), in which case we
+                // behave exactly as before this change.
+                let dlls = if in_progress.get() {
+                    Vec::new()
+                } else {
+                    stackable_hooks::libraries_to_inject()
+                };
+
+                let dll_cstrings: Vec<std::ffi::CString> = dlls
+                    .into_iter()
+                    .filter_map(|dll| std::ffi::CString::new(dll).ok())
+                    .collect();
+
+                if dll_cstrings.is_empty() {
+                    return stackable_hooks::call_next!(
+                        lpApplicationName, lpCommandLine,
+                        lpProcessAttributes, lpThreadAttributes,
+                        bInheritHandles, dwCreationFlags,
+                        lpEnvironment, lpCurrentDirectory,
+                        lpStartupInfo, lpProcessInformation
+                    );
+                }
+
+                let mut dll_ptrs: Vec<*const i8> =
+                    dll_cstrings.iter().map(|s| s.as_ptr()).collect();
+
+                // Replace an un-injectable launcher stub with its target so
+                // the child can actually load this DLL. `substituted` owns
+                // the buffer for the duration of the call below.
+                let substituted = substitute_unhookable_stub(lpApplicationName);
+                let lpApplicationName = match substituted {
+                    Some(ref wide) => wide.as_ptr(),
+                    None => lpApplicationName,
+                };
+
+                in_progress.set(true);
+                let injected = DetourCreateProcessWithDllsW(
+                    lpApplicationName,
+                    lpCommandLine,
+                    lpProcessAttributes,
+                    lpThreadAttributes,
+                    bInheritHandles,
+                    dwCreationFlags,
+                    lpEnvironment,
+                    lpCurrentDirectory,
+                    lpStartupInfo,
+                    lpProcessInformation,
+                    dll_ptrs.len() as u32,
+                    dll_ptrs.as_mut_ptr(),
+                    std::ptr::null(),
+                );
+                in_progress.set(false);
+
+                if injected != 0 {
+                    return injected;
+                }
+
+                // Injection failed (e.g. an architecture mismatch between
+                // this DLL and the child image — a 32-bit child cannot load
+                // a 64-bit shim). Fall back to an un-injected spawn rather
+                // than failing the caller's CreateProcessW outright: a hard
+                // failure here would break unrelated tooling, whereas the
+                // Job Object the launcher placed around the tree still
+                // contains the child.
+                crate::debug(
+                    "CreateProcessW: DetourCreateProcessWithDllsW failed; \
+                     child will run WITHOUT sandbox hooks",
+                );
+                stackable_hooks::call_next!(
+                    lpApplicationName, lpCommandLine,
+                    lpProcessAttributes, lpThreadAttributes,
+                    bInheritHandles, dwCreationFlags,
+                    lpEnvironment, lpCurrentDirectory,
+                    lpStartupInfo, lpProcessInformation
+                )
+            });
 
             // If process creation succeeded, add the child PID to the cohort
             if result != 0 && !lpProcessInformation.is_null() && cohort::is_initialized() {

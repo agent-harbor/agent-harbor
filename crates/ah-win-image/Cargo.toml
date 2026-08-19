@@ -1,0 +1,20 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-win-image"
+description = "Windows PE-image inspection and launcher-stub resolution shared by the sandbox launcher and its interpose shim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# Deliberately dependency-free: this crate is linked into
+# `ah-sandbox-interpose-shim`, a cdylib injected into every sandboxed
+# process. Anything pulled in here runs inside a Detours DLL entry point,
+# so the dependency surface stays at zero.
+[dependencies]
+
+[dev-dependencies]
+tempfile = { workspace = true }

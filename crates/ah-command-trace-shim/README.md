@@ -10,6 +10,56 @@ Cross-platform interposition shim for capturing command execution and output str
 - Performs a handshake with the recorder over a Unix socket using SSZ-compatible messages.
 - Captures process execution and output streams.
 
+## Artifact naming
+
+The crate is `crate-type = ["cdylib"]`, so Cargo's per-platform naming applies:
+
+| Platform | `target/<profile>/` artifact                  |
+| -------- | --------------------------------------------- |
+| Linux    | `libah_command_trace_shim.so`                 |
+| macOS    | `libah_command_trace_shim.dylib`              |
+| Windows  | `ah_command_trace_shim.dll` (no `lib` prefix) |
+
+Copies under `target/<profile>/deps/` may carry a `-<metadata-hash>` stem suffix.
+**Do not hand-roll this match.** Every consumer must use
+[`ah_command_trace_proto::shim_artifact`], which owns the predicate and the
+directory scan. Hand-rolled `libah_command_trace_shim*.{so,dylib}` tests are what
+made the shim undiscoverable on Windows, and a naive `ah_command_trace_shim*`
+prefix test wrongly matches the unrelated `ah_command_trace_shim_static.dll`
+(the SBI-M1 static-injection shim) that lands in the same directory.
+
+## Platform support matrix
+
+The three platform backends do NOT currently offer the same capabilities:
+
+| Capability                                                 | Linux        | macOS                   | Windows                                                            |
+| ---------------------------------------------------------- | ------------ | ----------------------- | ------------------------------------------------------------------ |
+| Builds / ships a loadable artifact                         | yes          | yes                     | **yes** (`src/platform/windows.rs`, Detours via `stackable-hooks`) |
+| Command trace hooks (exec/stdout/stderr)                   | yes          | yes                     | yes, _if the DLL gets loaded_                                      |
+| Loaded into the agent by the launcher                      | `LD_PRELOAD` | `DYLD_INSERT_LIBRARIES` | **no** — see below                                                 |
+| `connect(2)` redirection (`AH_CMDTRACE_CONNECT_REDIRECTS`) | yes          | yes                     | **no** — see below                                                 |
+
+Two distinct Windows gaps, both real and both open:
+
+1. **No bootstrap injection.** Windows has no environment-variable preload.
+   Detours injects at process creation via `DetourCreateProcessWithDllsW`, but
+   `llm-api-proxy`'s `inject_command_trace_shim` spawns through
+   `tokio::process::Command`, so the DLL is never loaded into the agent. The shim
+   _does_ implement `DetourCreateProcessWithDllsW` itself, but only to propagate
+   into grandchildren once it is already resident.
+2. **No connect-redirect backend.** `net_redirect` and `posix` are
+   `#[cfg(any(target_os = "macos", target_os = "linux"))]` in `src/lib.rs`, and
+   `platform/windows.rs::initialize_shim` explicitly leaves the
+   `connect_redirect_hooks` branch unimplemented. Winsock `connect`/`WSAConnect`
+   hooks would have to be added there.
+
+Consequence for LLM request capture on Windows: agents whose own transport is
+redirected by ENVIRONMENT are captured today (Claude via `ANTHROPIC_BASE_URL`,
+Codex/Grok via `HTTPS_PROXY` + `OPENAI_BASE_URL`, AntiGravity via `HTTPS_PROXY`,
+and the Node clients via the `NODE_OPTIONS` connect shim). Agents that would rely
+on the native `connect(2)` hook alone are not redirected there until gap 2 is
+closed.
+
 ## Environment Variables
 
 | Variable                        | Description                                                                                                                                                                                                                               | Default   |
@@ -43,6 +93,9 @@ The shim uses a layered architecture:
 - `src/lib.rs`: Cross-platform core logic and shared types
 - `src/platform/macos.rs`: macOS-specific DYLD interposition
 - `src/platform/linux.rs`: Linux-specific LD_PRELOAD interposition
+- `src/platform/windows.rs`: Windows Detours interposition via `stackable-hooks`
+  (compiled unconditionally on Windows targets — no feature flag). See the
+  platform support matrix above for what it does and does not implement.
 - `src/unsupported.rs`: Stub implementation for unsupported platforms
 
 The end-to-end tests are in a separate crate (`ah-command-trace-e2e-tests`) to avoid recursive injection during testing.

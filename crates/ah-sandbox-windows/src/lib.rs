@@ -39,11 +39,18 @@ pub mod drive_subst;
 pub mod env_policy;
 #[cfg(windows)]
 pub mod job_object;
+/// Launcher-stub resolution, shared with the interpose shim.
+///
+/// Re-exported from `ah-win-image` so the launcher and the shim can never
+/// disagree about which programs are hookable.
+pub use ah_win_image::launcher_stub;
 #[cfg(windows)]
 pub mod launcher;
 #[cfg(windows)]
 pub mod orphan_cleanup;
 pub mod path_classifier;
+/// PE-image architecture detection, shared with the interpose shim.
+pub use ah_win_image::pe_arch;
 pub mod policy;
 #[cfg(windows)]
 pub mod process_security;

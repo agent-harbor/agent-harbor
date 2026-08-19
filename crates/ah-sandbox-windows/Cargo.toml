@@ -14,6 +14,7 @@ repository.workspace = true
 ah-proc-contain = { workspace = true }
 ah-sandbox = { workspace = true }
 ah-sandbox-supervisor-proto = { workspace = true }
+ah-win-image = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

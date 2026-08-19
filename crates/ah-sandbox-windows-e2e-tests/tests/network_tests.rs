@@ -367,3 +367,269 @@ mod windows_network_e2e_tests {
         );
     }
 }
+
+// ── Network-policy enforcement + propagation (Windows only) ─────────────────
+
+/// Regression coverage for the two defects that left the Windows
+/// `NetworkIsolated` sandbox profile completely unenforced.
+///
+/// 1. **Policy plumbing.** `AH_SANDBOX_NET_POLICY` drives the Winsock hooks in
+///    `ah-sandbox-interpose-shim/src/hooks_net.rs`. Nothing in `ah` used to set
+///    it, and there was no spelling that meant "allow", so `--allow-network`
+///    could not be honoured in either direction.
+///
+/// 2. **Child propagation.** The hooks live in Detours trampolines inside ONE
+///    process image. Until the shim re-injected itself via its `CreateProcessW`
+///    hook, a sandboxed process was blocked while anything it spawned was not,
+///    so an agent escaped network isolation just by shelling out.
+///
+/// Spec: `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` section 6
+/// ("no network capability unless `--allow-network` is set"), section 7.1
+/// (default posture plus `--allow-network` semantics) and section 4 (the
+/// interpose DLL is the primary isolation mechanism for the whole sandboxed
+/// process tree, not just its root).
+#[cfg(target_os = "windows")]
+mod windows_network_policy_e2e_tests {
+    use ah_sandbox_windows_e2e_tests::inject;
+    use ah_sandbox_windows_e2e_tests::{find_helper_path, find_shim_dll_path};
+    use serial_test::serial;
+
+    /// A routable off-host address. Nothing is expected to answer: every
+    /// assertion below keys off the policy's own `WSAEACCES` rather than off
+    /// reachability, so these tests do not require working internet.
+    const OFF_HOST_IP: &str = "8.8.8.8";
+    const OFF_HOST_PORT: &str = "53";
+
+    /// Launch the helper with the shim injected, the given net policy, and the
+    /// FULL parent environment.
+    ///
+    /// Inheriting the parent environment matters: with a near-empty block the
+    /// child cannot initialize Winsock at all, so every case would look
+    /// "blocked" and the allow-side assertions would pass vacuously.
+    fn run_with_env(args: &[&str], extra: &[(&str, &str)]) -> std::process::Output {
+        let mut env_vars: Vec<(String, String)> =
+            std::env::vars().filter(|(key, _)| !key.starts_with("AH_SANDBOX_")).collect();
+        // An EMPTY overlay drive is the shim's "sandboxed, but no filesystem
+        // redirection" mode: `SandboxConfig::from_env` reports a live sandbox
+        // while the path rewriter stays uninitialized.
+        env_vars.push(("AH_SANDBOX_OVERLAY_DRIVE".to_string(), String::new()));
+        env_vars.push((
+            "AH_SANDBOX_SESSION_ID".to_string(),
+            format!("net-policy-{}", std::process::id()),
+        ));
+        for (key, value) in extra {
+            env_vars.push(((*key).to_string(), (*value).to_string()));
+        }
+
+        inject::launch_with_dll(
+            &find_helper_path(),
+            args,
+            &find_shim_dll_path(),
+            &env_vars,
+            None,
+            60_000,
+        )
+        .expect("failed to launch helper with DLL")
+    }
+
+    fn run_with_policy(args: &[&str], policy: &str) -> std::process::Output {
+        run_with_env(args, &[("AH_SANDBOX_NET_POLICY", policy)])
+    }
+
+    /// `WSAEACCES` is the code the policy hooks return.
+    fn denied_by_policy(stdout: &str) -> bool {
+        stdout.contains("CONNECT:BLOCKED:WSAEACCES")
+    }
+
+    /// Winsock never came up — a platform problem, not evidence about policy.
+    fn provider_init_failed(stdout: &str) -> bool {
+        stdout.contains("PROVIDER_INIT_FAILED")
+    }
+
+    // ── Policy plumbing ─────────────────────────────────────────────
+
+    /// `loopback_only` (what `--allow-network false` selects) must refuse an
+    /// off-host destination.
+    #[test]
+    #[serial]
+    fn e2e_loopback_only_policy_denies_off_host_connect() {
+        let output = run_with_policy(&["connect", OFF_HOST_IP, OFF_HOST_PORT], "loopback_only");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        if provider_init_failed(&stdout) {
+            eprintln!("SKIPPED: Winsock provider init failure. stderr={stderr}");
+            return;
+        }
+        assert!(
+            denied_by_policy(&stdout),
+            "loopback_only must deny an off-host connect. stdout={stdout}, stderr={stderr}"
+        );
+    }
+
+    /// `block_all` must also refuse it.
+    #[test]
+    #[serial]
+    fn e2e_block_all_policy_denies_off_host_connect() {
+        let output = run_with_policy(&["connect", OFF_HOST_IP, OFF_HOST_PORT], "block_all");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        if provider_init_failed(&stdout) {
+            eprintln!("SKIPPED: Winsock provider init failure. stderr={stderr}");
+            return;
+        }
+        assert!(
+            denied_by_policy(&stdout),
+            "block_all must deny an off-host connect. stdout={stdout}, stderr={stderr}"
+        );
+    }
+
+    /// `allow_all` (what `--allow-network true` selects) must NOT refuse it.
+    ///
+    /// Asserted as "the policy did not reject it" rather than "the connection
+    /// succeeded", so the test states a property of the sandbox rather than of
+    /// whatever network the test host happens to have.
+    #[test]
+    #[serial]
+    fn e2e_allow_all_policy_permits_off_host_connect() {
+        let output = run_with_policy(&["connect", OFF_HOST_IP, OFF_HOST_PORT], "allow_all");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        if provider_init_failed(&stdout) {
+            eprintln!("SKIPPED: Winsock provider init failure. stderr={stderr}");
+            return;
+        }
+        assert!(
+            !denied_by_policy(&stdout),
+            "allow_all must not deny an off-host connect, otherwise \
+             --allow-network true cannot be honoured. stdout={stdout}, stderr={stderr}"
+        );
+    }
+
+    /// An UNSET policy must fail closed.
+    ///
+    /// A launcher that injects the shim but forgets the policy variable must
+    /// end up isolated, never wide open.
+    #[test]
+    #[serial]
+    fn e2e_unset_policy_fails_closed() {
+        let output = run_with_env(&["connect", OFF_HOST_IP, OFF_HOST_PORT], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        if provider_init_failed(&stdout) {
+            eprintln!("SKIPPED: Winsock provider init failure. stderr={stderr}");
+            return;
+        }
+        assert!(
+            denied_by_policy(&stdout),
+            "a sandbox with no AH_SANDBOX_NET_POLICY must fail closed. \
+             stdout={stdout}, stderr={stderr}"
+        );
+    }
+
+    /// An UNRECOGNIZED policy spelling must also fail closed.
+    #[test]
+    #[serial]
+    fn e2e_unknown_policy_spelling_fails_closed() {
+        let output = run_with_policy(&["connect", OFF_HOST_IP, OFF_HOST_PORT], "wide-open-please");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        if provider_init_failed(&stdout) {
+            eprintln!("SKIPPED: Winsock provider init failure. stderr={stderr}");
+            return;
+        }
+        assert!(
+            denied_by_policy(&stdout),
+            "an unrecognized AH_SANDBOX_NET_POLICY must fail closed. \
+             stdout={stdout}, stderr={stderr}"
+        );
+    }
+
+    /// Loopback must stay reachable under `loopback_only`.
+    ///
+    /// The sandboxed agent talks to its LLM proxy on `127.0.0.1`, so
+    /// over-blocking here would break every sandboxed session. The connection
+    /// itself is expected to be refused (nothing listens on port 1); what must
+    /// NOT appear is the policy's own `WSAEACCES`.
+    #[test]
+    #[serial]
+    fn e2e_loopback_only_still_permits_loopback() {
+        let output = run_with_policy(&["connect", "127.0.0.1", "1"], "loopback_only");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        if provider_init_failed(&stdout) {
+            eprintln!("SKIPPED: Winsock provider init failure. stderr={stderr}");
+            return;
+        }
+        assert!(
+            !denied_by_policy(&stdout),
+            "loopback_only must not deny loopback, the sandboxed agent reaches \
+             its LLM proxy there. stdout={stdout}, stderr={stderr}"
+        );
+    }
+
+    // ── Child propagation ───────────────────────────────────────────
+
+    /// The policy must hold one process deeper.
+    ///
+    /// This is the isolation-bypass regression: the helper spawns a child that
+    /// performs the same connect. Before the shim re-injected itself into
+    /// children, the parent was blocked and the child was not, so any agent
+    /// could escape network isolation simply by shelling out.
+    #[test]
+    #[serial]
+    fn e2e_policy_propagates_to_child_processes() {
+        let output = run_with_policy(
+            &["spawn-connect", OFF_HOST_IP, OFF_HOST_PORT],
+            "loopback_only",
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        if provider_init_failed(&stdout) {
+            eprintln!("SKIPPED: Winsock provider init failure. stderr={stderr}");
+            return;
+        }
+
+        assert!(
+            stdout.contains("CHILD:"),
+            "the helper must have reported a child result. stdout={stdout}, stderr={stderr}"
+        );
+        assert!(
+            stdout.contains("CHILD:CONNECT:BLOCKED:WSAEACCES"),
+            "network policy MUST be enforced in child processes too, otherwise \
+             isolation is escaped by spawning a helper. stdout={stdout}, stderr={stderr}"
+        );
+    }
+
+    /// The child must be permitted when the policy allows it, proving the
+    /// propagated hooks carry the CONFIGURED policy rather than a hardcoded
+    /// deny.
+    #[test]
+    #[serial]
+    fn e2e_allow_all_propagates_permission_to_child_processes() {
+        let output = run_with_policy(&["spawn-connect", OFF_HOST_IP, OFF_HOST_PORT], "allow_all");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        if provider_init_failed(&stdout) {
+            eprintln!("SKIPPED: Winsock provider init failure. stderr={stderr}");
+            return;
+        }
+
+        assert!(
+            stdout.contains("CHILD:"),
+            "the helper must have reported a child result. stdout={stdout}, stderr={stderr}"
+        );
+        assert!(
+            !stdout.contains("CHILD:CONNECT:BLOCKED:WSAEACCES"),
+            "allow_all must propagate as ALLOW, not as a blanket deny. \
+             stdout={stdout}, stderr={stderr}"
+        );
+    }
+}

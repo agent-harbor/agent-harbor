@@ -150,6 +150,8 @@ mod windows_hooks {
                 // For now, treat as loopback-only
                 is_loopback(addr, addrlen)
             }
+            // `--allow-network true`: outbound is permitted (spec §7.1).
+            NetPolicy::AllowAll => true,
         }
     }
 
