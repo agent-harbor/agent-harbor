@@ -63,17 +63,18 @@ pub const AH_ISSUED_PLACEHOLDER_API_KEYS: &[&str] = &[
     REST_DEFAULT_PROVIDER_PLACEHOLDER_KEY,
 ];
 
-/// Every value that is a start-it-up PLACEHOLDER wherever it appears, and
-/// therefore never a credential.
+/// Every value Agent Harbor recognizes as a start-up placeholder at the
+/// narrowly scoped compatibility boundaries that cannot carry provenance.
 ///
 /// **One list, deliberately.** This is a security-relevant set — it decides
 /// whether a value may be sent to a remote executor, whether an unattended
-/// Codex launch is allowed to proceed against the real provider, and whether a
-/// value may displace a credential the operator exported. It was previously
-/// duplicated in `ah-cli`'s `api_key_is_known_placeholder` and `ah-agents`'
-/// `codex_api_key_is_known_placeholder`; two copies of a list like this drift,
-/// and the copy that drifts LOW is the one that lets a fake credential be
-/// treated as a real one.
+/// Codex launch is allowed to proceed against the real provider, and which
+/// legacy values tests must never mistake for a usable credential. It does
+/// **not** confer trusted placeholder provenance on an arbitrary task request:
+/// production launch precedence uses an in-process, non-wire marker set only
+/// by the server that injected the value. The list was previously duplicated
+/// in `ah-cli` and `ah-agents`; keeping the remaining value-based guards here
+/// prevents those copies drifting apart.
 pub const KNOWN_PLACEHOLDER_API_KEYS: &[&str] = &[
     PROXY_PLACEHOLDER_API_KEY,
     CUSTOM_LLM_API_PLACEHOLDER_KEY,
@@ -151,6 +152,24 @@ pub struct CredentialRole {
     /// same purpose, which Agent Harbor does not itself write.
     pub equivalents: &'static [&'static str],
 }
+
+/// The single OpenAI-compatible API-key role used by Qwen and Goose.
+pub const OPENAI_API_KEY_ROLE: CredentialRole = CredentialRole {
+    vars: &["OPENAI_API_KEY"],
+    equivalents: &[],
+};
+
+/// OpenCode accepts the same provider key under three aliases.
+pub const OPENCODE_API_KEY_ROLE: CredentialRole = CredentialRole {
+    vars: &["OPENCODE_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+    equivalents: &[],
+};
+
+/// Grok's current and legacy xAI API-key names are one credential role.
+pub const XAI_API_KEY_ROLE: CredentialRole = CredentialRole {
+    vars: &["XAI_API_KEY"],
+    equivalents: &["GROK_CODE_XAI_API_KEY"],
+};
 
 impl CredentialRole {
     /// The operator's own credential for this role, in a form Agent Harbor can
@@ -268,12 +287,27 @@ pub fn credential_for_var(
     credential: &AgentCredential,
     exported: &dyn Fn(&str) -> Option<String>,
 ) -> Option<String> {
+    credential_for_var_in_roles(credential_roles(agent_name), var, credential, exported)
+}
+
+/// The value to export for `var` when the caller supplies the role table.
+///
+/// This is the explicit-role companion to [`credential_for_var`]. It lets an
+/// agent launcher that is not part of the `ah ask` dispatch roster apply the
+/// exact same configured/operator/placeholder precedence without pretending
+/// the dispatch surface supports that agent.
+pub fn credential_for_var_in_roles(
+    roles: &[CredentialRole],
+    var: &str,
+    credential: &AgentCredential,
+    exported: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
     match credential {
         AgentCredential::Inherit => None,
         // A deployment's own credential is a deliberate choice; it wins.
         AgentCredential::Configured(key) => Some(key.clone()),
         AgentCredential::Placeholder(key) => {
-            let role = credential_roles(agent_name).iter().find(|role| role.vars.contains(&var))?;
+            let role = roles.iter().find(|role| role.vars.contains(&var))?;
             if let Some(theirs) = role.operators_value(var, exported) {
                 return Some(theirs);
             }
@@ -322,11 +356,26 @@ pub fn credential_env(
     credential: &AgentCredential,
     exported: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<(String, String)> {
-    credential_roles(agent_name)
+    credential_env_for_roles(credential_roles(agent_name), credential, exported)
+}
+
+/// Every credential variable to export for an explicit set of roles.
+///
+/// Most callers should use [`credential_env`]. This lower-level form exists
+/// for production launch boundaries that support more agents than a
+/// particular dispatch surface while still needing the exact same precedence
+/// and alias-group semantics. Keeping the decision here prevents those
+/// boundaries from reimplementing the placeholder-vs-configured distinction.
+pub fn credential_env_for_roles(
+    roles: &[CredentialRole],
+    credential: &AgentCredential,
+    exported: &dyn Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    roles
         .iter()
         .flat_map(|role| role.vars.iter())
         .filter_map(|var| {
-            credential_for_var(agent_name, var, credential, exported)
+            credential_for_var_in_roles(roles, var, credential, exported)
                 .map(|value| (var.to_string(), value))
         })
         .collect()

@@ -278,10 +278,14 @@ impl GrokAgent {
 
     pub(crate) fn xai_api_key(config: &AgentLaunchConfig) -> Option<String> {
         config
-            .api_key
-            .clone()
-            .filter(|value| !value.trim().is_empty())
-            .or_else(|| Self::config_or_process_env(config, "XAI_API_KEY"))
+            .credential_for_var_in_roles(&[crate::llm_credentials::XAI_API_KEY_ROLE], "XAI_API_KEY")
+            .or_else(|| {
+                config
+                    .api_key
+                    .is_none()
+                    .then(|| Self::config_or_process_env(config, "XAI_API_KEY"))
+                    .flatten()
+            })
             .or_else(|| Self::config_or_process_env(config, "GROK_CODE_XAI_API_KEY"))
     }
 
@@ -1258,6 +1262,26 @@ exit 0
                 Some("XAI_API_KEY")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn placeholder_api_key_preserves_operator_key_in_grok_environment() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = GrokAgent::new();
+        let mut config = test_config(home.path(), work.path());
+        config.api_server = Some("http://127.0.0.1:43827/v1".to_string());
+        config.api_key = Some("ah-proxy-managed".to_string());
+        config.api_key_is_placeholder = true;
+        config.env_vars.push(("XAI_API_KEY".to_string(), "operator-key".to_string()));
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let envs = command_envs(&cmd);
+        assert_eq!(
+            envs.get("XAI_API_KEY").map(String::as_str),
+            Some("operator-key")
+        );
+        assert!(envs.values().all(|value| value != "ah-proxy-managed"));
     }
 
     #[tokio::test]

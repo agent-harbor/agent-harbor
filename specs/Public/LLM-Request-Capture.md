@@ -110,18 +110,25 @@ purposes — Copilot's GitHub identity (`GH_TOKEN`) versus its BYOK provider key
 (`COPILOT_PROVIDER_API_KEY`) — each is decided on its own, so a user with only
 one of them still gets a launchable session.
 
-**Placeholders are a named, closed set.** A value invented so a binary will
-start is only distinguishable from a credential if the code can tell which one
-it is holding, and the value crosses process boundaries: the REST server
-assembles `ah agent start --llm-api-key <key>`, and the flag arrives at the
-launcher as an ordinary string with nothing beside it saying what kind of value
-it is. So Agent Harbor keeps **one registry** of the placeholders it issues —
-the ask dispatch's, the custom-endpoint one, Codex's ApiKey-selection one, and
-the REST server's `default-llm-provider-url` stand-in — and a key matching it is
-typed as a placeholder however it arrived. The same registry decides what may be
-sent to a remote executor, and what an unattended Codex launch may present to
-the real provider; a second copy of a list like that drifts, and the copy that
-drifts low is the one that lets a fake credential be treated as a real one.
+**Placeholder provenance is trusted state, not a magic string.** A caller is
+allowed to configure any API-key value, including one that happens to equal an
+Agent Harbor placeholder literal. Value equality must therefore never let an
+untrusted task reinterpret its configured key as a placeholder and substitute
+an executor operator's ambient credential at the caller's endpoint. The REST
+server marks only the default provider it creates itself; that marker is kept in
+the stored in-process session, omitted from serialization, and rejected if a raw
+`POST /tasks` body tries to name it. The marker is propagated through complete
+launch contracts and both process-launch stages. A key without that trusted
+provenance is configured, regardless of its spelling.
+
+Agent Harbor still keeps **one named, closed registry** of the placeholder
+literals it issues. It is a compatibility guard only at boundaries that truly
+have nothing except an old bare string — notably remote-executor admission and
+Codex's unattended real-provider refusal. The registry does not confer trusted
+REST task provenance. Complete REST agent contracts carry resolved credentials
+in environment variables and keep them out of argv; only explicitly classified
+legacy agent families retain the `--llm-api-key` compatibility handoff until
+their nested launcher has a complete endpoint/credential contract.
 
 Note what the REST server's stand-in means: a deployment that declares a default
 **endpoint** (`execution.default-llm-provider-url`) has not thereby declared a

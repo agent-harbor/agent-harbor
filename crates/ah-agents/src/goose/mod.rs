@@ -225,11 +225,20 @@ impl GooseAgent {
 
     fn api_key(config: &AgentLaunchConfig) -> Option<String> {
         config
-            .api_key
-            .clone()
-            .filter(|value| !value.trim().is_empty())
-            .or_else(|| Self::config_env(config, "OPENAI_API_KEY"))
-            .or_else(|| Self::process_env("OPENAI_API_KEY"))
+            .credential_for_var_in_roles(
+                &[crate::llm_credentials::OPENAI_API_KEY_ROLE],
+                "OPENAI_API_KEY",
+            )
+            .or_else(|| {
+                config
+                    .api_key
+                    .is_none()
+                    .then(|| Self::config_env(config, "OPENAI_API_KEY"))
+                    .flatten()
+            })
+            .or_else(|| {
+                config.api_key.is_none().then(|| Self::process_env("OPENAI_API_KEY")).flatten()
+            })
     }
 
     fn provider(config: &AgentLaunchConfig, has_openai_config: bool) -> Option<String> {
@@ -739,6 +748,25 @@ mod tests {
             "missing {}",
             goose_logs_dir(home.path()).display()
         );
+    }
+
+    #[tokio::test]
+    async fn placeholder_api_key_preserves_operator_key_in_goose_environment() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = GooseAgent::new();
+        let mut config = test_config(home.path(), work.path());
+        config.api_key = Some("ah-proxy-managed".to_string());
+        config.api_key_is_placeholder = true;
+        config.env_vars.push(("OPENAI_API_KEY".to_string(), "operator-key".to_string()));
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let envs = command_envs(&cmd);
+        assert_eq!(
+            envs.get("OPENAI_API_KEY").map(String::as_str),
+            Some("operator-key")
+        );
+        assert!(envs.values().all(|value| value != "ah-proxy-managed"));
     }
 
     /// REGRESSION (Windows): goose resolves its config/data/state dirs through

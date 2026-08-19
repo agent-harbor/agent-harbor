@@ -48,6 +48,7 @@ use ah_domain_types::starting_point::{
 use ah_domain_types::{
     AgentOutputConfig, AgentSoftware, AgentUiStyle, NodejsInterpreter, OutputFormat,
     TaskExecutorConfig, TaskExecutorEngine, WorkspacePrepareOutput,
+    redact_cli_args_for_diagnostics,
 };
 use ah_fs_snapshots::{PreparedWorkspace, WorkingCopyMode};
 use ah_local_db::starting_point_selection::{
@@ -4148,7 +4149,7 @@ impl AgentStartArgs {
                 tracing::info!(
                     "Linux sandbox: prepared command: {} {}",
                     program,
-                    args.join(" ")
+                    redact_cli_args_for_diagnostics(&args).join(" ")
                 );
 
                 // Build a complete, bounded environment for the untrusted
@@ -4369,7 +4370,7 @@ impl AgentStartArgs {
                 tracing::info!(
                     "Windows sandbox: prepared command: {} {}",
                     program,
-                    args.join(" ")
+                    redact_cli_args_for_diagnostics(&args).join(" ")
                 );
 
                 // Build environment block: start from current process env, then

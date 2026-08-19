@@ -773,6 +773,24 @@ fn default_api_style_for_agent(software: AgentSoftware) -> LlmApiStyle {
     }
 }
 
+/// Reject any attempt to put the server's in-process provenance marker on the
+/// public task wire, independent of the submitted value's JSON type.
+///
+/// `LlmProviderConfig` itself skips this field during deserialization so every
+/// other typed request/persistence boundary is non-forgeable. This explicit
+/// check gives the task endpoint a useful fixed diagnostic instead of silently
+/// accepting metadata that can never take effect.
+fn request_claims_server_owned_provider_provenance(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|body| {
+            body.get("llmProvider")
+                .and_then(serde_json::Value::as_object)
+                .map(|provider| provider.contains_key("apiKeyIsPlaceholder"))
+        })
+        .unwrap_or(false)
+}
+
 // =============================================================================
 // Task Endpoints
 // =============================================================================
@@ -820,6 +838,12 @@ pub async fn create_task(
         tracing::info!("Request body contains acpStdioLaunchCommand");
     } else {
         tracing::debug!("Request body does NOT contain acpStdioLaunchCommand");
+    }
+    if request_claims_server_owned_provider_provenance(&body_bytes) {
+        return Err(ServerError::BadRequest(
+            "llmProvider.apiKeyIsPlaceholder is server-managed and cannot be supplied by a task caller"
+                .to_string(),
+        ));
     }
     let request: CreateTaskRequest = serde_json::from_slice(&body_bytes).map_err(|e| {
         tracing::error!(error = %e, body_len = body_bytes.len(), "Failed to deserialize CreateTaskRequest");
@@ -896,6 +920,7 @@ pub async fn create_task(
                 // precedence for a proxied agent".
                 api_key: ah_agents::llm_credentials::REST_DEFAULT_PROVIDER_PLACEHOLDER_KEY
                     .to_string(),
+                api_key_is_placeholder: true,
                 // The operator's `execution.default_model`, not `None`.
                 //
                 // For most agents the model is optional and the endpoint

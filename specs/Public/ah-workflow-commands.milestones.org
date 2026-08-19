@@ -3,7 +3,7 @@
 * Document
 :PROPERTIES:
 :next_steps: M8-M12 and M14 are complete. M13 is partially_completed: every deliverable and all three of its own verifications are demonstrated end to end on a real LocalSystem service, but two claims do not hold as written — the spawn chokepoint covers the DAEMON, not the repository (~10 other sites create agent processes without the guard), and the Unix path has never been through a compiler on this Windows-only host. Both are recorded under M13 Outstanding Tasks, together with the unclamped privileged-identity hole and the headless-executor inertness.
-:last_updated: 2026-08-18
+:last_updated: 2026-08-19
 :current_milestone: M13
 :executive_summary: M1-M7 delivered the phase-oriented commands (research, spec, plan, implement). M8-M11 moved their loop bodies out of Rust into overridable ah-lib TypeScript: generation routes through the workflow engine and asks providers via POST /api/v1/ask, `ah exec` runs as a task holding that endpoint's task-scoped SDK token (M8), every `ah spec refine` loop mode plus consolidate and status run the ah-lib loop (M9), `ah implement` runs all four documented loop modes on the engine (M10), and the loop-mode matrix carries no ignored tests (M11). M14 then corrected how that matrix tests: only the LLM PROVIDER is mocked, never the agent, so all five agent CLIs run for real against `llm-api-proxy test-server` and each case proves which agent actually spoke. M12 installs Agent Harbor as an OS service — SCM, systemd and launchd, previously TODO stubs on every platform. M13 makes a service-hosted daemon spawn sessions as the requesting user rather than LocalSystem, resolving identity by configuration, then the local requester, then an inference from the workspace that is logged as a guess and fails closed.
 :END:
@@ -2344,46 +2344,35 @@ developers whose accounts would be spent. It is now opt-IN
 **** CLOSED — the REST executor was the third launch path, and was left out of the credential precedence
 `32bf5f047` gave `ah ask`'s dispatch and `ah agent start`'s session one
 shared decision about which credential a proxied agent presents
-(`ah_agents::llm_credentials`), and left the REST server's task executor
-— `configure_llm_provider_env_vars`, the same function defect 8 above is
-about — writing `llm_provider.api_key` into every credential variable
+(`ah_agents::llm_credentials`), and initially left the REST task executor
+writing `llm_provider.api_key` into every credential variable
 unconditionally. Its key is `"default-key"` whenever the deployment
-declared only `execution.default-llm-provider-url`, injected at
-`handlers/tasks.rs`: a deployment that declares a default ENDPOINT has
-not thereby declared a default CREDENTIAL, and that literal was being
-typed as one.
+declares only `execution.default-llm-provider-url`: a deployment that
+declares a default ENDPOINT has not thereby declared a default CREDENTIAL.
 
-*The claim that its behaviour was unchanged holds, but not for the
-reason recorded.* The executor's `env_vars` do not reach the launcher as
-`AgentLaunchConfig::env_vars` — they are set on the `ah agent record`
-process (`agent_executor.rs`, `cmd.env` per entry) and reach the agent by
-INHERITANCE, and the launcher's own `cmd.env("ANTHROPIC_API_KEY", …)`
-overrides an inherited value rather than losing to it. The behaviour was
-unchanged because the two values were IDENTICAL: the executor also passes
-`--llm-api-key <same key>`, which the launcher typed as `Configured`. So
-the ordering was not what preserved it, and the second half of the fix
-follows from that: the flag has to be typed too.
+The production REST path now carries a server-owned, non-wire provenance bit
+from the handler's injected provider into the stored session. A raw task body
+that names that field is rejected before typed decoding, with a fixed error
+that cannot echo a supplied key. A caller-configured key is configured even if
+its value happens to equal `default-key`; value equality alone never grants
+placeholder semantics or access to the executor operator's ambient key.
 
-Both halves are in:
-- `configure_llm_provider_env_vars` now routes every credential variable
-  through `llm_credentials::credential_for_var`, off an `AgentCredential`
-  built from the value (`provider_credential`) — so `default-key` is a
-  `Placeholder` and a key a caller actually named is `Configured`. Agents
-  with no role table (`opencode`, `goose`, `grok`, the generic arm) keep
-  the unconditional write rather than being handed a guess about which of
-  their variables are aliases.
-- `AgentLaunchConfig::credential()` types a key as a placeholder when the
-  VALUE is one, not only when the builder said so. The value crosses a
-  process boundary — the REST executor assembles a command line — and a
-  flag arriving as a bare string is the form the rule has to survive.
+`configure_llm_provider_env_vars` resolves the whole credential-role group for
+all complete REST launcher families, with configured > operator-exported >
+placeholder precedence, and writes credential environment entries last. The
+nested launcher applies the same rule from explicit provenance. Complete
+families keep the credential out of argv; only the exhaustively classified
+compatibility families retain `--llm-api-key`. Endpoint, provider type and
+provider model are pinned in the environment. Copilot rejects a missing or
+blank BYOK model before mutating the launch environment, and the provider model
+is kept distinct from the WebUI's agent-catalog model.
 
 **** CLOSED — two independent copies of the placeholder list
 `ah-cli`'s `api_key_is_known_placeholder` and `ah-agents`'
 `codex_api_key_is_known_placeholder` each carried their own copy of the
 same strings. The list decides whether a value may be sent to a remote
-executor, whether an unattended Codex launch may proceed against the real
-provider, and (now) whether a value may displace an operator's
-credential; two owners drift, and the copy that drifts LOW is the one
+executor and whether an unattended Codex launch may proceed against the
+real provider; two owners drift, and the copy that drifts LOW is the one
 that lets a fake credential be treated as a real one.
 
 There is now one registry, in `ah_agents::llm_credentials`, and both
@@ -2392,6 +2381,8 @@ literals scattered across three crates — the ask dispatch's
 `ah-proxy-managed`, the custom-endpoint `agent-harbor-custom-llm-api-key`,
 Codex's `ah-mock-api-key` and the REST server's `default-key` — and
 distinguishes the ones Agent Harbor ISSUES from the generic test values.
+This registry is a narrow compatibility guard; it does not type an untrusted
+REST task's configured credential. That requires the trusted provenance above.
 
 *The remote-executor DECISION is preserved, not merged.* A remote agent
 runs on another machine where the local operator's environment does not
@@ -2658,6 +2649,73 @@ counted one skip where there were two. `spec_refine_{rigid,smart}`
 therefore each declare their own `require_agent!` before delegating to
 `drive_spec_refine_fixed`. A gap that is not countable per case cannot
 be checked against the matrix.
+
+**** Production REST-routing hardening follow-up (2026-08-19)
+
+The latest M14 integration was re-audited on product revision
+=4c016722aaf3cdfa9be8537600a1cb81d44e730d= with platform gitlink
+=dea67a128b95cb5b891a6b27c7d654e1d66c33b6=. The upstream third-launch-path
+work and privileged-identity refusal remain the foundation; this follow-up does
+not duplicate either one. It closes residual production routing seams found by
+tracing a WebUI-shaped request through both process-launch stages:
+
+- REST default-provider placeholder provenance is trusted, in-process-only and
+  omitted from the wire contract. Raw =POST /tasks= input cannot forge the
+  marker, and the rejection does not echo the supplied key. Remote delegation
+  drops a local trusted placeholder so the target server injects its own
+  default, while forwarding a caller-configured provider unchanged.
+- Configured > operator-exported > placeholder precedence now reaches both the
+  REST executor and the nested launcher for Claude, Codex, Copilot, Gemini,
+  Amp, OpenCode, Goose, Qwen and Grok. The remaining agent variants are an
+  explicit compatibility set that retains the legacy credential argv handoff;
+  adding an =AgentSoftware= variant requires a conscious classification.
+- Endpoint and provider-type variables are pinned, and a non-blank provider
+  model wins over the WebUI agent-catalog model. Copilot's blank/missing BYOK
+  model fails before environment mutation. OpenCode's inline provider document
+  uses the resolved credential, not the placeholder it was handed.
+- Command diagnostics share recursive redaction for split options,
+  =--option=value=, credential environment assignments and nested shell argv;
+  the launch argv itself is unchanged. Amp's non-interactive path has a
+  bounded behavioral stdin-EOF regression test in addition to the launch-shape
+  assertion.
+
+Evidence recorded in this implementation worktree:
+
+- =cargo check --locked -p ah-domain-types -p ah-rest-api-contract -p ah-agents
+  -p ah-rest-server -p ah-core -p ah-recorder -p ah-cli --tests= — passed at the
+  exact product revision and platform gitlink above.
+- =just build-loop-driver= and =just fmt-rust-check= — passed.
+- =just test-rust-package ah-domain-types= — 175 passed, zero skipped. This
+  includes all three recursive command-diagnostic redaction regressions.
+- =just test-rust-package ah-rest-api-contract= — 241 passed. Its five skipped
+  tests are the unchanged, pre-existing future idempotency-key cases; this
+  follow-up adds no ignored or weakened test. The placeholder-provenance wire
+  compatibility regression ran and passed.
+- =just test-rust-package ah-agents= — 1,144 passed. Its sole skipped test is
+  the unchanged, pre-existing live Grok binary integration. Every new
+  configured/operator/placeholder precedence regression and Amp's bounded
+  stdin-EOF behavior ran and passed.
+- A canonical =just test-rust-package ah-rest-server= selection ran the nine
+  routing, bound-HTTP and delegation regressions: 9 passed with no selected
+  skip or failure. The selection includes the 18-variant credential-transport
+  exhaustiveness assertion, a real HTTP request carrying the literal
+  =default-key= as a configured credential, and the WebUI-shaped default
+  provider provenance/model path.
+- The repository-wide =just lint-specs= reaches the changed public spec with
+  zero findings, but remains red on three pre-existing Markdown findings in
+  untouched =third_party/winfsp-sys/README.md=.
+- =cargo clippy --locked -p ah-domain-types -p ah-rest-api-contract -p ah-agents
+  -p ah-rest-server -p ah-core -p ah-recorder -p ah-cli --tests -- -D warnings=
+  — passed.
+- =cargo run --locked -q -p ah-cli --bin ah -- lint --check-tests
+  specs/Public/ah-workflow-commands.milestones.org= — passed: the exact updated
+  milestone file had no structural, vocabulary or referenced-test issue.
+
+This is not a claim that the broad =just test-rust= suite, the 101-case real
+agent M14 matrix, live providers, or Windows headless/service gates passed in
+this worktree; none has been rerun here. M13's recorded repository-wide spawn
+chokepoint, Unix compilation and remaining privileged/service-user gaps also
+remain governed by M13's own outstanding section.
 
 *** Key Source Files
 - =tests/e2e-tests/loop-modes/= — the harness (`src/lib.rs`, `src/proxy.rs`), the scenarios, the matrix

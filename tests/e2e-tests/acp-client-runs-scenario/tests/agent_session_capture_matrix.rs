@@ -1228,6 +1228,7 @@ async fn run_real_agent_session_capture(config: RealAgentTestConfig) -> Result<(
         api_style: config.api_style,
         base_url: Url::parse(&proxy_url).context("Failed to parse proxy URL")?,
         api_key: format!("test-capture-real-{}", config.name),
+        api_key_is_placeholder: false,
         model: Some("test-model".to_string()),
     };
 
