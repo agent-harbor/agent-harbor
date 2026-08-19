@@ -275,6 +275,14 @@ test-group = 'shared-pgcrypto-authority'
 # overrides at the head of the list — which is the obvious way to satisfy the
 # "before the package-wide one" rule — fails both of those tests. The rule is
 # relative to the package-wide override, not absolute.
+#
+# Both halves of that relative order are now asserted directly, by index
+# comparison rather than by a literal position, in
+# `production_webui_csr_build_is_exclusive_without_weakening_timeout`: every
+# loop-modes override must sit after the two protected rules, and this one must
+# sit before the package-wide one. Reversing the last pair does not error —
+# the package-wide override already sets both `test-group` and `slow-timeout`,
+# so it would simply resolve first and this budget would never apply.
 filter = 'package(loop-modes-e2e) & test(/design_fanout/)'
 test-group = 'loop-modes-e2e'
 slow-timeout = { period = "60s", terminate-after = 15, grace-period = "10s" }

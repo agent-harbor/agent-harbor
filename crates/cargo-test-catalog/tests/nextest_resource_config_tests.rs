@@ -41,6 +41,8 @@ const DEVCONTAINER_IMAGE_LAUNCH_LIVE_GROUP: &str = "devcontainer-image-launch-li
 const DEVCONTAINER_IMAGE_LAUNCH_LIVE_SELECTOR: &str = "package(ah-rest-server) & binary(devcontainer_image_task_launch_live)\n| package(ah-cli) & test(vm::recipe::tests::e2e_image_backed_starting_points_devcontainer)\n";
 const PRODUCTION_WEBUI_CSR_BUILD_SELECTOR: &str = "package(ah-vm-recipe) & binary(agent_harbor_recipe) & test(production_webui_csr_builds_offline_with_complete_yarn_cache)";
 const LOOP_MODES_SELECTOR: &str = "package(loop-modes-e2e)";
+const LOOP_MODES_DESIGN_FANOUT_SELECTOR: &str = "package(loop-modes-e2e) & test(/design_fanout/)";
+const LOOP_MODES_GROUP: &str = "loop-modes-e2e";
 const SHARED_PGCRYPTO_AUTHORITY_GROUP: &str = "shared-pgcrypto-authority";
 const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
     "package(ah-admin-api) & test(registered_admin_tables_use_signed_request_role_transactions)",
@@ -1074,6 +1076,30 @@ fn production_webui_csr_build_is_exclusive_without_weakening_timeout() {
             override_table.get("filter").and_then(toml::Value::as_str) == Some(LOOP_MODES_SELECTOR)
         })
         .collect::<Vec<_>>();
+    let design_fanout_matches = overrides
+        .iter()
+        .enumerate()
+        .filter(|(_, override_table)| {
+            override_table.get("filter").and_then(toml::Value::as_str)
+                == Some(LOOP_MODES_DESIGN_FANOUT_SELECTOR)
+        })
+        .collect::<Vec<_>>();
+    // Every override that binds a test into the loop-modes group, however it
+    // selects them — the ordering rule below is about the group, not about one
+    // spelling of the filter.
+    let loop_modes_group_indexes = overrides
+        .iter()
+        .enumerate()
+        .filter_map(|(index, override_table)| {
+            (override_table.get("test-group").and_then(toml::Value::as_str)
+                == Some(LOOP_MODES_GROUP))
+            .then_some(index)
+        })
+        .collect::<Vec<_>>();
+    let pgcrypto_authority_index = overrides.iter().position(|override_table| {
+        override_table.get("test-group").and_then(toml::Value::as_str)
+            == Some(SHARED_PGCRYPTO_AUTHORITY_GROUP)
+    });
     let default_timeout = config
         .get("profile")
         .and_then(toml::Value::as_table)
@@ -1089,10 +1115,14 @@ fn production_webui_csr_build_is_exclusive_without_weakening_timeout() {
     let evidence = format!(
         "profile.default.slow-timeout = {default_timeout:#?}\n\
          exact selector indexes = {:?}\nfirst override = {:#?}\n\
-         loop-modes indexes = {:?}\nloop-modes max-threads = {loop_modes_max_threads:#?}\n",
+         loop-modes indexes = {:?}\ndesign_fanout indexes = {:?}\n\
+         loop-modes group indexes = {loop_modes_group_indexes:?}\n\
+         pgcrypto authority index = {pgcrypto_authority_index:?}\n\
+         loop-modes max-threads = {loop_modes_max_threads:#?}\n",
         exact_matches.iter().map(|(index, _)| index).collect::<Vec<_>>(),
         overrides.first(),
         loop_modes_matches.iter().map(|(index, _)| index).collect::<Vec<_>>(),
+        design_fanout_matches.iter().map(|(index, _)| index).collect::<Vec<_>>(),
     );
     let log = write_resource_config_log(&root, "production-webui-csr-build", evidence);
     let context = test_log_context(&log);
@@ -1168,14 +1198,54 @@ fn production_webui_csr_build_is_exclusive_without_weakening_timeout() {
         "the production-build scheduler fix must preserve the strict 60s ceiling; {context}"
     );
 
+    // The loop-modes overrides are pinned by RELATIVE order, not by a literal
+    // index. Two independent orderings are load-bearing, and nextest's
+    // first-match-wins resolution is why:
+    //
+    //   * every loop-modes override must come after the production WebUI
+    //     reservation and after the `shared-pgcrypto-authority` allowlist, so
+    //     neither of those two protected rules can be preempted;
+    //   * the narrow `design_fanout` override must come BEFORE the package-wide
+    //     `package(loop-modes-e2e)` one. Reversing them does not error — it
+    //     silently disables the specific rule, because the package-wide override
+    //     already configures both `test-group` and `slow-timeout` and therefore
+    //     resolves first for `design_fanout` too.
+    //
+    // A literal index was only ever correct while exactly one loop-modes override
+    // existed; it broke the moment a second, more specific one was added, and it
+    // never expressed either of the two rules above.
     assert_eq!(
         loop_modes_matches.len(),
         1,
-        "profile.default must retain exactly one loop-modes override; {context}"
+        "profile.default must retain exactly one package-wide loop-modes override; {context}"
     );
     assert_eq!(
-        loop_modes_matches[0].0, 2,
-        "the loop-modes override must remain after the production WebUI and pgcrypto authority rules; {context}"
+        design_fanout_matches.len(),
+        1,
+        "profile.default must retain exactly one design_fanout loop-modes override; {context}"
+    );
+    let package_wide_loop_modes_index = loop_modes_matches[0].0;
+    let design_fanout_index = design_fanout_matches[0].0;
+    let production_webui_index = exact_matches[0].0;
+    let pgcrypto_authority_index = pgcrypto_authority_index.unwrap_or_else(|| {
+        panic!("profile.default must define the shared pgcrypto authority override; {context}")
+    });
+    assert!(
+        loop_modes_group_indexes
+            .iter()
+            .all(|index| *index > production_webui_index && *index > pgcrypto_authority_index),
+        "every loop-modes override must stay after the production WebUI reservation \
+         (index {production_webui_index}) and the pgcrypto authority allowlist \
+         (index {pgcrypto_authority_index}); nextest resolves each setting from the FIRST \
+         matching override, so one placed earlier preempts a protected rule; \
+         loop-modes group indexes = {loop_modes_group_indexes:?}; {context}"
+    );
+    assert!(
+        design_fanout_index < package_wide_loop_modes_index,
+        "the narrow design_fanout override (index {design_fanout_index}) must precede the \
+         package-wide loop-modes override (index {package_wide_loop_modes_index}); nextest \
+         applies the first matching override, so reversing them silently disables the \
+         design_fanout budget instead of failing; {context}"
     );
     let loop_modes_override = loop_modes_matches[0].1;
     assert_eq!(
@@ -1209,8 +1279,8 @@ fn production_webui_csr_build_is_exclusive_without_weakening_timeout() {
     );
     assert_eq!(
         loop_modes_timeout.get("terminate-after").and_then(toml::Value::as_integer),
-        Some(5),
-        "loop-modes must retain its five-period timeout; {context}"
+        Some(8),
+        "loop-modes must retain its eight-period timeout; {context}"
     );
     assert_eq!(
         loop_modes_timeout.get("grace-period").and_then(toml::Value::as_str),
@@ -1226,10 +1296,47 @@ fn production_webui_csr_build_is_exclusive_without_weakening_timeout() {
         .get("terminate-after")
         .and_then(toml::Value::as_integer)
         .expect("loop-modes slow-timeout terminate-after missing");
+    // Raised from 300s to 480s when `design_fanout` joined the matrix and the
+    // group went to six threads: healthy `spec_refine_*` cases were being killed
+    // at exactly the old ceiling under six-way contention while passing alone.
+    // See the rationale on the override in `.config/nextest.toml`. The exact
+    // value is still pinned, so a scheduler change cannot quietly move it.
     assert_eq!(
         loop_modes_period.as_secs().saturating_mul(loop_modes_terminate_after as u64),
-        300,
-        "the scheduler move must preserve the loop-modes 300s budget; {context}"
+        480,
+        "the scheduler move must preserve the loop-modes 480s budget; {context}"
+    );
+
+    // The design_fanout override exists ONLY to give that one case a bigger
+    // budget than the package-wide rule. If its budget ever stops exceeding the
+    // package-wide one, the override has no reason to precede it and the
+    // ordering invariant above is guarding nothing.
+    let design_fanout_override = design_fanout_matches[0].1;
+    assert_eq!(
+        design_fanout_override.get("test-group").and_then(toml::Value::as_str),
+        Some(LOOP_MODES_GROUP),
+        "the design_fanout override must keep the loop-modes resource group; {context}"
+    );
+    let design_fanout_timeout = design_fanout_override
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .unwrap_or_else(|| panic!("design_fanout slow-timeout must remain configured; {context}"));
+    let design_fanout_period = design_fanout_timeout
+        .get("period")
+        .and_then(toml::Value::as_str)
+        .and_then(|value| parse_timeout_duration(value).ok())
+        .expect("design_fanout slow-timeout period must parse");
+    let design_fanout_terminate_after = design_fanout_timeout
+        .get("terminate-after")
+        .and_then(toml::Value::as_integer)
+        .expect("design_fanout slow-timeout terminate-after missing");
+    assert!(
+        design_fanout_period
+            .as_secs()
+            .saturating_mul(design_fanout_terminate_after as u64)
+            > loop_modes_period.as_secs().saturating_mul(loop_modes_terminate_after as u64),
+        "the design_fanout override must buy a LARGER budget than the package-wide \
+         loop-modes rule, or it has no reason to precede it; {context}"
     );
 }
 
