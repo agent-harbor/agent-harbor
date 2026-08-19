@@ -105,13 +105,6 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
         nextest_target: "ah-rest-server::hosted_rls_boot",
     },
 ];
-const REVIEWED_PRECEDING_PGCRYPTO_TEST_GROUP_OVERRIDES: &[ReviewedPrecedingGroupOverride] =
-    &[ReviewedPrecedingGroupOverride {
-        filter: LOOP_MODES_SELECTOR,
-        test_group: "loop-modes-e2e",
-        required_package: "loop-modes-e2e",
-    }];
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PgcryptoMutationTarget {
     source: &'static str,
@@ -120,12 +113,6 @@ struct PgcryptoMutationTarget {
     nextest_target: &'static str,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ReviewedPrecedingGroupOverride {
-    filter: &'static str,
-    test_group: &'static str,
-    required_package: &'static str,
-}
 const VM_STARTING_POINT_SELECTOR: &str = "package(ah-cli) & test(/^vm::recipe::tests::(e2e_dirty_starting_point_reuses_only_identical_materialization|e2e_image_backed_starting_points_qemu)$/)";
 const COMMAND_TRACE_PASSTHROUGH_SELECTOR: &str =
     "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)";
@@ -1400,39 +1387,10 @@ fn e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group(
 
         let preceding_group_overrides =
             preceding_test_group_overrides(&profile_overrides, group_override_index);
-        let expected_preceding_group_overrides = if profile == "default" {
-            REVIEWED_PRECEDING_PGCRYPTO_TEST_GROUP_OVERRIDES
-                .iter()
-                .map(|review| (Some(review.filter), review.test_group))
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        assert_eq!(
-            preceding_group_overrides, expected_preceding_group_overrides,
-            "profile.{profile} has an unreviewed test-group override ahead of the shared authority allowlist; nextest resolves test-group from the first matching override that configures that setting; {context}"
+        assert!(
+            preceding_group_overrides.is_empty(),
+            "profile.{profile} must not configure any test-group before the shared authority allowlist; nextest resolves test-group from the first matching override that configures that setting; found {preceding_group_overrides:?}; {context}"
         );
-        for (filter, test_group) in &preceding_group_overrides {
-            let review = REVIEWED_PRECEDING_PGCRYPTO_TEST_GROUP_OVERRIDES
-                .iter()
-                .find(|review| Some(review.filter) == *filter && review.test_group == *test_group)
-                .expect("preceding test-group overrides were checked against the review allowlist");
-            assert_eq!(
-                review.filter,
-                format!("package({})", review.required_package),
-                "the reviewed preceding selector must remain an exact package constraint so disjointness is provable; {context}"
-            );
-            for target in ROOT_PGCRYPTO_MUTATION_TARGETS {
-                assert_ne!(
-                    target.package, review.required_package,
-                    "profile.{profile} preceding {test_group} override can preempt signed-context target {target:?}; {context}"
-                );
-            }
-            assert_ne!(
-                "ah-platform-api", review.required_package,
-                "profile.{profile} preceding {test_group} override can preempt the platform signed-context targets; {context}"
-            );
-        }
 
         assert_group_does_not_reserve_all_nextest_threads(
             &config,

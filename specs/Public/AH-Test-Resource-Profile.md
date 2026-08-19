@@ -677,13 +677,11 @@ override documentation, `nextest-runner/src/config/overrides/imp.rs`, and its
 setting. An earlier matching override without `test-group` is irrelevant.
 
 The production WebUI override remains index zero and configures only its
-all-worker reservation and 60-second budget. Loop-modes remains the sole
-preceding `test-group` override at index one, with the exact
-`package(loop-modes-e2e)` selector, six workers, and its 300-second budget. That
-package is disjoint from all signed-context targets. The shared singleton
-authority remains at default index two, single index zero, and index zero in
-both production platform profiles. No semantic `.config/nextest.toml` change is
-part of this repair.
+all-worker reservation and 60-second budget. The shared singleton authority is
+at default index one, single index zero, and index zero in both production
+platform profiles, so no earlier override can preempt its `test-group` setting.
+Loop-modes follows at default index two with six workers and its existing
+300-second budget.
 
 The verifier rejected the implementation's manual selector model because it
 restated the reviewed constants rather than exercising cargo-nextest. The
@@ -695,8 +693,7 @@ targets and every platform API integration target, treats generic migration
 entry points as PostgreSQL unless the target proves it is SQLite-only, and
 fails closed if either the exact five-target root catalog or exact twenty-target
 platform catalog changes. Any new preceding override that configures
-`test-group` also fails closed unless it is the reviewed exact, package-disjoint
-loop-modes override.
+`test-group` also fails closed.
 
 Final-source focused verification passed 1/1 in 120.150 seconds. The full
 resource-config target passed 56/56 in 172.952 seconds, and the full
