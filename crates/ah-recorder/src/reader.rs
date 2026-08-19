@@ -28,7 +28,12 @@ impl AhrReader {
         Ok(Self { file })
     }
 
-    /// Read all events from the AHR file in chronological order
+    /// Read all timeline events from the AHR file in physical file order.
+    ///
+    /// Snapshot records may be appended after PTY data that follows their
+    /// `pty_byte_offset`. Consumers reconstructing terminal state must use
+    /// [`crate::replay_ahr_file`] or pass these events to
+    /// [`crate::replay_ahr_events`] to obtain logical PTY replay order.
     pub fn read_all_events(&mut self) -> io::Result<Vec<AhrEvent>> {
         let mut events = Vec::new();
 

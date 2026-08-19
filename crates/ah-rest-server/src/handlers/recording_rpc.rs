@@ -7,7 +7,7 @@
 //! shared viewer) does not hold the full session history. Instead of replaying
 //! a local recording it asks the server, which answers from the recording it
 //! holds locally at `{recordings_dir}/{session_id}/recording.ahr` via
-//! [`ah_recorder::AhrReader`]. Three RPCs are provided:
+//! [`ah_recorder::replay_ahr_file`]. Three RPCs are provided:
 //!
 //! - `GET  /api/v1/sessions/{id}/recording/moments` — the terminal
 //!   snapshot-moment index (`ah_recorder::Snapshot`: id, label, timestamp,
@@ -46,7 +46,7 @@ use crate::handlers::sessions::{
 };
 use crate::state::AppState;
 use ah_local_db::{RecordingsIndexStore, TenantContext};
-use ah_recorder::{AhrEvent, AhrReader, InMemoryLineIndex, TerminalState};
+use ah_recorder::{AhrEvent, InMemoryLineIndex, ReplayResult, TerminalState, replay_ahr_file};
 use ah_rest_api_contract::redaction::{RedactionPolicy, redact_text, redact_value};
 use ah_rest_api_contract::{
     RecordingHistoryEvent, RecordingHistoryQuery, RecordingHistoryResponse, RecordingMoment,
@@ -184,13 +184,13 @@ fn load_recording_from_path(path: &Path) -> ServerResult<LocalRecording> {
     if !path.exists() {
         return Ok(LocalRecording::NotHeld);
     }
-    let mut reader = AhrReader::new(path).map_err(|e| {
-        ServerError::Internal(format!("failed to open recording {}: {e}", path.display()))
+    let replay = replay_ahr_file(path).map_err(|e| {
+        ServerError::Internal(format!(
+            "failed to replay recording {}: {e}",
+            path.display()
+        ))
     })?;
-    let events = reader.read_all_events().map_err(|e| {
-        ServerError::Internal(format!("failed to read recording {}: {e}", path.display()))
-    })?;
-    Ok(LocalRecording::Held(replay_recording(events)))
+    Ok(LocalRecording::Held(replay_recording(replay)?))
 }
 
 /// Resolve a session's recording from the server's configured `recordings_dir`.
@@ -204,21 +204,13 @@ fn load_local_recording(state: &AppState, session_id: &str) -> ServerResult<Loca
 /// Replay AHR events through a [`TerminalState`], recording each terminal
 /// snapshot the same way `crates/ah-tui/src/replay.rs` does, and capture the
 /// resulting snapshot-moments (line index, column, byte anchor).
-fn replay_recording(events: Vec<AhrEvent>) -> ReplayedRecording {
-    // Initial dimensions + total bytes, computed exactly as `replay_ahr_file`.
-    let mut initial_cols = 80u16;
-    let mut initial_rows = 24u16;
-    let mut total_bytes = 0u64;
-    for event in &events {
-        match event {
-            AhrEvent::Data { data, .. } => total_bytes += data.len() as u64,
-            AhrEvent::Resize { cols, rows, .. } => {
-                initial_cols = *cols;
-                initial_rows = *rows;
-            }
-            AhrEvent::Snapshot(_) | AhrEvent::AgentEvent { .. } => {}
-        }
-    }
+fn replay_recording(replay: ReplayResult) -> ServerResult<ReplayedRecording> {
+    let ReplayResult {
+        events,
+        initial_cols,
+        initial_rows,
+        total_bytes,
+    } = replay;
 
     let mut terminal = TerminalState::new_with_scrollback(initial_rows, initial_cols, 1_000_000);
     let mut moments = Vec::new();
@@ -228,6 +220,11 @@ fn replay_recording(events: Vec<AhrEvent>) -> ReplayedRecording {
             AhrEvent::Data { data, .. } => terminal.process_data(data),
             AhrEvent::Resize { cols, rows, .. } => terminal.resize(*cols, *rows),
             AhrEvent::Snapshot(snapshot) => {
+                let anchor_byte = snapshot.pty_byte_offset.ok_or_else(|| {
+                    ServerError::Internal(format!(
+                        "logical replay event {idx} unexpectedly lost its PTY byte anchor"
+                    ))
+                })?;
                 // `record_snapshot` computes the absolute terminal line index
                 // (including scrollback) exactly as a local viewer would.
                 let full = terminal.record_snapshot(snapshot.clone());
@@ -247,7 +244,7 @@ fn replay_recording(events: Vec<AhrEvent>) -> ReplayedRecording {
                     index: ordinal,
                     label: human_label,
                     ts_ns: snapshot.ts_ns,
-                    anchor_byte: snapshot.pty_byte_offset.unwrap_or(0),
+                    anchor_byte,
                     terminal_line: full.line.as_usize(),
                     column: full.column.as_usize(),
                     fs_snapshot_id,
@@ -259,13 +256,13 @@ fn replay_recording(events: Vec<AhrEvent>) -> ReplayedRecording {
         }
     }
 
-    ReplayedRecording {
+    Ok(ReplayedRecording {
         events,
         initial_cols,
         initial_rows,
         total_bytes,
         moments,
-    }
+    })
 }
 
 /// Replay up to a stop point and return the terminal state plus the PTY byte
@@ -310,7 +307,11 @@ fn render_up_to(rec: &ReplayedRecording, stop: &Stop) -> (TerminalState, u64) {
             AhrEvent::Snapshot(snapshot) => {
                 if let Stop::TsNs(limit) = stop {
                     if snapshot.ts_ns > *limit {
-                        break;
+                        // Snapshot anchors can move a physically later record
+                        // ahead of earlier-timestamped PTY data. The snapshot
+                        // has no terminal effect, so skip it without truncating
+                        // the remainder of a timestamp-bounded replay.
+                        continue;
                     }
                 }
                 terminal.record_snapshot(snapshot.clone());
@@ -1024,6 +1025,9 @@ fn collect_seek_events(
             Stop::TsNs(limit) => {
                 let ts = event_ts(event);
                 if ts > *limit {
+                    if matches!(event, AhrEvent::Snapshot(_)) {
+                        continue;
+                    }
                     break;
                 }
             }

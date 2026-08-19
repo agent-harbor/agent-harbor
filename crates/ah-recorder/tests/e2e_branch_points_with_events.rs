@@ -485,3 +485,74 @@ fn test_snapshot_line_positioning() {
         snapshot.line
     );
 }
+
+/// Verifies the public AHR branch-point path replays a tail-appended snapshot
+/// at an anchor inside an earlier data record.
+#[test]
+fn test_branch_points_places_late_snapshot_at_interior_data_anchor() {
+    let temp = NamedTempFile::new().expect("Failed to create temp file");
+    let path = temp.path().to_path_buf();
+    let mut writer = AhrWriter::create(
+        &path,
+        WriterConfig::default().with_max_block_size(1024 * 1024).with_brotli_quality(0),
+    )
+    .expect("Failed to create writer");
+    let base_ts = now_ns();
+    let before = b"before\r\n";
+    let terminal_data = b"before\r\nafter\r\nfinal\r\n";
+
+    writer
+        .append_record(Record::Resize(RecResize::new(base_ts, 80, 24)))
+        .expect("Failed to write resize");
+    writer
+        .append_record(Record::Data(RecData::new(
+            base_ts + 1,
+            0,
+            terminal_data.to_vec(),
+        )))
+        .expect("Failed to write data");
+    // This models asynchronous session ingestion: the snapshot is physically
+    // last, but its PTY anchor belongs inside the preceding data record.
+    writer
+        .append_record(Record::Snapshot(RecSnapshot::new(
+            base_ts + 2,
+            7,
+            before.len() as u64,
+            Some(0),
+            0,
+            "late-inside".to_string(),
+        )))
+        .expect("Failed to write late snapshot");
+    writer.finalize().expect("Failed to finalize");
+
+    let result =
+        create_branch_points(&path, None::<&PathBuf>).expect("Failed to create branch points");
+    let snapshot_position = result
+        .items
+        .iter()
+        .position(|item| {
+            matches!(
+                item,
+                InterleavedItem::Snapshot(snapshot)
+                    if snapshot.label.as_deref() == Some("late-inside")
+            )
+        })
+        .expect("late snapshot should be present");
+    let after_line_position = result
+        .items
+        .iter()
+        .position(|item| matches!(item, InterleavedItem::Line(line) if line.contains("after")))
+        .expect("post-anchor line should be present");
+    let snapshot = match &result.items[snapshot_position] {
+        InterleavedItem::Snapshot(snapshot) => snapshot,
+        InterleavedItem::Line(_) => unreachable!("position selected a snapshot"),
+    };
+
+    assert_eq!(snapshot.line.as_usize(), 1);
+    assert_eq!(snapshot.anchor_byte, before.len() as u64);
+    assert!(
+        snapshot_position < after_line_position,
+        "snapshot should be interleaved before the line written after its anchor"
+    );
+    assert_eq!(result.total_bytes, terminal_data.len() as u64);
+}

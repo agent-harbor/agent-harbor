@@ -422,12 +422,14 @@ impl TerminalState {
         // to any code that inspects the snapshot after recording.
         snapshot.terminal_line_index = Some(absolute_line.as_usize());
 
-        // Create a full snapshot with position information
+        // Preserve the PTY coordinate alongside the computed terminal position.
+        // Replay validates that on-disk snapshots always carry this anchor;
+        // direct in-memory callers may still construct legacy unanchored events.
         let full_snapshot = crate::Snapshot {
             ts_ns: snapshot.ts_ns,
             label: snapshot.label,
-            kind: None,     // Will be set later if needed
-            anchor_byte: 0, // Not used in new approach
+            kind: None, // Will be set later if needed
+            anchor_byte: snapshot.pty_byte_offset.unwrap_or(0),
             line: absolute_line,
             column: ColumnIndex(cursor_col),
             indicator_line: None,
@@ -6512,18 +6514,21 @@ mod tests {
         state.process_data(b"Line 1\r\nLine 2\r\nLine 3\r\n");
 
         // Record a snapshot
-        let ahr_snapshot =
-            crate::AhrSnapshot::new(1234567890).with_label("test-line-index".to_string());
+        let ahr_snapshot = crate::AhrSnapshot::new(1234567890)
+            .with_label("test-line-index".to_string())
+            .with_pty_byte_offset(27);
         let recorded = state.record_snapshot(ahr_snapshot);
 
         // The cursor should be on line 3 (0-indexed: lines 0, 1, 2 are the three
         // output lines; after the last \r\n the cursor is at the start of line 3)
         assert_eq!(recorded.line, LineIndex(3));
+        assert_eq!(recorded.anchor_byte, 27);
 
         // Also verify via the stored snapshots list
         let all = state.all_snapshots();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].line, LineIndex(3));
+        assert_eq!(all[0].anchor_byte, 27);
     }
 
     /// Verifies that terminal_line_index is set correctly for multiple snapshots

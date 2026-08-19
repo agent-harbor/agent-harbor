@@ -53,8 +53,8 @@ use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ah_daemon::test_support::TestDaemonEnvironment;
-use ah_recorder::format::EVENT_TAG_TOOL_EXECUTION;
-use ah_recorder::{AhrEvent, LineIndex, TerminalState, replay_ahr_file};
+use ah_recorder::format::{EVENT_TAG_TOOL_EXECUTION, RecData, RecResize, RecSnapshot, Record};
+use ah_recorder::{AhrEvent, AhrWriter, LineIndex, TerminalState, WriterConfig, replay_ahr_file};
 use ah_rest_api_contract::types::SessionEvent;
 use anyhow::Context;
 use tokio::{
@@ -5053,28 +5053,37 @@ fn validate_qwen_tui_recording_snapshot_positions(
         let effective_line = snapshot.effective_indicator_line();
         let effective_content = line_content_for_failure(&state, effective_line);
 
-        let expected_completed_tool_line = find_following_line_matching(
+        // Qwen redraws its transcript into virtual scrollback, so the same
+        // completed tool row can appear in several captured frames. Match the
+        // nearest preceding copy for this snapshot instead of the first copy
+        // in the full transcript.
+        let marker_search_end = LineIndex(effective_line.as_usize().saturating_sub(1));
+        let marker_search_distance =
+            marker_search_end.as_usize().saturating_sub(marker_search_start.as_usize());
+        let expected_completed_tool_line = find_preceding_line_matching(
             &state,
-            marker_search_start,
-            state.total_output_lines(),
+            marker_search_end,
+            marker_search_distance,
             |line| {
                 TerminalState::completed_gemini_tui_tool_marker_matches_tool_name(line, tool_name)
             },
-        );
+        )
+        .filter(|line| *line >= marker_search_start);
 
         let expected_tool_line = if let Some(line) = expected_completed_tool_line {
             line
         } else {
-            let line = find_following_line_matching(
+            let line = find_preceding_line_matching(
                 &state,
-                marker_search_start,
-                state.total_output_lines(),
+                marker_search_end,
+                marker_search_distance,
                 |line| {
                     TerminalState::active_gemini_tui_tool_marker_matches_tool_name(
                         line, tool_name,
                     )
                 },
             )
+            .filter(|line| *line >= marker_search_start)
             .with_context(|| {
                 format!(
                     "Qwen TUI snapshot {:?} did not have a matching durable tool marker for tool {tool_name:?} in sequence; raw line {}, effective line {} ({:?})\nNearby lines:\n{}",
@@ -5117,13 +5126,14 @@ fn validate_qwen_tui_recording_snapshot_positions(
         );
         anyhow::ensure!(
             effective_line.as_usize().saturating_sub(expected_tool_line.as_usize()) <= 30,
-            "Qwen TUI snapshot {:?} drifted too far from durable tool marker at line {} ({:?}); effective line {} ({:?}), raw line {}",
+            "Qwen TUI snapshot {:?} drifted too far from durable tool marker at line {} ({:?}); effective line {} ({:?}), raw line {}\nNearby effective lines:\n{}",
             snapshot.label,
             expected_tool_line,
             line_content_for_failure(&state, expected_tool_line),
             effective_line,
             effective_content,
-            snapshot.line
+            snapshot.line,
+            terminal_lines_for_failure(&state, effective_line, 30)
         );
         if let Some(next_operation_line) = next_operation_line {
             anyhow::ensure!(
@@ -5165,6 +5175,49 @@ fn validate_qwen_tui_recording_snapshot_positions(
         recording_path.display(),
         completed_tool_boundary_count
     );
+    Ok(())
+}
+
+/// The Qwen structural validator must project a tail-appended snapshot from its
+/// logical PTY anchor, not from its physical AHR record position.
+#[test]
+fn qwen_snapshot_validator_replays_late_interior_anchor() -> anyhow::Result<()> {
+    let recording = tempfile::NamedTempFile::new()?;
+    let prefix = b"Qwen Code\r\n";
+    let suffix = concat!(
+        "\u{2502} \u{2713}  Shell printf hello > test.txt\r\n",
+        "\u{2502}    Created test.txt\r\n",
+        "\u{2570}\u{2500}\u{2500}\u{2500}\u{256F}\r\n",
+        "\r\n",
+        "Done. Created test.txt.\r\n",
+    )
+    .as_bytes();
+    let mut terminal_data = prefix.to_vec();
+    terminal_data.extend_from_slice(suffix);
+
+    let mut writer = AhrWriter::create(recording.path(), WriterConfig::default())?;
+    writer.append_record(Record::Resize(RecResize::new(1, 100, 16)))?;
+    writer.append_record(Record::Data(RecData::new(2, 0, terminal_data)))?;
+    writer.append_record(Record::Snapshot(RecSnapshot::new(
+        3,
+        1,
+        prefix.len() as u64,
+        Some(0),
+        0,
+        "shim-tool-result-shell:qwen-shell-write-test".to_string(),
+    )))?;
+    writer.finalize()?;
+
+    validate_qwen_tui_recording_snapshot_positions(recording.path(), 1)?;
+    let state = replay_terminal_state_from_recording(recording.path())?;
+    let snapshot = state.all_snapshots().first().context("replayed Qwen snapshot")?;
+    assert_eq!(snapshot.anchor_byte, prefix.len() as u64);
+    assert_eq!(
+        snapshot.line,
+        LineIndex(1),
+        "raw cursor position must reflect only bytes before the anchor"
+    );
+
     Ok(())
 }
 
