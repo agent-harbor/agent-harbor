@@ -1,4 +1,4 @@
-2912
+2914
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -690,6 +690,7 @@ WFVM
 WINSDK
 WRONLY
 WSAEACCES
+WSAEPROVIDERFAILEDINIT
 WSIM
 WWDC
 WWDR
@@ -1785,6 +1786,7 @@ mstsc
 msvc
 msvcrtd
 mswin
+mswsock
 mtimes
 multicall
 multimodal

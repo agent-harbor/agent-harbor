@@ -49,6 +49,95 @@ impl Drop for RewriteBypass {
     }
 }
 
+/// Subdirectories of `%SystemRoot%` that hold the operating system's own
+/// executable images and their satellite resources.
+///
+/// These are the directories the NT image loader resolves against when a
+/// running process pulls in an OS component. See
+/// [`PathRewriter::is_passthrough_path`] for why they must never be redirected.
+///
+/// - `System32` — the native system directory (`GetSystemDirectoryW`).
+/// - `SysWOW64` — the 32-bit system directory on 64-bit Windows; the kernel's
+///   WOW64 redirector rewrites `System32` to it *after* our hook has run, so a
+///   32-bit sandboxed process can also name it directly.
+/// - `SysArm32` — the ARM32-on-ARM64 equivalent.
+/// - `WinSxS` — the side-by-side assembly store that activation contexts
+///   resolve manifested DLL references through.
+/// - `Globalization` — ICU/NLS data that `kernel32` maps on demand.
+const SYSTEM_ROOT_IMAGE_SUBDIRS: [&str; 5] = [
+    "System32",
+    "SysWOW64",
+    "SysArm32",
+    "WinSxS",
+    "Globalization",
+];
+
+/// Fallback `%SystemRoot%` used when the OS cannot be queried (and on
+/// non-Windows hosts, where this crate still compiles for unit testing).
+const DEFAULT_SYSTEM_ROOT: &str = r"C:\Windows";
+
+/// Normalize a path for case-insensitive prefix comparison: forward slashes
+/// become backslashes and everything is upper-cased. Windows path comparison
+/// is case-insensitive and accepts either separator.
+fn normalize_for_prefix_match(path: &str) -> String {
+    path.replace('/', "\\").to_ascii_uppercase()
+}
+
+/// Return `true` when `path` is `prefix` itself or lives underneath it.
+///
+/// Compares whole path components, so `C:\WindowsApps` does not match the
+/// prefix `C:\Windows`.
+fn is_under_prefix(normalized_path: &str, normalized_prefix: &str) -> bool {
+    let prefix = normalized_prefix.trim_end_matches('\\');
+    if prefix.is_empty() {
+        return false;
+    }
+    if normalized_path == prefix {
+        return true;
+    }
+    normalized_path.len() > prefix.len()
+        && normalized_path.starts_with(prefix)
+        && normalized_path.as_bytes()[prefix.len()] == b'\\'
+}
+
+/// Query the OS for `%SystemRoot%`.
+///
+/// Uses `GetSystemWindowsDirectoryW`, which returns the *shared* Windows
+/// directory (correct under Terminal Services, where `GetWindowsDirectoryW`
+/// would return a per-user private directory) and, unlike the `SystemRoot`
+/// environment variable, cannot be spoofed by the sandboxed process.
+#[cfg(windows)]
+fn query_system_root() -> Option<String> {
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+
+    let mut buf = [0u16; 260]; // MAX_PATH
+    // Returns the length in chars written, excluding the null terminator; 0 on
+    // failure, or the required size (> buf.len()) if the buffer is too small.
+    let len = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 || len > buf.len() {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+#[cfg(not(windows))]
+fn query_system_root() -> Option<String> {
+    None
+}
+
+/// Build the list of directory prefixes that the sandbox never redirects.
+///
+/// Derived from the live `%SystemRoot%` so a Windows installation on a drive
+/// other than `C:` is handled correctly.
+pub fn detect_system_passthrough_prefixes() -> Vec<String> {
+    let system_root = query_system_root().unwrap_or_else(|| DEFAULT_SYSTEM_ROOT.to_string());
+    let system_root = system_root.trim_end_matches('\\');
+    SYSTEM_ROOT_IMAGE_SUBDIRS
+        .iter()
+        .map(|sub| format!("{system_root}\\{sub}"))
+        .collect()
+}
+
 /// Path rewriter that translates host paths to overlay drive paths.
 #[derive(Debug, Clone)]
 pub struct PathRewriter {
@@ -56,18 +145,74 @@ pub struct PathRewriter {
     overlay_drive: String,
     /// The overlay drive letter as a single uppercase char (e.g., `S`).
     overlay_letter: char,
+    /// Normalized directory prefixes that are never redirected into the
+    /// overlay (see [`PathRewriter::is_passthrough_path`]).
+    passthrough_prefixes: Vec<String>,
 }
 
 impl PathRewriter {
     /// Create a new path rewriter.
     ///
     /// `overlay_drive` should be like `S:` (with colon, no trailing backslash).
+    ///
+    /// The operating system's own image directories are detected from the live
+    /// `%SystemRoot%` and excluded from redirection.
     pub fn new(overlay_drive: &str) -> Self {
+        Self::with_passthrough_prefixes(overlay_drive, detect_system_passthrough_prefixes())
+    }
+
+    /// Create a path rewriter with an explicit set of passthrough prefixes.
+    ///
+    /// Exists so tests can pin the OS-directory set instead of depending on
+    /// where Windows happens to be installed on the machine running them.
+    pub fn with_passthrough_prefixes(
+        overlay_drive: &str,
+        passthrough_prefixes: Vec<String>,
+    ) -> Self {
         let overlay_letter = overlay_drive.chars().next().unwrap_or('S').to_ascii_uppercase();
         Self {
             overlay_drive: overlay_drive.to_string(),
             overlay_letter,
+            passthrough_prefixes: passthrough_prefixes
+                .iter()
+                .map(|p| normalize_for_prefix_match(p).trim_end_matches('\\').to_string())
+                .filter(|p| !p.is_empty())
+                .collect(),
         }
+    }
+
+    /// Return `true` when `drive_path` (a drive-letter-relative path, i.e. with
+    /// any `\\?\` / `\??\` prefix already stripped) lives in one of the
+    /// operating system's own image directories.
+    ///
+    /// Such paths are handed to the real syscall unchanged and are never
+    /// gated by the supervisor. The reason is a hard OS constraint rather than
+    /// a policy preference: the NT image loader resolves DLLs lazily, long
+    /// after `main()` has started. `ws2_32!socket()` walks the Winsock2
+    /// provider catalog and loads `%SystemRoot%\System32\mswsock.dll` on the
+    /// first socket a process creates; COM, codecs, `.mui` resource lookups
+    /// and side-by-side activation contexts do the same for other components.
+    /// Redirecting those opens into the session overlay — which contains a
+    /// workspace, not a copy of Windows — makes the load fail and the OS
+    /// subsystem report a generic initialization error
+    /// (`WSAEPROVIDERFAILEDINIT` / `10106` in the Winsock case), which would
+    /// make the networking guarantees of
+    /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §7
+    /// unimplementable: no socket could ever be created inside the sandbox.
+    ///
+    /// This costs nothing against the threat model of §2. The OS image
+    /// directories are not writable without elevation (§10 launches the
+    /// sandbox unelevated), hold no secrets — none of the sensitive locations
+    /// enumerated in §5.3 live there — and are already readable by every
+    /// process on the host. They are, in §5.2 terms, read-only passthrough.
+    pub fn is_passthrough_path(&self, drive_path: &str) -> bool {
+        if self.passthrough_prefixes.is_empty() {
+            return false;
+        }
+        let normalized = normalize_for_prefix_match(drive_path);
+        self.passthrough_prefixes
+            .iter()
+            .any(|prefix| is_under_prefix(&normalized, prefix))
     }
 
     /// Rewrite a path from host to overlay. Returns `None` if:
@@ -165,6 +310,13 @@ impl PathRewriter {
             return false;
         }
 
+        // The operating system's own image directories are read-only
+        // passthrough and must not be gated — the loader pulls DLLs out of
+        // them at arbitrary points in a process's life.
+        if self.is_passthrough_path(candidate) {
+            return false;
+        }
+
         true
     }
 
@@ -189,6 +341,13 @@ impl PathRewriter {
 
         // Already on the overlay drive — don't rewrite
         if drive_letter == self.overlay_letter {
+            return None;
+        }
+
+        // The OS's own image directories are never redirected: the image
+        // loader resolves DLLs there lazily and a miss in the overlay
+        // surfaces as an opaque subsystem-init failure.
+        if self.is_passthrough_path(path) {
             return None;
         }
 
@@ -320,8 +479,21 @@ pub unsafe fn wide_ptr_to_string(ptr: *const u16) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// A rewriter with the OS image directories pinned to a Windows
+    /// installation on `C:`, so these tests assert the same thing regardless
+    /// of where the host running them happens to have Windows installed
+    /// (or whether it is Windows at all).
     fn rewriter() -> PathRewriter {
-        PathRewriter::new("S:")
+        PathRewriter::with_passthrough_prefixes(
+            "S:",
+            vec![
+                r"C:\Windows\System32".to_string(),
+                r"C:\Windows\SysWOW64".to_string(),
+                r"C:\Windows\SysArm32".to_string(),
+                r"C:\Windows\WinSxS".to_string(),
+                r"C:\Windows\Globalization".to_string(),
+            ],
+        )
     }
 
     #[test]
@@ -683,5 +855,129 @@ mod tests {
         assert!(!r.is_sandboxed_path("notapath"));
         assert!(!r.is_sandboxed_path(r"\relative\path"));
         assert!(!r.is_sandboxed_path("1:"));
+    }
+
+    // ── OS image-directory passthrough ───────────────────────────────────
+    //
+    // Regression coverage for the defect that made networking impossible in
+    // every overlay-drive sandbox: the rewriter redirected the NT image
+    // loader's open of `%SystemRoot%\System32\mswsock.dll` (the Winsock2
+    // service provider, loaded lazily on a process's first `socket()` call)
+    // into the session overlay, where no copy of Windows exists, so
+    // `socket()` returned WSAEPROVIDERFAILEDINIT / 10106.
+
+    /// The exact file that broke Winsock must be handed through untouched.
+    #[test]
+    fn test_winsock_provider_dll_is_not_redirected() {
+        let r = rewriter();
+        assert_eq!(r.rewrite_path(r"C:\Windows\System32\mswsock.dll"), None);
+        // The loader issues this open in the NT namespace, which is the form
+        // the `NtOpenFile` hook actually observes.
+        assert_eq!(r.rewrite_path(r"\??\C:\WINDOWS\system32\mswsock.dll"), None);
+        assert_eq!(r.rewrite_path(r"\\?\C:\Windows\System32\mswsock.dll"), None);
+    }
+
+    /// A redirected system DLL must also never be gated by the supervisor:
+    /// blocking on an approval prompt inside the image loader would hang or
+    /// fail the load just as redirecting it does.
+    #[test]
+    fn test_system_image_dirs_are_not_supervisor_gated() {
+        let r = rewriter();
+        assert!(!r.is_sandboxed_path(r"C:\Windows\System32\mswsock.dll"));
+        assert!(!r.is_sandboxed_path(r"\??\C:\WINDOWS\system32\kernel.appcore.dll"));
+        assert!(!r.is_sandboxed_path(r"C:\Windows\WinSxS\x86_policy\foo.dll"));
+    }
+
+    /// Every OS image directory is covered, in any case and with either
+    /// separator, including the directory itself.
+    #[test]
+    fn test_all_system_image_dirs_pass_through() {
+        let r = rewriter();
+        for path in [
+            r"C:\Windows\System32",
+            r"C:\WINDOWS\SYSTEM32\ws2_32.dll",
+            r"c:\windows\syswow64\mswsock.dll",
+            r"C:\Windows\SysArm32\mswsock.dll",
+            r"C:\Windows\WinSxS\manifests\x.manifest",
+            r"C:\Windows\Globalization\ICU\icudt.dll",
+            "C:/Windows/System32/mswsock.dll",
+        ] {
+            assert_eq!(r.rewrite_path(path), None, "{path} must not be redirected");
+            assert!(
+                !r.is_sandboxed_path(path),
+                "{path} must not be supervisor-gated"
+            );
+        }
+    }
+
+    /// The exemption is a narrow carve-out for the OS's own images, not a
+    /// hole in filesystem isolation. Everything else — including the rest of
+    /// `%SystemRoot%`, and sibling directories whose names merely start with
+    /// the same characters — stays fully mediated.
+    #[test]
+    fn test_passthrough_does_not_widen_beyond_os_image_dirs() {
+        let r = rewriter();
+        for path in [
+            // %SystemRoot% itself and its non-image subdirectories.
+            r"C:\Windows",
+            r"C:\Windows\Temp\evil.exe",
+            r"C:\Windows\Tasks\x",
+            // Component-boundary respect: not a prefix match on the string.
+            r"C:\Windows\System32Extra\x.dll",
+            r"C:\WindowsApps\x.exe",
+            // A DLL the workspace ships must still resolve inside the
+            // overlay — only the OS's own copies are exempt.
+            r"C:\Users\dev\project\mswsock.dll",
+            // System32 on a different drive is a different directory.
+            r"D:\Windows\System32\mswsock.dll",
+        ] {
+            assert!(
+                r.rewrite_path(path).is_some(),
+                "{path} must still be redirected into the overlay"
+            );
+            assert!(r.is_sandboxed_path(path), "{path} must still be mediated");
+        }
+    }
+
+    /// With no passthrough prefixes configured the rewriter behaves exactly as
+    /// it did before the carve-out existed.
+    #[test]
+    fn test_no_passthrough_prefixes_redirects_everything() {
+        let r = PathRewriter::with_passthrough_prefixes("S:", vec![]);
+        assert_eq!(
+            r.rewrite_path(r"C:\Windows\System32\mswsock.dll"),
+            Some(r"S:\C\Windows\System32\mswsock.dll".to_string())
+        );
+        assert!(r.is_sandboxed_path(r"C:\Windows\System32\mswsock.dll"));
+    }
+
+    /// The prefix set is derived from the live `%SystemRoot%`, so a Windows
+    /// installation on a drive other than `C:` is handled.
+    #[test]
+    fn test_detected_prefixes_are_absolute_system_subdirs() {
+        let prefixes = detect_system_passthrough_prefixes();
+        assert_eq!(prefixes.len(), SYSTEM_ROOT_IMAGE_SUBDIRS.len());
+        for prefix in &prefixes {
+            let bytes = prefix.as_bytes();
+            assert!(
+                bytes.len() > 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':',
+                "detected prefix {prefix} should be an absolute drive-letter path"
+            );
+        }
+        assert!(
+            prefixes.iter().any(|p| p.to_ascii_uppercase().ends_with(r"\SYSTEM32")),
+            "the native system directory must always be exempt: {prefixes:?}"
+        );
+    }
+
+    /// Component-boundary matching, exercised directly.
+    #[test]
+    fn test_is_under_prefix_respects_component_boundaries() {
+        assert!(is_under_prefix(r"C:\A\B", r"C:\A"));
+        assert!(is_under_prefix(r"C:\A", r"C:\A"));
+        assert!(is_under_prefix(r"C:\A\B", r"C:\A\"));
+        assert!(!is_under_prefix(r"C:\AB", r"C:\A"));
+        assert!(!is_under_prefix(r"C:\A", r"C:\A\B"));
+        assert!(!is_under_prefix(r"C:\A", ""));
     }
 }

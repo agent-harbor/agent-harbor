@@ -128,13 +128,37 @@ mod windows_network_e2e_tests {
             .expect("failed to launch helper with DLL")
     }
 
-    /// Check if bind output indicates the connection was blocked due to
-    /// Winsock provider init failure (known Windows 11 24H2+ issue with
-    /// Detours hooks).
-    fn is_provider_init_failure(stdout: &str) -> bool {
-        stdout.contains("PROVIDER_INIT_FAILED")
-            || stdout.contains("BIND:FAILED:WSAStartup")
-            || stdout.contains("BIND:FAILED:socket()")
+    /// Assert that Winsock actually came up inside the sandboxed process.
+    ///
+    /// Spec: `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §7 makes
+    /// the sandbox responsible for network *policy* — default-deny egress,
+    /// `--allow-network` for outbound (§7.1), and the localhost port-window
+    /// strategies of §7.2 that the tests below exercise. Every one of those
+    /// presumes a sandboxed process can still create sockets, so "the shim
+    /// does not disturb Winsock's own initialisation" is part of the
+    /// contract, not an environmental nicety.
+    ///
+    /// This used to be a bare `eprintln!("SKIPPED: …"); return`, and it fired
+    /// on every run: a non-empty `AH_SANDBOX_OVERLAY_DRIVE` activates the
+    /// shim's path rewriter, which redirected the NT loader's open of
+    /// `%SystemRoot%\System32\mswsock.dll` — the Winsock2 service provider
+    /// that `socket()` loads lazily on a process's first socket — into the
+    /// session overlay, where no copy of Windows exists. `socket()` then
+    /// failed with `WSAEPROVIDERFAILEDINIT` (10106) and all four port-window
+    /// tests returned before asserting anything. Failing loudly here is what
+    /// keeps that regression visible.
+    fn assert_winsock_initialized(stdout: &str, stderr: &str) {
+        assert!(
+            !stdout.contains("PROVIDER_INIT_FAILED")
+                && !stdout.contains("BIND:FAILED:WSAStartup")
+                && !stdout.contains("BIND:FAILED:socket()"),
+            "Winsock failed to initialise inside the sandbox, so no network \
+             policy from Local-Sandboxing-on-Windows.md §7 can be enforced or \
+             even exercised. `socket()` failing with WSAEPROVIDERFAILEDINIT \
+             (10106) means the path rewriter redirected a lazily-loaded \
+             system provider DLL into the overlay drive. \
+             stdout={stdout}, stderr={stderr}"
+        );
     }
 
     // ── Test: bind to port inside window succeeds ───────────────────
@@ -173,11 +197,7 @@ mod windows_network_e2e_tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
-        // If provider init failed, skip the assertion (platform issue)
-        if is_provider_init_failure(&stdout) {
-            eprintln!("SKIPPED: Winsock provider init failure. stderr={stderr}");
-            return;
-        }
+        assert_winsock_initialized(&stdout, &stderr);
 
         assert!(
             output.status.success(),
@@ -236,11 +256,7 @@ mod windows_network_e2e_tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
-        // If provider init failed, skip the assertion (platform issue)
-        if is_provider_init_failure(&stdout) {
-            eprintln!("SKIPPED: Winsock provider init failure. stderr={stderr}");
-            return;
-        }
+        assert_winsock_initialized(&stdout, &stderr);
 
         assert!(
             output.status.success(),
@@ -293,11 +309,7 @@ mod windows_network_e2e_tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
-        // If provider init failed, skip
-        if is_provider_init_failure(&stdout) {
-            eprintln!("SKIPPED: Winsock provider init failure. stderr={stderr}");
-            return;
-        }
+        assert_winsock_initialized(&stdout, &stderr);
 
         assert!(
             output.status.success(),
@@ -351,11 +363,7 @@ mod windows_network_e2e_tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
-        // If provider init failed, skip
-        if is_provider_init_failure(&stdout) {
-            eprintln!("SKIPPED: Winsock provider init failure. stderr={stderr}");
-            return;
-        }
+        assert_winsock_initialized(&stdout, &stderr);
 
         assert!(
             output.status.success(),
@@ -364,6 +372,77 @@ mod windows_network_e2e_tests {
         assert!(
             stdout.contains(&format!("BIND:OK:{test_port}")),
             "bind should succeed with original port. stdout={stdout}, stderr={stderr}"
+        );
+    }
+
+    // ── Test: the overlay drive must not break lazy system-DLL loads ─
+
+    /// Named regression coverage for the defect the four tests above used to
+    /// hide behind a silent skip.
+    ///
+    /// An active `AH_SANDBOX_OVERLAY_DRIVE` initializes the shim's path
+    /// rewriter. Before the fix, the rewriter redirected *every* drive-letter
+    /// open — including the NT image loader's own — into the overlay. The
+    /// Winsock2 catalog loads its service provider,
+    /// `%SystemRoot%\System32\mswsock.dll`, on the first `socket()` call a
+    /// process makes, long after `main()` has started; that open became
+    /// `<overlay>:\C\Windows\System32\mswsock.dll`, which does not exist, and
+    /// `socket()` returned `WSAEPROVIDERFAILEDINIT` (10106). Networking was
+    /// therefore impossible in every overlay-drive sandbox, which no amount of
+    /// network *policy* (spec §7) can be layered on top of.
+    ///
+    /// This test states the property directly and independently of the port
+    /// window: with the overlay drive live, a sandboxed process can still
+    /// create a socket and reach the policy layer. The sibling
+    /// `windows_network_policy_e2e_tests` module deliberately runs with an
+    /// EMPTY overlay drive, so without this test nothing exercises Winsock
+    /// with the path rewriter switched on.
+    ///
+    /// The connection itself is expected to be refused (nothing listens on
+    /// port 1); what must not appear is a provider-init failure.
+    #[test]
+    #[serial]
+    fn e2e_windows_overlay_drive_does_not_break_winsock_provider_init() {
+        let overlay_dir = create_overlay_dir();
+        let drive = setup_overlay_drive(overlay_dir.path());
+
+        let env_vars = vec![
+            ("AH_SANDBOX_OVERLAY_DRIVE".to_string(), drive.clone()),
+            (
+                "AH_SANDBOX_SESSION_ID".to_string(),
+                "test-overlay-winsock".to_string(),
+            ),
+            (
+                "AH_SANDBOX_NET_POLICY".to_string(),
+                "loopback_only".to_string(),
+            ),
+            ("AH_SANDBOX_LOG".to_string(), "1".to_string()),
+        ];
+
+        let output = run_helper_with_dll(&["connect", "127.0.0.1", "1"], &env_vars);
+
+        let _ = drive_subst::remove_drive_substitution(&drive);
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(
+            !stdout.contains("PROVIDER_INIT_FAILED"),
+            "with the overlay drive active the sandboxed process could not \
+             create a socket at all: the path rewriter redirected the Winsock \
+             service-provider DLL into the overlay. Nothing in \
+             Local-Sandboxing-on-Windows.md §7 is implementable in that state. \
+             stdout={stdout}, stderr={stderr}"
+        );
+        assert!(
+            stdout.contains("CONNECT:"),
+            "the helper must have reached the connect attempt. \
+             stdout={stdout}, stderr={stderr}"
+        );
+        assert!(
+            !stdout.contains("CONNECT:BLOCKED:WSAEACCES"),
+            "loopback_only must not deny loopback — the sandboxed agent reaches \
+             its LLM proxy there. stdout={stdout}, stderr={stderr}"
         );
     }
 }
@@ -441,9 +520,19 @@ mod windows_network_policy_e2e_tests {
         stdout.contains("CONNECT:BLOCKED:WSAEACCES")
     }
 
-    /// Winsock never came up — a platform problem, not evidence about policy.
-    fn provider_init_failed(stdout: &str) -> bool {
-        stdout.contains("PROVIDER_INIT_FAILED")
+    /// Winsock must come up. A sandbox in which no socket can be created
+    /// cannot enforce — or be shown to enforce — any of the network policy of
+    /// `Local-Sandboxing-on-Windows.md` §7: every `denied_by_policy` assertion
+    /// below would be vacuously true and every allow-side assertion vacuously
+    /// false. This was a silent `return` until the overlay-drive path-rewriter
+    /// defect that broke Winsock provider init was fixed; asserting keeps a
+    /// recurrence from quietly emptying this whole module.
+    fn assert_winsock_initialized(stdout: &str, stderr: &str) {
+        assert!(
+            !stdout.contains("PROVIDER_INIT_FAILED"),
+            "Winsock failed to initialise inside the sandbox, so this test proves \
+             nothing about network policy. stdout={stdout}, stderr={stderr}"
+        );
     }
 
     // ── Policy plumbing ─────────────────────────────────────────────
@@ -457,10 +546,7 @@ mod windows_network_policy_e2e_tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
-        if provider_init_failed(&stdout) {
-            eprintln!("SKIPPED: Winsock provider init failure. stderr={stderr}");
-            return;
-        }
+        assert_winsock_initialized(&stdout, &stderr);
         assert!(
             denied_by_policy(&stdout),
             "loopback_only must deny an off-host connect. stdout={stdout}, stderr={stderr}"
@@ -475,10 +561,7 @@ mod windows_network_policy_e2e_tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
-        if provider_init_failed(&stdout) {
-            eprintln!("SKIPPED: Winsock provider init failure. stderr={stderr}");
-            return;
-        }
+        assert_winsock_initialized(&stdout, &stderr);
         assert!(
             denied_by_policy(&stdout),
             "block_all must deny an off-host connect. stdout={stdout}, stderr={stderr}"
@@ -497,10 +580,7 @@ mod windows_network_policy_e2e_tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
-        if provider_init_failed(&stdout) {
-            eprintln!("SKIPPED: Winsock provider init failure. stderr={stderr}");
-            return;
-        }
+        assert_winsock_initialized(&stdout, &stderr);
         assert!(
             !denied_by_policy(&stdout),
             "allow_all must not deny an off-host connect, otherwise \
@@ -519,10 +599,7 @@ mod windows_network_policy_e2e_tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
-        if provider_init_failed(&stdout) {
-            eprintln!("SKIPPED: Winsock provider init failure. stderr={stderr}");
-            return;
-        }
+        assert_winsock_initialized(&stdout, &stderr);
         assert!(
             denied_by_policy(&stdout),
             "a sandbox with no AH_SANDBOX_NET_POLICY must fail closed. \
@@ -538,10 +615,7 @@ mod windows_network_policy_e2e_tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
-        if provider_init_failed(&stdout) {
-            eprintln!("SKIPPED: Winsock provider init failure. stderr={stderr}");
-            return;
-        }
+        assert_winsock_initialized(&stdout, &stderr);
         assert!(
             denied_by_policy(&stdout),
             "an unrecognized AH_SANDBOX_NET_POLICY must fail closed. \
@@ -562,10 +636,7 @@ mod windows_network_policy_e2e_tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
-        if provider_init_failed(&stdout) {
-            eprintln!("SKIPPED: Winsock provider init failure. stderr={stderr}");
-            return;
-        }
+        assert_winsock_initialized(&stdout, &stderr);
         assert!(
             !denied_by_policy(&stdout),
             "loopback_only must not deny loopback, the sandboxed agent reaches \
@@ -591,10 +662,7 @@ mod windows_network_policy_e2e_tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
-        if provider_init_failed(&stdout) {
-            eprintln!("SKIPPED: Winsock provider init failure. stderr={stderr}");
-            return;
-        }
+        assert_winsock_initialized(&stdout, &stderr);
 
         assert!(
             stdout.contains("CHILD:"),
@@ -617,10 +685,7 @@ mod windows_network_policy_e2e_tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
-        if provider_init_failed(&stdout) {
-            eprintln!("SKIPPED: Winsock provider init failure. stderr={stderr}");
-            return;
-        }
+        assert_winsock_initialized(&stdout, &stderr);
 
         assert!(
             stdout.contains("CHILD:"),

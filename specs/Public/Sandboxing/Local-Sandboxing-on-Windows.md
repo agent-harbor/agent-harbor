@@ -316,6 +316,57 @@ The M4 verification tests live alongside the M3 leak tests:
 
 Both live in `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs`. See `specs/Public/AgentFS/Windows-Interpose-Parity.milestones.org` §M4 for the full design and rationale.
 
+### 5.9 Operating-system image directories are never redirected
+
+The shim's path rewriter must hand the operating system's own image
+directories to the real syscall unchanged, and must never gate them on a
+supervisor approval. Concretely, these subdirectories of `%SystemRoot%`:
+
+- `System32` — the native system directory
+- `SysWOW64` and `SysArm32` — the WOW64 system directories
+- `WinSxS` — the side-by-side assembly store
+- `Globalization` — on-demand ICU/NLS data
+
+`%SystemRoot%` is read from the OS (`GetSystemWindowsDirectoryW`), not from the
+environment, so a sandboxed process cannot move the carve-out by editing
+`SystemRoot`, and a Windows installation on a drive other than `C:` is handled.
+The carve-out is per-directory, not per-tree: the rest of `%SystemRoot%` —
+including `%SystemRoot%\Temp` — stays fully mediated, and matching is on whole
+path components so `C:\WindowsApps` and `C:\Windows\System32Extra` are
+unaffected.
+
+This is a hard OS constraint, not a policy preference. The NT image loader
+resolves DLLs lazily, at arbitrary points in a process's life rather than only
+at startup. The clearest case is Winsock: `ws2_32!socket()` walks the Winsock2
+provider catalog and loads `%SystemRoot%\System32\mswsock.dll` the first time a
+process creates a socket. COM activation, media codecs, `.mui` resource lookups
+and side-by-side activation contexts behave the same way for other components.
+Redirecting those opens into the session overlay — which holds a workspace, not
+a copy of Windows — makes the load fail, and the failure surfaces as an opaque
+subsystem error rather than a path error: `socket()` reports
+`WSAEPROVIDERFAILEDINIT` (`10106`). In that state none of the networking
+requirements in section 7 are implementable, because no socket can be created
+at all.
+
+The carve-out costs nothing against the threat model in section 2. Per section
+10 the sandbox launches unelevated, so the OS image directories are not
+writable from inside it; they hold none of the sensitive locations enumerated
+in section 5.3; and their contents are already readable by every process on the
+host. In the vocabulary of section 5.2 they are **read-only passthrough**.
+
+Regression coverage:
+
+- `e2e_windows_overlay_drive_does_not_break_winsock_provider_init` in
+  `crates/ah-sandbox-windows-e2e-tests/tests/network_tests.rs` asserts a
+  sandboxed process can still create a socket while the overlay drive is
+  active.
+- The four port-window tests in the same file assert the same property on the
+  path that first exposed the defect. They must never be allowed to skip on a
+  provider-init failure: a shim that breaks Winsock makes every network
+  assertion in that file vacuous.
+- Unit tests in `crates/ah-sandbox-interpose-shim/src/path_rewrite.rs` pin both
+  directions — the OS image directories pass through, and nothing else does.
+
 ---
 
 ## 6) Process & debugging requirements

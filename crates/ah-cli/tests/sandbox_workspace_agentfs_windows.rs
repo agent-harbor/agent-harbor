@@ -1271,6 +1271,24 @@ const NON_FS_ISOLATION_INJECT_TESTS: &[&str] = &[
     "e2e_windows_bind_outside_window_rewritten",
     "e2e_windows_bind_port_zero_wildcard",
     "e2e_windows_bind_no_port_window",
+    // Asserts that the path rewriter leaves the OS's own image directories
+    // alone so Winsock can load its provider DLL; the observable is a socket
+    // call, not a filesystem path, so there is no CLI-level FS counterpart.
+    "e2e_windows_overlay_drive_does_not_break_winsock_provider_init",
+    // network_tests.rs, `windows_network_policy_e2e_tests` — connect/bind
+    // policy plumbing and its propagation into child processes. Listed in
+    // full rather than only the one name the scanner currently resolves:
+    // the rest reach `inject::launch_with_dll` through a second helper hop
+    // (`run_with_policy` → `run_with_env`) that the scanner does not follow,
+    // so naming them all keeps this list honest if that indirection changes.
+    "e2e_loopback_only_policy_denies_off_host_connect",
+    "e2e_block_all_policy_denies_off_host_connect",
+    "e2e_allow_all_policy_permits_off_host_connect",
+    "e2e_unset_policy_fails_closed",
+    "e2e_unknown_policy_spelling_fails_closed",
+    "e2e_loopback_only_still_permits_loopback",
+    "e2e_policy_propagates_to_child_processes",
+    "e2e_allow_all_propagates_permission_to_child_processes",
     // cache_tests.rs — cache policy / pre-approved paths, not isolation
     "e2e_windows_cache_path_pre_approved",
     "e2e_windows_machine_scope_denied",
