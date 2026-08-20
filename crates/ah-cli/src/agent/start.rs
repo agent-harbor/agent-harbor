@@ -8,6 +8,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -85,6 +86,11 @@ const MAX_REMOTE_CREDENTIAL_FILE_BYTES: u64 = 1024 * 1024;
 const VM_SESSION_DAEMON_PUBLICATION_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 const VM_SESSION_DAEMON_RESTART_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 const REMOTE_STARTING_POINT_TOOL_ID: &str = "ah-remote-starting-point";
+const CLAUDE_PROJECTED_CREDENTIAL_PATH_ENV: &str = "AH_CLAUDE_CREDENTIALS_JSON_FILE";
+// Keep this aligned with ah-agents' CLAUDE_OAUTH_REFRESH_BUFFER_SECS. The CLI
+// decides whether the stricter typed refresh path is needed before calling it.
+const CLAUDE_OAUTH_PREFLIGHT_REFRESH_BUFFER_SECS: i64 = 300;
+const CLAUDE_CREDENTIAL_PREFLIGHT_ERROR: &str = "The selected Claude credential is unavailable, invalid, expired, or could not be refreshed before launch. Re-authenticate Claude and re-import the credential, or select another Agent Harbor account, then retry.";
 
 #[derive(Clone, Debug)]
 struct RecorderLifecycleSink {
@@ -800,6 +806,12 @@ enum RemoteApiKeyMaterial {
     None,
     PlaceholderOnly,
     Usable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaudeCredentialPreflightContext {
+    DirectRemoteLaunch,
+    ManagedProxyProviderCapture,
 }
 
 impl ProxyProviderKind {
@@ -3108,6 +3120,242 @@ impl AgentStartArgs {
         Ok((credential_files, credential_env))
     }
 
+    fn selected_projected_claude_credential_path(config: &AgentLaunchConfig) -> Option<PathBuf> {
+        // Do not use process-environment fallback here. build_agent_config adds
+        // this launch-local signal only after it projects a resolved account;
+        // an ordinary HOME credential discovered by environment fallback must
+        // retain its existing precedence relative to ambient API keys.
+        config
+            .env_vars
+            .iter()
+            .rev()
+            .find(|(name, _)| name == CLAUDE_PROJECTED_CREDENTIAL_PATH_ENV)
+            .map(|(_, value)| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    }
+
+    fn claude_credential_preflight_error() -> anyhow::Error {
+        anyhow::anyhow!(CLAUDE_CREDENTIAL_PREFLIGHT_ERROR)
+    }
+
+    /// Identify the authoritative selected Claude credential projection and
+    /// refresh OAuth, when necessary and possible, before provider credential
+    /// capture or remote provisioning.
+    ///
+    /// The injected operation is deliberately narrower than an endpoint
+    /// override: production always supplies the provider-pinned refresh API,
+    /// while tests can deterministically exercise ordering and failures without
+    /// sending credentials over the network.
+    async fn refresh_projected_claude_oauth_with<R, RFut>(
+        agent: AgentSoftware,
+        config: &AgentLaunchConfig,
+        refresh: R,
+    ) -> anyhow::Result<bool>
+    where
+        R: FnOnce(PathBuf) -> RFut,
+        RFut: Future<Output = Result<bool, String>>,
+    {
+        Self::refresh_projected_claude_oauth_in_context_with(
+            agent,
+            config,
+            ClaudeCredentialPreflightContext::DirectRemoteLaunch,
+            refresh,
+        )
+        .await
+    }
+
+    async fn refresh_projected_claude_oauth_in_context_with<R, RFut>(
+        agent: AgentSoftware,
+        config: &AgentLaunchConfig,
+        context: ClaudeCredentialPreflightContext,
+        refresh: R,
+    ) -> anyhow::Result<bool>
+    where
+        R: FnOnce(PathBuf) -> RFut,
+        RFut: Future<Output = Result<bool, String>>,
+    {
+        if agent != AgentSoftware::Claude {
+            return Ok(false);
+        }
+        if context == ClaudeCredentialPreflightContext::DirectRemoteLaunch
+            && (config.interactive || config.api_server.is_some())
+        {
+            return Ok(false);
+        }
+
+        let has_explicit_config_api_key = !config.api_key_is_placeholder
+            && config.api_key.as_deref().is_some_and(|value| !value.trim().is_empty());
+        let has_explicit_env_auth = config.env_vars.iter().any(|(name, value)| {
+            matches!(name.as_str(), "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN")
+                && !value.trim().is_empty()
+                && !Self::api_key_is_known_placeholder(value)
+        });
+        // During managed-proxy setup the proxy URL replaces a pending direct
+        // API server, and these auth fields become proxy-session inputs rather
+        // than overrides for the selected provider account. Interactivity also
+        // cannot repair provider headers after prepare_proxy_session captures
+        // them. Direct launches retain their bypasses above and here.
+        if context == ClaudeCredentialPreflightContext::DirectRemoteLaunch
+            && (has_explicit_config_api_key || has_explicit_env_auth)
+        {
+            return Ok(false);
+        }
+
+        let Some(path) = Self::selected_projected_claude_credential_path(config) else {
+            return Ok(false);
+        };
+        let expected_path = config.home_dir.join(Self::agent_home_credential_relative_path(agent));
+        if path != expected_path {
+            tracing::warn!(
+                "Selected Claude credential projection did not match the managed agent-home path"
+            );
+            return Err(Self::claude_credential_preflight_error());
+        }
+
+        let metadata = tokio::fs::metadata(&path).await.map_err(|_| {
+            tracing::warn!("Selected Claude credential projection could not be inspected");
+            Self::claude_credential_preflight_error()
+        })?;
+        if !metadata.is_file() || metadata.len() > MAX_REMOTE_CREDENTIAL_FILE_BYTES {
+            tracing::warn!(
+                "Selected Claude credential projection was not a usable credential file"
+            );
+            return Err(Self::claude_credential_preflight_error());
+        }
+
+        // Classify only enough to avoid routing API-key credentials through
+        // the OAuth refresh implementation. The final consumer independently
+        // re-reads after refresh: either proxy account capture or the remote
+        // credential payload receives the persisted token, not this snapshot.
+        let contents = tokio::fs::read_to_string(&path).await.map_err(|_| {
+            tracing::warn!("Selected Claude credential projection could not be read");
+            Self::claude_credential_preflight_error()
+        })?;
+        let credentials = serde_json::from_str::<serde_json::Value>(&contents).map_err(|_| {
+            tracing::warn!("Selected Claude credential projection did not contain valid JSON");
+            Self::claude_credential_preflight_error()
+        })?;
+        if Self::json_api_key_material_for_agent(agent, &credentials)
+            == RemoteApiKeyMaterial::Usable
+        {
+            // Credentials-Management.md, "Credential Precedence for Proxied
+            // Agent Sessions": a resolved account is tier 1 and ambient
+            // exported credentials are tier 2. API-key projections therefore
+            // remain authoritative even though they need no OAuth refresh.
+            return Ok(true);
+        }
+        if !credentials.get("claudeAiOauth").is_some_and(serde_json::Value::is_object) {
+            tracing::warn!(
+                "Selected Claude credential projection had no supported credential material"
+            );
+            return Err(Self::claude_credential_preflight_error());
+        }
+        if Self::json_string_at(&credentials, &["claudeAiOauth", "accessToken"]).is_none() {
+            tracing::warn!("Selected Claude OAuth projection had no usable access token");
+            return Err(Self::claude_credential_preflight_error());
+        }
+        let refreshable =
+            Self::json_string_at(&credentials, &["claudeAiOauth", "refreshToken"]).is_some();
+        let oauth = credentials
+            .get("claudeAiOauth")
+            .and_then(serde_json::Value::as_object)
+            .expect("claudeAiOauth object was checked above");
+        let expiry_values = [oauth.get("expiresAt"), oauth.get("expires_at")];
+        let expires_at = expiry_values
+            .iter()
+            .flatten()
+            .find_map(|value| Self::parse_credential_timestamp(value));
+        if expiry_values.iter().any(Option::is_some) && expires_at.is_none() {
+            tracing::warn!("Selected Claude OAuth projection had an invalid expiry timestamp");
+            return Err(Self::claude_credential_preflight_error());
+        }
+        let Some(expires_at) = expires_at else {
+            return Ok(true);
+        };
+        let now = chrono::Utc::now().timestamp();
+        if expires_at > now.saturating_add(CLAUDE_OAUTH_PREFLIGHT_REFRESH_BUFFER_SECS) {
+            return Ok(true);
+        }
+        if !refreshable {
+            tracing::warn!(
+                "Selected Claude OAuth projection expires inside the launch safety window and has no refresh token"
+            );
+            return Err(Self::claude_credential_preflight_error());
+        }
+
+        refresh(path).await.map(|_| true).map_err(|_| {
+            tracing::warn!("Claude OAuth refresh failed during launch preflight");
+            Self::claude_credential_preflight_error()
+        })
+    }
+
+    async fn prepare_proxy_session_for_launch_with<R, RFut, P, PFut, T>(
+        agent: AgentSoftware,
+        config: &AgentLaunchConfig,
+        refresh: R,
+        prepare_proxy_session: P,
+    ) -> anyhow::Result<T>
+    where
+        R: FnOnce(PathBuf) -> RFut,
+        RFut: Future<Output = Result<bool, String>>,
+        P: FnOnce() -> PFut,
+        PFut: Future<Output = anyhow::Result<T>>,
+    {
+        Self::refresh_projected_claude_oauth_in_context_with(
+            agent,
+            config,
+            ClaudeCredentialPreflightContext::ManagedProxyProviderCapture,
+            refresh,
+        )
+        .await?;
+
+        // The production callback enters prepare_proxy_session, whose account
+        // reader re-reads the selected material after any refresh above.
+        prepare_proxy_session().await
+    }
+
+    /// Complete credential preflight and collection before entering a remote
+    /// launch's starting-point phase.
+    async fn prepare_remote_launch_with<R, RFut, N, NFut, T>(
+        agent: AgentSoftware,
+        config: &AgentLaunchConfig,
+        refresh: R,
+        next_phase: N,
+    ) -> anyhow::Result<((Vec<AgentCredentialFile>, Vec<AgentCredentialEnv>), T)>
+    where
+        R: FnOnce(PathBuf) -> RFut,
+        RFut: Future<Output = Result<bool, String>>,
+        N: FnOnce() -> NFut,
+        NFut: Future<Output = anyhow::Result<T>>,
+    {
+        let selected_claude_projection =
+            Self::refresh_projected_claude_oauth_with(agent, config, refresh).await?;
+        let remote_credentials = Self::remote_credentials_for_config(agent, config).await;
+        let (credential_files, mut credential_env) = if selected_claude_projection {
+            remote_credentials.map_err(|_| Self::claude_credential_preflight_error())?
+        } else {
+            remote_credentials?
+        };
+        if selected_claude_projection {
+            credential_env.retain(|entry| {
+                !matches!(
+                    entry.name.as_str(),
+                    "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN"
+                )
+            });
+        }
+        Self::ensure_remote_noninteractive_credentials(
+            agent,
+            config,
+            &credential_files,
+            &credential_env,
+        )?;
+        let remote_credentials = (credential_files, credential_env);
+        let next = next_phase().await?;
+        Ok((remote_credentials, next))
+    }
+
     fn codex_native_config_paths_for_remote_model(config: &AgentLaunchConfig) -> Vec<PathBuf> {
         let mut paths = vec![config.home_dir.join(".codex/config.toml")];
 
@@ -3658,23 +3906,32 @@ impl AgentStartArgs {
             }
         }
 
-        // Handle LLM API proxy configuration
-        let mut config = if let Some(proxy_url) = &self.llm_api_proxy_url {
-            let session_api_key = self
-                .prepare_proxy_session(
-                    proxy_url,
-                    agent.as_ref(),
-                    agent_software,
-                    &resolved_credentials,
-                )
-                .await?;
-            let mut config = self.build_agent_config(agent_software, &resolved_credentials).await?;
+        // Build the selected-account projection before proxy preparation so a
+        // selected Claude account can refresh before the proxy captures provider
+        // credentials. This is required for local and remote proxy launches.
+        let mut config = self.build_agent_config(agent_software, &resolved_credentials).await?;
+
+        // Handle LLM API proxy configuration.
+        if let Some(proxy_url) = &self.llm_api_proxy_url {
+            let session_api_key = Self::prepare_proxy_session_for_launch_with(
+                agent_software,
+                &config,
+                |path| async move {
+                    ah_agents::claude::refresh_oauth_token_if_expired(&path).await
+                },
+                || {
+                    self.prepare_proxy_session(
+                        proxy_url,
+                        agent.as_ref(),
+                        agent_software,
+                        &resolved_credentials,
+                    )
+                },
+            )
+            .await?;
             config = config.api_server(proxy_url.clone());
             config = config.api_key(session_api_key);
-            config
-        } else {
-            self.build_agent_config(agent_software, &resolved_credentials).await?
-        };
+        }
 
         // Request broker (M3 sudo + EG0/EG2a domain): the ONE guest↔host request
         // socket. Armed when the sudo vertical (flags/config/env) OR the domain
@@ -6244,7 +6501,7 @@ impl AgentStartArgs {
                             config = config.copy_credentials(false);
                             if account.agent == AgentSoftware::Claude {
                                 config = config.env(
-                                    "AH_CLAUDE_CREDENTIALS_JSON_FILE",
+                                    CLAUDE_PROJECTED_CREDENTIAL_PATH_ENV,
                                     credential_path.to_string_lossy().to_string(),
                                 );
                             }
@@ -8380,11 +8637,18 @@ impl AgentStartArgs {
         // The DB-backed recipe path owns the base-image choice. The legacy
         // launcher dispatches only a selected or newly materialized project
         // Layer-4 image, never a public devcontainer fallback.
-        let remote_credentials =
-            Self::checked_remote_credentials_for_config(agent_software, &config).await?;
-        let starting_point_image = self
-            .resolve_devcontainer_starting_point_image(&config.working_dir, emit_recorder_lifecycle)
-            .await?;
+        let (remote_credentials, starting_point_image) = Self::prepare_remote_launch_with(
+            agent_software,
+            &config,
+            |path| async move { ah_agents::claude::refresh_oauth_token_if_expired(&path).await },
+            || {
+                self.resolve_devcontainer_starting_point_image(
+                    &config.working_dir,
+                    emit_recorder_lifecycle,
+                )
+            },
+        )
+        .await?;
 
         let mut overridden = self.clone();
         overridden.vm_orchestrator = "devcontainer".to_string();
@@ -8783,11 +9047,13 @@ impl AgentStartArgs {
     ) -> anyhow::Result<()> {
         let requires_starting_point_image =
             supports_legacy_linux_vm_starting_points(&self.vm_orchestrator, &self.vm_guest_os);
-        let remote_credentials =
-            Self::checked_remote_credentials_for_config(agent_software, &config).await?;
-        let starting_point_image = self
-            .resolve_vm_starting_point_image(&config.working_dir, emit_recorder_lifecycle)
-            .await?;
+        let (remote_credentials, starting_point_image) = Self::prepare_remote_launch_with(
+            agent_software,
+            &config,
+            |path| async move { ah_agents::claude::refresh_oauth_token_if_expired(&path).await },
+            || self.resolve_vm_starting_point_image(&config.working_dir, emit_recorder_lifecycle),
+        )
+        .await?;
 
         // The LR3 daemon endpoint owns bootstrap staging and VM boot. For a
         // daemon-backed temporary VM, pass a stable executor identity plus the
@@ -11778,6 +12044,13 @@ mod tests {
     }
 
     impl EnvVarGuard {
+        fn preserve(key: &'static str) -> Self {
+            Self {
+                key,
+                original: std::env::var_os(key),
+            }
+        }
+
         fn set(key: &'static str, value: &str) -> Self {
             let original = std::env::var_os(key);
             std::env::set_var(key, value);
@@ -11815,9 +12088,9 @@ mod tests {
         path
     }
 
-    struct M19FailureLog(PathBuf);
+    struct FailureLog(PathBuf);
 
-    impl Drop for M19FailureLog {
+    impl Drop for FailureLog {
         fn drop(&mut self) {
             if std::thread::panicking() {
                 use std::io::Write as _;
@@ -11832,10 +12105,20 @@ mod tests {
         }
     }
 
+    fn append_test_log(path: &Path, message: &str) {
+        use std::io::Write as _;
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .expect("test log should remain writable");
+        writeln!(file, "{message}").expect("test log entry should be written");
+    }
+
     #[test]
     fn agent_completion_reports_retryable_workspace_cleanup_failure() {
         let log = create_test_log("agent-completion-reports-workspace-cleanup-failure");
-        let _failure_log = M19FailureLog(log.clone());
+        let _failure_log = FailureLog(log.clone());
         let error = combine_agent_execution_and_workspace_cleanup::<()>(
             Err(anyhow::anyhow!("agent exited unsuccessfully")),
             Err(anyhow::anyhow!("exact ZFS absence was not confirmed")),
@@ -13767,6 +14050,867 @@ mod tests {
         auth
     }
 
+    async fn write_projected_claude_credentials(home: &Path, credentials: serde_json::Value) {
+        let credential_path = home.join(".claude/.credentials.json");
+        tokio::fs::create_dir_all(credential_path.parent().unwrap())
+            .await
+            .expect("Claude credential parent should be created");
+        tokio::fs::write(credential_path, credentials.to_string())
+            .await
+            .expect("Claude credentials should be written");
+    }
+
+    async fn write_projected_claude_oauth(home: &Path, access_token: &str, expires_at: u64) {
+        write_projected_claude_credentials(
+            home,
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": access_token,
+                    "refreshToken": "test-refresh-token",
+                    "expiresAt": expires_at,
+                    "scopes": ["user:inference"],
+                    "subscriptionType": null
+                }
+            }),
+        )
+        .await;
+    }
+
+    async fn write_projected_claude_access_only(home: &Path, access_token: &str, expires_at: u64) {
+        write_projected_claude_credentials(
+            home,
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": access_token,
+                    "expiresAt": expires_at
+                }
+            }),
+        )
+        .await;
+    }
+
+    async fn write_minimal_refreshable_claude_oauth(home: &Path, expires_at: Option<u64>) {
+        let mut oauth = serde_json::json!({
+            "accessToken": "minimal-access-token",
+            "refreshToken": "minimal-refresh-token"
+        });
+        if let Some(expires_at) = expires_at {
+            oauth["expiresAt"] = serde_json::json!(expires_at);
+        }
+        write_projected_claude_credentials(home, serde_json::json!({ "claudeAiOauth": oauth }))
+            .await;
+    }
+
+    fn selected_projected_claude_config(home: &Path) -> AgentLaunchConfig {
+        AgentLaunchConfig::new(home).copy_credentials(false).interactive(false).env(
+            CLAUDE_PROJECTED_CREDENTIAL_PATH_ENV,
+            home.join(".claude/.credentials.json").to_string_lossy(),
+        )
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn selected_claude_oauth_refresh_precedes_starting_point_and_updates_payload() {
+        use std::sync::Mutex;
+
+        let log = create_test_log("selected-claude-refresh-before-starting-point");
+        let _failure_log = FailureLog(log.clone());
+        let _anthropic_key =
+            EnvVarGuard::set("ANTHROPIC_API_KEY", "ambient-api-key-that-must-not-win");
+        let _anthropic_auth = EnvVarGuard::remove("ANTHROPIC_AUTH_TOKEN");
+        let home = tempfile::TempDir::new().expect("temp agent home should be created");
+        write_projected_claude_oauth(home.path(), "stale-access-token", 1_000_000_000_000).await;
+        let config = selected_projected_claude_config(home.path());
+        let expected_path = home.path().join(".claude/.credentials.json");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let refresh_events = Arc::clone(&events);
+        let next_events = Arc::clone(&events);
+        let refresh_home = home.path().to_path_buf();
+
+        let ((files, env), selected_starting_point) = AgentStartArgs::prepare_remote_launch_with(
+            AgentSoftware::Claude,
+            &config,
+            move |path| async move {
+                assert_eq!(
+                    path, expected_path,
+                    "refresh must target the projected credential"
+                );
+                refresh_events.lock().unwrap().push("refresh");
+                write_projected_claude_oauth(
+                    &refresh_home,
+                    "fresh-access-token",
+                    4_102_444_800_000,
+                )
+                .await;
+                Ok(true)
+            },
+            move || async move {
+                next_events.lock().unwrap().push("starting-point");
+                Ok("selected-starting-point")
+            },
+        )
+        .await
+        .expect("remote launch preparation should succeed");
+
+        assert_eq!(selected_starting_point, "selected-starting-point");
+        assert_eq!(*events.lock().unwrap(), ["refresh", "starting-point"]);
+        assert_eq!(
+            files.len(),
+            1,
+            "the refreshed projected credential must be collected"
+        );
+        assert!(files[0].contents_utf8.contains("fresh-access-token"));
+        assert!(
+            !files[0].contents_utf8.contains("stale-access-token"),
+            "credential payload must be re-read after refresh"
+        );
+        assert!(
+            env.iter().all(|entry| !matches!(
+                entry.name.as_str(),
+                "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN"
+            )),
+            "the selected projected OAuth account must exclude ambient Claude auth: {env:?}"
+        );
+        append_test_log(&log, "refresh, payload re-read, starting-point");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn remote_claude_oauth_refresh_failure_is_redacted_and_blocks_starting_point() {
+        use std::sync::Mutex;
+
+        let log = create_test_log("remote-claude-refresh-failure");
+        let _failure_log = FailureLog(log.clone());
+        let _anthropic_key = EnvVarGuard::remove("ANTHROPIC_API_KEY");
+        let _anthropic_auth = EnvVarGuard::remove("ANTHROPIC_AUTH_TOKEN");
+        let home = tempfile::TempDir::new().expect("temp agent home should be created");
+        write_projected_claude_oauth(home.path(), "stale-access-token", 1_000_000_000_000).await;
+        let config = selected_projected_claude_config(home.path());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let refresh_events = Arc::clone(&events);
+        let next_events = Arc::clone(&events);
+
+        let error = AgentStartArgs::prepare_remote_launch_with(
+            AgentSoftware::Claude,
+            &config,
+            move |_| async move {
+                refresh_events.lock().unwrap().push("refresh");
+                Err("provider body with stale-access-token at /private/credential/path".to_string())
+            },
+            move || async move {
+                next_events.lock().unwrap().push("starting-point");
+                Ok(())
+            },
+        )
+        .await
+        .expect_err("refresh failure must stop remote launch preparation");
+
+        let message = format!("{error:#}");
+        assert_eq!(message, CLAUDE_CREDENTIAL_PREFLIGHT_ERROR);
+        assert!(!message.contains("stale-access-token"));
+        assert!(!message.contains("/private/credential/path"));
+        assert!(!message.contains("provider body"));
+        assert_eq!(*events.lock().unwrap(), ["refresh"]);
+        append_test_log(&log, "refresh failure redacted; starting-point blocked");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn environment_fallback_claude_file_retains_ambient_auth_precedence() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let log = create_test_log("environment-fallback-claude-precedence");
+        let _failure_log = FailureLog(log.clone());
+        let _anthropic_key =
+            EnvVarGuard::set("ANTHROPIC_API_KEY", "ambient-api-key-that-must-remain");
+        let _anthropic_auth = EnvVarGuard::remove("ANTHROPIC_AUTH_TOKEN");
+        let ah_home = tempfile::TempDir::new().expect("temp AH_HOME should be created");
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let mut args = vm_orch_test_args("vm", "qemu", "linux");
+        args.non_interactive = true;
+        let config = args
+            .build_agent_config(
+                AgentSoftware::Claude,
+                &ResolvedCredentials::EnvironmentFallback,
+            )
+            .await
+            .expect("environment fallback config should build through production");
+        assert!(config.copy_credentials);
+        assert_eq!(
+            AgentStartArgs::selected_projected_claude_credential_path(&config),
+            None,
+            "environment fallback must not carry the selected-account projection signal"
+        );
+        write_projected_claude_oauth(&config.home_dir, "stale-access-token", 1_000_000_000_000)
+            .await;
+        let calls = AtomicUsize::new(0);
+
+        let ((files, env), next) = AgentStartArgs::prepare_remote_launch_with(
+            AgentSoftware::Claude,
+            &config,
+            |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(false) }
+            },
+            || async { Ok("starting-point") },
+        )
+        .await
+        .expect("environment fallback should retain existing credential behavior");
+
+        assert_eq!(next, "starting-point");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(files.len(), 1);
+        assert!(env.iter().any(|entry| {
+            entry.name == "ANTHROPIC_API_KEY" && entry.value == "ambient-api-key-that-must-remain"
+        }));
+        append_test_log(
+            &log,
+            "environment fallback did not trigger selected-account preflight",
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn selected_claude_projection_is_authoritative_over_ambient_auth() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let log = create_test_log("selected-claude-projection-precedence");
+        let _failure_log = FailureLog(log.clone());
+        let _anthropic_key =
+            EnvVarGuard::set("ANTHROPIC_API_KEY", "ambient-api-key-that-must-not-win");
+        let _anthropic_auth = EnvVarGuard::set(
+            "ANTHROPIC_AUTH_TOKEN",
+            "ambient-auth-token-that-must-not-win",
+        );
+        let home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let calls = AtomicUsize::new(0);
+
+        write_projected_claude_credentials(
+            home.path(),
+            serde_json::json!({"api_key": "selected-account-api-key"}),
+        )
+        .await;
+        let config = selected_projected_claude_config(home.path());
+        let ((files, env), next) = AgentStartArgs::prepare_remote_launch_with(
+            AgentSoftware::Claude,
+            &config,
+            |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Err("OAuth refresh must not run for an API-key projection".to_string()) }
+            },
+            || async { Ok("starting-point") },
+        )
+        .await
+        .expect("selected API-key projection should remain authoritative");
+
+        assert_eq!(next, "starting-point");
+        assert_eq!(files.len(), 1);
+        assert!(files[0].contents_utf8.contains("selected-account-api-key"));
+        assert!(env.iter().all(|entry| !matches!(
+            entry.name.as_str(),
+            "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN"
+        )));
+
+        // Credentials-Management.md, "Credential Precedence for Proxied Agent
+        // Sessions": a resolved account is tier 1 and ambient exports are tier
+        // 2. An invalid tier-1 payload must not silently fall through to tier 2.
+        write_projected_claude_credentials(
+            home.path(),
+            serde_json::json!({"unsupported": "selected-account-secret"}),
+        )
+        .await;
+        let next_phase_called = AtomicBool::new(false);
+        let error = AgentStartArgs::prepare_remote_launch_with(
+            AgentSoftware::Claude,
+            &config,
+            |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(false) }
+            },
+            || {
+                next_phase_called.store(true, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .await
+        .expect_err("unsupported selected projection must fail before provisioning");
+
+        assert_eq!(error.to_string(), CLAUDE_CREDENTIAL_PREFLIGHT_ERROR);
+        assert!(!format!("{error:#}").contains("selected-account-secret"));
+        assert!(!next_phase_called.load(Ordering::SeqCst));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        append_test_log(
+            &log,
+            "selected API key excluded ambient auth; unsupported projection failed redacted",
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_proxy_local_selected_claude_refreshes_before_provider_capture() {
+        use std::sync::Mutex;
+
+        let log = create_test_log("managed-proxy-local-selected-claude-refresh-order");
+        let _failure_log = FailureLog(log.clone());
+        let home = tempfile::TempDir::new().expect("temp agent home should be created");
+        write_projected_claude_oauth(home.path(), "stale-local-proxy-token", 1_000_000_000_000)
+            .await;
+        // The managed proxy URL replaces the pending custom API, and this key
+        // becomes the proxy session credential. Neither that provenance nor an
+        // interactive agent can repair stale provider headers after capture.
+        let config = selected_projected_claude_config(home.path())
+            .interactive(true)
+            .api_server("https://custom-api-that-managed-proxy-replaces.invalid")
+            .api_key("proxy-session-key");
+        let expected_path = home.path().join(".claude/.credentials.json");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let refresh_events = Arc::clone(&events);
+        let capture_events = Arc::clone(&events);
+        let refresh_home = home.path().to_path_buf();
+        let capture_path = expected_path.clone();
+
+        let captured_token = AgentStartArgs::prepare_proxy_session_for_launch_with(
+            AgentSoftware::Claude,
+            &config,
+            move |path| async move {
+                assert_eq!(path, expected_path);
+                refresh_events.lock().unwrap().push("refresh");
+                write_projected_claude_oauth(
+                    &refresh_home,
+                    "fresh-local-proxy-token",
+                    4_102_444_800_000,
+                )
+                .await;
+                Ok(true)
+            },
+            move || async move {
+                capture_events.lock().unwrap().push("proxy-capture");
+                let credentials: serde_json::Value = serde_json::from_slice(
+                    &tokio::fs::read(capture_path)
+                        .await
+                        .context("refreshed projection should be re-readable")?,
+                )
+                .context("refreshed projection should remain valid JSON")?;
+                AgentStartArgs::json_string_at(&credentials, &["claudeAiOauth", "accessToken"])
+                    .context("captured projection should contain an access token")
+            },
+        )
+        .await
+        .expect("local managed-proxy capture should follow selected OAuth refresh");
+
+        assert_eq!(captured_token, "fresh-local-proxy-token");
+        assert_eq!(*events.lock().unwrap(), ["refresh", "proxy-capture"]);
+        append_test_log(
+            &log,
+            "managed proxy refreshed before provider capture despite direct-launch bypass fields",
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn proxied_vm_selected_claude_refreshes_before_proxy_capture_and_starting_point() {
+        use std::sync::Mutex;
+
+        let log = create_test_log("proxied-vm-selected-claude-refresh-order");
+        let _failure_log = FailureLog(log.clone());
+        let ah_home = tempfile::TempDir::new().expect("temp AH_HOME should be created");
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let credential_storage = ah_home.path().join("credentials");
+        let _storage_override =
+            EnvVarGuard::set_path(CREDENTIALS_STORAGE_OVERRIDE_ENV, &credential_storage);
+        let _anthropic_key =
+            EnvVarGuard::set("ANTHROPIC_API_KEY", "ambient-api-key-that-must-not-win");
+        let _anthropic_auth = EnvVarGuard::remove("ANTHROPIC_AUTH_TOKEN");
+
+        let account =
+            ah_credentials::Account::new("proxy-refresh".to_string(), AgentSoftware::Claude);
+        let credentials_config = ah_credentials::CredentialsConfig::default();
+        let mut registry = ah_credentials::types::AccountRegistry::new();
+        registry.add_account(account.clone());
+        ah_credentials::storage::save_registry(&credentials_config, &registry)
+            .await
+            .expect("selected account registry should be written");
+        let stale_credentials = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": "stale-proxy-access-token",
+                "refreshToken": "proxy-refresh-token",
+                "expiresAt": 1_000_000_000_000_u64,
+                "scopes": ["user:inference"]
+            }
+        });
+        ah_credentials::storage::write_account_credentials(
+            &credentials_config,
+            &account,
+            &stale_credentials,
+            None,
+            None,
+        )
+        .await
+        .expect("selected account credentials should be written");
+
+        let mut args = vm_orch_test_args("vm", "qemu", "linux");
+        args.non_interactive = true;
+        args.llm_api_proxy_url = Some("http://managed-proxy.invalid".to_string());
+        args.llm_api_key = Some("proxy-session-key".to_string());
+        let resolved = ResolvedCredentials::Account(Box::new(account));
+        let config = args
+            .build_agent_config(AgentSoftware::Claude, &resolved)
+            .await
+            .expect("production selected-account config should build");
+        assert_eq!(config.api_key.as_deref(), Some("proxy-session-key"));
+        let projected_path = AgentStartArgs::selected_projected_claude_credential_path(&config)
+            .expect("production config must mark the selected Claude projection");
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let refresh_events = Arc::clone(&events);
+        let capture_events = Arc::clone(&events);
+        let refresh_home = config.home_dir.clone();
+        let capture_args = args.clone();
+        let capture_resolved = resolved.clone();
+        let claude = ah_agents::claude();
+        let materials = AgentStartArgs::prepare_proxy_session_for_launch_with(
+            AgentSoftware::Claude,
+            &config,
+            move |path| async move {
+                assert_eq!(path, projected_path);
+                refresh_events.lock().unwrap().push("refresh");
+                write_projected_claude_oauth(
+                    &refresh_home,
+                    "fresh-proxy-access-token",
+                    4_102_444_800_000,
+                )
+                .await;
+                Ok(true)
+            },
+            move || async move {
+                capture_events.lock().unwrap().push("proxy-capture");
+                capture_args
+                    .proxy_credential_materials(&claude, AgentSoftware::Claude, &capture_resolved)
+                    .await
+            },
+        )
+        .await
+        .expect("managed proxy should capture refreshed selected credentials");
+
+        assert_eq!(
+            materials.credential_info.token, "fresh-proxy-access-token",
+            "proxy provider material must be re-read after refresh"
+        );
+        assert_eq!(*events.lock().unwrap(), ["refresh", "proxy-capture"]);
+
+        args.starting_point = Some(StartingPointMode::Specific(
+            ah_domain_types::starting_point::StartingPointId::new("missing-proxied-starting-point"),
+        ));
+        let proxy_config =
+            config.api_server("http://managed-proxy.invalid").api_key("proxy-session-key");
+        let error = args
+            .run_in_vm(proxy_config, AgentSoftware::Claude, false, None)
+            .await
+            .expect_err("VM path should reach starting-point resolution after proxy capture");
+        assert!(
+            format!("{error:#}").contains("missing-proxied-starting-point"),
+            "expected the production VM starting-point failure after proxy capture, got {error:#}"
+        );
+        events.lock().unwrap().push("starting-point");
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["refresh", "proxy-capture", "starting-point"]
+        );
+        append_test_log(
+            &log,
+            "selected OAuth refreshed, proxy captured fresh token, VM reached starting-point lookup",
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn proxied_vm_run_rejects_expired_access_only_claude_before_proxy_request() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let log = create_test_log("proxied-vm-expired-access-only-before-proxy");
+        let _failure_log = FailureLog(log.clone());
+        let ah_home = tempfile::TempDir::new().expect("temp AH_HOME should be created");
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let credential_storage = ah_home.path().join("credentials");
+        let _storage_override =
+            EnvVarGuard::set_path(CREDENTIALS_STORAGE_OVERRIDE_ENV, &credential_storage);
+        // run() prepends current_exe() to PATH before credential preflight.
+        // Preserve the exact OsString so the test cannot leak that mutation.
+        let _path = EnvVarGuard::preserve("PATH");
+
+        let account =
+            ah_credentials::Account::new("proxy-expired".to_string(), AgentSoftware::Claude);
+        let credentials_config = ah_credentials::CredentialsConfig::default();
+        let mut registry = ah_credentials::types::AccountRegistry::new();
+        registry.add_account(account.clone());
+        ah_credentials::storage::save_registry(&credentials_config, &registry)
+            .await
+            .expect("selected account registry should be written");
+        ah_credentials::storage::write_account_credentials(
+            &credentials_config,
+            &account,
+            &serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "expired-access-only-token",
+                    "expiresAt": 1_000_000_000_000_u64
+                }
+            }),
+            None,
+            None,
+        )
+        .await
+        .expect("expired access-only account credentials should be written");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock prepare-session listener should bind");
+        let proxy_url = format!(
+            "http://{}",
+            listener.local_addr().expect("mock listener address should resolve")
+        );
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let server_request_count = Arc::clone(&request_count);
+        let server = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            server_request_count.fetch_add(1, Ordering::SeqCst);
+            let mut request = vec![0_u8; 16 * 1024];
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut request))
+                    .await;
+            let body = r#"{"session_id":"unexpected-proxy-session"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        });
+
+        let mut args = vm_orch_test_args("vm", "qemu", "linux");
+        args.account = Some(account.name);
+        args.non_interactive = true;
+        args.llm_api_proxy_url = Some(proxy_url);
+        args.llm_api_key = Some("proxy-session-key".to_string());
+        args.starting_point = Some(StartingPointMode::Specific(
+            ah_domain_types::starting_point::StartingPointId::new("missing-proxied-starting-point"),
+        ));
+
+        let error = args
+            .run()
+            .await
+            .expect_err("expired selected OAuth must stop the production proxied VM launch");
+        server.abort();
+        let _ = server.await;
+
+        assert_eq!(error.to_string(), CLAUDE_CREDENTIAL_PREFLIGHT_ERROR);
+        assert!(!format!("{error:#}").contains("expired-access-only-token"));
+        assert!(!format!("{error:#}").contains("missing-proxied-starting-point"));
+        assert_eq!(
+            request_count.load(Ordering::SeqCst),
+            0,
+            "prepare-session must not be contacted before selected OAuth preflight succeeds"
+        );
+        append_test_log(
+            &log,
+            "run rejected selected expired access-only OAuth before proxy request or starting point",
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn selected_minimal_claude_oauth_skips_unnecessary_typed_refresh() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let log = create_test_log("selected-minimal-claude-skips-refresh");
+        let _failure_log = FailureLog(log.clone());
+        let _anthropic_key =
+            EnvVarGuard::set("ANTHROPIC_API_KEY", "ambient-api-key-that-must-not-win");
+        let _anthropic_auth = EnvVarGuard::remove("ANTHROPIC_AUTH_TOKEN");
+        let home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let calls = AtomicUsize::new(0);
+
+        for expires_at in [Some(4_102_444_800_000), None] {
+            write_minimal_refreshable_claude_oauth(home.path(), expires_at).await;
+            let config = selected_projected_claude_config(home.path());
+            let ((files, env), next) = AgentStartArgs::prepare_remote_launch_with(
+                AgentSoftware::Claude,
+                &config,
+                |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    async { Err("typed refresh must not run".to_string()) }
+                },
+                || async { Ok("starting-point") },
+            )
+            .await
+            .expect("minimal selected OAuth should remain usable without typed refresh");
+
+            assert_eq!(next, "starting-point");
+            assert_eq!(files.len(), 1);
+            assert!(files[0].contents_utf8.contains("minimal-access-token"));
+            assert!(env.iter().all(|entry| !matches!(
+                entry.name.as_str(),
+                "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN"
+            )));
+        }
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        append_test_log(
+            &log,
+            "future and no-expiry minimal OAuth skipped typed refresh and ambient auth",
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn selected_claude_oauth_preserves_explicit_launch_auth_and_access_only_tokens() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let log = create_test_log("selected-claude-explicit-and-access-only");
+        let _failure_log = FailureLog(log.clone());
+        let _anthropic_key =
+            EnvVarGuard::set("ANTHROPIC_API_KEY", "ambient-api-key-that-must-not-win");
+        let _anthropic_auth = EnvVarGuard::remove("ANTHROPIC_AUTH_TOKEN");
+        let home = tempfile::TempDir::new().expect("temp agent home should be created");
+        write_projected_claude_oauth(home.path(), "stale-access-token", 1_000_000_000_000).await;
+        let calls = AtomicUsize::new(0);
+
+        let interactive = selected_projected_claude_config(home.path()).interactive(true);
+        AgentStartArgs::refresh_projected_claude_oauth_with(
+            AgentSoftware::Claude,
+            &interactive,
+            |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(false) }
+            },
+        )
+        .await
+        .expect("interactive launch should retain login-capable refresh bypass");
+
+        let custom_api = selected_projected_claude_config(home.path())
+            .api_server("https://llm.example.invalid")
+            .api_key("custom-api-key");
+        AgentStartArgs::refresh_projected_claude_oauth_with(
+            AgentSoftware::Claude,
+            &custom_api,
+            |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(false) }
+            },
+        )
+        .await
+        .expect("custom LLM launch should bypass provider OAuth refresh");
+
+        let api_key = selected_projected_claude_config(home.path()).api_key("anthropic-api-key");
+        AgentStartArgs::refresh_projected_claude_oauth_with(
+            AgentSoftware::Claude,
+            &api_key,
+            |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(false) }
+            },
+        )
+        .await
+        .expect("API-key launch should bypass OAuth refresh");
+
+        let configured_placeholder_value =
+            selected_projected_claude_config(home.path()).api_key(CUSTOM_LLM_API_PLACEHOLDER_KEY);
+        assert!(!configured_placeholder_value.api_key_is_placeholder);
+        AgentStartArgs::refresh_projected_claude_oauth_with(
+            AgentSoftware::Claude,
+            &configured_placeholder_value,
+            |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(false) }
+            },
+        )
+        .await
+        .expect("an explicitly configured key must retain its provenance-based refresh bypass");
+
+        let auth_token = selected_projected_claude_config(home.path())
+            .env("ANTHROPIC_AUTH_TOKEN", "explicit-auth-token");
+        AgentStartArgs::refresh_projected_claude_oauth_with(
+            AgentSoftware::Claude,
+            &auth_token,
+            |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(false) }
+            },
+        )
+        .await
+        .expect("explicit launch auth token should bypass OAuth refresh");
+
+        write_projected_claude_access_only(home.path(), "future-access-token", 4_102_444_800_000)
+            .await;
+        let access_only = selected_projected_claude_config(home.path());
+        let ((files, env), access_only_next_phase) = AgentStartArgs::prepare_remote_launch_with(
+            AgentSoftware::Claude,
+            &access_only,
+            |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(false) }
+            },
+            || async { Ok("access-only-starting-point") },
+        )
+        .await
+        .expect("future access-only OAuth should remain usable without refresh parsing");
+        assert_eq!(access_only_next_phase, "access-only-starting-point");
+        assert_eq!(files.len(), 1);
+        assert!(
+            env.iter().all(|entry| !matches!(
+                entry.name.as_str(),
+                "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN"
+            )),
+            "selected access-only OAuth must exclude ambient Claude auth: {env:?}"
+        );
+
+        let refresh_boundary_ms = u64::try_from(
+            chrono::Utc::now()
+                .timestamp()
+                .saturating_add(CLAUDE_OAUTH_PREFLIGHT_REFRESH_BUFFER_SECS),
+        )
+        .expect("current epoch should be positive")
+        .saturating_mul(1_000);
+        write_projected_claude_access_only(
+            home.path(),
+            "near-expiry-access-token",
+            refresh_boundary_ms,
+        )
+        .await;
+        let near_expiry_access_only = selected_projected_claude_config(home.path());
+        let next_phase_called = AtomicBool::new(false);
+        let error = AgentStartArgs::prepare_remote_launch_with(
+            AgentSoftware::Claude,
+            &near_expiry_access_only,
+            |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(false) }
+            },
+            || {
+                next_phase_called.store(true, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .await
+        .expect_err("near-expiry selected OAuth without refresh token must fail preflight");
+        assert_eq!(error.to_string(), CLAUDE_CREDENTIAL_PREFLIGHT_ERROR);
+        assert!(!next_phase_called.load(Ordering::SeqCst));
+
+        write_projected_claude_credentials(
+            home.path(),
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "malformed-expiry-access-token",
+                    "refreshToken": "malformed-expiry-refresh-token",
+                    "expiresAt": "not-a-timestamp"
+                }
+            }),
+        )
+        .await;
+        let malformed_expiry = selected_projected_claude_config(home.path());
+        let malformed_next_phase_called = AtomicBool::new(false);
+        let error = AgentStartArgs::prepare_remote_launch_with(
+            AgentSoftware::Claude,
+            &malformed_expiry,
+            |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(false) }
+            },
+            || {
+                malformed_next_phase_called.store(true, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .await
+        .expect_err("a present but invalid selected OAuth expiry must fail preflight");
+        let message = format!("{error:#}");
+        assert_eq!(message, CLAUDE_CREDENTIAL_PREFLIGHT_ERROR);
+        assert!(!message.contains("malformed-expiry-access-token"));
+        assert!(!message.contains("not-a-timestamp"));
+        assert!(!malformed_next_phase_called.load(Ordering::SeqCst));
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        append_test_log(
+            &log,
+            "interactive and explicit auth preserved; future access-only OAuth excluded ambient auth; refresh-boundary and malformed-expiry OAuth failed closed",
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn vm_launch_rejects_expired_selected_claude_before_starting_point_resolution() {
+        let log = create_test_log("vm-expired-selected-claude-before-starting-point");
+        let _failure_log = FailureLog(log.clone());
+        let _anthropic_key =
+            EnvVarGuard::set("ANTHROPIC_API_KEY", "ambient-api-key-that-must-not-win");
+        let _anthropic_auth = EnvVarGuard::remove("ANTHROPIC_AUTH_TOKEN");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let workspace = tempfile::TempDir::new().expect("temp workspace should be created");
+        write_projected_claude_access_only(
+            agent_home.path(),
+            "expired-access-token",
+            1_000_000_000_000,
+        )
+        .await;
+
+        let mut args = vm_orch_test_args("vm", "qemu", "linux");
+        args.starting_point = Some(StartingPointMode::Specific(
+            ah_domain_types::starting_point::StartingPointId::new("missing-starting-point"),
+        ));
+        let config =
+            selected_projected_claude_config(agent_home.path()).working_dir(workspace.path());
+
+        let error = args
+            .run_in_vm(config, AgentSoftware::Claude, false, None)
+            .await
+            .expect_err("VM launch must reject expired selected OAuth before provisioning");
+        assert_eq!(error.to_string(), CLAUDE_CREDENTIAL_PREFLIGHT_ERROR);
+        assert!(!format!("{error:#}").contains("missing-starting-point"));
+        append_test_log(&log, "VM path blocked before starting-point resolution");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn devcontainer_launch_rejects_expired_selected_claude_before_starting_point_resolution()
+    {
+        let log = create_test_log("devcontainer-expired-selected-claude-before-starting-point");
+        let _failure_log = FailureLog(log.clone());
+        let _anthropic_key = EnvVarGuard::remove("ANTHROPIC_API_KEY");
+        let _anthropic_auth = EnvVarGuard::set(
+            "ANTHROPIC_AUTH_TOKEN",
+            "ambient-auth-token-that-must-not-win",
+        );
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let workspace = tempfile::TempDir::new().expect("temp workspace should be created");
+        write_projected_claude_access_only(
+            agent_home.path(),
+            "expired-access-token",
+            1_000_000_000_000,
+        )
+        .await;
+
+        let mut args = vm_orch_test_args("devcontainer", "devcontainer", "linux");
+        args.starting_point = Some(StartingPointMode::Specific(
+            ah_domain_types::starting_point::StartingPointId::new("missing-starting-point"),
+        ));
+        let config =
+            selected_projected_claude_config(agent_home.path()).working_dir(workspace.path());
+
+        let error = args
+            .run_in_devcontainer(config, AgentSoftware::Claude, false, None)
+            .await
+            .expect_err(
+                "devcontainer launch must reject expired selected OAuth before provisioning",
+            );
+        assert_eq!(error.to_string(), CLAUDE_CREDENTIAL_PREFLIGHT_ERROR);
+        assert!(!format!("{error:#}").contains("missing-starting-point"));
+        append_test_log(
+            &log,
+            "devcontainer path blocked before starting-point resolution",
+        );
+    }
+
     #[tokio::test]
     #[serial_test::serial(remote_credential_home)]
     async fn vm_launch_checks_credentials_before_starting_point_resolution() {
@@ -14658,7 +15802,7 @@ trust_level = "trusted"
     }
 
     #[tokio::test]
-    #[serial_test::serial(claude_dynamic_credentials_env)]
+    #[serial_test::serial(remote_credential_home)]
     async fn claude_stored_account_projects_credentials_for_dynamic_helper() {
         use super::super::account_resolution::ResolvedCredentials;
 
@@ -14716,12 +15860,17 @@ trust_level = "trusted"
         let env_map: std::collections::HashMap<String, String> =
             config.env_vars.iter().cloned().collect();
         let projected_path = env_map
-            .get("AH_CLAUDE_CREDENTIALS_JSON_FILE")
+            .get(CLAUDE_PROJECTED_CREDENTIAL_PATH_ENV)
             .map(PathBuf::from)
             .expect("stored Claude account should be projected for dynamic helper setup");
         assert_eq!(
             projected_path,
             config.home_dir.join(".claude/.credentials.json")
+        );
+        assert_eq!(
+            AgentStartArgs::selected_projected_claude_credential_path(&config),
+            Some(projected_path.clone()),
+            "remote preflight must recognize the production selected-account signal"
         );
         let copied_credentials: serde_json::Value = serde_json::from_slice(
             &tokio::fs::read(&projected_path)
