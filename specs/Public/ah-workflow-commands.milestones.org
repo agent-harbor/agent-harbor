@@ -3733,3 +3733,100 @@ is exactly the change that wants its own review.
 
 Do not fix this by editing both gates to match. Two implementations of
 one rule is the defect; the rule needs one home and two callers.
+
+** M22: the agent-attribution gate is incomplete
+:PROPERTIES:
+:status: planned
+:depends_on: M14
+:END:
+
+M14 closed eight matrix cases that ran an agent they did not name, and
+added =assert_only_the_named_agent_spoke= so the class could not recur.
+The class recurred. Found while verifying M15, reproduced on a clean
+tree at =28333a5a= with both gitignored =dist/= trees rebuilt from HEAD
+sources — a stash alone would not have been a baseline:
+
+: spec_new_deep_{amp,codex,copilot,gemini}: also sent traffic as ["claude"]
+
+=spec_new_deep_claude= is red too, so it is five of five rather than the
+"four of five" first reported. Three further cases —
+=spec_new_deep_{amp,claude,codex}= — TIME OUT at 480s, and a timeout
+hides attribution rather than reporting it: a case that never finishes
+never reaches the assertion, so the gate cannot tell "did not run" from
+"ran clean".
+
+The defect is in =ah spec new --deep='s hand-off, which reaches for the
+daemon's default agent instead of the campaign's. This is the same
+shape as the M14 defect =sdk.rs= had, in a path M14 did not sweep.
+
+*** Deliverables
+- [ ] =ah spec new --deep= carries the campaign's agent through every hand-off, so no session runs an agent the case did not name
+- [ ] The three 480s timeouts are diagnosed and fixed, not raised away — a budget raise that hides an attribution failure is worse than the failure
+- [ ] A timeout is DISTINGUISHABLE from a clean pass at the matrix level: a case that does not reach =assert_only_the_named_agent_spoke= is reported as unproven rather than absent
+- [ ] The M14 sweep is REDONE across every hand-off site, not only the ones that were failing when M14 ran — M14's own audit is what missed these five
+- [ ] Any site that resolves an agent by falling back to a default is either removed or made to fail loudly, since a silent default is what both M14 and this milestone are about
+
+*** Verification
+- [ ] All five =spec_new_deep_*= cases pass =assert_only_the_named_agent_spoke=
+- [ ] Test: a hand-off with NO agent named fails loudly rather than resolving to =default_agent()=. This is the root cause both times; a fix that only corrects the current call sites leaves the mechanism in place
+- [ ] Test: a case killed by its timeout is reported as UNPROVEN in the matrix summary, distinct from a pass
+- [ ] The whole loop-mode matrix runs green under both the =single= and the default nextest profile, since arrival order differs between them
+- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+
+** M23: the suite is clean on this platform, and stays clean
+:PROPERTIES:
+:status: planned
+:depends_on: M20
+:END:
+
+Findings accumulated across the M15/M16/M20 verification passes that
+are nobody's milestone today. None is caused by this campaign; all of
+them cost it time, and each one is a place where a real regression
+could hide in the noise.
+
+*** Deliverables
+- [ ] The three =antigravity= tests in =llm-api-proxy= pass on Windows. They fail on path normalization (=/tmp/...= vs =D:\tmp\...=), reproduce at HEAD, and were last touched by upstream =9eda56135=
+- [ ] =cargo clippy -p <crate> -- -D warnings= REACHES the named crate. Today untouched =ah-agents= fails first with two lints that reproduce at HEAD, so no crate in the workspace can be clippy-gated — a lint gate nothing can pass is a gate nobody runs
+- [ ] The contention flakes are fixed or quarantined with a stated reason: =design_fanout_amp= (green 3/3 alone, failed once under =single= and once in a full run), =design_fanout_gemini=, =spec_refine_rigid_amp= (M14's documented =Every provider failed= contention signature)
+- [ ] A flaky test is MARKED as such in the suite rather than known only in a milestone's prose, so a reader of a red run can tell a flake from a regression without asking
+- [ ] =cargo fmt --all= works on this host, or the repo documents =cargo fmt -p= as the supported form and CI does not depend on the broken one
+- [ ] A guard against LF→CRLF churn: three separate agents in this campaign rewrote whole files to CRLF via shell redirects, inflating one diff to 13933 insertions against a real change of 910. =.gitattributes= or a pre-commit check should make this impossible rather than something a reviewer has to notice
+- [ ] =substitute_captures= in =amp-poc-backend= no longer duplicates the proxy's =resolve_match_captures= (~25 lines, same semantics). The MATCHER is already shared; the substituter is not, and two copies of one rule is the defect this campaign keeps finding
+- [ ] The =#[cfg(unix)]= arm of =AhPane::has_pty()= is compiled and tested on a Unix host. It was written on Windows and its Unix arm has never been built
+
+*** Verification
+- [ ] The three =antigravity= tests pass on Windows AND on Linux
+- [ ] =cargo clippy -p ah-rest-server --all-targets -- -D warnings= completes and passes
+- [ ] Each named flake passes 10 consecutive runs under the default profile with the rest of its package in flight — the contention condition, not in isolation
+- [ ] Test: a commit introducing CRLF into an LF file is refused
+- [ ] CI builds =ah-mux-ah= on Linux, exercising the =has_pty= Unix arm
+
+** M24: nothing is left open
+:PROPERTIES:
+:status: planned
+:depends_on: M17 M18 M19 M21 M22 M23
+:END:
+
+The campaign's goal is that no follow-up task remains. Several
+milestones landed =partially_completed= for good reasons — a
+dependency that had not shipped, a claim that turned out to be a spec
+bug — and each carries unchecked boxes that are correct today and must
+not be correct at the end.
+
+This milestone is the sweep that closes them, and it exists as a
+milestone rather than a note because a =partially_completed= status
+with nobody assigned is how an open item becomes permanent.
+
+*** Deliverables
+- [ ] =M20='s placement-observability bullet closes once M19 ships the placement record it is blocked on
+- [ ] =M15='s "natively per provider" bullet is reconciled with the corrected spec. The mechanism claim was a SPEC bug — =ask= holds no provider API client by design, so there is no =response_format= to set — and =Task-Orchestration-SDK.md= now says so. The milestone wording should match the spec, and then the bullet closes honestly rather than standing open against a requirement that was withdrawn
+- [ ] =M16='s unit-only proofs are raised to the level their wording implies, or the wording is narrowed to match: =retry= / =maxAttempts= / =onExhausted=, and =graphDepth= enforcement
+- [ ] =M16='s role gate stops being defence-in-depth only. No production path mints a non-=manager= token today (=mint_token_for_role= has test call sites only), so the 403s are asserted against a token no real caller can hold. Either a production path mints them or the gate's status is stated plainly in the spec
+- [ ] Every milestone in this campaign is =:status: completed=, and every =- [ ]= is either =[X]= or removed with its reason recorded
+- [ ] No milestone contains an "Outstanding Tasks" or "Open items" subsection with unresolved entries
+
+*** Verification
+- [ ] =ah lint --check-tests specs/Public/ah-workflow-commands.milestones.org= reports zero errors AND zero warnings
+- [ ] A grep for =- \[ \]= across the campaign file returns nothing
+- [ ] No milestone is =partially_completed=
+- [ ] The full workspace suite is green apart from failures documented as environmental, and each such failure names the environment it needs
