@@ -153,6 +153,20 @@ pub struct CredentialRole {
     pub equivalents: &'static [&'static str],
 }
 
+/// Claude's API key and subscription-token forms are one credential role.
+///
+/// Claude Code prefers the subscription forms to `ANTHROPIC_API_KEY`, so a
+/// configured deployment key must remove them while a placeholder must defer
+/// to any one of them.
+pub const CLAUDE_API_KEY_ROLE: CredentialRole = CredentialRole {
+    vars: &["ANTHROPIC_API_KEY"],
+    equivalents: &[
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_API_KEY_FILE",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ],
+};
+
 /// The single OpenAI-compatible API-key role used by Qwen and Goose.
 pub const OPENAI_API_KEY_ROLE: CredentialRole = CredentialRole {
     vars: &["OPENAI_API_KEY"],
@@ -218,19 +232,7 @@ impl CredentialRole {
 /// be added to one and forgotten in the other.
 pub fn credential_roles(agent_name: &str) -> &'static [CredentialRole] {
     match agent_name {
-        // `ANTHROPIC_AUTH_TOKEN` and `CLAUDE_CODE_OAUTH_TOKEN` are the
-        // SUBSCRIPTION forms of the same credential — `claude setup-token`
-        // exports the latter — and Claude Code prefers them to an API key. A
-        // developer who is logged in that way has supplied this role, so a
-        // placeholder must not be written into `ANTHROPIC_API_KEY` beside them.
-        "claude" => &[CredentialRole {
-            vars: &["ANTHROPIC_API_KEY"],
-            equivalents: &[
-                "ANTHROPIC_AUTH_TOKEN",
-                "ANTHROPIC_API_KEY_FILE",
-                "CLAUDE_CODE_OAUTH_TOKEN",
-            ],
-        }],
+        "claude" => &[CLAUDE_API_KEY_ROLE],
         "codex" => &[CredentialRole {
             vars: &["OPENAI_API_KEY", "CODEX_API_KEY"],
             equivalents: &["OPENAI_API_KEY_FILE"],
@@ -436,6 +438,44 @@ pub fn credential_env_for_roles(
                 .map(|value| (var.to_string(), value))
         })
         .collect()
+}
+
+/// Apply one credential role at the child-process boundary.
+///
+/// This must run after generic per-launch environment variables have been
+/// applied. [`AgentCredential::Configured`] removes every spelling of this
+/// role from both the inherited environment and earlier
+/// [`std::process::Command::env`] calls, then writes the configured value under
+/// the role's writable names. It cannot affect an independent credential role
+/// because the API accepts exactly one [`CredentialRole`].
+///
+/// [`AgentCredential::Placeholder`] writes only when the operator supplied no
+/// accepted form. [`AgentCredential::Inherit`] writes nothing. In both cases a
+/// real operator value remains byte-for-byte under the name the operator chose;
+/// this local command already inherits the environment and does not need the
+/// reconstruction performed by [`credential_env_for_roles`].
+pub fn apply_credential_role_to_command(
+    command: &mut std::process::Command,
+    role: CredentialRole,
+    credential: &AgentCredential,
+    exported: &dyn Fn(&str) -> Option<String>,
+) {
+    match credential {
+        AgentCredential::Configured(value) => {
+            for name in role.vars.iter().chain(role.equivalents.iter()) {
+                command.env_remove(name);
+            }
+            for name in role.vars {
+                command.env(name, value);
+            }
+        }
+        AgentCredential::Placeholder(value) if !role.is_supplied_by_operator(exported) => {
+            for name in role.vars {
+                command.env(name, value);
+            }
+        }
+        AgentCredential::Placeholder(_) | AgentCredential::Inherit => {}
+    }
 }
 
 #[cfg(test)]

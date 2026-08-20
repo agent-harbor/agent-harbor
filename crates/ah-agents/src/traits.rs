@@ -699,6 +699,28 @@ impl AgentLaunchConfig {
         })
     }
 
+    /// Apply this launch's credential for one role to the final child command.
+    ///
+    /// Callers must invoke this after applying [`Self::env_vars`]. That ordering
+    /// lets a deployment-configured credential suppress same-role aliases from
+    /// both the parent process and per-launch overrides. Taking one role rather
+    /// than an agent name prevents a configured value from suppressing an
+    /// independent role owned by the same agent. Placeholder and inherit
+    /// provenance retain the operator's chosen name and value unchanged.
+    pub fn apply_credential_role_to_command(
+        &self,
+        role: crate::llm_credentials::CredentialRole,
+        command: &mut tokio::process::Command,
+    ) {
+        let credential = self.credential();
+        crate::llm_credentials::apply_credential_role_to_command(
+            command.as_std_mut(),
+            role,
+            &credential,
+            &|name| self.exported_credential(name),
+        );
+    }
+
     pub fn mcp_server(mut self, server: McpServerConfig) -> Self {
         self.mcp_servers.push(server);
         self
