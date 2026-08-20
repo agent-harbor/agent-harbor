@@ -3266,6 +3266,9 @@ early, or take a 429 in the middle of a review round and lose the round.
 - [ ] =reserved= holds a per-role estimate on admission, settled against actual on completion
 - [ ] A graph node that cannot be funded becomes =deferred=, not =failed=, and the Manager is notified
 - [ ] =sdk.budget()= in both language wrappers; =BudgetExhausted= as a typed error
+- [ ] INHERITED FROM M16's verification — =onFailure: fail= does not halt on every path. In =advance_graph=, a node whose =create_sub_session= ERRORS is routed to =mark_deferred= rather than =fail_node=, contradicting the comment beside it claiming it "goes through the same =onFailure= table". A spawn failure is not a funding failure, and calling it one converts a halt into a silent continue
+- [ ] INHERITED FROM M16's verification — =deferred= does not propagate to dependents, so a graph can wedge without reporting itself wedged. Reproduced: =impl= succeeded, =review-a= deferred, =decide= depends on =review-a= ⇒ nothing is admitted, =decide= stays =pending= forever, and the gate reports =converged=false stalled=false=. No convergence is manufactured, but "the gate stalls and reports why" holds only while excluded nodes are LEAVES. M17 owns =deferred=, so it owns this
+- [ ] A wedged graph — no runnable node, not all nodes terminal — reports =stalled= with the blocking node named, rather than sitting =pending= indefinitely
 
 *** Verification
 - [ ] Integration test: a session admitted just under the ceiling runs to completion; the NEXT one is refused. The assertion is that nothing was killed mid-flight — a half-finished implementation session is worse than none, because someone has to work out which half
@@ -3710,6 +3713,8 @@ EVERY DISPATCHED reviewer rather than every read one, and hard-codes
 - [ ] =frame_challenge_open_count= is computed, and an unreadable frame challenge counts as one OPEN challenge rather than zero (the M15 rule, applied where it was missed)
 - [ ] =parse_triaged_findings= distinguishes "read, no findings" from "could not read", and never returns the former for the latter
 - [ ] The 15+ call sites of =convergence_signals= across the Spec, Research and Plan domains are audited, not just the one that motivated the change
+- [ ] INHERITED FROM M16's verification — the reviewer floor now has THREE homes, not one. M16 added =crates/ah-domain-types/src/convergence.rs= as a correct shared definition, but it has exactly ONE consumer (the graph gate): =ledger.ts= still declares its own =MIN_CLEAN_INDEPENDENT_REVIEWERS= and =subsystem_has_converged= still hard-codes the literal =2=. M16 built the HOME and honestly said so; it did not reduce the restatement count. M21 is what makes both existing gates consume it — and until they do, adding a shared definition has made the problem marginally worse, not better
+- [ ] Test: deleting or changing the shared floor makes ALL THREE gates change together. A test that pins only one gate would let the trio drift again, which is the defect rather than the fix
 
 *** Verification
 - [ ] The PROBE case becomes a test: rounds of (1, 1, 2) readable reviewers must produce the SAME verdict from the native and TypeScript gates. It must fail if either gate is changed alone — that divergence is the bug, and a test that only pins the native side would let the pair drift again
