@@ -554,6 +554,7 @@
    :PROPERTIES:
    :status: done
    :completed: 2026-06-30
+   :independent_verification: passed
    :depends_on: M8 M9 M10
    :END:
 
@@ -573,7 +574,7 @@
       description: Native TUI harness captures Grok session events for simple_text scenario
       status: done
       file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
-      notes: Verified 2026-06-30 with =just test-rust-single matrix_native_tui_simple_text=. Grok executed through the Native TUI harness, captured =The answer is 4.= from both the Grok session watcher and output matcher, and reported 1 passed, 0 failed, 0 ignored, with no skipped-tests directory. Supporting Responses stream regression =openai_responses_streaming_text_before_tool_call_is_commentary= also passed with no skipped-tests directory.
+      notes: Independently re-verified 2026-08-19 against Grok 0.2.82. Grok's native single-turn command had correctly captured stdout, but an empty PTY projection erased it before the terminal-output assertion. =drain_pty_output= now preserves real piped command output when no PTY bytes exist, and initialization clears prior-run output. Deterministic regressions =grok_command_output_survives_empty_pty_projection= and =grok_capture_reset_discards_output_from_the_previous_run= passed. The live test requires non-empty terminal output and captures =The answer is 4.= independently from both the session watcher and output matcher; it passed twice consecutively in focused runs, then again in the full package and unqualified workspace runs without a selected-test skip or timeout.
 
     - test_name: test_native_tui_harness_grok_creation
       description: NativeTuiHarness instantiates for Grok when binary and watcher available

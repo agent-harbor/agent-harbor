@@ -6,11 +6,19 @@
 # real `ah plan` gate in front of the ledgers they wrote.
 #
 # It is a sibling of `tests/e2e-tests/loop-modes/scenarios/spec-refine-converges.yaml`
-# and drives the same campaign shape, because the two refine loops share one
-# implementation (`ah-lib/loops/refinement.ts`) and one set of prompt templates
-# (`ah-lib/workflows/spec-refinement/*`). It exists separately because this suite
-# refines TWO projects — `specs/features` (research domain) and `specs/product`
-# (spec domain) — in one repository, while the loop-mode matrix refines one.
+# and drives the same campaign SHAPE. It does not drive the same code: only
+# `ah spec refine` runs the ah-lib loop (`ah-lib/loops/refinement.ts` plus
+# `ah-lib/workflows/spec-refinement/*`). `ah research refine` still runs the
+# NATIVE Rust refinement runtime (`crates/ah-cli/src/spec.rs`,
+# `RefinementDomain::Research`) with its own triage prompt and its own prose
+# parser — the routing is `matches!(self.domain, RefinementDomain::Spec)`, so
+# the Research and Plan domains fall through. An earlier version of this comment
+# claimed the two "share one implementation"; that is not true and may never
+# have been. It is why the triage roles below are split native/ah-lib.
+#
+# It exists separately because this suite refines TWO projects —
+# `specs/features` (research domain) and `specs/product` (spec domain) — in one
+# repository, while the loop-mode matrix refines one.
 #
 # Nothing in the apply prompt says which of the two asked: it names its target as
 # `Architecture.md`, relative to the project directory the editing session runs
@@ -43,10 +51,24 @@ server:
       promptExcludes: 'alpha'
     frame_challenge:
       promptContains: '# Frame Challenge'
+    # TWO triage passes share the `# Un-primed Triage` header and answer in
+    # DIFFERENT shapes, so each is named by a line only its own template carries.
+    #
+    # `ah spec refine` runs the ah-lib loop, which declares an `outputSchema` and
+    # reads a VALIDATED value (`ah-lib/workflows/spec-refinement/unprimed-triage.md`).
+    # `ah research refine` still runs the NATIVE Rust triage
+    # (`crates/ah-cli/src/spec.rs::UNPRIMED_TRIAGE_PROMPT`), which asks for the
+    # older `- STATUS:` prose. Answering one in the other's shape is a silent
+    # zero-finding round, so the two must never share a role.
     triage_accept:
-      promptContains: ['# Un-primed Triage', 'SEVERITY: HIGH']
+      promptContains: ['# Un-primed Triage', 'Judge each review finding', 'SEVERITY: HIGH']
     triage_clean:
-      promptContains: '# Un-primed Triage'
+      promptContains: ['# Un-primed Triage', 'Judge each review finding']
+      promptExcludes: 'SEVERITY: HIGH'
+    triage_accept_native:
+      promptContains: ['# Un-primed Triage', 'Return one item per finding', 'SEVERITY: HIGH']
+    triage_clean_native:
+      promptContains: ['# Un-primed Triage', 'Return one item per finding']
       promptExcludes: 'SEVERITY: HIGH'
     apply:
       promptContains: '# Apply Specification-Refinement Findings'
@@ -171,12 +193,18 @@ timeline:
       - assistant:
           - relativeTime: 10
             content: |
-              - STATUS: ACCEPT
-                SEVERITY: high
-                LOCATION: Architecture.md
-                SECTION: Reliability
-                SUMMARY: Define retry budgets.
-                INSTRUCTION: Specify bounded retries with exponential backoff.
+              {
+                "findings": [
+                  {
+                    "status": "ACCEPT",
+                    "severity": "high",
+                    "location": "Architecture.md",
+                    "section": "Reliability",
+                    "summary": "Define retry budgets.",
+                    "instruction": "Specify bounded retries with exponential backoff."
+                  }
+                ]
+              }
   - *triage_accept_in
   - *triage_accept_out
   - *triage_accept_in
@@ -196,30 +224,86 @@ timeline:
       - assistant:
           - relativeTime: 10
             content: |
+              { "findings": [] }
+  - *triage_clean_in
+  - *triage_clean_out
+  - *triage_clean_in
+  - *triage_clean_out
+  - *triage_clean_in
+  - *triage_clean_out
+  - *triage_clean_in
+  - *triage_clean_out
+  - *triage_clean_in
+  - *triage_clean_out
+  - *triage_clean_in
+  - *triage_clean_out
+  - *triage_clean_in
+  - *triage_clean_out
+  - *triage_clean_in
+  - *triage_clean_out
+  - *triage_clean_in
+  - *triage_clean_out
+
+  # --- the NATIVE triage, in the prose shape that loop still asks for ---------
+  - &triage_accept_native_in
+    role: triage_accept_native
+    userInputs:
+      - relativeTime: 0
+        input: '# Un-primed Triage'
+  - &triage_accept_native_out
+    role: triage_accept_native
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: |
+              - STATUS: ACCEPT
+                SEVERITY: high
+                LOCATION: Architecture.md
+                SECTION: Reliability
+                SUMMARY: Define retry budgets.
+                INSTRUCTION: Specify bounded retries with exponential backoff.
+  - *triage_accept_native_in
+  - *triage_accept_native_out
+  - *triage_accept_native_in
+  - *triage_accept_native_out
+  - *triage_accept_native_in
+  - *triage_accept_native_out
+
+  - &triage_clean_native_in
+    role: triage_clean_native
+    userInputs:
+      - relativeTime: 0
+        input: '# Un-primed Triage'
+  - &triage_clean_native_out
+    role: triage_clean_native
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: |
               - STATUS: ALREADY_PRESENT
                 SEVERITY: low
                 LOCATION: Architecture.md
                 SECTION: Reliability
                 SUMMARY: No new findings.
                 INSTRUCTION: None.
-  - *triage_clean_in
-  - *triage_clean_out
-  - *triage_clean_in
-  - *triage_clean_out
-  - *triage_clean_in
-  - *triage_clean_out
-  - *triage_clean_in
-  - *triage_clean_out
-  - *triage_clean_in
-  - *triage_clean_out
-  - *triage_clean_in
-  - *triage_clean_out
-  - *triage_clean_in
-  - *triage_clean_out
-  - *triage_clean_in
-  - *triage_clean_out
-  - *triage_clean_in
-  - *triage_clean_out
+  - *triage_clean_native_in
+  - *triage_clean_native_out
+  - *triage_clean_native_in
+  - *triage_clean_native_out
+  - *triage_clean_native_in
+  - *triage_clean_native_out
+  - *triage_clean_native_in
+  - *triage_clean_native_out
+  - *triage_clean_native_in
+  - *triage_clean_native_out
+  - *triage_clean_native_in
+  - *triage_clean_native_out
+  - *triage_clean_native_in
+  - *triage_clean_native_out
+  - *triage_clean_native_in
+  - *triage_clean_native_out
+  - *triage_clean_native_in
+  - *triage_clean_native_out
 
   # --- the apply session -------------------------------------------------------
   #

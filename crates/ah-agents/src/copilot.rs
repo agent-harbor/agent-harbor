@@ -423,10 +423,14 @@ impl AgentExecutor for CopilotAgent {
 
         let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
 
+        // Copilot 1.0.40 resolves its live config and session-state root from
+        // COPILOT_HOME, falling back to Node's `os.homedir()/.copilot`.
+        // Publish both platform home variables as a defense-in-depth fallback;
+        // XDG_CONFIG_HOME/XDG_STATE_HOME are used only by Copilot's migration
+        // code and are not native state roots.
         cmd.env("HOME", &config.home_dir);
-
-        cmd.env("XDG_CONFIG_HOME", &config.home_dir);
-        cmd.env("XDG_STATE_HOME", &config.home_dir);
+        cmd.env("USERPROFILE", &config.home_dir);
+        cmd.env("COPILOT_HOME", config.home_dir.join(".copilot"));
 
         cmd.current_dir(&config.working_dir);
 
@@ -821,8 +825,108 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_prepare_launch_publishes_the_real_cross_platform_copilot_home()
+    -> anyhow::Result<()> {
+        let log_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-logs/copilot-launch");
+        std::fs::create_dir_all(&log_dir)?;
+        let log_path = log_dir.join(format!(
+            "isolated-copilot-home-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let agent = CopilotAgent::new();
+        let temp_home = tempfile::TempDir::new()?;
+        let temp_working = tempfile::TempDir::new()?;
+        let config = interactive_copilot_launch_config(temp_home.path(), temp_working.path());
+        let command = agent.prepare_launch(config).await?;
+        let envs = command
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value.map(|value| {
+                    (
+                        key.to_string_lossy().into_owned(),
+                        value.to_string_lossy().into_owned(),
+                    )
+                })
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        std::fs::write(&log_path, format!("envs={envs:#?}\n"))?;
+        let home = temp_home.path().to_string_lossy();
+        let copilot_home = temp_home.path().join(".copilot").to_string_lossy().into_owned();
+        anyhow::ensure!(
+            envs.get("HOME").map(String::as_str) == Some(home.as_ref())
+                && envs.get("USERPROFILE").map(String::as_str) == Some(home.as_ref())
+                && envs.get("COPILOT_HOME").map(String::as_str) == Some(copilot_home.as_str()),
+            "Copilot child can escape its isolated native home; log={}",
+            log_path.display()
+        );
+        anyhow::ensure!(
+            !envs.contains_key("XDG_CONFIG_HOME") && !envs.contains_key("XDG_STATE_HOME"),
+            "Copilot migration variables were mistaken for live state roots; log={}",
+            log_path.display()
+        );
+        Ok(())
+    }
+
     fn command_args(cmd: &Command) -> Vec<String> {
         cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect()
+    }
+
+    fn command_envs(cmd: &Command) -> std::collections::HashMap<String, String> {
+        cmd.as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.to_string_lossy().into_owned(),
+                    value?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn placeholder_after_agent_launch_config_preserves_both_copilot_credential_roles() {
+        let agent = CopilotAgent::new();
+        let home = tempfile::TempDir::new().unwrap();
+        let work = tempfile::TempDir::new().unwrap();
+        let mut config = interactive_copilot_launch_config(home.path(), work.path());
+        config.interactive = false;
+        config.api_server = Some("http://127.0.0.1:18081/v1".to_string());
+        config.api_key = Some("ah-proxy-managed".to_string());
+        config.api_key_is_placeholder = true;
+        config.env_vars = vec![
+            (
+                "GITHUB_TOKEN".to_string(),
+                "operator-github-token".to_string(),
+            ),
+            (
+                "COPILOT_PROVIDER_API_KEY".to_string(),
+                "operator-provider-key".to_string(),
+            ),
+        ];
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let envs = command_envs(&cmd);
+        assert_eq!(
+            envs.get("GH_TOKEN").map(String::as_str),
+            Some("operator-github-token")
+        );
+        assert_eq!(
+            envs.get("GITHUB_TOKEN").map(String::as_str),
+            Some("operator-github-token")
+        );
+        assert_eq!(
+            envs.get("COPILOT_PROVIDER_API_KEY").map(String::as_str),
+            Some("operator-provider-key")
+        );
+        assert_eq!(
+            envs.get("COPILOT_PROVIDER_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:18081/v1")
+        );
+        assert!(envs.values().all(|value| value != "ah-proxy-managed"));
     }
 
     /// Verifies version parsing from "copilot version X.Y.Z" format.

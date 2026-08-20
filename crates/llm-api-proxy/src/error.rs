@@ -30,6 +30,17 @@ pub enum Error {
     #[error("Scenario playback error: {message}")]
     Scenario { message: String },
 
+    /// The scenario FILE is wrong, as opposed to the request not matching it.
+    ///
+    /// Playback answers a request it cannot place with a minimal response,
+    /// which is right for "this turn is not in the script" and wrong for "this
+    /// script cannot be played": an unresolvable `${…}` placeholder is a typo,
+    /// and degrading it to an empty answer hides the cause a long way from the
+    /// symptom — a file written where the loop is not looking, with no
+    /// explanation attached. This variant is never absorbed by that fallback.
+    #[error("Scenario authoring error: {message}")]
+    ScenarioAuthoring { message: String },
+
     #[error("Authentication error: {message}")]
     Authentication { message: String },
 

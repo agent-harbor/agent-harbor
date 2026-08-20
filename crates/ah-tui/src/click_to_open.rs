@@ -109,8 +109,11 @@ pub fn build_open_command(
     line: Option<u32>,
     col: Option<u32>,
 ) -> Vec<String> {
+    let Ok(words) = shell_words::split(template) else {
+        return Vec::new();
+    };
     let mut argv = Vec::new();
-    for word in template.split_whitespace() {
+    for word in &words {
         if let Some(rendered) = render_word(word, file, line, col) {
             if !rendered.is_empty() {
                 argv.push(rendered);
@@ -327,5 +330,19 @@ mod tests {
             build_open_command("code -g {file}:{line}:{col}", "a/b.rs", None, None),
             vec!["code", "-g", "a/b.rs"]
         );
+    }
+
+    #[test]
+    fn build_preserves_quoted_argv_and_rejects_malformed_templates() {
+        assert_eq!(
+            build_open_command(
+                "sh -c 'cat \"$1\"; cat' sh {file}",
+                "notes with spaces.txt",
+                None,
+                None,
+            ),
+            vec!["sh", "-c", "cat \"$1\"; cat", "sh", "notes with spaces.txt",]
+        );
+        assert!(build_open_command("editor '{file}", "notes.txt", None, None).is_empty());
     }
 }

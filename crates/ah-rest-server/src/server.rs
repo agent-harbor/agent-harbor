@@ -816,6 +816,10 @@ impl Server {
                 "/tasks/:id/sub-sessions",
                 post(handlers::sdk::spawn_sub_session),
             )
+            // A session declares what it produced, validated synchronously
+            // against the `outputSchema` it was spawned with. See
+            // `handlers::sdk::submit_result`.
+            .route("/sessions/:id/result", post(handlers::sdk::submit_result))
             .route("/tasks/:id/loop-state", get(handlers::sdk::read_loop_state))
             .route(
                 "/tasks/:id/loop-state",

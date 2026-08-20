@@ -226,7 +226,22 @@ impl AgentExecutor for QwenAgent {
 
         let api_server = Self::env_or_config(&config.api_server, "OPENAI_BASE_URL")
             .or_else(|| std::env::var("OPENAI_API_BASE").ok());
-        let api_key = Self::env_or_config(&config.api_key, "OPENAI_API_KEY");
+        let api_key = config
+            .credential_for_var_in_roles(
+                &[crate::llm_credentials::OPENAI_API_KEY_ROLE],
+                "OPENAI_API_KEY",
+            )
+            // An unproxied launch keeps Qwen's historical ambient-key behavior.
+            // `Inherit` deliberately returns no explicit value from the shared
+            // precedence helper, but Qwen also uses this value for its CLI flag.
+            .or_else(|| {
+                config
+                    .api_key
+                    .is_none()
+                    .then(|| std::env::var("OPENAI_API_KEY").ok())
+                    .flatten()
+                    .filter(|value| !value.trim().is_empty())
+            });
         let use_openai = api_server.is_some() || api_key.is_some();
 
         if use_openai {
@@ -476,6 +491,38 @@ mod tests {
         assert_eq!(
             envs.get("QWEN_DEFAULT_AUTH_TYPE").map(String::as_str),
             Some("openai")
+        );
+    }
+
+    #[tokio::test]
+    async fn placeholder_api_key_preserves_operator_key_on_qwen_argv_and_env() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = QwenAgent::new();
+        let mut config = test_config(home.path(), work.path());
+        config.api_key = Some("ah-proxy-managed".to_string());
+        config.api_key_is_placeholder = true;
+        config.env_vars.push(("OPENAI_API_KEY".to_string(), "operator-key".to_string()));
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let envs: std::collections::HashMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.to_string_lossy().into_owned(),
+                    value?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+
+        assert!(args.windows(2).any(|pair| pair == ["--openai-api-key", "operator-key"]));
+        assert!(!args.iter().any(|arg| arg == "ah-proxy-managed"));
+        assert_eq!(
+            envs.get("OPENAI_API_KEY").map(String::as_str),
+            Some("operator-key")
         );
     }
 

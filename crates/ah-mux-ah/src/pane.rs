@@ -13,14 +13,20 @@
 //! This module is fully functional on Unix. On other platforms, the pane can be
 //! created and inspected but PTY operations (spawn, read, write) return errors.
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 use std::collections::HashMap;
 #[cfg(unix)]
-use std::ffi::CString;
+use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
+use std::fs::File;
 use std::io;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+#[cfg(unix)]
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
+#[cfg(unix)]
+use std::process::{Child, Command, Stdio};
 #[cfg(unix)]
 use std::sync::Arc;
 #[cfg(unix)]
@@ -32,8 +38,8 @@ use nix::pty::{Winsize, openpty};
 #[cfg(unix)]
 use nix::sys::signal::{self, Signal};
 #[cfg(unix)]
-use nix::unistd::{self, ForkResult, Pid};
-#[cfg(unix)]
+use nix::unistd::{self, Pid};
+#[cfg(all(unix, not(target_os = "linux")))]
 use sysinfo::{Pid as SysPid, ProcessStatus, System};
 use tokio::sync::mpsc;
 use tracing::instrument;
@@ -41,6 +47,9 @@ use tracing::instrument;
 use tracing::{debug, info, warn};
 
 use crate::layout::PaneId;
+
+#[cfg(unix)]
+const EXIT_OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(250);
 
 /// Error type for pane operations
 #[derive(thiserror::Error, Debug)]
@@ -96,65 +105,150 @@ fn process_identity(pid: Pid, start_time: u64, depth: usize) -> ProcessIdentity 
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct LinuxProcessSnapshot {
+    start_time: u64,
+    state: u8,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_snapshot(pid: Pid) -> io::Result<LinuxProcessSnapshot> {
+    let stat = std::fs::read(format!("/proc/{}/stat", pid.as_raw()))?;
+    let close = stat
+        .windows(2)
+        .rposition(|window| window == b") ")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed /proc stat"))?;
+    let fields = std::str::from_utf8(&stat[close + 2..])
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>();
+    if fields.len() < 20 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated /proc stat",
+        ));
+    }
+    Ok(LinuxProcessSnapshot {
+        state: fields[0].as_bytes()[0],
+        start_time: fields[19]
+            .parse()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+    })
+}
+
 #[cfg(unix)]
 fn snapshot_process_tree(root: Pid) -> Vec<ProcessIdentity> {
-    let system = System::new_all();
-    let root_sys = SysPid::from_u32(root.as_raw() as u32);
-    let Some(root_process) = system.process(root_sys) else {
-        return Vec::new();
-    };
-
-    let mut depths = HashMap::from([(root_sys, 0usize)]);
-    loop {
-        let mut found = false;
-        for (pid, process) in system.processes() {
-            if depths.contains_key(pid) {
+    #[cfg(target_os = "linux")]
+    {
+        let mut identities = Vec::new();
+        let mut pending = vec![(root, 0usize)];
+        while let Some((pid, depth)) = pending.pop() {
+            if identities.iter().any(|identity: &ProcessIdentity| identity.pid == pid) {
                 continue;
             }
-            let Some(parent) = process.parent() else {
+            let Ok(snapshot) = linux_process_snapshot(pid) else {
                 continue;
             };
-            let Some(parent_depth) = depths.get(&parent).copied() else {
-                continue;
-            };
-            depths.insert(*pid, parent_depth + 1);
-            found = true;
-        }
-        if !found {
-            break;
-        }
-    }
-
-    let mut identities = depths
-        .into_iter()
-        .filter_map(|(pid, depth)| {
-            let process = system.process(pid)?;
-            Some(process_identity(
-                Pid::from_raw(i32::try_from(pid.as_u32()).ok()?),
-                process.start_time(),
-                depth,
+            identities.push(process_identity(pid, snapshot.start_time, depth));
+            let children = std::fs::read_to_string(format!(
+                "/proc/{pid}/task/{pid}/children",
+                pid = pid.as_raw()
             ))
-        })
-        .collect::<Vec<_>>();
-    identities.sort_by_key(|identity| std::cmp::Reverse(identity.depth));
-
-    if !identities.iter().any(|identity| identity.pid == root) {
-        identities.push(process_identity(root, root_process.start_time(), 0));
+            .unwrap_or_default();
+            for child in children.split_ascii_whitespace() {
+                let Ok(child) = child.parse::<i32>() else {
+                    continue;
+                };
+                pending.push((Pid::from_raw(child), depth + 1));
+            }
+        }
+        identities.sort_by_key(|identity| std::cmp::Reverse(identity.depth));
+        identities
     }
-    identities
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let system = System::new_all();
+        let root_sys = SysPid::from_u32(root.as_raw() as u32);
+        let Some(root_process) = system.process(root_sys) else {
+            return Vec::new();
+        };
+
+        let mut depths = HashMap::from([(root_sys, 0usize)]);
+        loop {
+            let mut found = false;
+            for (pid, process) in system.processes() {
+                if depths.contains_key(pid) {
+                    continue;
+                }
+                let Some(parent) = process.parent() else {
+                    continue;
+                };
+                let Some(parent_depth) = depths.get(&parent).copied() else {
+                    continue;
+                };
+                depths.insert(*pid, parent_depth + 1);
+                found = true;
+            }
+            if !found {
+                break;
+            }
+        }
+
+        let mut identities = depths
+            .into_iter()
+            .filter_map(|(pid, depth)| {
+                let process = system.process(pid)?;
+                Some(process_identity(
+                    Pid::from_raw(i32::try_from(pid.as_u32()).ok()?),
+                    process.start_time(),
+                    depth,
+                ))
+            })
+            .collect::<Vec<_>>();
+        identities.sort_by_key(|identity| std::cmp::Reverse(identity.depth));
+
+        if !identities.iter().any(|identity| identity.pid == root) {
+            identities.push(process_identity(root, root_process.start_time(), 0));
+        }
+        identities
+    }
 }
 
 #[cfg(unix)]
 fn surviving_processes(identities: &[ProcessIdentity]) -> Vec<ProcessIdentity> {
-    let system = System::new_all();
-    identities
-        .iter()
-        .filter(|identity| process_identity_is_current(&system, identity))
-        .cloned()
-        .collect()
+    #[cfg(target_os = "linux")]
+    {
+        identities
+            .iter()
+            .filter(|identity| process_identity_is_current(identity))
+            .cloned()
+            .collect()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let system = System::new_all();
+        identities
+            .iter()
+            .filter(|identity| process_identity_is_current(&system, identity))
+            .cloned()
+            .collect()
+    }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+fn process_identity_is_current(identity: &ProcessIdentity) -> bool {
+    let raw_pid = identity.pid.as_raw();
+    raw_pid > 1
+        && raw_pid != unistd::getpid().as_raw()
+        && linux_process_snapshot(identity.pid).is_ok_and(|snapshot| {
+            snapshot.start_time == identity.start_time && !matches!(snapshot.state, b'X' | b'Z')
+        })
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
 fn process_identity_is_current(system: &System, identity: &ProcessIdentity) -> bool {
     let raw_pid = identity.pid.as_raw();
     if raw_pid <= 1 || raw_pid == unistd::getpid().as_raw() {
@@ -181,8 +275,7 @@ fn signal_process_identity(identity: &ProcessIdentity, signal_kind: Signal) -> b
 
         match &identity.pidfd {
             Ok(pidfd) => {
-                let system = System::new_all();
-                return process_identity_is_current(&system, identity)
+                return process_identity_is_current(identity)
                     && pidfd.send_signal(signal_kind as i32).is_ok();
             }
             Err(PidFdError::NotSupported) => {}
@@ -193,30 +286,25 @@ fn signal_process_identity(identity: &ProcessIdentity, signal_kind: Signal) -> b
     // Other Unix kernels do not offer a portable pidfd equivalent. Refresh
     // identity immediately before the positive-PID signal so a stale snapshot
     // is never knowingly applied to a replacement process.
-    let system = System::new_all();
-    process_identity_is_current(&system, identity)
-        && signal::kill(identity.pid, signal_kind).is_ok()
+    #[cfg(not(target_os = "linux"))]
+    {
+        let system = System::new_all();
+        process_identity_is_current(&system, identity)
+            && signal::kill(identity.pid, signal_kind).is_ok()
+    }
+
+    #[cfg(target_os = "linux")]
+    false
 }
 
 #[cfg(unix)]
-fn send_tree_signal(
-    root: Pid,
-    identities: &[ProcessIdentity],
-    signal_kind: Signal,
-    signal_root: bool,
-) {
-    // The pane child creates a new session and is normally its process-group
-    // leader. Validate that ownership before using a negative PID: if session
-    // setup failed, the child can still share the caller's process group and a
-    // blind group signal would terminate Agent Harbor itself. The identity walk
-    // below remains the fallback and also reaches descendants that daemonized.
-    if signal_root {
-        let _ = ah_recorder::signal_pty_process(root.as_raw() as u32, signal_kind as libc::c_int);
-    }
+fn send_tree_signal(identities: &[ProcessIdentity], signal_kind: Signal) {
+    // Never retain or signal a negative process-group ID here. A pane can remain
+    // open after its leader exits, at which point that numeric group can be
+    // reused. Every signal is instead tied to the process identity captured
+    // while the owned child was still alive.
     for identity in identities {
-        if identity.pid != root {
-            let _ = signal_process_identity(identity, signal_kind);
-        }
+        let _ = signal_process_identity(identity, signal_kind);
     }
 }
 
@@ -245,9 +333,19 @@ pub struct AhPane {
     #[cfg(unix)]
     master_fd: Option<OwnedFd>,
 
-    /// Child process ID
+    /// Owned child process handle. Retaining the handle makes every exit path
+    /// reapable without recreating ownership from a numeric PID.
     #[cfg(unix)]
-    child_pid: Option<Pid>,
+    child: Option<Child>,
+
+    /// The PTY reached EOF (or the platform's equivalent EIO condition).
+    #[cfg(unix)]
+    pty_closed: bool,
+
+    /// Child exit and final PTY delivery are independent kernel events. Keep
+    /// draining for a bounded interval after reaping the child.
+    #[cfg(unix)]
+    exit_output_deadline: Option<Instant>,
 
     /// Current state of the pane
     state: PaneState,
@@ -278,7 +376,11 @@ impl AhPane {
             #[cfg(unix)]
             master_fd: None,
             #[cfg(unix)]
-            child_pid: None,
+            child: None,
+            #[cfg(unix)]
+            pty_closed: true,
+            #[cfg(unix)]
+            exit_output_deadline: None,
             state: PaneState::NotStarted,
             title: String::new(),
             cwd: None,
@@ -337,6 +439,23 @@ impl AhPane {
     #[cfg(unix)]
     pub fn master_fd(&self) -> Option<RawFd> {
         self.master_fd.as_ref().map(|fd| fd.as_raw_fd())
+    }
+
+    /// Whether this pane currently owns a PTY master to read from.
+    ///
+    /// The descriptor itself (`master_fd`) is a Unix concept and only compiles
+    /// there, so callers that merely need "is there anything to drain" must ask
+    /// this instead — otherwise they build on Unix and fail to compile on
+    /// Windows. Non-Unix panes never spawn a PTY, so this is always false there.
+    pub fn has_pty(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.master_fd.is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 
     /// Check if the pane process is running
@@ -449,138 +568,141 @@ impl AhPane {
         cwd: Option<&Path>,
         env: Option<&[(&str, &str)]>,
     ) -> Result<(), PaneError> {
-        info!("Spawning process in pane");
+        let shell = std::env::var_os("SHELL").unwrap_or_else(|| OsString::from("/bin/sh"));
+        let mut process = Command::new(shell);
+        if let Some(command) = command {
+            process.arg("-c").arg(command);
+        }
+        self.spawn_process(process, cwd, env)
+    }
 
-        // Create the PTY pair
+    /// Spawn an executable and argument vector directly in this pane.
+    ///
+    /// Unlike [`Self::spawn`], this method never asks a shell to reinterpret the
+    /// arguments. Use it when arguments contain workspace-controlled values such
+    /// as file names.
+    pub fn spawn_argv(
+        &mut self,
+        program: &OsStr,
+        args: &[OsString],
+        cwd: Option<&Path>,
+        env: Option<&[(&str, &str)]>,
+    ) -> Result<(), PaneError> {
+        let mut process = Command::new(program);
+        process.args(args);
+        self.spawn_process(process, cwd, env)
+    }
+
+    fn spawn_process(
+        &mut self,
+        mut process: Command,
+        cwd: Option<&Path>,
+        env: Option<&[(&str, &str)]>,
+    ) -> Result<(), PaneError> {
+        info!(?process, "Spawning process in pane");
+
         let winsize = Winsize {
             ws_row: self.rows,
             ws_col: self.cols,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-
         let pty_result =
             openpty(Some(&winsize), None).map_err(|e| PaneError::PtyCreation(e.to_string()))?;
-
         let master_fd = pty_result.master;
-        let slave_fd = pty_result.slave;
+        let master_raw_fd = master_fd.as_raw_fd();
 
-        // Fork to create child process
-        // SAFETY: We're calling fork which is safe in a single-threaded context.
-        // After fork, the child immediately execs, which is the safe pattern.
-        match unsafe { unistd::fork() } {
-            Ok(ForkResult::Child) => {
-                // Child process
-                drop(master_fd); // Close master in child
-
-                // Create a new session and set controlling terminal
-                unistd::setsid().ok();
-
-                // Set the slave as the controlling terminal
-                // SAFETY: TIOCSCTTY is a valid ioctl for setting controlling terminal
-                unsafe {
-                    libc::ioctl(slave_fd.as_raw_fd(), libc::TIOCSCTTY as _, 0);
-                }
-
-                // Duplicate slave to stdin, stdout, stderr
-                // SAFETY: dup2 is a standard POSIX function that duplicates file descriptors
-                unsafe {
-                    libc::dup2(slave_fd.as_raw_fd(), libc::STDIN_FILENO);
-                    libc::dup2(slave_fd.as_raw_fd(), libc::STDOUT_FILENO);
-                    libc::dup2(slave_fd.as_raw_fd(), libc::STDERR_FILENO);
-                }
-
-                // Close the original slave fd if it's not one of 0, 1, 2
-                if slave_fd.as_raw_fd() > 2 {
-                    drop(slave_fd);
-                }
-
-                // Change working directory if specified
-                if let Some(dir) = cwd {
-                    std::env::set_current_dir(dir).ok();
-                }
-
-                // Set additional environment variables
-                if let Some(vars) = env {
-                    for (key, value) in vars {
-                        std::env::set_var(key, value);
-                    }
-                }
-
-                // Set TERM environment variable
-                std::env::set_var("TERM", "xterm-256color");
-
-                // Determine the command to run
-                let shell = command
-                    .map(|s| s.to_string())
-                    .or_else(|| std::env::var("SHELL").ok())
-                    .unwrap_or_else(|| "/bin/sh".to_string());
-
-                // Execute the command
-                let c_shell = CString::new(shell.as_str()).unwrap();
-                let c_args: Vec<CString> = vec![c_shell.clone()];
-                let c_args_refs: Vec<&std::ffi::CStr> =
-                    c_args.iter().map(|s| s.as_c_str()).collect();
-
-                // If there's a custom command, run it via shell -c
-                if let Some(cmd) = command {
-                    let c_flag = CString::new("-c").unwrap();
-                    let c_cmd = CString::new(cmd).unwrap();
-                    let shell_cstr = CString::new(
-                        std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string()),
-                    )
-                    .unwrap();
-                    let args: Vec<&std::ffi::CStr> =
-                        vec![shell_cstr.as_c_str(), c_flag.as_c_str(), c_cmd.as_c_str()];
-                    unistd::execvp(&shell_cstr, &args).ok();
-                } else {
-                    unistd::execvp(&c_shell, &c_args_refs).ok();
-                }
-
-                // If exec fails, exit
-                std::process::exit(127);
-            }
-            Ok(ForkResult::Parent { child }) => {
-                // Parent process
-                drop(slave_fd); // Close slave in parent
-
-                self.child_pid = Some(child);
-                self.master_fd = Some(master_fd);
-                self.state = PaneState::Running;
-                self.cwd = cwd.map(|p| p.to_string_lossy().to_string());
-
-                // Set up the write reply callback for terminal queries
-                let master_raw_fd = self.master_fd.as_ref().unwrap().as_raw_fd();
-
-                // Put the master PTY in non-blocking mode so `read_and_process`
-                // honors its documented non-blocking contract (returns
-                // `WouldBlock` → `Ok(0)` instead of blocking the caller's
-                // render/pump loop while the child is alive with no pending
-                // output). Without this the `WouldBlock` branch is unreachable and
-                // a live pump would stall on the first empty read.
-                // SAFETY: `master_raw_fd` is a valid open fd owned by this pane.
-                unsafe {
-                    let flags = libc::fcntl(master_raw_fd, libc::F_GETFL);
-                    if flags >= 0 {
-                        libc::fcntl(master_raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                    }
-                }
-                self.terminal_state.set_write_reply(Arc::new(move |data| {
-                    // SAFETY: We're writing to a valid file descriptor
-                    unsafe {
-                        libc::write(
-                            master_raw_fd,
-                            data.as_ptr() as *const libc::c_void,
-                            data.len(),
-                        );
-                    }
-                }));
-
-                debug!(pid = %child, "Child process spawned");
-                Ok(())
-            }
-            Err(e) => Err(PaneError::Fork(e.to_string())),
+        // The parent-only master must not leak into this or any later child.
+        // An inherited master keeps the PTY alive after every slave closes and
+        // prevents the compositor from observing completion.
+        // SAFETY: `master_raw_fd` is the valid descriptor returned by openpty.
+        let descriptor_flags = unsafe { libc::fcntl(master_raw_fd, libc::F_GETFD) };
+        if descriptor_flags < 0 {
+            return Err(PaneError::Io(io::Error::last_os_error()));
         }
+        // SAFETY: the descriptor remains open and FD_CLOEXEC is a valid F_SETFD
+        // flag combined with the descriptor's existing flags.
+        if unsafe {
+            libc::fcntl(
+                master_raw_fd,
+                libc::F_SETFD,
+                descriptor_flags | libc::FD_CLOEXEC,
+            )
+        } < 0
+        {
+            return Err(PaneError::Io(io::Error::last_os_error()));
+        }
+
+        // A blocking master would freeze the render loop whenever a live child
+        // has no pending output. Configure it before spawning so an fcntl error
+        // cannot leave an unowned child behind.
+        // SAFETY: `master_raw_fd` is the valid descriptor returned by openpty.
+        let flags = unsafe { libc::fcntl(master_raw_fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(PaneError::Io(io::Error::last_os_error()));
+        }
+        // SAFETY: `master_raw_fd` remains open and `flags | O_NONBLOCK` is a
+        // valid F_SETFL value derived from its current flags.
+        if unsafe { libc::fcntl(master_raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(PaneError::Io(io::Error::last_os_error()));
+        }
+
+        if let Some(cwd) = cwd {
+            process.current_dir(cwd);
+        }
+        if let Some(env) = env {
+            process.envs(env.iter().copied());
+        }
+        process.env("TERM", "xterm-256color");
+
+        let slave_file = File::from(pty_result.slave);
+        let slave_stdin = slave_file.try_clone()?;
+        let slave_stdout = slave_file.try_clone()?;
+        process
+            .stdin(Stdio::from(slave_stdin))
+            .stdout(Stdio::from(slave_stdout))
+            .stderr(Stdio::from(slave_file));
+
+        // `Command` prepares argv, environment, cwd, and stdio before fork. The
+        // only child-side callback is this async-signal-safe session/TTY setup;
+        // doing Rust allocation or environment mutation after a raw fork can
+        // deadlock when another thread held the corresponding runtime lock.
+        // SAFETY: pre_exec is restricted to libc calls documented as safe in
+        // the post-fork child. Stdin has already been connected to the PTY slave.
+        unsafe {
+            process.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let child = process.spawn()?;
+        let pid = child.id();
+        self.child = Some(child);
+        self.master_fd = Some(master_fd);
+        self.pty_closed = false;
+        self.exit_output_deadline = None;
+        self.state = PaneState::Running;
+        self.cwd = cwd.map(|path| path.to_string_lossy().into_owned());
+        self.terminal_state.set_write_reply(Arc::new(move |data| {
+            // SAFETY: the callback is owned by the pane's terminal state and the
+            // pane retains the corresponding master descriptor for its lifetime.
+            unsafe {
+                libc::write(
+                    master_raw_fd,
+                    data.as_ptr() as *const libc::c_void,
+                    data.len(),
+                );
+            }
+        }));
+
+        debug!(pid, "Child process spawned");
+        Ok(())
     }
 
     /// Read available data from the PTY and process it through the terminal state
@@ -601,11 +723,18 @@ impl AhPane {
             if errno.kind() == io::ErrorKind::WouldBlock {
                 return Ok(0);
             }
+            // Linux reports EIO after the final PTY slave closes; other Unix
+            // systems generally report EOF. Both mean output is fully drained.
+            if errno.raw_os_error() == Some(libc::EIO) {
+                self.close_master_pty();
+                self.check_child_status();
+                return Ok(0);
+            }
             return Err(PaneError::Io(errno));
         }
 
         if n == 0 {
-            // EOF - child process has exited
+            self.close_master_pty();
             self.check_child_status();
             return Ok(0);
         }
@@ -634,7 +763,7 @@ impl AhPane {
     /// Resize the PTY and signal the child process
     fn resize_pty(&mut self, cols: u16, rows: u16) {
         // Send SIGWINCH to the child process and resize the PTY
-        if let (Some(master_fd), Some(pid)) = (&self.master_fd, self.child_pid) {
+        if let (Some(master_fd), Some(pid)) = (&self.master_fd, self.child_pid()) {
             let winsize = Winsize {
                 ws_row: rows,
                 ws_col: cols,
@@ -664,40 +793,63 @@ impl AhPane {
 
     /// Check and update the child process status
     pub fn check_child_status(&mut self) {
-        if let Some(pid) = self.child_pid {
-            use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
-
-            match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
-                Ok(WaitStatus::Exited(_, code)) => {
-                    info!(pid = %pid, code, "Child process exited");
-                    self.state = PaneState::Exited(code);
-                    self.child_pid = None;
-                }
-                Ok(WaitStatus::Signaled(_, signal, _)) => {
-                    info!(pid = %pid, signal = %signal, "Child process killed by signal");
-                    self.state = PaneState::Signaled(signal as i32);
-                    self.child_pid = None;
-                }
-                Ok(WaitStatus::StillAlive) => {
-                    // Child is still running
-                }
-                Ok(status) => {
-                    debug!(pid = %pid, ?status, "Child process status changed");
-                }
-                Err(e) => {
-                    // ECHILD means no child process exists
-                    if e == nix::Error::ECHILD {
-                        self.state = PaneState::Exited(0);
-                        self.child_pid = None;
-                    }
-                }
+        let Some(child) = self.child.as_mut() else {
+            return;
+        };
+        let pid = child.id();
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                self.state = match (status.code(), status.signal()) {
+                    (Some(code), _) => PaneState::Exited(code),
+                    (None, Some(signal)) => PaneState::Signaled(signal),
+                    (None, None) => PaneState::Exited(0),
+                };
+                info!(pid, ?status, "Child process exited");
+                self.child = None;
+                self.exit_output_deadline = Some(Instant::now() + EXIT_OUTPUT_DRAIN_GRACE);
             }
+            Ok(None) => {}
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
+                self.state = PaneState::Exited(0);
+                self.child = None;
+                self.exit_output_deadline = Some(Instant::now() + EXIT_OUTPUT_DRAIN_GRACE);
+            }
+            Err(error) => warn!(pid, %error, "Failed to query pane child status"),
         }
+    }
+
+    fn child_pid(&self) -> Option<Pid> {
+        self.child.as_ref().map(|child| Pid::from_raw(child.id() as i32))
+    }
+
+    /// Whether an exited pane has delivered all available PTY output and can
+    /// be removed. Calling this after the grace interval closes the descriptor
+    /// and invalidates the terminal reply callback before the fd can be reused.
+    pub fn output_drain_complete(&mut self) -> bool {
+        if self.is_running() {
+            return false;
+        }
+        let deadline_elapsed =
+            self.exit_output_deadline.is_none_or(|deadline| Instant::now() >= deadline);
+        if self.pty_closed || deadline_elapsed {
+            self.close_master_pty();
+            return true;
+        }
+        false
+    }
+
+    fn close_master_pty(&mut self) {
+        // The parser may issue replies while consuming terminal queries. Clear
+        // its raw-fd callback before closing so a later parse cannot write into
+        // an unrelated file that reused the descriptor number.
+        self.terminal_state.set_write_reply(Arc::new(|_| {}));
+        self.master_fd = None;
+        self.pty_closed = true;
     }
 
     /// Kill the child process
     pub fn kill(&mut self) -> Result<(), PaneError> {
-        let Some(root_pid) = self.child_pid else {
+        let Some(root_pid) = self.child_pid() else {
             return Ok(());
         };
 
@@ -705,8 +857,8 @@ impl AhPane {
         // exits, daemonized helpers are reparented and can no longer be found by
         // walking the root's process tree.
         let identities = snapshot_process_tree(root_pid);
-        self.master_fd = None;
-        send_tree_signal(root_pid, &identities, Signal::SIGTERM, true);
+        self.close_master_pty();
+        send_tree_signal(&identities, Signal::SIGTERM);
 
         let graceful_deadline = Instant::now() + Duration::from_secs(1);
         let mut survivors;
@@ -720,12 +872,7 @@ impl AhPane {
         }
 
         if !survivors.is_empty() {
-            send_tree_signal(
-                root_pid,
-                &survivors,
-                Signal::SIGKILL,
-                self.child_pid.is_some(),
-            );
+            send_tree_signal(&survivors, Signal::SIGKILL);
             let force_deadline = Instant::now() + Duration::from_secs(1);
             loop {
                 self.check_child_status();
@@ -741,13 +888,13 @@ impl AhPane {
         // kernel a bounded window to publish the exit; this final call performs
         // the reap and updates pane state.
         self.check_child_status();
-        if survivors.is_empty() && self.child_pid.is_none() {
+        if survivors.is_empty() && self.child.is_none() {
             return Ok(());
         }
 
         let mut remaining =
             survivors.iter().map(|identity| identity.pid.as_raw()).collect::<Vec<_>>();
-        if self.child_pid.is_some() && !remaining.contains(&root_pid.as_raw()) {
+        if self.child.is_some() && !remaining.contains(&root_pid.as_raw()) {
             remaining.push(root_pid.as_raw());
         }
         Err(PaneError::ProcessTermination(format!(
@@ -761,7 +908,7 @@ impl AhPane {
 impl Drop for AhPane {
     fn drop(&mut self) {
         // Try to gracefully terminate the child process
-        if self.child_pid.is_some() {
+        if self.child.is_some() {
             if let Err(error) = self.kill() {
                 warn!(%error, pane_id = %self.id, "Failed to terminate pane process tree during drop");
             }
@@ -784,6 +931,19 @@ impl AhPane {
         ))
     }
 
+    /// Direct argv spawning is not supported on this platform.
+    pub fn spawn_argv(
+        &mut self,
+        _program: &std::ffi::OsStr,
+        _args: &[std::ffi::OsString],
+        _cwd: Option<&Path>,
+        _env: Option<&[(&str, &str)]>,
+    ) -> Result<(), PaneError> {
+        Err(PaneError::PtyCreation(
+            "PTY operations are not supported on this platform".to_string(),
+        ))
+    }
+
     /// Read is not supported on this platform.
     pub fn read_and_process(&mut self) -> Result<usize, PaneError> {
         Err(PaneError::NotRunning)
@@ -796,6 +956,11 @@ impl AhPane {
 
     /// No-op on non-Unix platforms.
     pub fn check_child_status(&mut self) {}
+
+    /// Non-Unix panes never own a live PTY.
+    pub fn output_drain_complete(&mut self) -> bool {
+        true
+    }
 
     /// No-op on non-Unix platforms.
     pub fn kill(&mut self) -> Result<(), PaneError> {
@@ -810,19 +975,19 @@ mod tests {
     #[cfg(unix)]
     fn process_test_log(name: &str) -> (std::fs::File, std::path::PathBuf) {
         use std::io::Write as _;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let path = std::env::temp_dir().join(format!(
-            "ah-mux-ah-{name}-{}-{}.log",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("clock after epoch")
-                .as_nanos()
-        ));
+        let directory =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/ah-mux-ah/pane");
+        std::fs::create_dir_all(&directory).expect("create pane test log directory");
+        let path = directory.join(format!("{name}-{}.log", uuid::Uuid::new_v4()));
         let mut log = std::fs::File::create(&path).expect("create process identity test log");
         writeln!(log, "test={name}").expect("initialize process identity test log");
         (log, path)
+    }
+
+    #[cfg(unix)]
+    fn test_log_size(log: &std::fs::File) -> u64 {
+        log.metadata().map(|metadata| metadata.len()).unwrap_or(0)
     }
 
     /// Verifies pane creation with correct initial state
@@ -854,15 +1019,15 @@ mod tests {
         use std::process::{Command, Stdio};
 
         let (mut log, log_path) = process_test_log("stale-or-caller-process-identity");
-        let system = System::new_all();
         let caller_pid = unistd::getpid();
-        let caller = system
-            .process(SysPid::from_u32(caller_pid.as_raw() as u32))
-            .expect("test runner process is visible");
-        let caller_identity = process_identity(caller_pid, caller.start_time(), 0);
+        let caller_identity = snapshot_process_tree(caller_pid)
+            .into_iter()
+            .find(|identity| identity.pid == caller_pid)
+            .expect("capture test runner process identity");
+        let log_size = test_log_size(&log);
         assert!(
             !signal_process_identity(&caller_identity, Signal::SIGTERM),
-            "caller identity was accepted; log={}",
+            "caller identity was accepted; log={} ({log_size} bytes)",
             log_path.display()
         );
 
@@ -879,19 +1044,152 @@ mod tests {
             .find(|identity| identity.pid == child_pid)
             .expect("capture child identity");
         child_identity.start_time = child_identity.start_time.saturating_add(1);
+        let log_size = test_log_size(&log);
         assert!(
             !signal_process_identity(&child_identity, Signal::SIGKILL),
-            "stale child identity was accepted; log={}",
+            "stale child identity was accepted; log={} ({log_size} bytes)",
             log_path.display()
         );
         assert!(
             child.try_wait().expect("query child state").is_none(),
-            "stale identity signal killed replacement fixture; log={}",
+            "stale identity signal killed replacement fixture; log={} ({log_size} bytes)",
             log_path.display()
         );
         child.kill().expect("kill identity fixture through owned handle");
         child.wait().expect("reap identity fixture");
         writeln!(log, "result=caller-and-stale-identities-rejected")
             .expect("write process identity result");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pane_master_is_close_on_exec_and_reply_callback_is_cleared_before_close() {
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd as _;
+
+        let (mut log, log_path) = process_test_log("master-fd-lifecycle");
+        let mut pane = AhPane::new("fd-lifecycle".to_owned(), 80, 24);
+        pane.spawn_argv(
+            OsStr::new("/bin/sh"),
+            &[OsString::from("-c"), OsString::from("sleep 30")],
+            None,
+            None,
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "spawn pane fixture: {error}; log={} ({} bytes)",
+                log_path.display(),
+                test_log_size(&log)
+            )
+        });
+        let master_fd = pane.master_fd().expect("pane owns master fd");
+        // SAFETY: the pane owns `master_fd` for this query.
+        let descriptor_flags = unsafe { libc::fcntl(master_fd, libc::F_GETFD) };
+        writeln!(log, "master_fd={master_fd}\nfd_flags={descriptor_flags:#x}")
+            .expect("write master descriptor diagnostics");
+        let log_size = test_log_size(&log);
+        assert!(
+            descriptor_flags >= 0 && descriptor_flags & libc::FD_CLOEXEC != 0,
+            "pane master was inheritable across exec; log={} ({log_size} bytes)",
+            log_path.display()
+        );
+
+        pane.kill().unwrap_or_else(|error| {
+            panic!(
+                "terminate pane fixture: {error}; log={} ({} bytes)",
+                log_path.display(),
+                test_log_size(&log)
+            )
+        });
+        let probe_path = log_path.with_extension("probe");
+        let probe = std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&probe_path)
+            .expect("create reply callback probe");
+        let probe_fd = probe.as_raw_fd();
+        // Put the probe at the old descriptor number. A stale callback would
+        // write the cursor-position reply into this unrelated file.
+        // SAFETY: both descriptors are valid, and the duplicate is closed below
+        // when it is distinct from the File-owned descriptor.
+        let duplicated = unsafe { libc::dup2(probe_fd, master_fd) };
+        assert_eq!(
+            duplicated,
+            master_fd,
+            "failed to reuse former master descriptor; log={} ({} bytes)",
+            log_path.display(),
+            test_log_size(&log)
+        );
+        pane.terminal_state_mut().process_data(b"\x1b[6n");
+        if master_fd != probe_fd {
+            // SAFETY: this closes only the descriptor created by dup2.
+            unsafe { libc::close(master_fd) };
+        }
+        let probe_size = probe.metadata().expect("read callback probe metadata").len();
+        writeln!(
+            log,
+            "probe={}\nprobe_size={probe_size}",
+            probe_path.display()
+        )
+        .expect("write callback diagnostics");
+        let log_size = test_log_size(&log);
+        assert_eq!(
+            probe_size,
+            0,
+            "terminal reply used a closed and reused PTY descriptor; log={} ({log_size} bytes)",
+            log_path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exited_child_output_remains_drainable_until_pty_closes() {
+        use std::io::Write as _;
+
+        const MARKER: &str = "AH-PANE-FINAL-OUTPUT";
+        let (mut log, log_path) = process_test_log("post-exit-output-drain");
+        let mut pane = AhPane::new("post-exit-output".to_owned(), 80, 24);
+        pane.spawn_argv(OsStr::new("printf"), &[OsString::from(MARKER)], None, None)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "spawn final output fixture: {error}; log={} ({} bytes)",
+                    log_path.display(),
+                    test_log_size(&log)
+                )
+            });
+
+        let exit_deadline = Instant::now() + Duration::from_secs(5);
+        while pane.is_running() && Instant::now() < exit_deadline {
+            pane.check_child_status();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        writeln!(log, "state_before_read={:?}", pane.state()).expect("write pre-drain diagnostics");
+        let log_size = test_log_size(&log);
+        assert!(
+            !pane.is_running(),
+            "fixture did not exit before PTY drain; log={} ({log_size} bytes)",
+            log_path.display()
+        );
+        assert!(
+            !pane.output_drain_complete(),
+            "pane closed immediately on child exit; log={} ({log_size} bytes)",
+            log_path.display()
+        );
+
+        while pane.read_and_process().expect("drain final PTY output") > 0 {}
+        let contents = pane.terminal_state().parser().screen().contents();
+        writeln!(log, "screen={contents:?}").expect("write final screen diagnostics");
+        let log_size = test_log_size(&log);
+        assert!(
+            contents.contains(MARKER),
+            "final child output was lost after exit; log={} ({log_size} bytes)",
+            log_path.display()
+        );
+        assert!(
+            pane.output_drain_complete(),
+            "pane did not observe PTY closure after draining; log={} ({log_size} bytes)",
+            log_path.display()
+        );
     }
 }

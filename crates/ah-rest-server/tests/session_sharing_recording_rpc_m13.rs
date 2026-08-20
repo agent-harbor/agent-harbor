@@ -14,7 +14,9 @@
 use std::{collections::HashMap, fs, path::Path, time::Duration};
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
-use ah_recorder::format::{RecData, RecResize, RecSnapshot, Record};
+use ah_recorder::format::{
+    EVENT_TAG_TOOL_EXECUTION, RecAgentEvent, RecData, RecResize, RecSnapshot, Record,
+};
 use ah_recorder::writer::{AhrWriter, WriterConfig};
 use ah_recorder::{AhrEvent, AhrReader, InMemoryLineIndex, TerminalState};
 use ah_rest_api_contract::{
@@ -25,7 +27,8 @@ use ah_rest_api_contract::{
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::{
     DeploymentMode, Server, ServerConfig, dependencies::DefaultServerDependencies,
-    grantee_resolver::StubGranteeResolver, state::AppState,
+    grantee_resolver::StubGranteeResolver, handlers::recording_rpc::render_moment_index_from_file,
+    state::AppState,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use chrono::Utc;
@@ -264,6 +267,52 @@ fn write_fixture_recording(recordings_dir: &Path, session_id: &str) -> Vec<(u64,
     chunks.into_iter().map(|(off, bytes)| (off, bytes.to_vec())).collect()
 }
 
+/// Write the cross-class ordering that exposed the replay defect: PTY output
+/// and another agent event reach disk before correlation appends a snapshot
+/// whose anchor belongs inside that already-written data record.
+fn write_late_interior_snapshot_recording(recordings_dir: &Path, session_id: &str) {
+    let dir = recordings_dir.join(session_id);
+    fs::create_dir_all(&dir).expect("create session recording dir");
+    let path = dir.join("recording.ahr");
+    let mut stream = b"before\r\n".to_vec();
+    stream.extend_from_slice(b"after\r\n");
+
+    let mut writer = AhrWriter::create(&path, WriterConfig::default()).expect("create AHR writer");
+    writer
+        .append_record(Record::Resize(RecResize::new(1, 80, 24)))
+        .expect("write resize");
+    writer
+        .append_record(Record::Data(RecData::new(2, 0, stream)))
+        .expect("write combined PTY data");
+    writer
+        .append_record(Record::AgentEvent(RecAgentEvent::new(
+            3,
+            7,
+            EVENT_TAG_TOOL_EXECUTION,
+            b"later-event".to_vec(),
+        )))
+        .expect("write physically earlier agent event");
+    writer
+        .append_record(Record::Snapshot(RecSnapshot::new(
+            4,
+            901,
+            b"before\r\n".len() as u64,
+            Some(0),
+            8,
+            "late-interior".to_string(),
+        )))
+        .expect("write late interior snapshot");
+    writer
+        .append_record(Record::AgentEvent(RecAgentEvent::new(
+            4,
+            8,
+            EVENT_TAG_TOOL_EXECUTION,
+            b"correlated-event".to_vec(),
+        )))
+        .expect("write correlated agent event");
+    writer.finalize().expect("finalize AHR");
+}
+
 /// Read the fixture AHR back into events for building local oracles.
 fn read_recording_events(recordings_dir: &Path, session_id: &str) -> Vec<AhrEvent> {
     let path = recordings_dir.join(session_id).join("recording.ahr");
@@ -465,6 +514,116 @@ async fn test_recording_seek_at_moment_renders_terminal_state() -> anyhow::Resul
 
     server.stop().await;
     Ok(())
+}
+
+/// A follower must see a snapshot at its PTY anchor, even when correlation
+/// appended it after a later data record and agent event. The explicit grid and
+/// byte assertions are independent of the shared replay implementation.
+#[tokio::test]
+async fn test_recording_rpc_replays_late_snapshot_at_interior_anchor() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    let recordings_dir = temp.path().join("recordings");
+
+    let server = create_server(temp.path()).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let task = client.create_task(&sample_task_request(&workspace, "M13 late anchor")).await?;
+    let session_id = task.session_ids.first().expect("session id").clone();
+    write_late_interior_snapshot_recording(&recordings_dir, &session_id);
+
+    let index = client.get_recording_moments(&session_id).await?;
+    assert_eq!(index.total_bytes, b"before\r\nafter\r\n".len() as u64);
+    assert_eq!(index.moments.len(), 1);
+    let moment = &index.moments[0];
+    assert_eq!(moment.id, "901");
+    assert_eq!(moment.label.as_deref(), Some("late-interior"));
+    assert_eq!(moment.anchor_byte, b"before\r\n".len() as u64);
+    assert_eq!(moment.terminal_line, 1);
+    assert_eq!(moment.column, 0);
+
+    let seek = client
+        .seek_recording(
+            &session_id,
+            &RecordingSeekRequest {
+                moment_id: Some(moment.id.clone()),
+                include_grid: Some(true),
+                include_events: Some(true),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(seek.anchor_byte, b"before\r\n".len() as u64);
+    let grid = seek.grid.as_ref().expect("grid requested").join("\n");
+    assert!(grid.contains("before"), "seek grid: {grid:?}");
+    assert!(
+        !grid.contains("after"),
+        "post-anchor PTY bytes leaked into seek grid: {grid:?}"
+    );
+
+    let replay_events = seek.events.as_ref().expect("events requested");
+    let data_events = replay_events.iter().filter(|event| event.kind == "data").collect::<Vec<_>>();
+    assert_eq!(data_events.len(), 1);
+    assert_eq!(data_events[0].start_byte_off, Some(0));
+    assert_eq!(
+        B64.decode(data_events[0].data_base64.as_ref().expect("data payload"))?,
+        b"before\r\n"
+    );
+
+    server.stop().await;
+    Ok(())
+}
+
+/// REST rendering must fail closed on malformed PTY coordinates rather than
+/// returning a plausible but mispositioned terminal timeline.
+#[test]
+fn test_recording_renderer_propagates_replay_validation_errors() {
+    let malformed_cases = [
+        (
+            "gap",
+            vec![Record::Data(RecData::new(1, 1, b"x".to_vec()))],
+            "gap",
+        ),
+        (
+            "overlap",
+            vec![
+                Record::Data(RecData::new(1, 0, b"ab".to_vec())),
+                Record::Data(RecData::new(2, 1, b"c".to_vec())),
+            ],
+            "overlap",
+        ),
+        (
+            "beyond",
+            vec![
+                Record::Data(RecData::new(1, 0, b"abc".to_vec())),
+                Record::Snapshot(RecSnapshot::new_without_events(
+                    2,
+                    1,
+                    4,
+                    "beyond".to_string(),
+                )),
+            ],
+            "beyond stream length 3",
+        ),
+    ];
+
+    for (case, records, expected) in malformed_cases {
+        let temp = tempfile::tempdir().expect("temporary recording directory");
+        let path = temp.path().join(format!("{case}.ahr"));
+        let mut writer =
+            AhrWriter::create(&path, WriterConfig::default()).expect("create malformed AHR");
+        for record in records {
+            writer.append_record(record).expect("write malformed record");
+        }
+        writer.finalize().expect("finalize malformed AHR");
+
+        let error = render_moment_index_from_file(&path, "malformed-session")
+            .expect_err("malformed replay must fail");
+        assert!(
+            error.to_string().contains(expected),
+            "{case} diagnostic did not contain {expected:?}: {error}"
+        );
+    }
 }
 
 #[tokio::test]

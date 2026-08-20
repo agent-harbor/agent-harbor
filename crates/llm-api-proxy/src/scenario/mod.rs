@@ -136,8 +136,9 @@ use crate::{
 use ah_scenario_format::{
     AgentEditsData, AssistantStep, ErrorData, FileEditSpec, ResponseElement, RoleConfig, Scenario,
     ScenarioLoader, ScenarioMatcher, ScenarioRecord, ScenarioSource, SymbolTable, ThinkingStep,
-    TimelineEvent, ToolResultData, ToolUseData, UserInputEntry, extract_prompt_from_input_content,
-    extract_text_from_content_block,
+    TimelineEvent, TokenUsage, ToolResultData, ToolUseData, UserInputEntry,
+    extract_prompt_from_input_content, extract_text_from_content_block, role_base_name,
+    role_instance_captures, role_instance_name,
 };
 
 // Add missing dependencies for timeline processing
@@ -822,14 +823,14 @@ pub fn resolve_prompt_between_in(text: &str, haystacks: &[String]) -> Result<Str
         let body_start = start + PROMPT_BETWEEN_PREFIX.len();
         let body_end =
             rest[body_start..].find('}').map(|idx| body_start + idx).ok_or_else(|| {
-                Error::Scenario {
+                Error::ScenarioAuthoring {
                     message: format!(
                         "unterminated `{PROMPT_BETWEEN_PREFIX}…}}` placeholder in {rest}"
                     ),
                 }
             })?;
         let body = &rest[body_start..body_end];
-        let (after, before) = body.split_once('|').ok_or_else(|| Error::Scenario {
+        let (after, before) = body.split_once('|').ok_or_else(|| Error::ScenarioAuthoring {
             message: format!(
                 "`{PROMPT_BETWEEN_PREFIX}{body}}}` needs two literals separated by `|`"
             ),
@@ -838,7 +839,7 @@ pub fn resolve_prompt_between_in(text: &str, haystacks: &[String]) -> Result<Str
         let captured = haystacks
             .iter()
             .find_map(|haystack| slice_between(haystack, after, before))
-            .ok_or_else(|| Error::Scenario {
+            .ok_or_else(|| Error::ScenarioAuthoring {
                 message: format!(
                     "scenario captures the text between {after:?} and {before:?}, which this \
                      request's prompt does not contain"
@@ -1384,7 +1385,9 @@ impl ScenarioPlayer {
             return None;
         };
         let role_name = self.role_name_for_request(request, scenario)?;
-        let role_config = roles.get(&role_name)?;
+        // A role INSTANCE (`explore#style=Minimalist`) is configured by its
+        // declaration, so the lookup reads the declared name back out of it.
+        let role_config = roles.get(role_base_name(&role_name))?;
         Some((scenario, role_name, role_config))
     }
 
@@ -1438,6 +1441,7 @@ impl ScenarioPlayer {
         let Some(roles) = scenario.server.as_ref().and_then(|server| server.roles.as_ref()) else {
             return;
         };
+        let request_role = request_role.map(role_base_name);
         for (role_name, role_config) in roles {
             if role_config.hold_until_interrupt != Some(true)
                 || role_config.parent_role.as_deref() != request_role
@@ -1471,6 +1475,7 @@ impl ScenarioPlayer {
         }
         let session_id = self.extract_session_id(request).ok()?;
         let session_key = scenario_session_key(&session_id, Some(&role_name));
+        let gate_role = role_base_name(&role_name);
         let session = self.active_sessions.get(&session_key)?;
         let role_is_terminal = session.scenario_started
             && scenario.timeline.iter().skip(session.current_event_index).all(|tagged| {
@@ -1480,7 +1485,7 @@ impl ScenarioPlayer {
         if !role_is_terminal || !(200..300).contains(&response.status) {
             return None;
         }
-        let gate = self.role_terminal_gate(scenario, &session_id, &role_name);
+        let gate = self.role_terminal_gate(scenario, &session_id, gate_role);
         let contains_tool_call = response_contains_tool_call(response);
         let terminal_ready = gate.note_child_response(contains_tool_call);
         if role_config.hold_until_interrupt == Some(true)
@@ -1502,6 +1507,9 @@ impl ScenarioPlayer {
         let scenario = self.find_scenario_for_request(request).ok()?;
         let roles = scenario.server.as_ref()?.roles.as_ref()?;
         let request_role = self.role_name_for_request(request, scenario)?;
+        // The barrier is declared between DECLARED roles, so a request served
+        // by an instance of a pattern role joins on its declaration.
+        let request_role = role_base_name(&request_role).to_string();
         let result_ids = request_tool_result_ids_in_order(request);
         let session_id = self.extract_session_id(request).ok()?;
 
@@ -2123,6 +2131,47 @@ impl ScenarioPlayer {
         }
         let mut terminal_gate_triggers = HashMap::<&str, &str>::new();
         if let Some(roles) = scenario.server.as_ref().and_then(|server| server.roles.as_ref()) {
+            // A role must say how a request is recognised as belonging to it.
+            //
+            // The determinism rule for this format is CONTENT-KEYED, NEVER
+            // ARRIVAL-ORDER-KEYED: under fan-out several sub-sessions are in
+            // flight and their requests interleave in no fixed order, so
+            // "answer the third request" has no defined behaviour while "answer
+            // the request whose prompt contains `milestone M2`" has exactly one.
+            // A role with no predicate is the door that shortcut comes back
+            // through, and it comes back by OMISSION rather than by anyone
+            // choosing it — so the refusal is here, at load, naming the role,
+            // rather than as a puzzling mismatch at request time.
+            //
+            // Reported for every offending role at once: a scenario that lost
+            // its predicates lost them in bulk, and one-at-a-time is a slow way
+            // to find that out.
+            let silent: Vec<&str> = {
+                let mut silent: Vec<&str> = roles
+                    .iter()
+                    .filter(|(_, config)| !config.declares_routing_predicate())
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                silent.sort_unstable();
+                silent
+            };
+            if !silent.is_empty() {
+                return Err(Error::Scenario {
+                    message: format!(
+                        "role(s) {} declare no content predicate: add `promptContains` and/or \
+                         `promptExcludes` so the role is matched by what its prompt SAYS. A role \
+                         the harness routes by its `test-key-<role>` API key or by an \
+                         `X-AH-E2E-Role` header must say so with `matchApiKey: true` (or \
+                         `matchHeader`), because a role matched by nothing falls back to arrival \
+                         order, which is undefined under fan-out",
+                        silent
+                            .iter()
+                            .map(|name| format!("{name:?}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                });
+            }
             for (role_name, role_config) in roles {
                 let trigger = role_config.parent_waits_for_terminal_after_tool.as_deref();
                 let parent_role = role_config.parent_role.as_deref();
@@ -2147,6 +2196,20 @@ impl ScenarioPlayer {
                     return Err(Error::Scenario {
                         message: format!(
                             "role {role_name:?} has an empty parentWaitsForTerminalAfterTool"
+                        ),
+                    });
+                }
+                // A barrier names ONE child rollout, and a pattern role names a
+                // SET of them — one gate between N siblings and a parent would
+                // release on whichever sibling happened to finish first, which
+                // is arrival order wearing a causal barrier's clothes. Refused
+                // rather than silently shared.
+                if role_config.prompt_contains.as_ref().is_some_and(|m| m.is_pattern()) {
+                    return Err(Error::Scenario {
+                        message: format!(
+                            "role {role_name:?} declares parentWaitsForTerminalAfterTool and a \
+                             `${{match:…}}` pattern; a causal barrier names one child rollout, so \
+                             a role that matches a SET of siblings cannot carry one"
                         ),
                     });
                 }
@@ -2360,14 +2423,21 @@ impl ScenarioPlayer {
                     // literal must appear in the SAME text: markers spread
                     // across a system prompt and an unrelated user block are
                     // not evidence that this role's prompt was sent.
+                    //
+                    // A `${match:…}` placeholder in the predicate names an
+                    // INSTANCE of the role rather than the role: N siblings
+                    // differing only by an interpolated id are told apart by
+                    // what they captured, and each instance holds its own
+                    // playback cursor. With no placeholder the captures are
+                    // empty and the role's own name is returned unchanged.
                     if let Some(ref sys) = system_prompt {
-                        if contains.all_present_in(sys) {
-                            return Some(role_name.clone());
+                        if let Some(captures) = contains.captures_in(sys) {
+                            return Some(role_instance_name(role_name, &captures));
                         }
                     }
                     for user_prompt in &prompt_candidates {
-                        if contains.all_present_in(user_prompt) {
-                            return Some(role_name.clone());
+                        if let Some(captures) = contains.captures_in(user_prompt) {
+                            return Some(role_instance_name(role_name, &captures));
                         }
                     }
                 }
@@ -2450,6 +2520,27 @@ struct AggregatedResponse {
     assistant_text: String,
     tool_calls: Vec<ToolCall>,
     thinking_steps: Vec<ThinkingStep>,
+    /// What the scenario said this turn cost, when it said anything.
+    usage: Option<TokenUsage>,
+}
+
+/// The `usage` a response carries when the scenario does not script one.
+///
+/// These are the literals the response builders used to hardcode, kept as the
+/// DEFAULT rather than removed: every scenario written before token usage was a
+/// directive keeps producing exactly the wire bytes it did.
+const DEFAULT_USAGE: (u32, u32) = (100, 50);
+
+/// The `usage` a STREAMED Anthropic `message_delta` carries by default.
+///
+/// Anthropic reports cumulative output on the delta, and the previous literal
+/// here was 150 rather than the 50 on `message_start`. Preserved so an existing
+/// scenario's stream is byte-identical.
+const DEFAULT_STREAM_DELTA_USAGE: (u32, u32) = (100, 150);
+
+/// The three counts to put on the wire for `usage`.
+fn usage_counts(usage: Option<&TokenUsage>, defaults: (u32, u32)) -> (u32, u32, u32) {
+    usage.copied().unwrap_or_default().resolved(defaults)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2476,6 +2567,8 @@ pub enum ResponsePart {
     ToolResult(ToolResultData),
     FileEdit(AgentEditsData),
     Assistant(Vec<AssistantStep>),
+    /// What the scenario says this turn cost.
+    Usage(TokenUsage),
 }
 
 /// Map the proxy's [`tool_profiles::AgentSoftware`] onto the capability
@@ -2643,14 +2736,71 @@ impl ScenarioSession {
     }
 
     /// Check if a tagged timeline event is visible to this session.
+    ///
     /// Events without a role tag are visible to all sessions.
     /// Events with a role tag are only visible to sessions with matching role.
+    ///
+    /// A role INSTANCE (`explore#style=Minimalist`) sees the timeline its
+    /// DECLARATION was tagged with: one role definition serves N siblings, so
+    /// the events are written once and each instance walks them on its own
+    /// cursor.
     fn event_visible(&self, tagged: &ah_scenario_format::TaggedTimelineEvent) -> bool {
         match (&tagged.role, &self.role) {
             (None, _) => true,
-            (Some(event_role), Some(session_role)) => event_role == session_role,
+            (Some(event_role), Some(session_role)) => {
+                event_role == session_role || event_role == role_base_name(session_role)
+            }
             (Some(_), None) => false,
         }
+    }
+
+    /// Substitute this role instance's `${match:…}` captures into `text`.
+    ///
+    /// One role definition serves N siblings, so its scripted turns have to be
+    /// able to name the sibling they are answering for. An unknown capture is an
+    /// ERROR rather than a silent pass-through: a scenario that names a capture
+    /// its predicate does not declare is a typo, and quietly writing
+    /// `${match:styl}` into a file the loop then reads is a failure with no
+    /// explanation attached — the same reasoning as `${prompt_between:…}`.
+    fn resolve_match_captures(&self, text: &str) -> Result<String> {
+        if !text.contains(ah_scenario_format::PROMPT_MATCH_CAPTURE_PREFIX) {
+            return Ok(text.to_string());
+        }
+        let captures = self.role.as_deref().map(role_instance_captures).unwrap_or_default();
+        let mut resolved = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(start) = rest.find(ah_scenario_format::PROMPT_MATCH_CAPTURE_PREFIX) {
+            resolved.push_str(&rest[..start]);
+            let body_start = start + ah_scenario_format::PROMPT_MATCH_CAPTURE_PREFIX.len();
+            let Some(end) = rest[body_start..].find('}') else {
+                return Err(Error::ScenarioAuthoring {
+                    message: format!("unterminated `${{match:…}}` placeholder in {text}"),
+                });
+            };
+            let name = &rest[body_start..body_start + end];
+            let Some(value) = captures.get(name) else {
+                return Err(Error::ScenarioAuthoring {
+                    message: format!(
+                        "role {:?} has no `${{match:{name}}}` capture; the role's `promptContains` \
+                         must declare it. Captured: {captures:?}",
+                        self.role.as_deref().unwrap_or("<unnamed>")
+                    ),
+                });
+            };
+            resolved.push_str(value);
+            rest = &rest[body_start + end + 1..];
+        }
+        resolved.push_str(rest);
+        Ok(resolved)
+    }
+
+    /// Every scenario placeholder a response body can carry, in one place.
+    fn resolve_response_placeholders(
+        &self,
+        text: &str,
+        request: Option<&ProxyRequest>,
+    ) -> Result<String> {
+        resolve_prompt_between(&self.resolve_match_captures(text)?, request)
     }
 
     fn question_tool_use_for(
@@ -2852,6 +3002,9 @@ impl ScenarioSession {
                 match self.find_response_for_user_input(scenario, request, client_format, streaming)
                 {
                     Ok(response) => Ok(response),
+                    // An unplayable SCRIPT is never answered with silence: see
+                    // `Error::ScenarioAuthoring`.
+                    Err(error @ Error::ScenarioAuthoring { .. }) => Err(error),
                     Err(_) if !self.has_visible_user_inputs_at_or_after_cursor(scenario) => self
                         .find_next_sequential_response(
                             scenario,
@@ -2881,6 +3034,7 @@ impl ScenarioSession {
                     streaming,
                 ) {
                     Ok(response) => Ok(response),
+                    Err(error @ Error::ScenarioAuthoring { .. }) => Err(error),
                     Err(_) if self.last_consumed_visible_agent_action_was_edit(scenario) => self
                         .find_next_sequential_response(
                             scenario,
@@ -3435,7 +3589,9 @@ impl ScenarioSession {
                     "editFile" | "edit_file" | "Edit" | "edit" | "search_replace"
                 )),
                 ResponsePart::FileEdit(_) | ResponsePart::ToolResult(_) => Some(false),
-                ResponsePart::Assistant(_) | ResponsePart::Think(_) => None,
+                ResponsePart::Assistant(_) | ResponsePart::Think(_) | ResponsePart::Usage(_) => {
+                    None
+                }
             })
             .unwrap_or(false)
     }
@@ -4545,6 +4701,7 @@ impl ScenarioSession {
                     assistant_text: String::new(),
                     tool_calls: Vec::new(),
                     thinking_steps: Vec::new(),
+                    usage: None,
                 },
                 client_format,
             );
@@ -4754,6 +4911,7 @@ impl ScenarioSession {
             assistant_text: text.to_string(),
             tool_calls: Vec::new(),
             thinking_steps: Vec::new(),
+            usage: None,
         };
         if streaming {
             self.generate_streaming_response(aggregate, client_format)
@@ -4777,6 +4935,7 @@ impl ScenarioSession {
                 args,
             }],
             thinking_steps: Vec::new(),
+            usage: None,
         };
         if streaming {
             self.generate_streaming_response(aggregate, client_format)
@@ -4812,6 +4971,7 @@ impl ScenarioSession {
                 // For now, we'll ignore them in the response
                 Ok(ResponsePart::Assistant(vec![]))
             }
+            ResponseElement::Usage { usage } => Ok(ResponsePart::Usage(*usage)),
         }
     }
 
@@ -4834,6 +4994,9 @@ impl ScenarioSession {
                             extract_text_from_content_block(&step.content).unwrap_or_else(|| {
                                 serde_yaml::to_string(&step.content).unwrap_or_default()
                             });
+                        // One role definition answers for N siblings, so its
+                        // scripted words can name the sibling they are for.
+                        let text = self.resolve_match_captures(&text)?;
                         if !aggregate.assistant_text.is_empty() && !text.is_empty() {
                             aggregate.assistant_text.push('\n');
                         }
@@ -4851,6 +5014,25 @@ impl ScenarioSession {
                     // Tool results are handled by the client/agent, not the mock server
                     // They appear as user messages in subsequent turns
                     // For now, we skip them in response generation
+                }
+                ResponsePart::Usage(usage) => {
+                    // A turn has ONE cost. When several `usage` elements land in
+                    // one API response — which happens when a scripted text turn
+                    // is bundled with the tool use that follows it — the counts
+                    // add, because the response really did carry both turns.
+                    let merged = aggregate.usage.get_or_insert_with(TokenUsage::default);
+                    merged.input_tokens = match (merged.input_tokens, usage.input_tokens) {
+                        (Some(left), Some(right)) => Some(left.saturating_add(right)),
+                        (left, right) => left.or(right),
+                    };
+                    merged.output_tokens = match (merged.output_tokens, usage.output_tokens) {
+                        (Some(left), Some(right)) => Some(left.saturating_add(right)),
+                        (left, right) => left.or(right),
+                    };
+                    merged.total_tokens = match (merged.total_tokens, usage.total_tokens) {
+                        (Some(left), Some(right)) => Some(left.saturating_add(right)),
+                        (left, right) => left.or(right),
+                    };
                 }
                 ResponsePart::FileEdit(edit_data) => {
                     // Convert AgentEditsData to list of file edit specs
@@ -4875,11 +5057,11 @@ impl ScenarioSession {
                         .into_iter()
                         .map(|spec| -> Result<FileEditSpec> {
                             Ok(FileEditSpec {
-                                path: resolve_prompt_between(&spec.path, request)?,
+                                path: self.resolve_response_placeholders(&spec.path, request)?,
                                 content: spec
                                     .content
                                     .as_deref()
-                                    .map(|body| resolve_prompt_between(body, request))
+                                    .map(|body| self.resolve_response_placeholders(body, request))
                                     .transpose()?,
                                 ..spec
                             })
@@ -5043,6 +5225,7 @@ impl ScenarioSession {
         text: String,
         request: Option<&ProxyRequest>,
     ) -> Result<serde_yaml::Value> {
+        let text = self.resolve_match_captures(&text)?;
         if text.contains(PROMPT_BETWEEN_PREFIX) {
             return Ok(serde_yaml::Value::String(resolve_prompt_between(
                 &text, request,
@@ -5080,17 +5263,21 @@ impl ScenarioSession {
             assistant_text,
             tool_calls,
             thinking_steps,
+            usage,
         } = aggregate;
 
         match client_format {
-            crate::converters::ApiFormat::Anthropic => {
-                self.generate_anthropic_response(assistant_text, tool_calls, thinking_steps)
-            }
+            crate::converters::ApiFormat::Anthropic => self.generate_anthropic_response(
+                assistant_text,
+                tool_calls,
+                thinking_steps,
+                usage.as_ref(),
+            ),
             crate::converters::ApiFormat::OpenAI => {
-                self.generate_openai_response(assistant_text, tool_calls)
+                self.generate_openai_response(assistant_text, tool_calls, usage.as_ref())
             }
             crate::converters::ApiFormat::OpenAIResponses => {
-                self.generate_openai_responses_response(assistant_text, tool_calls)
+                self.generate_openai_responses_response(assistant_text, tool_calls, usage.as_ref())
             }
         }
     }
@@ -5100,7 +5287,9 @@ impl ScenarioSession {
         &self,
         assistant_text: String,
         tool_calls: Vec<ToolCall>,
+        usage: Option<&TokenUsage>,
     ) -> Result<ProxyResponse> {
+        let (input_tokens, output_tokens, total_tokens) = usage_counts(usage, DEFAULT_USAGE);
         let has_tool_calls = !tool_calls.is_empty();
         let mut choices = Vec::new();
         let mut message = serde_json::json!({
@@ -5142,9 +5331,9 @@ impl ScenarioSession {
             "model": "gpt-4o-mini",
             "choices": choices,
             "usage": {
-                "prompt_tokens": 100,
-                "completion_tokens": 50,
-                "total_tokens": 150
+                "prompt_tokens": input_tokens,
+                "completion_tokens": output_tokens,
+                "total_tokens": total_tokens
             }
         });
 
@@ -5163,7 +5352,9 @@ impl ScenarioSession {
         assistant_text: String,
         tool_calls: Vec<ToolCall>,
         thinking_steps: Vec<ThinkingStep>,
+        usage: Option<&TokenUsage>,
     ) -> Result<ProxyResponse> {
+        let (input_tokens, output_tokens, _) = usage_counts(usage, DEFAULT_USAGE);
         let mut content = Vec::new();
         let stop_reason = if tool_calls.is_empty() {
             "end_turn"
@@ -5205,8 +5396,8 @@ impl ScenarioSession {
             "stop_reason": stop_reason,
             "stop_sequence": null,
             "usage": {
-                "input_tokens": 100,
-                "output_tokens": 50
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens
             }
         });
 
@@ -5224,7 +5415,9 @@ impl ScenarioSession {
         &self,
         assistant_text: String,
         tool_calls: Vec<ToolCall>,
+        usage: Option<&TokenUsage>,
     ) -> Result<ProxyResponse> {
+        let (input_tokens, output_tokens, total_tokens) = usage_counts(usage, DEFAULT_USAGE);
         let mut output_items = Vec::new();
 
         if !assistant_text.is_empty() || tool_calls.is_empty() {
@@ -5257,9 +5450,11 @@ impl ScenarioSession {
             "status": "completed",
             "output": output_items,
             "usage": {
-                "prompt_tokens": 100,
-                "completion_tokens": 50,
-                "total_tokens": 150
+                "prompt_tokens": input_tokens,
+                "completion_tokens": output_tokens,
+                "total_tokens": total_tokens,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens
             }
         });
 
@@ -5367,7 +5562,21 @@ impl ScenarioSession {
             assistant_text,
             tool_calls,
             thinking_steps,
+            usage,
         } = aggregate;
+        let usage = usage.as_ref();
+        let (input_tokens, output_tokens, total_tokens) = usage_counts(usage, DEFAULT_USAGE);
+        // Anthropic's `message_delta` reports the turn's cumulative output, and
+        // the literal there was never the same as the one on `message_start`.
+        // A SCRIPTED turn has one cost, so when the scenario states it both
+        // blocks report it; only the unscripted default keeps the old split.
+        let (delta_input_tokens, delta_output_tokens) = match usage {
+            Some(_) => (input_tokens, output_tokens),
+            None => {
+                let (input, output, _) = usage_counts(None, DEFAULT_STREAM_DELTA_USAGE);
+                (input, output)
+            }
+        };
 
         let mut sse_events = Vec::new();
 
@@ -5391,8 +5600,8 @@ impl ScenarioSession {
                         "stop_reason": null,
                         "stop_sequence": null,
                         "usage": {
-                            "input_tokens": 100,
-                            "output_tokens": 50
+                            "input_tokens": input_tokens,
+                            "output_tokens": output_tokens
                         }
                     }
                 });
@@ -5549,13 +5758,13 @@ impl ScenarioSession {
                         "stop_reason": stop_reason,
                         "stop_sequence": null,
                         "usage": {
-                            "input_tokens": 100,
-                            "output_tokens": 150
+                            "input_tokens": delta_input_tokens,
+                            "output_tokens": delta_output_tokens
                         }
                     },
                     "usage": {
-                        "input_tokens": 100,
-                        "output_tokens": 150
+                        "input_tokens": delta_input_tokens,
+                        "output_tokens": delta_output_tokens
                     }
                 });
                 sse_events.push(format!("event: message_delta\ndata: {}\n\n", message_delta));
@@ -5707,17 +5916,17 @@ impl ScenarioSession {
                             "model": "gpt-4o",
                             "choices": [choice],
                     "usage": {
-                        "prompt_tokens": 100,
-                        "completion_tokens": 50,
-                        "input_tokens": 100,
+                        "prompt_tokens": input_tokens,
+                        "completion_tokens": output_tokens,
+                        "input_tokens": input_tokens,
                         "input_tokens_details": {
                             "cached_tokens": 0
                         },
-                        "output_tokens": 50,
+                        "output_tokens": output_tokens,
                         "output_tokens_details": {
                             "reasoning_tokens": 0
                         },
-                        "total_tokens": 150
+                        "total_tokens": total_tokens
                     }
                 });
                 sse_events.push(format!("data: {}\n\n", chunk));
@@ -6001,15 +6210,15 @@ impl ScenarioSession {
                     "status": "completed",
                     "output": completed_output_items,
                     "usage": {
-                        "input_tokens": 100,
+                        "input_tokens": input_tokens,
                         "input_tokens_details": {
                             "cached_tokens": 0
                         },
-                        "output_tokens": 50,
+                        "output_tokens": output_tokens,
                         "output_tokens_details": {
                             "reasoning_tokens": 0
                         },
-                        "total_tokens": 150
+                        "total_tokens": total_tokens
                     }
                 });
                 let completed_event = serde_json::json!({
@@ -8075,7 +8284,8 @@ server:
       promptContains: "latest child"
       parentWaitsForTerminalAfterTool: latest-spawn
       parentRole: main_agent
-    main_agent: {}
+    main_agent:
+      matchApiKey: true
 timeline: []
 "#,
         );
@@ -8144,8 +8354,10 @@ name: missing_parent
 server:
   roles:
     child:
+      promptContains: 'child work'
       parentWaitsForTerminalAfterTool: child-spawn
-    main_agent: {}
+    main_agent:
+      matchApiKey: true
 timeline:
   - role: main_agent
     agentToolUse:
@@ -8162,9 +8374,11 @@ name: unknown_parent
 server:
   roles:
     child:
+      promptContains: 'child work'
       parentWaitsForTerminalAfterTool: child-spawn
       parentRole: missing_parent
-    main_agent: {}
+    main_agent:
+      matchApiKey: true
 timeline:
   - role: main_agent
     agentToolUse:
@@ -8181,10 +8395,13 @@ name: sibling_owned_trigger
 server:
   roles:
     child:
+      promptContains: 'child work'
       parentWaitsForTerminalAfterTool: child-spawn
       parentRole: main_agent
-    main_agent: {}
-    sibling: {}
+    main_agent:
+      matchApiKey: true
+    sibling:
+      promptContains: 'sibling work'
 timeline:
   - role: sibling
     agentToolUse:
@@ -8201,12 +8418,15 @@ name: shared_trigger
 server:
   roles:
     first_child:
+      promptContains: 'first child work'
       parentWaitsForTerminalAfterTool: child-spawn
       parentRole: main_agent
     second_child:
+      promptContains: 'second child work'
       parentWaitsForTerminalAfterTool: child-spawn
       parentRole: main_agent
-    main_agent: {}
+    main_agent:
+      matchApiKey: true
 timeline:
   - role: main_agent
     agentToolUse:
@@ -8223,8 +8443,10 @@ name: unbound_interrupt_hold
 server:
   roles:
     child:
+      promptContains: 'child work'
       holdUntilInterrupt: true
-    main_agent: {}
+    main_agent:
+      matchApiKey: true
 timeline: []
 "#,
                 "holdUntilInterrupt without parentWaitsForTerminalAfterTool",
@@ -8267,7 +8489,8 @@ server:
       parentWaitsForTerminalAfterTool: cleanup-spawn
       parentRole: main_agent
       holdUntilInterrupt: true
-    main_agent: {}
+    main_agent:
+      matchApiKey: true
 timeline:
   - role: main_agent
     agentToolUse:
@@ -9062,6 +9285,7 @@ timeline:
                         ]),
                     }],
                     thinking_steps: Vec::new(),
+                    usage: None,
                 },
                 crate::converters::ApiFormat::OpenAI,
             )
@@ -9120,6 +9344,7 @@ timeline:
                         )]),
                     }],
                     thinking_steps: Vec::new(),
+                    usage: None,
                 },
                 crate::converters::ApiFormat::Anthropic,
             )
@@ -9148,6 +9373,7 @@ timeline:
                         )]),
                     }],
                     thinking_steps: Vec::new(),
+                    usage: None,
                 },
                 crate::converters::ApiFormat::Anthropic,
             )
@@ -9167,6 +9393,7 @@ timeline:
                     assistant_text: "Done.".to_string(),
                     tool_calls: Vec::new(),
                     thinking_steps: Vec::new(),
+                    usage: None,
                 },
                 crate::converters::ApiFormat::Anthropic,
             )
@@ -9188,6 +9415,7 @@ timeline:
                     assistant_text: "Done.".to_string(),
                     tool_calls: Vec::new(),
                     thinking_steps: Vec::new(),
+                    usage: None,
                 },
                 crate::converters::ApiFormat::Anthropic,
             )
@@ -9218,6 +9446,7 @@ timeline:
                         )]),
                     }],
                     thinking_steps: Vec::new(),
+                    usage: None,
                 },
                 crate::converters::ApiFormat::OpenAIResponses,
             )
@@ -9335,6 +9564,7 @@ timeline:
                     assistant_text: String::new(),
                     tool_calls: Vec::new(),
                     thinking_steps: Vec::new(),
+                    usage: None,
                 },
                 crate::converters::ApiFormat::OpenAIResponses,
             )
@@ -9398,6 +9628,7 @@ timeline:
                         )]),
                     }],
                     thinking_steps: Vec::new(),
+                    usage: None,
                 },
                 crate::converters::ApiFormat::OpenAIResponses,
             )
@@ -10754,6 +10985,7 @@ timeline:
                 args,
             }],
             thinking_steps: Vec::new(),
+            usage: None,
         };
         let response = session
             .generate_streaming_response(aggregate, crate::converters::ApiFormat::OpenAI)
@@ -11450,6 +11682,7 @@ timeline:
                         )]),
                     }],
                     thinking_steps: Vec::new(),
+                    usage: None,
                 },
                 crate::converters::ApiFormat::OpenAI,
             )
@@ -12567,5 +12800,841 @@ timeline: []
             .is_none(),
             "codex-acp must not be scripted with a request_user_input cell it cannot surface"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // M20: the scenario format drives a full orchestration session.
+    //
+    // Three format gaps, each closed with a test that fails without the thing
+    // it names: token usage as a DIRECTIVE rather than an assertion, a causal
+    // barrier that composes across more than one level, and a role that matches
+    // a dynamic sibling SET. Plus the guardrail that keeps ordinal matching from
+    // coming back by omission.
+    // ------------------------------------------------------------------
+
+    /// Every `usage` object a response carries, wherever it sits.
+    ///
+    /// Collected structurally — payload and SSE alike — rather than per dialect,
+    /// so a builder that grew a second `usage` block cannot quietly keep a
+    /// hardcoded literal in it.
+    fn usage_blocks(response: &ProxyResponse) -> Vec<JsonValue> {
+        fn collect(value: &JsonValue, out: &mut Vec<JsonValue>) {
+            match value {
+                JsonValue::Array(items) => items.iter().for_each(|item| collect(item, out)),
+                JsonValue::Object(map) => {
+                    if let Some(usage) = map.get("usage").filter(|usage| usage.is_object()) {
+                        out.push(usage.clone());
+                    }
+                    map.values().for_each(|nested| collect(nested, out));
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        collect(&response.payload, &mut out);
+        if let Some(sse) = response.sse_data.as_deref() {
+            for line in sse.lines() {
+                let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+                    continue;
+                };
+                if data.is_empty() || data == "[DONE]" {
+                    continue;
+                }
+                if let Ok(event) = serde_json::from_str::<JsonValue>(data) {
+                    collect(&event, &mut out);
+                }
+            }
+        }
+        out
+    }
+
+    /// Fail unless EVERY usage block reports exactly `(input, output, total)`.
+    ///
+    /// The three dialects spell the same two counts four different ways
+    /// (`input_tokens` / `prompt_tokens`, `output_tokens` / `completion_tokens`),
+    /// so each name is checked where it appears rather than one canonical one
+    /// being trusted to stand for the rest.
+    fn assert_usage_is(response: &ProxyResponse, expected: (u64, u64, u64), context: &str) {
+        let blocks = usage_blocks(response);
+        assert!(
+            !blocks.is_empty(),
+            "{context}: the response carried no usage block at all: {response:#?}"
+        );
+        for block in &blocks {
+            let read = |name: &str| block.get(name).and_then(JsonValue::as_u64);
+            for name in ["input_tokens", "prompt_tokens"] {
+                if let Some(actual) = read(name) {
+                    assert_eq!(actual, expected.0, "{context}: {name} in {block}");
+                }
+            }
+            for name in ["output_tokens", "completion_tokens"] {
+                if let Some(actual) = read(name) {
+                    assert_eq!(actual, expected.1, "{context}: {name} in {block}");
+                }
+            }
+            if let Some(actual) = read("total_tokens") {
+                assert_eq!(actual, expected.2, "{context}: total_tokens in {block}");
+            }
+        }
+    }
+
+    /// A one-turn request in `format`, carrying `prompt` as the user's words.
+    fn user_request(
+        format: crate::converters::ApiFormat,
+        prompt: &str,
+        streaming: bool,
+    ) -> ProxyRequest {
+        let payload = match format {
+            crate::converters::ApiFormat::Anthropic => serde_json::json!({
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "text", "text": prompt}]
+                }]
+            }),
+            crate::converters::ApiFormat::OpenAI => serde_json::json!({
+                "messages": [{"role": "user", "content": prompt}]
+            }),
+            crate::converters::ApiFormat::OpenAIResponses => serde_json::json!({
+                "input": [{
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": prompt}]
+                }]
+            }),
+        };
+        ProxyRequest {
+            client_format: format,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload,
+            headers: HashMap::new(),
+            request_id: format!("usage-{prompt}-{streaming}"),
+            streaming,
+        }
+    }
+
+    const EVERY_BACKEND_STYLE: [crate::converters::ApiFormat; 3] = [
+        crate::converters::ApiFormat::Anthropic,
+        crate::converters::ApiFormat::OpenAI,
+        crate::converters::ApiFormat::OpenAIResponses,
+    ];
+
+    /// A scenario can say what a turn COST, and the mocked provider reports
+    /// exactly that — in every dialect it speaks, streaming and not.
+    ///
+    /// This is the gap that blocks every budget test. `TokenUsage` existed only
+    /// as something the agent was expected to REPORT, while the `usage` the
+    /// proxy emitted was a hardcoded literal, so no scenario could drive a task
+    /// to a ceiling at all.
+    #[tokio::test]
+    async fn a_scripted_turn_reports_its_own_token_usage_in_every_backend_style() {
+        let mut log =
+            TestLog::new("a_scripted_turn_reports_its_own_token_usage_in_every_backend_style");
+        let source = r#"
+name: scripted_usage
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "Summarise the whole repository"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: "That was expensive."
+      - usage:
+          inputTokens: 41000
+          outputTokens: 850
+"#;
+        for format in EVERY_BACKEND_STYLE {
+            for streaming in [false, true] {
+                let scenario = parse_scenario(source);
+                let mut session = ScenarioSession::new(
+                    format!("usage-{format:?}-{streaming}"),
+                    Arc::new(tool_profiles::ToolProfiles::new()),
+                    tool_profiles::AgentSoftware::Claude,
+                    "test".to_string(),
+                    None,
+                );
+                let request = user_request(format, "Summarise the whole repository", streaming);
+                let response = session
+                    .process_request(&request, &scenario)
+                    .await
+                    .expect("the scripted turn is served");
+                log.record(&format!("{format:?} streaming={streaming}"), &response);
+                assert_usage_is(
+                    &response,
+                    (41000, 850, 41850),
+                    &format!("{format:?} streaming={streaming}"),
+                );
+            }
+        }
+    }
+
+    /// A turn that says nothing about its cost still carries the numbers the
+    /// proxy has always sent.
+    ///
+    /// Every scenario in the repository predates the directive, and a default
+    /// that moved would change what those scenarios put on the wire.
+    #[tokio::test]
+    async fn an_unscripted_turn_keeps_the_usage_the_proxy_always_sent() {
+        let mut log = TestLog::new("an_unscripted_turn_keeps_the_usage_the_proxy_always_sent");
+        let source = r#"
+name: unscripted_usage
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "Say something cheap"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: "Something cheap."
+"#;
+        for format in EVERY_BACKEND_STYLE {
+            let scenario = parse_scenario(source);
+            let mut session = ScenarioSession::new(
+                format!("default-usage-{format:?}"),
+                Arc::new(tool_profiles::ToolProfiles::new()),
+                tool_profiles::AgentSoftware::Claude,
+                "test".to_string(),
+                None,
+            );
+            let request = user_request(format, "Say something cheap", false);
+            let response = session
+                .process_request(&request, &scenario)
+                .await
+                .expect("the unscripted turn is served");
+            log.record(&format!("{format:?} default"), &response);
+            assert_usage_is(&response, (100, 50, 150), &format!("{format:?} default"));
+        }
+    }
+
+    /// A total the scenario states is the total that is reported, even when it
+    /// is not the sum — which is what a provider counting cache reads does.
+    #[tokio::test]
+    async fn a_stated_total_is_reported_rather_than_recomputed() {
+        let mut log = TestLog::new("a_stated_total_is_reported_rather_than_recomputed");
+        let scenario = parse_scenario(
+            r#"
+name: stated_total
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "Read the cache"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: "Read."
+      - usage:
+          inputTokens: 10
+          outputTokens: 20
+          totalTokens: 9999
+"#,
+        );
+        let mut session = ScenarioSession::new(
+            "stated-total".to_string(),
+            Arc::new(tool_profiles::ToolProfiles::new()),
+            tool_profiles::AgentSoftware::Claude,
+            "test".to_string(),
+            None,
+        );
+        let response = session
+            .process_request(
+                &user_request(
+                    crate::converters::ApiFormat::OpenAI,
+                    "Read the cache",
+                    false,
+                ),
+                &scenario,
+            )
+            .await
+            .expect("the scripted turn is served");
+        log.record("stated total", &response);
+        assert_usage_is(&response, (10, 20, 9999), "stated total");
+    }
+
+    /// A role that says nothing about how requests reach it is refused at LOAD,
+    /// and the message names it.
+    ///
+    /// Not a style rule. A role matched by no predicate can only be reached by
+    /// arrival order, and under fan-out arrival order is undefined — it passes
+    /// on the author's machine and flakes in CI, where the fix is usually a
+    /// retry rather than a predicate.
+    #[test]
+    fn a_role_with_no_content_predicate_is_refused_at_load_and_named() {
+        let mut log = TestLog::new("a_role_with_no_content_predicate_is_refused_at_load_and_named");
+        let scenario = parse_scenario(
+            r#"
+name: silent_role
+server:
+  roles:
+    implementation:
+      promptContains: 'implement milestone'
+    reviewer:
+      llmApiStyle: anthropic
+timeline: []
+"#,
+        );
+        let error = ScenarioPlayer::validate_scenario(&scenario)
+            .expect_err("a role with no predicate must be refused");
+        let message = error.to_string();
+        log.record("refusal", &message);
+        assert!(
+            message.contains("\"reviewer\""),
+            "the refusal must name the offending role: {message}"
+        );
+        assert!(
+            !message.contains("\"implementation\""),
+            "a role that DOES declare a predicate must not be blamed: {message}"
+        );
+        assert!(
+            message.contains("promptContains"),
+            "the refusal must say what to add: {message}"
+        );
+
+        // …and the two explicit non-content routes are accepted, so the rule is
+        // "say how you are matched", not "content or nothing".
+        for declaration in [
+            "matchApiKey: true",
+            "matchHeader:\n        name: x-role\n        value: reviewer",
+            "promptExcludes: 'implement milestone'",
+        ] {
+            let scenario = parse_scenario(&format!(
+                r#"
+name: routed_role
+server:
+  roles:
+    reviewer:
+      {declaration}
+timeline: []
+"#
+            ));
+            ScenarioPlayer::validate_scenario(&scenario).unwrap_or_else(|error| {
+                panic!("`{declaration}` should be an accepted routing declaration: {error}")
+            });
+        }
+    }
+
+    /// One role definition answers a dynamic sibling SET, and each sibling gets
+    /// its own playback cursor.
+    ///
+    /// `pipeline` over N milestones produces N structurally identical nodes
+    /// differing only by an interpolated id. Enumerating them by hand is
+    /// tolerable, but it also hardcodes the fan-out width into the fixture — and
+    /// a test whose width comes from the fixture proves the fixture, not the
+    /// pipeline. So the same role definition is driven here at two DIFFERENT
+    /// widths without being edited.
+    #[tokio::test]
+    async fn one_role_definition_serves_a_sibling_set_whose_width_comes_from_the_input() {
+        let mut log = TestLog::new(
+            "one_role_definition_serves_a_sibling_set_whose_width_comes_from_the_input",
+        );
+        // ONE role, ONE pair of scripted turns. Nothing here counts siblings.
+        let source = r#"
+name: dynamic_siblings
+server:
+  roles:
+    implementation:
+      promptContains: 'Implement milestone ${match:id} of the plan'
+timeline:
+  - role: implementation
+    userInputs:
+      - relativeTime: 0
+        input: 'Implement milestone'
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Started ${match:id}.'
+  - role: implementation
+    userInputs:
+      - relativeTime: 0
+        input: 'Implement milestone'
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Finished ${match:id}.'
+"#;
+
+        // The widths are the INPUT, and the only thing that changes between the
+        // two runs.
+        for width in [3usize, 5usize] {
+            let mut player = make_player();
+            player.scenarios.push(ScenarioRecord {
+                scenario: parse_scenario(source),
+                path: PathBuf::from("dynamic-siblings.yaml"),
+            });
+            ScenarioPlayer::validate_scenario(&player.scenarios[0].scenario)
+                .expect("a pattern role is a valid role");
+
+            let milestones: Vec<String> = (1..=width).map(|index| format!("M{index}")).collect();
+            // Interleaved rather than sibling-by-sibling: under fan-out the
+            // requests arrive in no fixed order, and a per-sibling cursor that
+            // was really a shared one would answer the wrong turn here.
+            let mut said: HashMap<String, Vec<String>> = HashMap::new();
+            for round in 0..2 {
+                for milestone in &milestones {
+                    let request = ProxyRequest {
+                        headers: HashMap::from([(
+                            "authorization".to_string(),
+                            "Bearer test-key-main_agent".to_string(),
+                        )]),
+                        request_id: format!("{milestone}-round-{round}"),
+                        ..user_request(
+                            crate::converters::ApiFormat::OpenAI,
+                            &format!("Implement milestone {milestone} of the plan"),
+                            false,
+                        )
+                    };
+                    let response =
+                        player.play_request(&request).await.expect("each sibling is answered");
+                    let text = serde_json::to_string(&response.payload).expect("serialize");
+                    said.entry(milestone.clone()).or_default().push(text);
+                }
+            }
+            log.record(&format!("width {width}"), &said);
+
+            // Each sibling walked its OWN cursor: turn one then turn two, with
+            // its own id in each.
+            for milestone in &milestones {
+                let turns = &said[milestone];
+                assert_eq!(turns.len(), 2);
+                assert!(
+                    turns[0].contains(&format!("Started {milestone}.")),
+                    "{milestone} round 1: {}",
+                    turns[0]
+                );
+                assert!(
+                    turns[1].contains(&format!("Finished {milestone}.")),
+                    "{milestone} round 2 must come from {milestone}'s own cursor, not from a \
+                     sibling's: {}",
+                    turns[1]
+                );
+            }
+
+            // The width the run produced is the width the input asked for —
+            // read off the sessions the player actually opened, so a fixture
+            // that had quietly fixed the fan-out would fail here.
+            let instances: HashSet<String> = player
+                .active_sessions
+                .values()
+                .filter_map(|session| session.role.clone())
+                .filter(|role| role_base_name(role) == "implementation")
+                .collect();
+            assert_eq!(
+                instances.len(),
+                width,
+                "one role definition must produce one instance per sibling in the INPUT: \
+                 {instances:?}"
+            );
+            for milestone in &milestones {
+                assert!(
+                    instances.contains(&format!("implementation#id={milestone}")),
+                    "{milestone} has no instance of its own: {instances:?}"
+                );
+            }
+        }
+    }
+
+    /// A capture the role's predicate does not declare is an ERROR.
+    ///
+    /// The same reasoning as `${prompt_between:…}`: a typo that quietly writes
+    /// the literal text into a file the loop then reads is a failure with no
+    /// explanation attached.
+    #[tokio::test]
+    async fn a_response_naming_an_undeclared_capture_fails_loudly() {
+        let mut log = TestLog::new("a_response_naming_an_undeclared_capture_fails_loudly");
+        let scenario = parse_scenario(
+            r#"
+name: undeclared_capture
+server:
+  roles:
+    implementation:
+      promptContains: 'Implement milestone ${match:id} of the plan'
+timeline:
+  - role: implementation
+    userInputs:
+      - relativeTime: 0
+        input: 'Implement milestone'
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Started ${match:milestone}.'
+"#,
+        );
+        let mut player = make_player();
+        player.scenarios.push(ScenarioRecord {
+            scenario,
+            path: PathBuf::from("undeclared-capture.yaml"),
+        });
+        let request = ProxyRequest {
+            headers: HashMap::from([(
+                "authorization".to_string(),
+                "Bearer test-key-main_agent".to_string(),
+            )]),
+            ..user_request(
+                crate::converters::ApiFormat::OpenAI,
+                "Implement milestone M1 of the plan",
+                false,
+            )
+        };
+        let error = player
+            .play_request(&request)
+            .await
+            .expect_err("an undeclared capture must not be substituted silently");
+        let message = error.to_string();
+        log.record("authoring error", &message);
+        assert!(message.contains("milestone"), "{message}");
+        assert!(message.contains("no `${match:"), "{message}");
+    }
+
+    /// Whether the barrier composes is a QUESTION, so it is asked twice.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Barrier {
+        Declared,
+        Absent,
+    }
+
+    /// The four-level program-mode topology: manager → program → node →
+    /// reviewer, with a causal barrier at each hop.
+    ///
+    /// `${barrier}` is either the two lines that declare the hop or nothing at
+    /// all, so the two runs differ ONLY by the barrier — which is what makes the
+    /// negative half evidence rather than a different test.
+    fn four_level_scenario(barrier: Barrier) -> String {
+        let hop = |trigger: &str, parent: &str| match barrier {
+            Barrier::Declared => format!(
+                "      parentWaitsForTerminalAfterTool: {trigger}\n      parentRole: {parent}\n"
+            ),
+            Barrier::Absent => String::new(),
+        };
+        format!(
+            r#"
+name: four_level_rollout
+server:
+  roles:
+    manager:
+      matchApiKey: true
+    program:
+      promptContains: 'You are the authored program'
+{program_hop}    node:
+      promptContains: 'You are a graph node'
+{node_hop}    reviewer:
+      promptContains: 'You are a reviewer'
+{reviewer_hop}timeline:
+  - role: manager
+    agentToolUse:
+      toolName: task
+      toolCallId: manager-spawns-program
+      args: {{ task_name: program }}
+  - role: program
+    agentToolUse:
+      toolName: task
+      toolCallId: program-spawns-node
+      args: {{ task_name: node }}
+  - role: program
+    llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'program terminal'
+  - role: program
+    complete: true
+  - role: node
+    agentToolUse:
+      toolName: task
+      toolCallId: node-spawns-reviewer
+      args: {{ task_name: reviewer }}
+  - role: node
+    llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'node terminal'
+  - role: node
+    complete: true
+  - role: reviewer
+    llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'reviewer terminal'
+  - role: reviewer
+    complete: true
+"#,
+            program_hop = hop("manager-spawns-program", "manager"),
+            node_hop = hop("program-spawns-node", "program"),
+            reviewer_hop = hop("node-spawns-reviewer", "node"),
+        )
+    }
+
+    /// A request from `role` carrying the tool result named by `trigger`.
+    fn spawn_result_request(role: &str, trigger: &str) -> ProxyRequest {
+        ProxyRequest {
+            client_format: ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "input": [{
+                    "type": "function_call_output",
+                    "call_id": trigger,
+                    "output": {"agent_id": "spawned"}
+                }]
+            }),
+            headers: HashMap::from([
+                (
+                    "authorization".to_string(),
+                    "Bearer test-key-main_agent".to_string(),
+                ),
+                ("x-ah-e2e-role".to_string(), role.to_string()),
+            ]),
+            request_id: format!("{role}-collects-{trigger}"),
+            streaming: false,
+        }
+    }
+
+    /// A terminal, tool-free response from `role`, and the request that carries
+    /// it, so the player can see the role reach its end.
+    fn terminal_turn(role: &str, prompt: &str) -> (ProxyRequest, ProxyResponse) {
+        let request = ProxyRequest {
+            client_format: ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({}),
+            headers: HashMap::from([
+                (
+                    "authorization".to_string(),
+                    "Bearer test-key-main_agent".to_string(),
+                ),
+                ("x-scenario-prompt".to_string(), prompt.to_string()),
+            ]),
+            request_id: format!("{role}-terminal"),
+            streaming: false,
+        };
+        let response = ProxyResponse::with_defaults(
+            200,
+            serde_json::json!({
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": format!("{role} terminal")}]
+                }]
+            }),
+            HashMap::new(),
+            None,
+        );
+        (request, response)
+    }
+
+    /// Seed a role's session at the index where its scripted turns are done, so
+    /// its next tool-free response is genuinely its terminal one.
+    fn seed_role_session(player: &mut ScenarioPlayer, role: &str, at_index: usize) {
+        let mut session = ScenarioSession::new(
+            format!("test-key-main_agent::{role}"),
+            Arc::new(tool_profiles::ToolProfiles::new()),
+            tool_profiles::AgentSoftware::Codex,
+            "test".to_string(),
+            None,
+        );
+        session.role = Some(role.to_string());
+        session.scenario_started = true;
+        session.current_event_index = at_index;
+        player.active_sessions.insert(
+            scenario_session_key("test-key-main_agent", Some(role)),
+            session,
+        );
+    }
+
+    /// The barrier composes across MORE THAN ONE level: a grandparent waits on a
+    /// grandchild through an intermediate role.
+    ///
+    /// Program mode is manager → authored program → graph nodes → sub-sessions,
+    /// which is four levels with fan-out at the third and the fourth. The
+    /// barrier was demonstrated for ONE parent and its children, and whether it
+    /// composes transitively was unverified — so it is established here by a
+    /// test that fails without it (see the sibling test below), not by reading
+    /// the implementation and concluding it probably works.
+    #[tokio::test]
+    async fn the_causal_barrier_composes_across_four_levels() {
+        let mut log = TestLog::new("the_causal_barrier_composes_across_four_levels");
+        let scenario = parse_scenario(&four_level_scenario(Barrier::Declared));
+        ScenarioPlayer::validate_scenario(&scenario)
+            .expect("a multi-level barrier is a valid configuration");
+        let mut player = make_player();
+        player.scenarios.push(ScenarioRecord {
+            scenario,
+            path: PathBuf::from("four-level.yaml"),
+        });
+        // `program` is done after its `complete`, `node` after its own, and
+        // `reviewer` after its own — the indexes their cursors reach once their
+        // scripted turns are played out.
+        seed_role_session(&mut player, "program", 4);
+        seed_role_session(&mut player, "node", 7);
+        seed_role_session(&mut player, "reviewer", 9);
+
+        // Every parent's collecting request arrives FIRST — before any child has
+        // answered — which is the arrival order a real fan-out produces and the
+        // one an ordinal match gets wrong.
+        let manager_gate = player
+            .parent_wait_for_child_terminal_handle(&spawn_result_request(
+                "manager",
+                "manager-spawns-program",
+            ))
+            .expect("the manager's collect selects the program's gate");
+        let program_gate = player
+            .parent_wait_for_child_terminal_handle(&spawn_result_request(
+                "program",
+                "program-spawns-node",
+            ))
+            .expect("the program's collect selects the node's gate");
+        let node_gate = player
+            .parent_wait_for_child_terminal_handle(&spawn_result_request(
+                "node",
+                "node-spawns-reviewer",
+            ))
+            .expect("the node's collect selects the reviewer's gate");
+        assert_eq!(manager_gate.role_name, "program");
+        assert_eq!(program_gate.role_name, "node");
+        assert_eq!(node_gate.role_name, "reviewer");
+
+        let mut waiting: Vec<_> = [
+            ("manager", manager_gate),
+            ("program", program_gate),
+            ("node", node_gate),
+        ]
+        .into_iter()
+        .map(|(name, gate)| {
+            (
+                name,
+                tokio::spawn(async move {
+                    gate.wait_for_terminal_ready(std::time::Duration::from_secs(5)).await
+                }),
+            )
+        })
+        .collect();
+        tokio::task::yield_now().await;
+        for (name, waiter) in &waiting {
+            assert!(
+                !waiter.is_finished(),
+                "{name} must wait: no level of the rollout has reached terminal yet"
+            );
+        }
+
+        // The GRANDCHILD answers first, which releases exactly one level.
+        let (reviewer_request, reviewer_response) = terminal_turn("reviewer", "You are a reviewer");
+        player.request_post_response_hold_handle(&reviewer_request, &reviewer_response);
+        tokio::task::yield_now().await;
+        log.record("after the reviewer terminal", &waiting.len());
+        let node_waiter = waiting.pop().expect("the node's waiter");
+        assert_eq!(node_waiter.0, "node");
+        tokio::time::timeout(std::time::Duration::from_secs(1), node_waiter.1)
+            .await
+            .expect("the reviewer's terminal must release the node")
+            .expect("waiter must not panic")
+            .expect("the node's gate must open");
+        for (name, waiter) in &waiting {
+            assert!(
+                !waiter.is_finished(),
+                "{name} is TWO levels up and must still be waiting: releasing it here would mean \
+                 the barrier does not compose, only that something finished"
+            );
+        }
+
+        // …then the node, which releases the program, and only then the manager.
+        let (node_request, node_response) = terminal_turn("node", "You are a graph node");
+        player.request_post_response_hold_handle(&node_request, &node_response);
+        tokio::task::yield_now().await;
+        let program_waiter = waiting.pop().expect("the program's waiter");
+        assert_eq!(program_waiter.0, "program");
+        tokio::time::timeout(std::time::Duration::from_secs(1), program_waiter.1)
+            .await
+            .expect("the node's terminal must release the program")
+            .expect("waiter must not panic")
+            .expect("the program's gate must open");
+        let manager_waiter = waiting.pop().expect("the manager's waiter");
+        assert_eq!(manager_waiter.0, "manager");
+        assert!(
+            !manager_waiter.1.is_finished(),
+            "the manager must still be waiting on the program, which has not answered yet"
+        );
+
+        let (program_request, program_response) =
+            terminal_turn("program", "You are the authored program");
+        player.request_post_response_hold_handle(&program_request, &program_response);
+        tokio::time::timeout(std::time::Duration::from_secs(1), manager_waiter.1)
+            .await
+            .expect("the program's terminal must release the manager")
+            .expect("waiter must not panic")
+            .expect("the manager's gate must open");
+    }
+
+    /// The SAME rollout, with the barrier taken out: nothing waits.
+    ///
+    /// The passing half above cannot distinguish a real barrier from a lucky
+    /// scheduler on its own — this is the half that does. With the two
+    /// `parentWaitsForTerminalAfterTool` / `parentRole` pairs removed and
+    /// nothing else changed, every collecting request is served immediately,
+    /// before the child it is collecting has produced a single response.
+    #[tokio::test]
+    async fn without_the_barrier_no_level_of_the_rollout_waits_for_its_child() {
+        let mut log =
+            TestLog::new("without_the_barrier_no_level_of_the_rollout_waits_for_its_child");
+        let scenario = parse_scenario(&four_level_scenario(Barrier::Absent));
+        log.record("unbarriered scenario", &scenario);
+        ScenarioPlayer::validate_scenario(&scenario)
+            .expect("the scenario is otherwise identical and still valid");
+        let mut player = make_player();
+        player.scenarios.push(ScenarioRecord {
+            scenario,
+            path: PathBuf::from("four-level-unbarriered.yaml"),
+        });
+        seed_role_session(&mut player, "program", 4);
+        seed_role_session(&mut player, "node", 7);
+        seed_role_session(&mut player, "reviewer", 9);
+
+        for (role, trigger) in [
+            ("manager", "manager-spawns-program"),
+            ("program", "program-spawns-node"),
+            ("node", "node-spawns-reviewer"),
+        ] {
+            assert!(
+                player
+                    .parent_wait_for_child_terminal_handle(&spawn_result_request(role, trigger))
+                    .is_none(),
+                "`{role}` collected `{trigger}` without waiting for the child it spawned. That is \
+                 the failure the four-level test above exists to exclude: with the barrier \
+                 declared the same request is held, so a green run there is the barrier and not \
+                 the scheduler"
+            );
+        }
+    }
+
+    /// A barrier over a dynamic sibling set is REFUSED rather than shared.
+    ///
+    /// One gate between a parent and N siblings would release on whichever
+    /// sibling happened to answer first — arrival order wearing a causal
+    /// barrier's clothes, which is exactly what the barrier exists to replace.
+    #[test]
+    fn a_barrier_cannot_be_declared_on_a_role_that_matches_a_set() {
+        let mut log = TestLog::new("a_barrier_cannot_be_declared_on_a_role_that_matches_a_set");
+        let scenario = parse_scenario(
+            r#"
+name: patterned_barrier
+server:
+  roles:
+    manager:
+      matchApiKey: true
+    node:
+      promptContains: 'node for milestone ${match:id}'
+      parentWaitsForTerminalAfterTool: manager-spawns-node
+      parentRole: manager
+timeline:
+  - role: manager
+    agentToolUse:
+      toolName: task
+      toolCallId: manager-spawns-node
+      args: {}
+"#,
+        );
+        let error = ScenarioPlayer::validate_scenario(&scenario)
+            .expect_err("a barrier on a pattern role must be refused");
+        let message = error.to_string();
+        log.record("refusal", &message);
+        assert!(message.contains("\"node\""), "{message}");
+        assert!(message.contains("one child rollout"), "{message}");
     }
 }

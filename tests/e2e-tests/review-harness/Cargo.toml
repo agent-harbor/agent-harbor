@@ -25,12 +25,19 @@ name = "review_gate_cells"
 path = "tests/review_gate_cells.rs"
 harness = true
 
+[[test]]
+name = "review_recording_cleanup"
+path = "tests/review_recording_cleanup.rs"
+harness = true
+
 [dependencies]
 serde_json = { workspace = true }
 
 [dev-dependencies]
+ah-credentials = { workspace = true }
 anyhow = { workspace = true }
 ci-skip-tracker = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true }
 tracing = { workspace = true }

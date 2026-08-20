@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Land M0 first, then M1-M5. Keep M7-M8 coordinated with Editor-Support because they own the shared AgentFS branch/file contract used by editor previews.
-  :last_updated: 2026-05-13
-  :current_milestone: M0
-  :executive_summary: REST API spec is complete; implementation plan now starts with test-harness foundation and explicit subsystem guidance.
+  :next_steps: Maintain the Complete REST production-route gates and the credential-safe retained-log contract as the REST and workflow SDK surfaces evolve.
+  :last_updated: 2026-08-18
+  :current_milestone: M20 completed and independently verified
+  :executive_summary: M0-M20 deliver the planned REST and Task Details surface. M20 closes workflow SDK coverage drift with a real production-router credential lifecycle, mechanically linked matrix entries, and retained evidence that omits credential-bearing response bodies.
   :END:
 
 * Introduction
@@ -760,3 +760,90 @@ check, and a fresh-server Task Details journey that creates a multi-session
 task, branches from a snapshot-backed moment, exercises browser prompt/stop,
 downloads conversation exports, completes feedback, runs CLI spot checks, and
 writes a compact evidence bundle.
+
+** M20: Workflow SDK credential-lifecycle coverage
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0 M19
+   :END:
+
+*** Deliverables
+- [X] Cover =POST /api/v1/ask= through the production router with a minted SDK
+  token, assert the provider request and response, and prove invalid and
+  revoked credentials never reach the provider.
+- [X] Cover =POST /api/v1/tasks/{id}/sdk-token= through normal REST authority
+  and prove an SDK token cannot mint a replacement credential.
+- [X] Cover =POST /api/v1/tasks/{id}/close= through normal REST authority,
+  including non-terminal rejection, SDK-token rejection, persisted terminal
+  status, idempotent retry, and immediate token revocation.
+- [X] Map all three implemented routes to that real scenario in the Complete
+  REST coverage matrix and retain a unique request/response transcript for
+  failures without printing routine logs on success.
+
+*** Verification
+- test_name: e2e_complete_rest_workflow_sdk_credential_lifecycle
+  file: crates/ah-rest-server/tests/sdk_ask_endpoint.rs
+  description: A bound production REST server performs trusted token minting, a provider-backed ask, trusted task close, and all corresponding privilege and validation failures as one credential lifecycle.
+  status: passed independently 2026-08-18 with =just test-rust-single e2e_complete_rest_workflow_sdk_credential_lifecycle= (1/1 runnable), four explicit negative-path tests (1/1 runnable each), and =just test-rust-package ah-rest-server --test sdk_ask_endpoint= (14/14 runnable); zero failures, ignored tests, or timeouts
+- test_name: retained_response_transcript_omits_credential_bearing_bodies
+  file: crates/ah-rest-server/tests/sdk_ask_endpoint.rs
+  description: A unique retained success transcript records response metadata while omitting JWT-shaped and arbitrary response-body content.
+  status: passed independently 2026-08-18 with =just test-rust-single retained_response_transcript_omits_credential_bearing_bodies= (1/1 runnable), zero failures, skips, or timeouts
+
+*** Implementation Details
+The provider itself remains deterministic through =StubAskService=, which is
+the permitted external-service seam. The test binds =Server= with its
+production router, middleware, SQLite stores, REST client task creation, and
+real HTTP requests. It does not call handlers directly or substitute route
+responses. The three routes are tested together because mint, ask, and close
+form one authority lifecycle: normal REST authority creates a task credential,
+the credential may ask but may neither mint nor close, and a trusted close
+revokes that credential before its long JWT expiry.
+
+Independent review found that the implementation's bespoke response logger
+retained the full SDK-token mint response. That duplicated the repository's
+=FailureLog= helper and wrote a live credential into a success transcript. The
+review replaced it with the shared helper, made HTTP evidence metadata-only
+(label, status, and body length), added a retained-log regression that proves
+JWT-shaped and arbitrary body content are absent, and removed both discovered
+credential-bearing transcripts after confirming that no process held them.
+Safe retained examples are
+=crates/ah-rest-server/target/test-logs/ah-rest-server/sdk-workflow-credential-lifecycle-Gg99kg.log=
+and
+=crates/ah-rest-server/target/test-logs/ah-rest-server/sdk-response-body-omission-mtabLy.log=;
+all generated lifecycle logs were rescanned with zero token, API-key, JSON
+=token= field, or regression-marker matches.
+
+The review also strengthened the journey to use API-key authority for task
+creation, mint, close, status readback, and idempotent retry; added missing
+unauthenticated, malformed-credential, SDK self-mint, SDK close, and
+non-terminal close assertions; verified completed status through a fresh GET;
+and proved rejected/revoked asks do not call the provider. The only substitute
+is =StubAskService= at the external ask-provider seam. The bound =Server=
+otherwise supplies the production router, auth middleware, handlers, file-backed
+SQLite stores, and =RestClient= task creation.
+
+The complete =ah-rest-server= package independently passed 1,703/1,703 runnable
+tests with nine unchanged configured skips and no failures or timeouts.
+=just fmt-rust-check= and full =just lint-rust= passed. =just lint-specs= retained
+only the existing vendored =third_party/winfsp-sys/README.md= findings (MD009
+twice and MD047 once); the repository-wide milestone linter retained its
+pre-existing 2,404 errors and 113 warnings across 133 legacy files, while this
+milestone's own check was clean.
+
+The mandatory unqualified =just test-rust= baseline measured 21,979 runnable
+main-workspace tests: 21,961 passed, 18 failed, 93 configured skips, and zero
+timeouts. Thirteen failures are in the protected
+=nextest_resource_config_tests= file and three are the protected
+=matrix_native_tui= residuals. The Complete REST gates, Codex agreement, and all
+other milestone-owning suites passed. Two additional unrelated host-agent
+anomalies occurred: =snapshot_indicator_qwen_tui= reproduced in a focused run
+with current Qwen 0.19.9, while
+=test_antigravity_sandbox_profile_matrix_cell= passed its focused rerun in
+27.72 seconds. Main JUnit evidence is
+=target/nextest/default/junit.xml= (SHA-256
+=70fe266858240f3affb6f892c4e6534f09677499a6b859b8a24e51e488262c6c=).
+The separately configured platform workspace passed 505/505 runnable tests
+with zero skips, failures, or timeouts; its JUnit is
+=platform/target/nextest/platform/junit.xml= (SHA-256
+=591b4332a51edde636a67b1b620ac58fa90f3a9929675d63803286224f141fa5=).

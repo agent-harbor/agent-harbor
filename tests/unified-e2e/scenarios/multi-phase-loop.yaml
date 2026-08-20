@@ -23,23 +23,36 @@ server:
   mode: mock
   llmApiStyle: anthropic
   roles:
+    # Every role below is routed by the harness's `test-key-<role>` API key,
+    # NOT by what the prompt says, and each says so. A role that declares no
+    # predicate at all is refused at scenario load: that omission is the door
+    # ordinal matching comes back through.
     manager_agent:
+      matchApiKey: true
       llmApiStyle: anthropic
     implementation_m0:
+      matchApiKey: true
       llmApiStyle: anthropic
     implementation_m1:
+      matchApiKey: true
       llmApiStyle: anthropic
     coordinator_m0:
+      matchApiKey: true
       llmApiStyle: anthropic
     coordinator_m1:
+      matchApiKey: true
       llmApiStyle: anthropic
     reviewer_code_quality_m0:
+      matchApiKey: true
       llmApiStyle: anthropic
     reviewer_code_quality_m1:
+      matchApiKey: true
       llmApiStyle: anthropic
     supervisor_m0:
+      matchApiKey: true
       llmApiStyle: anthropic
     supervisor_m1:
+      matchApiKey: true
       llmApiStyle: anthropic
 
 timeline:

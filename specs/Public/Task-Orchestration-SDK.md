@@ -275,14 +275,31 @@ const triage = await sdk.ask('Classify this failure.', {
 triage.results[0].value.category; // typed, validated
 ```
 
-When `schema` is present the server asks the provider for structured
-output using whatever the provider supports natively — a forced tool
-call, a response-format constraint, a grammar — and validates the
-result before returning it. A provider that cannot satisfy the schema
-after its repair budget comes back as a result carrying `error`,
-consistent with the existing fan-out contract: three of four providers
-answering in-shape is still a success, and the caller can see which
-one could not.
+When `schema` is present the server states the shape to the provider,
+**validates the answer server-side**, and on a mismatch re-asks once
+with the validator's own errors quoted back, within a bounded budget.
+A provider that still cannot comply comes back as a result carrying
+`error`, consistent with the existing fan-out contract: three of four
+providers answering in-shape is still a success, and the caller can
+see which one could not.
+
+> **Why not a native structured-output mode** — a forced tool call, a
+> `response_format` constraint, a grammar? Because that presupposes the
+> server holds a provider **API client** where such a thing is a request
+> field, and `ask` deliberately holds none. It fans out through browser
+> chat sessions and agent CLIs, which is what lets an ask spend a
+> browser subscription instead of a metered key, and is the same
+> property that keeps every credential invisible to loop code
+> ([Asking a model](#asking-a-model)). Asking a chat window for a
+> grammar is asking the seam for something it structurally cannot have.
+>
+> What this costs is a higher failure rate, not a weaker contract: the
+> caller still either gets a value that validated against its schema or
+> an `error` saying which provider could not produce one. Nothing
+> unvalidated is ever returned. Should `ask` one day grow a direct-API
+> transport, that transport should use the native mechanism — the
+> validation stays either way, because a provider's own conformance
+> guarantee is not a reason to skip checking.
 
 The schema **never** widens what `ask` can reach. It constrains the
 answer's shape and nothing else — no provider selection, no

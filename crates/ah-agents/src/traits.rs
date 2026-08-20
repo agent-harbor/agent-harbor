@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 /// Core traits and types for agent abstraction layer
-use ah_domain_types::{AcpLaunchCommand, AgentOutputConfig, OutputFormat};
+use ah_domain_types::{
+    AcpLaunchCommand, AgentOutputConfig, OutputFormat, redact_cli_args_for_diagnostics,
+};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -322,7 +324,11 @@ pub trait AgentExecutor: Send + Sync {
         let program = cmd.as_std().get_program().to_string_lossy();
         let args: Vec<String> =
             cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
-        let command_line = format!("{} {}", program, args.join(" "));
+        let command_line = format!(
+            "{} {}",
+            program,
+            redact_cli_args_for_diagnostics(&args).join(" ")
+        );
         info!("Executing agent command: {}", command_line);
         log_raw_connect_exec_env_if_requested(cmd.as_std(), self.name());
 
@@ -620,25 +626,17 @@ impl AgentLaunchConfig {
 
     /// What this launch has to offer the agent as its provider credential.
     ///
-    /// A key that is one of [`crate::llm_credentials::KNOWN_PLACEHOLDER_API_KEYS`]
-    /// is a placeholder WHOEVER SET IT and however it arrived — through
-    /// [`Self::placeholder_api_key`], through [`Self::api_key`], or through a
-    /// `--llm-api-key` on a command line assembled by another Agent Harbor
-    /// component. That matters because the value crosses a process boundary on
-    /// the way here: the REST executor's `--llm-api-key default-key` reaches
-    /// this builder as an ordinary string, and typing it from the string is the
-    /// only way the "a placeholder never displaces the operator's credential"
-    /// rule survives the trip.
+    /// Placeholder is trusted provenance, not a value classification. Only a
+    /// builder path that owns the synthetic value may set
+    /// [`Self::api_key_is_placeholder`]; an arbitrary caller supplying a string
+    /// that happens to match a known placeholder still supplied a configured
+    /// value. This prevents a task caller from relabeling its endpoint's key and
+    /// causing the executor's ambient credential to be forwarded there.
     pub fn credential(&self) -> crate::llm_credentials::AgentCredential {
         use crate::llm_credentials::AgentCredential;
         match &self.api_key {
             None => AgentCredential::Inherit,
-            Some(key)
-                if self.api_key_is_placeholder
-                    || crate::llm_credentials::is_known_placeholder_api_key(key) =>
-            {
-                AgentCredential::Placeholder(key.clone())
-            }
+            Some(key) if self.api_key_is_placeholder => AgentCredential::Placeholder(key.clone()),
             Some(key) => AgentCredential::Configured(key.clone()),
         }
     }
@@ -664,6 +662,7 @@ impl AgentLaunchConfig {
     fn exported_credential(&self, name: &str) -> Option<String> {
         self.env_vars
             .iter()
+            .rev()
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.trim().to_string())
             .filter(|value| !value.is_empty())
@@ -679,6 +678,23 @@ impl AgentLaunchConfig {
     pub fn credential_for_var(&self, agent_name: &str, var: &str) -> Option<String> {
         let credential = self.credential();
         crate::llm_credentials::credential_for_var(agent_name, var, &credential, &|name| {
+            self.exported_credential(name)
+        })
+    }
+
+    /// The explicit-role form of [`Self::credential_for_var`].
+    ///
+    /// REST launches support a few agents that are deliberately absent from
+    /// the narrower `ah ask` dispatch table. Their launchers use this method so
+    /// a synthetic custom-endpoint placeholder cannot overwrite a credential
+    /// the first-stage executor already resolved into the environment.
+    pub fn credential_for_var_in_roles(
+        &self,
+        roles: &[crate::llm_credentials::CredentialRole],
+        var: &str,
+    ) -> Option<String> {
+        let credential = self.credential();
+        crate::llm_credentials::credential_for_var_in_roles(roles, var, &credential, &|name| {
             self.exported_credential(name)
         })
     }
@@ -859,31 +875,26 @@ mod tests {
         );
     }
 
-    /// A known placeholder set through `api_key` is still a placeholder.
+    /// Placeholder provenance cannot be forged by choosing a known literal.
     ///
-    /// The REST executor assembles `ah agent start --llm-api-key default-key`,
-    /// and the flag lands in `api_key` with no flag beside it saying what kind
-    /// of value it is. Typing it from the VALUE is what stops the third launch
-    /// path from silently overwriting the operator's own credential with the
-    /// stand-in the deployment injected for a key it never configured.
+    /// Public task inputs and ordinary `--llm-api-key` values are configured
+    /// credentials. Only an in-process builder that generated the stand-in may
+    /// set the provenance bit and receive placeholder precedence.
     #[test]
-    fn a_known_placeholder_is_typed_as_one_however_it_arrived() {
-        use crate::llm_credentials::{AgentCredential, KNOWN_PLACEHOLDER_API_KEYS};
+    fn placeholder_provenance_requires_the_trusted_builder_path() {
+        use crate::llm_credentials::AgentCredential;
 
-        for placeholder in KNOWN_PLACEHOLDER_API_KEYS {
-            assert_eq!(
-                AgentLaunchConfig::new("/tmp/h").api_key(*placeholder).credential(),
-                AgentCredential::Placeholder(placeholder.to_string()),
-                "{placeholder} reached `api_key` as a bare string and must still be a placeholder"
-            );
-        }
+        let bare = AgentLaunchConfig::new("/tmp/h").api_key("default-key");
+        assert_eq!(
+            bare.credential(),
+            AgentCredential::Configured("default-key".to_string())
+        );
 
-        // …and it therefore does not displace a credential the operator named.
-        let config = AgentLaunchConfig::new("/tmp/h")
-            .api_key("default-key")
+        let trusted = AgentLaunchConfig::new("/tmp/h")
+            .placeholder_api_key("default-key")
             .env("ANTHROPIC_API_KEY", "sk-ant-the-operators-own");
         assert_eq!(
-            config.credential_for_var("claude", "ANTHROPIC_API_KEY").as_deref(),
+            trusted.credential_for_var("claude", "ANTHROPIC_API_KEY").as_deref(),
             Some("sk-ant-the-operators-own")
         );
     }

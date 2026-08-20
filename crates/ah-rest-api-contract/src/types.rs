@@ -1555,6 +1555,28 @@ pub struct LlmProviderConfig {
     #[validate(length(min = 1, message = "API key cannot be empty"))]
     pub api_key: String,
 
+    /// Whether [`Self::api_key`] is only a start-up placeholder.
+    ///
+    /// This provenance bit is server-managed. A task caller's `apiKey` is a
+    /// configured credential and therefore leaves this at its default
+    /// (`false`). The server sets it only when it injects a synthetic key for
+    /// an operator-pinned endpoint whose real credential is expected to come
+    /// from the executor environment. Preserving the distinction through the
+    /// stored session is what lets the launch layer apply the documented
+    /// precedence: deployment-configured credential, then operator-exported
+    /// credential, then placeholder.
+    ///
+    /// This is deliberately an in-process marker, not part of the wire
+    /// contract. Serializing it would let an API response become forgeable
+    /// request input; deserializing it would let a caller reinterpret an
+    /// arbitrary endpoint's key as a placeholder and thereby forward an
+    /// executor operator's ambient credential to that endpoint. Trusted
+    /// server code sets the marker after request decoding and preserves it by
+    /// cloning the provider into the launch session.
+    #[serde(skip, default)]
+    #[cfg_attr(feature = "utoipa", schema(ignore))]
+    pub api_key_is_placeholder: bool,
+
     /// Model identifier to use for this task.
     ///
     /// Examples: "gpt-4", "gpt-4-turbo", "claude-3-opus-20240229"
@@ -6517,7 +6539,12 @@ pub type LoopTaskSessionsResponse = TaskSessionsResponse;
 /// Session information within a task context.
 ///
 /// Includes role and iteration information specific to loop task execution.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+// `Eq` is deliberately absent: `result` is a `serde_json::Value`, which has no
+// total equality (a JSON number may be a float). Structural comparison stays
+// available through `PartialEq`. A `//` comment rather than a doc comment
+// because this is a Rust implementation note and doc comments here are
+// published verbatim into `public-repo/api/openapi.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct TaskSessionInfo {
     /// Session ID
@@ -6619,6 +6646,20 @@ pub struct TaskSessionInfo {
     /// an older session for a task that has accumulated many rows.
     #[serde(skip_serializing_if = "HashMap::is_empty", default)]
     pub labels: HashMap<String, String>,
+    /// The session's declared, VALIDATED result
+    /// (`Task-Orchestration-SDK.md` §"Structured results").
+    ///
+    /// `null` when the session submitted none, when its submission never
+    /// satisfied its `outputSchema`, or when the session did not succeed. There
+    /// is no separate endpoint to read a result: a Manager reads it here,
+    /// through `readTaskSessions`.
+    ///
+    /// A Manager that reads this instead of parsing a transcript cannot
+    /// mis-parse a verdict — which is the whole reason the field exists. It is
+    /// server-written and appears in `SessionInfo` only after the server itself
+    /// validated it, so a session cannot present an unvalidated value here.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub result: Option<serde_json::Value>,
 }
 
 // Type alias for backwards compatibility
@@ -10221,6 +10262,48 @@ mod participant_tests {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn llm_provider_placeholder_provenance_is_backward_compatible_and_not_wire_forgeable() {
+        let legacy: LlmProviderConfig = serde_json::from_value(json!({
+            "apiStyle": "openai",
+            "baseUrl": "https://provider.example.test/v1",
+            "apiKey": "configured-key",
+            "model": "gpt-production"
+        }))
+        .expect("legacy provider JSON without provenance remains valid");
+        assert!(!legacy.api_key_is_placeholder);
+
+        let forged: LlmProviderConfig = serde_json::from_value(json!({
+            "apiStyle": "openai",
+            "baseUrl": "https://untrusted.example.test/v1",
+            "apiKey": "caller-key",
+            "apiKeyIsPlaceholder": true,
+            "model": "gpt-production"
+        }))
+        .expect("unknown server-owned metadata stays backward compatible");
+        assert!(
+            !forged.api_key_is_placeholder,
+            "untrusted JSON must not create trusted placeholder provenance"
+        );
+
+        let trusted_placeholder = LlmProviderConfig {
+            api_key_is_placeholder: true,
+            ..legacy
+        };
+        assert!(
+            trusted_placeholder.clone().api_key_is_placeholder,
+            "the trusted in-process session handoff must retain provenance"
+        );
+        let wire = serde_json::to_value(&trusted_placeholder).expect("serialize provider response");
+        assert!(
+            wire.get("apiKeyIsPlaceholder").is_none(),
+            "trusted provenance must never become replayable wire input"
+        );
+        let restored: LlmProviderConfig = serde_json::from_value(wire).expect("restore wire value");
+        assert!(!restored.api_key_is_placeholder);
+        assert_eq!(restored.api_key, "configured-key");
+    }
 
     #[test]
     fn test_login_status_lifecycle_transitions() {

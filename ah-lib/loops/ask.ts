@@ -19,7 +19,7 @@
  */
 
 import { spawn } from 'child_process';
-import { sdk, type AskProviderResult } from '@agent-harbor/sdk';
+import { sdk, type AskProviderResult, type JsonSchema } from '@agent-harbor/sdk';
 
 /** One provider's answer. The SDK's wire shape, re-exported for the loops. */
 export type ProviderResult = AskProviderResult;
@@ -45,7 +45,31 @@ export interface AskOptions {
   modality?: 'instant' | 'deep-think' | 'deep-research';
   /** Run each query in a fresh temporary chat — required for review isolation. */
   incognito?: boolean;
+  /**
+   * The shape the answer must have.
+   *
+   * The SERVER asks for it, validates every answer against it, and reports a
+   * provider that could not comply through that result's `error`. A loop that
+   * declares one reads `result.value` instead of parsing prose — which is the
+   * point: a loop that parses free text eventually mis-parses it, silently, in
+   * the direction that lets the campaign proceed.
+   */
+  schema?: JsonSchema;
+  /** Times a non-conforming provider is re-asked with the errors fed back. */
+  schemaRepairAttempts?: number;
 }
+
+/**
+ * A structured answer, or a stated reason there is none.
+ *
+ * Deliberately NOT `T | undefined`. "The provider answered with an empty list"
+ * and "no provider produced a readable answer" are different facts, and a type
+ * that flattens them is exactly how an unreadable verdict comes to read as a
+ * clean one.
+ */
+export type StructuredOutcome<T> =
+  | { readonly kind: 'value'; readonly provider: string; readonly value: T }
+  | { readonly kind: 'unreadable'; readonly reason: string };
 
 /** The `ah` executable to shell out to for the rigid sub-tools. */
 export function ahBinary(): string {
@@ -105,6 +129,10 @@ export async function ask(prompt: string, options: AskOptions = {}): Promise<Pro
     ...(options.stream !== undefined ? { stream: options.stream } : {}),
     ...(options.modality !== undefined ? { modality: options.modality } : {}),
     ...(options.incognito !== undefined ? { incognito: options.incognito } : {}),
+    ...(options.schema !== undefined ? { schema: options.schema } : {}),
+    ...(options.schemaRepairAttempts !== undefined
+      ? { schemaRepairAttempts: options.schemaRepairAttempts }
+      : {}),
   });
   return response.results;
 }
@@ -163,6 +191,57 @@ export async function askOne(
   deps: LoopDeps = defaultDeps,
 ): Promise<ProviderResult> {
   return firstSuccessful(await deps.ask(prompt, options), what);
+}
+
+/**
+ * Ask for an answer of a DECLARED shape, and say plainly when there is none.
+ *
+ * The difference from {@link askOne} is the failure mode, and it is the whole
+ * reason this exists. `askOne` throws when no provider produced usable content,
+ * which is right for a generation step: there is no document, so there is
+ * nothing to do but stop. It is wrong for a GATE signal. A reviewer whose
+ * verdict could not be read has not certified anything, and the campaign must
+ * carry that fact into the round's record rather than aborting — or, far worse,
+ * treating the silence as agreement.
+ *
+ * Validation happens on the server (`POST /api/v1/ask` with a `schema`), using
+ * the one validator `submitResult` also uses, so a document accepted here
+ * cannot be refused there.
+ */
+export async function askStructured<T>(
+  prompt: string,
+  what: string,
+  schema: JsonSchema,
+  options: AskOptions = {},
+  deps: LoopDeps = defaultDeps,
+): Promise<StructuredOutcome<T>> {
+  let results: ProviderResult[];
+  try {
+    results = await deps.ask(prompt, { ...options, schema });
+  } catch (err) {
+    // The ask could not be ATTEMPTED — no engine, no provider, a ceiling
+    // reached. That is not a verdict either, so it is reported as unreadable
+    // rather than thrown: the caller decides whether a missing signal stops the
+    // campaign, and for a gate signal it must not silently pass it.
+    return { kind: 'unreadable', reason: `${what} could not be asked: ${(err as Error).message}` };
+  }
+
+  for (const result of results) {
+    if (result.error) continue;
+    if (result.value === undefined || result.value === null) continue;
+    return { kind: 'value', provider: result.provider, value: result.value as T };
+  }
+
+  if (results.length === 0) {
+    return { kind: 'unreadable', reason: `no provider answered while producing ${what}` };
+  }
+  const reasons = results
+    .map(result => `${result.provider}: ${result.error ?? 'answered outside the declared shape'}`)
+    .join('; ');
+  return {
+    kind: 'unreadable',
+    reason: `no provider produced ${what} in the declared shape (${reasons})`,
+  };
 }
 
 /** Read the provider-selection options a loop was invoked with. */

@@ -526,12 +526,24 @@ impl AgentExecutor for OpenCode {
             cmd.env("ANTHROPIC_BASE_URL", api_server);
         }
 
-        // Add API key if specified
-        if let Some(api_key) = &config.api_key {
-            // OpenCode uses standard environment variables for API keys
-            cmd.env("OPENCODE_API_KEY", api_key);
-            cmd.env("OPENAI_API_KEY", api_key);
-            cmd.env("ANTHROPIC_API_KEY", api_key);
+        // OpenCode accepts the same provider credential under three aliases.
+        // Resolve them as one role so AgentStart's synthetic custom-endpoint
+        // placeholder cannot displace a credential the REST executor inherited
+        // into this process.
+        let credential_role = [crate::llm_credentials::OPENCODE_API_KEY_ROLE];
+        let opencode_api_key =
+            config.credential_for_var_in_roles(&credential_role, "OPENCODE_API_KEY");
+        let openai_api_key = config.credential_for_var_in_roles(&credential_role, "OPENAI_API_KEY");
+        let anthropic_api_key =
+            config.credential_for_var_in_roles(&credential_role, "ANTHROPIC_API_KEY");
+        for (name, value) in [
+            ("OPENCODE_API_KEY", opencode_api_key.as_ref()),
+            ("OPENAI_API_KEY", openai_api_key.as_ref()),
+            ("ANTHROPIC_API_KEY", anthropic_api_key.as_ref()),
+        ] {
+            if let Some(value) = value {
+                cmd.env(name, value);
+            }
         }
 
         // Resolve the effective `--model` argument.
@@ -562,7 +574,11 @@ impl AgentExecutor for OpenCode {
             (Some(api_server), model) if model.as_deref().is_none_or(|m| !m.contains('/')) => {
                 let model_name = model.clone().unwrap_or_else(|| "local-default".to_string());
                 let mut options = serde_json::json!({ "baseURL": api_server });
-                if let Some(api_key) = &config.api_key {
+                if let Some(api_key) = openai_api_key
+                    .as_ref()
+                    .or(opencode_api_key.as_ref())
+                    .or(anthropic_api_key.as_ref())
+                {
                     options["apiKey"] = serde_json::Value::String(api_key.clone());
                 }
                 let provider_config = serde_json::json!({
@@ -881,6 +897,45 @@ mod tests {
             json["provider"]["local"]["npm"],
             "@ai-sdk/openai-compatible"
         );
+    }
+
+    #[tokio::test]
+    async fn placeholder_api_key_preserves_inherited_operator_key_in_inline_provider() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = OpenCode {
+            binary_path: "opencode".to_string(),
+        };
+        let mut config = test_config(home.path(), work.path());
+        config.api_server = Some("http://127.0.0.1:18081/v1".to_string());
+        config.api_key = Some("ah-proxy-managed".to_string());
+        config.api_key_is_placeholder = true;
+        config.model = Some("production-model".to_string());
+        config
+            .env_vars
+            .push(("OPENCODE_API_KEY".to_string(), "operator-key".to_string()));
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let envs: std::collections::HashMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.to_string_lossy().into_owned(),
+                    value?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        for name in ["OPENCODE_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"] {
+            assert_eq!(envs.get(name).map(String::as_str), Some("operator-key"));
+        }
+        let inline: serde_json::Value =
+            serde_json::from_str(envs.get("OPENCODE_CONFIG_CONTENT").unwrap()).unwrap();
+        assert_eq!(
+            inline["provider"]["local"]["options"]["apiKey"],
+            "operator-key"
+        );
+        assert!(!inline.to_string().contains("ah-proxy-managed"));
     }
 
     /// A custom `--llm-api` endpoint with NO `--model` must STILL synthesize the

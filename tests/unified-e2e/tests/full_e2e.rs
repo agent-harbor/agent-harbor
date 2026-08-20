@@ -1008,6 +1008,7 @@ async fn create_agent_harbor_task(
         api_style: LlmApiStyle::Anthropic,
         base_url: Url::parse(proxy_url).context("Failed to parse proxy URL")?,
         api_key: "test-key".to_string(),
+        api_key_is_placeholder: false,
         model: Some("test-model".to_string()),
     };
 

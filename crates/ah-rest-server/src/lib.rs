@@ -64,6 +64,7 @@ pub mod mock_dependencies;
 pub mod models;
 pub mod notification_routes;
 pub mod oauth_token_crypto;
+pub mod output_schema;
 pub mod plugin_frame_relay;
 pub mod plugin_frames;
 pub mod plugin_host_supervisor;

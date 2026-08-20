@@ -441,6 +441,9 @@ tempfile = "3.8"
 thiserror = "1.0"
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["compat"] }
+# The library serializes isolated native Codex trust config. EX5b tests also
+# parse the user-scope `[extras] default` array.
+toml = { workspace = true }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2.5"
@@ -478,13 +481,6 @@ ah-fs-snapshots = { workspace = true }
 
 # Stuck binaries for anti-halting E2E tests (M33)
 stuck-binaries = { workspace = true }
-
-# TOML the harness both WRITES and reads back. Writing matters most: agent config
-# files keyed by a filesystem path (codex's `[projects.<cwd>]` trust table) must
-# be serialized, never string-formatted — a Windows path interpolated into a TOML
-# basic string turns `C:\Users\…` into the invalid escape `\U…` and the agent
-# refuses to start. Reading covers the EX5b `[extras] default` assertions.
-toml = { workspace = true }
 
 [dev-dependencies]
 mock-agent = { workspace = true }

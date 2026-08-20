@@ -6,7 +6,7 @@
 //! This module provides the core functionality for spawning agent processes.
 //! It is used by both REST server and local task managers for basic agent execution.
 
-use ah_domain_types::{AgentSoftware, WorkingCopyMode};
+use ah_domain_types::{AgentSoftware, WorkingCopyMode, redact_cli_args_for_diagnostics};
 use ah_local_db::Database;
 use anyhow::Result;
 use chrono::{Datelike, Utc};
@@ -1173,9 +1173,10 @@ impl AgentExecutor {
                 let filtered: Vec<String> =
                     extra_cli_args.into_iter().filter(|a| a != "__enable_sandbox").collect();
                 if !filtered.is_empty() {
+                    let redacted = redact_cli_args_for_diagnostics(&filtered);
                     info!(
                         extra_args_count = filtered.len(),
-                        extra_args = %filtered.join(" "),
+                        extra_args = %redacted.join(" "),
                         "Appending extra CLI arguments to agent command"
                     );
                     command_args.extend(filtered);
@@ -1193,7 +1194,10 @@ impl AgentExecutor {
             }
             insert_outer_recorder_native_home_args(&mut command_args, &env_vars);
 
-            info!("Executing command: {}", command_args.join(" "));
+            info!(
+                "Executing command: {}",
+                redact_cli_args_for_diagnostics(&command_args).join(" ")
+            );
 
             if command_args.is_empty() {
                 error!("Empty command arguments for session {}", session_id);
@@ -1363,6 +1367,29 @@ mod tests {
     use ah_rest_api_contract::{SandboxConfig, SandboxLimits, SandboxMode};
 
     static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[test]
+    fn command_diagnostics_redact_credentials_without_changing_argument_shape() {
+        let secret = "deployment-secret-that-must-never-be-logged";
+        let args = vec![
+            "ah".to_string(),
+            "copilot".to_string(),
+            "--llm-api-key".to_string(),
+            secret.to_string(),
+            format!("--auth-token={secret}"),
+            "--model".to_string(),
+            "gpt-production".to_string(),
+        ];
+
+        let rendered = redact_cli_args_for_diagnostics(&args);
+        assert_eq!(rendered.len(), args.len());
+        assert!(!rendered.join(" ").contains(secret));
+        assert_eq!(rendered[2], "--llm-api-key");
+        assert_eq!(rendered[3], "[REDACTED]");
+        assert_eq!(rendered[4], "--auth-token=[REDACTED]");
+        assert_eq!(&rendered[5..], &args[5..]);
+        assert_eq!(args[3], secret, "redaction must not mutate launch argv");
+    }
 
     struct RestoreEnv {
         key: &'static str,

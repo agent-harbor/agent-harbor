@@ -66,6 +66,7 @@ ratatui = "0.29"
 ratatui-image = { version = "8", features = ["crossterm"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+shell-words = "1.1"
 similar = "2.5"
 
 # Aliases for SSZ crates (matching recorder pattern)

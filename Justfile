@@ -4985,6 +4985,18 @@ test-loop-driver:
 test-workflow-sdk:
     yarn workspace @agent-harbor/workflow-sdk run test:run
 
+# Run the TaskOrchestrationSDK client tests.
+#
+# TWO runners, because two different claims are under test. `vitest` checks
+# runtime behaviour; `tsc -p tsconfig.tests.json` checks the TYPES, and that
+# second half is not optional — `tests/schema-types.type-test.ts` asserts, via
+# `@ts-expect-error`, that reading a field a schema does not declare fails to
+# compile. A regression that widened a schema'd result back to `unknown` would
+# leave every runtime test green.
+test-sdk:
+    cd js-libs/sdk && node ../../node_modules/vitest/vitest.mjs run
+    cd js-libs/sdk && node ../../node_modules/typescript/bin/tsc -p tsconfig.tests.json
+
 # Run the loop-mode E2E matrix: every loop mode through the real `ah` binary AND
 # the real agent CLI, with only the LLM provider mocked by `llm-api-proxy
 # test-server`. The agents do not share an argv contract — nor even an API

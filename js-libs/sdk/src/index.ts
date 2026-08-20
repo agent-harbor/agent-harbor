@@ -17,7 +17,68 @@ export type SubSessionRole =
   | 'research'
   | 'planning';
 
-export interface SpawnSessionRequest {
+/**
+ * A JSON Schema, as the SDK carries one.
+ *
+ * Deliberately structural rather than a modelled AST: the server owns the
+ * dialect (`ah_rest_server::output_schema`), and a second, narrower model here
+ * would be a second opinion about what a schema IS — the class of divergence
+ * this milestone exists to remove.
+ */
+export type JsonSchema = Record<string, unknown> | boolean;
+
+type PrimitiveOf<T> = T extends 'string'
+  ? string
+  : T extends 'number' | 'integer'
+    ? number
+    : T extends 'boolean'
+      ? boolean
+      : T extends 'null'
+        ? null
+        : unknown;
+
+type InferArray<S> = S extends { items: infer I } ? Array<InferSchema<I>> : unknown[];
+
+type InferObject<S> = S extends { properties: infer P }
+  ? S extends { required: readonly (infer R extends string)[] }
+    ? { [K in Extract<keyof P, R>]: InferSchema<P[K]> } & {
+        [K in Exclude<keyof P, R>]?: InferSchema<P[K]>;
+      }
+    : { [K in keyof P]?: InferSchema<P[K]> }
+  : Record<string, unknown>;
+
+/**
+ * The TypeScript type a JSON Schema describes.
+ *
+ * This is what makes a declared shape checkable at COMPILE time as well as at
+ * run time. A loop that reads `result.verdict` from a schema that declares no
+ * `verdict` does not compile — which is the earliest possible moment to catch
+ * the mistake the milestone is about, and the only one that costs nothing.
+ *
+ * A schema whose `properties` are absent widens to `Record<string, unknown>`,
+ * because a schema that declares no properties genuinely constrains no field
+ * names. That is a real limit, not an oversight: the guarantee is only as
+ * strong as the schema the caller wrote.
+ */
+export type InferSchema<S> = S extends { enum: readonly (infer E)[] }
+  ? E
+  : S extends { const: infer C }
+    ? C
+    : S extends { type: 'object' }
+      ? InferObject<S>
+      : S extends { type: 'array' }
+        ? InferArray<S>
+        : S extends { type: infer T }
+          ? PrimitiveOf<T>
+          : unknown;
+
+/** One failing path in a result the server refused. */
+export interface SchemaViolation {
+  path: string;
+  message: string;
+}
+
+export interface SpawnSessionRequest<S extends JsonSchema = JsonSchema> {
   role: SubSessionRole;
   prompt: string;
   /**
@@ -36,15 +97,37 @@ export interface SpawnSessionRequest {
   labels?: Record<string, string>;
   metadata?: unknown;
   timeoutMinutes?: number;
+  /**
+   * The shape this session's result must have.
+   *
+   * Declaring it is what lets a Manager READ the answer instead of parsing it
+   * back out of prose. The server validates `submitResult` against it
+   * synchronously and hands the failing paths back to the still-running
+   * session, so the agent repairs in the context that produced the output.
+   */
+  outputSchema?: S;
+  /**
+   * Rejected submissions this session may make before it terminates `failed`
+   * with reason `output_schema_unsatisfied`. Defaults to 2.
+   */
+  outputRepairAttempts?: number;
 }
 
-export interface TaskSessionInfo {
+export interface TaskSessionInfo<R = unknown> {
   id: string;
   role?: string;
   status: string;
   parentSessionIds?: string[];
   continuesFrom?: string;
   prompt?: string;
+  /**
+   * The session's VALIDATED result, or `null`/absent when it submitted none,
+   * never satisfied its `outputSchema`, or did not succeed.
+   *
+   * Typed from the schema the session was spawned with, so a loop that reads a
+   * field the schema does not declare fails to compile.
+   */
+  result?: R | null;
 }
 
 export interface LoopStateRead {
@@ -97,7 +180,7 @@ export type AskModality = 'instant' | 'deep-think' | 'deep-research';
  * login must be re-acquired, and how a third-party agent's session is driven
  * are resolved server-side; the caller names providers and a modality.
  */
-export interface AskRequest {
+export interface AskRequest<S extends JsonSchema = JsonSchema> {
   prompt: string;
   /** Restrict to one chat service. */
   service?: string;
@@ -118,20 +201,41 @@ export interface AskRequest {
   modality?: AskModality;
   /** Temporary chat: no cross-conversation memory, required for reviewer independence. */
   incognito?: boolean;
+  /**
+   * The shape the answer must have.
+   *
+   * The server asks the providers for it, validates every answer before
+   * returning, and reports a provider that could not comply through that
+   * result's `error`. The schema NEVER widens what an ask can reach — it is a
+   * parsing contract, not a capability.
+   */
+  schema?: S;
+  /**
+   * Times a provider whose answer did not validate is re-asked with the errors
+   * fed back, before it is reported as unable to comply. Defaults to 2.
+   */
+  schemaRepairAttempts?: number;
 }
 
 /** One provider's answer, in the shape `ah ask --json` prints. */
-export interface AskProviderResult {
+export interface AskProviderResult<V = unknown> {
   provider: string;
   content: string;
   model?: string;
   durationMs?: number;
   error?: string | null;
   conversationId?: string | null;
+  /**
+   * The VALIDATED answer, present only when the ask declared a `schema` AND
+   * this provider satisfied it. A provider that could not is reported through
+   * `error` with no `value`, so a three-of-four fan-out is still a success that
+   * names the one that could not.
+   */
+  value?: V;
 }
 
-export interface AskResponse {
-  results: AskProviderResult[];
+export interface AskResponse<V = unknown> {
+  results: Array<AskProviderResult<V>>;
   /** Asks this task has spent, so a long campaign can see the ceiling coming. */
   asksSpent: number;
   askLimit: number;
@@ -164,6 +268,30 @@ export class LoopStateConflict extends SdkError {
   override readonly name = 'LoopStateConflict';
 }
 
+/**
+ * The `422` from `submitResult`: this result did not satisfy the declared
+ * shape, and here is exactly why.
+ *
+ * Thrown rather than returned because a session whose output was refused has
+ * not produced its answer yet — a return value would let a caller carry on as
+ * though it had. The concrete failing paths ride on the error so the agent can
+ * repair its own output; `attemptsRemaining` tells it whether there is any
+ * point in trying, and zero means the server has already failed the session.
+ */
+export class OutputSchemaRejected extends SdkError {
+  override readonly name = 'OutputSchemaRejected';
+
+  constructor(
+    message: string,
+    status: number,
+    detail: unknown,
+    readonly errors: SchemaViolation[],
+    readonly attemptsRemaining: number,
+  ) {
+    super(message, status, detail);
+  }
+}
+
 export class TaskOrchestrationSDK {
   private readonly baseUrl: string;
   private readonly token: string;
@@ -192,11 +320,34 @@ export class TaskOrchestrationSDK {
     return capabilities;
   }
 
-  async spawnSession(request: SpawnSessionRequest): Promise<TaskSessionInfo> {
+  async spawnSession<const S extends JsonSchema = JsonSchema>(
+    request: SpawnSessionRequest<S>,
+  ): Promise<TaskSessionInfo<InferSchema<S>>> {
     const taskId = await this.taskId();
-    return this.request<TaskSessionInfo>(`/tasks/${encodeURIComponent(taskId)}/sub-sessions`, {
+    return this.request<TaskSessionInfo<InferSchema<S>>>(
+      `/tasks/${encodeURIComponent(taskId)}/sub-sessions`,
+      {
+        method: 'POST',
+        body: JSON.stringify(request),
+      },
+    );
+  }
+
+  /**
+   * Declare what this session produced.
+   *
+   * The callee's end of a declared shape. When the session was spawned with an
+   * `outputSchema` the server validates synchronously and a failure comes back
+   * as {@link OutputSchemaRejected} carrying the failing paths — to this
+   * session, while it is still running, so it can repair its own output in the
+   * context that produced it.
+   *
+   * Not role-gated: it writes only the calling session's own record.
+   */
+  async submitResult(sessionId: string, value: unknown): Promise<{ accepted: true }> {
+    return this.request<{ accepted: true }>(`/sessions/${encodeURIComponent(sessionId)}/result`, {
       method: 'POST',
-      body: JSON.stringify(request),
+      body: JSON.stringify(value),
     });
   }
 
@@ -379,8 +530,10 @@ export class TaskOrchestrationSDK {
    * throw means the ask could not be attempted at all — no engine configured,
    * no providers available, or the task's ask ceiling reached (429).
    */
-  async ask(request: AskRequest): Promise<AskResponse> {
-    return this.request<AskResponse>('/ask', {
+  async ask<const S extends JsonSchema = JsonSchema>(
+    request: AskRequest<S>,
+  ): Promise<AskResponse<InferSchema<S>>> {
+    return this.request<AskResponse<InferSchema<S>>>('/ask', {
       method: 'POST',
       body: JSON.stringify(request),
     });
@@ -536,6 +689,23 @@ async function errorFromResponse(response: Response): Promise<SdkError> {
   }
   if (response.status === 412) {
     return new LoopStateConflict(message, response.status, detail);
+  }
+  if (response.status === 422) {
+    const body = (detail ?? {}) as { errors?: SchemaViolation[]; attemptsRemaining?: number };
+    const errors = Array.isArray(body.errors) ? body.errors : [];
+    const attemptsRemaining =
+      typeof body.attemptsRemaining === 'number' ? body.attemptsRemaining : 0;
+    const summary =
+      errors.length > 0
+        ? errors.map(error => `${error.path}: ${error.message}`).join('; ')
+        : message;
+    return new OutputSchemaRejected(
+      `result did not satisfy the declared schema (${attemptsRemaining} attempt(s) remaining): ${summary}`,
+      response.status,
+      detail,
+      errors,
+      attemptsRemaining,
+    );
   }
   return new SdkError(message, response.status, detail);
 }

@@ -840,12 +840,11 @@ impl SwitchableSession {
         let template = self.open_context().effective_template();
         let argv = click_to_open::build_open_command(&template, path, line, col);
         let cwd = self.workspace_root.clone();
-        let spawned = if argv.is_empty() {
-            false
-        } else {
-            let command = argv.join(" ");
-            pane.spawn(Some(&command), cwd.as_deref(), None).is_ok()
-        };
+        let spawned = argv.split_first().is_some_and(|(program, args)| {
+            let args = args.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+            pane.spawn_argv(std::ffi::OsStr::new(program), &args, cwd.as_deref(), None)
+                .is_ok()
+        });
 
         if spawned {
             self.host_interactive_view(id.clone(), title, pane, split_mode)
@@ -1211,7 +1210,7 @@ impl SwitchableSession {
         // the compositor, and `last_area` can all be used inside the single
         // `draw` closure (they are disjoint fields of `self`).
         let active = self.active;
-        let compositor = &self.compositor;
+        let compositor = &mut self.compositor;
         let theme = &self.theme;
         let last_area = &mut self.last_area;
         // Status-bar view-switcher chrome (M3): only drawn once the switcher has
@@ -1369,13 +1368,13 @@ impl SwitchableSession {
         self.compositor.pump_interactive_panes()
     }
 
-    /// Pump the interactive editor panes and close any whose child has exited
-    /// (restoring focus to the session view). Returns `true` when a redraw is
-    /// warranted (output was produced or a view closed). This is the convenience
-    /// the production loop calls each PTY-pump tick.
+    /// Pump the interactive editor panes and close exited views only after their
+    /// final terminal state has been rendered. Returns `true` when a redraw is
+    /// warranted (output was produced, a final frame is pending, or a view closed).
+    /// This is the convenience the production loop calls each PTY-pump tick.
     pub fn pump_and_reap_editors(&mut self) -> bool {
         let outcome = self.compositor.pump_interactive_panes();
-        let mut redraw = outcome.had_output;
+        let mut redraw = outcome.had_output || outcome.final_frame_pending;
         for id in outcome.exited {
             self.close_hosted_view(&id);
             redraw = true;

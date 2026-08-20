@@ -10,6 +10,65 @@ Milestone reference: **M33** in
 > `just test-in-vm` when validating the VM harness or reproducing behavior that
 > specifically requires guest isolation.
 
+## 2026-08-19 strict native-TUI smoke independent verification
+
+**Status:** independently verified; milestone checks passed. The unqualified
+Rust baseline retained only the known, separately owned Qwen snapshot-indicator
+failure.
+
+- The `matrix_native_tui` resource group remains serial (`max-threads = 1`).
+  Its default and `single` profile overrides both use 16 periods of 60 seconds,
+  or 960 seconds. This is derived from nine sequential agents at a strict
+  100-second per-agent cap plus 30 seconds of aggregate headroom (930 seconds),
+  rounded to the next 60-second nextest period. The source contract requires
+  all nine agents and treats missing prerequisites, unavailable agents, and
+  every per-agent failure as fatal.
+- Codex 0.144.1 readiness waits for the actual composer, proves the full prompt
+  is rendered before submitting Enter, and keeps proxy-request,
+  rendered-question, delivered-answer, and continuation assertions inside the
+  existing 50-second operation deadline. The focused human-question test passed
+  twice consecutively.
+- Grok 0.2.82 native single-turn stdout is no longer erased by an empty PTY
+  projection, and capture is reset before harness reuse. The focused smoke
+  passed twice consecutively while requiring real terminal output and
+  independent session-watcher/output-matcher events.
+- AntiGravity 1.1.10 now receives a unique retained AHR for screen-gated
+  readiness. Its prompt is typed only after the signed-in composer renders and
+  submitted only after the complete prompt is visible. The dedicated strict
+  proxy/transcript/terminal smoke passed twice consecutively. Its recorder AHR
+  is replayed through the production terminal projection before the
+  AntiGravity output matcher is evaluated.
+- The strict all-nine live matrix passed twice consecutively in 146.68 seconds
+  and 145.81 seconds (nextest runs
+  `0475e094-715f-482a-ab60-f95e991d5682` and
+  `cabfb0ca-9fe6-46c0-93b4-e920ae12cd5c`). Each run reported exactly one event
+  for OpenCode, Codex, Claude Code, Goose, Grok, Gemini, Qwen, Copilot, and
+  AntiGravity, with
+  `tested=9`, `failed=0`, and `unavailable=0`; neither run reached a nextest
+  timeout.
+- The full `acp-client-runs-scenario` package supplied another clean Codex,
+  Grok, AntiGravity, and all-nine run. Nextest run
+  `f3623b3b-2769-4a2c-8328-466b34777204` passed 1,345/1,345 executed tests in
+  5,934.149 seconds, with 11 tests omitted by nextest selection and no runtime
+  skips or timeouts. `target/nextest/single/junit.xml` contains 1,346 passing
+  entries including the resource-guard setup script.
+- The directly changed resource-policy package passed 814/814 tests in 305.064
+  seconds, including the focused
+  `native_tui_smoke_matrix_and_profile_timeouts_stay_aligned` contract. Rust
+  formatting and `just lint-rust` passed. Taplo passed all 268 tracked TOML
+  files; the unscoped project recipe additionally traversed generated Nix
+  `.direnv/flake-inputs` fixtures and reported their intentionally invalid TOML.
+  The scoped seven-file `prek` run passed every applicable hook.
+- The mandatory unqualified `just test-rust` default run
+  (`756a219a-d08b-46dd-a1bc-036b6f594b6d`) passed 21,988/21,989 executed tests
+  in 4,856.882 seconds, with 93 tests omitted by nextest selection and 216 broad
+  environment/explicit-gap records in `.ci-skipped-tests/report.txt`. None of
+  the required native-TUI or resource-contract selectors used a skip path. The
+  sole failure was the known separate `snapshot_indicator_qwen_tui`
+  durable-marker line-drift assertion. The platform leg
+  (`65dfef9e-fb63-4913-88be-822e7b45f08e`) passed 505/505 tests in 61.061
+  seconds with zero skips.
+
 ## Scope
 
 This document characterizes the _resource peaks_ the AH test suite
@@ -551,6 +610,137 @@ If your host is materially smaller or larger than the reference:
 This document is the **methodology + Phase-1 baseline + 2026-06-01
 measurement pass (partial)** deliverable for M33, extended in M37 with
 the resource-caps + host-starvation guard section above.
+
+### 2026-08-18 production WebUI scheduling evidence
+
+Independent verification used the locally installed cargo-nextest 0.9.143 and
+the immutable source tree resolved by
+`nix eval --raw nixpkgs#cargo-nextest.src.outPath`. Its local documentation at
+`site/src/docs/configuration/per-test-overrides.md` states that each setting
+comes from the first matching override that configures it. The implementation
+at `nextest-runner/src/config/overrides.rs` confirms this by walking overrides
+in order and assigning each still-unset setting once before falling back to the
+profile default.
+
+The exact production selector is now the sole match at global override index
+zero and reserves `num-test-threads`. It defines no local `slow-timeout`: the
+strict profile default remains 30 seconds x 2, exactly 60 seconds, while the
+loop-modes override remains at index two with six workers and its existing
+300-second budget.
+
+Focused verification passed the scheduler regression 1/1 in 0.02 seconds and
+the real offline production build 1/1 in 17.78 seconds, with no timeout. The
+full resource-config target ran 56 tests (55 passed, one failed) and the full
+`cargo-test-catalog` package ran 814 tests (813 passed, one failed); both had
+the same independently known
+`signed_context_postgres_fixtures_share_one_exact_cluster_authority_group`
+assertion, which expects only the production selector rather than both the
+production and loop-modes selectors ahead of its authority allowlist.
+
+The mandatory unqualified `just test-rust` main workspace ran 21,979 tests:
+21,971 passed, eight failed, 93 were skipped by nextest, and 17 were slow. Its
+three setup scripts also passed. The exact failures were
+`e2e_native_tui_question_human_path_claude`,
+`e2e_native_tui_question_human_path_codex`,
+`matrix_native_tui_simple_text`,
+`live_copilot_direct_pty_send_prompt_projects_session_events`,
+`test_native_tui_multi_agent`, `snapshot_indicator_qwen_tui`, the signed-context
+authority-grouping assertion above, and `loop_mode_implement_smart_copilot`.
+No case was terminated by nextest; the live Copilot failure exhausted its own
+90-second direct-PTY deadline. The production build and scheduler regression
+passed again in 7.242 seconds and 0.011 seconds respectively. The platform leg
+was fully green: 505/505 tests passed with zero skipped.
+
+Rustfmt, main and platform Clippy, Taplo parse, and Taplo format checks passed.
+The retained evidence is under
+`target/verification/webui-scheduler-20260818/`: focused regression JUnit
+SHA-256 `4cbd6fab655651973fce66f03c25b343bb433e75b4b758b208be8e62aafe4f8f`,
+real-build JUnit `ef7654bb9d4a9cf823c385ace465990887df02dfdf866f1e7facf5b2e49b0e42`,
+resource-target JUnit
+`44be47ac878f9232bc4a5a00208d9cddef37f2c1e01a728377dca6fb835e1c59`,
+package JUnit `cb75e02ac8c5b2892dc2008153753ca718e0acf037ce6ed13f3e5c7e0b70f7d9`,
+full-run transcript
+`6d5cc43bc6eff58dca5c007eaad53dfa945b861adda04554ac2ecb44aeab6c19`,
+main JUnit `cd340ec18eac8c2923929e2650f57bf76eef07b3923f899f92c80415886253ae`,
+and platform JUnit
+`c38f3196b3f1d4945871ca70702db9b9532c058342e53959ea7f3c85a214c94b`.
+**Status:** independently verified; the production WebUI scheduler fix is
+correct, and no production WebUI regression or nextest timeout remains.
+
+### 2026-08-18 signed-context authority independent verification
+
+Independent verification used the installed cargo-nextest 0.9.143 and an exact
+checkout of its `60fa45f638ffc3f35e74afa65737f45fcd32db2a` source. The local
+override documentation, `nextest-runner/src/config/overrides/imp.rs`, and its
+`first_override_wins` test agree: settings are resolved independently, and
+`test-group` comes from the first matching override that configures that
+setting. An earlier matching override without `test-group` is irrelevant.
+
+The production WebUI override remains index zero and configures only its
+all-worker reservation and 60-second budget. The shared singleton authority is
+at default index one, single index zero, and index zero in both production
+platform profiles, so no earlier override can preempt its `test-group` setting.
+Loop-modes follows at default index two with six workers and its existing
+300-second budget.
+
+The verifier rejected the implementation's manual selector model because it
+restated the reviewed constants rather than exercising cargo-nextest. The
+regression now runs `cargo nextest show-config test-groups` for every one of the
+five root targets under both root profiles and verifies the resolved singleton
+group. Independent platform `show-config` runs enumerate all twenty platform
+API targets under both platform profiles. The source audit scans all root Rust
+targets and every platform API integration target, treats generic migration
+entry points as PostgreSQL unless the target proves it is SQLite-only, and
+fails closed if either the exact five-target root catalog or exact twenty-target
+platform catalog changes. Any new preceding override that configures
+`test-group` also fails closed.
+
+Final-source focused verification passed 1/1 in 120.150 seconds. The full
+resource-config target passed 56/56 in 172.952 seconds, and the full
+`cargo-test-catalog` package passed 814/814 in 255.023 seconds. Each had one slow
+authority test, zero failures, and zero nextest timeouts. The two unfiltered
+targets had zero skips; the focused command reported 22,071 unselected
+workspace tests while its selected JUnit suite had zero skips.
+
+The mandatory unqualified `just test-rust` main leg ran 21,979 tests in
+4,828.994 seconds: 21,975 passed, four failed, 93 were skipped, and 17 passing
+tests were slow. All three setup scripts passed. The exact failures were
+`e2e_native_tui_question_human_path_codex`,
+`matrix_native_tui_simple_text`, `test_native_tui_multi_agent`, and
+`snapshot_indicator_qwen_tui`. They are a subset of the eight-failure parent
+baseline; there was no new failure, the signed-context regression passed, and
+no test was terminated by nextest. The failed multi-agent test also crossed a
+slow-reporting threshold but is not included in nextest's 17-slow summary. The
+platform leg passed 505/505 in 95.421 seconds with zero failures, skips, slow
+tests, or timeouts.
+
+Rustfmt, final main/platform Clippy, test-enabled scoped Clippy, Taplo parse and
+format checks, Markdown lint, scoped pre-commit hooks, and `git diff --check`
+passed. Retained verifier evidence is under
+`target/verification/signed-context-authority-verifier-20260818/`. Key SHA-256
+values are: nextest source review
+`5d93114add3a75a0664cf6d5a3dc33a03afa24e3f941ec0967a192d43c00feae`;
+focused JUnit `84cc2903051b17360423747a5ba198565ffdf6c2c9bbc132b2621af5aaf697ad`;
+authority catalog `c2bc6708e3ac68c9f86719839188bf3ed62f54e344d0ede141bf30b6287cb2e3`;
+resource JUnit `4c18188f1752a1092ed68a18397be2cfc8c16e9334f22a2d1a1fcb37ed03f768`;
+package JUnit `7cb2eeeee21b5fc051791c53116d0681b525056e99cf41b104ea7803529d6113`;
+root-resolution hash manifest
+`ac644db76fe1e5d6ba9e04e4c65abecc37be670c18025a2f60a4c05a65da47de`;
+platform/default and platform/single resolution logs
+`2c36d000cfdfda60bd8b7847e89b8ab5fde273e00358f3f761873df3a6e3f08d`
+and `738a204124c5e23761b51a96ce0fb1d94c003ddfa70f0614770a208a797a7bce`;
+full transcript `e6a8a0ed0eba73e1df516042cad66cce8a8b15ea09e63537c2ef501b4457a2e4`;
+main and platform JUnit
+`c702879b2190a28e46a5f9675c363aeff9511d7f717aece2c243f489f31e1040`
+and `c21ba113fdc3bd74fd494bc2af34ba17a2bfeed4f339ecd7ad473b8f3d7578b7`;
+main failure output
+`f4b3d1df74551032207f88926b0a321b9aefbb65992d53018868d8809c45dcfe`;
+slow-event list `d4a0f5ed584000b03b0c69deaac888aea122aa38b240e5a488dbe4739643d19d`;
+and skip list `75db3f91e3ef810c713200ca29128b6ddb02862cf09fdce84b3f024a55e5d0eb`.
+The implementation pre-fix failure remains retained at SHA-256
+`11c3b22858fa955aa6706a67bfbf9c5d7d90014f45084f18288d73805ee6fb6c`.
+**Status:** independently verified; the signed-context authority repair is
+correct, and no authority overlap or nextest timeout remains.
 
 ### What was measured on 2026-06-01
 

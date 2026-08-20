@@ -9,6 +9,7 @@ use crate::event_fusion::{EventFusionBuffer, FusionConfig, FusionOutput, Snapsho
 use crate::format::{EVENT_TAG_LINK_SPANS, RecAgentEvent, RecData, RecResize, RecSnapshot, Record};
 use crate::link_resolver::TerminalLinkScanner;
 use crate::writer::{AhrWriter, now_ns};
+use ah_domain_types::redact_cli_args_for_diagnostics;
 use anyhow::{Context, Result};
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
@@ -18,20 +19,18 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{debug, error, trace, warn};
 
-/// Portable-pty's Unix `ChildKiller` targets only the immediate child. PTY
-/// children are normally session leaders, so that would strand command
-/// helpers when the recorder shuts down. Retain the validated PTY process group
-/// from startup so it remains addressable after its leader exits.
+/// Portable-pty's Unix `ChildKiller` targets only the immediate child. Retain
+/// identity-pinned group members so shutdown also reaches command helpers.
 #[cfg(unix)]
 #[derive(Clone, Debug)]
 struct PtyProcessGroupKiller {
-    signal_target: crate::PtySignalTarget,
+    process_group: crate::pty_utils::ResidualPtyProcessGroup,
 }
 
 #[cfg(unix)]
 impl ChildKiller for PtyProcessGroupKiller {
     fn kill(&mut self) -> std::io::Result<()> {
-        crate::pty_utils::signal_pty_target(self.signal_target, libc::SIGTERM)
+        self.process_group.terminate()
     }
 
     fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
@@ -249,6 +248,9 @@ pub struct PtyRecorder {
     tx: mpsc::UnboundedSender<PtyEvent>,
     /// Writer for sending input to the PTY
     writer: Option<Box<dyn std::io::Write + Send>>,
+    /// Members captured while the original PTY leader proves group continuity.
+    #[cfg(unix)]
+    residual_process_group: Option<crate::pty_utils::ResidualPtyProcessGroup>,
 }
 
 /// Handle that allows the caller to resize the PTY while capture is in
@@ -288,6 +290,57 @@ impl PtyController {
 }
 
 impl PtyRecorder {
+    /// Observe child exit without reaping it until residual process identities
+    /// have been captured. On Linux, WNOWAIT leaves the zombie PID in place,
+    /// which prevents the child-owned process-group ID from being reused while
+    /// the tracker scans reparented group members.
+    fn try_wait_after_process_refresh(
+        &mut self,
+    ) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+        #[cfg(target_os = "linux")]
+        if let Some(child_pid) = self.child.process_id() {
+            // SAFETY: waitid receives a valid positive child PID and an
+            // initialized siginfo_t output buffer. WNOWAIT does not reap it.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let wait_result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    child_pid,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if wait_result == -1 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ECHILD) {
+                    return Err(error);
+                }
+            } else if unsafe { info.si_pid() } == 0 {
+                return Ok(None);
+            } else {
+                if let Some(process_group) = &self.residual_process_group {
+                    process_group.refresh();
+                }
+                return self.child.try_wait();
+            }
+        }
+
+        #[cfg(unix)]
+        if let Some(process_group) = &self.residual_process_group {
+            process_group.refresh();
+        }
+        self.child.try_wait()
+    }
+
+    fn wait_after_process_refresh(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+        loop {
+            if let Some(status) = self.try_wait_after_process_refresh()? {
+                return Ok(status);
+            }
+            thread::sleep(PTY_EXIT_DRAIN_POLL_INTERVAL);
+        }
+    }
+
     /// Spawn a command under a PTY with the given configuration
     ///
     /// Returns a receiver for PTY events and the recorder instance.
@@ -370,9 +423,10 @@ impl PtyRecorder {
             .spawn_command(cmd_builder)
             .context("Failed to spawn command in PTY")?;
 
+        let diagnostic_args = redact_cli_args_for_diagnostics(args);
         debug!(
             cmd = cmd,
-            args = ?args,
+            args = ?diagnostic_args,
             cols = config.cols,
             rows = config.rows,
             "Spawned command in PTY"
@@ -386,12 +440,25 @@ impl PtyRecorder {
 
         let master = std::sync::Arc::new(std::sync::Mutex::new(pair.master));
 
+        #[cfg(unix)]
+        let residual_process_group = child.process_id().and_then(|pid| {
+            match crate::pty_utils::ResidualPtyProcessGroup::capture(pid) {
+                Ok(group) => group,
+                Err(error) => {
+                    warn!(pid, %error, "Could not capture PTY process identities");
+                    None
+                }
+            }
+        });
+
         let recorder = Self {
             master,
             child,
             config,
             tx,
             writer,
+            #[cfg(unix)]
+            residual_process_group,
         };
 
         Ok((recorder, rx))
@@ -445,10 +512,15 @@ impl PtyRecorder {
                 let mut observed_exit_code = None;
                 let mut exit_drain_deadline = None;
 
+                #[cfg(unix)]
+                if let Some(process_group) = &self.residual_process_group {
+                    process_group.refresh();
+                }
+
                 debug!("PTY recorder thread started, entering main loop");
 
                 // Check initial child status
-                match self.child.try_wait() {
+                match self.try_wait_after_process_refresh() {
                     Ok(Some(status)) => {
                         observed_exit_code = Some(status.exit_code());
                         exit_drain_deadline = Some(Instant::now() + PTY_EXIT_DRAIN_QUIET_PERIOD);
@@ -466,13 +538,18 @@ impl PtyRecorder {
                 }
 
                 loop {
+                    #[cfg(unix)]
+                    if let Some(process_group) = &self.residual_process_group {
+                        process_group.refresh();
+                    }
+
                     // Try to read from PTY with timeout
                     match reader.read(&mut buf) {
                         Ok(0) => {
                             // EOF - child process likely exited
                             debug!("EOF on PTY reader, checking child status");
                             // Check if child is still alive before exiting
-                            match self.child.try_wait() {
+                            match self.try_wait_after_process_refresh() {
                                 Ok(Some(status)) => {
                                     observed_exit_code = Some(status.exit_code());
                                     debug!("Child exited with status: {:?}", status);
@@ -521,7 +598,7 @@ impl PtyRecorder {
                             // No data available - check if child has exited
                             // PTY on some systems may not return EOF when the slave side closes,
                             // so we need to explicitly check if the child process has terminated.
-                            match self.child.try_wait() {
+                            match self.try_wait_after_process_refresh() {
                                 Ok(Some(status)) => {
                                     observed_exit_code = Some(status.exit_code());
                                     exit_drain_deadline =
@@ -568,7 +645,7 @@ impl PtyRecorder {
                 // waiting a second time and losing the real exit code.
                 let exit_code = match observed_exit_code {
                     Some(code) => code,
-                    None => self.child.wait()?.exit_code(),
+                    None => self.wait_after_process_refresh()?.exit_code(),
                 };
 
                 debug!(exit_code = ?exit_code, "Child process exited");
@@ -635,6 +712,14 @@ impl PtyRecorder {
         self.child.process_id()
     }
 
+    /// Return the identity-pinned members of the child-owned process group.
+    #[cfg(unix)]
+    pub(crate) fn residual_process_group(
+        &self,
+    ) -> Option<crate::pty_utils::ResidualPtyProcessGroup> {
+        self.residual_process_group.clone()
+    }
+
     /// Kill the child process
     pub fn kill(&mut self) -> Result<()> {
         self.child.kill().context("Failed to kill child process")
@@ -648,25 +733,14 @@ impl PtyRecorder {
         Box<dyn ChildKiller + Send + Sync>,
         PtyController,
     ) {
-        // On Unix, terminate the validated PTY child process group so helper
-        // processes cannot survive recorder shutdown. Other platforms retain
+        // On Unix, terminate identity-pinned PTY members so helper processes
+        // cannot survive recorder shutdown. Other platforms retain
         // portable-pty's native child killer.
         #[cfg(unix)]
-        let child_killer: Box<dyn ChildKiller + Send + Sync> = match self.child.process_id() {
-            Some(child_pid) => match crate::validated_pty_signal_target(child_pid) {
-                Ok(signal_target @ crate::PtySignalTarget::ProcessGroup(_)) => {
-                    Box::new(PtyProcessGroupKiller { signal_target })
-                }
-                Ok(crate::PtySignalTarget::Process(_)) => self.child.clone_killer(),
-                Err(error) => {
-                    warn!(
-                        child_pid,
-                        %error,
-                        "Could not validate PTY process group at startup; falling back to child-only cleanup"
-                    );
-                    self.child.clone_killer()
-                }
-            },
+        let child_killer: Box<dyn ChildKiller + Send + Sync> = match &self.residual_process_group {
+            Some(process_group) => Box::new(PtyProcessGroupKiller {
+                process_group: process_group.clone(),
+            }),
             None => self.child.clone_killer(),
         };
         #[cfg(not(unix))]
@@ -753,6 +827,10 @@ pub struct RecordingSession {
     recorder_thread: Option<thread::JoinHandle<Result<()>>>,
     /// Child killer for terminating the process
     child_killer: Option<Box<dyn ChildKiller + Send + Sync>>,
+    /// Identity-pinned members captured while the PTY leader proves ownership.
+    /// Normal completion uses them to synchronize teardown of surviving helpers.
+    #[cfg(unix)]
+    residual_process_group: Option<crate::pty_utils::ResidualPtyProcessGroup>,
     /// Event receiver
     rx: mpsc::UnboundedReceiver<PtyEvent>,
     /// AHR file writer (None when no output file is specified)
@@ -805,6 +883,8 @@ impl RecordingSession {
             pty_writer: Arc::new(std::sync::Mutex::new(pty_writer)),
             recorder_thread: Some(recorder_handle),
             child_killer: Some(child_killer),
+            #[cfg(unix)]
+            residual_process_group: None,
             rx,
             writer: writer_arc,
             recording_terminal_state,
@@ -817,6 +897,15 @@ impl RecordingSession {
             session.pty_writer.lock().unwrap().is_some()
         );
         session
+    }
+
+    /// Retain identity-pinned PTY members for deterministic post-exit cleanup.
+    #[cfg(unix)]
+    pub(crate) fn set_residual_process_group(
+        &mut self,
+        process_group: crate::pty_utils::ResidualPtyProcessGroup,
+    ) {
+        self.residual_process_group = Some(process_group);
     }
 
     /// Install the executor-side eager file-link scanner (M4).
@@ -1246,6 +1335,13 @@ impl RecordingSession {
                     let _ = join_thread.join();
                 }
             }
+        }
+
+        #[cfg(unix)]
+        if let Some(process_group) = self.residual_process_group.take() {
+            process_group
+                .terminate()
+                .context("Failed to terminate residual PTY process group")?;
         }
 
         // Finalize writer (only if writer exists)

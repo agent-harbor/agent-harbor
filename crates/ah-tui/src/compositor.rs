@@ -66,6 +66,14 @@ pub struct HostedView {
     /// participate in the production loop's PTY pump + input/resize routing; the
     /// read-only case renders exactly as before (snapshot parity).
     pub interactive: bool,
+    /// The process has exited and the PTY has reached EOF, but its final terminal
+    /// state has not necessarily been presented yet. Keeping this separate from
+    /// child state prevents a fast command from being removed in the same event
+    /// loop turn that drains its last output.
+    exit_observed: bool,
+    /// A composed frame has presented the terminal state captured at exit. Only
+    /// after this becomes true may the production pump remove the hosted view.
+    final_frame_rendered: bool,
 }
 
 /// Result of pumping the interactive hosted panes' PTYs one round
@@ -75,6 +83,8 @@ pub struct InteractivePumpOutcome {
     /// At least one pane produced output that was folded into its terminal state
     /// (the caller should redraw).
     pub had_output: bool,
+    /// At least one pane reached EOF and needs a composed frame before removal.
+    pub final_frame_pending: bool,
     /// Ids of interactive views whose child process has exited (the caller should
     /// close them and return focus to the session view).
     pub exited: Vec<String>,
@@ -168,6 +178,8 @@ impl ViewCompositor {
             pane,
             placement,
             interactive,
+            exit_observed: false,
+            final_frame_rendered: false,
         });
         // Newly hosted view takes focus.
         self.focused_hosted = Some(self.hosted.len() - 1);
@@ -275,18 +287,24 @@ impl ViewCompositor {
             if !h.interactive {
                 continue;
             }
-            if h.pane.is_running() {
-                // Drain all currently-available output non-blockingly.
+            if h.pane.has_pty() {
+                // Drain all currently available output even after child exit:
+                // process status and final PTY delivery are independent events.
                 loop {
                     match h.pane.read_and_process() {
                         Ok(n) if n > 0 => outcome.had_output = true,
                         _ => break,
                     }
                 }
-                h.pane.check_child_status();
             }
-            if !h.pane.is_running() {
-                outcome.exited.push(h.id.clone());
+            h.pane.check_child_status();
+            if h.pane.output_drain_complete() {
+                if h.final_frame_rendered {
+                    outcome.exited.push(h.id.clone());
+                } else if !h.exit_observed {
+                    h.exit_observed = true;
+                    outcome.final_frame_pending = true;
+                }
             }
         }
         outcome
@@ -439,19 +457,26 @@ impl ViewCompositor {
     /// - Otherwise each split view paints its own rectangle beside the primary.
     /// - Finally every visible overlay is drawn z-topmost (in `z_index` order),
     ///   overwriting the pane cells underneath.
-    pub fn render_layer(&self, area: Rect, buf: &mut Buffer, primary_focused: bool) {
+    pub fn render_layer(&mut self, area: Rect, buf: &mut Buffer, primary_focused: bool) {
         let layout = self.compute_layout(area);
 
         if let Some((id, rect)) = &layout.full_screen_front {
-            if let Some(pane) = self.hosted_pane(id) {
-                render_terminal_state(pane.terminal_state(), *rect, buf);
+            if let Some(view) = self.hosted.iter_mut().find(|h| &h.id == id) {
+                render_terminal_state(view.pane.terminal_state(), *rect, buf);
+                if view.exit_observed {
+                    view.final_frame_rendered = true;
+                }
             }
         } else {
             for (id, rect) in &layout.splits {
-                if let Some((idx, view)) = self.hosted.iter().enumerate().find(|(_, h)| &h.id == id)
+                if let Some((idx, view)) =
+                    self.hosted.iter_mut().enumerate().find(|(_, h)| &h.id == id)
                 {
                     let focused = !primary_focused && self.focused_hosted == Some(idx);
                     render_pane_with_border(&view.pane, *rect, buf, focused, &self.border_style);
+                    if view.exit_observed {
+                        view.final_frame_rendered = true;
+                    }
                 }
             }
         }

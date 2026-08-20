@@ -448,9 +448,109 @@ pub fn read_request_log(path: &Path) -> Vec<UpstreamRequest> {
     out
 }
 
+/// One RESPONSE the mocked provider served, as it recorded it.
+///
+/// The request log's counterpart. A request proves what the agent sent; a
+/// response proves what the provider ANSWERED — which is the only place a
+/// scripted directive like per-turn token usage is observable end to end,
+/// because the numbers never appear in any prompt.
+#[derive(Debug, Clone)]
+pub struct UpstreamResponse {
+    pub status: u64,
+    pub payload: serde_json::Value,
+    pub sse_data: Option<String>,
+}
+
+impl UpstreamResponse {
+    /// Every `usage` object this response carries, payload and SSE alike.
+    pub fn usage_blocks(&self) -> Vec<serde_json::Value> {
+        fn collect(value: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
+            match value {
+                serde_json::Value::Array(items) => items.iter().for_each(|i| collect(i, out)),
+                serde_json::Value::Object(map) => {
+                    if let Some(usage) = map.get("usage").filter(|u| u.is_object()) {
+                        out.push(usage.clone());
+                    }
+                    map.values().for_each(|nested| collect(nested, out));
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        collect(&self.payload, &mut out);
+        if let Some(sse) = self.sse_data.as_deref() {
+            for line in sse.lines() {
+                let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+                    continue;
+                };
+                if data.is_empty() || data == "[DONE]" {
+                    continue;
+                }
+                if let Ok(event) = serde_json::from_str::<serde_json::Value>(data) {
+                    collect(&event, &mut out);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Parse the RESPONSE entries out of the server's log.
+///
+/// Same file and same streaming decoder as [`read_request_log`]; the entries
+/// are told apart by `type`, which the server stamps.
+pub fn read_response_log(path: &Path) -> Vec<UpstreamResponse> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut stream = serde_json::Deserializer::from_str(&text).into_iter::<serde_json::Value>();
+    for value in stream.by_ref() {
+        let Ok(value) = value else { break };
+        if value.get("type").and_then(|t| t.as_str()) != Some("response") {
+            continue;
+        }
+        out.push(UpstreamResponse {
+            status: value.get("status").and_then(|s| s.as_u64()).unwrap_or_default(),
+            payload: value.get("response").cloned().unwrap_or(serde_json::Value::Null),
+            sse_data: value.get("sse_data").and_then(|s| s.as_str()).map(str::to_string),
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A scripted `usage` is read back off the response, in whichever place the
+    /// dialect puts it.
+    #[test]
+    fn a_scripted_usage_is_recovered_from_a_payload_and_from_a_stream() {
+        let payload = UpstreamResponse {
+            status: 200,
+            payload: serde_json::json!({
+                "usage": {"prompt_tokens": 41000, "completion_tokens": 850}
+            }),
+            sse_data: None,
+        };
+        assert_eq!(payload.usage_blocks().len(), 1);
+        assert_eq!(payload.usage_blocks()[0]["prompt_tokens"], 41000);
+
+        let streamed = UpstreamResponse {
+            status: 200,
+            payload: serde_json::Value::Null,
+            sse_data: Some(
+                "event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":41000,\
+                 \"output_tokens\":850}}}\n\ndata: [DONE]\n\n"
+                    .to_string(),
+            ),
+        };
+        let blocks = streamed.usage_blocks();
+        assert_eq!(blocks.len(), 1, "{blocks:?}");
+        assert_eq!(blocks[0]["input_tokens"], 41000);
+        assert_eq!(blocks[0]["output_tokens"], 850);
+    }
 
     #[test]
     fn an_anthropic_request_is_recognised_by_its_path_and_its_user_text_read_back() {

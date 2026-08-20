@@ -58,6 +58,81 @@ use crate::codex_session::{
     CodexContentBlock, CodexMessagePayload, CodexRolloutItem, CodexRolloutLine,
 };
 
+/// Incrementally frame and project Codex rollout JSONL bytes.
+///
+/// This is the shared production parser for both a live
+/// [`CodexSessionWatcher`] and consumers that inspect a completed rollout. It
+/// deliberately returns one result per complete, non-empty JSONL record so a
+/// caller can report a malformed record and continue with later records, as the
+/// live watcher does. A single record can project to multiple events (for
+/// example, a terminal legacy `local_shell_call` becomes `ToolUse` followed by
+/// `ToolResult`) or no events when the record contains execution metadata.
+#[derive(Debug)]
+pub struct CodexSessionEventParser {
+    jsonl: IncrementalJsonlParser,
+}
+
+impl CodexSessionEventParser {
+    /// Create a parser whose next byte is at `start_offset` in the rollout.
+    pub fn new(start_offset: u64) -> Self {
+        Self {
+            jsonl: IncrementalJsonlParser::new(start_offset),
+        }
+    }
+
+    /// Project every complete JSONL record in `content`.
+    ///
+    /// Bytes after the final newline remain buffered. Call [`Self::finish`] only
+    /// when the source is known to be complete; a live watcher must retain the
+    /// partial record until the agent appends its terminator.
+    pub fn parse_new_content(
+        &mut self,
+        content: &[u8],
+    ) -> Vec<SessionWatcherResult<Vec<SessionFileEvent>>> {
+        self.jsonl
+            .parse_new_content(content)
+            .into_iter()
+            .map(|(line_offset, json_line)| {
+                CodexSessionWatcher::project_entry(line_offset, &json_line)
+            })
+            .collect()
+    }
+
+    /// Project the final buffered record of a completed rollout, if any.
+    ///
+    /// JSON Lines permits the last value to omit a line terminator. Feeding a
+    /// synthetic delimiter through the same incremental framer preserves the
+    /// live parser's trimming and UTF-8 behavior. The parser's public offset is
+    /// restored to the physical file length, so the synthetic byte can never
+    /// leak into offsets reported to callers.
+    pub fn finish(&mut self) -> Option<SessionWatcherResult<Vec<SessionFileEvent>>> {
+        if !self.jsonl.has_partial_line() {
+            return None;
+        }
+
+        let physical_end = self.jsonl.offset();
+        let mut projected = self.parse_new_content(b"\n");
+        self.jsonl.reset(physical_end);
+        debug_assert!(projected.len() <= 1);
+        projected.pop()
+    }
+
+    /// Return the physical byte offset consumed from the rollout.
+    pub fn offset(&self) -> u64 {
+        self.jsonl.offset()
+    }
+
+    /// Return whether an unterminated record is buffered.
+    pub fn has_partial_record(&self) -> bool {
+        self.jsonl.has_partial_line()
+    }
+
+    /// Clear buffered data and resume at a new physical file offset.
+    pub fn reset(&mut self, new_offset: u64) {
+        self.jsonl.reset(new_offset);
+    }
+}
+
 /// Codex session file watcher.
 ///
 /// This watcher monitors a Codex rollout session file (JSONL format) and emits
@@ -99,13 +174,15 @@ impl CodexSessionWatcher {
         }
     }
 
-    /// Parse a Codex rollout line into one or more SessionFileEvents.
+    /// Project one complete Codex rollout record into semantic events.
     ///
     /// Most entry types produce a single event, but `LocalShellCall` entries
     /// with output produce two events: a `ToolUse` followed by a `ToolResult`.
     /// This allows consumers to see both the tool invocation and its result.
-    fn parse_entry(
-        &self,
+    /// Control and execution-state records that do not represent semantic
+    /// conversation evidence produce no events. Byte framing belongs to
+    /// [`CodexSessionEventParser`], which is the reusable public API.
+    fn project_entry(
         line_offset: u64,
         json_line: &str,
     ) -> SessionWatcherResult<Vec<SessionFileEvent>> {
@@ -117,15 +194,23 @@ impl CodexSessionWatcher {
 
         match raw_value.get("type").and_then(|value| value.as_str()) {
             Some("session_meta") => {
-                return Ok(self
-                    .parse_current_session_meta(line_offset, json_line, &raw_value)
-                    .into_iter()
-                    .collect());
+                return Ok(
+                    Self::parse_current_session_meta(line_offset, json_line, &raw_value)
+                        .into_iter()
+                        .collect(),
+                );
             }
             Some("response_item") => {
-                return self.parse_response_item_entry(line_offset, json_line, &raw_value);
+                return Self::parse_response_item_entry(line_offset, json_line, &raw_value);
             }
-            Some("turn_context" | "event_msg" | "compacted") => return Ok(Vec::new()),
+            // These records describe model/runtime state rather than a
+            // semantic conversation turn. In particular, Codex 0.143 added
+            // `world_state`; attempting to deserialize it as an older rollout
+            // item both logs a false parse error and invites downstream readers
+            // to invent their own classification.
+            Some("turn_context" | "event_msg" | "compacted" | "world_state") => {
+                return Ok(Vec::new());
+            }
             _ => {}
         }
 
@@ -189,7 +274,7 @@ impl CodexSessionWatcher {
             }
             CodexRolloutItem::Message { payload } => {
                 // Check for tool_result content blocks in messages
-                let entry_type = self.convert_message_entry(payload);
+                let entry_type = Self::convert_message_entry(payload);
                 let event_id = format!("codex-{}", Uuid::new_v4());
                 let mut event =
                     SessionFileEvent::new(event_id, entry_type, line_offset, AgentType::Codex);
@@ -198,7 +283,7 @@ impl CodexSessionWatcher {
             }
             _ => {
                 // For all other entry types, emit a single event
-                let entry_type = self.convert_entry_type(&line.item);
+                let entry_type = Self::convert_entry_type(&line.item);
                 let event_id = format!("codex-{}", Uuid::new_v4());
                 let mut event =
                     SessionFileEvent::new(event_id, entry_type, line_offset, AgentType::Codex);
@@ -210,8 +295,16 @@ impl CodexSessionWatcher {
         Ok(events)
     }
 
-    fn parse_current_session_meta(
+    #[cfg(test)]
+    fn parse_entry(
         &self,
+        line_offset: u64,
+        json_line: &str,
+    ) -> SessionWatcherResult<Vec<SessionFileEvent>> {
+        Self::project_entry(line_offset, json_line)
+    }
+
+    fn parse_current_session_meta(
         line_offset: u64,
         json_line: &str,
         raw_value: &serde_json::Value,
@@ -255,7 +348,6 @@ impl CodexSessionWatcher {
     }
 
     fn parse_response_item_entry(
-        &self,
         line_offset: u64,
         json_line: &str,
         raw_value: &serde_json::Value,
@@ -266,7 +358,7 @@ impl CodexSessionWatcher {
         let payload_type = payload.get("type").and_then(|value| value.as_str()).unwrap_or("");
 
         let entry_type = match payload_type {
-            "message" => self.convert_response_item_message(payload),
+            "message" => Self::convert_response_item_message(payload),
             "function_call" => {
                 let tool_name =
                     payload.get("name").and_then(|value| value.as_str()).unwrap_or("unknown");
@@ -354,10 +446,7 @@ impl CodexSessionWatcher {
         Ok(vec![event])
     }
 
-    fn convert_response_item_message(
-        &self,
-        payload: &serde_json::Value,
-    ) -> Option<SessionEntryType> {
+    fn convert_response_item_message(payload: &serde_json::Value) -> Option<SessionEntryType> {
         let role = payload.get("role").and_then(|value| value.as_str()).unwrap_or("assistant");
         let content = payload
             .get("content")
@@ -368,14 +457,47 @@ impl CodexSessionWatcher {
             return None;
         }
 
-        if role == "user" {
-            Some(SessionEntryType::UserMessage { content })
-        } else {
-            Some(SessionEntryType::AgentMessage {
+        match role {
+            // Codex 0.144 emits its automatically generated terminal context as
+            // a user-role response item immediately before the real prompt.
+            // It is execution metadata, not semantic user input, and recording
+            // it would add a spurious UserInput to every native AHR turn.
+            "user" if Self::is_terminal_environment_context(&content) => None,
+            "user" => Some(SessionEntryType::UserMessage { content }),
+            "assistant" => Some(SessionEntryType::AgentMessage {
                 content,
                 is_thinking: false,
-            })
+            }),
+            // Current rollouts persist the assembled developer instructions as
+            // another response-item message. They are inputs to the model, not
+            // assistant output, so they must not become recorded Thoughts.
+            "developer" | "system" => None,
+            _ => None,
         }
+    }
+
+    /// Identify the terminal metadata block injected by current Codex builds.
+    ///
+    /// Requiring the complete outer wrapper keeps an ordinary user prompt that
+    /// merely mentions `<environment_context>` visible as semantic input while
+    /// covering platform-specific variations in the fields Codex puts inside.
+    /// This intentionally mirrors Codex 0.144.1's
+    /// `context_fragments::matches_marked_text`: outer whitespace is ignored,
+    /// marker case is ASCII-insensitive, and no particular separator between a
+    /// marker and its body is required.
+    fn is_terminal_environment_context(content: &str) -> bool {
+        const OPEN: &str = "<environment_context>";
+        const CLOSE: &str = "</environment_context>";
+
+        let content = content.trim_start();
+        let starts_with_marker = content
+            .get(..OPEN.len())
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(OPEN));
+        let content = content.trim_end();
+        let ends_with_marker = content
+            .get(content.len().saturating_sub(CLOSE.len())..)
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(CLOSE));
+        starts_with_marker && ends_with_marker
     }
 
     fn response_item_text_from_value(value: &serde_json::Value) -> Option<String> {
@@ -400,11 +522,11 @@ impl CodexSessionWatcher {
 
     /// Convert a CodexRolloutItem into a SessionEntryType.
     ///
-    /// Note: `LocalShellCall` is handled specially in `parse_entry()` to emit
+    /// Note: `LocalShellCall` is handled specially in `project_entry()` to emit
     /// both `ToolUse` and `ToolResult` events when output is present. This
     /// method is only used for `LocalShellCall` when called from contexts
-    /// other than `parse_entry()`.
-    fn convert_entry_type(&self, item: &CodexRolloutItem) -> SessionEntryType {
+    /// other than `project_entry()`.
+    fn convert_entry_type(item: &CodexRolloutItem) -> SessionEntryType {
         match item {
             CodexRolloutItem::SessionMeta { payload } => SessionEntryType::SessionHeader {
                 session_id: payload.meta.id.clone(),
@@ -416,7 +538,7 @@ impl CodexSessionWatcher {
                 }),
             },
 
-            CodexRolloutItem::Message { payload } => self.convert_message_entry(payload),
+            CodexRolloutItem::Message { payload } => Self::convert_message_entry(payload),
 
             CodexRolloutItem::LocalShellCall { payload } => SessionEntryType::ToolUse {
                 tool_name: "Bash".to_string(),
@@ -467,9 +589,9 @@ impl CodexSessionWatcher {
     ///
     /// Handles both user and assistant messages, including content blocks
     /// with text, thinking, and tool_result types.
-    fn convert_message_entry(&self, payload: &CodexMessagePayload) -> SessionEntryType {
+    fn convert_message_entry(payload: &CodexMessagePayload) -> SessionEntryType {
         // Extract text content from message blocks
-        let (content, is_thinking) = self.extract_message_content(&payload.content);
+        let (content, is_thinking) = Self::extract_message_content(&payload.content);
 
         if payload.role == "user" {
             SessionEntryType::UserMessage { content }
@@ -484,7 +606,7 @@ impl CodexSessionWatcher {
     /// Extract text content from Codex content blocks.
     ///
     /// Returns (content, is_thinking) tuple.
-    fn extract_message_content(&self, blocks: &[CodexContentBlock]) -> (String, bool) {
+    fn extract_message_content(blocks: &[CodexContentBlock]) -> (String, bool) {
         let mut texts = Vec::new();
         let mut is_thinking = false;
 
@@ -512,14 +634,7 @@ impl CodexSessionWatcher {
         mut shutdown_rx: mpsc::Receiver<()>,
         start_from_end: bool,
     ) {
-        let watcher = CodexSessionWatcher {
-            session_path: session_path.clone(),
-            running: running.clone(),
-            offset: offset.clone(),
-            shutdown_tx: None,
-        };
-
-        let mut parser = IncrementalJsonlParser::new(0);
+        let mut parser = CodexSessionEventParser::new(0);
         let mut buffer = vec![0u8; 8192];
 
         // Wait for file to exist
@@ -612,10 +727,8 @@ impl CodexSessionWatcher {
                         bytes_read, current_offset
                     );
 
-                    let lines = parser.parse_new_content(data);
-
-                    for (line_offset, json_line) in lines {
-                        match watcher.parse_entry(line_offset, &json_line) {
+                    for parsed in parser.parse_new_content(data) {
+                        match parsed {
                             Ok(events) => {
                                 for event in events {
                                     if event_tx.send(event).await.is_err() {
@@ -625,10 +738,7 @@ impl CodexSessionWatcher {
                                 }
                             }
                             Err(e) => {
-                                warn!(
-                                    "CodexSessionWatcher: Error parsing entry at offset {}: {}",
-                                    line_offset, e
-                                );
+                                warn!("CodexSessionWatcher: Error parsing entry: {}", e);
                             }
                         }
                     }
@@ -736,11 +846,51 @@ impl SessionFileWatcher for CodexSessionWatcher {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::OpenOptions;
+    use std::io::Write as _;
+
     use super::*;
+    use anyhow::{Context, Result};
     use tempfile::TempDir;
     use tokio::fs;
     use tokio::io::AsyncWriteExt;
     use tokio::time::{Duration, timeout};
+
+    struct PersistentTestLog {
+        path: PathBuf,
+    }
+
+    impl PersistentTestLog {
+        fn new(name: &str) -> Result<Self> {
+            let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target/test-logs/codex-session-watcher");
+            std::fs::create_dir_all(&directory).with_context(|| {
+                format!("create persistent log directory {}", directory.display())
+            })?;
+            let path = directory.join(format!(
+                "{name}-{}-{}.log",
+                std::process::id(),
+                Uuid::new_v4()
+            ));
+            std::fs::write(&path, "Codex watcher regression log\n")
+                .with_context(|| format!("create persistent test log {}", path.display()))?;
+            Ok(Self { path })
+        }
+
+        fn note(&self, message: impl AsRef<str>) -> Result<()> {
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(&self.path)
+                .with_context(|| format!("open persistent test log {}", self.path.display()))?;
+            writeln!(file, "{}", message.as_ref())?;
+            Ok(())
+        }
+
+        fn hint(&self) -> String {
+            let size = std::fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+            format!("log={} ({} bytes)", self.path.display(), size)
+        }
+    }
 
     /// Helper to create a Codex session_meta header.
     fn make_session_meta() -> String {
@@ -1184,6 +1334,168 @@ mod tests {
         }
     }
 
+    /// Current Codex writes synthesized instruction, environment, and world
+    /// state records around the real user prompt. Only the semantic
+    /// user/assistant pair belongs in an AHR.
+    #[test]
+    fn test_parse_current_response_item_semantic_sequence() -> Result<()> {
+        let log = PersistentTestLog::new("current-response-item-semantic-sequence")?;
+        let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
+        let records = [
+            serde_json::json!({
+                "timestamp": "2026-08-16T03:39:17.000Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [
+                        { "type": "input_text", "text": "<permissions instructions>synthetic</permissions instructions>" },
+                        { "type": "input_text", "text": "<skills_instructions>synthetic</skills_instructions>" }
+                    ]
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-08-16T03:39:17.001Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{
+                        "type": "input_text",
+                        "text": "<environment_context>\n  <cwd>/isolated/workspace</cwd>\n  <shell>zsh</shell>\n  <current_date>2026-08-16</current_date>\n</environment_context>"
+                    }]
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-08-16T03:39:17.002Z",
+                "type": "world_state",
+                "payload": {
+                    "turn_id": "turn-019e",
+                    "cwd": "/isolated/workspace",
+                    "approval_policy": "never",
+                    "sandbox_policy": { "type": "danger-full-access" }
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-08-16T03:39:17.003Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "What is 2+2?" }]
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-08-16T03:39:17.004Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "The answer is 4." }]
+                }
+            }),
+        ];
+
+        let parsed_result = records
+            .iter()
+            .enumerate()
+            .map(|(index, record)| watcher.parse_entry(index as u64, &record.to_string()))
+            .collect::<SessionWatcherResult<Vec<_>>>();
+        log.note(format!(
+            "records={records:#?}\nparsed_result={parsed_result:#?}"
+        ))?;
+        let parsed = parsed_result.with_context(|| {
+            format!("parse current Codex response-item sequence; {}", log.hint())
+        })?;
+
+        anyhow::ensure!(
+            parsed[0].is_empty() && parsed[1].is_empty() && parsed[2].is_empty(),
+            "synthetic Codex instructions/context/state became AHR evidence; {}",
+            log.hint()
+        );
+        anyhow::ensure!(
+            matches!(
+                parsed[3].as_slice(),
+                [SessionFileEvent {
+                    entry_type: SessionEntryType::UserMessage { content },
+                    ..
+                }] if content == "What is 2+2?"
+            ),
+            "real Codex user message was not preserved; {}",
+            log.hint()
+        );
+        anyhow::ensure!(
+            matches!(
+                parsed[4].as_slice(),
+                [SessionFileEvent {
+                    entry_type: SessionEntryType::AgentMessage { content, is_thinking },
+                    ..
+                }] if content == "The answer is 4." && !is_thinking
+            ),
+            "real Codex assistant message was not preserved; {}",
+            log.hint()
+        );
+
+        let envelope_variants = [
+            "<environment_context></environment_context>",
+            "  <ENVIRONMENT_CONTEXT><cwd>C:\\\\work</cwd></ENVIRONMENT_CONTEXT>\r\n",
+            "\t<environment_context>\r\n<cwd>/tmp</cwd>\r\n</environment_context>  ",
+        ];
+        for (index, content) in envelope_variants.iter().enumerate() {
+            let record = serde_json::json!({
+                "timestamp": "2026-08-16T03:39:17.004Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": content }]
+                }
+            });
+            let events = watcher.parse_entry(10 + index as u64, &record.to_string())?;
+            log.note(format!("envelope_variant={content:?}\nevents={events:#?}"))?;
+            anyhow::ensure!(
+                events.is_empty(),
+                "complete Codex environment envelope variant became AHR evidence; {}",
+                log.hint()
+            );
+        }
+
+        let ordinary_mentions = [
+            "Please explain <environment_context> in this prompt.",
+            "<environment_context>this is deliberately incomplete",
+            "</environment_context>",
+            "<environment_context><cwd>/tmp</cwd>",
+            "prefix <environment_context>x</environment_context>",
+            "<environment_context>x</environment_context> suffix",
+        ];
+        for (index, content) in ordinary_mentions.iter().enumerate() {
+            let record = serde_json::json!({
+                "timestamp": "2026-08-16T03:39:17.005Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": content }]
+                }
+            });
+            let events = watcher.parse_entry(20 + index as u64, &record.to_string())?;
+            log.note(format!("ordinary_mention={content:?}\nevents={events:#?}"))?;
+            anyhow::ensure!(
+                matches!(
+                    events.as_slice(),
+                    [SessionFileEvent {
+                        entry_type: SessionEntryType::UserMessage { content: parsed },
+                        ..
+                    }] if parsed == content
+                ),
+                "ordinary environment-context mention was suppressed; {}",
+                log.hint()
+            );
+        }
+        log.note("result=ok")?;
+        Ok(())
+    }
+
     #[test]
     fn test_parse_response_item_function_call() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
@@ -1241,6 +1553,223 @@ mod tests {
             }
             _ => panic!("Expected ToolResult, got {:?}", events[0].entry_type),
         }
+    }
+
+    /// The public byte-stream parser is the one framing/classification path for
+    /// live and completed rollouts. Pin transport details that a line-oriented
+    /// test reader can otherwise silently implement differently.
+    #[test]
+    fn test_event_parser_preserves_stream_and_projection_contract() -> Result<()> {
+        fn append_record(bytes: &mut Vec<u8>, record: &str, terminator: &[u8]) -> u64 {
+            let offset = bytes.len() as u64;
+            bytes.extend_from_slice(b" \t");
+            bytes.extend_from_slice(record.as_bytes());
+            bytes.extend_from_slice(b"  ");
+            bytes.extend_from_slice(terminator);
+            offset
+        }
+
+        let log = PersistentTestLog::new("event-parser-stream-projection-contract")?;
+        let developer = serde_json::json!({
+            "timestamp": "2026-08-17T08:00:00.000Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "generated instructions" }]
+            }
+        })
+        .to_string();
+        let system = serde_json::json!({
+            "timestamp": "2026-08-17T08:00:00.010Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "system",
+                "content": [{ "type": "input_text", "text": "generated system control" }]
+            }
+        })
+        .to_string();
+        let environment = serde_json::json!({
+            "timestamp": "2026-08-17T08:00:00.020Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{
+                    "type": "input_text",
+                    "text": "<environment_context>\r\n<cwd>/work</cwd>\r\n</environment_context>"
+                }]
+            }
+        })
+        .to_string();
+        let world_state = serde_json::json!({
+            "timestamp": "2026-08-17T08:00:00.030Z",
+            "type": "world_state",
+            "payload": { "turn_id": "turn-stream", "cwd": "/work" }
+        })
+        .to_string();
+        let user = serde_json::json!({
+            "timestamp": "2026-08-17T08:00:01.000Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "Inspect café.rs exactly" }]
+            }
+        })
+        .to_string();
+        let malformed = r#"{"timestamp":"broken""#;
+        let legacy_shell = make_shell_call_failed("cat missing", "missing file");
+        let response_call =
+            make_response_item_function_call("exec_command", r#"{"cmd":"sed -n '1,20p' café.rs"}"#);
+        let final_assistant = serde_json::json!({
+            "timestamp": "2026-08-17T08:00:04.000Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "Inspection complete." }]
+            }
+        })
+        .to_string();
+
+        let mut bytes = b"\r\n".to_vec();
+        let developer_offset = append_record(&mut bytes, &developer, b"\r\n");
+        let system_offset = append_record(&mut bytes, &system, b"\n");
+        let environment_offset = append_record(&mut bytes, &environment, b"\r\n");
+        let world_state_offset = append_record(&mut bytes, &world_state, b"\n");
+        let user_offset = append_record(&mut bytes, &user, b"\r\n");
+        let malformed_offset = append_record(&mut bytes, malformed, b"\n");
+        let legacy_offset = append_record(&mut bytes, &legacy_shell, b"\r\n");
+        let response_call_offset = append_record(&mut bytes, &response_call, b"\n");
+        let final_offset = append_record(&mut bytes, &final_assistant, b"");
+        let physical_len = bytes.len() as u64;
+
+        let mut parser = CodexSessionEventParser::new(0);
+        let mut projected = Vec::new();
+        for chunk in bytes.chunks(17) {
+            projected.extend(parser.parse_new_content(chunk));
+        }
+        log.note(format!(
+            "offsets={{developer:{developer_offset}, system:{system_offset}, \
+             environment:{environment_offset}, world_state:{world_state_offset}, \
+             user:{user_offset}, malformed:{malformed_offset}, legacy:{legacy_offset}, \
+             response_call:{response_call_offset}, final:{final_offset}}}\n\
+             physical_len={physical_len}\nprojected={projected:#?}"
+        ))?;
+
+        anyhow::ensure!(
+            parser.offset() == physical_len && parser.has_partial_record(),
+            "unterminated final record was not buffered at the physical EOF; {}",
+            log.hint()
+        );
+
+        let mut events = Vec::new();
+        let mut error_offsets = Vec::new();
+        for result in projected {
+            match result {
+                Ok(batch) => events.extend(batch),
+                Err(SessionWatcherError::JsonParse { offset, .. }) => error_offsets.push(offset),
+                Err(error) => anyhow::bail!("unexpected projection error: {error}; {}", log.hint()),
+            }
+        }
+        anyhow::ensure!(
+            error_offsets == [malformed_offset],
+            "malformed-record recovery lost its exact byte offset: {error_offsets:?}; {}",
+            log.hint()
+        );
+
+        let final_batch = parser
+            .finish()
+            .transpose()
+            .with_context(|| format!("finish unterminated final record; {}", log.hint()))?
+            .context("expected one unterminated final record")?;
+        events.extend(final_batch);
+        log.note(format!("events={events:#?}"))?;
+
+        anyhow::ensure!(
+            parser.offset() == physical_len && !parser.has_partial_record(),
+            "finish leaked its synthetic delimiter into parser state; {}",
+            log.hint()
+        );
+        anyhow::ensure!(
+            events.iter().map(|event| event.file_offset).collect::<Vec<_>>()
+                == [
+                    user_offset,
+                    legacy_offset,
+                    legacy_offset,
+                    response_call_offset,
+                    final_offset,
+                ],
+            "semantic event offsets drifted from physical JSONL line starts; {}",
+            log.hint()
+        );
+        anyhow::ensure!(
+            events.iter().map(|event| event.raw_json.as_deref()).collect::<Vec<_>>()
+                == [
+                    Some(user.as_str()),
+                    Some(legacy_shell.as_str()),
+                    Some(legacy_shell.as_str()),
+                    Some(response_call.as_str()),
+                    Some(final_assistant.as_str()),
+                ],
+            "raw_json did not use the live framer's CRLF/outer-whitespace normalization; {}",
+            log.hint()
+        );
+        anyhow::ensure!(
+            matches!(
+                events[0].entry_type,
+                SessionEntryType::UserMessage { ref content }
+                    if content == "Inspect café.rs exactly"
+            ),
+            "genuine user content was not preserved exactly; {}",
+            log.hint()
+        );
+        anyhow::ensure!(
+            matches!(
+                events[1].entry_type,
+                SessionEntryType::ToolUse {
+                    ref tool_name,
+                    tool_id: Some(ref tool_id),
+                    ..
+                } if tool_name == "Bash" && tool_id == "call_err456"
+            ) && matches!(
+                events[2].entry_type,
+                SessionEntryType::ToolResult {
+                    ref tool_id,
+                    ref content,
+                    is_error: true,
+                } if tool_id == "call_err456" && content == "missing file"
+            ),
+            "legacy terminal shell call did not retain its two-event identity; {}",
+            log.hint()
+        );
+        anyhow::ensure!(
+            matches!(
+                events[3].entry_type,
+                SessionEntryType::ToolUse {
+                    ref tool_name,
+                    tool_id: Some(ref tool_id),
+                    ..
+                } if tool_name == "exec_command" && tool_id == "call_response_item"
+            ),
+            "current response-item tool identity changed; {}",
+            log.hint()
+        );
+        anyhow::ensure!(
+            matches!(
+                events[4].entry_type,
+                SessionEntryType::AgentMessage {
+                    ref content,
+                    is_thinking: false,
+                } if content == "Inspection complete."
+            ),
+            "unterminated final assistant record was not projected; {}",
+            log.hint()
+        );
+        log.note("result=ok")?;
+        Ok(())
     }
 
     // ========================================================================

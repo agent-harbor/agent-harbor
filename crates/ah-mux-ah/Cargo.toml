@@ -17,7 +17,6 @@ testing = []
 
 [dependencies]
 ah-mux-core = { workspace = true }
-ah-recorder = { workspace = true }
 crossterm = { workspace = true }
 ratatui = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

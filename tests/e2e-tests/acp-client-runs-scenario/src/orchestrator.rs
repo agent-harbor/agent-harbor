@@ -42,7 +42,7 @@ use crate::agent_handle::AgentHandle;
 use crate::agent_launcher::AgentLauncher;
 use crate::agent_types::AgentType;
 use crate::config_gen;
-use crate::proxy_handle::ProxyHandle;
+use crate::proxy_handle::{PORT_DISCOVERY_TIMEOUT, ProxyHandle};
 use crate::workspace_binaries;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -59,11 +59,29 @@ fn resolve_llm_api_proxy_bin() -> Result<PathBuf> {
     workspace_binaries::resolve_or_build_binary("llm-api-proxy")
 }
 
+fn proxy_agent_version(agent_type: AgentType, pinned_version: Option<&str>) -> Option<String> {
+    pinned_version
+        .filter(|version| !version.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| agent_type.detect_agent_version())
+}
+
 /// Default timeout for spawning processes (30 seconds)
 const DEFAULT_SPAWN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Default timeout for health checks (5 seconds)
 const DEFAULT_HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Optional compatibility and persistence settings for a proxy test process.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProxySpawnDiagnostics<'a> {
+    /// Request/response JSONL emitted by `llm-api-proxy`.
+    pub request_log: Option<&'a Path>,
+    /// Exact version of the production agent binary under test.
+    pub pinned_agent_version: Option<&'a str>,
+    /// Combined proxy command/stdout/stderr/lifecycle log.
+    pub process_log: Option<&'a Path>,
+}
 
 /// Test orchestrator that manages proxy and agent process lifecycles
 pub struct TestOrchestrator {
@@ -305,7 +323,32 @@ impl TestOrchestrator {
         backend_style: Option<&str>,
         request_log: Option<&Path>,
     ) -> Result<ProxyHandle> {
+        self.spawn_proxy_for_agent_with_diagnostics(
+            scenario_file,
+            port,
+            agent_type,
+            backend_style,
+            ProxySpawnDiagnostics {
+                request_log,
+                ..ProxySpawnDiagnostics::default()
+            },
+        )
+        .await
+    }
+
+    /// Spawn the proxy with an optional pinned agent version and persistent
+    /// process log. A pinned version must match the binary selected by the
+    /// production executor; PATH-based detection is only a fallback.
+    pub async fn spawn_proxy_for_agent_with_diagnostics(
+        &mut self,
+        scenario_file: impl AsRef<Path>,
+        port: u16,
+        agent_type: AgentType,
+        backend_style: Option<&str>,
+        diagnostics: ProxySpawnDiagnostics<'_>,
+    ) -> Result<ProxyHandle> {
         let scenario_file = scenario_file.as_ref();
+        let request_log = diagnostics.request_log;
         let agent_type_str = agent_type.proxy_agent_type();
 
         info!(
@@ -358,8 +401,8 @@ impl TestOrchestrator {
 
         // Detect and pass agent version (overrides User-Agent based detection
         // which is unreliable for agents like Codex that bake in "0.0.0")
-        if let Some(version) = agent_type.detect_agent_version() {
-            debug!("Detected agent version: {}", version);
+        if let Some(version) = proxy_agent_version(agent_type, diagnostics.pinned_agent_version) {
+            debug!("Configured proxy agent version: {}", version);
             cmd.arg("--agent-version").arg(version);
         }
 
@@ -395,25 +438,47 @@ impl TestOrchestrator {
             None
         };
 
-        // Spawn with timeout
-        let spawn_future = ProxyHandle::spawn(cmd, port, scenario_file.to_path_buf());
-        let mut proxy = timeout(self.spawn_timeout, spawn_future)
-            .await
-            .context("Timeout spawning proxy")??;
+        // Keep the timeout inside the process lifecycle owner. Cancelling a
+        // spawn future from here would bypass its explicit kill/reap/drain path.
+        let mut proxy = ProxyHandle::spawn_with_log_timeout(
+            cmd,
+            port,
+            scenario_file.to_path_buf(),
+            diagnostics.process_log.map(Path::to_path_buf),
+            self.spawn_timeout.min(PORT_DISCOVERY_TIMEOUT),
+        )
+        .await
+        .context("Failed to spawn proxy")?;
         proxy.set_notification_socket_path(notification_socket_path);
 
         debug!("Proxy spawned successfully, PID: {}", proxy.pid());
 
         // Wait for proxy to be ready
         info!("Waiting for proxy health check...");
-        timeout(self.health_check_timeout, proxy.wait_ready())
-            .await
-            .context("Timeout waiting for proxy health check")??;
+        let proxy = self.finish_proxy_startup(proxy).await?;
 
         info!("Proxy is ready");
 
         self.proxies.push(proxy.clone());
         Ok(proxy)
+    }
+
+    async fn finish_proxy_startup(&self, proxy: ProxyHandle) -> Result<ProxyHandle> {
+        let readiness_result = match timeout(self.health_check_timeout, proxy.wait_ready()).await {
+            Ok(result) => result.context("Proxy health check failed"),
+            Err(error) => {
+                Err(anyhow::Error::new(error).context("Timeout waiting for proxy health check"))
+            }
+        };
+        match readiness_result {
+            Ok(()) => Ok(proxy),
+            Err(error) => match proxy.kill().await {
+                Ok(()) => Err(error),
+                Err(cleanup_error) => Err(error.context(format!(
+                    "Proxy cleanup after readiness failure also failed: {cleanup_error:#}"
+                ))),
+            },
+        }
     }
 
     /// Spawn OpenCode agent with configuration pointing to the proxy
@@ -731,6 +796,21 @@ impl AcpConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
+
+    fn orchestrator_test_log_path(name: &str) -> PathBuf {
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-logs/acp-client-runs-scenario/orchestrator");
+        std::fs::create_dir_all(&directory).expect("create orchestrator test log directory");
+        directory.join(format!("{name}-{}.log", uuid::Uuid::new_v4()))
+    }
+
+    fn version_test_log(name: &str, content: &str) -> PathBuf {
+        let path = orchestrator_test_log_path(name);
+        let mut file = std::fs::File::create(&path).expect("create orchestrator test log");
+        file.write_all(content.as_bytes()).expect("write orchestrator test log");
+        path
+    }
 
     /// Verifies new TestOrchestrator starts with zero active processes.
     #[test]
@@ -751,5 +831,79 @@ mod tests {
         assert_eq!(orchestrator.spawn_timeout, Duration::from_secs(60));
         assert_eq!(orchestrator.health_check_timeout, Duration::from_secs(10));
         assert_eq!(orchestrator.working_dir, PathBuf::from("/tmp"));
+    }
+
+    /// The agreement matrix launches a pinned production binary even when PATH
+    /// points at another release, so the proxy must use the same explicit
+    /// version when selecting compatibility fixtures.
+    #[test]
+    fn pinned_proxy_agent_version_takes_precedence_over_path_detection() {
+        let selected = proxy_agent_version(AgentType::ClaudeCode, Some("2.1.153"));
+        let log = version_test_log(
+            "pinned-proxy-agent-version",
+            &format!("pinned=2.1.153\nselected={selected:?}\n"),
+        );
+        let size = std::fs::metadata(&log).map(|metadata| metadata.len()).unwrap_or(0);
+        assert_eq!(
+            selected.as_deref(),
+            Some("2.1.153"),
+            "explicit version did not win; full test log: {} ({size} bytes)",
+            log.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn readiness_failure_explicitly_cleans_spawned_proxy() {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind non-HTTP readiness fixture");
+        let port = listener.local_addr().expect("read fixture port").port();
+        let process_log = orchestrator_test_log_path("proxy-readiness-failure");
+        let mut command = Command::new("bash");
+        command.arg("-c").arg(format!(
+            "printf '%s\\n' '{}{}'; exec sleep 30",
+            crate::proxy_handle::PORT_ANNOUNCEMENT_PREFIX,
+            port,
+        ));
+        let proxy = ProxyHandle::spawn_with_log(
+            command,
+            port,
+            PathBuf::from("readiness-failure-fixture.yaml"),
+            Some(process_log.clone()),
+        )
+        .await
+        .expect("spawn announced-port readiness fixture");
+        let observer = proxy.clone();
+        let orchestrator =
+            TestOrchestrator::new().with_health_check_timeout(Duration::from_millis(100));
+
+        let startup_result = orchestrator.finish_proxy_startup(proxy).await;
+        let error = match startup_result {
+            Ok(proxy) => {
+                proxy.kill().await.expect("clean up unexpectedly ready proxy");
+                panic!("a non-HTTP listener must not satisfy proxy readiness")
+            }
+            Err(error) => error,
+        };
+        let running_after_failure = observer.is_running().await;
+        let log_content =
+            std::fs::read_to_string(&process_log).expect("read proxy readiness process log");
+        let size = std::fs::metadata(&process_log).map(|metadata| metadata.len()).unwrap_or(0);
+
+        assert!(
+            format!("{error:#}").contains("Timeout waiting for proxy health check"),
+            "readiness failure lost its timeout cause: {error:#}; log={} ({size} bytes)",
+            process_log.display()
+        );
+        assert!(
+            !running_after_failure,
+            "readiness failure left the proxy child running; log={} ({size} bytes)",
+            process_log.display()
+        );
+        assert!(
+            log_content.contains("[lifecycle] exited status="),
+            "explicit readiness cleanup was not recorded; log={} ({size} bytes)",
+            process_log.display()
+        );
     }
 }

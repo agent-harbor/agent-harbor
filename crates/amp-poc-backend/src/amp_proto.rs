@@ -88,11 +88,52 @@ pub struct AmpScenarioRole {
 }
 
 impl AmpScenarioRole {
-    /// Whether this role answers `prompt`.
-    fn matches(&self, prompt: &str) -> bool {
-        self.prompt_contains.iter().all(|needle| prompt.contains(needle.as_str()))
-            && !self.prompt_excludes.iter().any(|needle| prompt.contains(needle.as_str()))
+    /// Whether this role is disqualified by what the prompt carries.
+    fn excluded_by(&self, prompt: &str) -> bool {
+        self.prompt_excludes.iter().any(|needle| prompt.contains(needle.as_str()))
     }
+}
+
+/// The instance key for a set of captures.
+///
+/// One role definition can answer a dynamic sibling SET — N structurally
+/// identical nodes differing only by an interpolated id — and each sibling gets
+/// its own playback cursor. With no captures the key is empty, so a scenario
+/// that uses no patterns keeps exactly one cursor per role, as before.
+fn instance_key(captures: &[(String, String)]) -> String {
+    captures.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(";")
+}
+
+/// Substitute `${match:name}` in `text` from `captures`.
+///
+/// An unknown name is an `Err`, for the same reason an unsatisfiable
+/// `${prompt_between:…}` is: the alternative is a file written where the loop is
+/// not looking, with no explanation attached.
+fn substitute_captures(text: &str, captures: &[(String, String)]) -> Result<String, String> {
+    const PREFIX: &str = "${match:";
+    if !text.contains(PREFIX) {
+        return Ok(text.to_string());
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(PREFIX) {
+        out.push_str(&rest[..start]);
+        let body_start = start + PREFIX.len();
+        let Some(end) = rest[body_start..].find('}') else {
+            return Err(format!("unterminated `${{match:…}}` placeholder in {text}"));
+        };
+        let name = &rest[body_start..body_start + end];
+        let Some((_, value)) = captures.iter().find(|(key, _)| key == name) else {
+            return Err(format!(
+                "the role has no `${{match:{name}}}` capture; its `promptContains` must \
+                 declare it. Captured: {captures:?}"
+            ));
+        };
+        out.push_str(value);
+        rest = &rest[body_start + end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 /// Hook invoked once per scenario tool the moment it is *served* to amp as a
@@ -124,6 +165,18 @@ pub type ToolsRegisterHook = Arc<dyn Fn(&Value) + Send + Sync>;
 /// file written where the loop is not looking is a failure with no explanation
 /// attached.
 pub type PromptResolver = Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>;
+
+/// Decide whether a role's `promptContains` literals claim a prompt, and with
+/// what captures.
+///
+/// Supplied by the host (`llm-api-proxy`) for the same reason as
+/// [`PromptResolver`]: the scenario LANGUAGE has exactly one definition, and a
+/// second implementation of `${match:…}` here would disagree with it in the
+/// direction that answers a prompt rather than declining it. `None` means the
+/// role does not claim the prompt; `Some(captures)` claims it, with the bare
+/// tokens the pattern lifted out (empty when the role uses no pattern).
+pub type PromptMatcher =
+    Arc<dyn Fn(&[String], &str) -> Option<Vec<(String, String)>> + Send + Sync>;
 
 /// Fired once per user message amp sends, with the prompt text.
 ///
@@ -183,9 +236,14 @@ pub struct AmpState {
     scenario_tools: Arc<Vec<AmpScenarioTool>>,
     /// Scenario roles (mirror of [`AmpProtoConfig::scenario_roles`]).
     scenario_roles: Arc<Vec<AmpScenarioRole>>,
-    /// One playback cursor per role, INDEPENDENT of the others and of any
-    /// connection — see [`AmpScenarioRole`].
-    role_cursors: Arc<Vec<AtomicUsize>>,
+    /// One playback cursor per role INSTANCE, INDEPENDENT of the others and of
+    /// any connection — see [`AmpScenarioRole`].
+    ///
+    /// Keyed by `(role index, instance key)` rather than by role index alone: a
+    /// role whose `promptContains` carries a `${match:…}` pattern answers a SET
+    /// of siblings, and two siblings sharing a cursor would hand the second one
+    /// the first's exhausted position.
+    role_cursors: Arc<Mutex<HashMap<(usize, String), usize>>>,
     /// Optional broadcast hook fired when each scenario tool is served.
     tool_event_hook: Option<ToolEventHook>,
     /// Optional hook fired once with amp's registered tool schema so the host
@@ -196,6 +254,9 @@ pub struct AmpState {
     /// Resolves scenario placeholders against the live prompt (see
     /// [`PromptResolver`]).
     prompt_resolver: Option<PromptResolver>,
+    /// Decides which role claims a prompt, and with what captures (see
+    /// [`PromptMatcher`]).
+    prompt_matcher: Option<PromptMatcher>,
     /// Mirrors each prompt amp sends into the host's request log (see
     /// [`PromptHook`]).
     prompt_hook: Option<PromptHook>,
@@ -213,8 +274,7 @@ impl AmpState {
         });
         let scenario_tools = Arc::new(config.scenario_tools.clone());
         let scenario_roles = Arc::new(config.scenario_roles.clone());
-        let role_cursors =
-            Arc::new(scenario_roles.iter().map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+        let role_cursors = Arc::new(Mutex::new(HashMap::new()));
         AmpState {
             config: Arc::new(config),
             self_origin: Arc::new(Mutex::new(None)),
@@ -227,6 +287,7 @@ impl AmpState {
             tools_register_hook: None,
             tools_logged: Arc::new(AtomicBool::new(false)),
             prompt_resolver: None,
+            prompt_matcher: None,
             prompt_hook: None,
         }
     }
@@ -234,6 +295,12 @@ impl AmpState {
     /// Attach the host's scenario-placeholder resolver (see [`PromptResolver`]).
     pub fn with_prompt_resolver(mut self, resolver: PromptResolver) -> Self {
         self.prompt_resolver = Some(resolver);
+        self
+    }
+
+    /// Attach the host's role matcher (see [`PromptMatcher`]).
+    pub fn with_prompt_matcher(mut self, matcher: PromptMatcher) -> Self {
+        self.prompt_matcher = Some(matcher);
         self
     }
 
@@ -250,17 +317,32 @@ impl AmpState {
     /// create literally — a directory called `${prompt_between:…}` in the
     /// workspace is a far worse diagnostic than a sentence saying which anchor
     /// the prompt did not contain.
-    fn resolve_turn(&self, mut turn: AmpScenarioTurn, prompt: &str) -> AmpScenarioTurn {
+    fn resolve_turn(
+        &self,
+        mut turn: AmpScenarioTurn,
+        prompt: &str,
+        captures: &[(String, String)],
+    ) -> AmpScenarioTurn {
         let Some(resolver) = &self.prompt_resolver else {
             return turn;
         };
         let mut failure: Option<String> = None;
         let mut resolve = |text: &str| -> String {
-            match resolver(text, prompt) {
+            // `${match:…}` first: it names the SIBLING this turn is answering
+            // for, and a `${prompt_between:…}` anchor may well be written in
+            // terms of it.
+            let substituted = match substitute_captures(text, captures) {
+                Ok(substituted) => substituted,
+                Err(message) => {
+                    failure.get_or_insert(message);
+                    return text.to_string();
+                }
+            };
+            match resolver(&substituted, prompt) {
                 Ok(resolved) => resolved,
                 Err(message) => {
                     failure.get_or_insert(message);
-                    text.to_string()
+                    substituted
                 }
             }
         };
@@ -297,15 +379,48 @@ impl AmpState {
     /// prompt or the one that does has no turns left; the caller reports that
     /// rather than inventing an answer, so a scenario that has drifted from the
     /// loop fails loudly instead of silently returning "Done."
-    fn take_turn_for(&self, prompt: &str) -> Option<AmpScenarioTurn> {
-        let (index, _) = self
+    fn take_turn_for(&self, prompt: &str) -> Option<(AmpScenarioTurn, Vec<(String, String)>)> {
+        let (index, _, captures) = self
             .scenario_roles
             .iter()
             .enumerate()
-            .filter(|(_, role)| role.matches(prompt))
-            .max_by_key(|(_, role)| role.prompt_contains.len())?;
-        let cursor = self.role_cursors[index].fetch_add(1, Ordering::SeqCst);
-        self.scenario_roles[index].turns.get(cursor).cloned()
+            .filter(|(_, role)| !role.excluded_by(prompt))
+            .filter_map(|(index, role)| {
+                let captures = self.match_role(role, prompt)?;
+                Some((index, role, captures))
+            })
+            .max_by_key(|(_, role, _)| role.prompt_contains.len())?;
+        let key = (index, instance_key(&captures));
+        let cursor = {
+            let mut cursors =
+                self.role_cursors.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let slot = cursors.entry(key).or_insert(0);
+            let cursor = *slot;
+            *slot += 1;
+            cursor
+        };
+        self.scenario_roles[index]
+            .turns
+            .get(cursor)
+            .cloned()
+            .map(|turn| (turn, captures))
+    }
+
+    /// Whether `role` claims `prompt`, and with what captures.
+    ///
+    /// Delegates to the host's [`PromptMatcher`] when one is attached, so the
+    /// `${match:…}` language has one definition. Without a matcher — the
+    /// standalone `amp-poc-backend` binary — this is the plain all-of substring
+    /// test it always was.
+    fn match_role(&self, role: &AmpScenarioRole, prompt: &str) -> Option<Vec<(String, String)>> {
+        match &self.prompt_matcher {
+            Some(matcher) => matcher(&role.prompt_contains, prompt),
+            None => role
+                .prompt_contains
+                .iter()
+                .all(|needle| prompt.contains(needle.as_str()))
+                .then(Vec::new),
+        }
     }
 
     /// Attach a broadcast hook fired when each scripted scenario tool is served
@@ -987,7 +1102,8 @@ impl Driver {
                     }
                     match self.state.take_turn_for(&prompt) {
                         Some(turn) => {
-                            let turn = self.state.resolve_turn(turn, &prompt);
+                            let (turn, captures) = turn;
+                            let turn = self.state.resolve_turn(turn, &prompt, &captures);
                             tracing::info!(
                                 tools = turn.tools.len(),
                                 text_len = turn.text.len(),
@@ -1387,8 +1503,9 @@ mod tests {
 
         let (tx, _rx) = mpsc::unbounded_channel();
         let driver = Driver::new(state.clone(), tx, state.thread_id().to_string());
-        *driver.selected_turn.lock().unwrap() =
-            state.take_turn_for("Implement milestone M0 from the plan");
+        *driver.selected_turn.lock().unwrap() = state
+            .take_turn_for("Implement milestone M0 from the plan")
+            .map(|(turn, _captures)| turn);
 
         assert!(
             driver.has_script(),
@@ -1399,6 +1516,107 @@ mod tests {
             driver.scripted_tools().len(),
             1,
             "the role's own tool is the one this connection drives"
+        );
+    }
+
+    /// ONE role definition answers a dynamic sibling SET, and each sibling walks
+    /// its own cursor.
+    ///
+    /// amp is the one agent whose role routing is not the scenario player's — it
+    /// runs its inference server-side and never sends an LLM request — so
+    /// without this it would be the single agent that could not run a fan-out
+    /// scenario. The `${match:…}` LANGUAGE still has one definition: the host
+    /// supplies it through [`PromptMatcher`], and this test stands in for the
+    /// host with the same all-of-plus-capture semantics.
+    #[test]
+    fn one_role_definition_gives_each_matched_sibling_its_own_cursor() {
+        let role = AmpScenarioRole {
+            name: "explore".to_string(),
+            prompt_contains: vec!["Your assigned direction: ${match:style}".to_string()],
+            prompt_excludes: Vec::new(),
+            turns: vec![
+                AmpScenarioTurn {
+                    tools: vec![tool("first.json")],
+                    text: "Started ${match:style}.".to_string(),
+                },
+                AmpScenarioTurn {
+                    tools: vec![tool("second.json")],
+                    text: "Finished ${match:style}.".to_string(),
+                },
+            ],
+        };
+        let matcher: PromptMatcher = Arc::new(|literals: &[String], prompt: &str| {
+            // The host's matcher, reduced to the one pattern this test uses.
+            let literal = literals.first()?;
+            let (prefix, _) = literal.split_once("${match:")?;
+            let start = prompt.find(prefix)? + prefix.len();
+            let value: String =
+                prompt[start..].chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+            (!value.is_empty()).then(|| vec![("style".to_string(), value)])
+        });
+        let state = AmpState::new(AmpProtoConfig {
+            scenario_roles: vec![role],
+            ..Default::default()
+        })
+        .with_prompt_matcher(matcher);
+
+        // Interleaved, because concurrent explorations arrive in no fixed order.
+        let take = |style: &str| {
+            state
+                .take_turn_for(&format!(
+                    "Your assigned direction: {style}
+"
+                ))
+                .unwrap_or_else(|| panic!("{style} must be answered"))
+        };
+        let (minimal_first, minimal_captures) = take("Minimalist");
+        let (brutal_first, brutal_captures) = take("Brutalist");
+        let (minimal_second, _) = take("Minimalist");
+        let (brutal_second, _) = take("Brutalist");
+
+        assert_eq!(
+            minimal_captures,
+            vec![("style".to_string(), "Minimalist".to_string())]
+        );
+        assert_eq!(
+            brutal_captures,
+            vec![("style".to_string(), "Brutalist".to_string())]
+        );
+        assert_eq!(minimal_first.text, "Started ${match:style}.");
+        assert_eq!(
+            brutal_first.text, "Started ${match:style}.",
+            "the second sibling must start at ITS OWN first turn, not at the first sibling's              exhausted position"
+        );
+        assert_eq!(minimal_second.text, "Finished ${match:style}.");
+        assert_eq!(brutal_second.text, "Finished ${match:style}.");
+
+        // Each instance's captures name the sibling its turn is answering for.
+        assert_eq!(
+            substitute_captures(&minimal_first.text, &minimal_captures).unwrap(),
+            "Started Minimalist."
+        );
+        assert_eq!(
+            substitute_captures(&brutal_first.text, &brutal_captures).unwrap(),
+            "Started Brutalist."
+        );
+    }
+
+    /// A capture the role never declared is an ERROR, not a literal written into
+    /// a path amp would then create.
+    #[test]
+    fn an_undeclared_capture_fails_rather_than_being_written_out() {
+        let captures = vec![("style".to_string(), "Minimalist".to_string())];
+        let error = substitute_captures("previews/${match:direction}/logo.svg", &captures)
+            .expect_err("an undeclared capture must not be substituted silently");
+        assert!(error.contains("direction"), "{error}");
+        assert_eq!(
+            substitute_captures("previews/${match:style}/logo.svg", &captures).unwrap(),
+            "previews/Minimalist/logo.svg"
+        );
+        // Text with no placeholder is left exactly alone.
+        assert_eq!(
+            substitute_captures("plain text", &captures).unwrap(),
+            "plain text"
         );
     }
 }

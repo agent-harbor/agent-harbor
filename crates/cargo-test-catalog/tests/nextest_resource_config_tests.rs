@@ -18,6 +18,8 @@ use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::process::{Child, ExitStatus};
 #[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
 use std::time::Instant;
 
 use cargo_test_catalog::yaml::parse_timeout_duration;
@@ -38,6 +40,9 @@ const VM_STARTING_POINT_GROUP: &str = "vm-starting-point-contract";
 const DEVCONTAINER_IMAGE_LAUNCH_LIVE_GROUP: &str = "devcontainer-image-launch-live";
 const DEVCONTAINER_IMAGE_LAUNCH_LIVE_SELECTOR: &str = "package(ah-rest-server) & binary(devcontainer_image_task_launch_live)\n| package(ah-cli) & test(vm::recipe::tests::e2e_image_backed_starting_points_devcontainer)\n";
 const PRODUCTION_WEBUI_CSR_BUILD_SELECTOR: &str = "package(ah-vm-recipe) & binary(agent_harbor_recipe) & test(production_webui_csr_builds_offline_with_complete_yarn_cache)";
+const LOOP_MODES_SELECTOR: &str = "package(loop-modes-e2e)";
+const LOOP_MODES_DESIGN_FANOUT_SELECTOR: &str = "package(loop-modes-e2e) & test(/design_fanout/)";
+const LOOP_MODES_GROUP: &str = "loop-modes-e2e";
 const SHARED_PGCRYPTO_AUTHORITY_GROUP: &str = "shared-pgcrypto-authority";
 const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
     "package(ah-admin-api) & test(registered_admin_tables_use_signed_request_role_transactions)",
@@ -70,6 +75,46 @@ const SHARED_PGCRYPTO_AUTHORITY_PLATFORM_BINARIES: &[&str] = &[
     "team_integration",
     "ws15_share_backends_pg",
 ];
+const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
+    PgcryptoMutationTarget {
+        source: "crates/ah-admin-api/src/request_role_pg_tests.rs",
+        package: "ah-admin-api",
+        cargo_target_args: &["--lib"],
+        nextest_target: "ah-admin-api",
+    },
+    PgcryptoMutationTarget {
+        source: "crates/ah-m16-redteam-check/tests/m16_redteam.rs",
+        package: "ah-m16-redteam-check",
+        cargo_target_args: &["--test", "m16_redteam"],
+        nextest_target: "ah-m16-redteam-check::m16_redteam",
+    },
+    PgcryptoMutationTarget {
+        source: "crates/ah-migrate/tests/migration_pg.rs",
+        package: "ah-migrate",
+        cargo_target_args: &["--test", "migration_pg"],
+        nextest_target: "ah-migrate::migration_pg",
+    },
+    PgcryptoMutationTarget {
+        source: "crates/ah-rest-server/tests/hosted_boot_pg.rs",
+        package: "ah-rest-server",
+        cargo_target_args: &["--test", "hosted_boot_pg"],
+        nextest_target: "ah-rest-server::hosted_boot_pg",
+    },
+    PgcryptoMutationTarget {
+        source: "crates/ah-rest-server/tests/hosted_rls_boot.rs",
+        package: "ah-rest-server",
+        cargo_target_args: &["--test", "hosted_rls_boot"],
+        nextest_target: "ah-rest-server::hosted_rls_boot",
+    },
+];
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PgcryptoMutationTarget {
+    source: &'static str,
+    package: &'static str,
+    cargo_target_args: &'static [&'static str],
+    nextest_target: &'static str,
+}
+
 const VM_STARTING_POINT_SELECTOR: &str = "package(ah-cli) & test(/^vm::recipe::tests::(e2e_dirty_starting_point_reuses_only_identical_materialization|e2e_image_backed_starting_points_qemu)$/)";
 const COMMAND_TRACE_PASSTHROUGH_SELECTOR: &str =
     "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)";
@@ -90,6 +135,21 @@ const SNAPSHOT_INDICATOR_GROUP: &str = "snapshot-indicator-heavy";
 const SNAPSHOT_INDICATOR_SELECTOR: &str =
     "package(ah-tui) & binary(snapshot_indicator_integration)";
 const REMOTE_AGENT_MATRIX_SELECTOR: &str = "package(ah-cli) & binary(remote_agent_matrix)";
+const NATIVE_TUI_MATRIX_SELECTOR: &str =
+    "package(acp-client-runs-scenario) & binary(matrix_native_tui)";
+const NATIVE_TUI_MATRIX_SOURCE: &str =
+    "tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs";
+const EXPECTED_NATIVE_TUI_SMOKE_AGENTS: &[&str] = &[
+    "OpenCode",
+    "Codex",
+    "ClaudeCode",
+    "Goose",
+    "Grok",
+    "Gemini",
+    "Qwen",
+    "Copilot",
+    "AntiGravity",
+];
 const GROK_SANDBOX_PROFILE_MATRIX_SELECTOR: &str = "package(acp-client-runs-scenario) & binary(sandboxed_matrix_sandbox_properties) & test(test_grok_sandbox_profile_matrix_cell)";
 const GROK_FS_ISOLATION_MATRIX_SELECTOR: &str = "package(acp-client-runs-scenario) & binary(sandboxed_matrix_fs_isolation) & test(test_grok_write_isolation_via_rest_api)";
 const BROAD_SANDBOXED_MATRIX_SELECTOR: &str =
@@ -1001,18 +1061,81 @@ fn production_webui_csr_build_is_exclusive_without_weakening_timeout() {
     let root = workspace_root();
     let config = read_nextest_config(&root);
     let overrides = profile_overrides(&config, "default");
+    let exact_matches = overrides
+        .iter()
+        .enumerate()
+        .filter(|(_, override_table)| {
+            override_table.get("filter").and_then(toml::Value::as_str)
+                == Some(PRODUCTION_WEBUI_CSR_BUILD_SELECTOR)
+        })
+        .collect::<Vec<_>>();
+    let loop_modes_matches = overrides
+        .iter()
+        .enumerate()
+        .filter(|(_, override_table)| {
+            override_table.get("filter").and_then(toml::Value::as_str) == Some(LOOP_MODES_SELECTOR)
+        })
+        .collect::<Vec<_>>();
+    let design_fanout_matches = overrides
+        .iter()
+        .enumerate()
+        .filter(|(_, override_table)| {
+            override_table.get("filter").and_then(toml::Value::as_str)
+                == Some(LOOP_MODES_DESIGN_FANOUT_SELECTOR)
+        })
+        .collect::<Vec<_>>();
+    // Every override that binds a test into the loop-modes group, however it
+    // selects them — the ordering rule below is about the group, not about one
+    // spelling of the filter.
+    let loop_modes_group_indexes = overrides
+        .iter()
+        .enumerate()
+        .filter_map(|(index, override_table)| {
+            (override_table.get("test-group").and_then(toml::Value::as_str)
+                == Some(LOOP_MODES_GROUP))
+            .then_some(index)
+        })
+        .collect::<Vec<_>>();
+    let pgcrypto_authority_index = overrides.iter().position(|override_table| {
+        override_table.get("test-group").and_then(toml::Value::as_str)
+            == Some(SHARED_PGCRYPTO_AUTHORITY_GROUP)
+    });
+    let default_timeout = config
+        .get("profile")
+        .and_then(toml::Value::as_table)
+        .and_then(|profiles| profiles.get("default"))
+        .and_then(toml::Value::as_table)
+        .and_then(|profile| profile.get("slow-timeout"));
+    let loop_modes_max_threads = config
+        .get("test-groups")
+        .and_then(toml::Value::as_table)
+        .and_then(|groups| groups.get("loop-modes-e2e"))
+        .and_then(toml::Value::as_table)
+        .and_then(|group| group.get("max-threads"));
     let evidence = format!(
-        "profile.default.slow-timeout = {:#?}\nfirst override = {:#?}\n",
-        config
-            .get("profile")
-            .and_then(toml::Value::as_table)
-            .and_then(|profiles| profiles.get("default"))
-            .and_then(toml::Value::as_table)
-            .and_then(|profile| profile.get("slow-timeout")),
-        overrides.first()
+        "profile.default.slow-timeout = {default_timeout:#?}\n\
+         exact selector indexes = {:?}\nfirst override = {:#?}\n\
+         loop-modes indexes = {:?}\ndesign_fanout indexes = {:?}\n\
+         loop-modes group indexes = {loop_modes_group_indexes:?}\n\
+         pgcrypto authority index = {pgcrypto_authority_index:?}\n\
+         loop-modes max-threads = {loop_modes_max_threads:#?}\n",
+        exact_matches.iter().map(|(index, _)| index).collect::<Vec<_>>(),
+        overrides.first(),
+        loop_modes_matches.iter().map(|(index, _)| index).collect::<Vec<_>>(),
+        design_fanout_matches.iter().map(|(index, _)| index).collect::<Vec<_>>(),
     );
     let log = write_resource_config_log(&root, "production-webui-csr-build", evidence);
     let context = test_log_context(&log);
+
+    assert_eq!(
+        exact_matches.len(),
+        1,
+        "profile.default must define exactly one exact production WebUI build selector; {context}"
+    );
+    assert_eq!(
+        exact_matches[0].0, 0,
+        "the exact production WebUI build selector must remain at index zero; {context}"
+    );
 
     let override_table = overrides.first().unwrap_or_else(|| {
         panic!("profile.default must define the production WebUI build override; {context}")
@@ -1027,19 +1150,39 @@ fn production_webui_csr_build_is_exclusive_without_weakening_timeout() {
         Some("num-test-threads"),
         "the real Nix production build must run without competing nextest workers; {context}"
     );
+    assert_eq!(
+        override_table.len(),
+        2,
+        "the production WebUI override must configure only its exact filter and all-worker reservation; {context}"
+    );
     assert!(
         !override_table.contains_key("slow-timeout"),
         "the scheduler fix must not extend the production-build timeout; {context}"
     );
 
-    let default_timeout = config
-        .get("profile")
+    let default_timeout = default_timeout
         .and_then(toml::Value::as_table)
-        .and_then(|profiles| profiles.get("default"))
-        .and_then(toml::Value::as_table)
-        .and_then(|profile| profile.get("slow-timeout"))
-        .and_then(toml::Value::as_table)
-        .expect("profile.default slow-timeout must be configured");
+        .unwrap_or_else(|| panic!("profile.default slow-timeout must be configured; {context}"));
+    assert_eq!(
+        default_timeout.len(),
+        3,
+        "profile.default slow-timeout must retain only period, termination count, and grace period; {context}"
+    );
+    assert_eq!(
+        default_timeout.get("period").and_then(toml::Value::as_str),
+        Some("30s"),
+        "profile.default must still mark the production build slow after 30s; {context}"
+    );
+    assert_eq!(
+        default_timeout.get("terminate-after").and_then(toml::Value::as_integer),
+        Some(2),
+        "profile.default must still terminate the production build after two 30s periods; {context}"
+    );
+    assert_eq!(
+        default_timeout.get("grace-period").and_then(toml::Value::as_str),
+        Some("10s"),
+        "profile.default must retain its 10s termination grace period; {context}"
+    );
     let period = default_timeout
         .get("period")
         .and_then(toml::Value::as_str)
@@ -1054,12 +1197,166 @@ fn production_webui_csr_build_is_exclusive_without_weakening_timeout() {
         60,
         "the production-build scheduler fix must preserve the strict 60s ceiling; {context}"
     );
+
+    // The loop-modes overrides are pinned by RELATIVE order, not by a literal
+    // index. Two independent orderings are load-bearing, and nextest's
+    // first-match-wins resolution is why:
+    //
+    //   * every loop-modes override must come after the production WebUI
+    //     reservation and after the `shared-pgcrypto-authority` allowlist, so
+    //     neither of those two protected rules can be preempted;
+    //   * the narrow `design_fanout` override must come BEFORE the package-wide
+    //     `package(loop-modes-e2e)` one. Reversing them does not error — it
+    //     silently disables the specific rule, because the package-wide override
+    //     already configures both `test-group` and `slow-timeout` and therefore
+    //     resolves first for `design_fanout` too.
+    //
+    // A literal index was only ever correct while exactly one loop-modes override
+    // existed; it broke the moment a second, more specific one was added, and it
+    // never expressed either of the two rules above.
+    assert_eq!(
+        loop_modes_matches.len(),
+        1,
+        "profile.default must retain exactly one package-wide loop-modes override; {context}"
+    );
+    assert_eq!(
+        design_fanout_matches.len(),
+        1,
+        "profile.default must retain exactly one design_fanout loop-modes override; {context}"
+    );
+    let package_wide_loop_modes_index = loop_modes_matches[0].0;
+    let design_fanout_index = design_fanout_matches[0].0;
+    let production_webui_index = exact_matches[0].0;
+    let pgcrypto_authority_index = pgcrypto_authority_index.unwrap_or_else(|| {
+        panic!("profile.default must define the shared pgcrypto authority override; {context}")
+    });
+    assert!(
+        loop_modes_group_indexes
+            .iter()
+            .all(|index| *index > production_webui_index && *index > pgcrypto_authority_index),
+        "every loop-modes override must stay after the production WebUI reservation \
+         (index {production_webui_index}) and the pgcrypto authority allowlist \
+         (index {pgcrypto_authority_index}); nextest resolves each setting from the FIRST \
+         matching override, so one placed earlier preempts a protected rule; \
+         loop-modes group indexes = {loop_modes_group_indexes:?}; {context}"
+    );
+    assert!(
+        design_fanout_index < package_wide_loop_modes_index,
+        "the narrow design_fanout override (index {design_fanout_index}) must precede the \
+         package-wide loop-modes override (index {package_wide_loop_modes_index}); nextest \
+         applies the first matching override, so reversing them silently disables the \
+         design_fanout budget instead of failing; {context}"
+    );
+    let loop_modes_override = loop_modes_matches[0].1;
+    assert_eq!(
+        loop_modes_override.len(),
+        3,
+        "the loop-modes override must retain only its filter, resource group, and timeout; {context}"
+    );
+    assert_eq!(
+        loop_modes_override.get("test-group").and_then(toml::Value::as_str),
+        Some("loop-modes-e2e"),
+        "the scheduler move must preserve the loop-modes resource group; {context}"
+    );
+    assert_eq!(
+        loop_modes_max_threads.and_then(toml::Value::as_integer),
+        Some(6),
+        "the scheduler move must preserve the loop-modes group capacity; {context}"
+    );
+    let loop_modes_timeout = loop_modes_override
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .unwrap_or_else(|| panic!("loop-modes slow-timeout must remain configured; {context}"));
+    assert_eq!(
+        loop_modes_timeout.len(),
+        3,
+        "loop-modes slow-timeout must retain only period, termination count, and grace period; {context}"
+    );
+    assert_eq!(
+        loop_modes_timeout.get("period").and_then(toml::Value::as_str),
+        Some("60s"),
+        "loop-modes must retain its 60s timeout period; {context}"
+    );
+    assert_eq!(
+        loop_modes_timeout.get("terminate-after").and_then(toml::Value::as_integer),
+        Some(8),
+        "loop-modes must retain its eight-period timeout; {context}"
+    );
+    assert_eq!(
+        loop_modes_timeout.get("grace-period").and_then(toml::Value::as_str),
+        Some("10s"),
+        "loop-modes must retain its 10s termination grace period; {context}"
+    );
+    let loop_modes_period = loop_modes_timeout
+        .get("period")
+        .and_then(toml::Value::as_str)
+        .and_then(|value| parse_timeout_duration(value).ok())
+        .expect("loop-modes slow-timeout period must parse");
+    let loop_modes_terminate_after = loop_modes_timeout
+        .get("terminate-after")
+        .and_then(toml::Value::as_integer)
+        .expect("loop-modes slow-timeout terminate-after missing");
+    // Raised from 300s to 480s when `design_fanout` joined the matrix and the
+    // group went to six threads: healthy `spec_refine_*` cases were being killed
+    // at exactly the old ceiling under six-way contention while passing alone.
+    // See the rationale on the override in `.config/nextest.toml`. The exact
+    // value is still pinned, so a scheduler change cannot quietly move it.
+    assert_eq!(
+        loop_modes_period.as_secs().saturating_mul(loop_modes_terminate_after as u64),
+        480,
+        "the scheduler move must preserve the loop-modes 480s budget; {context}"
+    );
+
+    // The design_fanout override exists ONLY to give that one case a bigger
+    // budget than the package-wide rule. If its budget ever stops exceeding the
+    // package-wide one, the override has no reason to precede it and the
+    // ordering invariant above is guarding nothing.
+    let design_fanout_override = design_fanout_matches[0].1;
+    assert_eq!(
+        design_fanout_override.get("test-group").and_then(toml::Value::as_str),
+        Some(LOOP_MODES_GROUP),
+        "the design_fanout override must keep the loop-modes resource group; {context}"
+    );
+    let design_fanout_timeout = design_fanout_override
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .unwrap_or_else(|| panic!("design_fanout slow-timeout must remain configured; {context}"));
+    let design_fanout_period = design_fanout_timeout
+        .get("period")
+        .and_then(toml::Value::as_str)
+        .and_then(|value| parse_timeout_duration(value).ok())
+        .expect("design_fanout slow-timeout period must parse");
+    let design_fanout_terminate_after = design_fanout_timeout
+        .get("terminate-after")
+        .and_then(toml::Value::as_integer)
+        .expect("design_fanout slow-timeout terminate-after missing");
+    assert!(
+        design_fanout_period
+            .as_secs()
+            .saturating_mul(design_fanout_terminate_after as u64)
+            > loop_modes_period.as_secs().saturating_mul(loop_modes_terminate_after as u64),
+        "the design_fanout override must buy a LARGER budget than the package-wide \
+         loop-modes rule, or it has no reason to precede it; {context}"
+    );
 }
 
 #[test]
-fn signed_context_postgres_fixtures_share_one_exact_cluster_authority_group() {
+fn e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group() {
     let root = workspace_root();
     let config = read_nextest_config(&root);
+    let platform_config = read_toml_config(&root.join(".config/nextest-platform.toml"));
+    let expected_root_sources = ROOT_PGCRYPTO_MUTATION_TARGETS
+        .iter()
+        .map(|target| target.source.to_string())
+        .collect::<BTreeSet<_>>();
+    let discovered_root_sources = discover_root_pgcrypto_mutation_targets(&root);
+    let expected_platform_binaries = SHARED_PGCRYPTO_AUTHORITY_PLATFORM_BINARIES
+        .iter()
+        .map(|binary| (*binary).to_string())
+        .collect::<BTreeSet<_>>();
+    let discovered_platform_binaries = discover_platform_pgcrypto_mutation_targets(&root);
+    let mutation_target_count =
+        ROOT_PGCRYPTO_MUTATION_TARGETS.len() + discovered_platform_binaries.len();
     let max_threads = config
         .get("test-groups")
         .and_then(toml::Value::as_table)
@@ -1067,12 +1364,49 @@ fn signed_context_postgres_fixtures_share_one_exact_cluster_authority_group() {
         .and_then(toml::Value::as_table)
         .and_then(|group| group.get("max-threads"))
         .and_then(toml::Value::as_integer);
-    let evidence = format!(
+    let mut evidence = format!(
         "group={SHARED_PGCRYPTO_AUTHORITY_GROUP}\nmax_threads={max_threads:?}\n\
-         default_filter={}\nsingle_filter={}\n",
+         root_sources={discovered_root_sources:#?}\n\
+         platform_binaries={discovered_platform_binaries:#?}\n\
+         mutation_target_count={}\ndefault_filter={}\nsingle_filter={}\n",
+        mutation_target_count,
         filter_for_group(&config, "default", SHARED_PGCRYPTO_AUTHORITY_GROUP),
         filter_for_group(&config, "single", SHARED_PGCRYPTO_AUTHORITY_GROUP),
     );
+    for profile in ["default", "single"] {
+        let profile_overrides = profile_overrides(&config, profile);
+        let authority_indexes = profile_overrides
+            .iter()
+            .enumerate()
+            .filter_map(|(index, override_table)| {
+                (override_table.get("test-group").and_then(toml::Value::as_str)
+                    == Some(SHARED_PGCRYPTO_AUTHORITY_GROUP))
+                .then_some(index)
+            })
+            .collect::<Vec<_>>();
+        let preceding_group_overrides = authority_indexes
+            .first()
+            .map(|index| preceding_test_group_overrides(&profile_overrides, *index))
+            .unwrap_or_default();
+        evidence.push_str(&format!(
+            "profile.{profile}.authority_indexes={authority_indexes:?}\n\
+             profile.{profile}.preceding_test_group_overrides={preceding_group_overrides:#?}\n",
+        ));
+    }
+    for profile in ["platform", "platform-single"] {
+        let authority_indexes = profile_overrides(&platform_config, profile)
+            .iter()
+            .enumerate()
+            .filter_map(|(index, override_table)| {
+                (override_table.get("test-group").and_then(toml::Value::as_str)
+                    == Some(SHARED_PGCRYPTO_AUTHORITY_GROUP))
+                .then_some(index)
+            })
+            .collect::<Vec<_>>();
+        evidence.push_str(&format!(
+            "profile.{profile}.authority_indexes={authority_indexes:?}\n"
+        ));
+    }
     let log = write_resource_config_log(&root, "shared-pgcrypto-authority", evidence);
     let context = test_log_context(&log);
 
@@ -1088,42 +1422,89 @@ fn signed_context_postgres_fixtures_share_one_exact_cluster_authority_group() {
             .is_some_and(|groups| groups.contains_key("hosted-rls-boot")),
         "hosted_rls_boot must not use a private group that can overlap the shared crypto authority; {context}"
     );
+    assert_eq!(
+        discovered_root_sources, expected_root_sources,
+        "the exact root mutation-source catalog must cover every test target that installs the signed-context PostgreSQL layer; {context}"
+    );
+    assert_eq!(
+        discovered_platform_binaries, expected_platform_binaries,
+        "the root nextest allowlist must cover every platform integration target whose source can install or upgrade the signed-context PostgreSQL layer; {context}"
+    );
+    assert_eq!(
+        platform_config
+            .get("test-groups")
+            .and_then(toml::Value::as_table)
+            .and_then(|groups| groups.get(SHARED_PGCRYPTO_AUTHORITY_GROUP))
+            .and_then(toml::Value::as_table)
+            .and_then(|group| group.get("max-threads"))
+            .and_then(toml::Value::as_integer),
+        Some(1),
+        "the production platform runner must use the same singleton authority; {context}"
+    );
 
-    for profile in ["default", "single"] {
-        let profile_overrides = profile_overrides(&config, profile);
-        let group_override_index = profile_overrides
+    for profile in ["platform", "platform-single"] {
+        let profile_overrides = profile_overrides(&platform_config, profile);
+        let authority_overrides = profile_overrides
             .iter()
-            .position(|override_table| {
+            .enumerate()
+            .filter(|(_, override_table)| {
                 override_table.get("test-group").and_then(toml::Value::as_str)
                     == Some(SHARED_PGCRYPTO_AUTHORITY_GROUP)
             })
-            .expect("shared PostgreSQL authority override must exist");
-        let preceding_filters = profile_overrides[..group_override_index]
-            .iter()
-            .filter_map(|override_table| override_table.get("filter").and_then(toml::Value::as_str))
             .collect::<Vec<_>>();
-        let expected_preceding_filters = if profile == "default" {
-            vec![PRODUCTION_WEBUI_CSR_BUILD_SELECTOR]
-        } else {
-            Vec::new()
-        };
         assert_eq!(
-            preceding_filters, expected_preceding_filters,
-            "profile.{profile} must not place another override ahead of the shared authority allowlist without reviewing nextest first-match semantics; {context}"
+            authority_overrides.len(),
+            1,
+            "profile.{profile} must define one shared authority override; {context}"
         );
-
-        let overrides = overrides_for_group(&config, profile, SHARED_PGCRYPTO_AUTHORITY_GROUP);
         assert_eq!(
-            overrides.len(),
+            authority_overrides[0].0, 0,
+            "profile.{profile} authority must be first, so no earlier test-group can preempt it; {context}"
+        );
+        let filter = authority_overrides[0]
+            .1
+            .get("filter")
+            .and_then(toml::Value::as_str)
+            .expect("platform authority override must have a filter");
+        assert!(
+            filter
+                .lines()
+                .map(str::trim)
+                .any(|line| { line == SHARED_PGCRYPTO_AUTHORITY_PLATFORM_SELECTORS[0] }),
+            "profile.{profile} must keep its platform API selector synchronized with the root authority selector; {context}"
+        );
+    }
+
+    for profile in ["default", "single"] {
+        let profile_overrides = profile_overrides(&config, profile);
+        let group_overrides = profile_overrides
+            .iter()
+            .enumerate()
+            .filter(|(_, override_table)| {
+                override_table.get("test-group").and_then(toml::Value::as_str)
+                    == Some(SHARED_PGCRYPTO_AUTHORITY_GROUP)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            group_overrides.len(),
             1,
             "profile.{profile} must bind the complete allowlist through one first-match override; {context}"
         );
+        let (group_override_index, group_override) = group_overrides[0];
+
+        let preceding_group_overrides =
+            preceding_test_group_overrides(&profile_overrides, group_override_index);
+        assert!(
+            preceding_group_overrides.is_empty(),
+            "profile.{profile} must not configure any test-group before the shared authority allowlist; nextest resolves test-group from the first matching override that configures that setting; found {preceding_group_overrides:?}; {context}"
+        );
+
         assert_group_does_not_reserve_all_nextest_threads(
             &config,
             profile,
             SHARED_PGCRYPTO_AUTHORITY_GROUP,
         );
-        let filter = overrides[0]
+        let filter = group_override
             .get("filter")
             .and_then(toml::Value::as_str)
             .expect("shared PostgreSQL authority override must have a filter");
@@ -1142,17 +1523,41 @@ fn signed_context_postgres_fixtures_share_one_exact_cluster_authority_group() {
             actual, expected,
             "profile.{profile} shared authority selector must be the exact reviewed binary/test allowlist; {context}"
         );
+        for target in ROOT_PGCRYPTO_MUTATION_TARGETS {
+            let output_result =
+                run_pgcrypto_nextest_group_resolution(&root, profile, target, filter);
+            let resolution_log =
+                write_pgcrypto_nextest_resolution_log(&root, profile, target, &output_result);
+            let resolution_context = test_log_context(&resolution_log);
+            let output = output_result.unwrap_or_else(|error| {
+                panic_with_log(
+                    &format!(
+                        "failed to execute cargo nextest show-config for profile {profile} and target {target:?}: {error}"
+                    ),
+                    &resolution_log,
+                )
+            });
+            assert!(
+                output.status.success(),
+                "cargo nextest show-config must resolve profile.{profile} target {target:?}; {resolution_context}"
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains(&format!(
+                    "group: {SHARED_PGCRYPTO_AUTHORITY_GROUP} (max threads = 1)"
+                )),
+                "profile.{profile} target {target:?} did not resolve to the singleton authority group; {resolution_context}"
+            );
+            assert!(
+                stdout.contains(&format!("override for {profile} profile")),
+                "profile.{profile} target {target:?} did not resolve from that profile's authority override; {resolution_context}"
+            );
+            assert!(
+                stdout.contains(&format!("      {}:", target.nextest_target)),
+                "profile.{profile} authority output did not enumerate target {target:?}; {resolution_context}"
+            );
+        }
     }
-
-    let expected_platform_binaries = SHARED_PGCRYPTO_AUTHORITY_PLATFORM_BINARIES
-        .iter()
-        .map(|binary| (*binary).to_string())
-        .collect::<BTreeSet<_>>();
-    let discovered_platform_binaries = discover_platform_pgcrypto_mutation_targets(&root);
-    assert_eq!(
-        discovered_platform_binaries, expected_platform_binaries,
-        "the root nextest allowlist must cover every platform integration target whose source can install or upgrade the signed-context PostgreSQL layer; {context}"
-    );
 }
 
 #[test]
@@ -2642,7 +3047,7 @@ fn cleanup_test_processes_matches_worktree_temp_processes() {
     );
     fs::write(&fixture, process_list).expect("write fake ps fixture");
 
-    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+    let output = cleanup_test_processes_command(&root)
         .arg("unit-test")
         .env("AH_TEST_WORKTREE_ROOT", &root)
         .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
@@ -2662,10 +3067,8 @@ fn cleanup_test_processes_matches_worktree_temp_processes() {
     );
     assert!(
         output.status.success(),
-        "cleanup-test-processes.sh failed: status={} stdout={} stderr={}; {}",
+        "cleanup-test-processes.sh failed: status={}; {}",
         output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
         test_log_context(&log)
     );
 
@@ -2674,7 +3077,7 @@ fn cleanup_test_processes_matches_worktree_temp_processes() {
         stderr.contains(
             "Cleaning stale Agent Harbor test processes during unit-test: 111 222 555 999 1010"
         ),
-        "dry run should select only worktree-owned temp processes; stderr={stderr}; {}",
+        "dry run should select only worktree-owned temp processes; {}",
         test_log_context(&log)
     );
     assert!(
@@ -2687,7 +3090,7 @@ fn cleanup_test_processes_matches_worktree_temp_processes() {
             && !stderr.contains("1011")
             && !stderr.contains("1012")
             && !stderr.contains("1013"),
-        "dry run must ignore other hashes, other worktrees, and persistent development processes; stderr={stderr}; {}",
+        "dry run must ignore other hashes, other worktrees, and persistent development processes; {}",
         test_log_context(&log)
     );
 }
@@ -2729,7 +3132,7 @@ fn cleanup_test_processes_matches_cached_target_detached_daemons_conservatively(
     );
     fs::write(&fixture, process_list).expect("write cached-target process fixture");
 
-    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+    let output = cleanup_test_processes_command(&root)
         .arg("cached-target-regression")
         .env("AH_TEST_WORKTREE_ROOT", &root)
         .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
@@ -2749,10 +3152,8 @@ fn cleanup_test_processes_matches_cached_target_detached_daemons_conservatively(
     );
     assert!(
         output.status.success(),
-        "cleanup-test-processes.sh failed: status={} stdout={} stderr={}; {}",
+        "cleanup-test-processes.sh failed: status={}; {}",
         output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
         test_log_context(&log)
     );
 
@@ -2761,13 +3162,13 @@ fn cleanup_test_processes_matches_cached_target_detached_daemons_conservatively(
         stderr.contains(
             "Cleaning stale Agent Harbor test processes during cached-target-regression: 1101 1102 1103 1104"
         ),
-        "dry run must claim every detached cached-target daemon owned by this worktree; stderr={stderr}; {}",
+        "dry run must claim every detached cached-target daemon owned by this worktree; {}",
         test_log_context(&log)
     );
     for preserved_pid in 2101..=2115 {
         assert!(
             !stderr.contains(&preserved_pid.to_string()),
-            "dry run must preserve developer/current-server/sibling/incomplete candidates; pid={preserved_pid} stderr={stderr}; {}",
+            "dry run must preserve developer/current-server/sibling/incomplete candidates; pid={preserved_pid}; {}",
             test_log_context(&log)
         );
     }
@@ -2811,6 +3212,24 @@ fn parse_cleanup_candidate_pids(stderr: &str, phase: &str) -> Result<BTreeSet<u3
         return Err(format!("empty cleanup candidate list for phase {phase:?}"));
     }
     Ok(candidates)
+}
+
+#[cfg(unix)]
+fn cleanup_test_processes_command(root: &Path) -> Command {
+    let mut command = Command::new(root.join("scripts/cleanup-test-processes.sh"));
+    command
+        .env_remove("AH_TEST_SUITE_RUN_ID")
+        .env_remove("AH_TEST_SUITE_OWNER_PID")
+        .env_remove("AH_TEST_SUITE_OWNER_START_TIME")
+        .env_remove("AH_TEST_TMPDIR")
+        // Synthetic process-table fixtures must not inherit the real outer
+        // nextest wrapper's current-run scope or registry. Tests that exercise
+        // either behavior set their own explicit values after construction.
+        .env(
+            "AH_TEST_SUITE_REGISTRY_DIR",
+            root.join("target/test-runtime/cleanup-fixture-no-live-owners"),
+        );
+    command
 }
 
 #[cfg(target_os = "linux")]
@@ -2875,6 +3294,9 @@ int main(void) {
     }
 }
 "#;
+
+#[cfg(target_os = "linux")]
+static FIXTURE_READINESS_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "linux")]
 fn compile_parent_bound_fake_ah(temp: &Path, log: &Path) -> PathBuf {
@@ -3019,9 +3441,27 @@ fn spawn_parent_bound_fake_ah(
     label: &str,
     log: &Path,
 ) -> ScopedTestChild {
+    spawn_parent_bound_fake_ah_for_suite(fake_ah, args, ownership_root, None, label, log)
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_parent_bound_fake_ah_for_suite(
+    fake_ah: &Path,
+    args: &[String],
+    ownership_root: Option<&Path>,
+    suite_identity: Option<(&str, u32, &str)>,
+    label: &str,
+    log: &Path,
+) -> ScopedTestChild {
+    let readiness_path = fake_ah.parent().unwrap_or_else(|| Path::new(".")).join(format!(
+        ".fixture-ready-{}-{}",
+        std::process::id(),
+        FIXTURE_READINESS_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+    ));
     let mut command = Command::new(fake_ah);
     command
         .args(args)
+        .env("AH_TEST_PARENT_DEATH_READY_FILE", &readiness_path)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     if let Some(ownership_root) = ownership_root {
@@ -3029,16 +3469,71 @@ fn spawn_parent_bound_fake_ah(
     } else {
         command.env_remove("AH_TEST_WORKTREE_ROOT");
     }
-    command.env_remove("AH_TEST_PARENT_DEATH_READY_FILE");
+    if let Some((run_id, owner_pid, owner_start_time)) = suite_identity {
+        command
+            .env("AH_TEST_SUITE_RUN_ID", run_id)
+            .env("AH_TEST_SUITE_OWNER_PID", owner_pid.to_string())
+            .env("AH_TEST_SUITE_OWNER_START_TIME", owner_start_time);
+    } else {
+        command
+            .env_remove("AH_TEST_SUITE_RUN_ID")
+            .env_remove("AH_TEST_SUITE_OWNER_PID")
+            .env_remove("AH_TEST_SUITE_OWNER_START_TIME");
+    }
     let child = command.spawn().unwrap_or_else(|error| {
         panic_with_log(
             &format!("failed to spawn {label} parent-bound fixture: {error}"),
             log,
         )
     });
-    let child = ScopedTestChild::new(label, child, log);
+    let mut child = ScopedTestChild::new(label, child, log);
+    let readiness_deadline = Instant::now() + Duration::from_secs(5);
+    while !readiness_path.is_file() && Instant::now() < readiness_deadline {
+        if !matches!(child.try_wait(), Ok(None)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let ready = readiness_path.is_file();
+    let _ = fs::remove_file(&readiness_path);
+    if !ready {
+        panic_with_log(
+            &format!("{label} did not complete its readiness handshake"),
+            log,
+        );
+    }
     append_resource_config_log(log, format!("spawned {label}: pid={}\n", child.id()));
     child
+}
+
+#[cfg(unix)]
+fn process_start_identity(pid: u32) -> String {
+    if cfg!(target_os = "linux") {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat"))
+            .unwrap_or_else(|error| panic!("read process start identity for PID {pid}: {error}"));
+        let (_, fields_after_comm) = stat
+            .rsplit_once(") ")
+            .unwrap_or_else(|| panic!("malformed /proc/{pid}/stat: {stat:?}"));
+        return fields_after_comm
+            .split_whitespace()
+            .nth(19)
+            .unwrap_or_else(|| panic!("missing start-time field in /proc/{pid}/stat: {stat:?}"))
+            .to_owned();
+    }
+
+    let output = Command::new("ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .output()
+        .unwrap_or_else(|error| panic!("read process start identity for PID {pid}: {error}"));
+    assert!(
+        output.status.success(),
+        "ps failed while reading process start identity for PID {pid}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("ps process start identity is UTF-8")
+        .trim()
+        .to_owned()
 }
 
 #[cfg(target_os = "linux")]
@@ -3179,8 +3674,7 @@ fn cleanup_test_processes_uses_exact_live_argv_and_environment() {
         &log,
     );
 
-    std::thread::sleep(Duration::from_millis(50));
-    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+    let output = cleanup_test_processes_command(&root)
         .arg("live-argv-regression")
         .env("AH_TEST_WORKTREE_ROOT", &ownership_root)
         .env_remove("AH_TEST_CLEANUP_PS_FIXTURE")
@@ -3251,40 +3745,492 @@ fn cleanup_test_processes_uses_exact_live_argv_and_environment() {
         test_log_context(&log)
     );
     let candidates = parse_cleanup_candidate_pids(&stderr, "live-argv-regression")
-        .unwrap_or_else(|error| panic!("{error}; stderr={stderr}; {}", test_log_context(&log)));
+        .unwrap_or_else(|error| panic_with_log(&error, &log));
     assert!(
         candidates.contains(&concurrent_owned_pid),
-        "the concurrent exact daemon child must be selected; candidates={candidates:?}; stderr={stderr}; {}",
+        "the concurrent exact daemon child must be selected; candidates={candidates:?}; {}",
         test_log_context(&log)
     );
     assert!(
         candidates.contains(&owned_pid),
-        "the exact daemon child must be selected; candidates={candidates:?}; stderr={stderr}; {}",
+        "the exact daemon child must be selected; candidates={candidates:?}; {}",
         test_log_context(&log)
     );
     assert!(
         !candidates.contains(&deceptive_pid),
-        "flattened daemon-shaped text must not select a non-daemon command; candidates={candidates:?}; stderr={stderr}; {}",
+        "flattened daemon-shaped text must not select a non-daemon command; candidates={candidates:?}; {}",
         test_log_context(&log)
     );
     assert!(
         !candidates.contains(&missing_environment_pid),
-        "Linux ownership requires exact worktree environment evidence; candidates={candidates:?}; stderr={stderr}; {}",
+        "Linux ownership requires exact worktree environment evidence; candidates={candidates:?}; {}",
         test_log_context(&log)
     );
     assert!(
         !candidates.contains(&deceptive_root_option_pid),
-        "a daemon-shaped root-option value must not become the root subcommand; candidates={candidates:?}; stderr={stderr}; {}",
+        "a daemon-shaped root-option value must not become the root subcommand; candidates={candidates:?}; {}",
         test_log_context(&log)
     );
     assert!(
         !candidates.contains(&ambiguous_equals_pid),
-        "mixed option spellings must fail closed instead of hiding an out-of-namespace value; candidates={candidates:?}; stderr={stderr}; {}",
+        "mixed option spellings must fail closed instead of hiding an out-of-namespace value; candidates={candidates:?}; {}",
         test_log_context(&log)
     );
     assert!(
         !candidates.contains(&malformed_pid),
-        "lexically escaping a test run must not prove test ownership; candidates={candidates:?}; stderr={stderr}; {}",
+        "lexically escaping a test run must not prove test ownership; candidates={candidates:?}; {}",
+        test_log_context(&log)
+    );
+}
+
+/// A nested suite may reclaim stale children, but never a process whose exact
+/// inherited identity points at another live wrapper in the same worktree.
+///
+/// @tag process-lifecycle
+/// @tag linux
+#[cfg(target_os = "linux")]
+#[test]
+fn cleanup_test_processes_respects_live_suite_owner_identity() {
+    let root = workspace_root();
+    let log = write_resource_config_log(
+        &root,
+        "cleanup-test-processes-suite-owner-identity",
+        "test: cleanup_test_processes_respects_live_suite_owner_identity\n",
+    );
+    let temp = tempfile::tempdir().unwrap_or_else(|error| {
+        panic_with_log(&format!("create suite identity fixture: {error}"), &log)
+    });
+    let ownership_root = temp.path().join("isolated suite identity worktree");
+    fs::create_dir(&ownership_root)
+        .unwrap_or_else(|error| panic_with_log(&format!("create ownership root: {error}"), &log));
+    let hash = worktree_hash(&ownership_root);
+    let run_root = format!("/home/test/.aht-{hash}/run-suite-owner-identity");
+    let daemon_args = live_argv_daemon_args(&run_root);
+    let fake_ah = compile_parent_bound_fake_ah(temp.path(), &log);
+    let unusual_owner_path = temp.path().join("owner ) weird");
+    fs::copy(&fake_ah, &unusual_owner_path)
+        .unwrap_or_else(|error| panic_with_log(&format!("copy unusual owner: {error}"), &log));
+    let mut unusual_owner = spawn_parent_bound_fake_ah(
+        &unusual_owner_path,
+        &[],
+        None,
+        "live suite owner with unusual comm",
+        &log,
+    );
+    let owner_pid = unusual_owner.id();
+    let owner_start = process_start_identity(owner_pid);
+    let reused_owner_start = owner_start
+        .parse::<u64>()
+        .ok()
+        .and_then(|start| start.checked_add(1))
+        .unwrap_or_else(|| panic_with_log("owner start identity is not a bounded integer", &log))
+        .to_string();
+
+    let mut live_foreign = spawn_parent_bound_fake_ah_for_suite(
+        &fake_ah,
+        &daemon_args,
+        Some(&ownership_root),
+        Some(("outer-live-suite", owner_pid, &owner_start)),
+        "live foreign suite daemon",
+        &log,
+    );
+    let mut stale_reused_owner = spawn_parent_bound_fake_ah_for_suite(
+        &fake_ah,
+        &daemon_args,
+        Some(&ownership_root),
+        Some(("stale-reused-owner-suite", owner_pid, &reused_owner_start)),
+        "stale suite daemon with reused owner PID",
+        &log,
+    );
+    let mut stale_dead_owner = spawn_parent_bound_fake_ah_for_suite(
+        &fake_ah,
+        &daemon_args,
+        Some(&ownership_root),
+        Some(("stale-dead-owner-suite", i32::MAX as u32, "1")),
+        "stale suite daemon with dead owner PID",
+        &log,
+    );
+    let mut incomplete_with_run_id = spawn_parent_bound_fake_ah_for_suite(
+        &fake_ah,
+        &daemon_args,
+        Some(&ownership_root),
+        Some(("partially-sanitized-suite", owner_pid, "")),
+        "suite daemon with incomplete owner identity",
+        &log,
+    );
+    let mut incomplete_without_run_id = spawn_parent_bound_fake_ah_for_suite(
+        &fake_ah,
+        &daemon_args,
+        Some(&ownership_root),
+        Some(("", owner_pid, &owner_start)),
+        "suite daemon with owner fields but no run ID",
+        &log,
+    );
+    let mut malformed_current = spawn_parent_bound_fake_ah_for_suite(
+        &fake_ah,
+        &daemon_args,
+        Some(&ownership_root),
+        Some(("malformed-invocation", 0, "")),
+        "suite daemon matching a malformed cleanup identity",
+        &log,
+    );
+    let mut unmarked_current = spawn_parent_bound_fake_ah(
+        &fake_ah,
+        &daemon_args,
+        Some(&ownership_root),
+        "unmarked daemon in the exact maintenance temp root",
+        &log,
+    );
+
+    let registry = temp.path().join("suite-registry");
+    fs::create_dir(&registry)
+        .unwrap_or_else(|error| panic_with_log(&format!("create suite registry: {error}"), &log));
+    fs::write(
+        registry.join("outer-live-suite"),
+        format!("{owner_pid}\n{owner_start}\n"),
+    )
+    .unwrap_or_else(|error| panic_with_log(&format!("write live owner record: {error}"), &log));
+
+    let invocation_owner_pid = std::process::id();
+    let invocation_owner_start = process_start_identity(invocation_owner_pid);
+    let run_cleanup =
+        |phase: &str, identity: Option<(&str, u32, &str)>, current_tmp: Option<&str>| {
+            let mut command = cleanup_test_processes_command(&root);
+            command
+                .arg(phase)
+                .env("AH_TEST_WORKTREE_ROOT", &ownership_root)
+                .env("AH_TEST_SUITE_REGISTRY_DIR", &registry)
+                .env("AH_TEST_CLEANUP_DRY_RUN", "1")
+                .env_remove("AH_TEST_CLEANUP_PS_FIXTURE");
+            if let Some((run_id, cleanup_owner_pid, cleanup_owner_start)) = identity {
+                command
+                    .env("AH_TEST_SUITE_RUN_ID", run_id)
+                    .env("AH_TEST_SUITE_OWNER_PID", cleanup_owner_pid.to_string())
+                    .env("AH_TEST_SUITE_OWNER_START_TIME", cleanup_owner_start);
+            }
+            if let Some(current_tmp) = current_tmp {
+                command.env("AH_TEST_TMPDIR", current_tmp);
+            }
+            command.output().unwrap_or_else(|error| {
+                panic_with_log(&format!("run suite cleanup: {error}"), &log)
+            })
+        };
+    let startup_output = run_cleanup(
+        "startup",
+        Some((
+            "nested-suite",
+            invocation_owner_pid,
+            &invocation_owner_start,
+        )),
+        None,
+    );
+    let direct_output = run_cleanup("direct-maintenance", None, Some(&run_root));
+    let malformed_output = run_cleanup(
+        "malformed-invocation",
+        Some(("malformed-invocation", 0, "")),
+        Some(&run_root),
+    );
+    let startup_stderr = String::from_utf8_lossy(&startup_output.stderr);
+    let direct_stderr = String::from_utf8_lossy(&direct_output.stderr);
+    let malformed_stderr = String::from_utf8_lossy(&malformed_output.stderr);
+    append_resource_config_log(
+        &log,
+        format!(
+            "command: suite-aware cleanup-test-processes.sh startup\nstatus={}\n\
+             live_foreign_pid={}\nstale_reused_owner_pid={}\nstale_dead_owner_pid={}\n\
+             incomplete_with_run_id_pid={}\nincomplete_without_run_id_pid={}\n\
+             malformed_current_pid={}\nunmarked_current_pid={}\nowner_pid={owner_pid}\n\
+             owner_start={owner_start}\nreused_owner_start={reused_owner_start}\n\
+             --- stdout ---\n{}\n--- stderr ---\n{}\n\
+             command: cleanup-test-processes.sh direct-maintenance\nstatus={}\n\
+             --- stdout ---\n{}\n--- stderr ---\n{}\n\
+             command: cleanup-test-processes.sh malformed-invocation\nstatus={}\n\
+             --- stdout ---\n{}\n--- stderr ---\n{}",
+            startup_output.status,
+            live_foreign.id(),
+            stale_reused_owner.id(),
+            stale_dead_owner.id(),
+            incomplete_with_run_id.id(),
+            incomplete_without_run_id.id(),
+            malformed_current.id(),
+            unmarked_current.id(),
+            String::from_utf8_lossy(&startup_output.stdout),
+            startup_stderr,
+            direct_output.status,
+            String::from_utf8_lossy(&direct_output.stdout),
+            direct_stderr,
+            malformed_output.status,
+            String::from_utf8_lossy(&malformed_output.stdout),
+            malformed_stderr,
+        ),
+    );
+    assert!(
+        startup_output.status.success(),
+        "suite-aware startup cleanup failed: status={}; {}",
+        startup_output.status,
+        test_log_context(&log)
+    );
+    let startup_candidates = parse_cleanup_candidate_pids(&startup_stderr, "startup")
+        .unwrap_or_else(|error| panic_with_log(&error, &log));
+    assert_eq!(
+        startup_candidates,
+        BTreeSet::from([stale_reused_owner.id(), stale_dead_owner.id()]),
+        "startup must reclaim only complete stale tuples, including a dead owner and a reused owner PID; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        direct_output.status.success(),
+        "direct cleanup failed: status={}; {}",
+        direct_output.status,
+        test_log_context(&log)
+    );
+    let direct_candidates = parse_cleanup_candidate_pids(&direct_stderr, "direct-maintenance")
+        .unwrap_or_else(|error| panic_with_log(&error, &log));
+    assert_eq!(
+        direct_candidates,
+        BTreeSet::from([
+            stale_reused_owner.id(),
+            stale_dead_owner.id(),
+            unmarked_current.id(),
+        ]),
+        "temp-scoped maintenance must select the exact unmarked namespace and demonstrably stale tuples only; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        malformed_output.status.success() && !malformed_stderr.contains("Cleaning stale"),
+        "a malformed cleanup identity must fail closed without claiming even a matching malformed process: status={}; {}",
+        malformed_output.status,
+        test_log_context(&log)
+    );
+
+    let live_cleanup = live_foreign.terminate_and_reap();
+    let stale_reused_cleanup = stale_reused_owner.terminate_and_reap();
+    let stale_dead_cleanup = stale_dead_owner.terminate_and_reap();
+    let incomplete_with_run_cleanup = incomplete_with_run_id.terminate_and_reap();
+    let incomplete_without_run_cleanup = incomplete_without_run_id.terminate_and_reap();
+    let malformed_current_cleanup = malformed_current.terminate_and_reap();
+    let unmarked_current_cleanup = unmarked_current.terminate_and_reap();
+    let owner_cleanup = unusual_owner.terminate_and_reap();
+    append_resource_config_log(
+        &log,
+        format!(
+            "live_cleanup={live_cleanup:?}\nstale_reused_cleanup={stale_reused_cleanup:?}\n\
+             stale_dead_cleanup={stale_dead_cleanup:?}\n\
+             incomplete_with_run_cleanup={incomplete_with_run_cleanup:?}\n\
+             incomplete_without_run_cleanup={incomplete_without_run_cleanup:?}\n\
+             malformed_current_cleanup={malformed_current_cleanup:?}\n\
+             unmarked_current_cleanup={unmarked_current_cleanup:?}\n\
+             owner_cleanup={owner_cleanup:?}\n"
+        ),
+    );
+    assert!(
+        live_cleanup.is_ok()
+            && stale_reused_cleanup.is_ok()
+            && stale_dead_cleanup.is_ok()
+            && incomplete_with_run_cleanup.is_ok()
+            && incomplete_without_run_cleanup.is_ok()
+            && malformed_current_cleanup.is_ok()
+            && unmarked_current_cleanup.is_ok()
+            && owner_cleanup.is_ok(),
+        "fixture cleanup failed; {}",
+        test_log_context(&log)
+    );
+}
+
+/// Platforms without readable `/proc/<pid>/environ` use the live-owner
+/// registry as a conservative barrier around worktree-wide cleanup.
+///
+/// @tag process-lifecycle
+/// @tag unix
+#[cfg(unix)]
+#[test]
+fn cleanup_test_processes_registry_fallback_preserves_live_suites() {
+    let root = workspace_root();
+    let log = write_resource_config_log(
+        &root,
+        "cleanup-test-processes-registry-fallback",
+        "test: cleanup_test_processes_registry_fallback_preserves_live_suites\n",
+    );
+    let temp = tempfile::tempdir().unwrap_or_else(|error| {
+        panic_with_log(&format!("create registry fallback fixture: {error}"), &log)
+    });
+    let ownership_root = temp.path().join("registry fallback worktree");
+    let registry = temp.path().join("suite-registry");
+    fs::create_dir_all(&ownership_root)
+        .unwrap_or_else(|error| panic_with_log(&format!("create ownership root: {error}"), &log));
+    fs::create_dir_all(&registry)
+        .unwrap_or_else(|error| panic_with_log(&format!("create owner registry: {error}"), &log));
+
+    let hash = worktree_hash(&ownership_root);
+    let current_run = temp.path().join(format!(".aht-{hash}/run-current"));
+    let fixture = temp.path().join("ps.txt");
+    fs::write(
+        &fixture,
+        format!(
+            "6101 1 /cache/debug/ah daemon serve --daemon-child --pid-file {}/.aht-{hash}/run-registry/ah-home/server.pid --control-sock {}/.aht-{hash}/run-registry/agentharbor/daemon.sock --task-manager-sock {}/.aht-{hash}/run-registry/sockets/task-manager.sock\n\
+             6102 1 /cache/debug/ah daemon serve --daemon-child --pid-file {}/ah-home/server.pid --control-sock {}/agentharbor/daemon.sock --task-manager-sock {}/sockets/task-manager.sock\n",
+            temp.path().display(),
+            temp.path().display(),
+            temp.path().display(),
+            current_run.display(),
+            current_run.display(),
+            current_run.display(),
+        ),
+    )
+    .unwrap_or_else(|error| panic_with_log(&format!("write process fixture: {error}"), &log));
+
+    let owner_pid = std::process::id();
+    let owner_start = process_start_identity(owner_pid);
+    let live_owner = registry.join("outer-live-suite");
+    let stale_owner = registry.join("stale-suite");
+    let live_temp_owner = registry.join(format!("registering-suite.tmp-{owner_pid}"));
+    let stale_temp_owner = registry.join("interrupted-suite.tmp-2147483647");
+    let malformed_owner = registry.join("malformed-owner");
+    fs::write(&live_owner, format!("{owner_pid}\n{owner_start}\n"))
+        .unwrap_or_else(|error| panic_with_log(&format!("write live owner: {error}"), &log));
+    fs::write(&stale_owner, format!("{}\nstale-start\n", u32::MAX))
+        .unwrap_or_else(|error| panic_with_log(&format!("write stale owner: {error}"), &log));
+    // Model a wrapper that is midway through its two-line atomic registration.
+    // Its PID suffix keeps this incomplete record alive until registration can
+    // finish, whereas the interrupted record has no demonstrably live writer.
+    fs::write(&live_temp_owner, format!("{owner_pid}\n")).unwrap_or_else(|error| {
+        panic_with_log(&format!("write live temporary owner: {error}"), &log)
+    });
+    fs::write(&stale_temp_owner, "2147483647\n").unwrap_or_else(|error| {
+        panic_with_log(&format!("write stale temporary owner: {error}"), &log)
+    });
+    fs::write(
+        &malformed_owner,
+        "999999999999999999999999999999999999\nmalformed-start\n",
+    )
+    .unwrap_or_else(|error| panic_with_log(&format!("write malformed owner: {error}"), &log));
+
+    let run_cleanup = |run_id: Option<&str>, current_tmp: Option<&Path>| {
+        let mut command = cleanup_test_processes_command(&root);
+        command
+            .arg("registry-fallback-regression")
+            .env("AH_TEST_WORKTREE_ROOT", &ownership_root)
+            .env("AH_TEST_SUITE_REGISTRY_DIR", &registry)
+            .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
+            .env("AH_TEST_CLEANUP_DRY_RUN", "1");
+        if let Some(run_id) = run_id {
+            command
+                .env("AH_TEST_SUITE_RUN_ID", run_id)
+                .env("AH_TEST_SUITE_OWNER_PID", owner_pid.to_string())
+                .env("AH_TEST_SUITE_OWNER_START_TIME", &owner_start);
+        }
+        if let Some(current_tmp) = current_tmp {
+            command.env("AH_TEST_TMPDIR", current_tmp);
+        }
+        command.output().unwrap_or_else(|error| {
+            panic_with_log(&format!("run registry fallback cleanup: {error}"), &log)
+        })
+    };
+
+    let guarded = run_cleanup(Some("nested-suite"), None);
+    let direct_guarded = run_cleanup(None, None);
+    let current_guarded = run_cleanup(Some("nested-suite"), Some(&current_run));
+    assert!(
+        guarded.status.success(),
+        "registry-guarded cleanup failed: status={}; {}",
+        guarded.status,
+        test_log_context(&log)
+    );
+    assert!(
+        !String::from_utf8_lossy(&guarded.stderr).contains("Cleaning stale"),
+        "a live foreign owner must suppress fallback cleanup; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        direct_guarded.status.success()
+            && !String::from_utf8_lossy(&direct_guarded.stderr).contains("Cleaning stale"),
+        "direct maintenance must preserve candidates while any live suite is registered; status={}; {}",
+        direct_guarded.status,
+        test_log_context(&log)
+    );
+    assert!(
+        current_guarded.status.success(),
+        "current-run cleanup failed beside a live peer: status={}; {}",
+        current_guarded.status,
+        test_log_context(&log)
+    );
+    let current_candidates = parse_cleanup_candidate_pids(
+        &String::from_utf8_lossy(&current_guarded.stderr),
+        "registry-fallback-regression",
+    )
+    .unwrap_or_else(|error| panic!("{error}; {}", test_log_context(&log)));
+    assert_eq!(
+        current_candidates,
+        BTreeSet::from([6102]),
+        "a live peer must suppress broad cleanup without blocking the exact current temp namespace; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        live_owner.exists(),
+        "live owner record was pruned; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        !stale_owner.exists(),
+        "provably stale owner record was not pruned; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        live_temp_owner.exists(),
+        "an in-progress registration owned by a live wrapper was pruned; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        !stale_temp_owner.exists(),
+        "an interrupted temporary registration was not pruned; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        !malformed_owner.exists(),
+        "an oversized malformed PID record was not pruned safely; {}",
+        test_log_context(&log)
+    );
+
+    fs::remove_file(&live_owner)
+        .unwrap_or_else(|error| panic_with_log(&format!("remove live owner: {error}"), &log));
+    let reclaimable = run_cleanup(None, None);
+    let reclaimable_stderr = String::from_utf8_lossy(&reclaimable.stderr);
+    append_resource_config_log(
+        &log,
+        format!(
+            "guarded_status={}\n--- guarded stdout ---\n{}\n--- guarded stderr ---\n{}\n\
+             direct_guarded_status={}\n--- direct guarded stdout ---\n{}\n\
+             --- direct guarded stderr ---\n{}\n\
+             current_guarded_status={}\n--- current guarded stdout ---\n{}\n\
+             --- current guarded stderr ---\n{}\n\
+             reclaimable_status={}\n--- reclaimable stdout ---\n{}\n--- reclaimable stderr ---\n{}",
+            guarded.status,
+            String::from_utf8_lossy(&guarded.stdout),
+            String::from_utf8_lossy(&guarded.stderr),
+            direct_guarded.status,
+            String::from_utf8_lossy(&direct_guarded.stdout),
+            String::from_utf8_lossy(&direct_guarded.stderr),
+            current_guarded.status,
+            String::from_utf8_lossy(&current_guarded.stdout),
+            String::from_utf8_lossy(&current_guarded.stderr),
+            reclaimable.status,
+            String::from_utf8_lossy(&reclaimable.stdout),
+            reclaimable_stderr,
+        ),
+    );
+    assert!(
+        reclaimable.status.success(),
+        "fallback cleanup failed after owner exit: status={}; {}",
+        reclaimable.status,
+        test_log_context(&log)
+    );
+    let candidates =
+        parse_cleanup_candidate_pids(&reclaimable_stderr, "registry-fallback-regression")
+            .unwrap_or_else(|error| panic!("{error}; {}", test_log_context(&log)));
+    assert_eq!(
+        candidates,
+        BTreeSet::from([6101, 6102]),
+        "all unowned candidates must become reclaimable after the live suite exits; {}",
         test_log_context(&log)
     );
 }
@@ -3534,7 +4480,7 @@ fi
         fs::set_permissions(executable, permissions).expect("make fixture script executable");
     }
 
-    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+    let output = cleanup_test_processes_command(&root)
         .arg("startup")
         .env("AH_TEST_WORKTREE_ROOT", &root)
         .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
@@ -3631,7 +4577,7 @@ esac
         fs::set_permissions(executable, permissions).expect("make fixture script executable");
     }
 
-    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+    let output = cleanup_test_processes_command(&root)
         .arg("bounded-recollection-regression")
         .env("AH_TEST_WORKTREE_ROOT", &root)
         .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
@@ -3706,7 +4652,7 @@ fn cleanup_test_processes_stops_after_the_configured_generation_bound() {
         fs::set_permissions(executable, permissions).expect("make fixture script executable");
     }
 
-    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+    let output = cleanup_test_processes_command(&root)
         .arg("generation-bound-regression")
         .env("AH_TEST_WORKTREE_ROOT", &root)
         .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
@@ -3747,7 +4693,7 @@ fn cleanup_test_processes_stops_after_the_configured_generation_bound() {
         stderr.contains(
             "ERROR: Agent Harbor test processes survived 2 cleanup generations during generation-bound-regression: 3301"
         ),
-        "bounded cleanup failure must identify the survivor; stderr={stderr}; {}",
+        "bounded cleanup failure must identify the survivor; {}",
         test_log_context(&log)
     );
 }
@@ -3794,7 +4740,7 @@ fi
         fs::set_permissions(executable, permissions).expect("make fixture script executable");
     }
 
-    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+    let output = cleanup_test_processes_command(&root)
         .arg("pid-reuse-regression")
         .env("AH_TEST_WORKTREE_ROOT", &root)
         .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
@@ -3881,7 +4827,7 @@ fi
         fs::set_permissions(executable, permissions).expect("make fixture script executable");
     }
 
-    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+    let output = cleanup_test_processes_command(&root)
         .arg("pid-reuse-after-term-regression")
         .env("AH_TEST_WORKTREE_ROOT", &root)
         .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
@@ -3948,29 +4894,41 @@ fn cleanup_test_processes_matches_logged_test_server_processes() {
     );
     fs::write(&fixture, process_list).expect("write fake ps fixture");
 
-    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+    let output = cleanup_test_processes_command(&root)
         .arg("unit-test")
         .env("AH_TEST_WORKTREE_ROOT", &root)
         .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
         .env("AH_TEST_CLEANUP_DRY_RUN", "1")
         .output()
         .expect("run cleanup-test-processes dry run");
+    let log = write_resource_config_log(
+        &root,
+        "cleanup-test-processes-logged-server",
+        format!(
+            "fixture={}\nstatus={}\n\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            fixture.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    );
     assert!(
         output.status.success(),
-        "cleanup-test-processes.sh failed: status={} stdout={} stderr={}",
+        "cleanup-test-processes.sh failed: status={}; {}",
         output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        test_log_context(&log)
     );
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("Cleaning stale Agent Harbor test processes during unit-test: 111 222"),
-        "dry run should select only logged test-owned server processes; stderr={stderr}"
+        "dry run should select only logged test-owned server processes; {}",
+        test_log_context(&log)
     );
     assert!(
         !stderr.contains("333") && !stderr.contains("444"),
-        "dry run must ignore other worktree hashes and unlogged server processes; stderr={stderr}"
+        "dry run must ignore other worktree hashes and unlogged server processes; {}",
+        test_log_context(&log)
     );
 }
 
@@ -3998,7 +4956,7 @@ fn cleanup_test_processes_scans_proc_without_invoking_ps() {
     let mut path_entries = vec![fake_bin.clone()];
     path_entries.extend(std::env::split_paths(&path));
     let path = std::env::join_paths(path_entries).expect("build PATH");
-    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+    let output = cleanup_test_processes_command(&root)
         .arg("proc-scan-regression")
         .env("AH_TEST_WORKTREE_ROOT", &root)
         .env_remove("AH_TEST_CLEANUP_PS_FIXTURE")
@@ -4058,6 +5016,7 @@ fn run_test_suite_defaults_isolate_ah_daemon_paths() {
     let output = Command::new(root.join("scripts/run-test-suite.sh"))
         .arg("env")
         .current_dir(&fake_repo)
+        .env("CARGO_TARGET_DIR", fake_repo.join("target"))
         .env("AH_TEST_TMPDIR_BASE", &temp_base)
         .env_remove("AH_TEST_TMPDIR")
         .env_remove("AH_HOME")
@@ -4142,8 +5101,11 @@ fn run_test_suite_invokes_cached_daemon_cleanup_on_startup_and_exit() {
     let temp = tempfile::tempdir().expect("create wrapper cleanup fixture root");
     let fake_repo = temp.path().join("worktree with nested+[fixture]");
     let temp_base = temp.path().join("test temp base");
+    let inherited_tmp = temp.path().join("outer suite temp");
+    let inherited_home = inherited_tmp.join("ah-home");
     fs::create_dir_all(&fake_repo).expect("create fake worktree");
     fs::create_dir_all(&temp_base).expect("create test temp base");
+    fs::create_dir_all(&inherited_home).expect("create inherited suite namespace");
 
     let git_init = Command::new("git")
         .args(["init", "-q"])
@@ -4171,26 +5133,80 @@ fn run_test_suite_invokes_cached_daemon_cleanup_on_startup_and_exit() {
     )
     .expect("write wrapper cleanup process fixture");
 
+    let inherited_owner_pid = std::process::id();
+    let inherited_owner_start = process_start_identity(inherited_owner_pid);
     let output = Command::new(root.join("scripts/run-test-suite.sh"))
-        .arg("true")
+        .arg("env")
         .current_dir(&fake_repo)
+        .env("CARGO_TARGET_DIR", fake_repo.join("target"))
         .env("AH_TEST_TMPDIR_BASE", &temp_base)
-        .env_remove("AH_TEST_TMPDIR")
+        .env("AH_TEST_TMPDIR", &inherited_tmp)
+        .env("AH_HOME", &inherited_home)
+        .env("AH_DAEMON_PID_FILE", inherited_home.join("server.pid"))
+        .env(
+            "AH_DAEMON_CONTROL_SOCK",
+            inherited_tmp.join("agentharbor/daemon.sock"),
+        )
+        .env("AH_DAEMON_DB_PATH", inherited_home.join("daemon.sqlite"))
+        .env("AH_WEBUI_PID_FILE", inherited_home.join("webui.pid"))
+        .env("AH_SOCKET_DIR", inherited_tmp.join("sockets"))
+        .env(
+            "AH_SANDBOX_CHROOT_STAGING",
+            inherited_tmp.join("ah-sandbox-chroot"),
+        )
+        .env("AH_TEST_SUITE_RUN_ID", "outer-inherited-suite")
+        .env("AH_TEST_SUITE_OWNER_PID", inherited_owner_pid.to_string())
+        .env("AH_TEST_SUITE_OWNER_START_TIME", &inherited_owner_start)
         .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
         .env("AH_TEST_CLEANUP_DRY_RUN", "1")
         .output()
         .expect("run test suite wrapper with cleanup fixture");
+    let custom_home = temp.path().join("explicit custom home");
+    let custom_pid = temp.path().join("explicit daemon.pid");
+    let custom_control = temp.path().join("explicit control.sock");
+    let custom_webui = temp.path().join("explicit webui.pid");
+    let custom_sockets = temp.path().join("explicit sockets");
+    let custom_chroot = temp.path().join("explicit chroot staging");
+    let custom_output = Command::new(root.join("scripts/run-test-suite.sh"))
+        .arg("env")
+        .current_dir(&fake_repo)
+        .env("CARGO_TARGET_DIR", fake_repo.join("target"))
+        .env("AH_TEST_TMPDIR_BASE", &temp_base)
+        .env("AH_TEST_TMPDIR", &inherited_tmp)
+        .env("AH_HOME", &custom_home)
+        .env("AH_DAEMON_PID_FILE", &custom_pid)
+        .env("AH_DAEMON_CONTROL_SOCK", &custom_control)
+        .env(
+            "AH_DAEMON_DB_PATH",
+            temp.path().join("inherited custom database"),
+        )
+        .env("AH_WEBUI_PID_FILE", &custom_webui)
+        .env("AH_SOCKET_DIR", &custom_sockets)
+        .env("AH_SANDBOX_CHROOT_STAGING", &custom_chroot)
+        .env("AH_TEST_SUITE_RUN_ID", "outer-inherited-suite")
+        .env("AH_TEST_SUITE_OWNER_PID", inherited_owner_pid.to_string())
+        .env("AH_TEST_SUITE_OWNER_START_TIME", &inherited_owner_start)
+        .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
+        .env("AH_TEST_CLEANUP_DRY_RUN", "1")
+        .output()
+        .expect("run nested wrapper with custom endpoints");
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let custom_stderr = String::from_utf8_lossy(&custom_output.stderr);
     let log = write_resource_config_log(
         &root,
         "run-test-suite-cleanup-lifecycle",
         format!(
-            "fake_repo={}\nfixture={}\nstatus={}\n\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            "fake_repo={}\nfixture={}\ndefault_status={}\n\n--- default stdout ---\n{}\n\
+             --- default stderr ---\n{}\ncustom_status={}\n\n--- custom stdout ---\n{}\n\
+             --- custom stderr ---\n{}",
             fake_repo.display(),
             fixture.display(),
             output.status,
             String::from_utf8_lossy(&output.stdout),
-            stderr
+            stderr,
+            custom_output.status,
+            String::from_utf8_lossy(&custom_output.stdout),
+            custom_stderr,
         ),
     );
     assert!(
@@ -4199,16 +5215,449 @@ fn run_test_suite_invokes_cached_daemon_cleanup_on_startup_and_exit() {
         output.status,
         test_log_context(&log)
     );
+    assert!(
+        custom_output.status.success(),
+        "nested wrapper with custom endpoints failed: status={}; {}",
+        custom_output.status,
+        test_log_context(&log)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let nested_run_id = env_line(&stdout, "AH_TEST_SUITE_RUN_ID")
+        .unwrap_or_else(|| panic_with_log("wrapper did not print its suite run ID", &log));
+    let nested_tmp = env_line(&stdout, "TMPDIR")
+        .unwrap_or_else(|| panic_with_log("wrapper did not print its temp root", &log));
+    let nested_home = env_line(&stdout, "AH_HOME")
+        .unwrap_or_else(|| panic_with_log("wrapper did not print AH_HOME", &log));
+    assert_ne!(
+        nested_run_id,
+        "outer-inherited-suite",
+        "a nested wrapper must mint its own suite identity; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        nested_tmp.starts_with(temp_base.to_string_lossy().as_ref())
+            && nested_tmp != inherited_tmp.to_string_lossy(),
+        "a nested wrapper must replace the inherited temp root: nested={nested_tmp}, inherited={}; {}",
+        inherited_tmp.display(),
+        test_log_context(&log)
+    );
+    assert_eq!(
+        nested_home,
+        format!("{nested_tmp}/ah-home"),
+        "a nested wrapper must rebase inherited default daemon state; {}",
+        test_log_context(&log)
+    );
+    let expected_pid_file = format!("{nested_home}/server.pid");
+    assert_eq!(
+        env_line(&stdout, "AH_DAEMON_PID_FILE"),
+        Some(expected_pid_file.as_str()),
+        "a nested wrapper must rebase the inherited default PID file; {}",
+        test_log_context(&log)
+    );
+    let expected_control_sock = format!("{nested_tmp}/agentharbor/daemon.sock");
+    assert_eq!(
+        env_line(&stdout, "AH_DAEMON_CONTROL_SOCK"),
+        Some(expected_control_sock.as_str()),
+        "a nested wrapper must rebase the inherited default control socket; {}",
+        test_log_context(&log)
+    );
+    let expected_webui_pid = format!("{nested_home}/webui.pid");
+    assert_eq!(
+        env_line(&stdout, "AH_WEBUI_PID_FILE"),
+        Some(expected_webui_pid.as_str()),
+        "a nested wrapper must rebase the inherited default WebUI PID file; {}",
+        test_log_context(&log)
+    );
+    let expected_socket_dir = format!("{nested_tmp}/sockets");
+    assert_eq!(
+        env_line(&stdout, "AH_SOCKET_DIR"),
+        Some(expected_socket_dir.as_str()),
+        "a nested wrapper must rebase the inherited default socket directory; {}",
+        test_log_context(&log)
+    );
+    let expected_chroot = format!("{nested_tmp}/ah-sandbox-chroot");
+    assert_eq!(
+        env_line(&stdout, "AH_SANDBOX_CHROOT_STAGING"),
+        Some(expected_chroot.as_str()),
+        "a nested wrapper must rebase the inherited default chroot staging path; {}",
+        test_log_context(&log)
+    );
+
+    let custom_stdout = String::from_utf8_lossy(&custom_output.stdout);
+    let custom_nested_tmp = env_line(&custom_stdout, "TMPDIR")
+        .unwrap_or_else(|| panic_with_log("custom wrapper did not print its temp root", &log));
+    assert_ne!(
+        custom_nested_tmp,
+        inherited_tmp.to_string_lossy(),
+        "custom endpoints must not prevent allocation of a fresh nested temp root; {}",
+        test_log_context(&log)
+    );
+    for (key, expected) in [
+        ("AH_HOME", custom_home.as_path()),
+        ("AH_DAEMON_PID_FILE", custom_pid.as_path()),
+        ("AH_DAEMON_CONTROL_SOCK", custom_control.as_path()),
+        ("AH_WEBUI_PID_FILE", custom_webui.as_path()),
+        ("AH_SOCKET_DIR", custom_sockets.as_path()),
+        ("AH_SANDBOX_CHROOT_STAGING", custom_chroot.as_path()),
+    ] {
+        assert_eq!(
+            env_line(&custom_stdout, key),
+            Some(expected.to_string_lossy().as_ref()),
+            "nested wrapper silently rebased explicit {key}; {}",
+            test_log_context(&log)
+        );
+    }
     assert_eq!(
         stderr.matches("during startup: 5101").count(),
         1,
-        "wrapper must run cleanup exactly once before its command; stderr={stderr}; {}",
+        "wrapper must run cleanup exactly once before its command; {}",
         test_log_context(&log)
     );
     assert_eq!(
         stderr.matches("during exit: 5101").count(),
         1,
-        "wrapper must run cleanup exactly once after its command exits; stderr={stderr}; {}",
+        "wrapper must run cleanup exactly once after its command exits; {}",
+        test_log_context(&log)
+    );
+    assert_eq!(
+        custom_stderr.matches("during startup: 5101").count(),
+        1,
+        "custom-endpoint wrapper must run startup cleanup exactly once; {}",
+        test_log_context(&log)
+    );
+    assert_eq!(
+        custom_stderr.matches("during exit: 5101").count(),
+        1,
+        "custom-endpoint wrapper must run exit cleanup exactly once; {}",
+        test_log_context(&log)
+    );
+}
+
+/// Two wrappers that leave together must unregister before their exit scans.
+/// Otherwise each can observe the other owner, suppress broad cleanup, and
+/// then remove both registry records without reclaiming an unmarked child.
+///
+/// @tag process-lifecycle
+/// @tag nested-cargo
+/// @tag unix
+#[cfg(unix)]
+#[test]
+fn simultaneous_run_test_suite_exits_leave_cleanup_unblocked() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let root = workspace_root();
+    let log = write_resource_config_log(
+        &root,
+        "run-test-suite-simultaneous-exit",
+        "test: simultaneous_run_test_suite_exits_leave_cleanup_unblocked\n",
+    );
+    let temp = tempfile::tempdir().unwrap_or_else(|error| {
+        panic_with_log(
+            &format!("create simultaneous-exit fixture root: {error}"),
+            &log,
+        )
+    });
+    let fake_repo = temp.path().join("simultaneous exit worktree");
+    let temp_base = temp.path().join("test temp base");
+    let cleanup_barrier = temp.path().join("cleanup barrier");
+    let exit_phase = temp.path().join("exit phase");
+    let go = temp.path().join("release wrappers");
+    fs::create_dir_all(&fake_repo)
+        .unwrap_or_else(|error| panic_with_log(&format!("create fake repo: {error}"), &log));
+    fs::create_dir_all(&temp_base)
+        .unwrap_or_else(|error| panic_with_log(&format!("create temp base: {error}"), &log));
+    fs::create_dir_all(&cleanup_barrier)
+        .unwrap_or_else(|error| panic_with_log(&format!("create cleanup barrier: {error}"), &log));
+
+    let git_init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&fake_repo)
+        .output()
+        .unwrap_or_else(|error| panic_with_log(&format!("initialize fake repo: {error}"), &log));
+    assert!(
+        git_init.status.success(),
+        "git init failed: status={} stderr={}; {}",
+        git_init.status,
+        String::from_utf8_lossy(&git_init.stderr),
+        test_log_context(&log)
+    );
+
+    let hash = worktree_hash(&fake_repo);
+    let process_fixture = temp.path().join("simultaneous-exit-process-fixture.sh");
+    fs::write(
+        &process_fixture,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+[[ -f "$AH_SIMULTANEOUS_EXIT_PHASE" ]] || exit 0
+: >"$AH_SIMULTANEOUS_CLEANUP_BARRIER/$AH_TEST_SUITE_RUN_ID"
+for _attempt in $(seq 1 500); do
+  owner_count=$(find "$AH_SIMULTANEOUS_CLEANUP_BARRIER" -mindepth 1 -maxdepth 1 -type f | wc -l)
+  [[ "$owner_count" -ge 2 ]] && break
+  sleep 0.01
+done
+[[ "$owner_count" -ge 2 ]] || exit 78
+printf '7101 1 /cache/debug/ah daemon serve --daemon-child --pid-file {}/.aht-{hash}/run-simultaneous/ah-home/server.pid --control-sock {}/.aht-{hash}/run-simultaneous/agentharbor/daemon.sock --task-manager-sock {}/.aht-{hash}/run-simultaneous/sockets/task-manager.sock\n'
+"#,
+            temp.path().display(),
+            temp.path().display(),
+            temp.path().display(),
+        ),
+    )
+    .unwrap_or_else(|error| {
+        panic_with_log(&format!("write simultaneous-exit fixture: {error}"), &log)
+    });
+    let mut permissions = fs::metadata(&process_fixture)
+        .unwrap_or_else(|error| panic_with_log(&format!("stat fixture: {error}"), &log))
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&process_fixture, permissions)
+        .unwrap_or_else(|error| panic_with_log(&format!("make fixture executable: {error}"), &log));
+
+    let wrapper = root.join("scripts/run-test-suite.sh");
+    let wrapper_command = r#"
+set -euo pipefail
+: >"$1"
+for _attempt in $(seq 1 500); do
+  [[ -f "$2" ]] && break
+  sleep 0.01
+done
+[[ -f "$2" ]]
+: >"$3"
+"#;
+    let spawn_wrapper = |label: &str, ready: &Path| {
+        let mut command = Command::new(&wrapper);
+        command
+            .arg("bash")
+            .arg("-c")
+            .arg(wrapper_command)
+            .arg(label)
+            .arg(ready)
+            .arg(&go)
+            .arg(&exit_phase)
+            .current_dir(&fake_repo)
+            .env("CARGO_TARGET_DIR", fake_repo.join("target"))
+            .env("AH_TEST_TMPDIR_BASE", &temp_base)
+            .env("AH_TEST_CLEANUP_PS_FIXTURE", &process_fixture)
+            .env("AH_TEST_CLEANUP_DRY_RUN", "1")
+            .env("AH_TEST_CLEANUP_SETTLE_SECONDS", "0")
+            .env("AH_SIMULTANEOUS_EXIT_PHASE", &exit_phase)
+            .env("AH_SIMULTANEOUS_CLEANUP_BARRIER", &cleanup_barrier)
+            .env_remove("AH_TEST_TMPDIR")
+            .env_remove("AH_TEST_SUITE_RUN_ID")
+            .env_remove("AH_TEST_SUITE_OWNER_PID")
+            .env_remove("AH_TEST_SUITE_OWNER_START_TIME")
+            .env_remove("AH_TEST_SUITE_REGISTRY_DIR")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command.spawn().unwrap_or_else(|error| {
+            panic_with_log(&format!("spawn {label} wrapper: {error}"), &log)
+        })
+    };
+
+    let ready_a = temp.path().join("wrapper-a-ready");
+    let ready_b = temp.path().join("wrapper-b-ready");
+    let mut wrapper_a = spawn_wrapper("wrapper-a", &ready_a);
+    let mut wrapper_b = spawn_wrapper("wrapper-b", &ready_b);
+    let readiness_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !(ready_a.is_file() && ready_b.is_file())
+        && std::time::Instant::now() < readiness_deadline
+    {
+        for (label, child) in [("wrapper-a", &mut wrapper_a), ("wrapper-b", &mut wrapper_b)] {
+            if let Some(status) = child
+                .try_wait()
+                .unwrap_or_else(|error| panic_with_log(&format!("inspect {label}: {error}"), &log))
+            {
+                panic_with_log(
+                    &format!("{label} exited before the readiness barrier: {status}"),
+                    &log,
+                );
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        ready_a.is_file() && ready_b.is_file(),
+        "both wrappers must complete startup cleanup and reach the exit barrier; {}",
+        test_log_context(&log)
+    );
+    fs::write(&go, "release\n")
+        .unwrap_or_else(|error| panic_with_log(&format!("release wrappers: {error}"), &log));
+
+    let output_a = wrapper_a
+        .wait_with_output()
+        .unwrap_or_else(|error| panic_with_log(&format!("wait for wrapper-a: {error}"), &log));
+    let output_b = wrapper_b
+        .wait_with_output()
+        .unwrap_or_else(|error| panic_with_log(&format!("wait for wrapper-b: {error}"), &log));
+    let stderr_a = String::from_utf8_lossy(&output_a.stderr);
+    let stderr_b = String::from_utf8_lossy(&output_b.stderr);
+    append_resource_config_log(
+        &log,
+        format!(
+            "wrapper_a_status={}\n--- wrapper-a stdout ---\n{}\n--- wrapper-a stderr ---\n{}\n\
+             wrapper_b_status={}\n--- wrapper-b stdout ---\n{}\n--- wrapper-b stderr ---\n{}",
+            output_a.status,
+            String::from_utf8_lossy(&output_a.stdout),
+            stderr_a,
+            output_b.status,
+            String::from_utf8_lossy(&output_b.stdout),
+            stderr_b,
+        ),
+    );
+    assert!(
+        output_a.status.success() && output_b.status.success(),
+        "both wrappers must finish successfully: a={}, b={}; {}",
+        output_a.status,
+        output_b.status,
+        test_log_context(&log)
+    );
+    assert!(
+        stderr_a.contains("during exit: 7101") || stderr_b.contains("during exit: 7101"),
+        "at least one simultaneous exit scan must be unblocked after both owners unregister; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        !stderr_a.contains("during startup: 7101") && !stderr_b.contains("during startup: 7101"),
+        "the exit-only fixture must not affect startup cleanup; {}",
+        test_log_context(&log)
+    );
+    let registry = fake_repo.join("target/test-runtime/test-suite-owners");
+    let remaining_owners = fs::read_dir(&registry)
+        .unwrap_or_else(|error| panic_with_log(&format!("read owner registry: {error}"), &log))
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name())
+        .collect::<Vec<_>>();
+    assert!(
+        remaining_owners.is_empty(),
+        "successful wrappers must leave no owner records: {remaining_owners:?}; {}",
+        test_log_context(&log)
+    );
+}
+
+/// Exercises two real wrapper invocations and a daemon-shaped live child. The
+/// inner wrapper's startup and exit cleanup must leave the outer child alive.
+///
+/// @tag process-lifecycle
+/// @tag nested-cargo
+/// @tag linux
+#[cfg(target_os = "linux")]
+#[test]
+fn nested_run_test_suite_preserves_outer_suite_processes() {
+    let root = workspace_root();
+    let log = write_resource_config_log(
+        &root,
+        "run-test-suite-nested-owner-isolation",
+        "test: nested_run_test_suite_preserves_outer_suite_processes\n",
+    );
+    let temp = tempfile::tempdir().unwrap_or_else(|error| {
+        panic_with_log(&format!("create nested wrapper fixture: {error}"), &log)
+    });
+    let fake_repo = temp.path().join("nested wrapper worktree");
+    let temp_base = temp.path().join("test temp base");
+    fs::create_dir_all(&fake_repo)
+        .unwrap_or_else(|error| panic_with_log(&format!("create fake repo: {error}"), &log));
+    fs::create_dir_all(&temp_base)
+        .unwrap_or_else(|error| panic_with_log(&format!("create temp base: {error}"), &log));
+    let git_init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&fake_repo)
+        .output()
+        .unwrap_or_else(|error| panic_with_log(&format!("initialize fake repo: {error}"), &log));
+    assert!(
+        git_init.status.success(),
+        "git init failed: status={} stderr={}; {}",
+        git_init.status,
+        String::from_utf8_lossy(&git_init.stderr),
+        test_log_context(&log)
+    );
+
+    let fake_ah = compile_parent_bound_fake_ah(temp.path(), &log);
+    let hash = worktree_hash(&fake_repo);
+    let run_root = temp.path().join(format!(".aht-{hash}/run-nested-wrapper"));
+    let nested_log = temp.path().join("nested-wrapper.log");
+    let wrapper = root.join("scripts/run-test-suite.sh");
+    let shell = r#"
+set -euo pipefail
+fake_ah=$1
+run_root=$2
+nested_wrapper=$3
+nested_log=$4
+readiness_file=$5
+AH_TEST_PARENT_DEATH_READY_FILE="$readiness_file" "$fake_ah" \
+  --log-file "$run_root/ah-home/daemon.log" \
+  daemon serve --daemon-child \
+  --pid-file "$run_root/ah-home/server.pid" \
+  --control-sock "$run_root/agentharbor/daemon.sock" \
+	  --task-manager-sock "$run_root/sockets/task-manager.sock" &
+fixture_pid=$!
+cleanup_fixture() {
+  kill "$fixture_pid" 2>/dev/null || true
+  wait "$fixture_pid" 2>/dev/null || true
+}
+trap cleanup_fixture EXIT
+for _attempt in $(seq 1 500); do
+	  if [[ -f "$readiness_file" ]]; then
+	    break
+	  fi
+	  kill -0 "$fixture_pid"
+	  sleep 0.01
+	done
+	[[ -f "$readiness_file" ]]
+	kill -0 "$fixture_pid"
+printf 'outer_run_id=%s fixture_pid=%s\n' "$AH_TEST_SUITE_RUN_ID" "$fixture_pid" >>"$nested_log"
+"$nested_wrapper" true >>"$nested_log" 2>&1
+kill -0 "$fixture_pid"
+printf 'outer fixture survived nested startup and exit cleanup\n' >>"$nested_log"
+cleanup_fixture
+trap - EXIT
+"#;
+
+    let output = Command::new(&wrapper)
+        .arg("bash")
+        .arg("-c")
+        .arg(shell)
+        .arg("nested-wrapper-fixture")
+        .arg(&fake_ah)
+        .arg(&run_root)
+        .arg(&wrapper)
+        .arg(&nested_log)
+        .arg(temp.path().join("nested-wrapper.ready"))
+        .current_dir(&fake_repo)
+        .env("CARGO_TARGET_DIR", fake_repo.join("target"))
+        .env("AH_TEST_TMPDIR_BASE", &temp_base)
+        .env("AH_TEST_MEMORY_LIMIT", "none")
+        .env_remove("AH_TEST_TMPDIR")
+        .env_remove("AH_TEST_SUITE_RUN_ID")
+        .env_remove("AH_TEST_SUITE_OWNER_PID")
+        .env_remove("AH_TEST_SUITE_OWNER_START_TIME")
+        .env_remove("AH_TEST_SUITE_REGISTRY_DIR")
+        .output()
+        .unwrap_or_else(|error| panic_with_log(&format!("run outer wrapper: {error}"), &log));
+    let nested_output = fs::read_to_string(&nested_log)
+        .unwrap_or_else(|error| panic_with_log(&format!("read nested wrapper log: {error}"), &log));
+    append_resource_config_log(
+        &log,
+        format!(
+            "command: {} bash -c <nested-owner-probe>\nstatus={}\n\
+             --- stdout ---\n{}\n--- stderr ---\n{}\n--- nested wrapper ---\n{}",
+            wrapper.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+            nested_output,
+        ),
+    );
+    assert!(
+        output.status.success(),
+        "nested wrapper ownership probe failed: status={}; {}",
+        output.status,
+        test_log_context(&log)
+    );
+    assert!(
+        nested_output.contains("outer fixture survived nested startup and exit cleanup"),
+        "nested wrapper did not preserve the outer suite process; {}",
         test_log_context(&log)
     );
 }
@@ -4306,25 +5755,33 @@ fn agentfs_starting_point_fuse_tests_have_extended_timeout() {
 }
 
 #[test]
-fn single_profile_global_timeout_covers_serial_package_validation() {
+fn single_profile_does_not_cancel_serial_package_validation() {
     let root = workspace_root();
     let config = read_nextest_config(&root);
-
-    let timeout = config
+    let single_profile = config
         .get("profile")
         .and_then(toml::Value::as_table)
         .and_then(|profiles| profiles.get("single"))
         .and_then(toml::Value::as_table)
-        .and_then(|profile| profile.get("global-timeout"))
-        .and_then(toml::Value::as_str)
-        .unwrap_or_else(|| panic!("profile.single.global-timeout missing from nextest config"));
-    let timeout = parse_timeout_duration(timeout)
-        .unwrap_or_else(|err| panic!("profile.single.global-timeout is invalid: {err}"));
+        .expect("profile.single missing from nextest config");
+    let global_timeout = single_profile.get("global-timeout");
+    let slow_timeout = single_profile.get("slow-timeout");
+    let log = write_resource_config_log(
+        &root,
+        "single-profile-suite-timeout",
+        format!("global-timeout={global_timeout:?}\nslow-timeout={slow_timeout:?}\n"),
+    );
 
     assert!(
-        timeout >= Duration::from_secs(30 * 60),
-        "profile.single.global-timeout must leave enough room for serial \
-         acp-client-runs-scenario package validation"
+        slow_timeout.is_some(),
+        "profile.single must retain per-test timeout containment; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        global_timeout.is_none(),
+        "profile.single must not impose a wall-clock deadline on serialized \
+         package validation; {}",
+        test_log_context(&log)
     );
 }
 
@@ -4356,6 +5813,298 @@ fn default_profile_does_not_cancel_tests_waiting_in_resource_groups() {
         "profile.default must not impose a wall-clock deadline on tests queued behind serialized resource groups; {}",
         test_log_context(&log)
     );
+}
+
+#[test]
+fn native_tui_smoke_matrix_and_profile_timeouts_stay_aligned() {
+    let root = workspace_root();
+    let log = write_resource_config_log(
+        &root,
+        "native-tui-smoke-matrix-timeout-contract",
+        "collecting native-TUI matrix and timeout contract evidence\n",
+    );
+    let context = || test_log_context(&log);
+    let source_path = root.join(NATIVE_TUI_MATRIX_SOURCE);
+    let source = fs::read_to_string(&source_path).unwrap_or_else(|error| {
+        panic_with_log(
+            &format!("failed to read {}: {error}", source_path.display()),
+            &log,
+        )
+    });
+    let syntax = syn::parse_file(&source).unwrap_or_else(|error| {
+        panic_with_log(
+            &format!("failed to parse {} as Rust: {error}", source_path.display()),
+            &log,
+        )
+    });
+    let matrix_function = rust_function(&syntax, "native_tui_agents").unwrap_or_else(|| {
+        panic_with_log("native_tui_agents function is missing or malformed", &log)
+    });
+    let actual_agents = rust_agent_type_variants(matrix_function).unwrap_or_else(|| {
+        panic_with_log(
+            "native_tui_agents must return a literal AgentType variant array",
+            &log,
+        )
+    });
+    let smoke_function =
+        rust_function(&syntax, "test_native_tui_multi_agent").unwrap_or_else(|| {
+            panic_with_log(
+                "test_native_tui_multi_agent function is missing or malformed",
+                &log,
+            )
+        });
+    let smoke_matrix_initializer = rust_local_initializer(smoke_function, "agent_types");
+    let smoke_outcomes_initializer = rust_local_initializer(smoke_function, "outcomes");
+    let smoke_strict_success_initializer = rust_local_initializer(smoke_function, "strict_success");
+    let smoke_top_level_macros = rust_statement_macro_names(smoke_function);
+    let lifecycle_function = rust_function(&syntax, "run_native_tui_smoke_agent")
+        .unwrap_or_else(|| panic_with_log("native-TUI lifecycle helper is missing", &log));
+    let lifecycle_deadline_initializer =
+        rust_local_initializer(lifecycle_function, "lifecycle_deadline");
+    let work_deadline_initializer = rust_local_initializer(lifecycle_function, "work_deadline");
+    let build_result_initializer = rust_local_initializer(lifecycle_function, "build_result");
+    let prompt_result_initializer = rust_local_initializer(lifecycle_function, "prompt_result");
+    let cleanup_result_initializer = rust_local_initializer(lifecycle_function, "cleanup_result");
+    let lifecycle_top_level_macros = rust_statement_macro_names(lifecycle_function);
+
+    let max_concurrency = rust_usize_constant(&syntax, "NATIVE_TUI_SMOKE_MAX_CONCURRENCY")
+        .unwrap_or_else(|| {
+            panic_with_log(
+                "NATIVE_TUI_SMOKE_MAX_CONCURRENCY must be a literal usize",
+                &log,
+            )
+        });
+    let per_agent_cap = rust_duration_secs_constant(&syntax, "NATIVE_TUI_SMOKE_PER_AGENT_CAP")
+        .unwrap_or_else(|| {
+            panic_with_log(
+                "NATIVE_TUI_SMOKE_PER_AGENT_CAP must be a literal Duration::from_secs",
+                &log,
+            )
+        });
+    let cleanup_reserve = rust_duration_secs_constant(&syntax, "NATIVE_TUI_SMOKE_CLEANUP_RESERVE")
+        .unwrap_or_else(|| {
+            panic_with_log(
+                "NATIVE_TUI_SMOKE_CLEANUP_RESERVE must be a literal Duration::from_secs",
+                &log,
+            )
+        });
+    let aggregate_timeout =
+        rust_duration_secs_constant(&syntax, "NATIVE_TUI_SMOKE_PROFILE_TIMEOUT").unwrap_or_else(
+            || {
+                panic_with_log(
+                    "NATIVE_TUI_SMOKE_PROFILE_TIMEOUT must be a literal Duration::from_secs",
+                    &log,
+                )
+            },
+        );
+    let headroom = rust_duration_secs_constant(&syntax, "NATIVE_TUI_SMOKE_TIMEOUT_HEADROOM")
+        .unwrap_or_else(|| {
+            panic_with_log(
+                "NATIVE_TUI_SMOKE_TIMEOUT_HEADROOM must be a literal Duration::from_secs",
+                &log,
+            )
+        });
+    let waves = actual_agents.len().div_ceil(max_concurrency);
+    let worst_case = per_agent_cap.saturating_mul(waves as u64).saturating_add(headroom);
+
+    let config = read_nextest_config(&root);
+    let mut profile_budgets = Vec::new();
+    for profile in ["default", "single"] {
+        let overrides = profile_overrides(&config, profile);
+        let exact_matches = overrides
+            .iter()
+            .enumerate()
+            .filter(|(_, table)| {
+                table.get("filter").and_then(toml::Value::as_str)
+                    == Some(NATIVE_TUI_MATRIX_SELECTOR)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            exact_matches.len(),
+            1,
+            "profile.{profile} must define exactly one native-TUI matrix override; {}",
+            context()
+        );
+        let (exact_index, override_table) = exact_matches[0];
+        assert_eq!(
+            override_table.get("test-group").and_then(toml::Value::as_str),
+            Some(HOST_INTERACTIVE_GROUP),
+            "profile.{profile} native-TUI matrix must retain host-interactive scheduling; {}",
+            context()
+        );
+        let broad_native_tui_index = overrides
+            .iter()
+            .position(|table| {
+                table
+                    .get("filter")
+                    .and_then(toml::Value::as_str)
+                    .is_some_and(|filter| filter.contains("binary(/native_tui/)"))
+            })
+            .unwrap_or_else(|| {
+                panic_with_log(
+                    &format!("profile.{profile} broad native-TUI override is missing"),
+                    &log,
+                )
+            });
+        assert!(
+            exact_index < broad_native_tui_index,
+            "profile.{profile} exact native-TUI timeout must precede the broad first-match override; {}",
+            context()
+        );
+        let slow_timeout = override_table
+            .get("slow-timeout")
+            .and_then(toml::Value::as_table)
+            .unwrap_or_else(|| {
+                panic_with_log(
+                    &format!("profile.{profile} native-TUI override needs slow-timeout"),
+                    &log,
+                )
+            });
+        let (period, budget) = nextest_slow_timeout_budget(slow_timeout).unwrap_or_else(|| {
+            panic_with_log(
+                &format!("profile.{profile} native-TUI slow-timeout must be valid"),
+                &log,
+            )
+        });
+        profile_budgets.push((profile, period, budget, slow_timeout.clone()));
+    }
+
+    let evidence = format!(
+        "source={}\nagents={actual_agents:?}\nagent_count={}\nmax_concurrency={max_concurrency}\n\
+         per_agent_cap_secs={per_agent_cap}\nheadroom_secs={headroom}\nworst_case_secs={worst_case}\n\
+         cleanup_reserve_secs={cleanup_reserve}\n\
+         rust_profile_timeout_secs={aggregate_timeout}\nprofile_budgets={profile_budgets:#?}\n",
+        source_path.display(),
+        actual_agents.len(),
+    );
+    fs::write(&log, evidence)
+        .unwrap_or_else(|error| panic!("failed to write {}: {error}", log.display()));
+
+    assert_eq!(
+        actual_agents.iter().map(String::as_str).collect::<Vec<_>>(),
+        EXPECTED_NATIVE_TUI_SMOKE_AGENTS,
+        "native_tui_agents must retain the established full nine-agent matrix; {}",
+        context()
+    );
+    assert!(
+        smoke_matrix_initializer
+            .is_some_and(|expression| rust_call_is(expression, "native_tui_agents")),
+        "the generic smoke test must consume the full native_tui_agents matrix directly; {}",
+        context()
+    );
+    assert!(
+        smoke_outcomes_initializer
+            .and_then(|expression| rust_method_call_in_chain(expression, "buffer_unordered"))
+            .is_some_and(|call| {
+                call.args.len() == 1
+                    && rust_path_is(&call.args[0], "NATIVE_TUI_SMOKE_MAX_CONCURRENCY")
+            }),
+        "the generic smoke test must use its contract-checked concurrency limit; {}",
+        context()
+    );
+    assert!(
+        smoke_strict_success_initializer.is_some_and(|expression| {
+            rust_call_with_path_arguments(
+                expression,
+                "native_tui_smoke_passes_strictly",
+                &["failed_count", "unavailable_count"],
+            )
+        }),
+        "the generic smoke test must aggregate both failed and unavailable agents as fatal; {}",
+        context()
+    );
+    assert!(
+        !smoke_top_level_macros
+            .iter()
+            .any(|name| name == "skip_if_binary_unavailable" || name == "skip_if_path_missing"),
+        "the strict generic smoke test must not gracefully skip missing prerequisites; {}",
+        context()
+    );
+    assert!(
+        !lifecycle_top_level_macros
+            .iter()
+            .any(|name| name == "skip_if_binary_unavailable" || name == "skip_if_path_missing"),
+        "the provider lifecycle helper must not gracefully skip failures; {}",
+        context()
+    );
+    assert!(
+        lifecycle_deadline_initializer.is_some_and(|expression| {
+            rust_deadline_adds_constant(expression, "NATIVE_TUI_SMOKE_PER_AGENT_CAP")
+        }),
+        "the provider lifecycle deadline must begin before setup and derive from the per-agent cap; {}",
+        context()
+    );
+    assert!(
+        work_deadline_initializer.is_some_and(|expression| {
+            rust_method_call_on_path_with_path_argument(
+                expression,
+                "lifecycle_deadline",
+                "checked_sub",
+                "NATIVE_TUI_SMOKE_CLEANUP_RESERVE",
+            )
+        }),
+        "the provider work deadline must reserve cleanup inside the lifecycle cap; {}",
+        context()
+    );
+    assert!(
+        build_result_initializer.is_some_and(|expression| {
+            rust_awaited_timeout_at_method(expression, "work_deadline", "build")
+        }),
+        "native-TUI harness construction must be bounded by the provider work deadline; {}",
+        context()
+    );
+    assert!(
+        prompt_result_initializer.is_some_and(|expression| {
+            rust_awaited_timeout_at_method(expression, "work_deadline", "send_prompt")
+        }),
+        "native-TUI prompt execution must be bounded by the provider work deadline; {}",
+        context()
+    );
+    assert!(
+        cleanup_result_initializer.is_some_and(|expression| {
+            rust_awaited_timeout_at_method(expression, "lifecycle_deadline", "cleanup")
+        }),
+        "native-TUI cleanup must be included in the provider lifecycle deadline; {}",
+        context()
+    );
+    assert_eq!(
+        max_concurrency,
+        1,
+        "native-TUI smoke agents must execute serially; {}",
+        context()
+    );
+    assert!(
+        cleanup_reserve < per_agent_cap,
+        "native-TUI cleanup reserve must fit inside the per-agent cap; {}",
+        context()
+    );
+    assert!(
+        worst_case <= aggregate_timeout,
+        "the Rust aggregate timeout must cover every sequential per-agent cap plus headroom; {}",
+        context()
+    );
+    let default_period = profile_budgets[0].1;
+    let rounded_worst_case = worst_case.div_ceil(default_period) * default_period;
+    assert_eq!(
+        aggregate_timeout,
+        rounded_worst_case,
+        "the Rust aggregate timeout must be the first nextest period boundary covering the matrix; {}",
+        context()
+    );
+    assert_eq!(
+        profile_budgets[0].3,
+        profile_budgets[1].3,
+        "default and focused native-TUI slow-timeout tables must stay aligned; {}",
+        context()
+    );
+    for (profile, _, budget, _) in profile_budgets {
+        assert_eq!(
+            budget,
+            aggregate_timeout,
+            "profile.{profile} native-TUI timeout must match NATIVE_TUI_SMOKE_PROFILE_TIMEOUT; {}",
+            context()
+        );
+    }
 }
 
 #[test]
@@ -4517,11 +6266,278 @@ fn workspace_root() -> PathBuf {
 }
 
 fn read_nextest_config(root: &Path) -> toml::Value {
-    let path = root.join(".config/nextest.toml");
-    let contents = fs::read_to_string(&path)
+    read_toml_config(&root.join(".config/nextest.toml"))
+}
+
+fn read_toml_config(path: &Path) -> toml::Value {
+    let contents = fs::read_to_string(path)
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
     toml::from_str(&contents)
         .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()))
+}
+
+fn rust_function<'a>(syntax: &'a syn::File, name: &str) -> Option<&'a syn::ItemFn> {
+    syntax.items.iter().find_map(|item| match item {
+        syn::Item::Fn(function) if function.sig.ident == name => Some(function),
+        _ => None,
+    })
+}
+
+fn rust_agent_type_variants(function: &syn::ItemFn) -> Option<Vec<String>> {
+    let syn::Stmt::Expr(syn::Expr::Array(array), None) = function.block.stmts.last()? else {
+        return None;
+    };
+    array
+        .elems
+        .iter()
+        .map(|expression| {
+            let syn::Expr::Path(path) = expression else {
+                return None;
+            };
+            let mut segments = path.path.segments.iter().rev();
+            let variant = segments.next()?;
+            let agent_type = segments.next()?;
+            (agent_type.ident == "AgentType").then(|| variant.ident.to_string())
+        })
+        .collect()
+}
+
+fn rust_constant<'a>(syntax: &'a syn::File, name: &str) -> Option<&'a syn::ItemConst> {
+    syntax.items.iter().find_map(|item| match item {
+        syn::Item::Const(constant) if constant.ident == name => Some(constant),
+        _ => None,
+    })
+}
+
+fn rust_usize_constant(syntax: &syn::File, name: &str) -> Option<usize> {
+    let syn::Expr::Lit(expression) = rust_constant(syntax, name)?.expr.as_ref() else {
+        return None;
+    };
+    let syn::Lit::Int(value) = &expression.lit else {
+        return None;
+    };
+    value.base10_parse().ok()
+}
+
+fn rust_duration_secs_constant(syntax: &syn::File, name: &str) -> Option<u64> {
+    let syn::Expr::Call(call) = rust_constant(syntax, name)?.expr.as_ref() else {
+        return None;
+    };
+    let syn::Expr::Path(function) = call.func.as_ref() else {
+        return None;
+    };
+    let mut segments = function.path.segments.iter().rev();
+    if segments.next()?.ident != "from_secs" || segments.next()?.ident != "Duration" {
+        return None;
+    }
+    let mut arguments = call.args.iter();
+    let syn::Expr::Lit(expression) = arguments.next()? else {
+        return None;
+    };
+    if arguments.next().is_some() {
+        return None;
+    }
+    let syn::Lit::Int(value) = &expression.lit else {
+        return None;
+    };
+    value.base10_parse().ok()
+}
+
+fn rust_local_initializer<'a>(function: &'a syn::ItemFn, name: &str) -> Option<&'a syn::Expr> {
+    function.block.stmts.iter().find_map(|statement| {
+        let syn::Stmt::Local(local) = statement else {
+            return None;
+        };
+        let syn::Pat::Ident(pattern) = &local.pat else {
+            return None;
+        };
+        (pattern.ident == name).then(|| local.init.as_ref().map(|init| init.expr.as_ref()))?
+    })
+}
+
+fn rust_call_is(expression: &syn::Expr, function_name: &str) -> bool {
+    let syn::Expr::Call(call) = expression else {
+        return false;
+    };
+    call.args.is_empty() && rust_path_is(call.func.as_ref(), function_name)
+}
+
+fn rust_call_with_path_arguments(
+    expression: &syn::Expr,
+    function_name: &str,
+    argument_names: &[&str],
+) -> bool {
+    let syn::Expr::Call(call) = expression else {
+        return false;
+    };
+    rust_path_is(call.func.as_ref(), function_name)
+        && call.args.len() == argument_names.len()
+        && call
+            .args
+            .iter()
+            .zip(argument_names)
+            .all(|(argument, name)| rust_path_is(argument, name))
+}
+
+fn rust_statement_macro_names(function: &syn::ItemFn) -> Vec<String> {
+    function
+        .block
+        .stmts
+        .iter()
+        .filter_map(|statement| {
+            let syn::Stmt::Macro(statement) = statement else {
+                return None;
+            };
+            statement.mac.path.segments.last().map(|segment| segment.ident.to_string())
+        })
+        .collect()
+}
+
+fn rust_path_is(expression: &syn::Expr, name: &str) -> bool {
+    let syn::Expr::Path(path) = expression else {
+        return false;
+    };
+    path.path.segments.last().is_some_and(|segment| segment.ident == name)
+}
+
+fn rust_method_call_in_chain<'a>(
+    expression: &'a syn::Expr,
+    method_name: &str,
+) -> Option<&'a syn::ExprMethodCall> {
+    match expression {
+        syn::Expr::Await(expression) => {
+            rust_method_call_in_chain(expression.base.as_ref(), method_name)
+        }
+        syn::Expr::MethodCall(call) if call.method == method_name => Some(call),
+        syn::Expr::MethodCall(call) => {
+            rust_method_call_in_chain(call.receiver.as_ref(), method_name)
+        }
+        syn::Expr::Group(expression) => {
+            rust_method_call_in_chain(expression.expr.as_ref(), method_name)
+        }
+        syn::Expr::Paren(expression) => {
+            rust_method_call_in_chain(expression.expr.as_ref(), method_name)
+        }
+        syn::Expr::Try(expression) => {
+            rust_method_call_in_chain(expression.expr.as_ref(), method_name)
+        }
+        _ => None,
+    }
+}
+
+fn rust_awaited_timeout_at_method(
+    expression: &syn::Expr,
+    deadline_name: &str,
+    method_name: &str,
+) -> bool {
+    let syn::Expr::Await(awaited) = expression else {
+        return false;
+    };
+    let syn::Expr::Call(call) = awaited.base.as_ref() else {
+        return false;
+    };
+    rust_path_is(call.func.as_ref(), "timeout_at")
+        && call.args.len() == 2
+        && rust_path_is(&call.args[0], deadline_name)
+        && rust_method_call_in_chain(&call.args[1], method_name).is_some()
+}
+
+fn rust_deadline_adds_constant(expression: &syn::Expr, constant_name: &str) -> bool {
+    let syn::Expr::Binary(binary) = expression else {
+        return false;
+    };
+    matches!(binary.op, syn::BinOp::Add(_))
+        && rust_call_is(binary.left.as_ref(), "now")
+        && rust_path_is(binary.right.as_ref(), constant_name)
+}
+
+fn rust_method_call_on_path_with_path_argument(
+    expression: &syn::Expr,
+    receiver_name: &str,
+    method_name: &str,
+    argument_name: &str,
+) -> bool {
+    let Some(call) = rust_method_call_in_chain(expression, method_name) else {
+        return false;
+    };
+    rust_path_is(call.receiver.as_ref(), receiver_name)
+        && call.args.len() == 1
+        && rust_path_is(&call.args[0], argument_name)
+}
+
+fn nextest_slow_timeout_budget(slow_timeout: &toml::Table) -> Option<(u64, u64)> {
+    let period = slow_timeout
+        .get("period")
+        .and_then(toml::Value::as_str)
+        .and_then(|value| parse_timeout_duration(value).ok())?
+        .as_secs();
+    let terminate_after = slow_timeout.get("terminate-after").and_then(toml::Value::as_integer)?;
+    let terminate_after = u64::try_from(terminate_after).ok()?;
+    Some((period, period.saturating_mul(terminate_after)))
+}
+
+fn preceding_test_group_overrides<'a>(
+    profile_overrides: &[&'a toml::Table],
+    end: usize,
+) -> Vec<(Option<&'a str>, &'a str)> {
+    // Nextest resolves every setting independently, so an earlier override
+    // without `test-group` cannot preempt this setting. See
+    // https://nexte.st/docs/configuration/per-test-overrides/#override-precedence.
+    profile_overrides[..end]
+        .iter()
+        .filter_map(|override_table| {
+            override_table
+                .get("test-group")
+                .and_then(toml::Value::as_str)
+                .map(|test_group| {
+                    (
+                        override_table.get("filter").and_then(toml::Value::as_str),
+                        test_group,
+                    )
+                })
+        })
+        .collect()
+}
+
+fn discover_root_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> {
+    let mut files = Vec::new();
+    for directory in ["bins", "crates", "tests"] {
+        collect_rust_files(&root.join(directory), &mut files);
+    }
+    let mutation_markers = [
+        "HostedCellUnderTest::boot(",
+        "boot_hosted_cell(",
+        "boot_hosted_cell_in(",
+        "migrate_hosted_database(",
+        "run_migration(",
+        "run_postgres_crypto_bootstrap_in(",
+        "run_postgres_migrations_in(",
+        "run_postgres_rls_layer_in(",
+        "upgrade_legacy_signed_org_context_",
+    ];
+
+    // Integration targets map one source file to one nextest binary. The only
+    // unit-test target is kept in its dedicated `request_role_pg_tests.rs`
+    // module, so test-named source files cover both target shapes.
+    files
+        .into_iter()
+        .filter_map(|path| {
+            let relative = normalize_path(path.strip_prefix(root).expect("file under workspace"));
+            if relative == "crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs" {
+                return None;
+            }
+            let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+            if !relative.contains("/tests/") && !file_name.contains("test") {
+                return None;
+            }
+            let source = fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
+            mutation_markers
+                .iter()
+                .any(|marker| source.contains(marker))
+                .then_some(relative)
+        })
+        .collect()
 }
 
 fn discover_platform_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> {
@@ -4536,21 +6552,6 @@ fn discover_platform_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> 
         "upgrade_legacy_signed_org_context_",
     ];
 
-    for &binary in SHARED_PGCRYPTO_AUTHORITY_PLATFORM_BINARIES {
-        let path = tests.join(format!("{binary}.rs"));
-        let source = fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
-        let directly_mutates = direct_mutation_markers.iter().any(|marker| source.contains(marker));
-        let generic_postgres_migration = source.contains("run_migrations(")
-            && (source.contains("DATABASE_URL") || source.contains("postgres_url"));
-        if directly_mutates || generic_postgres_migration {
-            discovered.insert(binary.to_string());
-        }
-    }
-
-    // Discovering only from the expected names would miss a newly added target.
-    // Scan every integration source and fail when another mutation-bearing file
-    // appears without a reviewed selector.
     for entry in fs::read_dir(&tests)
         .unwrap_or_else(|error| panic!("failed to read {}: {error}", tests.display()))
     {
@@ -4561,8 +6562,12 @@ fn discover_platform_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> 
         let source = fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
         let directly_mutates = direct_mutation_markers.iter().any(|marker| source.contains(marker));
-        let generic_postgres_migration = source.contains("run_migrations(")
-            && (source.contains("DATABASE_URL") || source.contains("postgres_url"));
+        // Generic `run_migrations` is dual-dialect. Treat it as PostgreSQL
+        // unless the target proves it only constructs SQLite URLs; this makes a
+        // newly added database target fail closed even if it uses a novel
+        // PostgreSQL environment-variable or helper name.
+        let generic_postgres_migration =
+            source.contains("run_migrations(") && !source.contains("\"sqlite:");
         if directly_mutates || generic_postgres_migration {
             let binary = path
                 .file_stem()
@@ -4572,6 +6577,67 @@ fn discover_platform_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> 
         }
     }
     discovered
+}
+
+fn run_pgcrypto_nextest_group_resolution(
+    root: &Path,
+    profile: &str,
+    target: &PgcryptoMutationTarget,
+    selector: &str,
+) -> io::Result<Output> {
+    let mut command = Command::new("cargo");
+    command
+        .current_dir(root)
+        .args([
+            "nextest",
+            "show-config",
+            "test-groups",
+            "--cargo-quiet",
+            "--no-pager",
+            "--offline",
+            "--groups",
+            SHARED_PGCRYPTO_AUTHORITY_GROUP,
+            "--manifest-path",
+        ])
+        .arg(root.join("Cargo.toml"))
+        .args(["-P", profile, "-p", target.package])
+        .args(target.cargo_target_args)
+        .args(["-E", selector]);
+    command.output()
+}
+
+fn write_pgcrypto_nextest_resolution_log(
+    root: &Path,
+    profile: &str,
+    target: &PgcryptoMutationTarget,
+    output: &io::Result<Output>,
+) -> PathBuf {
+    let mut evidence = format!(
+        "profile={profile}\npackage={}\ntarget_args={:?}\nnextest_target={}\n",
+        target.package, target.cargo_target_args, target.nextest_target
+    )
+    .into_bytes();
+    match output {
+        Ok(output) => {
+            evidence.extend_from_slice(
+                format!("status={}\n--- stdout ---\n", output.status).as_bytes(),
+            );
+            evidence.extend_from_slice(&output.stdout);
+            evidence.extend_from_slice(b"\n--- stderr ---\n");
+            evidence.extend_from_slice(&output.stderr);
+        }
+        Err(error) => {
+            evidence.extend_from_slice(format!("command error={error}\n").as_bytes());
+        }
+    }
+    write_resource_config_log(
+        root,
+        &format!(
+            "shared-pgcrypto-authority-{profile}-{}",
+            target.nextest_target.replace("::", "-")
+        ),
+        evidence,
+    )
 }
 
 fn run_nextest_test_group_semantics_check(
@@ -4685,18 +6751,18 @@ fn write_resource_config_log(root: &Path, name: &str, body: impl AsRef<[u8]>) ->
     log
 }
 
-// Every call site is `#[cfg(target_os = "linux")]`, so this is genuinely dead
-// elsewhere. Gate it to match its callers rather than silencing the lint.
-#[cfg(target_os = "linux")]
+// Every call site is Unix-only, so this is genuinely dead on Windows. Gate it
+// to match its callers rather than silencing the lint.
+#[cfg(unix)]
 fn append_resource_config_log(log: &Path, body: impl AsRef<[u8]>) {
     try_append_resource_config_log(log, body).unwrap_or_else(|error| {
         panic_with_log(&format!("failed to append test evidence: {error}"), log)
     });
 }
 
-// Every call site is `#[cfg(target_os = "linux")]`, so this is genuinely dead
-// elsewhere. Gate it to match its callers rather than silencing the lint.
-#[cfg(target_os = "linux")]
+// Every call site is Unix-only, so this is genuinely dead on Windows. Gate it
+// to match its callers rather than silencing the lint.
+#[cfg(unix)]
 fn try_append_resource_config_log(log: &Path, body: impl AsRef<[u8]>) -> io::Result<()> {
     let mut file = OpenOptions::new().append(true).open(log)?;
     file.write_all(body.as_ref())

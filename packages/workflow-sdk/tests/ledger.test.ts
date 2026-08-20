@@ -159,6 +159,37 @@ describe('the convergence gate', () => {
     });
   });
 
+  // A round whose reviewers could not be read records no findings, because
+  // there were none to record — and the loops record only the reviewers whose
+  // verdicts they COULD read. If "no findings" alone counted as a survived
+  // re-review, silence would accumulate into a convergence claim one round at a
+  // time: the M15 bug, slowed down rather than fixed.
+  it('does not count a round below the reviewer floor as a survived re-review', () => {
+    const oneReadable = parseRefinementLedger(
+      ledgerWith([
+        round(1, { reviewers: 'chatgpt:security' }),
+        round(2, { reviewers: 'chatgpt:security' }),
+        round(3),
+      ]),
+    );
+    // The LATEST round has two clean reviewers, so it is eligible itself — but
+    // the two rounds behind it each recorded only one, so the streak is 1.
+    expect(convergenceSignals(oneReadable.subsystems[0])).toEqual({
+      cleanIndependentReviewers: 2,
+      contradictionsIntroduced: 0,
+      frameChallengeOpenCount: 0,
+      survivedReReviews: 1,
+    });
+    expect(subsystemHasConverged(oneReadable.subsystems[0])).toBe(false);
+
+    // The same three rounds with both reviewers read throughout DO converge, so
+    // the assertion above is about the reviewer count and not about the gate
+    // simply never passing.
+    const allReadable = parseRefinementLedger(ledgerWith([round(1), round(2), round(3)]));
+    expect(convergenceSignals(allReadable.subsystems[0])?.survivedReReviews).toBe(3);
+    expect(subsystemHasConverged(allReadable.subsystems[0])).toBe(true);
+  });
+
   it('treats a ledger with no rounds and no subsystems as unconverged', () => {
     expect(ledgerFullyConverged(parseRefinementLedger('#+TITLE: x\n'))).toBe(false);
     const noRounds = parseRefinementLedger(ledgerWith([]));

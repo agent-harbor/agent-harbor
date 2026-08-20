@@ -1263,11 +1263,31 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
 
     let temp_base = TempDir::new()?;
     let scenario_path = scenarios_dir().join("fs_verification/write_marker.yaml");
-
-    if !scenario_path.exists() {
-        warn!("SKIP: Scenario file not found: {}", scenario_path.display());
-        return Ok(());
-    }
+    anyhow::ensure!(
+        scenario_path.is_file(),
+        "REST configuration matrix scenario is missing: {}",
+        scenario_path.display()
+    );
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .context("ACP scenario crate must be nested at <workspace>/tests/e2e-tests")?;
+    let diagnostic_root = workspace_root
+        .join("target/test-logs/acp-client-runs-scenario/rest-api-configuration-matrix")
+        .join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&diagnostic_root).with_context(|| {
+        format!(
+            "create REST matrix diagnostics at {}",
+            diagnostic_root.display()
+        )
+    })?;
+    let summary_log = diagnostic_root.join("matrix-summary.log");
+    std::fs::write(
+        &summary_log,
+        format!("scenario={}\n", scenario_path.display()),
+    )
+    .with_context(|| format!("initialize REST matrix log {}", summary_log.display()))?;
 
     // Use comprehensive capability detection
     let caps = TestFilesystemCapabilities::detect();
@@ -1505,6 +1525,13 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
 
     for config in configs {
         info!("Testing configuration: {}", config.name);
+        let cell_log_dir = diagnostic_root.join(&config.name);
+        std::fs::create_dir_all(&cell_log_dir).with_context(|| {
+            format!(
+                "create REST matrix cell log directory {}",
+                cell_log_dir.display()
+            )
+        })?;
 
         // Create workspace for this config.
         // If a test_root_override is specified (e.g., for ZFS/Btrfs snapshot tests),
@@ -1539,6 +1566,7 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
             let mut builder = RestTaskHarnessBuilder::new(scenario_path.clone())
                 .working_dir(workspace.clone())
                 .timeout(Duration::from_secs(60))
+                .log_dir(&cell_log_dir)
                 .prompt("Create a file named .fs_test_marker with content 'test'")
                 .working_copy_mode(config.working_copy_mode)
                 .snapshot_preference(config.snapshot_preference.clone());
@@ -1560,8 +1588,40 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
             }
 
             let mut harness = builder.build().await?;
-            let events = harness.send_prompt("Create marker file").await?;
-            harness.cleanup().await?;
+            let execution_result = harness.send_prompt("Create marker file").await;
+            // Cleanup is mandatory even when event collection fails. In
+            // particular, an idle SSE timeout must not leave the REST executor,
+            // agent process, worktree, mount, or snapshot alive.
+            let cleanup_result = harness.cleanup().await;
+            let cleanup_verification = cleanup_verifier.verify_after();
+            let cleanup_ok =
+                cleanup_verification.as_ref().is_ok_and(|verification| verification.all_clean());
+            let mut lifecycle_errors = Vec::new();
+            if let Err(error) = cleanup_result {
+                lifecycle_errors.push(format!("runtime cleanup failed: {error:#}"));
+            }
+            match cleanup_verification {
+                Ok(verification) if !verification.all_clean() => lifecycle_errors.push(format!(
+                    "cleanup verification found stale resources: {verification:?}"
+                )),
+                Err(error) => {
+                    lifecycle_errors.push(format!("cleanup verification failed: {error:#}"));
+                }
+                Ok(_) => {}
+            }
+            let (events, execution_error) = match execution_result {
+                Ok(events) => (events, None),
+                Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+            };
+            let error = match (execution_error, lifecycle_errors.is_empty()) {
+                (Some(execution_error), false) => Some(format!(
+                    "{execution_error}; {}",
+                    lifecycle_errors.join("; ")
+                )),
+                (Some(execution_error), true) => Some(execution_error),
+                (None, false) => Some(lifecycle_errors.join("; ")),
+                (None, true) => None,
+            };
 
             // Comprehensive event analysis
             let session_completed = has_completed_status(&events);
@@ -1573,10 +1633,6 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
             let marker_path = workspace.join(".fs_test_marker");
             let marker_in_source = marker_path.exists();
 
-            // Verify cleanup
-            let cleanup_result = cleanup_verifier.verify_after()?;
-            let cleanup_ok = cleanup_result.all_clean();
-
             Ok::<_, anyhow::Error>(MatrixTestResult {
                 name: config.name.clone(),
                 working_copy_mode: config.working_copy_mode.to_string(),
@@ -1586,7 +1642,7 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
                 marker_in_source,
                 expected_marker_in_source: config.expect_marker_in_source,
                 cleanup_ok,
-                error: None,
+                error,
             })
         }
         .await;
@@ -1604,11 +1660,29 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
                     session_failed: true,
                     marker_in_source: false,
                     expected_marker_in_source: config.expect_marker_in_source,
-                    cleanup_ok: true, // Can't verify cleanup on error
+                    cleanup_ok: false,
                     error: Some(e.to_string()),
                 });
             }
         }
+
+        let latest = results.last().expect("matrix cell must record one result");
+        use std::io::Write as _;
+        writeln!(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&summary_log)
+                .with_context(|| format!("open REST matrix log {}", summary_log.display()))?,
+            "cell={} events={} completed={} failed={} marker_in_source={} cleanup_ok={} error={:?}",
+            latest.name,
+            latest.event_count,
+            latest.session_completed,
+            latest.session_failed,
+            latest.marker_in_source,
+            latest.cleanup_ok,
+            latest.error,
+        )
+        .with_context(|| format!("append REST matrix log {}", summary_log.display()))?;
     }
 
     // Report results with comprehensive verification
@@ -1696,10 +1770,12 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
     info!("=== End Matrix Results ===");
 
     // Test passes only if all executed configurations passed
+    let summary_size = std::fs::metadata(&summary_log).map(|metadata| metadata.len()).unwrap_or(0);
     assert!(
         failed == 0,
-        "Configuration matrix test failed:\n{}",
-        failure_details.join("\n")
+        "Configuration matrix test failed:\n{}\nlog={} ({summary_size} bytes)",
+        failure_details.join("\n"),
+        summary_log.display(),
     );
 
     // Ensure we actually ran some tests

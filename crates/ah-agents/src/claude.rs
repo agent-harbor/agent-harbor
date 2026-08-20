@@ -708,6 +708,12 @@ async fn refresh_claude_oauth_token_at(
     // recognised User-Agent. Claude Code sends "claude-code/<version>".
     let client = reqwest::Client::builder()
         .user_agent(CLAUDE_OAUTH_USER_AGENT)
+        // A 307 or 308 redirect preserves the POST method and body, which
+        // contains the refresh token. Never forward it away from the
+        // provider-pinned token endpoint.
+        // https://www.rfc-editor.org/rfc/rfc9110#section-15.4.8
+        // https://www.rfc-editor.org/rfc/rfc9110#section-15.4.9
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
     let resp = client
@@ -2267,6 +2273,7 @@ mod tests {
             working_dir: temp_work.path().to_path_buf(),
             prompt: Some("test".to_string()),
             api_key: None, // No API key provided
+            api_key_is_placeholder: false,
             api_server: None,
             model: None,
             interactive: false,
@@ -4361,6 +4368,40 @@ mod tests {
         (url, handle)
     }
 
+    async fn read_complete_http_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+        use tokio::io::AsyncReadExt as _;
+
+        let mut request = Vec::new();
+        let mut expected_len = None;
+        loop {
+            let mut chunk = [0_u8; 4096];
+            let read = stream.read(&mut chunk).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&chunk[..read]);
+
+            if expected_len.is_none() {
+                if let Some(header_end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let content_length = headers.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    });
+                    expected_len = Some(header_end + 4 + content_length.unwrap_or(0));
+                }
+            }
+
+            if expected_len.is_some_and(|length| request.len() >= length) {
+                break;
+            }
+        }
+        request
+    }
+
     /// Verifies that an expired token triggers a refresh attempt.
     #[tokio::test]
     async fn test_refresh_detects_expired_token() {
@@ -4565,6 +4606,144 @@ mod tests {
             on_disk.claude_ai_oauth.access_token, "old",
             "credential file must be unchanged after failed refresh"
         );
+    }
+
+    /// HTTP 307 and 308 preserve a POST request's method and body. The OAuth
+    /// client must reject both redirects so the refresh token cannot be sent to
+    /// the `Location` host.
+    /// https://www.rfc-editor.org/rfc/rfc9110#section-15.4.8
+    /// https://www.rfc-editor.org/rfc/rfc9110#section-15.4.9
+    #[tokio::test]
+    async fn oauth_refresh_does_not_forward_body_across_redirects() {
+        use std::io::Write as _;
+        use tokio::io::AsyncWriteExt as _;
+
+        struct FailureLog(PathBuf);
+
+        impl Drop for FailureLog {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let bytes =
+                        std::fs::metadata(&self.0).map(|metadata| metadata.len()).unwrap_or(0);
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "test log: {} ({bytes} bytes)",
+                        self.0.display()
+                    );
+                }
+            }
+        }
+
+        let directory =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-logs/claude-oauth");
+        std::fs::create_dir_all(&directory).expect("create OAuth redirect test log dir");
+        let failure_log = FailureLog(directory.join(format!(
+            "no-forwarding-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        )));
+        let mut log = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&failure_log.0)
+            .expect("create unique OAuth redirect test log");
+        writeln!(
+            log,
+            "test=oauth_refresh_does_not_forward_body_across_redirects"
+        )
+        .expect("initialize OAuth redirect test log");
+        let refresh_secret = "redirect-refresh-token-must-stay-at-source";
+
+        for status in [307_u16, 308_u16] {
+            writeln!(log, "status={status} phase=starting").expect("write OAuth redirect test log");
+            let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind redirect target");
+            let target_address =
+                target_listener.local_addr().expect("read redirect target address");
+            let (stop_target, target_stopped) = tokio::sync::oneshot::channel();
+            let target = tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    accepted = target_listener.accept() => {
+                        let (mut stream, _) = accepted.expect("accept redirected request");
+                        let request = read_complete_http_request(&mut stream).await;
+                        let body = r#"{"access_token":"unexpected","expires_in":28800}"#;
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        stream.write_all(response.as_bytes()).await.expect("write target response");
+                        Some(request)
+                    }
+                    _ = target_stopped => None,
+                }
+            });
+
+            let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind redirect source");
+            let redirect_address =
+                redirect_listener.local_addr().expect("read redirect source address");
+            let redirect = tokio::spawn(async move {
+                let (mut stream, _) =
+                    redirect_listener.accept().await.expect("accept OAuth request");
+                let request = read_complete_http_request(&mut stream).await;
+                let reason = if status == 307 {
+                    "Temporary Redirect"
+                } else {
+                    "Permanent Redirect"
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nLocation: http://{target_address}/capture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(response.as_bytes()).await.expect("write redirect response");
+                request
+            });
+
+            let credentials = tempfile::TempDir::new().expect("create credential directory");
+            let credential_path = credentials.path().join(".credentials.json");
+            tokio::fs::write(
+                &credential_path,
+                make_credentials_json("expired-access", refresh_secret, 1_000_000, None, None),
+            )
+            .await
+            .expect("write test credential");
+
+            let result = refresh_oauth_token_if_expired_at(
+                &credential_path,
+                &format!("http://{redirect_address}/oauth/token"),
+            )
+            .await;
+            let source_request = tokio::time::timeout(std::time::Duration::from_secs(2), redirect)
+                .await
+                .expect("redirect source timed out")
+                .expect("redirect source task failed");
+            let _ = stop_target.send(());
+            let target_request = target.await.expect("redirect target task failed");
+            let source_contains_refresh =
+                String::from_utf8_lossy(&source_request).contains(refresh_secret);
+            writeln!(
+                log,
+                "status={status} refresh_failed={} source_bytes={} source_contains_refresh={} target_connected={} target_bytes={}",
+                result.is_err(),
+                source_request.len(),
+                source_contains_refresh,
+                target_request.is_some(),
+                target_request.as_ref().map_or(0, Vec::len)
+            )
+            .expect("write OAuth redirect test log");
+
+            assert!(result.is_err(), "{status} redirect must fail refresh");
+            assert!(
+                source_contains_refresh,
+                "source did not receive the seeded refresh body"
+            );
+            assert!(
+                target_request.is_none(),
+                "{status} redirect target received an OAuth request/body"
+            );
+        }
     }
 
     /// Verifies CredentialInfo returns OAuthSubscription for OAuth token prefix.

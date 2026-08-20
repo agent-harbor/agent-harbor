@@ -236,7 +236,8 @@ loop-modes-e2e = { max-threads = 6 }
 # core and the shared Nix store with unrelated process-heavy tests until this
 # strict 60s test timeout expires. Reserve the scheduler while this one exact
 # production build runs; keep the default timeout so a stalled Nix build still
-# fails promptly.
+# fails promptly. This exact selector stays first so no present or future
+# broader override can preempt its full-worker reservation.
 filter = 'package(ah-vm-recipe) & binary(agent_harbor_recipe) & test(production_webui_csr_builds_offline_with_complete_yarn_cache)'
 threads-required = "num-test-threads"
 
@@ -254,6 +255,39 @@ filter = '''
 test-group = 'shared-pgcrypto-authority'
 
 [[profile.default.overrides]]
+# `design_fanout` runs the SAME campaign twice, at two different widths, because
+# one width cannot show where the fan-out came from — a fixture with a role per
+# style agrees with a 2-wide input whether or not the loop read the flag. So it
+# is a 2-concept campaign plus a 3-concept one in a single case: five explore
+# sessions, ten reviews and five refinements, each a real agent launch. It lands
+# around 280s on a debug build against the mocked provider run alone, and 515s
+# for `copilot` with three of them in flight, so it gets three times the matrix's
+# budget rather than being split into two cases that could not compare their
+# results.
+#
+# Declared BEFORE the package-wide override below: nextest applies the FIRST
+# matching override, so a more specific one placed after it never runs.
+#
+# But NOT before the two overrides above it, and that is a checked invariant
+# rather than a preference: `nextest_resource_config_tests` asserts that the
+# production WebUI CSR build is override [0] and that nothing but it precedes
+# the `shared-pgcrypto-authority` allowlist. Putting these two loop-mode
+# overrides at the head of the list — which is the obvious way to satisfy the
+# "before the package-wide one" rule — fails both of those tests. The rule is
+# relative to the package-wide override, not absolute.
+#
+# Both halves of that relative order are now asserted directly, by index
+# comparison rather than by a literal position, in
+# `production_webui_csr_build_is_exclusive_without_weakening_timeout`: every
+# loop-modes override must sit after the two protected rules, and this one must
+# sit before the package-wide one. Reversing the last pair does not error —
+# the package-wide override already sets both `test-group` and `slow-timeout`,
+# so it would simply resolve first and this budget would never apply.
+filter = 'package(loop-modes-e2e) & test(/design_fanout/)'
+test-group = 'loop-modes-e2e'
+slow-timeout = { period = "60s", terminate-after = 15, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # See the `loop-modes-e2e` group above: a cold daemon plus a full loop is
 # comfortably a 30s test on a debug build, so the default "slow at 30s, dead at
 # 60s" would kill healthy cases. The cap still fails a genuinely wedged loop.
@@ -264,9 +298,18 @@ test-group = 'shared-pgcrypto-authority'
 # Manager heartbeat, each an agent session with its own launch, and
 # `ah spec refine --loop smart` runs four review rounds. Both land around 70-150s
 # on a debug build with the group at two threads.
+#
+# Raised from 5 periods to 8 after `design_fanout` joined the matrix. The budget
+# was never sized for a HEALTHY case under six-way contention: in a full 107-case
+# run `spec_refine_rigid_amp` and `spec_refine_smart_amp` finished at 224s and
+# 251s — inside 300s, but not by much — while their `claude`/`codex`/`copilot`/
+# `gemini` siblings were killed at exactly 300s and pass alone. That is the cap
+# firing on load rather than on a wedged loop, and a cap that reports a healthy
+# case as a failure teaches the suite's readers to ignore it. 480s still fails a
+# loop that is genuinely stuck: the slowest observed healthy case is 272s.
 filter = 'package(loop-modes-e2e)'
 test-group = 'loop-modes-e2e'
-slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # FUSE and FSKit tests in the agentfs package use pre-existing mounts with isolated
@@ -301,16 +344,15 @@ test-group = 'agentfs-interpose-singleton'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
-# The native-TUI question matrix (`matrix_native_tui`) drives EACH structured-
-# choice agent (Codex/Claude/Gemini/Qwen/Grok — 5 after RA-Grok) sequentially in
-# one test at a 60s per-agent cap, so the worst case is 60s x 5 + 30s = 330s. This
-# override must grow in lockstep with `NATIVE_TUI_QUESTION_SINGLE_PROFILE_TIMEOUT`
-# in matrix_native_tui.rs (currently 360s). Placed BEFORE the broad
+# The native-TUI matrix drives all nine generic smoke agents sequentially with
+# a 100s per-agent cap, so the worst case is 100s x 9 + 30s = 930s. Nextest's
+# 60s periods round that up to 960s. This override must grow in lockstep with
+# `NATIVE_TUI_SMOKE_PROFILE_TIMEOUT` in matrix_native_tui.rs. Placed BEFORE the
 # broad host-interactive block below because nextest uses the FIRST matching
 # override; it keeps the group/PTY isolation while lifting only this binary's cap.
 filter = 'package(acp-client-runs-scenario) & binary(matrix_native_tui)'
 test-group = 'host-interactive-e2e'
-slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
+slow-timeout = { period = "60s", terminate-after = 16, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # agentfs-core passthrough-FD tests exercise host file descriptor sharing and
@@ -637,6 +679,7 @@ package(mock-agent) & test(run_smoke_via_just)
 | package(tui-testing) & test(test_cli_client_help)
 | package(ah-logging) & test(/^test_exec_logging_/)
 | package(cargo-test-catalog) & test(/^e2e_/)
+| package(cargo-test-catalog) & binary(cargo_lock_contract)
 '''
 test-group = 'nested-cargo'
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
@@ -700,10 +743,11 @@ status-level = "fail"
 final-status-level = "fail"
 success-output = "immediate"
 retries = 0
-# Increased from 20m to 30m to accommodate serial package-level validation.
-# acp-client-runs-scenario currently runs 500+ tests in this single-threaded
-# profile, including matrix/native-TUI checks that spawn live agent processes.
-global-timeout = "30m"
+# Do not impose a suite-wide deadline here. Package validation is deliberately
+# single-threaded and acp-client-runs-scenario contains serialized real-agent
+# and native-TUI matrices, so catalog growth can otherwise abort a healthy test
+# near the end of the package. The per-test timeout below remains the bound for
+# an individual stalled test.
 # Disable slow-timeout for single profile since we want tests to run to completion
 slow-timeout = { period = "600s", terminate-after = 1, grace-period = "10s" }
 # Force all LocalTaskHarness tests to run serially to avoid socket conflicts
@@ -795,6 +839,7 @@ package(mock-agent) & test(run_smoke_via_just)
 | package(tui-testing) & test(test_cli_client_help)
 | package(ah-logging) & test(/^test_exec_logging_/)
 | package(cargo-test-catalog) & test(/^e2e_/)
+| package(cargo-test-catalog) & binary(cargo_lock_contract)
 '''
 test-group = 'nested-cargo'
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
@@ -872,6 +917,14 @@ slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 filter = 'package(ah-cli) & binary(remote_agent_matrix)'
 test-group = 'host-interactive-e2e'
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "15s" }
+
+[[profile.single.overrides]]
+# Keep the focused native-TUI matrix budget aligned with the default profile.
+# This must precede the broad PTY override because nextest uses the first
+# matching slow-timeout.
+filter = 'package(acp-client-runs-scenario) & binary(matrix_native_tui)'
+test-group = 'host-interactive-e2e'
+slow-timeout = { period = "60s", terminate-after = 16, grace-period = "10s" }
 
 [[profile.single.overrides]]
 # Keep the single profile's resource grouping in sync with the default profile

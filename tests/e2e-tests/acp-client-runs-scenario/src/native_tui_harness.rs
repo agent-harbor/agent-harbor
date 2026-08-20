@@ -198,6 +198,13 @@ fn terminate_grok_descendants(pid: u32) {
 fn grok_timed_out_after_plain_output(stdout: &str, stderr: &str) -> bool {
     !stdout.trim().is_empty() && stderr.trim().is_empty()
 }
+
+fn uses_recorder_screen_gate(agent_type: AgentType) -> bool {
+    matches!(
+        agent_type,
+        AgentType::Codex | AgentType::ClaudeCode | AgentType::AntiGravity
+    )
+}
 use crate::test_harness::{TestEvent, TestHarness, TestState};
 use agent_client_protocol::StopReason;
 use ah_agents::grok::MINIMAL_CONFIG_TOML as GROK_MINIMAL_CONFIG_TOML;
@@ -205,13 +212,18 @@ use ah_agents::output_matchers::{AgentOutputMatcher, get_matcher_for_agent};
 use ah_agents::session_watchers::{
     SessionEntryType, SessionFileEvent, SessionFileWatcher, create_watcher_for_path,
 };
+use ah_core::agent_paths::{
+    GOOSE_PATH_ROOT_ENV_VAR, GOOSE_SESSIONS_DB_FILE, goose_isolated_home_env,
+    goose_isolated_path_root, goose_sessions_dir_under_path_root,
+};
 use ah_scenario_format::Scenario;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::Utc;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
+use std::collections::VecDeque;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
@@ -241,6 +253,125 @@ const NATIVE_TUI_PROXY_REQUEST_LOG: &str = "llm-api-proxy-requests.jsonl";
 // disagree about what a given launch reports. See the call site in
 // `initialize`.
 
+/// The harness only needs Gemini's header and first user turn to bind a live
+/// transcript to its injected prompt. Keep that ownership read bounded.
+const GEMINI_OWNERSHIP_PROMPT_BYTE_LIMIT: u64 = 1024 * 1024;
+const GEMINI_OWNERSHIP_SCAN_ENTRY_LIMIT: usize = 100_000;
+
+/// Qwen writes the first user turn as the ownership record for its native
+/// JSONL transcript. Discovery reads only this bounded prefix.
+const QWEN_OWNERSHIP_RECORD_BYTE_LIMIT: u64 = 1024 * 1024;
+
+/// Non-secret credential accepted by the deterministic local test provider.
+/// It is stored only in the isolated Qwen settings file, never in child argv or
+/// the recorder's structured environment arguments.
+const QWEN_NATIVE_TEST_CREDENTIAL: &str = "test-session";
+
+/// Qwen stops its upward `.env` search when this project-scoped file exists.
+/// Keeping the file intentionally value-free prevents a parent workspace file
+/// from restoring credentials, cloud routes, proxy settings, or `NO_COLOR`.
+const QWEN_ENV_BOUNDARY: &[u8] = b"# Agent Harbor native-TUI environment boundary.\n";
+
+/// Model served by the deterministic native-TUI smoke scenario.
+///
+/// Exported so the live evidence assertion cannot drift from the launch it is
+/// validating.
+pub const CODEX_NATIVE_SMOKE_MODEL: &str = "gpt-5.2-codex";
+
+/// Model served by the deterministic Claude native-TUI smoke scenario.
+///
+/// Claude accepts arbitrary model aliases when routed to the local Anthropic
+/// mock, so using the scenario's stable test name makes request-contract drift
+/// visible without depending on an external model catalog.
+pub const CLAUDE_NATIVE_SMOKE_MODEL: &str = "test-model";
+
+/// Model displayed by Copilot's mounted composer and served by the local
+/// OpenAI-compatible smoke scenario.
+pub const COPILOT_NATIVE_SMOKE_MODEL: &str = "gpt-4o";
+
+/// Model served by the deterministic Gemini native-TUI smoke scenario.
+///
+/// Pinning the model keeps Gemini's direct and recorder request contracts
+/// identical and avoids its automatic model-router bootstrap choosing a
+/// different provider request under host-dependent state.
+pub const GEMINI_NATIVE_SMOKE_MODEL: &str = "gemini-2.5-flash";
+
+/// Model served by the deterministic Qwen native-TUI smoke scenario.
+///
+/// Qwen 0.19.9 displays this model in its mounted composer and sends the same
+/// value on its OpenAI-compatible request, making both readiness and routing
+/// assertions independent of ambient provider configuration.
+pub const QWEN_NATIVE_SMOKE_MODEL: &str = "qwen3.5-plus";
+
+/// Maximum terminal history retained solely to recognize a native composer.
+///
+/// Callers that explicitly request terminal capture still receive the complete
+/// stream. The ordinary semantic smoke path only needs a recent screen window,
+/// so bounding it prevents a noisy or wedged TUI from growing memory until the
+/// outer interaction timeout expires.
+const COMPOSER_READINESS_CAPTURE_LIMIT: usize = 256 * 1024;
+
+/// Gemini 0.40.1 treats bracketed paste as unsafe for 40 ms when Kitty keyboard
+/// support is unavailable, and its key parser separately turns Enter into
+/// Shift+Enter for 30 ms after an insertable key. Both comparisons include the
+/// boundary, so the harness crosses each package-owned interval by one
+/// millisecond. The paste interval is followed by an observable suffix/backspace
+/// round trip; the Enter interval starts only after the restored prompt renders:
+/// https://github.com/google-gemini/gemini-cli/blob/v0.40.1/packages/cli/src/ui/components/InputPrompt.tsx
+/// https://github.com/google-gemini/gemini-cli/blob/v0.40.1/packages/cli/src/ui/contexts/KeypressContext.tsx
+const GEMINI_UNSAFE_PASTE_TIMEOUT: Duration = Duration::from_millis(40);
+const GEMINI_PASTE_ACK_GUARD: Duration =
+    GEMINI_UNSAFE_PASTE_TIMEOUT.saturating_add(Duration::from_millis(1));
+const GEMINI_FAST_RETURN_TIMEOUT: Duration = Duration::from_millis(30);
+const GEMINI_TYPED_SUBMIT_GUARD: Duration =
+    GEMINI_FAST_RETURN_TIMEOUT.saturating_add(Duration::from_millis(1));
+const GEMINI_PASTE_ACK_SUFFIX: &str = "~";
+const INK_BACKSPACE: &[u8] = b"\x7f";
+
+/// One native agent launch represented independently of either PTY transport.
+///
+/// The direct path turns this into [`CommandBuilder`]; the recorder path turns
+/// the same environment and argv into one shell-escaped command. This prevents
+/// the two native paths from drifting toward ACP-only wrappers or different
+/// provider and isolation settings.
+#[derive(Debug)]
+struct NativeAgentLaunch {
+    program: String,
+    environment: Vec<(String, String)>,
+    arguments: Vec<String>,
+}
+
+impl NativeAgentLaunch {
+    fn command_builder(&self) -> CommandBuilder {
+        let mut command = CommandBuilder::new(&self.program);
+        for (key, value) in &self.environment {
+            command.env(key, value);
+        }
+        command.args(&self.arguments);
+        command
+    }
+
+    fn shell_command(&self) -> String {
+        let mut words = self
+            .environment
+            .iter()
+            .map(|(key, value)| {
+                format!(
+                    "{key}={}",
+                    shell_escape::escape(value.as_str().into()).into_owned()
+                )
+            })
+            .collect::<Vec<_>>();
+        words.push(shell_escape::escape(self.program.as_str().into()).into_owned());
+        words.extend(
+            self.arguments
+                .iter()
+                .map(|argument| shell_escape::escape(argument.as_str().into()).into_owned()),
+        );
+        words.join(" ")
+    }
+}
+
 /// Seed Claude Code's isolated home with non-interactive onboarding, trust,
 /// theme, API-key approval, and bypass-permissions acceptance state.
 ///
@@ -264,8 +395,34 @@ pub fn write_claude_onboarding_skip(
     repo_dir: &Path,
     api_key: &str,
 ) -> std::io::Result<()> {
+    match fs::symlink_metadata(home_dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err(std::io::Error::other(format!(
+                "Claude state root is not a real directory: {}",
+                home_dir.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(home_dir)?;
+        }
+        Err(error) => return Err(error),
+    }
+
     let claude_dir = home_dir.join(".claude");
-    fs::create_dir_all(&claude_dir)?;
+    match fs::symlink_metadata(&claude_dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err(std::io::Error::other(format!(
+                "Claude nested state directory is not a real directory: {}",
+                claude_dir.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(&claude_dir)?;
+        }
+        Err(error) => return Err(error),
+    }
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -278,7 +435,8 @@ pub fn write_claude_onboarding_skip(
     .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string())
     .unwrap_or_else(|| "2026-01-01T00:00:00.000000Z".to_string());
 
-    let canonical_repo_dir = repo_dir.canonicalize().unwrap_or_else(|_| repo_dir.to_path_buf());
+    let canonical_repo_dir =
+        dunce::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
     let project_key = canonical_repo_dir.to_string_lossy().to_string();
 
     let api_key_approved = if api_key.is_empty() {
@@ -353,7 +511,29 @@ pub fn write_claude_onboarding_skip(
     });
 
     let config_path = home_dir.join(".claude.json");
-    fs::write(&config_path, serde_json::to_string_pretty(&config)?)?;
+    match fs::symlink_metadata(&config_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return Err(std::io::Error::other(format!(
+                "Claude onboarding config is not a real file: {}",
+                config_path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    // Replace the directory entry atomically from inside the already-validated
+    // state root. This avoids following a planted hard link while updating an
+    // existing isolated workspace.
+    let mut staged = tempfile::NamedTempFile::new_in(home_dir)?;
+    staged.write_all(serde_json::to_string_pretty(&config)?.as_bytes())?;
+    staged.as_file().sync_all()?;
+    #[cfg(windows)]
+    if config_path.exists() {
+        fs::remove_file(&config_path)?;
+    }
+    staged.persist(&config_path).map_err(|error| error.error)?;
     Ok(())
 }
 
@@ -365,7 +545,29 @@ pub fn write_claude_onboarding_skip(
 /// the launch command.
 fn write_gemini_onboarding_skip(home_dir: &Path) -> std::io::Result<()> {
     let gemini_dir = home_dir.join(".gemini");
-    fs::create_dir_all(&gemini_dir)?;
+    match fs::symlink_metadata(home_dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err(std::io::Error::other(format!(
+                "Gemini state root is not a real directory: {}",
+                home_dir.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) => return Err(error),
+    }
+    match fs::symlink_metadata(&gemini_dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err(std::io::Error::other(format!(
+                "Gemini nested state directory is not a real directory: {}",
+                gemini_dir.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(&gemini_dir)?;
+        }
+        Err(error) => return Err(error),
+    }
     // Gemini 0.40.x settings.json uses NESTED sections, and the auth method is
     // `security.auth.selectedType` — NOT a flat `selectedAuthType`. Pinning it to
     // `gemini-api-key` skips the interactive "How would you like to authenticate?"
@@ -389,33 +591,122 @@ fn write_gemini_onboarding_skip(home_dir: &Path) -> std::io::Result<()> {
             },
         },
     });
-    fs::write(
-        gemini_dir.join("settings.json"),
-        serde_json::to_string_pretty(&settings)?,
-    )?;
+    let settings_path = gemini_dir.join("settings.json");
+    match fs::symlink_metadata(&settings_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return Err(std::io::Error::other(format!(
+                "Gemini onboarding config is not a real file: {}",
+                settings_path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    // Replace the validated entry atomically from inside the isolated state
+    // directory. This neither follows a planted destination nor modifies an
+    // external inode if the old entry was a regular hard link.
+    let mut staged = tempfile::NamedTempFile::new_in(&gemini_dir)?;
+    staged.write_all(serde_json::to_string_pretty(&settings)?.as_bytes())?;
+    staged.as_file().sync_all()?;
+    #[cfg(windows)]
+    if settings_path.exists() {
+        fs::remove_file(&settings_path)?;
+    }
+    staged.persist(&settings_path).map_err(|error| error.error)?;
     Ok(())
 }
 
-/// Seed `<home>/.qwen/settings.json` so real qwen-code skips its first-run
-/// onboarding (theme picker + auth-method selection) and starts straight at the
-/// composer. qwen-code is a fork of Gemini CLI, so it reads the same nested
-/// `settings.json` shape — just under `~/.qwen/` instead of `~/.gemini/` (relative
-/// to `HOME`, which the per-test HOME isolates). Mirrors `write_gemini_onboarding_skip`
-/// but adapts auth: qwen authenticates via the OpenAI-compatible surface
-/// (`OPENAI_BASE_URL`/`OPENAI_API_KEY`), so `security.auth.selectedType` is pinned
-/// to `openai` to skip the interactive "How would you like to authenticate?" picker.
-fn write_qwen_onboarding_skip(home_dir: &Path) -> std::io::Result<()> {
+/// Seed the launch-owned Qwen settings and environment boundary.
+///
+/// Qwen reads both files below `QWEN_HOME`. The settings skip first-run UI and
+/// hold the local test credential outside process arguments and environment.
+/// The comment-only `.env` stops Qwen's upward search before it can import an
+/// ambient credential, provider route, proxy, or `NO_COLOR` value.
+fn ensure_qwen_control_file(
+    path: &Path,
+    expected: &[u8],
+    description: &str,
+    created_files: &mut Vec<PathBuf>,
+) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            anyhow::bail!("{description} is not a real file: {}", path.display());
+        }
+        Ok(metadata) => {
+            anyhow::ensure!(
+                metadata.len() == expected.len() as u64,
+                "pre-existing {description} differs from the isolated launch contract: {}",
+                path.display()
+            );
+            let file = open_isolated_regular_file(path)?.with_context(|| {
+                format!("open pre-existing {description} at {}", path.display())
+            })?;
+            let mut actual = Vec::with_capacity(expected.len());
+            file.take(expected.len() as u64 + 1).read_to_end(&mut actual)?;
+            anyhow::ensure!(
+                actual == expected,
+                "pre-existing {description} differs from the isolated launch contract: {}",
+                path.display()
+            );
+            return Ok(());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    let directory = path.parent().context("Qwen control file omitted parent directory")?;
+    let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+    staged.write_all(expected)?;
+    staged.as_file().sync_all()?;
+    staged.persist_noclobber(path).map_err(|error| error.error)?;
+    created_files.push(path.to_path_buf());
+    Ok(())
+}
+
+fn write_qwen_onboarding_skip(home_dir: &Path, created_files: &mut Vec<PathBuf>) -> Result<()> {
     let qwen_dir = home_dir.join(".qwen");
-    fs::create_dir_all(&qwen_dir)?;
-    // qwen-code inherits Gemini 0.40.x's NESTED settings.json sections; the auth
-    // method is `security.auth.selectedType` — NOT a flat `selectedAuthType`.
-    // Pinning it to `openai` (qwen's OpenAI-compatible auth) skips the interactive
-    // "How would you like to authenticate?" picker (which otherwise blocks before
-    // the composer and even false-matches as a question).
+    match fs::symlink_metadata(home_dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            anyhow::bail!(
+                "Qwen state root is not a real directory: {}",
+                home_dir.display()
+            );
+        }
+        Ok(_) => {}
+        Err(error) => return Err(error.into()),
+    }
+    match fs::symlink_metadata(&qwen_dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            anyhow::bail!(
+                "Qwen runtime directory is not a real directory: {}",
+                qwen_dir.display()
+            );
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(&qwen_dir)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    // Qwen 0.19.9 reads global settings from QWEN_HOME. These values skip every
+    // first-run surface, keep the local credential out of process arguments,
+    // and preserve native chat recording.
     let settings = serde_json::json!({
         "general": {
             "disableAutoUpdate": true,
             "disableUpdateNag": true,
+            "chatRecording": true,
+        },
+        "privacy": {"usageStatisticsEnabled": false},
+        "telemetry": {"enabled": false},
+        "memory": {
+            "enableManagedAutoMemory": false,
+            "enableManagedAutoDream": false,
+            "enableAutoSkill": false,
+            "enableTeamMemory": false,
+            "enableTeamMemorySync": false,
         },
         "ide": {
             "enabled": false,
@@ -427,23 +718,29 @@ fn write_qwen_onboarding_skip(home_dir: &Path) -> std::io::Result<()> {
         "security": {
             "auth": {
                 "selectedType": "openai",
+                "apiKey": QWEN_NATIVE_TEST_CREDENTIAL,
+            },
+            "folderTrust": {
+                "enabled": false,
             },
         },
+        "tools": {"approvalMode": "yolo"},
     });
-    fs::write(
-        qwen_dir.join("settings.json"),
-        serde_json::to_string_pretty(&settings)?,
+    let settings_path = qwen_dir.join("settings.json");
+    let settings = serde_json::to_vec_pretty(&settings)?;
+    ensure_qwen_control_file(
+        &settings_path,
+        &settings,
+        "Qwen onboarding config",
+        created_files,
+    )?;
+    ensure_qwen_control_file(
+        &qwen_dir.join(".env"),
+        QWEN_ENV_BOUNDARY,
+        "Qwen environment boundary",
+        created_files,
     )?;
     Ok(())
-}
-
-/// Qwen 0.14.5's `NoColorTheme` exposes an empty gradient. Its startup header
-/// passes that empty array to `ink-gradient`, which rejects fewer than two color
-/// stops before Qwen can paint its composer or send an LLM request. Native-TUI
-/// tests run under `NO_COLOR=1`, so remove the inherited variable for Qwen's PTY
-/// child while leaving the test runner and every other child unchanged.
-fn enable_qwen_tui_colors(command: &mut CommandBuilder) {
-    command.env_remove("NO_COLOR");
 }
 
 /// Extract the POSIX environment assignments that precede the executable in a
@@ -494,6 +791,35 @@ fn codex_trust_config_contents(working_dir: &Path) -> Result<String> {
     let mut root = toml::map::Map::new();
     root.insert("projects".to_string(), toml::Value::Table(projects));
     toml::to_string(&toml::Value::Table(root)).context("serialize codex trust config")
+}
+
+/// Render the complete isolated Goose environment as leading shell assignments.
+///
+/// The recorder parses these assignments and forwards them through its
+/// cross-platform `--env` contract. In particular, replacing GOOSE_PATH_ROOT
+/// with a launch-local root avoids the non-portable `env -u` executable wrapper
+/// while still overriding any inherited developer value.
+fn goose_isolated_shell_prefix(home: &Path) -> String {
+    let mut environment = goose_isolated_home_env(home);
+    environment.push((GOOSE_PATH_ROOT_ENV_VAR, goose_isolated_path_root(home)));
+    environment
+        .into_iter()
+        .map(|(key, value)| {
+            format!(
+                "{key}={}",
+                shell_escape::escape(value.to_string_lossy().into_owned().into())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Canonical recorder identity, deliberately independent of executable aliases
+/// such as `goose-local`, `codex-acp`, or `claude-agent-acp`.
+fn canonical_recorder_agent_software(agent: AgentType) -> Option<String> {
+    ah_domain_types::AgentSoftware::try_from(agent)
+        .ok()
+        .map(|software| software.cli_arg().to_owned())
 }
 
 /// Pre-write GitHub Copilot CLI config under `<home>/.copilot` so real copilot
@@ -714,6 +1040,281 @@ fn collect_session_search_dirs(root: &Path, dirs: &mut Vec<PathBuf>) {
     }
 }
 
+fn collect_isolated_session_search_dirs(
+    root: &Path,
+    dirs: &mut Vec<PathBuf>,
+    depth: usize,
+) -> Result<()> {
+    const MAX_DEPTH: usize = 64;
+    const MAX_DIRECTORIES: usize = 100_000;
+
+    anyhow::ensure!(
+        depth <= MAX_DEPTH,
+        "isolated session tree exceeded maximum depth {MAX_DEPTH}: {}",
+        root.display()
+    );
+    anyhow::ensure!(
+        dirs.len() < MAX_DIRECTORIES,
+        "isolated session tree exceeded {MAX_DIRECTORIES} directories: {}",
+        root.display()
+    );
+    // Session roots are test-owned state trees. Never follow directory
+    // symlinks: apart from escaping isolation, a symlink cycle would recurse
+    // forever. `DirEntry::file_type` and `symlink_metadata` both inspect the
+    // directory entry itself instead of its target.
+    let metadata = match std::fs::symlink_metadata(root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("inspect isolated session root {}", root.display()));
+        }
+    };
+    anyhow::ensure!(
+        !metadata.file_type().is_symlink() && metadata.is_dir(),
+        "isolated session search root is not a real directory: {}",
+        root.display()
+    );
+    let entries = std::fs::read_dir(root)
+        .with_context(|| format!("read isolated session root {}", root.display()))?;
+
+    dirs.push(root.to_path_buf());
+
+    for entry in entries {
+        let entry =
+            entry.with_context(|| format!("read isolated session entry in {}", root.display()))?;
+        let path = entry.path();
+        if entry
+            .file_type()
+            .with_context(|| format!("inspect isolated session entry {}", path.display()))?
+            .is_dir()
+        {
+            collect_isolated_session_search_dirs(&path, dirs, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+/// Open an isolated transcript without following a final-component link.
+///
+/// The directory walk already rejects symlinked directories. Opening first and
+/// validating the resulting descriptor closes the remaining check-then-read
+/// window for the transcript itself. On Unix, a hard link is also rejected:
+/// otherwise a test-owned-looking entry could expose an external inode.
+fn open_isolated_regular_file(path: &Path) -> Result<Option<fs::File>> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Open the final component itself so a junction or symbolic link is
+        // rejected by the descriptor/path identity checks below.
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("open isolated transcript {}", path.display()));
+        }
+    };
+    let opened_metadata = file
+        .metadata()
+        .with_context(|| format!("inspect opened transcript {}", path.display()))?;
+    anyhow::ensure!(
+        opened_metadata.is_file(),
+        "isolated transcript is not a regular file: {}",
+        path.display()
+    );
+
+    let path_metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("reinspect isolated transcript {}", path.display()))?;
+    anyhow::ensure!(
+        !path_metadata.file_type().is_symlink() && path_metadata.is_file(),
+        "isolated transcript is not a real file: {}",
+        path.display()
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened_metadata.nlink() != 1 || path_metadata.nlink() != 1 {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            opened_metadata.dev() == path_metadata.dev()
+                && opened_metadata.ino() == path_metadata.ino(),
+            "isolated transcript changed while it was opened: {}",
+            path.display()
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if opened_metadata.number_of_links() != Some(1)
+            || path_metadata.number_of_links() != Some(1)
+        {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            opened_metadata.volume_serial_number() == path_metadata.volume_serial_number()
+                && opened_metadata.file_index() == path_metadata.file_index(),
+            "isolated transcript changed while it was opened: {}",
+            path.display()
+        );
+    }
+
+    Ok(Some(file))
+}
+
+/// Append terminal bytes, optionally retaining only the newest bounded window.
+fn append_pty_output(capture: &mut VecDeque<u8>, chunk: &[u8], maximum_retained: Option<usize>) {
+    let Some(maximum_retained) = maximum_retained else {
+        capture.extend(chunk.iter().copied());
+        return;
+    };
+
+    if maximum_retained == 0 {
+        capture.clear();
+    } else if chunk.len() >= maximum_retained {
+        capture.clear();
+        capture.extend(chunk[chunk.len() - maximum_retained..].iter().copied());
+    } else {
+        let overflow = capture.len().saturating_add(chunk.len()).saturating_sub(maximum_retained);
+        capture.drain(..overflow.min(capture.len()));
+        capture.extend(chunk.iter().copied());
+    }
+}
+
+/// Joinable owner for the direct PTY reader.
+///
+/// On Unix the master is put into nonblocking mode before its reader clone is
+/// created, so `stop` is observed even while the child is silent or an escaped
+/// descendant keeps the slave open. On Windows, closing the master and writer
+/// before joining tears down the ConPTY pipe and releases its blocking read.
+struct PtyOutputReader {
+    stop: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl PtyOutputReader {
+    fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
+    fn join(self) -> Result<()> {
+        self.request_stop();
+        self.thread
+            .join()
+            .map_err(|_| anyhow::anyhow!("PTY output reader thread panicked"))
+    }
+}
+
+fn spawn_pty_output_reader(
+    thread_name: String,
+    mut reader: Box<dyn Read + Send>,
+    captured_output_bytes: Arc<Mutex<VecDeque<u8>>>,
+    output_status: Arc<Mutex<Option<std::result::Result<(), String>>>>,
+    maximum_retained: Option<usize>,
+) -> Result<PtyOutputReader> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader_stop = Arc::clone(&stop);
+    let thread = std::thread::Builder::new()
+        .name(thread_name)
+        .spawn(move || {
+            let mut buffer = [0u8; 4096];
+            let outcome = loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => break Ok(()),
+                    Ok(bytes_read) => append_pty_output(
+                        &mut captured_output_bytes.lock().unwrap(),
+                        &buffer[..bytes_read],
+                        maximum_retained,
+                    ),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if reader_stop.load(Ordering::Acquire) {
+                            break Ok(());
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    // Teardown can close the underlying PTY while a platform
+                    // reader is waking. Once cancellation was requested that is
+                    // a normal end-of-stream, not a readiness failure.
+                    Err(_) if reader_stop.load(Ordering::Acquire) => break Ok(()),
+                    Err(error) => break Err(error.to_string()),
+                }
+            };
+            *output_status.lock().unwrap() = Some(outcome);
+        })
+        .context("Failed to spawn PTY output reader thread")?;
+
+    Ok(PtyOutputReader { stop, thread })
+}
+
+/// Make a Unix PTY reader cancellable without relying on every descendant to
+/// close its inherited slave. `dup` clones share file status flags, so PTY
+/// writes must use the `WouldBlock`-aware helper below as well.
+#[cfg(unix)]
+fn configure_cancellable_pty_reader(master: &dyn MasterPty) -> Result<()> {
+    let fd = master.as_raw_fd().context("PTY master did not expose a Unix file descriptor")?;
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 {
+        return Err(std::io::Error::last_os_error()).context("read PTY master status flags");
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return Err(std::io::Error::last_os_error()).context("make PTY master nonblocking");
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn configure_cancellable_pty_reader(_master: &dyn MasterPty) -> Result<()> {
+    // ConPTY closes its pipe when its master is dropped during teardown.
+    Ok(())
+}
+
+fn write_all_pty(writer: &mut dyn Write, mut bytes: &[u8], description: &str) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !bytes.is_empty() {
+        match writer.write(bytes) {
+            Ok(0) => anyhow::bail!("{description}: PTY writer returned write zero"),
+            Ok(written) => bytes = &bytes[written..],
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(error).with_context(|| description.to_string()),
+        }
+    }
+    Ok(())
+}
+
+fn flush_pty(writer: &mut dyn Write, description: &str) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match writer.flush() {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(error).with_context(|| description.to_string()),
+        }
+    }
+}
+
 fn url_encode_absolute_path(path: &Path) -> String {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -791,8 +1392,13 @@ pub struct NativeTuiHarness {
     /// PTY writer for sending input (wrapped in Mutex for Sync bound)
     pty_writer: Mutex<Option<Box<dyn Write + Send>>>,
 
-    /// PTY reader for capturing output (wrapped in Mutex for Sync bound)
-    pty_reader: Mutex<Option<Box<dyn Read + Send>>>,
+    /// Joinable reader owning the PTY reader clone and cancellation signal.
+    pty_output_thread: Mutex<Option<PtyOutputReader>>,
+
+    /// Terminal state published by the PTY reader. `None` means it is still
+    /// running; `Some(Err(_))` lets readiness fail immediately instead of
+    /// waiting for its full deadline after a read failure.
+    pty_output_status: Arc<Mutex<Option<std::result::Result<(), String>>>>,
 
     /// Session file watcher (wrapped in Mutex for Sync bound)
     session_watcher: Mutex<Option<Box<dyn SessionFileWatcher>>>,
@@ -815,6 +1421,10 @@ pub struct NativeTuiHarness {
     /// Captured terminal output lines (for output matcher processing)
     captured_output: Mutex<Vec<String>>,
 
+    /// Raw terminal bytes retained so UTF-8 sequences split across reader
+    /// chunks are decoded only after being reassembled.
+    captured_output_bytes: Arc<Mutex<VecDeque<u8>>>,
+
     /// Output matcher for parsing terminal output (optional)
     output_matcher: Option<Box<dyn AgentOutputMatcher>>,
 
@@ -835,13 +1445,6 @@ pub struct NativeTuiHarness {
     /// `goose run` path). `send_prompt` stores the prompt here before `initialize()`
     /// so `build_agent_command_string` can bake it into the launch command line.
     initial_prompt: Mutex<Option<String>>,
-
-    /// Session ID from seeded historical events (for session continuation testing)
-    ///
-    /// When a scenario contains a `sessionStart` boundary marker, events before
-    /// the boundary are pre-written to the agent's session file. This ID is then
-    /// used with `--continue`/`--resume` flags to load the historical context.
-    seeded_session_id: Option<String>,
 
     /// Whether to use `ah agent record` wrapper for PTY management.
     ///
@@ -915,6 +1518,52 @@ pub struct NativeTuiHarness {
     /// `PATH` prepending in front of a `goose.exe` install dir would ever
     /// resolve to.)
     agent_launch_override: Option<ResolvedAgentLaunch>,
+
+    /// Exact canonical Qwen launch selected once for this harness.
+    ///
+    /// The launch may be a native executable or `node <cli.js>`. Retaining the
+    /// resolved form prevents version detection, direct PTY, and recorder setup
+    /// from independently consulting a mutable `PATH`.
+    qwen_launch: Mutex<Option<ResolvedAgentLaunch>>,
+
+    /// Fresh Qwen native session UUID passed explicitly on every transport.
+    /// This makes the transcript filename and declared session identity part of
+    /// the launch contract instead of a recency-based discovery guess.
+    qwen_session_id: String,
+}
+
+impl Drop for NativeTuiHarness {
+    fn drop(&mut self) {
+        // Normal callers use `cleanup()`, which reports failures and reaps every
+        // component. This synchronous fallback exists for cancellation and panic:
+        // a lifecycle timeout can drop the harness before async cleanup starts,
+        // and portable-pty children are not kill-on-drop.
+        let reader_thread = self.pty_output_thread.get_mut().ok().and_then(Option::take);
+        if let Some(reader_thread) = reader_thread.as_ref() {
+            reader_thread.request_stop();
+        }
+
+        if let Some(mut child) = self.pty_child.get_mut().ok().and_then(Option::take) {
+            if let Some(pid) = child.process_id() {
+                #[cfg(unix)]
+                let _ = ah_recorder::signal_pty_process(pid, libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        self.pty_writer.get_mut().ok().and_then(Option::take);
+        self.pty_master.get_mut().ok().and_then(Option::take);
+        if let Some(reader_thread) = reader_thread {
+            let _ = reader_thread.join();
+        }
+
+        // RecorderHandle and ProxyHandle both provide process-tree-aware Drop
+        // fallbacks. Taking them here ensures those fallbacks run before any
+        // remaining harness fields are discarded.
+        self.recorder.get_mut().ok().and_then(Option::take);
+        self.proxy.get_mut().ok().and_then(Option::take);
+    }
 }
 
 impl NativeTuiHarness {
@@ -929,7 +1578,6 @@ impl NativeTuiHarness {
         idle_timeout: Duration,
         requested_proxy_port: u16,
         capture_terminal_output: bool,
-        seeded_session_id: Option<String>,
         use_recorder: bool,
         ahr_output_file: Option<PathBuf>,
         task_manager_socket: Option<PathBuf>,
@@ -955,7 +1603,8 @@ impl NativeTuiHarness {
             pty_master: Mutex::new(None),
             pty_child: Mutex::new(None),
             pty_writer: Mutex::new(None),
-            pty_reader: Mutex::new(None),
+            pty_output_thread: Mutex::new(None),
+            pty_output_status: Arc::new(Mutex::new(None)),
             session_watcher: Mutex::new(None),
             event_rx: tokio::sync::Mutex::new(None),
             all_events: Mutex::new(Vec::new()),
@@ -963,11 +1612,11 @@ impl NativeTuiHarness {
             initialized: Arc::new(AtomicBool::new(false)),
             capture_terminal_output,
             captured_output: Mutex::new(Vec::new()),
+            captured_output_bytes: Arc::new(Mutex::new(VecDeque::new())),
             output_matcher,
             agent_spawned_at: Mutex::new(None),
             opencode_config_path: Mutex::new(None),
             initial_prompt: Mutex::new(None),
-            seeded_session_id,
             use_recorder,
             ahr_output_file,
             task_manager_socket,
@@ -978,6 +1627,8 @@ impl NativeTuiHarness {
             rec_cols: DEFAULT_COLS,
             rec_rows: DEFAULT_ROWS,
             agent_launch_override: None,
+            qwen_launch: Mutex::new(None),
+            qwen_session_id: uuid::Uuid::new_v4().to_string(),
         }
     }
 
@@ -986,6 +1637,7 @@ impl NativeTuiHarness {
     /// with `use_recorder` (the native-TUI question/consent path).
     pub fn set_agent_launch_override(&mut self, launch: Option<ResolvedAgentLaunch>) {
         self.agent_launch_override = launch;
+        *self.qwen_launch.lock().unwrap() = None;
     }
 
     /// The shell WORDS that launch the agent CLI inside the recorder's agent
@@ -1021,6 +1673,11 @@ impl NativeTuiHarness {
                 | AgentType::Goose
                 | AgentType::OpenCode
         )
+    }
+
+    /// Return the launch-owned Qwen session ID when this is a Qwen harness.
+    pub fn qwen_session_id(&self) -> Option<&str> {
+        matches!(self.agent_type, AgentType::Qwen).then_some(self.qwen_session_id.as_str())
     }
 
     /// Enable/disable the recorder's unattended native-TUI question pipe. Set by
@@ -1072,6 +1729,8 @@ impl NativeTuiHarness {
         if !self.capture_terminal_output {
             return Vec::new();
         }
+
+        self.drain_pty_output();
 
         let matcher = match &self.output_matcher {
             Some(m) => m,
@@ -1150,7 +1809,71 @@ impl NativeTuiHarness {
     /// This is useful for debugging and detailed analysis of what was
     /// captured from the terminal.
     pub fn get_captured_output(&self) -> Vec<String> {
+        self.drain_pty_output();
         self.captured_output.lock().unwrap().clone()
+    }
+
+    /// Project a finalized recorder-backed PTY stream into the same line buffer
+    /// consumed by [`Self::get_output_matcher_events`].
+    ///
+    /// Recorder mode owns the agent PTY, so the direct reader cannot observe its
+    /// bytes. The `.ahr` records are the durable, byte-perfect source. Replay them
+    /// through the recorder's production terminal state so cursor-addressed
+    /// repaints, scrollback, resize events, and alternate-screen exit are projected
+    /// as settled terminal rows rather than raw write fragments. Call this only
+    /// after recorder cleanup has finalized the file.
+    fn project_finalized_recorder_output(&self) -> Result<usize> {
+        anyhow::ensure!(
+            self.use_recorder,
+            "recorder output projection requires recorder mode"
+        );
+        let path = self
+            .ahr_output_file
+            .as_deref()
+            .context("recorder output projection requires an AHR output file")?;
+        let mut reader = ah_recorder::AhrReader::new(path)
+            .with_context(|| format!("open finalized recorder output {}", path.display()))?;
+        let events = reader
+            .read_all_events()
+            .with_context(|| format!("read finalized recorder output {}", path.display()))?;
+        let mut terminal = ah_recorder::TerminalState::new(
+            ah_agents::native_tui_question::SCREEN_ROWS,
+            ah_agents::native_tui_question::SCREEN_COLS,
+        );
+        let mut data_bytes = 0usize;
+        for event in events {
+            match event {
+                ah_recorder::AhrEvent::Data { data, .. } => {
+                    data_bytes += data.len();
+                    terminal.process_data(&data);
+                }
+                ah_recorder::AhrEvent::Resize { cols, rows, .. } => {
+                    terminal.resize(cols, rows);
+                }
+                _ => {}
+            }
+        }
+        anyhow::ensure!(
+            data_bytes > 0,
+            "finalized recorder output contained no PTY data: {}",
+            path.display()
+        );
+
+        let lines = (0..terminal.total_output_lines_in_memory())
+            .map(ah_recorder::InMemoryLineIndex)
+            .map(|index| terminal.line_content(index))
+            .filter(|line| !line.trim().is_empty())
+            .collect::<Vec<_>>();
+        let line_count = lines.len();
+        *self.captured_output.lock().unwrap() = lines;
+        Ok(line_count)
+    }
+
+    /// Clear process-specific terminal state before starting another run.
+    fn reset_terminal_capture(&self) {
+        self.captured_output.lock().unwrap().clear();
+        self.captured_output_bytes.lock().unwrap().clear();
+        *self.pty_output_status.lock().unwrap() = None;
     }
 
     /// Initialize the harness (spawn proxy and agent).
@@ -1163,6 +1886,11 @@ impl NativeTuiHarness {
         if self.initialized.load(Ordering::Relaxed) {
             return Ok(());
         }
+
+        // Reset before any agent-specific early return. In particular, Grok's
+        // single-turn piped path never reaches direct PTY setup and must not
+        // retain output from a previous initialization of this harness.
+        self.reset_terminal_capture();
 
         info!(
             "Initializing NativeTuiHarness for agent {:?}",
@@ -1183,8 +1911,22 @@ impl NativeTuiHarness {
             );
         }
 
-        // Spawn the agent in native TUI mode
-        self.spawn_agent_pty().await?;
+        // Spawn the agent in native TUI mode. A failure can occur after the
+        // proxy or a recorder/PTY-side resource was created, so initialization
+        // owns a full rollback rather than relying on a caller to clean up an
+        // object that was never reported as initialized.
+        if let Err(spawn_error) = self.spawn_agent_pty().await {
+            let mut failures = vec![format!("spawn agent: {spawn_error:#}")];
+            if let Err(error) = self.kill_agent().await {
+                failures.push(format!("rollback agent: {error:#}"));
+            }
+            if let Err(error) = self.kill_proxy().await {
+                failures.push(format!("rollback proxy: {error:#}"));
+            }
+            self.effective_proxy_port.store(self.requested_proxy_port, Ordering::Release);
+            self.initialized.store(false, Ordering::Relaxed);
+            anyhow::bail!("native-TUI initialization failed: {}", failures.join("; "));
+        }
 
         // Note: Session watcher is started lazily in send_prompt()
 
@@ -1195,6 +1937,49 @@ impl NativeTuiHarness {
     }
 
     /// Start the LLM API Proxy in test-server mode.
+    /// Resolve Qwen once to the exact native or node-wrapped launch used by
+    /// every launch surface. A caller-supplied matrix pin has precedence;
+    /// otherwise the one initial PATH resolution is canonicalized and retained.
+    fn pinned_qwen_launch(&self) -> Result<ResolvedAgentLaunch> {
+        anyhow::ensure!(
+            matches!(self.agent_type, AgentType::Qwen),
+            "Qwen launch resolution requested for {:?}",
+            self.agent_type
+        );
+        if let Some(launch) = self.qwen_launch.lock().unwrap().clone() {
+            return Ok(launch);
+        }
+
+        let candidate = match &self.agent_launch_override {
+            Some(launch) => launch.clone(),
+            None => ResolvedAgentLaunch::native(
+                which::which("qwen").context("resolve Qwen executable from PATH once")?,
+            ),
+        };
+        let pinned_program = candidate.single_program_path();
+        let canonical = dunce::canonicalize(pinned_program)
+            .with_context(|| format!("canonicalize Qwen program {}", pinned_program.display()))?;
+        let metadata = fs::metadata(&canonical)
+            .with_context(|| format!("inspect Qwen program {}", canonical.display()))?;
+        anyhow::ensure!(
+            metadata.is_file(),
+            "Qwen program is not a regular file: {}",
+            canonical.display()
+        );
+        canonical.to_str().context("canonical Qwen program path is not valid UTF-8")?;
+        let launch = if candidate.is_node_wrapped() {
+            anyhow::ensure!(
+                candidate.program == Path::new("node") && candidate.prefix_args.len() == 1,
+                "pinned Qwen node launch has an unexpected shape: {}",
+                candidate.describe()
+            );
+            ResolvedAgentLaunch::node_wrapped(canonical)
+        } else {
+            ResolvedAgentLaunch::native(canonical)
+        };
+        *self.qwen_launch.lock().unwrap() = Some(launch.clone());
+        Ok(launch)
+    }
     async fn start_proxy(&self) -> Result<()> {
         let requested_proxy_port = self.requested_proxy_port;
         if requested_proxy_port == 0 {
@@ -1228,11 +2013,21 @@ impl NativeTuiHarness {
             .arg("--agent-type")
             .arg(self.agent_type.proxy_agent_type());
 
-        // A question test that records terminal bytes but never reaches the
-        // proxy failed during agent startup/input, before parser detection was
-        // possible. Keep a unique per-workspace request trace so timeout errors
-        // and persisted artifacts can state which side of that boundary failed.
-        if self.native_tui_question_flow {
+        // Keep a unique per-workspace request trace for native question flows
+        // and the packaged clients with exact live request-contract coverage.
+        // Diagnostics need to distinguish TUI input failure from parser failure;
+        // the live regressions additionally assert the provider endpoint and
+        // wire shape used by the installed Codex and Claude clients.
+        if self.native_tui_question_flow
+            || matches!(
+                self.agent_type,
+                AgentType::Codex
+                    | AgentType::ClaudeCode
+                    | AgentType::Gemini
+                    | AgentType::Qwen
+                    | AgentType::AntiGravity
+            )
+        {
             std_cmd
                 .arg("--request-log")
                 .arg(self.proxy_request_log_path())
@@ -1269,12 +2064,16 @@ impl NativeTuiHarness {
         // with a pinned build (M8 latest-version matrix) probing the bare name
         // would report the AMBIENT version, so the proxy would be told about a
         // build that never runs.
-        let version_probe = match &self.agent_launch_override {
-            Some(launch) => Some(launch.clone()),
-            None => self
-                .agent_type
-                .native_tui_binary()
-                .map(|name| ResolvedAgentLaunch::native(PathBuf::from(name))),
+        let version_probe = if matches!(self.agent_type, AgentType::Qwen) {
+            Some(self.pinned_qwen_launch()?)
+        } else {
+            match &self.agent_launch_override {
+                Some(launch) => Some(launch.clone()),
+                None => self
+                    .agent_type
+                    .native_tui_binary()
+                    .map(|name| ResolvedAgentLaunch::native(PathBuf::from(name))),
+            }
         };
         if let Some(launch) = version_probe {
             if let Some(version) = crate::version_matrix::probe_launch_version(&launch) {
@@ -1314,9 +2113,18 @@ impl NativeTuiHarness {
             std_cmd.env("RUST_LOG", "info,amp_proto=debug");
         }
 
-        // Spawn the proxy
-        let proxy =
-            ProxyHandle::spawn(std_cmd, requested_proxy_port, self.scenario_path.clone()).await?;
+        // Gemini's normalized request log proves the playback contract. Preserve
+        // the proxy process output as well so the live tests can independently
+        // prove that the native GenerateContent route handled the request.
+        let process_log_path = matches!(self.agent_type, AgentType::Gemini | AgentType::Qwen)
+            .then(|| self.proxy_process_log_path());
+        let proxy = ProxyHandle::spawn_with_log(
+            std_cmd,
+            requested_proxy_port,
+            self.scenario_path.clone(),
+            process_log_path,
+        )
+        .await?;
 
         // Wait for proxy to be ready
         proxy.wait_ready().await?;
@@ -1385,34 +2193,92 @@ impl NativeTuiHarness {
         // Set the current directory
         cmd.cwd(&self.working_dir);
 
-        // Spawn the child process
-        let child = pair.slave.spawn_command(cmd).context("Failed to spawn agent in PTY")?;
+        // Direct Codex, Claude, Gemini, Qwen, and Copilot input is readiness-gated
+        // on the rendered composer, so each needs a reader even when callers did
+        // not request general output matching. The captured bytes remain isolated
+        // inside this harness.
+        let needs_composer_readiness_reader = matches!(
+            self.agent_type,
+            AgentType::Codex
+                | AgentType::ClaudeCode
+                | AgentType::Gemini
+                | AgentType::Qwen
+                | AgentType::Copilot
+        );
+        let needs_output_reader = self.capture_terminal_output || needs_composer_readiness_reader;
+
+        // Acquire every fallible PTY-side resource before starting the agent.
+        // Once the child exists, no setup error may return without tracking and
+        // terminating it. Unix readers are explicitly nonblocking so teardown
+        // never depends on every descendant closing an inherited slave.
+        if needs_output_reader {
+            configure_cancellable_pty_reader(pair.master.as_ref())?;
+        }
+        let writer = pair.master.take_writer().context("Failed to get PTY writer")?;
+        let reader = needs_output_reader
+            .then(|| pair.master.try_clone_reader().context("Failed to get PTY reader"))
+            .transpose()?;
+
+        // Start the reader before the agent so no startup paint is lost. The
+        // explicit child-spawn error arm below stops and joins it before any
+        // handle can leave scope; dropping a JoinHandle would detach it.
+        let reader_thread = reader
+            .map(|reader| {
+                spawn_pty_output_reader(
+                    format!("native-tui-{:?}-pty-reader", self.agent_type),
+                    reader,
+                    Arc::clone(&self.captured_output_bytes),
+                    Arc::clone(&self.pty_output_status),
+                    (!self.capture_terminal_output).then_some(COMPOSER_READINESS_CAPTURE_LIMIT),
+                )
+            })
+            .transpose()?;
+
+        // Spawn the child only after setup above cannot fail.
+        let child = match pair.slave.spawn_command(cmd) {
+            Ok(child) => child,
+            Err(error) => {
+                // Close every PTY endpoint before joining on platforms whose
+                // reader is released by handle closure (notably ConPTY).
+                drop(writer);
+                drop(pair);
+                if let Some(reader_thread) = reader_thread {
+                    reader_thread
+                        .join()
+                        .context("join PTY output reader after agent child failed to spawn")?;
+                }
+                return Err(error).context("Failed to spawn agent in PTY");
+            }
+        };
 
         info!(
             "Agent spawned in PTY (cols={}, rows={})",
             DEFAULT_COLS, DEFAULT_ROWS
         );
 
-        // Take the writer for sending input
-        let writer = pair.master.take_writer().context("Failed to get PTY writer")?;
-
-        // Optionally take the reader for capturing output
-        if self.capture_terminal_output {
-            let reader = pair.master.try_clone_reader().context("Failed to get PTY reader")?;
-            *self.pty_reader.lock().unwrap() = Some(reader);
-        }
-
         *self.pty_master.lock().unwrap() = Some(pair.master);
         *self.pty_child.lock().unwrap() = Some(child);
         *self.pty_writer.lock().unwrap() = Some(writer);
+        *self.pty_output_thread.lock().unwrap() = reader_thread;
 
-        // Give the agent time to start up and render its UI.
-        // TUI applications need time to initialize their terminal state before
-        // they can accept input.
-        tokio::time::sleep(Duration::from_millis(2000)).await;
+        // Qwen submission is gated on a rendered Ink composer, so no guessed
+        // startup delay belongs in its launch contract.
+        if matches!(self.agent_type, AgentType::Qwen) {
+            tokio::task::yield_now().await;
+        } else {
+            let startup_wait = if matches!(
+                self.agent_type,
+                AgentType::Codex | AgentType::ClaudeCode | AgentType::Gemini
+            ) {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_millis(2000)
+            };
+            tokio::time::sleep(startup_wait).await;
+        }
 
         // If capturing output, start reading from the PTY
-        if self.capture_terminal_output {
+        if needs_output_reader {
             self.drain_pty_output();
         }
 
@@ -1573,7 +2439,13 @@ impl NativeTuiHarness {
             headless: true, // Always headless for automated tests
             cols: Some(self.rec_cols),
             rows: Some(self.rec_rows),
-            agent_software: Some(self.agent_type.binary_name().to_string()),
+            // Recorder-side native session ingestion dispatches on the stable
+            // software identity, never on whichever executable alias happened
+            // to resolve on this host. Goose commonly launches through
+            // `goose-local`, which is not an AgentSoftware name; labeling that
+            // alias disabled its sessions.db watcher and degraded the AHR to PTY
+            // bytes only.
+            agent_software: canonical_recorder_agent_software(self.agent_type),
             native_tui_auto_answer: self.native_tui_auto_answer,
             no_monitoring,
             env_vars,
@@ -1594,30 +2466,18 @@ impl NativeTuiHarness {
         // Store the recorder handle
         *self.recorder.lock().unwrap() = Some(recorder);
 
-        // Give the agent time to start up and render its UI before any input is
-        // injected. Codex 0.128's native TUI loads skills/config and paints its
-        // composer over several seconds; injecting the prompt before it is ready
-        // drops the keystrokes and no turn (and no session file) is ever started.
-        // Claude Code likewise loads its full TUI (marketplace/plugins banner,
-        // model line) after clearing the onboarding-skip gates before its composer
-        // accepts input — under the recorder it needs the same generous settle, or
-        // the prompt is dropped and no session `.jsonl` is ever created ("Failed to
-        // find session file").
+        // Preserve established startup settles for agents that do not yet expose
+        // a reliable readiness signal. Codex and Claude deliberately use zero
+        // here: `send_prompt` waits for their actual rendered composers before it
+        // injects anything, so correctness does not depend on a guessed delay.
         let startup_wait = match self.agent_type {
-            // Gemini's Ink TUI does auth + MCP init + sandbox setup before its
-            // composer accepts input; it needs a longer settle than Codex/Claude or
-            // the injected prompt is dropped and the composer stays empty. Qwen
-            // (Gemini-CLI fork) has the same Ink startup cost, so it gets the same
-            // generous settle.
-            AgentType::Gemini => Duration::from_millis(12000),
-            // Qwen no longer relies on a guessed startup delay. Both recorder
-            // prompt paths gate on its actual mounted composer before injecting.
-            AgentType::Qwen => Duration::from_millis(2000),
-            // Copilot's Ink TUI runs offline detection, workspace init (session
-            // store), IDE-lock scan, and skill/LSP setup before its composer
-            // accepts input; under the recorder it needs a generous settle or the
-            // injected prompt is dropped and no turn is ever started.
-            AgentType::Copilot => Duration::from_millis(12000),
+            // Gemini joins Codex and Claude on the rendered-screen gate below;
+            // correctness no longer depends on a guessed Ink startup delay.
+            AgentType::Gemini | AgentType::Qwen => Duration::ZERO,
+            // Copilot joins the rendered-screen gate below; correctness no
+            // longer depends on waiting a guessed amount of time for its Ink
+            // composer to mount.
+            AgentType::Copilot => Duration::ZERO,
             // OpenCode's interactive TUI (RA-OpenCode consent path, recorder only)
             // performs a one-time SQLite DB migration on a fresh HOME and boots its
             // Bubble Tea UI before the composer accepts input; under the recorder it
@@ -1651,7 +2511,9 @@ impl NativeTuiHarness {
             // screen-gated typed prompt (the real readiness wait is the screen gate in
             // `send_cursor_prompt_screen_gated`).
             AgentType::Cursor => Duration::from_millis(8000),
-            AgentType::Codex | AgentType::ClaudeCode => Duration::from_millis(5000),
+            // Codex and Claude use live screen gates;
+            // no guessed startup sleep participates in correctness.
+            AgentType::Codex | AgentType::ClaudeCode => Duration::ZERO,
             _ => Duration::from_millis(2000),
         };
         tokio::time::sleep(startup_wait).await;
@@ -1659,34 +2521,24 @@ impl NativeTuiHarness {
         Ok(())
     }
 
-    /// Drain available output from the PTY and store it.
-    ///
-    /// This method reads any available output from the PTY reader without
-    /// blocking and stores it for later processing by the output matcher.
+    /// Project bytes already captured by the dedicated PTY reader thread into
+    /// lines without ever reading the PTY on this async task.
     fn drain_pty_output(&self) {
-        let mut reader_guard = self.pty_reader.lock().unwrap();
-        if let Some(ref mut reader) = *reader_guard {
-            let mut buffer = [0u8; 4096];
-            loop {
-                // Try to read without blocking
-                match reader.read(&mut buffer) {
-                    Ok(0) => break, // EOF
-                    Ok(n) => {
-                        let text = String::from_utf8_lossy(&buffer[..n]);
-                        let mut output = self.captured_output.lock().unwrap();
-                        for line in text.lines() {
-                            trace!("Captured PTY line: {}", line);
-                            output.push(line.to_string());
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(e) => {
-                        trace!("Error reading PTY: {}", e);
-                        break;
-                    }
-                }
+        let text = {
+            let mut bytes = self.captured_output_bytes.lock().unwrap();
+            // OpenCode and Grok use native single-turn subprocesses with piped
+            // stdout/stderr instead of a PTY reader. Their output is already in
+            // `captured_output`; an empty PTY projection must not erase it.
+            if bytes.is_empty() {
+                return;
             }
+            String::from_utf8_lossy(bytes.make_contiguous()).into_owned()
+        };
+        let lines = text.lines().map(str::to_string).collect::<Vec<_>>();
+        for line in &lines {
+            trace!("Captured PTY line: {}", line);
         }
+        *self.captured_output.lock().unwrap() = lines;
     }
 
     /// Build the command for launching the agent in native TUI mode.
@@ -1728,82 +2580,37 @@ impl NativeTuiHarness {
                 // Note: We don't spawn here - the command will be spawned in send_opencode_run_command()
             }
             AgentType::Codex => {
-                // Codex native mode
-                let base_url = format!("http://localhost:{proxy_port}/v1");
-                let codex_home = self.working_dir.join(".codex");
-                fs::create_dir_all(&codex_home).context("Failed to create CODEX_HOME directory")?;
-                cmd.env("OPENAI_BASE_URL", &base_url);
-                cmd.env("OPENAI_API_BASE", &base_url);
-                cmd.env("CODEX_API_BASE", &base_url);
-                cmd.env("OPENAI_API_KEY", "test-session");
-                cmd.env("CODEX_API_KEY", "test-session");
-                cmd.env("CODEX_HOME", &codex_home);
-                cmd.env("HOME", &self.working_dir);
+                // ACP executable resolution is intentionally separate:
+                // `AgentType::Codex::binary_name()` remains `codex-acp`, while
+                // every native terminal path is materialized from this real
+                // `codex` launch representation.
+                cmd = self.native_codex_launch()?.command_builder();
             }
             AgentType::ClaudeCode => {
-                // Claude Code native mode - use native `claude` binary
-                // Note: claude-agent-acp is the ACP wrapper, native is just `claude`
-                let base_url = format!("http://localhost:{proxy_port}");
-                // Pre-populate `.claude.json` in the per-test HOME so claude
-                // skips the interactive onboarding / trust-dialog /
-                // API-key-approval screens. Without this, claude under PTY
-                // sits on the welcome screen indefinitely and the harness
-                // hangs before any HTTP request flows. Mirrors
-                // `ah-agents::claude::setup_onboarding_skip`.
-                if let Err(e) = write_claude_onboarding_skip(
-                    &self.working_dir,
-                    &self.working_dir,
-                    "test-session",
-                ) {
-                    warn!(
-                        "Failed to pre-write claude onboarding-skip config; \
-                         claude may hang on the welcome screen: {}",
-                        e
-                    );
-                }
-                cmd = CommandBuilder::new("claude");
-                cmd.env("ANTHROPIC_BASE_URL", &base_url);
-                cmd.env("ANTHROPIC_API_KEY", "test-session");
-                // claude-code's startup makes a slow blocking call to its
-                // statsig/telemetry endpoint (api.anthropic.com is not
-                // reachable through the test proxy). Without this kill
-                // switch, claude sits ~120s on that request before
-                // responding to the first prompt — and the test watchdog
-                // kills the run long before any HTTP request reaches the
-                // proxy. See agent_launcher::spawn_claude_code_agent for
-                // the original commentary; the same workaround applies
-                // verbatim here.
-                cmd.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
-                // Give each Claude invocation its own HOME so per-session
-                // state files under ~/.claude/ don't contend across runs.
-                // Claude reads `~/.claude` from `HOME` on Unix and from
-                // `USERPROFILE` on Windows; set both for isolation.
-                cmd.env("HOME", &self.working_dir);
-                cmd.env("USERPROFILE", &self.working_dir);
-                // Defensive override for the Nix dev-shell's wrapper bug
-                // (see agent_launcher.rs for the long-form explanation).
-                if std::env::var_os("CLAUDE_CODE_EXECUTABLE").is_none() {
-                    if let Some(path) = crate::agent_launcher::find_compatible_claude_binary() {
-                        cmd.env("CLAUDE_CODE_EXECUTABLE", path);
-                    }
-                }
-
-                // If we have a seeded session, use --continue to load it
-                // This enables session continuation testing where historical events
-                // are pre-written to the session file
-                if let Some(ref session_id) = self.seeded_session_id {
-                    info!("Using seeded session for Claude Code: {}", session_id);
-                    cmd.arg("--continue");
-                    cmd.arg(session_id);
-                }
+                // ACP executable resolution remains separate: native coverage
+                // always runs the packaged `claude` TUI through the launch
+                // shared with the recorder transport.
+                cmd = self.native_claude_launch()?.command_builder();
             }
             AgentType::Goose => {
-                // Goose native mode
+                // Goose native mode. HOME alone is insufficient: etcetera
+                // honors ambient XDG/APPDATA values, and Goose 1.28 gives
+                // GOOSE_PATH_ROOT even higher precedence. Mirror the production
+                // Goose launcher so the live harness can never touch developer
+                // session state.
                 let host = format!("http://localhost:{proxy_port}");
                 cmd.env("GOOSE_PROVIDER", "openai");
                 cmd.env("GOOSE_MODEL", "gpt-4o");
                 cmd.env("OPENAI_HOST", &host);
                 cmd.env("OPENAI_API_KEY", "test-session");
+                cmd.env("GOOSE_TELEMETRY_OFF", "1");
+                for (key, value) in goose_isolated_home_env(&self.working_dir) {
+                    cmd.env(key, value);
+                }
+                cmd.env(
+                    GOOSE_PATH_ROOT_ENV_VAR,
+                    goose_isolated_path_root(&self.working_dir),
+                );
             }
             AgentType::Grok => {
                 // Grok native TUI mode with isolated state and local proxy auth.
@@ -1825,39 +2632,14 @@ impl NativeTuiHarness {
                 cmd.arg("--no-subagents");
             }
             AgentType::Gemini => {
-                // Gemini native TUI: point at the mock proxy, isolate config under
-                // the per-test HOME, and skip onboarding + workspace trust.
-                let base_url = format!("http://localhost:{proxy_port}");
-                if let Err(e) = write_gemini_onboarding_skip(&self.working_dir) {
-                    warn!("Failed to pre-write gemini onboarding-skip settings: {}", e);
-                }
-                cmd = CommandBuilder::new("gemini");
-                cmd.env("HOME", &self.working_dir);
-                cmd.env("USERPROFILE", &self.working_dir);
-                cmd.env("GEMINI_API_KEY", "test-session");
-                cmd.env("GOOGLE_GEMINI_BASE_URL", &base_url);
-                cmd.env("GEMINI_CLI_TRUST_WORKSPACE", "true");
+                // Gemini's direct and recorder transports deliberately share one
+                // canonical isolated launch representation.
+                cmd = self.native_gemini_launch()?.command_builder();
             }
             AgentType::Qwen => {
-                // Qwen native TUI (Gemini-CLI fork): point at the mock proxy, isolate
-                // config under the per-test HOME, and skip onboarding + workspace
-                // trust. Unlike Gemini's native `generateContent`, qwen-code speaks
-                // an OpenAI-compatible API and reads OPENAI_BASE_URL/OPENAI_API_KEY.
-                // The base URL MUST include the `/v1` suffix (OpenAI clients append
-                // `/chat/completions`): the mock proxy serves `/v1/chat/completions`
-                // (and aliases qwen/DashScope's `/compatible-mode/v1/...`), so a bare
-                // host yields 404s (mirrors Codex's `.../v1`).
-                let base_url = format!("http://localhost:{proxy_port}/v1");
-                if let Err(e) = write_qwen_onboarding_skip(&self.working_dir) {
-                    warn!("Failed to pre-write qwen onboarding-skip settings: {}", e);
-                }
-                cmd = CommandBuilder::new("qwen");
-                enable_qwen_tui_colors(&mut cmd);
-                cmd.env("HOME", &self.working_dir);
-                cmd.env("USERPROFILE", &self.working_dir);
-                cmd.env("OPENAI_API_KEY", "test-session");
-                cmd.env("OPENAI_BASE_URL", &base_url);
-                cmd.env("GEMINI_CLI_TRUST_WORKSPACE", "true");
+                // Direct and recorder Qwen transports materialize the same exact
+                // executable, argv, provider, state, and credential contract.
+                cmd = self.native_qwen_launch()?.command_builder();
             }
             AgentType::Copilot => {
                 // Copilot native TUI over BYOK (no GitHub auth): point at the mock
@@ -1880,7 +2662,7 @@ impl NativeTuiHarness {
                 cmd.env("USERPROFILE", &self.working_dir);
                 cmd.env("COPILOT_PROVIDER_BASE_URL", &base_url);
                 cmd.env("COPILOT_PROVIDER_API_KEY", "test");
-                cmd.env("COPILOT_MODEL", "gpt-4o");
+                cmd.env("COPILOT_MODEL", COPILOT_NATIVE_SMOKE_MODEL);
                 cmd.env("COPILOT_PROVIDER_WIRE_API", "completions");
                 cmd.env("COPILOT_OFFLINE", "true");
             }
@@ -1957,7 +2739,7 @@ impl NativeTuiHarness {
     ///
     /// - **OpenCode**: Uses `opencode-local` with config environment variable
     /// - **ClaudeCode**: Uses `claude` with Anthropic API environment variables
-    /// - **Codex**: Uses `codex-acp` with OpenAI API environment variables
+    /// - **Codex**: Uses the real `codex` TUI with an isolated Responses provider
     /// - **Goose**: Uses `goose-local` with OpenAI-style environment variables
     /// - **MockAgent**: Returns an error (native TUI mode not supported)
     ///
@@ -2012,146 +2794,9 @@ impl NativeTuiHarness {
                     self.agent_launch_words(self.agent_type.binary_name())
                 ))
             }
-            AgentType::ClaudeCode => {
-                // Claude Code needs Anthropic API environment, plus the
-                // anti-hang env vars described in the matching branch of
-                // `build_agent_command` above (telemetry kill-switch,
-                // per-test HOME, and the Nix-wrapper executable override).
-                //
-                // CRITICAL: the recorder path (this string builder) does NOT go
-                // through `build_agent_command`, so it must write the
-                // onboarding-skip `.claude.json` itself. Without it, real claude
-                // launches into a FRESH config and blocks on the theme picker →
-                // API-key approval → login menu, never reaching the actual
-                // AskUserQuestion (and the recognizer can even false-match the
-                // numbered theme menu as a "question").
-                //
-                // Claude Code IGNORES `HOME` for its config/session storage — it
-                // uses `CLAUDE_CONFIG_DIR` (falling back to the developer's REAL
-                // ~/.claude). So HOME-based isolation silently leaks into (and
-                // reads onboarding state from) the real ~/.claude. We isolate via
-                // `CLAUDE_CONFIG_DIR=<working_dir>/.claude`: the onboarding-skip
-                // config is written INSIDE it (`.claude.json`), the trust/project
-                // key is the CWD (`working_dir`), and sessions land in
-                // `<working_dir>/.claude/projects/<encoded-cwd>` where
-                // `get_session_directory` looks. HOME is still set for good measure.
-                let config_dir = self.working_dir.join(".claude");
-                if let Err(e) =
-                    write_claude_onboarding_skip(&config_dir, &self.working_dir, "test-session")
-                {
-                    warn!(
-                        "Failed to pre-write claude onboarding-skip config; \
-                         claude may hang on the welcome/login screen: {}",
-                        e
-                    );
-                }
-                let base_url = format!("http://localhost:{proxy_port}");
-                let home_str = self.working_dir.to_string_lossy().to_string();
-                let config_dir_str = config_dir.to_string_lossy().to_string();
-                let executable_env =
-                    if let Some(path) = crate::agent_launcher::find_compatible_claude_binary() {
-                        format!(
-                            " CLAUDE_CODE_EXECUTABLE={}",
-                            shell_escape::escape(path.to_string_lossy().into_owned().into())
-                        )
-                    } else {
-                        String::new()
-                    };
-                // `--dangerously-skip-permissions`: after real Claude answers the
-                // AskUserQuestion it proceeds to the scripted post-answer `runCmd`
-                // (a Bash tool call), which Claude otherwise GATES behind a
-                // tool-permission prompt ("Do you want to proceed? 1. Yes / 2. …").
-                // That gate is NOT the agent question under test — it blocks the
-                // continuation-proof command from ever running (notes.md stays
-                // unwritten → continued=false). Skipping tool permissions lets the
-                // genuine AskUserQuestion round-trip complete end-to-end; the
-                // question itself is unaffected (it is a genuine question, not a
-                // permission gate).
-                let mut cmd = format!(
-                    "ANTHROPIC_BASE_URL={} ANTHROPIC_API_KEY=test-session \
-                     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 CLAUDE_CONFIG_DIR={} \
-                     HOME={} USERPROFILE={}{} claude --dangerously-skip-permissions",
-                    shell_escape::escape(base_url.into()),
-                    shell_escape::escape(config_dir_str.into()),
-                    shell_escape::escape(home_str.clone().into()),
-                    shell_escape::escape(home_str.into()),
-                    executable_env,
-                );
-
-                // Add session continuation flag if we have a seeded session
-                if let Some(ref session_id) = self.seeded_session_id {
-                    cmd.push_str(&format!(
-                        " --continue {}",
-                        shell_escape::escape(session_id.into())
-                    ));
-                }
-
-                Ok(cmd)
-            }
-            AgentType::Codex => {
-                let base_url = format!("http://localhost:{proxy_port}/v1");
-                if self.native_tui_question_flow {
-                    // Native-TUI question path (Agent-Question-Automation M12): launch
-                    // the REAL native `codex` interactive TUI (NOT `codex-acp`, which
-                    // is a stdio ACP JSON-RPC server with no terminal UI and therefore
-                    // can never render a question). Point it at the mock proxy via a
-                    // custom OpenAI-compatible model provider (the same shape
-                    // ah-agents::codex uses), and disable approvals/sandbox so it runs
-                    // unattended under the recorder. Plan-mode entry is driven
-                    // separately by the CM0 enterPlanMode event
-                    // (resolved_native_mode_entries / inject_mode_entry).
-                    let codex_home = self.working_dir.join(".codex");
-                    let _ = fs::create_dir_all(&codex_home);
-                    // Pre-trust the working directory so codex 0.128 skips its
-                    // interactive "Do you trust the contents of this directory?"
-                    // startup dialog — otherwise codex sits on that prompt under
-                    // the recorder PTY, never sends a request to the mock proxy,
-                    // and no session/rollout file is ever written.
-                    self.write_codex_trust_config(&codex_home)?;
-                    let home = self.working_dir.to_string_lossy().to_string();
-                    let provider = format!(
-                        "model_providers.aharbor={{ name = \"aharbor\", base_url = \"{base_url}\", \
-                         env_key = \"OPENAI_API_KEY\", wire_api = \"responses\" }}"
-                    );
-                    // Apply any resolved LaunchFlag mode-entry (Agent-Capability-Model
-                    // CM0) on the codex command line — for Codex this is
-                    // `-c features.default_mode_request_user_input=true`, which makes
-                    // `request_user_input` available in the default collaboration mode
-                    // (codex-cli 0.128.0). Applied at LAUNCH, not injected into the PTY.
-                    let launch_flags = self.resolved_launch_flag_args();
-                    let launch_flag_suffix = if launch_flags.is_empty() {
-                        String::new()
-                    } else {
-                        format!(
-                            " {}",
-                            launch_flags
-                                .into_iter()
-                                .map(|arg| shell_escape::escape(arg.into()).into_owned())
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                        )
-                    };
-                    Ok(format!(
-                        "OPENAI_API_KEY=test-session CODEX_API_KEY=test-session \
-                         OPENAI_BASE_URL={base} CODEX_HOME={home_esc}/.codex HOME={home_esc} codex \
-                         -c {provider} \
-                         -c model_provider=\"aharbor\" \
-                         -c model=\"gpt-5.2-codex\" \
-                         -c approval_policy=\"never\" \
-                         -c sandbox_mode=\"danger-full-access\"{launch_flag_suffix}",
-                        base = shell_escape::escape(base_url.clone().into()),
-                        home_esc = shell_escape::escape(home.clone().into()),
-                        provider = shell_escape::escape(provider.into()),
-                    ))
-                } else {
-                    // Non-question native path keeps the historical codex-acp wrapper.
-                    Ok(format!(
-                        "OPENAI_BASE_URL={} CODEX_API_KEY=test-session {}",
-                        shell_escape::escape(base_url.into()),
-                        self.agent_type.binary_name()
-                    ))
-                }
-            }
+            AgentType::ClaudeCode => Ok(self.native_claude_launch()?.shell_command()),
+            AgentType::Codex => Ok(self.native_codex_launch()?.shell_command()),
+            AgentType::Gemini => Ok(self.native_gemini_launch()?.shell_command()),
             AgentType::Goose => {
                 // Goose needs OpenAI-style environment.
                 //
@@ -2167,6 +2812,7 @@ impl NativeTuiHarness {
                 // native path (no recorder) goose keeps its default mode so the
                 // session completes without a dialog.
                 let host = format!("http://localhost:{proxy_port}");
+                let isolated_environment = goose_isolated_shell_prefix(&self.working_dir);
                 if self.use_recorder && self.native_tui_auto_answer {
                     // RA-Goose consent round-trip. First-hand from goose 1.28.0
                     // (goose-cli/src/session/mod.rs): the on-screen cliclack
@@ -2204,7 +2850,6 @@ impl NativeTuiHarness {
                         .unwrap()
                         .clone()
                         .unwrap_or_else(|| "Proceed with the task.".to_string());
-                    let home_str = self.working_dir.to_string_lossy().to_string();
                     // GOOSE_TELEMETRY_OFF=1 is LOAD-BEARING. Verified first-hand under
                     // a PTY: on a FRESH HOME (every test uses a fresh working dir),
                     // `goose run --interactive` FIRST renders an opt-in telemetry
@@ -2219,18 +2864,18 @@ impl NativeTuiHarness {
                     // "Goose would like to call the above tool, do you allow?" cliclack
                     // select renders for the recorder pipe to answer "Allow".
                     Ok(format!(
-                        "GOOSE_MODE=approve GOOSE_TELEMETRY_OFF=1 AH_CMDTRACE_LOG=0 \
+                        "{isolated_environment} GOOSE_MODE=approve GOOSE_TELEMETRY_OFF=1 AH_CMDTRACE_LOG=0 \
                          GOOSE_PROVIDER=openai GOOSE_MODEL=gpt-4o OPENAI_HOST={host} \
-                         OPENAI_API_KEY=test-session HOME={home} \
-                         {bin} run --interactive --text {prompt}",
+                         OPENAI_API_KEY=test-session {bin} run --interactive --text {prompt}",
                         host = shell_escape::escape(host.into()),
-                        home = shell_escape::escape(home_str.into()),
                         bin = self.agent_launch_words(self.agent_type.binary_name()),
                         prompt = shell_escape::escape(prompt.into()),
                     ))
                 } else {
                     Ok(format!(
-                        "GOOSE_PROVIDER=openai GOOSE_MODEL=gpt-4o OPENAI_HOST={} OPENAI_API_KEY=test-session {}",
+                        "{isolated_environment} GOOSE_TELEMETRY_OFF=1 GOOSE_PROVIDER=openai \
+                         GOOSE_MODEL=gpt-4o OPENAI_HOST={} OPENAI_API_KEY=test-session \
+                         {}",
                         shell_escape::escape(host.into()),
                         self.agent_launch_words(self.agent_type.binary_name())
                     ))
@@ -2271,73 +2916,7 @@ impl NativeTuiHarness {
                     shell_escape::escape(home_str.into()),
                 ))
             }
-            AgentType::Gemini => {
-                // Gemini native TUI: mock-proxy base URL, isolated config under the
-                // per-test HOME, onboarding + workspace-trust skipped.
-                //
-                // Approval mode `--yolo` (source-backed against gemini-cli v0.40.1):
-                // yolo does NOT blanket-auto-answer `ask_user`. Its policy
-                // (`packages/core/src/policy/policies/yolo.toml`) has an EXPLICIT
-                // high-priority rule keeping `ask_user` interactive even in YOLO
-                // ("Ask-user tool always requires user interaction", decision
-                // =ask_user=, interactive=true), so the genuine `ask_user` picker
-                // still RENDERS for the recorder pipe to answer — while every OTHER
-                // tool falls to the `*` → allow rule, so the post-answer
-                // `run_shell_command` (the echo → notes.md) is AUTO-APPROVED with no
-                // second consent surface. Under `--approval-mode auto_edit` `ask_user`
-                // also renders, but the echo raises a `run_shell_command` approval the
-                // pipe must additionally answer; `--yolo` removes that second surface
-                // so the round-trip's continuation (notes.md write) is deterministic.
-                // (The earlier "yolo auto-answers ask_user" observation predated the
-                // `kind`→`type` args fix, when `ask_user` could not render in ANY mode.)
-                let base_url = format!("http://localhost:{proxy_port}");
-                if let Err(e) = write_gemini_onboarding_skip(&self.working_dir) {
-                    warn!("Failed to pre-write gemini onboarding-skip settings: {}", e);
-                }
-                let home_str = self.working_dir.to_string_lossy().to_string();
-                Ok(format!(
-                    "HOME={} USERPROFILE={} GEMINI_API_KEY=test-session \
-                     GOOGLE_GEMINI_BASE_URL={} GEMINI_CLI_TRUST_WORKSPACE=true \
-                     {} --yolo",
-                    shell_escape::escape(home_str.clone().into()),
-                    shell_escape::escape(home_str.into()),
-                    shell_escape::escape(base_url.into()),
-                    self.agent_launch_words("gemini"),
-                ))
-            }
-            AgentType::Qwen => {
-                // Qwen native TUI (Gemini-CLI fork): mock-proxy base URL over the
-                // OpenAI-compatible surface (OPENAI_BASE_URL/OPENAI_API_KEY, NOT
-                // Gemini's GOOGLE_GEMINI_BASE_URL), isolated config under the
-                // per-test HOME, onboarding + workspace-trust skipped.
-                //
-                // Approval mode `--yolo` (inherited from gemini-cli): yolo does NOT
-                // blanket-auto-answer `ask_user`. The Gemini-lineage policy keeps
-                // `ask_user` interactive even in YOLO ("Ask-user tool always requires
-                // user interaction"), so the genuine `ask_user` picker still RENDERS
-                // for the recorder pipe to answer — while every OTHER tool falls to
-                // the `*` → allow rule, so the post-answer `run_shell_command` (the
-                // echo → notes.md) is AUTO-APPROVED with no second consent surface.
-                // `--yolo` thus removes the second shell-approval surface so the
-                // round-trip's continuation (notes.md write) is deterministic.
-                // Base URL MUST include `/v1` (OpenAI clients append
-                // `/chat/completions`); the proxy serves `/v1/chat/completions`,
-                // so a bare host 404s. Mirrors Codex's `.../v1`.
-                let base_url = format!("http://localhost:{proxy_port}/v1");
-                if let Err(e) = write_qwen_onboarding_skip(&self.working_dir) {
-                    warn!("Failed to pre-write qwen onboarding-skip settings: {}", e);
-                }
-                let home_str = self.working_dir.to_string_lossy().to_string();
-                Ok(format!(
-                    "NO_COLOR= HOME={} USERPROFILE={} OPENAI_API_KEY=test-session \
-                     OPENAI_BASE_URL={} GEMINI_CLI_TRUST_WORKSPACE=true \
-                     {} --yolo",
-                    shell_escape::escape(home_str.clone().into()),
-                    shell_escape::escape(home_str.into()),
-                    shell_escape::escape(base_url.into()),
-                    self.agent_launch_words("qwen"),
-                ))
-            }
+            AgentType::Qwen => Ok(self.native_qwen_launch()?.shell_command()),
             AgentType::Copilot => {
                 // Copilot native TUI over BYOK (no GitHub auth) under the recorder.
                 // The base URL MUST end in `/v1` (the proxy serves
@@ -2354,7 +2933,7 @@ impl NativeTuiHarness {
                 let home_str = self.working_dir.to_string_lossy().to_string();
                 Ok(format!(
                     "HOME={} USERPROFILE={} COPILOT_PROVIDER_BASE_URL={} \
-                     COPILOT_PROVIDER_API_KEY=test COPILOT_MODEL=gpt-4o \
+                     COPILOT_PROVIDER_API_KEY=test COPILOT_MODEL={COPILOT_NATIVE_SMOKE_MODEL} \
                      COPILOT_PROVIDER_WIRE_API=completions COPILOT_OFFLINE=true \
                      {} --allow-all-paths --no-color",
                     shell_escape::escape(home_str.clone().into()),
@@ -2661,8 +3240,774 @@ impl NativeTuiHarness {
         self.ahr_output_file.as_deref()
     }
 
+    /// Encode a canonical workspace exactly like Qwen's
+    /// `packages/core/src/utils/paths.ts::sanitizeCwd`.
+    fn qwen_project_slug(workspace: &Path) -> Result<String> {
+        let workspace =
+            workspace.to_str().context("canonical Qwen workspace path is not valid UTF-8")?;
+        #[cfg(windows)]
+        let workspace = workspace.to_lowercase();
+        #[cfg(not(windows))]
+        let workspace = workspace.to_string();
+        Ok(workspace
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() {
+                    character
+                } else {
+                    '-'
+                }
+            })
+            .collect())
+    }
+
+    fn qwen_session_file_path(&self) -> Result<PathBuf> {
+        let workspace = dunce::canonicalize(&self.working_dir).with_context(|| {
+            format!("canonicalize Qwen workspace {}", self.working_dir.display())
+        })?;
+        Ok(workspace
+            .join(".qwen/projects")
+            .join(Self::qwen_project_slug(&workspace)?)
+            .join("chats")
+            .join(format!("{}.jsonl", self.qwen_session_id)))
+    }
+
+    /// Build the one isolated native Qwen launch used by direct PTY and
+    /// recorder transports.
+    ///
+    /// Qwen reads global configuration from `QWEN_HOME`, while
+    /// `QWEN_RUNTIME_DIR` is the output base below which it appends `projects`,
+    /// `tmp`, and `history`. Both point at the same validated state root here.
+    /// Explicit provider flags pin route and model. The credential remains in
+    /// the validated settings file, and empty environment overrides plus the
+    /// local `.env` boundary prevent ambient state from selecting another
+    /// provider.
+    fn native_qwen_launch(&self) -> Result<NativeAgentLaunch> {
+        let native_program = self
+            .agent_type
+            .native_tui_binary()
+            .context("Qwen has no native TUI executable")?;
+        anyhow::ensure!(
+            native_program == "qwen",
+            "Qwen native executable contract changed unexpectedly: {native_program}"
+        );
+
+        self.working_dir
+            .to_str()
+            .context("native Qwen workspace path is not valid UTF-8")?;
+        let canonical_workspace = dunce::canonicalize(&self.working_dir).with_context(|| {
+            format!("canonicalize Qwen workspace {}", self.working_dir.display())
+        })?;
+        let resolved_launch = self.pinned_qwen_launch()?;
+        let program = resolved_launch
+            .program
+            .to_str()
+            .context("Qwen launch program path is not valid UTF-8")?
+            .to_string();
+        let mut created_state_directories = Vec::new();
+        let mut created_state_files = Vec::new();
+        let state_setup = (|| -> Result<PathBuf> {
+            let qwen_dir = Self::ensure_qwen_state_directory(
+                &canonical_workspace.join(".qwen"),
+                "isolated Qwen state directory",
+                &mut created_state_directories,
+            )?;
+            anyhow::ensure!(
+                qwen_dir.starts_with(&canonical_workspace),
+                "isolated Qwen state escaped its workspace: state={} workspace={}",
+                qwen_dir.display(),
+                canonical_workspace.display()
+            );
+            let projects = Self::ensure_qwen_state_directory(
+                &qwen_dir.join("projects"),
+                "isolated Qwen projects directory",
+                &mut created_state_directories,
+            )?;
+            let project = Self::ensure_qwen_state_directory(
+                &projects.join(Self::qwen_project_slug(&canonical_workspace)?),
+                "isolated Qwen project directory",
+                &mut created_state_directories,
+            )?;
+            Self::ensure_qwen_state_directory(
+                &project.join("chats"),
+                "isolated Qwen chats directory",
+                &mut created_state_directories,
+            )?;
+            for (relative, description) in [
+                ("tmp", "isolated Qwen temp directory"),
+                ("history", "isolated Qwen history directory"),
+            ] {
+                Self::ensure_qwen_state_directory(
+                    &qwen_dir.join(relative),
+                    description,
+                    &mut created_state_directories,
+                )?;
+            }
+            // Validate pre-existing state before writing settings into it.
+            Self::validate_real_state_tree(&qwen_dir, "Qwen")?;
+            write_qwen_onboarding_skip(&canonical_workspace, &mut created_state_files)
+                .with_context(|| {
+                    format!("write Qwen onboarding config in {}", qwen_dir.display())
+                })?;
+            Ok(qwen_dir)
+        })();
+        let qwen_dir = match state_setup {
+            Ok(qwen_dir) => qwen_dir,
+            Err(setup_error) => {
+                let mut rollback_failures = Vec::new();
+                if let Err(error) = Self::rollback_qwen_state_files(&mut created_state_files) {
+                    rollback_failures.push(format!("files: {error:#}"));
+                }
+                if let Err(error) =
+                    Self::rollback_qwen_state_directories(&mut created_state_directories)
+                {
+                    rollback_failures.push(format!("directories: {error:#}"));
+                }
+                if !rollback_failures.is_empty() {
+                    anyhow::bail!(
+                        "Qwen state setup failed: {setup_error:#}; rollback failed: {}",
+                        rollback_failures.join("; ")
+                    );
+                }
+                return Err(setup_error).context("roll back partial Qwen state setup");
+            }
+        };
+
+        let qwen_home = qwen_dir
+            .to_str()
+            .context("canonical Qwen state path is not valid UTF-8")?
+            .to_string();
+        let base_url = format!("http://127.0.0.1:{}/v1", self.effective_proxy_port());
+        let mut environment = vec![
+            ("HOME".to_string(), qwen_home.clone()),
+            ("USERPROFILE".to_string(), qwen_home.clone()),
+            ("QWEN_HOME".to_string(), qwen_home.clone()),
+            ("QWEN_RUNTIME_DIR".to_string(), qwen_home),
+            ("TERM".to_string(), "xterm-256color".to_string()),
+            // An empty value is false in Qwen's `process.env["NO_COLOR"]`
+            // branch and overrides the test runner's inherited `NO_COLOR=1`.
+            // Qwen otherwise crashes its startup gradient before Ink
+            // can mount the composer.
+            ("NO_COLOR".to_string(), String::new()),
+            ("OPENAI_BASE_URL".to_string(), base_url.clone()),
+            (
+                "OPENAI_MODEL".to_string(),
+                QWEN_NATIVE_SMOKE_MODEL.to_string(),
+            ),
+            ("QWEN_DEFAULT_AUTH_TYPE".to_string(), "openai".to_string()),
+            ("QWEN_CODE_NO_RELAUNCH".to_string(), "true".to_string()),
+            // Qwen 0.19.9 otherwise starts a cosmetic provider side query
+            // after the semantic answer. Keep the isolated smoke turn to one
+            // bounded request and prevent background work during cleanup.
+            ("QWEN_DISABLE_AUTO_TITLE".to_string(), "1".to_string()),
+            (
+                "QWEN_CODE_SUPPRESS_YOLO_WARNING".to_string(),
+                "1".to_string(),
+            ),
+            ("GEMINI_CLI_TRUST_WORKSPACE".to_string(), "true".to_string()),
+            ("AH_CMDTRACE_LOG".to_string(), "0".to_string()),
+            ("STACKABLE_HOOKS_LOG".to_string(), "0".to_string()),
+        ];
+        for key in [
+            "OPENAI_API_KEY",
+            "QWEN_OAUTH",
+            "DASHSCOPE_API_KEY",
+            "QWEN_API_KEY",
+            "QWEN_BASE_URL",
+            "OPENAI_API_BASE",
+            "OPENAI_ORG_ID",
+            "OPENAI_PROJECT_ID",
+            "OPENAI_WEBHOOK_SECRET",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_MODEL",
+            "GEMINI_API_KEY",
+            "GEMINI_MODEL",
+            "GOOGLE_API_KEY",
+            "GOOGLE_MODEL",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "google_application_credentials",
+            "GOOGLE_CLOUD_ACCESS_TOKEN",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_PROJECT_ID",
+            "GOOGLE_CLOUD_QUOTA_PROJECT",
+            "GOOGLE_CLOUD_LOCATION",
+            "GOOGLE_GENAI_USE_VERTEXAI",
+            "GOOGLE_GENAI_USE_GCA",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "TAVILY_API_KEY",
+            "GOOGLE_SEARCH_ENGINE_ID",
+            "QWEN_CODE_TRUSTED_FOLDERS_PATH",
+            "QWEN_SANDBOX",
+            "QWEN_SANDBOX_IMAGE",
+            "QWEN_SANDBOX_PROXY_COMMAND",
+            "SANDBOX",
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            environment.push((key.to_string(), String::new()));
+        }
+        environment.extend([
+            ("NO_PROXY".to_string(), "*".to_string()),
+            ("no_proxy".to_string(), "*".to_string()),
+        ]);
+
+        let mut arguments = resolved_launch
+            .prefix_args
+            .iter()
+            .map(|argument| {
+                argument
+                    .to_str()
+                    .context("Qwen launch prefix argument is not valid UTF-8")
+                    .map(str::to_owned)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        arguments.extend([
+            "--chat-recording".to_string(),
+            "--approval-mode".to_string(),
+            "yolo".to_string(),
+            "--auth-type".to_string(),
+            "openai".to_string(),
+            "--openai-base-url".to_string(),
+            base_url,
+            "--model".to_string(),
+            QWEN_NATIVE_SMOKE_MODEL.to_string(),
+            "--session-id".to_string(),
+            self.qwen_session_id.clone(),
+        ]);
+        Ok(NativeAgentLaunch {
+            program,
+            environment,
+            arguments,
+        })
+    }
+
+    /// Build the one isolated native Gemini launch used by the direct PTY and
+    /// `ah agent record` transports.
+    ///
+    /// Gemini derives both its project registry key and transcript hash from
+    /// the process working directory string. Canonicalizing once here ensures
+    /// HOME, USERPROFILE, cwd, registry ownership, and watcher discovery all
+    /// describe exactly the same workspace.
+    fn native_gemini_launch(&self) -> Result<NativeAgentLaunch> {
+        let native_program = self
+            .agent_type
+            .native_tui_binary()
+            .context("Gemini has no native TUI executable")?;
+        anyhow::ensure!(
+            native_program == "gemini",
+            "Gemini native executable contract changed unexpectedly: {native_program}"
+        );
+
+        self.working_dir
+            .to_str()
+            .context("native Gemini workspace path is not valid UTF-8")?;
+        let canonical_workspace = dunce::canonicalize(&self.working_dir).with_context(|| {
+            format!(
+                "canonicalize Gemini workspace {}",
+                self.working_dir.display()
+            )
+        })?;
+        // Validate the executable before creating any launch state. A bad pin
+        // must leave the workspace untouched so initialization can roll back
+        // without having to distinguish pre-existing state from partial setup.
+        let (program, mut arguments) = match &self.agent_launch_override {
+            Some(launch) => {
+                let pinned_program = launch.single_program_path();
+                let canonical_program = dunce::canonicalize(pinned_program).with_context(|| {
+                    format!(
+                        "canonicalize pinned Gemini program {}",
+                        pinned_program.display()
+                    )
+                })?;
+                let metadata = fs::metadata(&canonical_program).with_context(|| {
+                    format!(
+                        "inspect pinned Gemini program {}",
+                        canonical_program.display()
+                    )
+                })?;
+                anyhow::ensure!(
+                    metadata.is_file(),
+                    "pinned Gemini program is not a regular file: {}",
+                    canonical_program.display()
+                );
+
+                if launch.is_node_wrapped() {
+                    anyhow::ensure!(
+                        launch.program == Path::new("node") && launch.prefix_args.len() == 1,
+                        "pinned Gemini node launch has an unexpected shape: {}",
+                        launch.describe()
+                    );
+                    (
+                        "node".to_string(),
+                        vec![
+                            canonical_program
+                                .to_str()
+                                .context("pinned Gemini JavaScript entry is not valid UTF-8")?
+                                .to_string(),
+                        ],
+                    )
+                } else {
+                    (
+                        canonical_program
+                            .to_str()
+                            .context("pinned Gemini executable path is not valid UTF-8")?
+                            .to_string(),
+                        Vec::new(),
+                    )
+                }
+            }
+            None => (native_program.to_string(), Vec::new()),
+        };
+        let home = canonical_workspace
+            .to_str()
+            .context("canonical Gemini workspace path is not valid UTF-8")?
+            .to_string();
+        let canonical_gemini_dir = Self::ensure_real_state_directory(
+            &canonical_workspace.join(".gemini"),
+            "isolated Gemini state directory",
+        )?;
+        anyhow::ensure!(
+            canonical_gemini_dir.starts_with(&canonical_workspace),
+            "isolated Gemini state directory escaped its workspace: state={} workspace={}",
+            canonical_gemini_dir.display(),
+            canonical_workspace.display()
+        );
+        for (relative, description) in [
+            ("tmp", "isolated Gemini project temp directory"),
+            ("history", "isolated Gemini project history directory"),
+        ] {
+            let directory = Self::ensure_real_state_directory(
+                &canonical_gemini_dir.join(relative),
+                description,
+            )?;
+            anyhow::ensure!(
+                directory.starts_with(&canonical_gemini_dir),
+                "{description} escaped Gemini state: directory={} state={}",
+                directory.display(),
+                canonical_gemini_dir.display()
+            );
+        }
+        write_gemini_onboarding_skip(&canonical_workspace).with_context(|| {
+            format!(
+                "write Gemini onboarding config in {}",
+                canonical_gemini_dir.display()
+            )
+        })?;
+        Self::validate_real_state_tree(&canonical_gemini_dir, "Gemini")?;
+
+        let environment = vec![
+            ("HOME".to_string(), home.clone()),
+            ("USERPROFILE".to_string(), home.clone()),
+            // In 0.40.1 this is a homedir override, not the `.gemini`
+            // directory itself; Storage appends `.gemini` to this value.
+            ("GEMINI_CLI_HOME".to_string(), home),
+            ("GEMINI_API_KEY".to_string(), "test-session".to_string()),
+            // Gemini's SDK prefers GOOGLE_API_KEY over GEMINI_API_KEY. Explicit
+            // empty overrides also prevent a workspace `.env` from restoring
+            // ambient cloud credentials or selecting Vertex/ADC auth.
+            ("GOOGLE_API_KEY".to_string(), String::new()),
+            ("GOOGLE_APPLICATION_CREDENTIALS".to_string(), String::new()),
+            ("google_application_credentials".to_string(), String::new()),
+            ("GOOGLE_CLOUD_ACCESS_TOKEN".to_string(), String::new()),
+            ("GOOGLE_CLOUD_PROJECT".to_string(), String::new()),
+            ("GOOGLE_CLOUD_PROJECT_ID".to_string(), String::new()),
+            ("GOOGLE_CLOUD_QUOTA_PROJECT".to_string(), String::new()),
+            ("GOOGLE_CLOUD_LOCATION".to_string(), String::new()),
+            ("GOOGLE_CLOUD_REGION".to_string(), String::new()),
+            ("GOOGLE_CLOUD_UNIVERSE_DOMAIN".to_string(), String::new()),
+            ("GCLOUD_PROJECT".to_string(), String::new()),
+            ("gcloud_project".to_string(), String::new()),
+            ("google_cloud_project".to_string(), String::new()),
+            ("GOOGLE_GENAI_USE_VERTEXAI".to_string(), String::new()),
+            ("GOOGLE_GENAI_USE_GCA".to_string(), String::new()),
+            ("GEMINI_CLI_USE_COMPUTE_ADC".to_string(), String::new()),
+            ("CLOUD_SHELL".to_string(), String::new()),
+            ("GOOGLE_VERTEX_BASE_URL".to_string(), String::new()),
+            (
+                "GEMINI_DEFAULT_AUTH_TYPE".to_string(),
+                "gemini-api-key".to_string(),
+            ),
+            (
+                "GEMINI_API_KEY_AUTH_MECHANISM".to_string(),
+                "x-goog-api-key".to_string(),
+            ),
+            ("GOOGLE_GENAI_API_VERSION".to_string(), "v1beta".to_string()),
+            ("GEMINI_CLI_CUSTOM_HEADERS".to_string(), String::new()),
+            ("GEMINI_CLI_SYSTEM_SETTINGS_PATH".to_string(), String::new()),
+            (
+                "GOOGLE_GEMINI_BASE_URL".to_string(),
+                format!("http://localhost:{}", self.effective_proxy_port()),
+            ),
+            ("HTTP_PROXY".to_string(), String::new()),
+            ("http_proxy".to_string(), String::new()),
+            ("HTTPS_PROXY".to_string(), String::new()),
+            ("https_proxy".to_string(), String::new()),
+            ("ALL_PROXY".to_string(), String::new()),
+            ("all_proxy".to_string(), String::new()),
+            ("NO_PROXY".to_string(), "127.0.0.1,localhost".to_string()),
+            ("no_proxy".to_string(), "127.0.0.1,localhost".to_string()),
+            ("GEMINI_CLI_TRUST_WORKSPACE".to_string(), "true".to_string()),
+            // The recorder's command-trace preload remains active so its native
+            // Gemini session watcher and monitoring contract are unchanged. Its
+            // hook diagnostics must stay off the PTY, however: Ink positions the
+            // cursor inside the composer and those lines otherwise overwrite the
+            // rendered input placeholder before readiness can be established.
+            ("AH_CMDTRACE_LOG".to_string(), "0".to_string()),
+            ("STACKABLE_HOOKS_LOG".to_string(), "0".to_string()),
+        ];
+        arguments.extend([
+            "--yolo".to_string(),
+            "--model".to_string(),
+            GEMINI_NATIVE_SMOKE_MODEL.to_string(),
+        ]);
+
+        Ok(NativeAgentLaunch {
+            program,
+            environment,
+            arguments,
+        })
+    }
+
+    /// Build the one isolated native Claude launch used by the direct PTY and
+    /// `ah agent record` transports. Keeping argv and environment in this
+    /// structured form prevents the recorder path from silently using a
+    /// different config root, model, or permission/onboarding contract.
+    fn native_claude_launch(&self) -> Result<NativeAgentLaunch> {
+        let program = self
+            .agent_type
+            .native_tui_binary()
+            .context("Claude Code has no native TUI executable")?
+            .to_string();
+        anyhow::ensure!(
+            program == "claude",
+            "Claude native executable contract changed unexpectedly: {program}"
+        );
+
+        self.working_dir
+            .to_str()
+            .context("native Claude workspace path is not valid UTF-8")?;
+        let canonical_workspace = dunce::canonicalize(&self.working_dir).with_context(|| {
+            format!(
+                "canonicalize Claude workspace {}",
+                self.working_dir.display()
+            )
+        })?;
+        let home = canonical_workspace
+            .to_str()
+            .context("native Claude workspace path is not valid UTF-8")?
+            .to_string();
+        let canonical_config_dir = Self::ensure_real_state_directory(
+            &canonical_workspace.join(".claude"),
+            "isolated CLAUDE_CONFIG_DIR",
+        )?;
+        anyhow::ensure!(
+            canonical_config_dir.starts_with(&canonical_workspace),
+            "isolated CLAUDE_CONFIG_DIR escaped its workspace: config={} workspace={}",
+            canonical_config_dir.display(),
+            canonical_workspace.display()
+        );
+        let canonical_projects = Self::ensure_real_state_directory(
+            &canonical_config_dir.join("projects"),
+            "isolated Claude projects directory",
+        )?;
+        anyhow::ensure!(
+            canonical_projects.starts_with(&canonical_config_dir),
+            "isolated Claude projects directory escaped CLAUDE_CONFIG_DIR: projects={} config={}",
+            canonical_projects.display(),
+            canonical_config_dir.display()
+        );
+        write_claude_onboarding_skip(&canonical_config_dir, &canonical_workspace, "test-session")
+            .with_context(|| {
+            format!(
+                "write Claude onboarding config in {}",
+                canonical_config_dir.display()
+            )
+        })?;
+        Self::validate_real_state_tree(&canonical_config_dir, "Claude")?;
+
+        let config_dir = canonical_config_dir
+            .to_str()
+            .context("native CLAUDE_CONFIG_DIR path is not valid UTF-8")?
+            .to_string();
+        let mut environment = vec![
+            (
+                "ANTHROPIC_BASE_URL".to_string(),
+                format!("http://localhost:{}", self.effective_proxy_port()),
+            ),
+            ("ANTHROPIC_API_KEY".to_string(), "test-session".to_string()),
+            (
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_string(),
+                "1".to_string(),
+            ),
+            ("CLAUDE_CONFIG_DIR".to_string(), config_dir),
+            ("HOME".to_string(), home.clone()),
+            ("USERPROFILE".to_string(), home),
+        ];
+        if std::env::var_os("CLAUDE_CODE_EXECUTABLE").is_none() {
+            if let Some(path) = crate::agent_launcher::find_compatible_claude_binary() {
+                environment.push((
+                    "CLAUDE_CODE_EXECUTABLE".to_string(),
+                    path.to_string_lossy().into_owned(),
+                ));
+            }
+        }
+
+        let arguments = vec![
+            "--dangerously-skip-permissions".to_string(),
+            "--model".to_string(),
+            CLAUDE_NATIVE_SMOKE_MODEL.to_string(),
+        ];
+        Ok(NativeAgentLaunch {
+            program,
+            environment,
+            arguments,
+        })
+    }
+
+    /// Build the single isolated native Codex launch used by both PTY transports.
+    fn native_codex_launch(&self) -> Result<NativeAgentLaunch> {
+        let program = self
+            .agent_type
+            .native_tui_binary()
+            .context("Codex has no native TUI executable")?
+            .to_string();
+        anyhow::ensure!(
+            program == "codex",
+            "Codex native executable contract changed unexpectedly: {program}"
+        );
+
+        // Reject non-UTF-8 input before even canonicalizing it. Besides keeping
+        // failure side-effect free, this avoids platform `realpath` variants
+        // that report an opaque EILSEQ before we can explain Codex's string-only
+        // environment/config requirement.
+        self.working_dir
+            .to_str()
+            .context("native Codex workspace path is not valid UTF-8")?;
+        let canonical_workspace = dunce::canonicalize(&self.working_dir).with_context(|| {
+            format!(
+                "canonicalize Codex workspace {}",
+                self.working_dir.display()
+            )
+        })?;
+        // Environment variables and Codex `-c` values are UTF-8 strings. Reject
+        // an unrepresentable workspace before creating or rewriting any state
+        // beneath it, so a failed launch is side-effect free.
+        let home = canonical_workspace
+            .to_str()
+            .context("native Codex workspace path is not valid UTF-8")?
+            .to_string();
+        let base_url = format!("http://localhost:{}/v1", self.effective_proxy_port());
+        let canonical_codex_home = Self::ensure_real_state_directory(
+            &canonical_workspace.join(".codex"),
+            "isolated CODEX_HOME",
+        )?;
+        anyhow::ensure!(
+            canonical_codex_home.starts_with(&canonical_workspace),
+            "isolated CODEX_HOME escaped its workspace: home={} workspace={}",
+            canonical_codex_home.display(),
+            canonical_workspace.display()
+        );
+        let canonical_sessions = Self::ensure_real_state_directory(
+            &canonical_codex_home.join("sessions"),
+            "isolated Codex sessions directory",
+        )?;
+        anyhow::ensure!(
+            canonical_sessions.starts_with(&canonical_codex_home),
+            "isolated Codex sessions directory escaped CODEX_HOME: sessions={} home={}",
+            canonical_sessions.display(),
+            canonical_codex_home.display()
+        );
+        self.write_codex_trust_config(&canonical_workspace, &canonical_codex_home)?;
+        Self::validate_real_state_tree(&canonical_codex_home, "Codex")?;
+
+        let codex_home = canonical_codex_home
+            .to_str()
+            .context("native CODEX_HOME path is not valid UTF-8")?
+            .to_string();
+        let environment = vec![
+            ("OPENAI_BASE_URL".to_string(), base_url.clone()),
+            ("OPENAI_API_BASE".to_string(), base_url.clone()),
+            ("CODEX_API_BASE".to_string(), base_url.clone()),
+            ("OPENAI_API_KEY".to_string(), "test-session".to_string()),
+            ("CODEX_API_KEY".to_string(), "test-session".to_string()),
+            ("CODEX_HOME".to_string(), codex_home),
+            ("HOME".to_string(), home.clone()),
+            ("USERPROFILE".to_string(), home),
+        ];
+
+        let mut arguments = Vec::new();
+        for config in ah_agents::codex::interactive_custom_api_config_overrides(&base_url) {
+            arguments.push("-c".to_string());
+            arguments.push(config);
+        }
+        arguments.extend([
+            "--model".to_string(),
+            CODEX_NATIVE_SMOKE_MODEL.to_string(),
+            "--ask-for-approval".to_string(),
+            "never".to_string(),
+            "--sandbox".to_string(),
+            "danger-full-access".to_string(),
+            "--no-alt-screen".to_string(),
+        ]);
+        // Preserve capability-model launch flags used by the native question
+        // flow. Ordinary smoke scenarios resolve to an empty suffix.
+        arguments.extend(self.resolved_launch_flag_args());
+
+        Ok(NativeAgentLaunch {
+            program,
+            environment,
+            arguments,
+        })
+    }
+
+    /// Create or validate one real directory in an isolated native-agent state tree.
+    ///
+    /// `symlink_metadata` is deliberate: following a pre-existing symlink here
+    /// could route session/config writes into the developer's real home.
+    fn ensure_real_state_directory(path: &Path, description: &str) -> Result<PathBuf> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                anyhow::bail!("refusing symlinked {description}: {}", path.display());
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                anyhow::bail!("{description} is not a directory: {}", path.display());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(path)
+                    .with_context(|| format!("create {description} at {}", path.display()))?;
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspect {description} at {}", path.display()));
+            }
+        }
+        dunce::canonicalize(path)
+            .with_context(|| format!("canonicalize {description} at {}", path.display()))
+    }
+
+    /// Create one Qwen state directory while retaining exact rollback ownership.
+    fn ensure_qwen_state_directory(
+        path: &Path,
+        description: &str,
+        created: &mut Vec<PathBuf>,
+    ) -> Result<PathBuf> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                anyhow::bail!("refusing symlinked {description}: {}", path.display());
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                anyhow::bail!("{description} is not a directory: {}", path.display());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(path)
+                    .with_context(|| format!("create {description} at {}", path.display()))?;
+                created.push(path.to_path_buf());
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspect {description} at {}", path.display()));
+            }
+        }
+        dunce::canonicalize(path)
+            .with_context(|| format!("canonicalize {description} at {}", path.display()))
+    }
+
+    fn rollback_qwen_state_directories(created: &mut Vec<PathBuf>) -> Result<()> {
+        let mut failures = Vec::new();
+        while let Some(path) = created.pop() {
+            match fs::remove_dir(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => failures.push(format!("{}: {error}", path.display())),
+            }
+        }
+        anyhow::ensure!(
+            failures.is_empty(),
+            "failed to roll back Qwen state directories: {}",
+            failures.join("; ")
+        );
+        Ok(())
+    }
+
+    fn rollback_qwen_state_files(created: &mut Vec<PathBuf>) -> Result<()> {
+        let mut failures = Vec::new();
+        while let Some(path) = created.pop() {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => failures.push(format!("{}: {error}", path.display())),
+            }
+        }
+        anyhow::ensure!(
+            failures.is_empty(),
+            "failed to roll back Qwen state files: {}",
+            failures.join("; ")
+        );
+        Ok(())
+    }
+
+    /// Reject links and special files anywhere in a pre-existing isolated tree.
+    ///
+    /// Native clients create nested session directories and read other state such
+    /// as auth/history/config files. Validating only the top-level session path
+    /// would still let a nested directory or state file redirect reads/writes into
+    /// the developer's real home.
+    fn validate_real_state_tree(directory: &Path, owner: &str) -> Result<()> {
+        for entry in fs::read_dir(directory)
+            .with_context(|| format!("inspect isolated {owner} state at {}", directory.display()))?
+        {
+            let entry = entry.with_context(|| {
+                format!(
+                    "read isolated {owner} state entry in {}",
+                    directory.display()
+                )
+            })?;
+            let path = entry.path();
+            let file_type = entry.file_type().with_context(|| {
+                format!("inspect isolated {owner} state entry {}", path.display())
+            })?;
+            anyhow::ensure!(
+                !file_type.is_symlink(),
+                "refusing symlinked isolated {owner} state entry: {}",
+                path.display()
+            );
+            if file_type.is_dir() {
+                Self::validate_real_state_tree(&path, owner)?;
+            } else {
+                anyhow::ensure!(
+                    file_type.is_file(),
+                    "isolated {owner} state entry is not a regular file: {}",
+                    path.display()
+                );
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let metadata = entry.metadata().with_context(|| {
+                        format!("inspect isolated {owner} regular file {}", path.display())
+                    })?;
+                    anyhow::ensure!(
+                        metadata.nlink() == 1,
+                        "refusing hard-linked isolated {owner} state entry: {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Write a codex `config.toml` into `codex_home` that marks the harness
-    /// working directory as a trusted project, so codex 0.128 skips its startup
+    /// working directory as a trusted project, so current Codex skips its startup
     /// trust dialog. The recorder spawns codex with `cwd = working_dir`, so the
     /// project key must match that path (canonicalized to survive symlinked temp
     /// roots). Any `-c` overrides on the command line still merge over this file.
@@ -2683,11 +4028,63 @@ impl NativeTuiHarness {
     ///   cwd codex compares against, so the trust entry would silently not match
     ///   and codex would sit on its trust dialog. `dunce` still resolves symlinks
     ///   (needed on macOS, where the temp root is `/var` -> `/private/var`).
-    fn write_codex_trust_config(&self, codex_home: &Path) -> Result<()> {
-        let contents = codex_trust_config_contents(&self.working_dir)?;
+    fn write_codex_trust_config(&self, workspace: &Path, codex_home: &Path) -> Result<()> {
+        let contents = codex_trust_config_contents(workspace)?;
         let config_path = codex_home.join("config.toml");
-        fs::write(&config_path, contents)
-            .with_context(|| format!("write codex trust config at {}", config_path.display()))?;
+        match fs::symlink_metadata(&config_path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                anyhow::bail!(
+                    "refusing symlinked isolated Codex config: {}",
+                    config_path.display()
+                );
+            }
+            Ok(metadata) if !metadata.is_file() => {
+                anyhow::bail!(
+                    "isolated Codex config is not a regular file: {}",
+                    config_path.display()
+                );
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("inspect isolated Codex config {}", config_path.display())
+                });
+            }
+        }
+
+        // Stage in the already-validated CODEX_HOME and atomically replace the
+        // directory entry. This never follows the destination and also avoids
+        // modifying an external inode if a regular hard link was planted here.
+        let mut staged = tempfile::NamedTempFile::new_in(codex_home)
+            .with_context(|| format!("stage codex trust config in {}", codex_home.display()))?;
+        staged.write_all(contents.as_bytes()).with_context(|| {
+            format!(
+                "write staged codex trust config for {}",
+                config_path.display()
+            )
+        })?;
+        staged.as_file().sync_all().with_context(|| {
+            format!(
+                "sync staged codex trust config for {}",
+                config_path.display()
+            )
+        })?;
+        #[cfg(windows)]
+        if config_path.exists() {
+            // Windows rename does not replace an existing destination. Unlink
+            // the validated directory entry itself; never open/follow it.
+            fs::remove_file(&config_path).with_context(|| {
+                format!(
+                    "replace existing codex trust config {}",
+                    config_path.display()
+                )
+            })?;
+        }
+        staged
+            .persist(&config_path)
+            .map_err(|error| error.error)
+            .with_context(|| format!("install codex trust config at {}", config_path.display()))?;
         Ok(())
     }
 
@@ -2789,9 +4186,9 @@ impl NativeTuiHarness {
 
         // Create the watcher. The native-TUI auto-answer (Manager) path asserts on
         // the recorder `.ahr` + the scenario's file effect, NOT on session-watcher
-        // events, and some agents (e.g. Gemini) have no registered session-file
-        // watcher. In that mode a watcher-creation failure is non-fatal: log it and
-        // proceed without an event stream rather than aborting the whole round-trip.
+        // events, and some agents have no registered session-file watcher. In
+        // that mode a watcher-creation failure is non-fatal: log it and proceed
+        // without an event stream rather than aborting the whole round-trip.
         let (mut watcher, agent_type) = match create_watcher_for_path(&session_file).await {
             Ok(pair) => pair,
             Err(e) if self.native_tui_auto_answer => {
@@ -2839,6 +4236,9 @@ impl NativeTuiHarness {
         let start = Instant::now();
 
         loop {
+            if matches!(self.agent_type, AgentType::Gemini | AgentType::Qwen) {
+                self.ensure_ink_runtime_alive("while discovering its owned session").await?;
+            }
             if start.elapsed() > timeout {
                 // Diagnostic: dump what the agent ACTUALLY wrote under its projects
                 // root, so a path-encoding mismatch (expected dir vs the dir the
@@ -2886,6 +4286,23 @@ impl NativeTuiHarness {
                         session_dir.display()
                     );
                 }
+                Err(error)
+                    if matches!(
+                        self.agent_type,
+                        AgentType::ClaudeCode
+                            | AgentType::Codex
+                            | AgentType::Gemini
+                            | AgentType::Qwen
+                    ) =>
+                {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "securely discover {:?} session beneath {}",
+                            self.agent_type,
+                            session_dir.display()
+                        )
+                    });
+                }
                 Err(e) => {
                     warn!(
                         "Error scanning session directory {}: {}",
@@ -2909,7 +4326,7 @@ impl NativeTuiHarness {
     /// - OpenCode 1.1.x: `ses_*.json` in `{projectID}/` subdirectories
     /// - ClaudeCode: `*.jsonl`
     /// - Codex: `*.rollout.jsonl`
-    /// - Goose: `*.jsonl` (with YYYYMMDD_HHMMSS prefix)
+    /// - Goose 1.28+: `sessions.db`; legacy Goose: `*.jsonl`
     ///
     /// # OpenCode Subdirectory Search
     ///
@@ -2918,6 +4335,7 @@ impl NativeTuiHarness {
     /// newest session file.
     fn find_newest_session_file(&self, session_dir: &Path) -> Result<Option<PathBuf>> {
         let mut newest_file: Option<(PathBuf, std::time::SystemTime)> = None;
+        let mut owned_claude_sessions = Vec::new();
 
         // For agents with nested session directories, search the data root and
         // child directories where the actual transcript files are written.
@@ -2934,20 +4352,21 @@ impl NativeTuiHarness {
                 collect_session_search_dirs(session_dir, &mut dirs);
                 dirs
             }
-            AgentType::Gemini => {
-                // Gemini nests chat logs under ~/.gemini/tmp/<project-hash>/; search
-                // the tmp root and its child dirs.
-                let mut dirs = vec![session_dir.to_path_buf()];
-                collect_session_search_dirs(session_dir, &mut dirs);
+            AgentType::Codex => {
+                let mut dirs = Vec::new();
+                collect_isolated_session_search_dirs(session_dir, &mut dirs, 0)?;
                 dirs
             }
-            AgentType::Qwen => {
-                // Qwen (Gemini-CLI fork) nests chat logs under
-                // ~/.qwen/tmp/<project-hash>/ mirroring Gemini; search the tmp root
-                // and its child dirs.
-                let mut dirs = vec![session_dir.to_path_buf()];
-                collect_session_search_dirs(session_dir, &mut dirs);
+            AgentType::ClaudeCode => {
+                let mut dirs = Vec::new();
+                collect_isolated_session_search_dirs(session_dir, &mut dirs, 0)?;
                 dirs
+            }
+            AgentType::Gemini => {
+                return self.find_owned_gemini_session_file(session_dir);
+            }
+            AgentType::Qwen => {
+                return self.find_owned_qwen_session_file(session_dir);
             }
             AgentType::AntiGravity => {
                 // agy nests each transcript below
@@ -2985,8 +4404,16 @@ impl NativeTuiHarness {
             for entry in entries.flatten() {
                 let path = entry.path();
 
-                // Skip directories
-                if path.is_dir() {
+                if matches!(self.agent_type, AgentType::Codex | AgentType::ClaudeCode) {
+                    // Isolated Codex and Claude discovery must never follow a
+                    // transcript symlink or ingest a special file.
+                    if !entry.file_type().is_ok_and(|file_type| file_type.is_file()) {
+                        continue;
+                    }
+                } else if path.is_dir() {
+                    // Preserve the established discovery behavior for other
+                    // agents; their state-root policies are outside this Codex
+                    // milestone.
                     continue;
                 }
 
@@ -3001,18 +4428,6 @@ impl NativeTuiHarness {
                     Err(_) => continue,
                 };
 
-                // When we have a seeded session, always use that session file
-                // (it was created before spawning, so we can't filter by timestamp)
-                if let Some(ref session_id) = self.seeded_session_id {
-                    let expected_name = format!("{}.jsonl", session_id);
-                    let file_name =
-                        path.file_name().map(|s| s.to_string_lossy()).unwrap_or_default();
-                    if file_name == expected_name {
-                        debug!("Found seeded session file: {}", path.display());
-                        return Ok(Some(path));
-                    }
-                }
-
                 // Skip files modified before the agent was spawned (they're from previous sessions)
                 if let Some(spawned_at) = *self.agent_spawned_at.lock().unwrap() {
                     if modified < spawned_at {
@@ -3022,6 +4437,19 @@ impl NativeTuiHarness {
                         );
                         continue;
                     }
+                }
+
+                if matches!(self.agent_type, AgentType::ClaudeCode)
+                    && !self.claude_session_belongs_to_workspace(session_dir, &path)?
+                {
+                    trace!(
+                        "Skipping Claude transcript without current-workspace ownership: {}",
+                        path.display()
+                    );
+                    continue;
+                }
+                if matches!(self.agent_type, AgentType::ClaudeCode) {
+                    owned_claude_sessions.push(path.clone());
                 }
 
                 // Update newest file if this one is more recent
@@ -3035,7 +4463,427 @@ impl NativeTuiHarness {
             }
         }
 
+        anyhow::ensure!(
+            !matches!(self.agent_type, AgentType::ClaudeCode) || owned_claude_sessions.len() <= 1,
+            "ambiguous current-workspace Claude transcripts in isolated root {}: {:?}",
+            session_dir.display(),
+            owned_claude_sessions
+        );
         Ok(newest_file.map(|(path, _)| path))
+    }
+
+    /// Resolve only the transcript named by the launch-owned Qwen session UUID
+    /// and bind its first complete record to the exact canonical workspace and
+    /// prompt. Qwen writes this user record before making the provider request.
+    fn find_owned_qwen_session_file(&self, chats_dir: &Path) -> Result<Option<PathBuf>> {
+        let expected_path = self.qwen_session_file_path()?;
+        let expected_chats =
+            expected_path.parent().context("Qwen session path omitted chats directory")?;
+        let chats_metadata = fs::symlink_metadata(chats_dir).with_context(|| {
+            format!(
+                "inspect isolated Qwen chats directory {}",
+                chats_dir.display()
+            )
+        })?;
+        anyhow::ensure!(
+            chats_metadata.is_dir() && !chats_metadata.file_type().is_symlink(),
+            "Qwen chats root is not a real directory: {}",
+            chats_dir.display()
+        );
+        anyhow::ensure!(
+            dunce::canonicalize(chats_dir)? == expected_chats,
+            "Qwen chats root does not match launch-owned project: actual={} expected={}",
+            chats_dir.display(),
+            expected_chats.display()
+        );
+
+        let Some(transcript) = open_isolated_regular_file(&expected_path)? else {
+            return Ok(None);
+        };
+        let opened_metadata = transcript
+            .metadata()
+            .with_context(|| format!("inspect Qwen transcript {}", expected_path.display()))?;
+        let mut line = Vec::new();
+        std::io::BufReader::new(transcript)
+            .take(QWEN_OWNERSHIP_RECORD_BYTE_LIMIT.saturating_add(1))
+            .read_until(b'\n', &mut line)
+            .with_context(|| format!("read Qwen ownership record {}", expected_path.display()))?;
+        if line.is_empty()
+            || line.len() as u64 > QWEN_OWNERSHIP_RECORD_BYTE_LIMIT
+            || line.last() != Some(&b'\n')
+        {
+            return Ok(None);
+        }
+        line.pop();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+
+        let path_metadata = fs::symlink_metadata(&expected_path)
+            .with_context(|| format!("reinspect Qwen transcript {}", expected_path.display()))?;
+        anyhow::ensure!(
+            path_metadata.is_file() && !path_metadata.file_type().is_symlink(),
+            "Qwen transcript changed to a linked or special file: {}",
+            expected_path.display()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            anyhow::ensure!(
+                opened_metadata.nlink() == 1
+                    && path_metadata.nlink() == 1
+                    && opened_metadata.dev() == path_metadata.dev()
+                    && opened_metadata.ino() == path_metadata.ino(),
+                "Qwen transcript identity changed during bounded read: {}",
+                expected_path.display()
+            );
+        }
+
+        let record: serde_json::Value = serde_json::from_slice(&line)
+            .with_context(|| format!("parse Qwen ownership record {}", expected_path.display()))?;
+        let expected_prompt = self
+            .initial_prompt
+            .lock()
+            .unwrap()
+            .clone()
+            .context("Qwen launch prompt was not captured before session discovery")?;
+        let declared_cwd = record
+            .get("cwd")
+            .and_then(serde_json::Value::as_str)
+            .context("Qwen ownership record omitted cwd")?;
+        let canonical_workspace = dunce::canonicalize(&self.working_dir)?;
+        let declared_workspace =
+            dunce::canonicalize(declared_cwd).context("canonicalize Qwen ownership-record cwd")?;
+        let record_text = record
+            .get("message")
+            .and_then(|message| message.get("parts"))
+            .map(Self::gemini_content_text)
+            .unwrap_or_default();
+        let timestamp = record
+            .get("timestamp")
+            .and_then(serde_json::Value::as_str)
+            .context("Qwen ownership record omitted timestamp")?;
+        let record_uuid = record
+            .get("uuid")
+            .and_then(serde_json::Value::as_str)
+            .context("Qwen ownership record omitted uuid")?;
+        anyhow::ensure!(
+            record.get("type") == Some(&serde_json::json!("user"))
+                && record.get("parentUuid").is_some_and(serde_json::Value::is_null)
+                && record.get("sessionId").and_then(serde_json::Value::as_str)
+                    == Some(self.qwen_session_id.as_str())
+                && record
+                    .get("message")
+                    .and_then(|message| message.get("role"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some("user")
+                && declared_workspace == canonical_workspace
+                && Self::qwen_project_slug(&declared_workspace)?
+                    == expected_chats
+                        .parent()
+                        .and_then(Path::file_name)
+                        .and_then(|name| name.to_str())
+                        .context("Qwen project directory name is not UTF-8")?
+                && record_text == expected_prompt
+                && uuid::Uuid::parse_str(record_uuid).is_ok()
+                && chrono::DateTime::parse_from_rfc3339(timestamp).is_ok()
+                && record
+                    .get("version")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|version| !version.trim().is_empty()),
+            "Qwen transcript did not match its exact launch-owned session/workspace/prompt: {}",
+            expected_path.display()
+        );
+        Ok(Some(expected_path))
+    }
+
+    fn gemini_content_text(content: &serde_json::Value) -> String {
+        match content {
+            serde_json::Value::String(text) => text.clone(),
+            serde_json::Value::Object(_) => content
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            serde_json::Value::Array(parts) => {
+                parts.iter().map(Self::gemini_content_text).collect::<Vec<_>>().join("")
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// Bind a production-validated Gemini transcript to the first complete user
+    /// record. Malformed records and oversized prefixes fail closed; a partial
+    /// trailing line is retried on the next discovery poll.
+    fn gemini_session_has_exact_first_prompt(&self, path: &Path) -> Result<bool> {
+        let Some(transcript) = open_isolated_regular_file(path)? else {
+            return Ok(false);
+        };
+        let mut contents = Vec::new();
+        transcript
+            .take(GEMINI_OWNERSHIP_PROMPT_BYTE_LIMIT.saturating_add(1))
+            .read_to_end(&mut contents)
+            .with_context(|| format!("read Gemini transcript prefix {}", path.display()))?;
+        if contents.len() as u64 > GEMINI_OWNERSHIP_PROMPT_BYTE_LIMIT {
+            return Ok(false);
+        }
+        let Some(last_newline) = contents.iter().rposition(|byte| *byte == b'\n') else {
+            return Ok(false);
+        };
+        let mut lines = contents[..last_newline].split(|byte| *byte == b'\n');
+        if lines.next().is_none() {
+            return Ok(false);
+        }
+
+        let expected_prompt = self
+            .initial_prompt
+            .lock()
+            .unwrap()
+            .clone()
+            .context("Gemini session discovery has no current prompt identity")?;
+        for line in lines {
+            let Ok(record) = serde_json::from_slice::<serde_json::Value>(line) else {
+                return Ok(false);
+            };
+            if record.get("type").and_then(serde_json::Value::as_str) == Some("user") {
+                return Ok(
+                    record.get("content").map(Self::gemini_content_text).as_deref()
+                        == Some(expected_prompt.as_str()),
+                );
+            }
+        }
+        Ok(false)
+    }
+
+    fn find_owned_gemini_session_file(&self, session_root: &Path) -> Result<Option<PathBuf>> {
+        let canonical_workspace = dunce::canonicalize(&self.working_dir).with_context(|| {
+            format!(
+                "canonicalize Gemini workspace {} for session discovery",
+                self.working_dir.display()
+            )
+        })?;
+        let canonical_root = dunce::canonicalize(session_root).with_context(|| {
+            format!(
+                "canonicalize isolated Gemini session root {}",
+                session_root.display()
+            )
+        })?;
+        anyhow::ensure!(
+            canonical_root == canonical_workspace.join(".gemini/tmp"),
+            "Gemini session root did not belong to the canonical workspace: root={} workspace={}",
+            canonical_root.display(),
+            canonical_workspace.display()
+        );
+        let launch_started_at = self
+            .agent_spawned_at
+            .lock()
+            .unwrap()
+            .context("Gemini session discovery has no launch timestamp")?;
+        let agent = ah_core::observed_events::AgentType::Gemini;
+        let mut owned_sessions = Vec::new();
+        let mut scanned_entries = 0usize;
+        for project_entry in fs::read_dir(&canonical_root).with_context(|| {
+            format!(
+                "read isolated Gemini projects root {}",
+                canonical_root.display()
+            )
+        })? {
+            scanned_entries = scanned_entries.saturating_add(1);
+            anyhow::ensure!(
+                scanned_entries <= GEMINI_OWNERSHIP_SCAN_ENTRY_LIMIT,
+                "isolated Gemini state exceeded {GEMINI_OWNERSHIP_SCAN_ENTRY_LIMIT} entries: {}",
+                canonical_root.display()
+            );
+            let project_entry = project_entry.with_context(|| {
+                format!("read Gemini project entry in {}", canonical_root.display())
+            })?;
+            if !project_entry
+                .file_type()
+                .with_context(|| {
+                    format!(
+                        "inspect Gemini project entry {}",
+                        project_entry.path().display()
+                    )
+                })?
+                .is_dir()
+            {
+                continue;
+            }
+            let project_dir = project_entry.path();
+            let canonical_project = dunce::canonicalize(&project_dir).with_context(|| {
+                format!("canonicalize Gemini project dir {}", project_dir.display())
+            })?;
+            anyhow::ensure!(
+                canonical_project == project_dir && canonical_project.starts_with(&canonical_root),
+                "Gemini project state escaped its isolated root: project={} root={}",
+                canonical_project.display(),
+                canonical_root.display()
+            );
+
+            let marker_path = canonical_project.join(".project_root");
+            if fs::symlink_metadata(&marker_path)
+                .is_ok_and(|metadata| metadata.file_type().is_symlink())
+            {
+                anyhow::bail!(
+                    "Gemini project marker is a symbolic link: {}",
+                    marker_path.display()
+                );
+            }
+            let chats = canonical_project.join("chats");
+            let chats_metadata = match fs::symlink_metadata(&chats) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("inspect Gemini chats dir {}", chats.display()));
+                }
+            };
+            anyhow::ensure!(
+                chats_metadata.is_dir() && !chats_metadata.file_type().is_symlink(),
+                "Gemini chats state is not a real directory: {}",
+                chats.display()
+            );
+            let canonical_chats = dunce::canonicalize(&chats)
+                .with_context(|| format!("canonicalize Gemini chats dir {}", chats.display()))?;
+            anyhow::ensure!(
+                canonical_chats == chats && canonical_chats.starts_with(&canonical_project),
+                "Gemini chats state escaped its project: chats={} project={}",
+                canonical_chats.display(),
+                canonical_project.display()
+            );
+
+            for chat_entry in fs::read_dir(&canonical_chats).with_context(|| {
+                format!("read owned Gemini chats dir {}", canonical_chats.display())
+            })? {
+                scanned_entries = scanned_entries.saturating_add(1);
+                anyhow::ensure!(
+                    scanned_entries <= GEMINI_OWNERSHIP_SCAN_ENTRY_LIMIT,
+                    "isolated Gemini state exceeded {GEMINI_OWNERSHIP_SCAN_ENTRY_LIMIT} entries: {}",
+                    canonical_root.display()
+                );
+                let chat_entry = chat_entry.with_context(|| {
+                    format!("read Gemini chat entry in {}", canonical_chats.display())
+                })?;
+                let path = chat_entry.path();
+                if !chat_entry
+                    .file_type()
+                    .with_context(|| format!("inspect Gemini chat entry {}", path.display()))?
+                    .is_file()
+                    || !self.matches_session_file_pattern(&path)
+                {
+                    continue;
+                }
+                if ah_agents::session_watchers::recorder_ingest::native_session_file_matching_metadata(
+                    &path,
+                    &agent,
+                    &canonical_workspace,
+                    launch_started_at,
+                )
+                .is_none()
+                {
+                    continue;
+                }
+                if !self.gemini_session_has_exact_first_prompt(&path)? {
+                    continue;
+                }
+                // Re-run the descriptor-based production proof after reading the
+                // prompt so an atomic replacement cannot retain ownership.
+                if ah_agents::session_watchers::recorder_ingest::native_session_file_matching_metadata(
+                    &path,
+                    &agent,
+                    &canonical_workspace,
+                    launch_started_at,
+                )
+                .is_none()
+                {
+                    continue;
+                }
+                owned_sessions.push(path);
+            }
+        }
+        anyhow::ensure!(
+            owned_sessions.len() <= 1,
+            "ambiguous current-workspace Gemini transcripts in isolated root {}: {:?}",
+            session_root.display(),
+            owned_sessions
+        );
+        Ok(owned_sessions.pop())
+    }
+
+    /// Require a Claude main transcript to prove its own identity and canonical
+    /// working directory before it can feed the direct harness watcher. Sidecar
+    /// and subagent files share the same extension, so filename recency alone is
+    /// not an ownership boundary.
+    fn claude_session_belongs_to_workspace(
+        &self,
+        session_root: &Path,
+        path: &Path,
+    ) -> Result<bool> {
+        let canonical_root = dunce::canonicalize(session_root).with_context(|| {
+            format!(
+                "canonicalize isolated Claude session root {}",
+                session_root.display()
+            )
+        })?;
+        let canonical_path = dunce::canonicalize(path)
+            .with_context(|| format!("canonicalize Claude transcript {}", path.display()))?;
+        anyhow::ensure!(
+            canonical_path.starts_with(&canonical_root),
+            "Claude transcript escaped isolated projects root: transcript={} root={}",
+            canonical_path.display(),
+            canonical_root.display()
+        );
+        let expected_session_id = path.file_stem().and_then(|name| name.to_str());
+        let Some(expected_session_id) = expected_session_id else {
+            return Ok(false);
+        };
+        if uuid::Uuid::parse_str(expected_session_id).is_err() {
+            return Ok(false);
+        }
+        let canonical_workspace = dunce::canonicalize(&self.working_dir).with_context(|| {
+            format!(
+                "canonicalize Claude workspace {} for transcript ownership",
+                self.working_dir.display()
+            )
+        })?;
+        let Some(mut transcript) = open_isolated_regular_file(path)? else {
+            return Ok(false);
+        };
+        let canonical_path_after_open = dunce::canonicalize(path)
+            .with_context(|| format!("recanonicalize Claude transcript {}", path.display()))?;
+        anyhow::ensure!(
+            canonical_path_after_open == canonical_path,
+            "Claude transcript changed while it was opened: {}",
+            path.display()
+        );
+        let mut contents = String::new();
+        transcript
+            .read_to_string(&mut contents)
+            .with_context(|| format!("read Claude transcript {}", canonical_path.display()))?;
+        for line in contents.lines() {
+            let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else {
+                // Claude appends live JSONL. A partially written trailing record
+                // is not ownership evidence; a later polling pass will retry.
+                continue;
+            };
+            let session_matches = record.get("sessionId").and_then(serde_json::Value::as_str)
+                == Some(expected_session_id);
+            let cwd_matches = record
+                .get("cwd")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|cwd| dunce::canonicalize(Path::new(cwd)).ok())
+                .is_some_and(|cwd| cwd == canonical_workspace);
+            let semantic_record = matches!(
+                record.get("type").and_then(serde_json::Value::as_str),
+                Some("user" | "assistant")
+            );
+            let main_session =
+                record.get("isSidechain").and_then(serde_json::Value::as_bool) == Some(false);
+            if session_matches && cwd_matches && semantic_record && main_session {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Check if a file path matches the expected session file pattern for this agent.
@@ -3066,33 +4914,28 @@ impl NativeTuiHarness {
                     || file_name.ends_with(".rollout.jsonl")
             }
             AgentType::Goose => {
-                // Goose: *.jsonl (typically with YYYYMMDD_HHMMSS prefix)
-                file_name.ends_with(".jsonl")
+                // Goose 1.28 writes one shared SQLite/WAL store. Retain the
+                // per-session JSONL importer surface for older installations.
+                file_name == GOOSE_SESSIONS_DB_FILE || file_name.ends_with(".jsonl")
             }
             AgentType::Grok => {
                 // Grok: chat_history.jsonl under ~/.grok/sessions/<encoded-cwd>/<uuid>/
                 file_name == "chat_history.jsonl"
             }
             AgentType::Gemini => {
-                // Gemini CLI writes chat logs/checkpoints under ~/.gemini/tmp/<hash>/.
-                // Best-effort pattern; the session-file-timeout diagnostic dumps the
-                // actual layout on the first live run so this can be tightened.
-                file_name.ends_with(".json") || file_name.ends_with(".jsonl")
+                // Gemini CLI 0.40.x writes resumable main chats as
+                // `session-<minute timestamp>-<UUID prefix>.jsonl`. Registry,
+                // checkpoint, and project-marker JSON must never become watcher
+                // inputs.
+                file_name.starts_with("session-") && file_name.ends_with(".jsonl")
             }
-            AgentType::Qwen => {
-                // Qwen (Gemini-CLI fork) writes chat logs/checkpoints under
-                // ~/.qwen/tmp/<hash>/ mirroring Gemini. Best-effort pattern; the
-                // session-file-timeout diagnostic dumps the actual layout on the
-                // first live run so this can be tightened.
-                file_name.ends_with(".json") || file_name.ends_with(".jsonl")
-            }
+            AgentType::Qwen => file_name == format!("{}.jsonl", self.qwen_session_id),
             AgentType::Copilot => {
-                // Copilot stores per-session state under ~/.copilot/session-state/
-                // <session-uuid>/ (workspace.yaml + checkpoints/) rather than a
-                // transcript JSONL. The RA-Copilot round-trip proves continuation via
-                // the authoritative filesystem effect (notes.md) + the recorder's
-                // .ahr, not via session-file watching, so this pattern is best-effort.
-                file_name == "workspace.yaml" || file_name.ends_with(".jsonl")
+                // Copilot 1.0.40's authoritative semantic stream is the exact
+                // per-session `events.jsonl`. `workspace.yaml`, checkpoints,
+                // and session.db contain metadata or task state and must never
+                // win newest-file selection over the conversation log.
+                file_name == "events.jsonl"
             }
             AgentType::Amp => {
                 // Amp caches threads under ~/.local/share/amp/threads/T-*.json.
@@ -3129,7 +4972,8 @@ impl NativeTuiHarness {
     /// - OpenCode 1.1.x: `~/.local/share/opencode/storage/session/` (multi-directory structure)
     /// - ClaudeCode: `~/.claude/projects/<encoded-path>/`
     /// - Codex: `~/.codex/sessions/YYYY/MM/DD/`
-    /// - Goose: `~/.local/share/goose/sessions/`
+    /// - Goose: isolated `<working-dir>/.local/share/goose/sessions/` on unix
+    ///   (platform-equivalent path on Windows)
     ///
     /// # OpenCode 1.1.x Storage Format
     ///
@@ -3144,49 +4988,49 @@ impl NativeTuiHarness {
     ///
     /// See `crates/ah-agents/src/session_watchers/mod.rs` for session file patterns.
     fn get_session_directory(&self) -> Result<PathBuf> {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-
         let path = match self.agent_type {
             AgentType::OpenCode => self.working_dir.join(".local/share/opencode"),
             AgentType::ClaudeCode => {
                 // Claude Code: $CLAUDE_CONFIG_DIR/projects/<encoded-path>/<session-id>.jsonl.
-                // Claude IGNORES `HOME` for its config/session storage and uses
-                // `CLAUDE_CONFIG_DIR` (falling back to the REAL ~/.claude) — so the
-                // recorder command sets `CLAUDE_CONFIG_DIR=<working_dir>/.claude` to
-                // isolate each test (mirroring the Codex `CODEX_HOME` handling
-                // below). We must therefore look under that per-test config dir, NOT
-                // the harness process's real $HOME/.claude (which would never
-                // contain this run's freshly-created session and also pollutes the
-                // developer's real ~/.claude/projects).
-                // Claude's project-dir encoding replaces BOTH '/' and '.' with '-'
-                // (e.g. `/home/u/.aht/.tmpX` → `-home-u--aht--tmpX`), so a dotted
-                // temp path like `/…/.aht-…/.tmpXXXX` becomes `…--aht-…--tmpXXXX`.
-                // Encoding only '/' misses the dotted segments and the watcher never
-                // finds the freshly-created session file.
-                let encoded_path = self.working_dir.to_string_lossy().replace(['/', '.'], "-");
-                self.working_dir.join(".claude/projects").join(encoded_path)
+                // The current client owns the project-directory encoding, which
+                // has changed across releases. Search only the recursively bounded,
+                // link-resistant projects root exported by `native_claude_launch`,
+                // then require transcript UUID/canonical-cwd ownership records.
+                dunce::canonicalize(&self.working_dir)
+                    .with_context(|| {
+                        format!(
+                            "canonicalize Claude session workspace {}",
+                            self.working_dir.display()
+                        )
+                    })?
+                    .join(".claude/projects")
             }
             AgentType::Codex => {
-                // Codex: $CODEX_HOME/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl.
+                // Codex: $CODEX_HOME/sessions/YYYY/MM/DD/rollout-*.jsonl.
                 // Both the PTY launch (`build_agent_command`) and the recorder
                 // command string set `CODEX_HOME=<working_dir>/.codex` (and
                 // `HOME=<working_dir>`) so each test is isolated, so we must look
                 // under the per-test working dir — NOT the harness process's real
-                // $HOME.
-                let now = chrono::Utc::now();
-                self.working_dir.join(".codex/sessions").join(format!(
-                    "{}/{:02}/{:02}",
-                    now.format("%Y"),
-                    now.format("%m"),
-                    now.format("%d")
-                ))
+                // $HOME. Search recursively instead of predicting the calendar
+                // directory: Codex uses local date components while rollout
+                // metadata timestamps are UTC, so UTC-derived discovery fails
+                // around local midnight.
+                self.working_dir
+                    .canonicalize()
+                    .with_context(|| {
+                        format!(
+                            "canonicalize Codex session workspace {}",
+                            self.working_dir.display()
+                        )
+                    })?
+                    .join(".codex/sessions")
             }
             AgentType::Goose => {
                 // Goose's session directory is PLATFORM-SPECIFIC (XDG on unix,
                 // `%APPDATA%\Block\goose\data\sessions` on Windows) — derive it
                 // from the single shared helper the launcher and the recorder
                 // watch roots use. See `ah_core::agent_paths`.
-                ah_core::agent_paths::goose_sessions_dir(Path::new(&home))
+                goose_sessions_dir_under_path_root(&goose_isolated_path_root(&self.working_dir))
             }
             AgentType::Grok => {
                 // Grok: ~/.grok/sessions/<url-encoded-cwd>/<session-uuid>/
@@ -3194,26 +5038,28 @@ impl NativeTuiHarness {
                 self.working_dir.join(".grok/sessions").join(encoded_cwd)
             }
             AgentType::Gemini => {
-                // Gemini CLI stores per-project chat logs/checkpoints under
-                // ~/.gemini/tmp/<project-hash>/ (HOME = per-test working_dir). The
-                // exact <hash> is discovered from the first live run's diagnostic;
-                // find_newest_session_file searches child dirs under this root.
-                self.working_dir.join(".gemini/tmp")
+                // The registry maps this canonical workspace to exactly one
+                // project slug beneath the isolated root. Discovery resolves and
+                // verifies that mapping instead of recursively scanning all state.
+                dunce::canonicalize(&self.working_dir)
+                    .with_context(|| {
+                        format!(
+                            "canonicalize Gemini session workspace {}",
+                            self.working_dir.display()
+                        )
+                    })?
+                    .join(".gemini/tmp")
             }
-            AgentType::Qwen => {
-                // Qwen (Gemini-CLI fork) stores per-project chat logs/checkpoints
-                // under ~/.qwen/tmp/<project-hash>/ (HOME = per-test working_dir),
-                // mirroring Gemini. The exact <hash> is discovered from the first
-                // live run's diagnostic; find_newest_session_file searches child dirs
-                // under this root.
-                self.working_dir.join(".qwen/tmp")
-            }
+            AgentType::Qwen => self
+                .qwen_session_file_path()?
+                .parent()
+                .context("Qwen session path omitted chats directory")?
+                .to_path_buf(),
             AgentType::Copilot => {
                 // Copilot stores per-session state under
                 // ~/.copilot/session-state/<session-uuid>/ (HOME = per-test
-                // working_dir). find_newest_session_file searches child dirs under
-                // this root. The RA-Copilot continuation proof is notes.md, not the
-                // session file, so this is a best-effort location.
+                // working_dir). find_newest_session_file searches child dirs
+                // under this root for the authoritative events.jsonl stream.
                 self.working_dir.join(".copilot/session-state")
             }
             AgentType::Amp => {
@@ -3270,6 +5116,11 @@ impl NativeTuiHarness {
     /// When using the recorder wrapper, input is injected via the IPC socket
     /// instead of directly through the PTY.
     fn send_pty_input(&self, input: &str) -> Result<()> {
+        anyhow::ensure!(
+            !matches!(self.agent_type, AgentType::Gemini | AgentType::Qwen),
+            "Gemini/Qwen input must use the rendered bracketed-paste commit gate"
+        );
+
         // If using recorder, inject input via IPC
         if self.use_recorder {
             return self.send_recorder_input(input);
@@ -3287,14 +5138,214 @@ impl NativeTuiHarness {
 
         let mut writer_guard = self.pty_writer.lock().unwrap();
         if let Some(ref mut writer) = *writer_guard {
-            // Write the input followed by Enter
-            writeln!(writer, "{}", input).context("Failed to write to PTY")?;
-            writer.flush().context("Failed to flush PTY")?;
+            if matches!(
+                self.agent_type,
+                AgentType::Codex | AgentType::ClaudeCode | AgentType::Goose | AgentType::Copilot
+            ) {
+                // Current Codex, Claude, Goose, and Copilot composers distinguish
+                // Ctrl+J (LF) from terminal Enter (CR). LF inserts a composer
+                // newline without sending an HTTP request; CR submits the turn.
+                // Flush the text as one input event, let the composer render
+                // it, then deliver Enter as a distinct key event. A live
+                // 0.144.1 run showed that batching text and CR into the same
+                // flush leaves the prompt parked in the multiline composer;
+                // this mirrors the recorder's established split injection.
+                // https://github.com/block/goose/blob/v1.28.0/crates/goose-cli/src/session/input.rs
+                write_all_pty(
+                    writer.as_mut(),
+                    input.as_bytes(),
+                    &format!("Failed to write {:?} prompt to PTY", self.agent_type),
+                )?;
+                flush_pty(
+                    writer.as_mut(),
+                    &format!("Failed to flush {:?} prompt text to PTY", self.agent_type),
+                )?;
+                std::thread::sleep(Duration::from_millis(500));
+                write_all_pty(
+                    writer.as_mut(),
+                    b"\r",
+                    &format!("Failed to submit {:?} prompt to PTY", self.agent_type),
+                )?;
+            } else {
+                // Preserve the established input convention for other agents;
+                // their native composers are outside these evidenced
+                // composer-specific fixes.
+                let mut line = input.as_bytes().to_vec();
+                line.push(b'\n');
+                write_all_pty(writer.as_mut(), &line, "Failed to write to PTY")?;
+            }
+            flush_pty(writer.as_mut(), "Failed to flush PTY")?;
             debug!("Sent input to PTY: {}", input);
             Ok(())
         } else {
             anyhow::bail!("PTY writer not available");
         }
+    }
+
+    fn terminal_prompt_text(input: &str) -> Result<Vec<u8>> {
+        anyhow::ensure!(
+            input.chars().all(|character| !character.is_control()),
+            "native Ink prompt contains a terminal control character"
+        );
+        Ok(input.as_bytes().to_vec())
+    }
+
+    fn ink_bracketed_paste(input: &str) -> Result<Vec<u8>> {
+        let input = Self::terminal_prompt_text(input)?;
+        let mut bytes = Vec::with_capacity(input.len() + 12);
+        bytes.extend_from_slice(b"\x1b[200~");
+        bytes.extend_from_slice(&input);
+        bytes.extend_from_slice(b"\x1b[201~");
+        Ok(bytes)
+    }
+
+    fn ink_prompt_input(agent_type: AgentType, input: &str) -> Result<Vec<u8>> {
+        anyhow::ensure!(
+            matches!(agent_type, AgentType::Gemini | AgentType::Qwen),
+            "Ink prompt input is unsupported for {:?}",
+            agent_type
+        );
+        Self::ink_bracketed_paste(input)
+    }
+
+    fn write_ink_input_bytes(&self, input: &[u8], action: &str) -> Result<()> {
+        anyhow::ensure!(
+            matches!(self.agent_type, AgentType::Gemini | AgentType::Qwen),
+            "Ink input is unsupported for {:?}",
+            self.agent_type
+        );
+        let label = if matches!(self.agent_type, AgentType::Qwen) {
+            "Qwen"
+        } else {
+            "Gemini"
+        };
+        if self.use_recorder {
+            self.inject_bytes_via_recorder(input.to_vec())?;
+            debug!("Sent {label} {action} via recorder");
+            return Ok(());
+        }
+
+        let mut writer_guard = self.pty_writer.lock().unwrap();
+        let writer = writer_guard
+            .as_mut()
+            .with_context(|| format!("{label} PTY writer not available"))?;
+        write_all_pty(
+            writer.as_mut(),
+            input,
+            &format!("Failed to write {label} {action} to PTY"),
+        )?;
+        flush_pty(
+            writer.as_mut(),
+            &format!("Failed to flush {label} {action}"),
+        )?;
+        debug!("Sent {label} {action} to direct PTY");
+        Ok(())
+    }
+
+    fn write_ink_prompt_paste(&self, input: &str) -> Result<()> {
+        let paste = Self::ink_prompt_input(self.agent_type, input)?;
+        self.write_ink_input_bytes(&paste, "bracketed prompt paste")
+    }
+
+    fn write_gemini_paste_ack_suffix(&self) -> Result<()> {
+        anyhow::ensure!(
+            matches!(self.agent_type, AgentType::Gemini),
+            "paste acknowledgement is only supported for Gemini"
+        );
+        self.write_ink_input_bytes(GEMINI_PASTE_ACK_SUFFIX.as_bytes(), "paste acknowledgement")
+    }
+
+    fn erase_gemini_paste_ack_suffix(&self) -> Result<()> {
+        anyhow::ensure!(
+            matches!(self.agent_type, AgentType::Gemini),
+            "paste acknowledgement is only supported for Gemini"
+        );
+        self.write_ink_input_bytes(INK_BACKSPACE, "paste acknowledgement backspace")
+    }
+
+    fn submit_ink_prompt(&self) -> Result<()> {
+        self.write_ink_input_bytes(b"\r", "terminal Enter")
+    }
+
+    fn gemini_acknowledged_prompt(input: &str) -> String {
+        let mut acknowledged = String::with_capacity(input.len() + GEMINI_PASTE_ACK_SUFFIX.len());
+        acknowledged.push_str(input);
+        acknowledged.push_str(GEMINI_PASTE_ACK_SUFFIX);
+        acknowledged
+    }
+
+    fn ink_paste_ack_guard(agent_type: AgentType) -> Duration {
+        if matches!(agent_type, AgentType::Gemini) {
+            GEMINI_PASTE_ACK_GUARD
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    fn ink_submit_guard(agent_type: AgentType) -> Duration {
+        if matches!(agent_type, AgentType::Gemini) {
+            GEMINI_TYPED_SUBMIT_GUARD
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    async fn wait_for_ink_prompt_render(
+        &self,
+        label: &str,
+        visible: &str,
+        absent: Option<&str>,
+        deadline: Instant,
+        phase: &str,
+    ) -> Result<()> {
+        loop {
+            let screen = self.current_terminal_screen_text().unwrap_or_default();
+            let visible_now = Self::rendered_prompt_visible(&screen, visible);
+            let absent_now =
+                absent.map(|text| !Self::rendered_prompt_visible(&screen, text)).unwrap_or(true);
+            if visible_now && absent_now {
+                return Ok(());
+            }
+            self.ensure_ink_runtime_alive(phase).await?;
+            if Instant::now() >= deadline {
+                anyhow::bail!(
+                    "{label} did not render its {phase} within 15s; latest screen:\n{screen}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn acknowledge_gemini_paste(&self, input: &str, deadline: Instant) -> Result<()> {
+        let guard = Self::ink_paste_ack_guard(self.agent_type);
+        tokio::time::sleep(guard).await;
+        self.ensure_ink_runtime_alive("after its unsafe-paste quarantine").await?;
+        let screen = self.current_terminal_screen_text().unwrap_or_default();
+        anyhow::ensure!(
+            Self::rendered_prompt_visible(&screen, input),
+            "Gemini changed its composer during the unsafe-paste quarantine; latest screen:\n{screen}"
+        );
+
+        let acknowledged = Self::gemini_acknowledged_prompt(input);
+        self.write_gemini_paste_ack_suffix()?;
+        self.wait_for_ink_prompt_render(
+            "Gemini",
+            &acknowledged,
+            None,
+            deadline,
+            "paste acknowledgement suffix",
+        )
+        .await?;
+        self.erase_gemini_paste_ack_suffix()?;
+        self.wait_for_ink_prompt_render(
+            "Gemini",
+            input,
+            Some(&acknowledged),
+            deadline,
+            "restored prompt after paste acknowledgement",
+        )
+        .await?;
+        Ok(())
     }
 
     /// Resolve the scenario's native mode-transition events
@@ -3384,7 +5435,7 @@ impl NativeTuiHarness {
     /// Only `SlashCommand`/`KeyChord`/`AcpSetMode` are handled here; a
     /// `LaunchFlag` mechanism is applied at agent-spawn time (see
     /// [`Self::resolved_launch_flag_args`]) and is a no-op during PTY playback.
-    fn inject_mode_entry(
+    async fn inject_mode_entry(
         &self,
         mechanism: &ah_scenario_format::agent_question::ModeEntryMechanism,
     ) -> Result<()> {
@@ -3394,7 +5445,12 @@ impl NativeTuiHarness {
             // (send_pty_input / recorder inject append the newline).
             ModeEntryMechanism::SlashCommand(cmd) => {
                 info!("injecting native mode-entry slash command: {}", cmd);
-                self.send_pty_input(cmd)
+                if matches!(self.agent_type, AgentType::Gemini | AgentType::Qwen) {
+                    self.wait_for_native_composer().await?;
+                    self.send_ink_prompt(cmd).await
+                } else {
+                    self.send_pty_input(cmd)
+                }
             }
             // Raw key-chord escape sequence (e.g. Shift+Tab) — inject verbatim.
             ModeEntryMechanism::KeyChord(bytes) => {
@@ -3699,6 +5755,10 @@ impl NativeTuiHarness {
         self.working_dir.join(NATIVE_TUI_PROXY_REQUEST_LOG)
     }
 
+    fn proxy_process_log_path(&self) -> PathBuf {
+        self.working_dir.join("llm-api-proxy-process.log")
+    }
+
     fn proxy_received_agent_request(&self) -> bool {
         fs::metadata(self.proxy_request_log_path())
             .map(|metadata| metadata.len() > 0)
@@ -3720,8 +5780,20 @@ impl NativeTuiHarness {
     /// harness can gate injection on WHAT AMP ACTUALLY RENDERED (a SCREEN gate),
     /// mirroring `drive_amp.py`'s "wait until the composer is visible" gate rather
     /// than a protocol-only (framelog) gate. Empty/absent `.ahr` reads as `None`.
+    fn terminal_screen_text(
+        bytes: &[u8],
+        size: ah_agents::native_tui_question::ScreenSize,
+    ) -> Option<String> {
+        use ah_agents::native_tui_question::screen_from_bytes;
+
+        if bytes.is_empty() {
+            return None;
+        }
+        Some(screen_from_bytes(bytes, size).screen().contents())
+    }
+
     fn recorder_screen_text(&self) -> Option<String> {
-        use ah_agents::native_tui_question::{ScreenSize, screen_from_bytes};
+        use ah_agents::native_tui_question::ScreenSize;
         let ahr = self.ahr_output_file.as_ref()?;
         let mut reader = ah_recorder::AhrReader::new(ahr).ok()?;
         let events = reader.read_all_events().ok()?;
@@ -3736,23 +5808,53 @@ impl NativeTuiHarness {
                 _ => {}
             }
         }
-        if acc.is_empty() {
-            return None;
+        Self::terminal_screen_text(&acc, size)
+    }
+
+    fn current_terminal_screen_text(&self) -> Option<String> {
+        if self.use_recorder {
+            self.recorder_screen_text()
+        } else {
+            self.direct_screen_text()
         }
-        Some(screen_from_bytes(&acc, size).screen().contents())
+    }
+
+    fn direct_screen_text(&self) -> Option<String> {
+        use ah_agents::native_tui_question::ScreenSize;
+
+        self.drain_pty_output();
+        let bytes = self.captured_output_bytes.lock().unwrap().iter().copied().collect::<Vec<_>>();
+        Self::terminal_screen_text(&bytes, ScreenSize::new(DEFAULT_COLS, DEFAULT_ROWS))
     }
 
     fn qwen_composer_ready_on_screen(screen: &str) -> bool {
-        const COMPOSER: &str = "Type your message or @path/to/file";
-        let composer_frames = screen.matches(COMPOSER).count();
-        composer_frames > 0 && (!screen.contains("Initializing") || composer_frames > 1)
-    }
-
-    fn qwen_composer_visible(&self) -> bool {
-        self.recorder_screen_text()
-            .as_deref()
-            .map(Self::qwen_composer_ready_on_screen)
-            .unwrap_or(false)
+        let lower = screen.to_ascii_lowercase();
+        let approval_mode = if cfg!(windows) {
+            "YOLO mode (tab to cycle)"
+        } else {
+            "YOLO mode (shift + tab to cycle)"
+        };
+        let rejected = [
+            "initializing",
+            "how would you like to authenticate",
+            "select login method",
+            "authentication failed",
+            "error authenticating",
+            "invalid api key",
+            "failed to initialize",
+            "trusting a folder",
+            "do you trust the files",
+            "choose a theme",
+            "resuming session",
+            "select a session",
+            "no sessions found",
+            "relaunching",
+        ];
+        screen.contains(">_ Qwen Code (v")
+            && screen.contains(&format!("API Key | {QWEN_NATIVE_SMOKE_MODEL}"))
+            && screen.contains("Type your message or @path/to/file")
+            && screen.contains(approval_mode)
+            && rejected.iter().all(|message| !lower.contains(message))
     }
 
     fn antigravity_composer_ready_on_screen(screen: &str) -> bool {
@@ -3769,6 +5871,460 @@ impl NativeTuiHarness {
             .unwrap_or(false)
     }
 
+    fn gemini_composer_ready_on_screen(screen: &str) -> bool {
+        let lower = screen.to_ascii_lowercase();
+        let rejected = [
+            "initializing",
+            "how would you like to authenticate",
+            "logging in with google",
+            "terms of services and privacy notice",
+            "trusting a folder allows gemini cli",
+            "gemini cli is restarting",
+            "resuming session",
+            "sign in again to continue",
+            "select login method",
+            "authentication failed",
+            "invalid api key",
+            "error when talking to gemini api",
+            "failed to initialize",
+        ];
+        screen.contains("Type your message or @path/to/file")
+            && (screen.contains("? for shortcuts") || screen.contains("press tab twice for more"))
+            && rejected.iter().all(|message| !lower.contains(message))
+    }
+
+    fn rendered_prompt_visible(screen: &str, input: &str) -> bool {
+        let compact = |text: &str| {
+            text.chars().filter(|character| !character.is_whitespace()).collect::<String>()
+        };
+        let input = compact(input);
+        !input.is_empty() && compact(screen).contains(&input)
+    }
+
+    /// Bracket-paste through the agent's validated Ink input path, then submit
+    /// only after the current rendered screen proves that Ink committed the
+    /// exact text. Gemini additionally performs a rendered suffix/backspace
+    /// acknowledgement after its unsafe-paste quarantine; Qwen has no such
+    /// quarantine in the pinned client and retains the direct rendered gate.
+    async fn send_ink_prompt(&self, input: &str) -> Result<()> {
+        let label = if matches!(self.agent_type, AgentType::Qwen) {
+            "Qwen"
+        } else {
+            "Gemini"
+        };
+        self.write_ink_prompt_paste(input)?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        self.wait_for_ink_prompt_render(label, input, None, deadline, "bracketed-paste prompt")
+            .await?;
+
+        if matches!(self.agent_type, AgentType::Gemini) {
+            self.acknowledge_gemini_paste(input, deadline).await?;
+        }
+
+        let submit_guard = Self::ink_submit_guard(self.agent_type);
+        if !submit_guard.is_zero() {
+            tokio::time::sleep(submit_guard).await;
+            self.ensure_ink_runtime_alive("after its restored-prompt submit guard").await?;
+            let guarded_screen = self.current_terminal_screen_text().unwrap_or_default();
+            anyhow::ensure!(
+                Self::rendered_prompt_visible(&guarded_screen, input),
+                "{label} changed its composer before the restored prompt became submittable; \
+                 latest screen:\n{guarded_screen}"
+            );
+        }
+        self.submit_ink_prompt()
+    }
+
+    fn codex_composer_ready_in_output(output: &str) -> bool {
+        output.contains("OpenAI Codex")
+            && output.contains(CODEX_NATIVE_SMOKE_MODEL)
+            && output.contains('›')
+            && !output.contains("Do you trust the contents")
+            && !output.contains("Shutting down...")
+    }
+
+    fn claude_composer_ready_in_output(output: &str) -> bool {
+        let lower = output.to_ascii_lowercase();
+        output.contains("Claude")
+            && output.contains("Code")
+            && output.contains(CLAUDE_NATIVE_SMOKE_MODEL)
+            && output.contains('❯')
+            && output.contains("bypass")
+            && output.contains("permissions")
+            && !lower.contains("no conversation found to continue")
+            && !lower.contains("choose the text style")
+            && !lower.contains("welcome to claude code")
+            && !lower.contains("select login method")
+            && !lower.contains("authentication failed")
+            && !lower.contains("invalid api key")
+            && !lower.contains("error:")
+    }
+
+    fn copilot_composer_ready_in_output(output: &str) -> bool {
+        let lower = output.to_ascii_lowercase();
+        output.contains("GitHub Copilot v1.0.40")
+            && output.contains("Describe a task to get started.")
+            && output.contains("/ commands")
+            && output.contains("? help")
+            && output.contains(COPILOT_NATIVE_SMOKE_MODEL)
+            && !lower.contains("confirm folder trust")
+            && !lower.contains("do you trust the files")
+            && !lower.contains("authentication failed")
+            && !lower.contains("error:")
+    }
+
+    fn native_composer_visible(&self) -> bool {
+        let ready = |output: &str| match self.agent_type {
+            AgentType::Codex => Self::codex_composer_ready_in_output(output),
+            AgentType::ClaudeCode => Self::claude_composer_ready_in_output(output),
+            AgentType::Gemini => Self::gemini_composer_ready_on_screen(output),
+            AgentType::Qwen => Self::qwen_composer_ready_on_screen(output),
+            AgentType::Copilot => Self::copilot_composer_ready_in_output(output),
+            _ => false,
+        };
+        self.current_terminal_screen_text().as_deref().map(ready).unwrap_or(false)
+    }
+
+    fn ensure_screen_gated_runtime_alive(&self, label: &str, phase: &str) -> Result<()> {
+        if self.use_recorder {
+            let failure = {
+                let mut recorder = self.recorder.lock().unwrap();
+                match recorder.as_mut() {
+                    Some(recorder) => {
+                        if recorder.is_running() {
+                            None
+                        } else {
+                            Some(format!(
+                                "{label} recorder exited {phase}; {}",
+                                recorder.output_log_hint()
+                            ))
+                        }
+                    }
+                    None => Some(format!("{label} recorder handle disappeared {phase}")),
+                }
+            };
+            if let Some(failure) = failure {
+                let screen = self.recorder_screen_text().unwrap_or_default();
+                anyhow::bail!(
+                    "{failure}\nAHR: {}\nlatest recorder screen:\n{screen}",
+                    self.ahr_output_file
+                        .as_deref()
+                        .map(Path::display)
+                        .map(|path| path.to_string())
+                        .unwrap_or_else(|| "<not configured>".to_string())
+                );
+            }
+            return Ok(());
+        }
+
+        let child_status = {
+            let mut child = self.pty_child.lock().unwrap();
+            child
+                .as_mut()
+                .map(|child| child.try_wait())
+                .transpose()
+                .with_context(|| format!("poll native {label} child {phase}"))?
+                .flatten()
+        };
+        if let Some(status) = child_status {
+            self.drain_pty_output();
+            let output = self.captured_output.lock().unwrap().join("\n");
+            anyhow::bail!(
+                "native {label} exited {phase}: {status:?}\ncaptured terminal output:\n{output}"
+            );
+        }
+
+        if let Some(reader_status) = self.pty_output_status.lock().unwrap().clone() {
+            self.drain_pty_output();
+            let output = self.captured_output.lock().unwrap().join("\n");
+            match reader_status {
+                Ok(()) => anyhow::bail!(
+                    "native {label} PTY output closed {phase}\ncaptured terminal output:\n{output}"
+                ),
+                Err(error) => anyhow::bail!(
+                    "native {label} PTY reader failed {phase}: {error}\n\
+                     captured terminal output:\n{output}"
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    fn write_screen_gated_prompt_text(&self, input: &str) -> Result<()> {
+        if self.use_recorder {
+            return self.inject_bytes_via_recorder(input.as_bytes().to_vec());
+        }
+
+        let mut writer_guard = self.pty_writer.lock().unwrap();
+        let writer = writer_guard.as_mut().context("screen-gated PTY writer not available")?;
+        write_all_pty(
+            writer.as_mut(),
+            input.as_bytes(),
+            "write screen-gated prompt text",
+        )?;
+        flush_pty(writer.as_mut(), "flush screen-gated prompt text")
+    }
+
+    fn submit_screen_gated_prompt(&self) -> Result<()> {
+        if self.use_recorder {
+            return self.inject_bytes_via_recorder(vec![b'\r']);
+        }
+
+        let mut writer_guard = self.pty_writer.lock().unwrap();
+        let writer = writer_guard.as_mut().context("screen-gated PTY writer not available")?;
+        write_all_pty(writer.as_mut(), b"\r", "submit screen-gated prompt")?;
+        flush_pty(writer.as_mut(), "flush screen-gated prompt submit")
+    }
+
+    /// Type into a mounted Codex/Claude/Copilot/AntiGravity composer and submit
+    /// only after the current rendered screen proves the complete prompt was
+    /// accepted.
+    async fn send_screen_gated_prompt(&self, input: &str) -> Result<()> {
+        self.send_screen_gated_prompt_until(input, Instant::now() + Duration::from_secs(15))
+            .await
+    }
+
+    async fn send_screen_gated_prompt_until(
+        &self,
+        input: &str,
+        operation_deadline: Instant,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            matches!(
+                self.agent_type,
+                AgentType::Codex
+                    | AgentType::ClaudeCode
+                    | AgentType::Copilot
+                    | AgentType::AntiGravity
+            ),
+            "rendered prompt gate is unsupported for {:?}",
+            self.agent_type
+        );
+        let label = match self.agent_type {
+            AgentType::Codex => "Codex",
+            AgentType::ClaudeCode => "Claude",
+            AgentType::Copilot => "Copilot",
+            AgentType::AntiGravity => "AntiGravity",
+            _ => unreachable!("validated screen-gated prompt agent"),
+        };
+        self.write_screen_gated_prompt_text(input)?;
+
+        let deadline = std::cmp::min(operation_deadline, Instant::now() + Duration::from_secs(15));
+        let wait_budget = deadline.saturating_duration_since(Instant::now());
+        loop {
+            let screen = self.current_terminal_screen_text().unwrap_or_default();
+            if Self::rendered_prompt_visible(&screen, input) {
+                self.submit_screen_gated_prompt()?;
+                info!("{label} rendered the complete prompt before terminal Enter submission");
+                return Ok(());
+            }
+            self.ensure_screen_gated_runtime_alive(
+                label,
+                "before the typed prompt became visible",
+            )?;
+            if Instant::now() >= deadline {
+                anyhow::bail!(
+                    "{label} did not render the complete typed prompt within {wait_budget:?}; \
+                     latest screen:\n{screen}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Wait until a supported native TUI has mounted its composer.
+    /// Input sent during initialization is silently dropped, so a
+    /// rendered-screen gate is the reliable submission boundary.
+    async fn wait_for_native_composer(&self) -> Result<()> {
+        self.wait_for_native_composer_until(Instant::now() + Duration::from_secs(45))
+            .await
+    }
+
+    async fn wait_for_native_composer_until(&self, deadline: Instant) -> Result<()> {
+        anyhow::ensure!(
+            matches!(
+                self.agent_type,
+                AgentType::Codex
+                    | AgentType::ClaudeCode
+                    | AgentType::Gemini
+                    | AgentType::Qwen
+                    | AgentType::Copilot
+            ),
+            "native composer gate is unsupported for {:?}",
+            self.agent_type
+        );
+        let label = match self.agent_type {
+            AgentType::Codex => "Codex",
+            AgentType::ClaudeCode => "Claude",
+            AgentType::Gemini => "Gemini",
+            AgentType::Qwen => "Qwen",
+            AgentType::Copilot => "Copilot",
+            _ => unreachable!("validated composer-gated agent"),
+        };
+        let wait_budget = deadline.saturating_duration_since(Instant::now());
+        loop {
+            if self.native_composer_visible() {
+                info!("{label} native-TUI composer is mounted and ready for input");
+                return Ok(());
+            }
+
+            if matches!(self.agent_type, AgentType::Gemini | AgentType::Qwen) {
+                self.ensure_ink_runtime_alive("before composer readiness").await?;
+            } else {
+                self.ensure_screen_gated_runtime_alive(label, "before composer readiness")?;
+            }
+
+            if Instant::now() >= deadline {
+                if self.use_recorder {
+                    let screen = self.recorder_screen_text().unwrap_or_default();
+                    let recorder_hint = self
+                        .recorder
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(RecorderHandle::output_log_hint)
+                        .unwrap_or_else(|| "recorder handle unavailable".to_string());
+                    anyhow::bail!(
+                        "native {label} recorder composer did not become ready within {wait_budget:?}; \
+                         {recorder_hint}\nAHR: {}\nlatest recorder screen:\n{screen}",
+                        self.ahr_output_file
+                            .as_deref()
+                            .map(Path::display)
+                            .map(|path| path.to_string())
+                            .unwrap_or_else(|| "<not configured>".to_string())
+                    );
+                } else {
+                    self.drain_pty_output();
+                    let output = self.captured_output.lock().unwrap().join("\n");
+                    anyhow::bail!(
+                        "native {label} composer did not become ready within {wait_budget:?}\n\
+                         captured terminal output:\n{output}"
+                    );
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Fail promptly if any process responsible for a Gemini/Qwen Ink
+    /// interaction has
+    /// exited. The reader is part of that contract: without it the harness can
+    /// no longer prove what screen accepted the next keystroke.
+    async fn ensure_ink_runtime_alive(&self, phase: &str) -> Result<()> {
+        anyhow::ensure!(
+            matches!(self.agent_type, AgentType::Gemini | AgentType::Qwen),
+            "Ink lifecycle check used for {:?}",
+            self.agent_type
+        );
+        let label = if matches!(self.agent_type, AgentType::Qwen) {
+            "Qwen"
+        } else {
+            "Gemini"
+        };
+        if !self.external_proxy {
+            let proxy = self
+                .proxy
+                .lock()
+                .unwrap()
+                .clone()
+                .with_context(|| format!("{label} local provider proxy handle disappeared"))?;
+            anyhow::ensure!(
+                proxy.is_running().await,
+                "{label} local provider proxy exited {phase}; process_log={}",
+                self.proxy_process_log_path().display()
+            );
+        }
+        if self.use_recorder {
+            let failure = {
+                let mut recorder = self.recorder.lock().unwrap();
+                match recorder.as_mut() {
+                    Some(recorder) => {
+                        if recorder.is_running() {
+                            None
+                        } else {
+                            Some(format!(
+                                "{label} recorder exited {phase}; {}",
+                                recorder.output_log_hint()
+                            ))
+                        }
+                    }
+                    None => Some(format!("{label} recorder handle disappeared {phase}")),
+                }
+            };
+            if let Some(failure) = failure {
+                let screen = self.recorder_screen_text().unwrap_or_default();
+                anyhow::bail!("{failure}\nlatest recorder screen:\n{screen}");
+            }
+            return Ok(());
+        }
+
+        let child_status = {
+            let mut child = self.pty_child.lock().unwrap();
+            let child = child
+                .as_mut()
+                .with_context(|| format!("{label} PTY child handle disappeared"))?;
+            child.try_wait().with_context(|| format!("poll {label} child {phase}"))?
+        };
+        if let Some(status) = child_status {
+            self.drain_pty_output();
+            let output = self.captured_output.lock().unwrap().join("\n");
+            anyhow::bail!(
+                "{label} child exited {phase}: {status:?}\ncaptured terminal output:\n{output}"
+            );
+        }
+        if let Some(reader_status) = self.pty_output_status.lock().unwrap().clone() {
+            self.drain_pty_output();
+            let output = self.captured_output.lock().unwrap().join("\n");
+            match reader_status {
+                Ok(()) => anyhow::bail!(
+                    "{label} PTY output closed {phase}\ncaptured terminal output:\n{output}"
+                ),
+                Err(error) => anyhow::bail!(
+                    "{label} PTY reader failed {phase}: {error}\n\
+                     captured terminal output:\n{output}"
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    /// Wait for the semantic Gemini request to reach the deterministic local
+    /// provider before discovering a transcript. This proves both that Enter
+    /// submitted the mounted composer and that no ambient external endpoint was
+    /// used; a metadata-only session file is not sufficient evidence.
+    async fn wait_for_ink_provider_request(&self) -> Result<()> {
+        let label = if matches!(self.agent_type, AgentType::Qwen) {
+            "Qwen"
+        } else {
+            "Gemini"
+        };
+        let deadline = Instant::now() + self.timeout.min(Duration::from_secs(45));
+        loop {
+            if self.proxy_received_agent_request() {
+                info!(
+                    request_log = %self.proxy_request_log_path().display(),
+                    "{label} prompt reached the deterministic local provider"
+                );
+                return Ok(());
+            }
+            self.ensure_ink_runtime_alive("before the first provider request").await?;
+            if Instant::now() >= deadline {
+                let screen = if self.use_recorder {
+                    self.recorder_screen_text().unwrap_or_default()
+                } else {
+                    self.direct_screen_text().unwrap_or_default()
+                };
+                anyhow::bail!(
+                    "{label} produced no local provider request within {:?}; request_log={}\n\
+                     latest rendered screen:\n{screen}",
+                    self.timeout.min(Duration::from_secs(45)),
+                    self.proxy_request_log_path().display()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// The real agy process can spend more than ten seconds starting its
     /// language server and completing OAuth bootstrap. Input delivered before
     /// its composer mounts is silently discarded, so gate on the rendered
@@ -3780,10 +6336,15 @@ impl NativeTuiHarness {
                 info!("AntiGravity native-TUI composer is mounted and ready for input");
                 return Ok(());
             }
+            self.ensure_screen_gated_runtime_alive(
+                "AntiGravity",
+                "before its composer became ready",
+            )?;
             if Instant::now() >= deadline {
+                let screen = self.recorder_screen_text().unwrap_or_default();
                 anyhow::bail!(
                     "AntiGravity native-TUI composer did not become ready within 45s \
-                     (ahr={}, request_capture={})",
+                     (ahr={}, request_capture={})\nlatest recorder screen:\n{screen}",
                     self.ahr_output_file
                         .as_deref()
                         .map(|path| path.display().to_string())
@@ -3799,159 +6360,12 @@ impl NativeTuiHarness {
     /// deadline so startup readiness and question recognition share one bounded
     /// interaction budget instead of stacking independent waits.
     async fn wait_for_qwen_composer_until(&self, deadline: Instant) -> Result<()> {
-        loop {
-            if self.qwen_composer_visible() {
-                info!("Qwen native-TUI composer is mounted and ready for input");
-                return Ok(());
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                anyhow::bail!(
-                    "Qwen native-TUI composer did not become ready before the interaction \
-                     deadline (proxy_received_request={}, ahr={}, request_log={})",
-                    self.proxy_received_agent_request(),
-                    self.ahr_output_file
-                        .as_deref()
-                        .map(|path| path.display().to_string())
-                        .unwrap_or_else(|| "<none>".to_string()),
-                    self.proxy_request_log_path().display(),
-                );
-            }
-            tokio::time::sleep(std::cmp::min(
-                Duration::from_millis(100),
-                deadline.saturating_duration_since(now),
-            ))
-            .await;
-        }
-    }
-
-    /// True when real Claude Code's native TUI has MOUNTED its input composer.
-    ///
-    /// Claude paints its welcome banner ("Welcome back!", the tips panel, the
-    /// model line) several seconds before the composer exists, and keystrokes
-    /// delivered in that window are silently discarded: the composer stays empty,
-    /// no turn ever starts, and the proxy never sees a request. The composer's
-    /// prompt glyph `❯` — drawn between the two full-width rules of the input box
-    /// — is the first on-screen evidence that input is accepted. Captured
-    /// first-hand from claude-code 2.1.220 driven under `ah agent record` on
-    /// Windows 11 (2026-08-17), where the blind 5s settle lost the race and the
-    /// final screen showed the banner with an EMPTY composer.
-    fn claude_composer_ready_on_screen(screen: &str) -> bool {
-        screen.contains('❯')
-    }
-
-    fn claude_composer_visible(&self) -> bool {
-        self.recorder_screen_text()
-            .as_deref()
-            .map(Self::claude_composer_ready_on_screen)
-            .unwrap_or(false)
-    }
-
-    /// Wait for real Claude's composer to finish mounting before injecting the
-    /// prompt. The caller owns the deadline so startup readiness and question
-    /// recognition share ONE bounded interaction budget instead of stacking
-    /// independent waits (same contract as [`Self::wait_for_qwen_composer_until`]).
-    async fn wait_for_claude_composer_until(&self, deadline: Instant) -> Result<()> {
-        loop {
-            if self.claude_composer_visible() {
-                info!("Claude native-TUI composer is mounted and ready for input");
-                return Ok(());
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                anyhow::bail!(
-                    "Claude native-TUI composer did not become ready before the interaction \
-                     deadline (proxy_received_request={}, ahr={}, request_log={})",
-                    self.proxy_received_agent_request(),
-                    self.ahr_output_file
-                        .as_deref()
-                        .map(|path| path.display().to_string())
-                        .unwrap_or_else(|| "<none>".to_string()),
-                    self.proxy_request_log_path().display(),
-                );
-            }
-            tokio::time::sleep(std::cmp::min(
-                Duration::from_millis(100),
-                deadline.saturating_duration_since(now),
-            ))
-            .await;
-        }
-    }
-
-    /// Inject `prompt` and CONFIRM the agent actually started a turn, re-injecting
-    /// on a bounded schedule until it does.
-    ///
-    /// A native TUI can silently swallow injected keystrokes even after its
-    /// composer has painted: nothing echoes, no turn starts, and the recording
-    /// simply stops growing. Observed first-hand for real claude-code 2.1.220
-    /// under `ah agent record` on Windows 11 (2026-08-17) — the composer was
-    /// mounted (its `❯` glyph on screen), the recorder accepted the `InjectInput`
-    /// frames, and claude neither echoed the text nor called the LLM. The same
-    /// binary, command line and injection timing work on the sibling drive, so
-    /// this is a delivery race rather than a readiness one, and an extra settle
-    /// does NOT fix it (verified with a 10s extra settle).
-    ///
-    /// The authoritative proof that the prompt landed is the mock LLM proxy
-    /// receiving the agent's request — the same signal the drive's failure
-    /// message already reports as `phase`. Re-injecting is safe precisely because
-    /// it is gated on that signal being ABSENT: if nothing reached the model, no
-    /// turn is in flight to duplicate.
-    async fn send_prompt_until_agent_requests(
-        &self,
-        prompt: &str,
-        deadline: Instant,
-    ) -> Result<()> {
-        // Long enough to cover a healthy inject → submit → first request (~3s for
-        // claude on this host) without stalling the shared interaction budget.
-        const ATTEMPT_WINDOW: Duration = Duration::from_secs(8);
-        let mut attempt = 0usize;
-        loop {
-            attempt += 1;
-            self.send_pty_input(prompt)?;
-            let window_end = std::cmp::min(Instant::now() + ATTEMPT_WINDOW, deadline);
-            loop {
-                if self.proxy_received_agent_request() {
-                    if attempt > 1 {
-                        info!(
-                            attempt,
-                            "prompt injection started a turn after re-injection"
-                        );
-                    }
-                    return Ok(());
-                }
-                let now = Instant::now();
-                if now >= window_end {
-                    break;
-                }
-                tokio::time::sleep(std::cmp::min(
-                    Duration::from_millis(200),
-                    window_end.saturating_duration_since(now),
-                ))
-                .await;
-            }
-            if Instant::now() >= deadline {
-                anyhow::bail!(
-                    "{:?} did not start a turn after {attempt} prompt injection(s) before the \
-                     interaction deadline (request_log={})",
-                    self.agent_type,
-                    self.proxy_request_log_path().display(),
-                );
-            }
-            warn!(
-                attempt,
-                agent = ?self.agent_type,
-                "injected prompt did not start a turn (no agent request); re-injecting"
-            );
-        }
-    }
-
-    /// Whether this harness can observe the agent's live screen at all — the
-    /// recorder must be in use AND writing an `.ahr`, since
-    /// [`Self::recorder_screen_text`] replays that file. Screen-gated readiness
-    /// waits must be skipped otherwise, or they would spin to their deadline on
-    /// the plain (non-recorder) paths that other native-TUI tests drive.
-    fn can_observe_recorder_screen(&self) -> bool {
-        self.use_recorder && self.ahr_output_file.is_some()
+        anyhow::ensure!(
+            matches!(self.agent_type, AgentType::Qwen),
+            "Qwen composer deadline used for {:?}",
+            self.agent_type
+        );
+        self.wait_for_native_composer_until(deadline).await
     }
 
     /// True when the recorder's live screen shows amp's MOUNTED interactive
@@ -4406,13 +6820,13 @@ impl NativeTuiHarness {
     async fn collect_events(&self) -> Result<Vec<TestEvent>> {
         let mut rx_guard = self.event_rx.lock().await;
         // No event stream: the native-TUI auto-answer path may run without a
-        // session-file watcher (agents with no registered watcher, e.g. Gemini) —
-        // it asserts on the recorder `.ahr`, not events, so an empty stream is fine.
+        // registered session-file watcher. It asserts on the recorder `.ahr`,
+        // not events, so an empty stream is fine.
         let Some(rx) = rx_guard.as_mut() else {
             if self.native_tui_auto_answer {
-                // No session-file event stream (agents with no watcher, e.g.
-                // Gemini/Amp): the round-trip asserts on the recorder `.ahr` /
-                // marker, not events. But the recorder pipe answers the native
+                // No session-file event stream (for example, Amp): the round-trip
+                // asserts on the recorder `.ahr` / marker, not events. But the
+                // recorder pipe answers the native
                 // dialog ASYNCHRONOUSLY as it observes the PTY, so we must still
                 // DWELL here to give the real agent its window to (a) reach the
                 // dialog and (b) continue after the pipe injects the answer. Amp in
@@ -4512,7 +6926,11 @@ impl NativeTuiHarness {
                 break;
             }
 
-            let wait_duration = next_deadline.saturating_duration_since(now);
+            let wait_duration = if matches!(self.agent_type, AgentType::Gemini | AgentType::Qwen) {
+                next_deadline.saturating_duration_since(now).min(Duration::from_millis(100))
+            } else {
+                next_deadline.saturating_duration_since(now)
+            };
             let event_result = tokio::time::timeout(wait_duration, rx.recv()).await;
 
             match event_result {
@@ -4545,6 +6963,13 @@ impl NativeTuiHarness {
                     }
                 }
                 Ok(None) => {
+                    if matches!(self.agent_type, AgentType::Gemini | AgentType::Qwen)
+                        && events.is_empty()
+                    {
+                        anyhow::bail!(
+                            "Gemini/Qwen session watcher exited before projecting a semantic event"
+                        );
+                    }
                     info!("Session watcher channel closed");
                     break;
                 }
@@ -4553,12 +6978,24 @@ impl NativeTuiHarness {
                     if self.capture_terminal_output {
                         self.drain_pty_output();
                     }
+                    if matches!(self.agent_type, AgentType::Gemini | AgentType::Qwen)
+                        && events.is_empty()
+                    {
+                        self.ensure_ink_runtime_alive(
+                            "while waiting for its first projected session event",
+                        )
+                        .await?;
+                    }
                     continue;
                 }
             }
         }
 
         info!("Collected {} events", events.len());
+        anyhow::ensure!(
+            !matches!(self.agent_type, AgentType::Gemini | AgentType::Qwen) || !events.is_empty(),
+            "Gemini/Qwen completed the local provider turn without a projected session event"
+        );
         Ok(events)
     }
 
@@ -4628,54 +7065,104 @@ impl NativeTuiHarness {
             return self.kill_recorder().await;
         }
 
-        let mut child_guard = self.pty_child.lock().unwrap();
-        if let Some(ref mut child) = *child_guard {
+        // Take every owned handle up front so teardown continues even when one
+        // process operation fails. This prevents a `?` on signal/wait from
+        // stranding the PTY reader or writer.
+        let mut child = self.pty_child.lock().unwrap().take();
+        let master = self.pty_master.lock().unwrap().take();
+        let writer = self.pty_writer.lock().unwrap().take();
+        let reader_thread = self.pty_output_thread.lock().unwrap().take();
+        let mut failures = Vec::new();
+
+        if let Some(child) = child.as_mut() {
             let pid = child.process_id();
             debug!(?pid, "Stopping agent process tree");
 
             #[cfg(unix)]
-            if let Some(pid) = pid {
+            let terminate_result = if let Some(pid) = pid {
                 if let Err(error) = ah_recorder::signal_pty_process(pid, libc::SIGTERM) {
-                    if error.raw_os_error() != Some(libc::ESRCH) {
-                        child.kill().context("Failed to terminate agent")?;
+                    if error.raw_os_error() == Some(libc::ESRCH) {
+                        Ok(())
+                    } else {
+                        child.kill()
                     }
+                } else {
+                    Ok(())
                 }
             } else {
-                child.kill().context("Failed to terminate agent")?;
-            }
+                child.kill()
+            };
             #[cfg(not(unix))]
-            child.kill().context("Failed to terminate agent")?;
+            let terminate_result = child.kill();
+            if let Err(error) = terminate_result {
+                failures.push(format!("terminate agent: {error}"));
+            }
 
             let graceful_deadline = Instant::now() + Duration::from_secs(2);
             let mut exited = false;
             while Instant::now() < graceful_deadline {
-                if child.try_wait().context("poll agent after SIGTERM")?.is_some() {
-                    exited = true;
-                    break;
+                match child.try_wait() {
+                    Ok(Some(_)) => {
+                        exited = true;
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    Err(error) => {
+                        failures.push(format!("poll agent after SIGTERM: {error}"));
+                        break;
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(10));
             }
 
             if !exited {
                 #[cfg(unix)]
-                if let Some(pid) = pid {
+                let force_result = if let Some(pid) = pid {
                     if let Err(error) = ah_recorder::signal_pty_process(pid, libc::SIGKILL) {
-                        if error.raw_os_error() != Some(libc::ESRCH) {
-                            child.kill().context("Failed to force-kill agent")?;
+                        if error.raw_os_error() == Some(libc::ESRCH) {
+                            Ok(())
+                        } else {
+                            child.kill()
                         }
+                    } else {
+                        Ok(())
                     }
                 } else {
-                    child.kill().context("Failed to force-kill agent")?;
-                }
+                    child.kill()
+                };
                 #[cfg(not(unix))]
-                child.kill().context("Failed to force-kill agent")?;
-                child.wait().context("Failed to reap force-killed agent")?;
+                let force_result = child.kill();
+                match force_result {
+                    Ok(()) => {
+                        if let Err(error) = child.wait() {
+                            failures.push(format!("reap force-killed agent: {error}"));
+                        }
+                    }
+                    Err(error) => failures.push(format!("force-kill agent: {error}")),
+                }
             }
         }
-        *child_guard = None;
-        *self.pty_master.lock().unwrap() = None;
-        *self.pty_writer.lock().unwrap() = None;
-        *self.pty_reader.lock().unwrap() = None;
+        if let Some(reader_thread) = reader_thread.as_ref() {
+            reader_thread.request_stop();
+        }
+        drop(child);
+        drop(master);
+        drop(writer);
+
+        if let Some(reader_thread) = reader_thread {
+            // Never drop a live JoinHandle: that detaches the thread. Unix PTY
+            // reads are nonblocking and observe the cancellation flag; ConPTY
+            // readers are released by the handle closure immediately above.
+            if let Err(error) = reader_thread.join() {
+                failures.push(format!("join PTY output reader: {error:#}"));
+            }
+        }
+        // The reader may have published the child's final paint while teardown
+        // was in progress. Drain only after it has stopped, then drop the
+        // thread handle, so diagnostics never lose the last chunks.
+        self.drain_pty_output();
+        if !failures.is_empty() {
+            anyhow::bail!("direct PTY agent cleanup failed: {}", failures.join("; "));
+        }
         Ok(())
     }
 
@@ -4697,12 +7184,17 @@ impl NativeTuiHarness {
     async fn stop_watcher(&self) -> Result<()> {
         // Take the watcher out of the mutex to avoid holding the lock across await
         let watcher = self.session_watcher.lock().unwrap().take();
-        if let Some(mut watcher) = watcher {
+        let stop_result = if let Some(mut watcher) = watcher {
             debug!("Stopping session watcher");
-            watcher.stop().await.context("stop native-TUI session watcher")?;
-        }
+            watcher.stop().await.context("stop native-TUI session watcher")
+        } else {
+            Ok(())
+        };
+        // The receiver is owned independently of the watcher. Clear it even if
+        // the watcher's own shutdown reports an error so cleanup has no hidden
+        // live channel/state after returning a failure.
         *self.event_rx.lock().await = None;
-        Ok(())
+        stop_result
     }
 
     /// Kill the proxy.
@@ -4724,9 +7216,6 @@ impl TestHarness for NativeTuiHarness {
 
         let qwen_interaction_deadline =
             matches!(self.agent_type, AgentType::Qwen).then(|| Instant::now() + self.timeout);
-        let claude_interaction_deadline =
-            matches!(self.agent_type, AgentType::ClaudeCode).then(|| Instant::now() + self.timeout);
-
         // Capture the initial prompt BEFORE spawning the agent so command builders
         // that bake the prompt into the launch command line (RA-Goose:
         // `goose run --interactive --text "<prompt>"`) can read it. Only the first
@@ -4748,7 +7237,7 @@ impl TestHarness for NativeTuiHarness {
         // agents resolve to a benign skip and inject nothing.
         let mode_entries = self.resolved_native_mode_entries()?;
         for mechanism in &mode_entries {
-            self.inject_mode_entry(mechanism)?;
+            self.inject_mode_entry(mechanism).await?;
             // Give the agent time to switch modes / redraw before the next input.
             tokio::time::sleep(Duration::from_millis(1200)).await;
         }
@@ -4767,29 +7256,26 @@ impl TestHarness for NativeTuiHarness {
             // so TYPE the prompt into it, GATED on the composer actually rendering on
             // the recorder screen (like the amp arm), instead of a blind inject.
             self.send_cursor_prompt_screen_gated(prompt).await?;
+        } else if matches!(self.agent_type, AgentType::Gemini | AgentType::Qwen) {
+            if matches!(self.agent_type, AgentType::Qwen) {
+                self.wait_for_qwen_composer_until(
+                    qwen_interaction_deadline
+                        .context("Qwen interaction deadline was not initialized")?,
+                )
+                .await?;
+            } else {
+                self.wait_for_native_composer().await?;
+            }
+            self.send_ink_prompt(prompt).await?;
+        } else if matches!(
+            self.agent_type,
+            AgentType::Codex | AgentType::ClaudeCode | AgentType::Copilot
+        ) {
+            self.wait_for_native_composer().await?;
+            self.send_screen_gated_prompt(prompt).await?;
         } else if matches!(self.agent_type, AgentType::AntiGravity) {
             self.wait_for_antigravity_composer().await?;
-            self.send_pty_input(prompt)?;
-        } else if matches!(self.agent_type, AgentType::Qwen) {
-            self.wait_for_qwen_composer_until(
-                qwen_interaction_deadline
-                    .context("Qwen interaction deadline was not initialized")?,
-            )
-            .await?;
-            self.send_pty_input(prompt)?;
-        } else if matches!(self.agent_type, AgentType::ClaudeCode)
-            && self.can_observe_recorder_screen()
-        {
-            // Real Claude's composer mounts several seconds after its banner is
-            // painted; a blind settle races that and the prompt is dropped (empty
-            // composer, no turn, no proxy request). Gate on the composer the same
-            // way the amp/cursor/qwen arms do.
-            self.wait_for_claude_composer_until(
-                claude_interaction_deadline
-                    .context("Claude interaction deadline was not initialized")?,
-            )
-            .await?;
-            self.send_pty_input(prompt)?;
+            self.send_screen_gated_prompt(prompt).await?;
         } else if matches!(self.agent_type, AgentType::Goose)
             && self.use_recorder
             && self.native_tui_auto_answer
@@ -4818,7 +7304,11 @@ impl TestHarness for NativeTuiHarness {
         // 1. Process the PTY input
         // 2. Send the request to the LLM API
         // 3. Create/update session files
-        tokio::time::sleep(Duration::from_millis(3000)).await;
+        if matches!(self.agent_type, AgentType::Gemini | AgentType::Qwen) {
+            self.wait_for_ink_provider_request().await?;
+        } else {
+            tokio::time::sleep(Duration::from_millis(3000)).await;
+        }
 
         // Start the session file watcher if not already running.
         // This is done lazily because session files may not exist until after
@@ -4882,6 +7372,11 @@ impl TestHarness for NativeTuiHarness {
         if let Err(error) = self.kill_agent().await {
             failures.push(format!("agent: {error:#}"));
         }
+        if self.capture_terminal_output && self.use_recorder {
+            if let Err(error) = self.project_finalized_recorder_output() {
+                failures.push(format!("recorder output projection: {error:#}"));
+            }
+        }
         if let Err(error) = self.kill_proxy().await {
             failures.push(format!("proxy: {error:#}"));
         }
@@ -4929,22 +7424,16 @@ impl NativeTuiHarness {
 
         let mode_entries = self.resolved_native_mode_entries()?;
         for mechanism in &mode_entries {
-            self.inject_mode_entry(mechanism)?;
+            self.inject_mode_entry(mechanism).await?;
             tokio::time::sleep(Duration::from_millis(1200)).await;
         }
 
-        if matches!(self.agent_type, AgentType::Qwen) {
-            self.wait_for_qwen_composer_until(deadline).await?;
-            self.send_pty_input(prompt)?;
-        } else if matches!(self.agent_type, AgentType::ClaudeCode)
-            && self.can_observe_recorder_screen()
-        {
-            // Real Claude needs BOTH gates: its composer mounts after the banner
-            // (readiness), and even a mounted composer can silently swallow the
-            // injected keystrokes (delivery). See
-            // `send_prompt_until_agent_requests`.
-            self.wait_for_claude_composer_until(deadline).await?;
-            self.send_prompt_until_agent_requests(prompt, deadline).await?;
+        if matches!(self.agent_type, AgentType::Gemini | AgentType::Qwen) {
+            self.wait_for_native_composer_until(deadline).await?;
+            self.send_ink_prompt(prompt).await?;
+        } else if matches!(self.agent_type, AgentType::Codex | AgentType::ClaudeCode) {
+            self.wait_for_native_composer_until(deadline).await?;
+            self.send_screen_gated_prompt_until(prompt, deadline).await?;
         } else {
             self.send_pty_input(prompt)?;
         }
@@ -4954,9 +7443,12 @@ impl NativeTuiHarness {
         // and finish as soon as the current screen advances away from it. This
         // replaces the unrelated 90-second transcript search and fixed retry
         // sleeps that previously consumed the matrix timeout.
+        let mut saw_proxy_request = false;
         let mut saw_question = false;
+        let mut delivered_answer = false;
         let mut next_delivery_at = Instant::now();
         loop {
+            saw_proxy_request |= self.proxy_received_agent_request();
             let read_error = match self.current_recorded_question() {
                 Ok(Some(question)) => {
                     if !saw_question {
@@ -4970,12 +7462,16 @@ impl NativeTuiHarness {
                         self.deliver_human_answer(answer)
                             .await
                             .context("deliver answer to parked native-TUI question")?;
+                        delivered_answer = true;
                         next_delivery_at = Instant::now() + Duration::from_millis(300);
                     }
                     None
                 }
-                Ok(None) if saw_question => {
-                    info!("human native-TUI answer accepted; question surface advanced");
+                Ok(None) if saw_question && delivered_answer && saw_proxy_request => {
+                    info!(
+                        "human native-TUI prompt reached the proxy, question rendered, answer was \
+                         delivered, and the question surface advanced"
+                    );
                     return Ok(Vec::new());
                 }
                 Ok(None) => None,
@@ -4986,14 +7482,15 @@ impl NativeTuiHarness {
                 let detail = read_error
                     .map(|error| format!("; last live-recording error: {error:#}"))
                     .unwrap_or_default();
-                let phase = if self.proxy_received_agent_request() {
+                let phase = if saw_proxy_request {
                     "question-render-or-recognition (proxy received an agent request)"
                 } else {
                     "agent-startup-or-input (proxy received no agent request; parser detection was not reached)"
                 };
                 anyhow::bail!(
                     "native-TUI human question did not complete within {:?} \
-                     (rendered={saw_question}, phase={phase}){detail}",
+                     (proxy_request={saw_proxy_request}, rendered={saw_question}, \
+                      answer_delivered={delivered_answer}, phase={phase}){detail}",
                     self.timeout,
                 );
             }
@@ -5234,6 +7731,9 @@ impl NativeTuiHarnessBuilder {
     /// - Snapshot records with vt100 state
     /// - Timing information
     ///
+    /// Relative paths are resolved against the harness working directory, the
+    /// same base used by the recorder child.
+    ///
     /// Use this for:
     /// - Debugging test failures with replay
     /// - Snapshot boundary verification
@@ -5254,8 +7754,6 @@ impl NativeTuiHarnessBuilder {
 
     /// Build the harness.
     pub async fn build(self) -> Result<NativeTuiHarness> {
-        use crate::session_seeding::SessionSeeder;
-
         if !self.agent_type.supports_native_tui() {
             anyhow::bail!("{:?} does not support NativeTuiHarness", self.agent_type);
         }
@@ -5300,25 +7798,43 @@ impl NativeTuiHarnessBuilder {
             || self.use_recorder
             || self.agent_type.native_tui_requires_recorder();
 
-        // Perform session seeding for agents that support it
-        // If the scenario has historical events (before sessionStart), seed them.
-        //
-        // The native-TUI auto-answer question flow is a LIVE interaction: real
-        // claude must start a FRESH conversation, receive the prompt over the
-        // PTY, call the (mock) LLM, and render its genuine AskUserQuestion — the
-        // SAME shape as the Codex native-TUI path (which is never seeded). Seeding
-        // here would launch `claude --continue <id>` against the per-test HOME,
-        // which has no such conversation ("No conversation found to continue"),
-        // so the agent exits before ever asking. Skip seeding in that mode.
-        let seeded_session_id = match self.agent_type {
-            AgentType::ClaudeCode if !self.native_tui_question_flow => {
-                let seeder = SessionSeeder::new(&working_dir);
-                seeder
-                    .seed_claude_code_session(&scenario)
-                    .context("Failed to seed Claude Code session")?
+        // Composer-driven prompt injection is gated on the recorder's live
+        // vt100 screen for Codex, Claude, and AntiGravity.
+        // Always retain an AHR for that gate, including implicit Windows
+        // recorder fallback paths whose callers did not request a recording.
+        // The generated path is unique and remains inside the isolated test
+        // workspace. Normalize every relative recorder path against the same
+        // canonical cwd that RecorderHandle applies to its child; otherwise the
+        // recorder and readiness reader resolve two different files.
+        let ahr_output_file = match self.ahr_output_file {
+            Some(path) if use_recorder && path.is_relative() => {
+                let canonical_working_dir =
+                    dunce::canonicalize(&working_dir).with_context(|| {
+                        format!(
+                            "canonicalize recorder working directory {} for relative AHR output",
+                            working_dir.display()
+                        )
+                    })?;
+                Some(canonical_working_dir.join(path))
             }
-            // Other agents: session seeding not yet implemented
-            _ => None,
+            Some(path) => Some(path),
+            None if use_recorder
+                && (uses_recorder_screen_gate(self.agent_type) || self.capture_terminal_output) =>
+            {
+                let canonical_working_dir =
+                    dunce::canonicalize(&working_dir).with_context(|| {
+                        format!(
+                            "canonicalize composer-gated recorder working directory {}",
+                            working_dir.display()
+                        )
+                    })?;
+                Some(canonical_working_dir.join(format!(
+                    ".native-tui-{}-readiness-{}.ahr",
+                    self.agent_type.proxy_agent_type(),
+                    uuid::Uuid::new_v4()
+                )))
+            }
+            None => None,
         };
 
         let mut harness = NativeTuiHarness::new(
@@ -5330,9 +7846,8 @@ impl NativeTuiHarnessBuilder {
             self.idle_timeout,
             requested_proxy_port,
             self.capture_terminal_output,
-            seeded_session_id,
             use_recorder,
-            self.ahr_output_file,
+            ahr_output_file,
             self.task_manager_socket,
             self.external_proxy,
         );
@@ -5349,7 +7864,10 @@ impl NativeTuiHarnessBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest as _, Sha256};
+    use std::sync::atomic::AtomicUsize;
     use tempfile::TempDir;
+    use uuid::Uuid;
 
     struct NativeTuiTestLog {
         path: PathBuf,
@@ -5386,6 +7904,123 @@ mod tests {
         fn failure_hint(&self) -> String {
             let size = fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
             format!("log={} ({} bytes)", self.path.display(), size)
+        }
+    }
+
+    impl Drop for NativeTuiTestLog {
+        #[allow(clippy::disallowed_methods)] // Test output reports the full-log path and size.
+        fn drop(&mut self) {
+            println!("test log: {}", self.failure_hint());
+        }
+    }
+
+    struct WouldBlockReader {
+        dropped: Arc<AtomicBool>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl Read for WouldBlockReader {
+        fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+        }
+    }
+
+    impl Drop for WouldBlockReader {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FailingCleanupChild;
+
+    impl portable_pty::ChildKiller for FailingCleanupChild {
+        fn kill(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::other("injected child kill failure"))
+        }
+
+        fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+            Box::new(Self)
+        }
+    }
+
+    impl portable_pty::Child for FailingCleanupChild {
+        fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+            Err(std::io::Error::other("injected child wait failure"))
+        }
+
+        fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+            Err(std::io::Error::other("injected child wait failure"))
+        }
+
+        fn process_id(&self) -> Option<u32> {
+            None
+        }
+
+        #[cfg(windows)]
+        fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
+            None
+        }
+    }
+
+    struct FailingStopWatcher {
+        path: PathBuf,
+        stop_called: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl SessionFileWatcher for FailingStopWatcher {
+        fn agent_type(&self) -> ah_core::observed_events::AgentType {
+            ah_core::observed_events::AgentType::Codex
+        }
+
+        fn session_path(&self) -> &Path {
+            &self.path
+        }
+
+        async fn start(
+            &mut self,
+            _start_from_end: bool,
+        ) -> ah_agents::session_watchers::SessionWatcherResult<mpsc::Receiver<SessionFileEvent>>
+        {
+            Err(ah_agents::session_watchers::SessionWatcherError::Io(
+                std::io::Error::other("injected watcher start failure"),
+            ))
+        }
+
+        async fn stop(&mut self) -> ah_agents::session_watchers::SessionWatcherResult<()> {
+            self.stop_called.store(true, Ordering::Release);
+            Err(ah_agents::session_watchers::SessionWatcherError::Io(
+                std::io::Error::other("injected watcher stop failure"),
+            ))
+        }
+
+        fn is_running(&self) -> bool {
+            true
+        }
+
+        fn current_offset(&self) -> u64 {
+            0
+        }
+    }
+
+    /// Persist both success and the full error before a regression propagates
+    /// it to nextest, whose console should only need the log path/size hint.
+    fn logged_test_result<T>(
+        log: &NativeTuiTestLog,
+        operation: &str,
+        result: Result<T>,
+    ) -> Result<T> {
+        match result {
+            Ok(value) => {
+                log.append(format!("{operation}=ok"))?;
+                Ok(value)
+            }
+            Err(error) => {
+                log.append(format!("{operation}=error\n{error:#}"))?;
+                Err(error).with_context(|| format!("{operation} failed; {}", log.failure_hint()))
+            }
         }
     }
 
@@ -5459,6 +8094,1787 @@ mod tests {
         Ok(())
     }
 
+    fn utf8_command_argv(command: &CommandBuilder) -> Result<Vec<String>> {
+        command
+            .get_argv()
+            .iter()
+            .map(|argument| {
+                argument
+                    .to_str()
+                    .map(str::to_owned)
+                    .context("native command argument was not UTF-8")
+            })
+            .collect()
+    }
+
+    fn assert_codex_native_argv(
+        argv: &[String],
+        base_url: &str,
+        log: &NativeTuiTestLog,
+    ) -> Result<()> {
+        log.append(format!("base_url={base_url}\nargv={argv:?}"))?;
+        anyhow::ensure!(
+            argv.first().map(String::as_str) == Some("codex")
+                && !argv.iter().any(|argument| argument.contains("codex-acp")),
+            "native Codex argv launched an ACP wrapper; {}",
+            log.failure_hint()
+        );
+        for config in ah_agents::codex::interactive_custom_api_config_overrides(base_url) {
+            anyhow::ensure!(
+                argv.windows(2).any(|pair| pair[0] == "-c" && pair[1] == config),
+                "native Codex argv omitted Responses-provider config {config:?}; {}",
+                log.failure_hint()
+            );
+        }
+        let config_values = argv
+            .windows(2)
+            .filter(|pair| pair[0] == "-c")
+            .map(|pair| pair[1].as_str())
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            config_values
+                .iter()
+                .any(|config| *config == format!("openai_base_url=\"{base_url}\""))
+                && config_values.iter().any(|config| {
+                    config.starts_with("model_providers.agent_harbor=")
+                        && config.contains(&format!("base_url = \"{base_url}\""))
+                        && config.contains("env_key = \"OPENAI_API_KEY\"")
+                        && config.contains("wire_api = \"responses\"")
+                })
+                && config_values.contains(&"model_provider=\"agent_harbor\""),
+            "native Codex argv did not independently satisfy the current Responses-provider \
+             contract; {}",
+            log.failure_hint()
+        );
+        for (flag, value) in [
+            ("--model", CODEX_NATIVE_SMOKE_MODEL),
+            ("--ask-for-approval", "never"),
+            ("--sandbox", "danger-full-access"),
+        ] {
+            anyhow::ensure!(
+                argv.windows(2).any(|pair| pair[0] == flag && pair[1] == value),
+                "native Codex argv omitted {flag} {value}; {}",
+                log.failure_hint()
+            );
+        }
+        anyhow::ensure!(
+            argv.iter().any(|argument| argument == "--no-alt-screen"),
+            "native Codex argv omitted inline TUI mode; {}",
+            log.failure_hint()
+        );
+        Ok(())
+    }
+
+    fn assert_codex_trust_config(workspace: &Path, log: &NativeTuiTestLog) -> Result<()> {
+        let config_path = workspace.join(".codex/config.toml");
+        let contents = fs::read_to_string(&config_path)
+            .with_context(|| format!("read Codex trust config; {}", log.failure_hint()))?;
+        log.append(format!(
+            "trust_config_path={}\ntrust_config={contents:?}",
+            config_path.display()
+        ))?;
+        let config: toml::Value = toml::from_str(&contents)
+            .with_context(|| format!("parse Codex trust config; {}", log.failure_hint()))?;
+        let canonical_workspace =
+            workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
+        let project_key = canonical_workspace.to_string_lossy();
+        let projects = config
+            .get("projects")
+            .and_then(toml::Value::as_table)
+            .context("Codex trust config omitted projects table")?;
+        anyhow::ensure!(
+            projects.len() == 1
+                && projects
+                    .get(project_key.as_ref())
+                    .and_then(|project| project.get("trust_level"))
+                    .and_then(toml::Value::as_str)
+                    == Some("trusted"),
+            "Codex trust config did not trust exactly the canonical workspace; {}",
+            log.failure_hint()
+        );
+        Ok(())
+    }
+
+    /// Both Gemini transports must execute one exact argv/environment contract
+    /// rooted at the canonical workspace. Fresh launch setup may seed config
+    /// directories, but it must not invent resume/history arguments or sessions.
+    #[tokio::test]
+    async fn gemini_native_launch_is_shared_isolated_and_fresh() -> Result<()> {
+        let log = NativeTuiTestLog::new("gemini_native_launch_is_shared_isolated_and_fresh")?;
+        let temp_dir = TempDir::new()?;
+        let workspace = temp_dir.path().join("workspace with spaces;$(quoted)'name");
+        fs::create_dir(&workspace)?;
+        let pinned = temp_dir.path().join("gemini");
+        fs::write(&pinned, "packaged-gemini-fixture")?;
+        let canonical_pinned = dunce::canonicalize(&pinned)?;
+        let harness =
+            NativeTuiHarnessBuilder::new(scenarios_dir().join("basic/simple_text_short.yaml"))
+                .agent_type(AgentType::Gemini)
+                .working_dir(workspace.clone())
+                .proxy_port(12_359)
+                .agent_launch_override(ResolvedAgentLaunch::native(pinned))
+                .build()
+                .await?;
+        let direct = harness.build_agent_command()?;
+        let direct_argv = utf8_command_argv(&direct)?;
+        let recorder = harness.build_agent_command_string()?;
+        let (recorder_environment, recorder_argv) =
+            crate::recorder_handle::split_recorder_command(&recorder)?;
+        let launch = harness.native_gemini_launch()?;
+        let canonical_workspace = dunce::canonicalize(&workspace)?;
+        let home = canonical_workspace.to_string_lossy().into_owned();
+        let expected_environment = vec![
+            ("HOME".to_string(), home.clone()),
+            ("USERPROFILE".to_string(), home.clone()),
+            ("GEMINI_CLI_HOME".to_string(), home),
+            ("GEMINI_API_KEY".to_string(), "test-session".to_string()),
+            ("GOOGLE_API_KEY".to_string(), String::new()),
+            ("GOOGLE_APPLICATION_CREDENTIALS".to_string(), String::new()),
+            ("google_application_credentials".to_string(), String::new()),
+            ("GOOGLE_CLOUD_ACCESS_TOKEN".to_string(), String::new()),
+            ("GOOGLE_CLOUD_PROJECT".to_string(), String::new()),
+            ("GOOGLE_CLOUD_PROJECT_ID".to_string(), String::new()),
+            ("GOOGLE_CLOUD_QUOTA_PROJECT".to_string(), String::new()),
+            ("GOOGLE_CLOUD_LOCATION".to_string(), String::new()),
+            ("GOOGLE_CLOUD_REGION".to_string(), String::new()),
+            ("GOOGLE_CLOUD_UNIVERSE_DOMAIN".to_string(), String::new()),
+            ("GCLOUD_PROJECT".to_string(), String::new()),
+            ("gcloud_project".to_string(), String::new()),
+            ("google_cloud_project".to_string(), String::new()),
+            ("GOOGLE_GENAI_USE_VERTEXAI".to_string(), String::new()),
+            ("GOOGLE_GENAI_USE_GCA".to_string(), String::new()),
+            ("GEMINI_CLI_USE_COMPUTE_ADC".to_string(), String::new()),
+            ("CLOUD_SHELL".to_string(), String::new()),
+            ("GOOGLE_VERTEX_BASE_URL".to_string(), String::new()),
+            (
+                "GEMINI_DEFAULT_AUTH_TYPE".to_string(),
+                "gemini-api-key".to_string(),
+            ),
+            (
+                "GEMINI_API_KEY_AUTH_MECHANISM".to_string(),
+                "x-goog-api-key".to_string(),
+            ),
+            ("GOOGLE_GENAI_API_VERSION".to_string(), "v1beta".to_string()),
+            ("GEMINI_CLI_CUSTOM_HEADERS".to_string(), String::new()),
+            ("GEMINI_CLI_SYSTEM_SETTINGS_PATH".to_string(), String::new()),
+            (
+                "GOOGLE_GEMINI_BASE_URL".to_string(),
+                "http://localhost:12359".to_string(),
+            ),
+            ("HTTP_PROXY".to_string(), String::new()),
+            ("http_proxy".to_string(), String::new()),
+            ("HTTPS_PROXY".to_string(), String::new()),
+            ("https_proxy".to_string(), String::new()),
+            ("ALL_PROXY".to_string(), String::new()),
+            ("all_proxy".to_string(), String::new()),
+            ("NO_PROXY".to_string(), "127.0.0.1,localhost".to_string()),
+            ("no_proxy".to_string(), "127.0.0.1,localhost".to_string()),
+            ("GEMINI_CLI_TRUST_WORKSPACE".to_string(), "true".to_string()),
+            ("AH_CMDTRACE_LOG".to_string(), "0".to_string()),
+            ("STACKABLE_HOOKS_LOG".to_string(), "0".to_string()),
+        ];
+        let expected_argv = vec![
+            canonical_pinned.to_string_lossy().into_owned(),
+            "--yolo".to_string(),
+            "--model".to_string(),
+            GEMINI_NATIVE_SMOKE_MODEL.to_string(),
+        ];
+        let settings_path = canonical_workspace.join(".gemini/settings.json");
+        let settings: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path)?)?;
+        let session_root = harness.get_session_directory()?;
+        let failed_workspace = temp_dir.path().join("failed workspace");
+        fs::create_dir(&failed_workspace)?;
+        let failed_harness =
+            NativeTuiHarnessBuilder::new(scenarios_dir().join("basic/simple_text_short.yaml"))
+                .agent_type(AgentType::Gemini)
+                .working_dir(failed_workspace.clone())
+                .agent_launch_override(ResolvedAgentLaunch::native(
+                    temp_dir.path().join("missing-gemini"),
+                ))
+                .build()
+                .await?;
+        let failed_launch = failed_harness.native_gemini_launch();
+        log.append(format!(
+            "workspace={}\npinned={}\ndirect_argv={direct_argv:?}\nrecorder={recorder:?}\n\
+             recorder_environment={recorder_environment:?}\nrecorder_argv={recorder_argv:?}\n\
+             launch={launch:?}\nsettings_path={}\nsettings={settings:#?}\nsession_root={}\n\
+             version_program={:?}\nfailed_launch={failed_launch:#?}\nfailed_state_exists={}",
+            canonical_workspace.display(),
+            canonical_pinned.display(),
+            settings_path.display(),
+            session_root.display(),
+            harness
+                .agent_launch_override
+                .as_ref()
+                .map(ResolvedAgentLaunch::single_program_path),
+            failed_workspace.join(".gemini").exists()
+        ))?;
+        anyhow::ensure!(
+            direct_argv == expected_argv
+                && recorder_argv == expected_argv
+                && launch.program == expected_argv[0]
+                && launch.arguments == expected_argv[1..]
+                && launch.environment == expected_environment
+                && recorder_environment == expected_environment
+                && harness
+                    .agent_launch_override
+                    .as_ref()
+                    .map(ResolvedAgentLaunch::single_program_path)
+                    == Some(canonical_pinned.as_path())
+                && expected_environment.iter().all(|(key, value)| {
+                    direct.get_env(key) == Some(std::ffi::OsStr::new(value))
+                })
+                && !expected_argv
+                    .iter()
+                    .any(|argument| matches!(argument.as_str(), "--resume" | "--continue"))
+                && session_root == canonical_workspace.join(".gemini/tmp")
+                && canonical_workspace.join(".gemini/history").is_dir()
+                && !canonical_workspace.join(".gemini/projects.json").exists()
+                && settings["security"]["auth"]["selectedType"] == "gemini-api-key"
+                && settings["general"]["disableAutoUpdate"] == true
+                && settings["general"]["disableUpdateNag"] == true
+                && settings["ide"]["enabled"] == false
+                && settings["ui"]["hideTips"] == true
+                && failed_launch.is_err()
+                && !failed_workspace.join(".gemini").exists(),
+            "Gemini direct/recorder launch contract drifted or introduced implicit history; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn gemini_composer_readiness_rejects_bootstrap_auth_and_error_frames() -> Result<()> {
+        let log = NativeTuiTestLog::new(
+            "gemini_composer_readiness_rejects_bootstrap_auth_and_error_frames",
+        )?;
+        let ready = "Gemini CLI\n? for shortcuts\n> Type your message or @path/to/file";
+        let compact_ready = "press tab twice for more\n> Type your message or @path/to/file";
+        let exact_paste = NativeTuiHarness::ink_bracketed_paste("What is 2+2?")?;
+        let gemini_paste_guard = NativeTuiHarness::ink_paste_ack_guard(AgentType::Gemini);
+        let gemini_submit_guard = NativeTuiHarness::ink_submit_guard(AgentType::Gemini);
+        let qwen_paste_guard = NativeTuiHarness::ink_paste_ack_guard(AgentType::Qwen);
+        let qwen_submit_guard = NativeTuiHarness::ink_submit_guard(AgentType::Qwen);
+        let wrapped_prompt = "Gemini CLI\n> What is 2+\n2?\n? for shortcuts";
+        let control_prompts = [
+            "unsafe\u{1b}[201~suffix",
+            "two\nturns",
+            "carriage\rreturn",
+            "nul\0byte",
+            "tab\tkey",
+            "c1\u{009b}sequence",
+        ];
+        let control_results = control_prompts.map(NativeTuiHarness::ink_bracketed_paste);
+        let rejected = [
+            "Gemini CLI\n? for shortcuts",
+            "Gemini CLI\n> Type your message or @path/to/file",
+            "Initializing\n? for shortcuts\n> Type your message or @path/to/file",
+            "How would you like to authenticate for this project?\n> Type your message or @path/to/file\n? for shortcuts",
+            "Logging in with Google... Restarting Gemini CLI to continue.\n> Type your message or @path/to/file\n? for shortcuts",
+            "Terms of Services and Privacy Notice for Gemini CLI\n> Type your message or @path/to/file\n? for shortcuts",
+            "Trusting a folder allows Gemini CLI to load local configuration\n> Type your message or @path/to/file\n? for shortcuts",
+            "Resuming session...\n> Type your message or @path/to/file\n? for shortcuts",
+            "Authentication failed: invalid API key\n> Type your message or @path/to/file\n? for shortcuts",
+            "Error when talking to Gemini API\n> Type your message or @path/to/file\n? for shortcuts",
+        ];
+        log.append(format!(
+            "ready={ready:?}\ncompact_ready={compact_ready:?}\nwrapped_prompt={wrapped_prompt:?}\n\
+             rejected={rejected:?}\nexact_paste={exact_paste:?}\n\
+             gemini_paste_guard={gemini_paste_guard:?}\n\
+             gemini_submit_guard={gemini_submit_guard:?}\n\
+             qwen_paste_guard={qwen_paste_guard:?}\n\
+             qwen_submit_guard={qwen_submit_guard:?}\ncontrol_results={control_results:#?}"
+        ))?;
+        anyhow::ensure!(
+            NativeTuiHarness::gemini_composer_ready_on_screen(ready)
+                && NativeTuiHarness::gemini_composer_ready_on_screen(compact_ready)
+                && rejected
+                    .iter()
+                    .all(|frame| !NativeTuiHarness::gemini_composer_ready_on_screen(frame))
+                && exact_paste == b"\x1b[200~What is 2+2?\x1b[201~"
+                && gemini_paste_guard == GEMINI_PASTE_ACK_GUARD
+                && gemini_submit_guard == GEMINI_TYPED_SUBMIT_GUARD
+                && qwen_paste_guard.is_zero()
+                && qwen_submit_guard.is_zero()
+                && NativeTuiHarness::rendered_prompt_visible(wrapped_prompt, "What is 2+2?")
+                && !NativeTuiHarness::rendered_prompt_visible(wrapped_prompt, "What is 2+3?")
+                && control_results.iter().all(Result::is_err),
+            "Gemini readiness or terminal-interaction contract drifted; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn gemini_bracketed_paste_acknowledges_submit_races() -> Result<()> {
+        let log = NativeTuiTestLog::new("gemini_bracketed_paste_acknowledges_submit_races")?;
+        let prompt = "What is 2+2? punctuation !?[]{}";
+        let gemini_paste = NativeTuiHarness::ink_prompt_input(AgentType::Gemini, prompt)?;
+        let qwen_paste = NativeTuiHarness::ink_prompt_input(AgentType::Qwen, prompt)?;
+        let bracketed = NativeTuiHarness::ink_bracketed_paste(prompt)?;
+        let acknowledged = NativeTuiHarness::gemini_acknowledged_prompt(prompt);
+        let gemini_paste_guard = NativeTuiHarness::ink_paste_ack_guard(AgentType::Gemini);
+        let gemini_submit_guard = NativeTuiHarness::ink_submit_guard(AgentType::Gemini);
+        let acknowledged_screen = format!("Gemini CLI\n* {acknowledged}\nYOLO Ctrl+Y");
+        let restored_screen = format!("Gemini CLI\n* {prompt}\nYOLO Ctrl+Y");
+        let rejected_controls = ["line\nbreak", "escape\u{1b}[201~", "tab\tkey"]
+            .map(|input| NativeTuiHarness::ink_prompt_input(AgentType::Gemini, input));
+
+        log.append(format!(
+            "prompt={prompt:?}\ngemini_paste={gemini_paste:?}\nqwen_paste={qwen_paste:?}\n\
+             bracketed={bracketed:?}\nacknowledged={acknowledged:?}\n\
+             acknowledged_screen={acknowledged_screen:?}\nrestored_screen={restored_screen:?}\n\
+             unsafe_paste_timeout={GEMINI_UNSAFE_PASTE_TIMEOUT:?}\n\
+             gemini_paste_guard={gemini_paste_guard:?}\n\
+             fast_return_timeout={GEMINI_FAST_RETURN_TIMEOUT:?}\n\
+             gemini_submit_guard={gemini_submit_guard:?}\n\
+             acknowledgement_suffix={GEMINI_PASTE_ACK_SUFFIX:?}\n\
+             acknowledgement_backspace={INK_BACKSPACE:?}\n\
+             rejected_controls={rejected_controls:#?}"
+        ))?;
+        anyhow::ensure!(
+            gemini_paste == bracketed
+                && qwen_paste == bracketed
+                && acknowledged == format!("{prompt}{GEMINI_PASTE_ACK_SUFFIX}")
+                && GEMINI_PASTE_ACK_SUFFIX.chars().all(|character| !character.is_control())
+                && INK_BACKSPACE == b"\x7f"
+                && NativeTuiHarness::rendered_prompt_visible(&acknowledged_screen, &acknowledged,)
+                && NativeTuiHarness::rendered_prompt_visible(&restored_screen, prompt)
+                && !NativeTuiHarness::rendered_prompt_visible(&restored_screen, &acknowledged)
+                && gemini_paste_guard > GEMINI_UNSAFE_PASTE_TIMEOUT
+                && gemini_submit_guard > GEMINI_FAST_RETURN_TIMEOUT
+                && rejected_controls.iter().all(Result::is_err),
+            "Gemini paste acknowledgement could race unsafe-paste or fast-return state; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ink_runtime_liveness_includes_local_provider_proxy() -> Result<()> {
+        let log = NativeTuiTestLog::new("ink_runtime_liveness_includes_local_provider_proxy")?;
+        let temp_dir = TempDir::new()?;
+        for (agent, label) in [(AgentType::Gemini, "Gemini"), (AgentType::Qwen, "Qwen")] {
+            let workspace = temp_dir.path().join(label.to_ascii_lowercase());
+            fs::create_dir(&workspace)?;
+            let harness =
+                NativeTuiHarnessBuilder::new(scenarios_dir().join("basic/simple_text_short.yaml"))
+                    .agent_type(agent)
+                    .working_dir(workspace)
+                    .build()
+                    .await?;
+            harness.start_proxy().await?;
+            let proxy = harness
+                .proxy
+                .lock()
+                .unwrap()
+                .clone()
+                .with_context(|| format!("{label} test proxy was not retained"))?;
+            proxy.kill().await?;
+            let liveness = harness.ensure_ink_runtime_alive("during proxy-exit regression").await;
+            let cleanup = harness.kill_proxy().await;
+            log.append(format!(
+                "agent={agent:?}\nliveness={liveness:#?}\ncleanup={cleanup:#?}\nprocess_log={}",
+                harness.proxy_process_log_path().display()
+            ))?;
+            cleanup?;
+            let expected =
+                format!("{label} local provider proxy exited during proxy-exit regression");
+            anyhow::ensure!(
+                liveness.is_err_and(|error| error.to_string().contains(&expected)),
+                "{label} lifecycle did not fail promptly when its local provider exited; {}",
+                log.failure_hint()
+            );
+        }
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn qwen_runtime_liveness_detects_reader_child_and_recorder_exit() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let log =
+            NativeTuiTestLog::new("qwen_runtime_liveness_detects_reader_child_and_recorder_exit")?;
+        let temp_dir = TempDir::new()?;
+        let scenario = scenarios_dir().join("basic/simple_text_short.yaml");
+        let write_executable = |path: &Path, contents: &str| -> Result<()> {
+            fs::write(path, contents)?;
+            let mut permissions = fs::metadata(path)?.permissions();
+            permissions.set_mode(0o700);
+            fs::set_permissions(path, permissions)?;
+            Ok(())
+        };
+
+        let reader_workspace = temp_dir.path().join("reader-workspace");
+        fs::create_dir(&reader_workspace)?;
+        let sleeping_qwen = temp_dir.path().join("sleeping-qwen");
+        write_executable(&sleeping_qwen, "#!/bin/sh\nsleep 30\n")?;
+        let reader_harness = NativeTuiHarnessBuilder::new(scenario.clone())
+            .agent_type(AgentType::Qwen)
+            .working_dir(reader_workspace)
+            .with_external_proxy(12_391)
+            .agent_launch_override(ResolvedAgentLaunch::native(sleeping_qwen))
+            .build()
+            .await?;
+        reader_harness.spawn_agent_pty().await?;
+        *reader_harness.pty_output_status.lock().unwrap() =
+            Some(Err("injected Qwen PTY reader failure".to_string()));
+        let reader_liveness =
+            reader_harness.ensure_ink_runtime_alive("during reader-exit regression").await;
+        let reader_cleanup = reader_harness.kill_agent().await;
+
+        let child_workspace = temp_dir.path().join("child-workspace");
+        fs::create_dir(&child_workspace)?;
+        let exiting_qwen = temp_dir.path().join("exiting-qwen");
+        write_executable(&exiting_qwen, "#!/bin/sh\nexit 23\n")?;
+        let child_harness = NativeTuiHarnessBuilder::new(scenario.clone())
+            .agent_type(AgentType::Qwen)
+            .working_dir(child_workspace)
+            .with_external_proxy(12_392)
+            .agent_launch_override(ResolvedAgentLaunch::native(exiting_qwen))
+            .build()
+            .await?;
+        child_harness.spawn_agent_pty().await?;
+        let child_exit_status = child_harness
+            .pty_child
+            .lock()
+            .unwrap()
+            .as_mut()
+            .context("Qwen child-exit regression omitted PTY child")?
+            .wait()?;
+        let child_liveness =
+            child_harness.ensure_ink_runtime_alive("during child-exit regression").await;
+        let child_cleanup = child_harness.kill_agent().await;
+
+        let recorder_workspace = temp_dir.path().join("recorder-workspace");
+        fs::create_dir(&recorder_workspace)?;
+        let recorder_harness = NativeTuiHarnessBuilder::new(scenario)
+            .agent_type(AgentType::Qwen)
+            .working_dir(recorder_workspace)
+            .with_external_proxy(12_393)
+            .use_recorder(true)
+            .build()
+            .await?;
+        let recorder_liveness = recorder_harness
+            .ensure_ink_runtime_alive("during recorder-exit regression")
+            .await;
+        log.append(format!(
+            "reader_liveness={reader_liveness:#?}\nreader_cleanup={reader_cleanup:#?}\n\
+             child_exit_status={child_exit_status:?}\nchild_liveness={child_liveness:#?}\n\
+             child_cleanup={child_cleanup:#?}\n\
+             recorder_liveness={recorder_liveness:#?}"
+        ))?;
+        reader_cleanup?;
+        child_cleanup?;
+        anyhow::ensure!(
+            reader_liveness.is_err_and(|error| error
+                .to_string()
+                .contains("Qwen PTY reader failed during reader-exit regression"))
+                && child_liveness.is_err_and(|error| {
+                    let message = error.to_string();
+                    message.contains("Qwen child exited during child-exit regression")
+                        || message.contains("Qwen PTY output closed during child-exit regression")
+                })
+                && recorder_liveness.is_err_and(|error| error
+                    .to_string()
+                    .contains("Qwen recorder handle disappeared during recorder-exit regression")),
+            "Qwen lifecycle did not promptly detect a reader, child, or recorder exit; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gemini_session_discovery_is_owned_link_resistant_and_unambiguous() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{FileTypeExt, symlink};
+
+        let log = NativeTuiTestLog::new(
+            "gemini_session_discovery_is_owned_link_resistant_and_unambiguous",
+        )?;
+        let temp_dir = TempDir::new()?;
+        let workspace = temp_dir.path().join("workspace");
+        fs::create_dir(&workspace)?;
+        let harness =
+            NativeTuiHarnessBuilder::new(scenarios_dir().join("basic/simple_text_short.yaml"))
+                .agent_type(AgentType::Gemini)
+                .working_dir(workspace.clone())
+                .build()
+                .await?;
+        harness.build_agent_command()?;
+        *harness.initial_prompt.lock().unwrap() = Some("What is 2+2?".to_string());
+        *harness.agent_spawned_at.lock().unwrap() = Some(
+            std::time::SystemTime::now()
+                .checked_sub(Duration::from_secs(1))
+                .context("construct Gemini fixture launch time")?,
+        );
+        let canonical_workspace = dunce::canonicalize(&workspace)?;
+        let workspace_text = canonical_workspace.to_string_lossy().into_owned();
+        let project_hash = format!("{:x}", Sha256::digest(workspace_text.as_bytes()));
+        let session_started = Utc::now();
+        let session_started_text =
+            session_started.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let session_filename_timestamp = session_started.format("%Y-%m-%dT%H-%M").to_string();
+        let session_root = harness.get_session_directory()?;
+        let project_dir = session_root.join("workspace");
+        let chats = project_dir.join("chats");
+        fs::create_dir_all(&chats)?;
+        fs::write(project_dir.join(".project_root"), &workspace_text)?;
+        let mut registry = serde_json::json!({ "projects": {} });
+        registry["projects"]
+            .as_object_mut()
+            .context("construct Gemini project-registry fixture")?
+            .insert(workspace_text.clone(), serde_json::json!("workspace"));
+        fs::write(
+            canonical_workspace.join(".gemini/projects.json"),
+            serde_json::to_vec_pretty(&registry)?,
+        )?;
+
+        let write_session = |path: &Path, session_id: Uuid, hash: &str, prompt: &str| {
+            fs::write(
+                path,
+                format!(
+                    "{}\n{}\n",
+                    serde_json::json!({
+                        "sessionId": session_id,
+                        "projectHash": hash,
+                        "startTime": session_started_text.as_str(),
+                        "lastUpdated": session_started_text.as_str(),
+                        "kind": "main"
+                    }),
+                    serde_json::json!({
+                        "id": Uuid::new_v4(),
+                        "timestamp": "2026-08-16T00:00:01.000Z",
+                        "type": "user",
+                        "content": prompt
+                    })
+                ),
+            )
+        };
+        let session_path = |session_id: Uuid| {
+            chats.join(format!(
+                "session-{session_filename_timestamp}-{}.jsonl",
+                &session_id.to_string()[..8]
+            ))
+        };
+
+        let owned_id = Uuid::new_v4();
+        let owned = session_path(owned_id);
+        write_session(&owned, owned_id, &project_hash, "What is 2+2?")?;
+        let foreign_id = Uuid::new_v4();
+        let foreign = session_path(foreign_id);
+        write_session(&foreign, foreign_id, &"f".repeat(64), "What is 2+2?")?;
+        let wrong_prompt_id = Uuid::new_v4();
+        let wrong_prompt = session_path(wrong_prompt_id);
+        write_session(
+            &wrong_prompt,
+            wrong_prompt_id,
+            &project_hash,
+            "foreign prompt",
+        )?;
+
+        let linked_id = Uuid::new_v4();
+        let external = temp_dir.path().join("external-gemini-session.jsonl");
+        write_session(&external, linked_id, &project_hash, "What is 2+2?")?;
+        let linked = session_path(linked_id);
+        symlink(&external, &linked)?;
+        let hard_linked_id = Uuid::new_v4();
+        let external_hard_link = temp_dir.path().join("external-hard-linked-gemini.jsonl");
+        write_session(
+            &external_hard_link,
+            hard_linked_id,
+            &project_hash,
+            "What is 2+2?",
+        )?;
+        let hard_linked = session_path(hard_linked_id);
+        fs::hard_link(&external_hard_link, &hard_linked)?;
+        let special_id = Uuid::new_v4();
+        let special = session_path(special_id);
+        let special_c = std::ffi::CString::new(special.as_os_str().as_bytes())?;
+        anyhow::ensure!(
+            unsafe { libc::mkfifo(special_c.as_ptr(), 0o600) } == 0,
+            "create Gemini special-file fixture: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let discovered = harness.find_newest_session_file(&session_root)?;
+        let second_id = Uuid::new_v4();
+        let second = session_path(second_id);
+        write_session(&second, second_id, &project_hash, "What is 2+2?")?;
+        let ambiguous = harness.find_newest_session_file(&session_root);
+        fs::remove_file(&second)?;
+        let marker_path = project_dir.join(".project_root");
+        fs::remove_file(&marker_path)?;
+        let external_marker = temp_dir.path().join("external-project-root");
+        fs::write(&external_marker, &workspace_text)?;
+        symlink(&external_marker, &marker_path)?;
+        let linked_marker = harness.find_newest_session_file(&session_root);
+        let external_after = fs::read_to_string(&external)?;
+        let external_hard_link_after = fs::read_to_string(&external_hard_link)?;
+        let special_preserved = fs::symlink_metadata(&special)?.file_type().is_fifo();
+        log.append(format!(
+            "session_root={}\nowned={}\nforeign={}\nwrong_prompt={}\nlinked={}\n\
+             hard_linked={}\nspecial={}\ndiscovered={discovered:?}\nambiguous={ambiguous:#?}\n\
+             linked_marker={linked_marker:#?}\nexternal_after={external_after:?}\n\
+             external_hard_link_after={external_hard_link_after:?}\n\
+             special_preserved={special_preserved}",
+            session_root.display(),
+            owned.display(),
+            foreign.display(),
+            wrong_prompt.display(),
+            linked.display(),
+            hard_linked.display(),
+            special.display()
+        ))?;
+        anyhow::ensure!(
+            discovered.as_deref() == Some(owned.as_path())
+                && ambiguous.as_ref().is_err_and(|error| error
+                    .to_string()
+                    .contains("ambiguous current-workspace Gemini transcripts"))
+                && linked_marker.is_err()
+                && external_after.contains("What is 2+2?")
+                && external_hard_link_after.contains("What is 2+2?")
+                && special_preserved,
+            "Gemini discovery accepted foreign/link/special state or hid ambiguity; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Both PTY transports must use the same fresh native Claude argv and
+    /// canonical state root. In particular, a scenario `sessionStart` marker is
+    /// proxy timeline control and must never become an implicit `--continue`.
+    #[tokio::test]
+    async fn claude_native_launch_is_shared_isolated_and_fresh() -> Result<()> {
+        let log = NativeTuiTestLog::new("claude_native_launch_is_shared_isolated_and_fresh")?;
+        let temp_dir = TempDir::new().context("create Claude launch root")?;
+        let workspace = temp_dir.path().join("workspace with spaces;$(not-a-command)'quoted");
+        fs::create_dir(&workspace)?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::ClaudeCode)
+            .working_dir(workspace.clone())
+            .proxy_port(12_358)
+            .build()
+            .await?;
+        let direct = harness.build_agent_command()?;
+        let direct_argv = utf8_command_argv(&direct)?;
+        let recorder = harness.build_agent_command_string()?;
+        let (recorder_environment, recorder_argv) =
+            crate::recorder_handle::split_recorder_command(&recorder)?;
+        let canonical_workspace = dunce::canonicalize(&workspace)?;
+        let config_dir = canonical_workspace.join(".claude");
+        let session_root = harness.get_session_directory()?;
+        let launch = harness.native_claude_launch()?;
+        let mut expected_environment = vec![
+            (
+                "ANTHROPIC_BASE_URL".to_string(),
+                "http://localhost:12358".to_string(),
+            ),
+            ("ANTHROPIC_API_KEY".to_string(), "test-session".to_string()),
+            (
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_string(),
+                "1".to_string(),
+            ),
+            (
+                "CLAUDE_CONFIG_DIR".to_string(),
+                config_dir.to_string_lossy().into_owned(),
+            ),
+            (
+                "HOME".to_string(),
+                canonical_workspace.to_string_lossy().into_owned(),
+            ),
+            (
+                "USERPROFILE".to_string(),
+                canonical_workspace.to_string_lossy().into_owned(),
+            ),
+        ];
+        if std::env::var_os("CLAUDE_CODE_EXECUTABLE").is_none() {
+            if let Some(path) = crate::agent_launcher::find_compatible_claude_binary() {
+                expected_environment.push((
+                    "CLAUDE_CODE_EXECUTABLE".to_string(),
+                    path.to_string_lossy().into_owned(),
+                ));
+            }
+        }
+        log.append(format!(
+            "workspace={}\ndirect_argv={direct_argv:?}\nrecorder={recorder:?}\n\
+             recorder_environment={recorder_environment:?}\nrecorder_argv={recorder_argv:?}\n\
+             launch_environment={:?}\nexpected_environment={expected_environment:?}\n\
+             direct_HOME={:?}\ndirect_CLAUDE_CONFIG_DIR={:?}\nsession_root={}",
+            workspace.display(),
+            launch.environment,
+            direct.get_env("HOME"),
+            direct.get_env("CLAUDE_CONFIG_DIR"),
+            session_root.display()
+        ))?;
+        let expected_argv = vec![
+            "claude".to_string(),
+            "--dangerously-skip-permissions".to_string(),
+            "--model".to_string(),
+            CLAUDE_NATIVE_SMOKE_MODEL.to_string(),
+        ];
+        anyhow::ensure!(
+            direct_argv == expected_argv
+                && recorder_argv == expected_argv
+                && launch.program == expected_argv[0]
+                && launch.arguments == expected_argv[1..]
+                && launch.environment == expected_environment
+                && recorder_environment == expected_environment
+                && expected_environment.iter().all(|(key, value)| {
+                    direct.get_env(key) == Some(std::ffi::OsStr::new(value))
+                })
+                && !direct_argv.iter().any(|argument| argument == "--continue")
+                && !recorder_argv.iter().any(|argument| argument == "--continue")
+                && session_root == config_dir.join("projects")
+                && config_dir.join(".claude.json").is_file(),
+            "Claude direct/recorder launch contract drifted or resumed implicit history; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn claude_composer_readiness_rejects_bootstrap_and_missing_model() -> Result<()> {
+        use ah_agents::native_tui_question::ScreenSize;
+
+        let log =
+            NativeTuiTestLog::new("claude_composer_readiness_rejects_bootstrap_and_missing_model")?;
+        let ready = format!(
+            "Claude Code v2.1.220\n{CLAUDE_NATIVE_SMOKE_MODEL} · API Usage Billing\n❯ \n\
+             ⏵⏵ bypass permissions on"
+        );
+        let rejected = [
+            format!("Claude Code\n{CLAUDE_NATIVE_SMOKE_MODEL}\n❯"),
+            "Claude Code\n❯\nbypass permissions on".to_string(),
+            format!(
+                "Claude Code\n{CLAUDE_NATIVE_SMOKE_MODEL}\n❯\nbypass permissions on\n\
+                 No conversation found to continue"
+            ),
+            format!(
+                "Welcome to Claude Code\n{CLAUDE_NATIVE_SMOKE_MODEL}\n❯\nbypass permissions on"
+            ),
+            format!(
+                "Claude Code\n{CLAUDE_NATIVE_SMOKE_MODEL}\n❯\nbypass permissions on\n\
+                 Select login method"
+            ),
+            format!(
+                "Claude Code\n{CLAUDE_NATIVE_SMOKE_MODEL}\n❯\nbypass permissions on\n\
+                 Authentication failed: invalid API key"
+            ),
+        ];
+        let split_across_frames = format!(
+            "Claude Code\n{CLAUDE_NATIVE_SMOKE_MODEL}\nbypass permissions on\x1b[2J\x1b[H❯"
+        );
+        let current_split_screen = NativeTuiHarness::terminal_screen_text(
+            split_across_frames.as_bytes(),
+            ScreenSize::new(DEFAULT_COLS, DEFAULT_ROWS),
+        )
+        .context("render split-frame Claude readiness fixture")?;
+        log.append(format!(
+            "ready={ready:?}\nrejected={rejected:?}\nsplit_across_frames={split_across_frames:?}\n\
+             current_split_screen={current_split_screen:?}"
+        ))?;
+        anyhow::ensure!(
+            NativeTuiHarness::claude_composer_ready_in_output(&ready)
+                && rejected
+                    .iter()
+                    .all(|frame| !NativeTuiHarness::claude_composer_ready_in_output(frame))
+                && NativeTuiHarness::claude_composer_ready_in_output(&split_across_frames)
+                && !NativeTuiHarness::claude_composer_ready_in_output(&current_split_screen),
+            "Claude readiness predicate accepted a bootstrap/incomplete frame; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Claude discovery may recurse the current project layout, but it must
+    /// accept only one regular UUID transcript whose own records prove the
+    /// canonical workspace. Foreign sessions, links, and special files are not
+    /// candidates, while two owned sessions are a fatal ambiguity.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_session_discovery_is_owned_link_resistant_and_unambiguous() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::FileTypeExt;
+        use std::os::unix::fs::symlink;
+
+        let log = NativeTuiTestLog::new(
+            "claude_session_discovery_is_owned_link_resistant_and_unambiguous",
+        )?;
+        let temp_dir = TempDir::new()?;
+        let workspace = temp_dir.path().join("workspace");
+        fs::create_dir(&workspace)?;
+        let harness =
+            NativeTuiHarnessBuilder::new(scenarios_dir().join("basic/simple_text_short.yaml"))
+                .agent_type(AgentType::ClaudeCode)
+                .working_dir(workspace.clone())
+                .build()
+                .await?;
+        harness.build_agent_command()?;
+        let session_root = harness.get_session_directory()?;
+        let project_dir = session_root.join("current-encoded-layout/nested");
+        fs::create_dir_all(&project_dir)?;
+        let canonical_workspace = dunce::canonicalize(&workspace)?;
+        let owned_id = Uuid::new_v4().to_string();
+        let owned = project_dir.join(format!("{owned_id}.jsonl"));
+        fs::write(
+            &owned,
+            format!(
+                "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"owned\"}},\"cwd\":{},\"sessionId\":{},\"isSidechain\":false}}\n",
+                serde_json::to_string(&canonical_workspace.to_string_lossy())?,
+                serde_json::to_string(&owned_id)?
+            ),
+        )?;
+        let foreign_id = Uuid::new_v4().to_string();
+        let foreign = project_dir.join(format!("{foreign_id}.jsonl"));
+        fs::write(
+            &foreign,
+            format!(
+                "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"foreign\"}},\"cwd\":\"/foreign/workspace\",\"sessionId\":{},\"isSidechain\":false}}\n",
+                serde_json::to_string(&foreign_id)?
+            ),
+        )?;
+        let sidechain_id = Uuid::new_v4().to_string();
+        let sidechain = project_dir.join(format!("{sidechain_id}.jsonl"));
+        fs::write(
+            &sidechain,
+            format!(
+                "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":\"sidechain\"}},\"cwd\":{},\"sessionId\":{},\"isSidechain\":true}}\n",
+                serde_json::to_string(&canonical_workspace.to_string_lossy())?,
+                serde_json::to_string(&sidechain_id)?
+            ),
+        )?;
+        let missing_sidechain_id = Uuid::new_v4().to_string();
+        let missing_sidechain = project_dir.join(format!("{missing_sidechain_id}.jsonl"));
+        fs::write(
+            &missing_sidechain,
+            format!(
+                "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"missing-sidechain-marker\"}},\"cwd\":{},\"sessionId\":{}}}\n",
+                serde_json::to_string(&canonical_workspace.to_string_lossy())?,
+                serde_json::to_string(&missing_sidechain_id)?
+            ),
+        )?;
+        let linked_id = Uuid::new_v4().to_string();
+        let external = temp_dir.path().join("developer-session.jsonl");
+        let external_contents = format!(
+            "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"linked\"}},\"cwd\":{},\"sessionId\":{},\"isSidechain\":false}}\n",
+            serde_json::to_string(&canonical_workspace.to_string_lossy())?,
+            serde_json::to_string(&linked_id)?
+        );
+        fs::write(&external, &external_contents)?;
+        symlink(&external, project_dir.join(format!("{linked_id}.jsonl")))?;
+        let hard_linked_id = Uuid::new_v4().to_string();
+        let external_hard_link = temp_dir.path().join("developer-hard-linked-session.jsonl");
+        let external_hard_link_contents = format!(
+            "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"hard-linked\"}},\"cwd\":{},\"sessionId\":{},\"isSidechain\":false}}\n",
+            serde_json::to_string(&canonical_workspace.to_string_lossy())?,
+            serde_json::to_string(&hard_linked_id)?
+        );
+        fs::write(&external_hard_link, &external_hard_link_contents)?;
+        let hard_linked = project_dir.join(format!("{hard_linked_id}.jsonl"));
+        fs::hard_link(&external_hard_link, &hard_linked)?;
+        let special_path = project_dir.join(format!("{}.jsonl", Uuid::new_v4()));
+        let special_path_c = std::ffi::CString::new(special_path.as_os_str().as_bytes())?;
+        let mkfifo_result = unsafe { libc::mkfifo(special_path_c.as_ptr(), 0o600) };
+        anyhow::ensure!(
+            mkfifo_result == 0,
+            "create special-file Claude discovery fixture: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let discovered = harness.find_newest_session_file(&session_root)?;
+        let second_id = Uuid::new_v4().to_string();
+        let second = project_dir.join(format!("{second_id}.jsonl"));
+        fs::write(
+            &second,
+            format!(
+                "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"second\"}},\"cwd\":{},\"sessionId\":{},\"isSidechain\":false}}\n",
+                serde_json::to_string(&canonical_workspace.to_string_lossy())?,
+                serde_json::to_string(&second_id)?
+            ),
+        )?;
+        let ambiguous = harness.find_newest_session_file(&session_root);
+        let external_after = fs::read_to_string(&external)?;
+        let external_hard_link_after = fs::read_to_string(&external_hard_link)?;
+        let special_file_preserved = fs::symlink_metadata(&special_path)?.file_type().is_fifo();
+        log.append(format!(
+            "session_root={}\nowned={}\nforeign={}\nsidechain={}\nmissing_sidechain={}\n\
+             hard_linked={}\ndiscovered={discovered:?}\nambiguous={ambiguous:#?}\n\
+             external_after={external_after:?}\nexternal_hard_link_after={external_hard_link_after:?}\n\
+             special_file_preserved={special_file_preserved}",
+            session_root.display(),
+            owned.display(),
+            foreign.display(),
+            sidechain.display(),
+            missing_sidechain.display(),
+            hard_linked.display()
+        ))?;
+        anyhow::ensure!(
+            discovered.as_deref() == Some(owned.as_path())
+                && ambiguous.as_ref().is_err_and(|error| error
+                    .to_string()
+                    .contains("ambiguous current-workspace Claude transcripts"))
+                && external_after == external_contents
+                && external_hard_link_after == external_hard_link_contents
+                && special_file_preserved,
+            "Claude discovery accepted foreign/sidechain/link/special state or hid ambiguity; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// State validation happens after the proxy starts in `initialize`. Exercise
+    /// both direct and recorder routes: either failure must return only after all
+    /// proxy/PTY/reader/recorder handles are cleared and reinitialization state is
+    /// restored.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_state_failure_rolls_back_direct_and_recorder_initialization() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let log = NativeTuiTestLog::new(
+            "claude_state_failure_rolls_back_direct_and_recorder_initialization",
+        )?;
+        for use_recorder in [false, true] {
+            let temp_dir = TempDir::new()?;
+            let workspace = temp_dir.path().join("workspace");
+            let config_dir = workspace.join(".claude");
+            fs::create_dir_all(&config_dir)?;
+            let external_projects = temp_dir.path().join("external-projects");
+            fs::create_dir(&external_projects)?;
+            symlink(&external_projects, config_dir.join("projects"))?;
+            let mut harness =
+                NativeTuiHarnessBuilder::new(scenarios_dir().join("basic/simple_text_short.yaml"))
+                    .agent_type(AgentType::ClaudeCode)
+                    .working_dir(workspace)
+                    .proxy_port(0)
+                    .use_recorder(use_recorder)
+                    .build()
+                    .await?;
+            let initialize_result =
+                tokio::time::timeout(Duration::from_secs(30), harness.initialize())
+                    .await
+                    .context("Claude initialization rollback timed out")?;
+            let state = (
+                harness.proxy.lock().unwrap().is_none(),
+                harness.pty_child.lock().unwrap().is_none(),
+                harness.pty_output_thread.lock().unwrap().is_none(),
+                harness.recorder.lock().unwrap().is_none(),
+                harness.effective_proxy_port(),
+                harness.initialized.load(Ordering::Acquire),
+            );
+            let cleanup_result = harness.cleanup().await;
+            log.append(format!(
+                "use_recorder={use_recorder}\ninitialize_result={initialize_result:#?}\n\
+                 state={state:?}\ncleanup_result={cleanup_result:#?}"
+            ))?;
+            anyhow::ensure!(
+                initialize_result.as_ref().is_err_and(|error| error
+                    .to_string()
+                    .contains("symlinked isolated Claude projects directory"))
+                    && state == (true, true, true, true, 0, false)
+                    && cleanup_result.is_ok(),
+                "Claude {use_recorder:?} initialization failure leaked owned state; {}",
+                log.failure_hint()
+            );
+        }
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// The direct PTY path must launch the packaged native executable with the
+    /// same isolated Responses-provider contract as production Codex. The
+    /// metacharacter-bearing workspace also proves trust TOML is serialized,
+    /// rather than interpolated as executable/config syntax.
+    #[tokio::test]
+    async fn codex_direct_pty_uses_isolated_native_responses_launch() -> Result<()> {
+        let log = NativeTuiTestLog::new("codex_direct_pty_uses_isolated_native_responses_launch")?;
+        let temp_dir = TempDir::new().context("create Codex direct launch root")?;
+        let workspace = temp_dir
+            .path()
+            .join("workspace with spaces;$(not-a-command)'quoted\"back\\slash");
+        fs::create_dir_all(&workspace).context("create metacharacter Codex workspace")?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let harness = logged_test_result(
+            &log,
+            "build_direct_codex_harness",
+            NativeTuiHarnessBuilder::new(scenario_path)
+                .agent_type(AgentType::Codex)
+                .working_dir(workspace.clone())
+                .proxy_port(12_347)
+                .build()
+                .await,
+        )?;
+
+        let command = logged_test_result(
+            &log,
+            "build_direct_codex_command",
+            harness.build_agent_command(),
+        )?;
+        let argv = utf8_command_argv(&command)?;
+        let base_url = "http://localhost:12347/v1";
+        log.append(format!(
+            "workspace={}\nargv={argv:?}\nHOME={:?}\nUSERPROFILE={:?}\nCODEX_HOME={:?}",
+            workspace.display(),
+            command.get_env("HOME"),
+            command.get_env("USERPROFILE"),
+            command.get_env("CODEX_HOME")
+        ))?;
+        assert_codex_native_argv(&argv, base_url, &log)?;
+
+        let expected_home = workspace.as_os_str();
+        let expected_codex_home = workspace.join(".codex");
+        for key in ["HOME", "USERPROFILE"] {
+            anyhow::ensure!(
+                command.get_env(key) == Some(expected_home),
+                "direct Codex {key} escaped isolation: {:?}; {}",
+                command.get_env(key),
+                log.failure_hint()
+            );
+        }
+        anyhow::ensure!(
+            command.get_env("CODEX_HOME") == Some(expected_codex_home.as_os_str())
+                && command.get_env("CODEX_CONFIG_DIR").is_none(),
+            "direct Codex did not use CODEX_HOME-only isolation; CODEX_HOME={:?} CODEX_CONFIG_DIR={:?}; {}",
+            command.get_env("CODEX_HOME"),
+            command.get_env("CODEX_CONFIG_DIR"),
+            log.failure_hint()
+        );
+        for key in ["OPENAI_BASE_URL", "OPENAI_API_BASE", "CODEX_API_BASE"] {
+            anyhow::ensure!(
+                command.get_env(key) == Some(std::ffi::OsStr::new(base_url)),
+                "direct Codex {key} omitted mock proxy: {:?}; {}",
+                command.get_env(key),
+                log.failure_hint()
+            );
+        }
+        for key in ["OPENAI_API_KEY", "CODEX_API_KEY"] {
+            anyhow::ensure!(
+                command.get_env(key) == Some(std::ffi::OsStr::new("test-session")),
+                "direct Codex {key} omitted its mock credential: {:?}; {}",
+                command.get_env(key),
+                log.failure_hint()
+            );
+        }
+        assert_codex_trust_config(&workspace, &log)?;
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Relative builder paths must be resolved before they are exported. If a
+    /// relative `CODEX_HOME` is passed to a child whose cwd is that workspace,
+    /// Codex resolves it twice and silently writes to `<workspace>/<workspace>`.
+    #[tokio::test]
+    async fn codex_native_launch_canonicalizes_relative_isolated_roots() -> Result<()> {
+        let log =
+            NativeTuiTestLog::new("codex_native_launch_canonicalizes_relative_isolated_roots")?;
+        let current_dir = std::env::current_dir()?.canonicalize()?;
+        let temp_dir = tempfile::Builder::new()
+            .prefix("native-codex-relative-")
+            .tempdir_in(&current_dir)?;
+        let canonical_workspace = temp_dir.path().join("relative workspace");
+        fs::create_dir(&canonical_workspace)?;
+        let relative_workspace = canonical_workspace
+            .strip_prefix(&current_dir)
+            .context("temporary Codex workspace was not below current directory")?
+            .to_path_buf();
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let harness = logged_test_result(
+            &log,
+            "build_relative_codex_harness",
+            NativeTuiHarnessBuilder::new(scenario_path)
+                .agent_type(AgentType::Codex)
+                .working_dir(relative_workspace.clone())
+                .proxy_port(12_350)
+                .build()
+                .await,
+        )?;
+        let command = logged_test_result(
+            &log,
+            "build_relative_codex_command",
+            harness.build_agent_command(),
+        )?;
+        let discovered_root = logged_test_result(
+            &log,
+            "discover_relative_codex_session_root",
+            harness.get_session_directory(),
+        )?;
+        let canonical_workspace = canonical_workspace.canonicalize()?;
+        let canonical_codex_home = canonical_workspace.join(".codex");
+        log.append(format!(
+            "relative_workspace={}\ncanonical_workspace={}\nHOME={:?}\nCODEX_HOME={:?}\ndiscovered_root={}",
+            relative_workspace.display(),
+            canonical_workspace.display(),
+            command.get_env("HOME"),
+            command.get_env("CODEX_HOME"),
+            discovered_root.display()
+        ))?;
+
+        for key in ["HOME", "USERPROFILE"] {
+            anyhow::ensure!(
+                command.get_env(key) == Some(canonical_workspace.as_os_str()),
+                "relative Codex launch did not export canonical {key}; {}",
+                log.failure_hint()
+            );
+        }
+        anyhow::ensure!(
+            command.get_env("CODEX_HOME") == Some(canonical_codex_home.as_os_str())
+                && command.get_env("CODEX_CONFIG_DIR").is_none(),
+            "relative Codex launch did not export canonical CODEX_HOME-only state; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            discovered_root == canonical_codex_home.join("sessions"),
+            "relative Codex watcher root drifted from canonical CODEX_HOME; {}",
+            log.failure_hint()
+        );
+        assert_codex_trust_config(&canonical_workspace, &log)?;
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Recorder output paths use the recorder child's cwd as their relative
+    /// base. Store an absolute path so the live readiness reader opens the same
+    /// file for both explicit and auto-generated AHRs.
+    #[tokio::test]
+    async fn codex_recorder_canonicalizes_relative_ahr_paths() -> Result<()> {
+        let log = NativeTuiTestLog::new("codex_recorder_canonicalizes_relative_ahr_paths")?;
+        let current_dir = std::env::current_dir()?.canonicalize()?;
+        let temp_dir = tempfile::Builder::new()
+            .prefix("native-codex-relative-recorder-")
+            .tempdir_in(&current_dir)?;
+        let canonical_workspace = temp_dir.path().join("relative recorder workspace");
+        fs::create_dir(&canonical_workspace)?;
+        let relative_workspace = canonical_workspace
+            .strip_prefix(&current_dir)
+            .context("temporary Codex recorder workspace was not relative to current directory")?
+            .to_path_buf();
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let explicit = logged_test_result(
+            &log,
+            "build_explicit_relative_ahr_harness",
+            NativeTuiHarnessBuilder::new(scenario_path.clone())
+                .agent_type(AgentType::Codex)
+                .working_dir(relative_workspace.clone())
+                .use_recorder(true)
+                .ahr_output_file("explicit-relative.ahr")
+                .build()
+                .await,
+        )?;
+        let generated = logged_test_result(
+            &log,
+            "build_generated_relative_ahr_harness",
+            NativeTuiHarnessBuilder::new(scenario_path)
+                .agent_type(AgentType::Codex)
+                .working_dir(relative_workspace.clone())
+                .use_recorder(true)
+                .build()
+                .await,
+        )?;
+        log.append(format!(
+            "explicit_ahr_option={:?}\ngenerated_ahr_option={:?}",
+            explicit.ahr_output_file(),
+            generated.ahr_output_file()
+        ))?;
+        let explicit_ahr = explicit.ahr_output_file().with_context(|| {
+            format!(
+                "explicit relative recorder AHR was lost; {}",
+                log.failure_hint()
+            )
+        })?;
+        let generated_ahr = generated.ahr_output_file().with_context(|| {
+            format!(
+                "auto-generated relative-workspace recorder AHR was lost; {}",
+                log.failure_hint()
+            )
+        })?;
+        let canonical_workspace = canonical_workspace.canonicalize()?;
+        log.append(format!(
+            "relative_workspace={}\ncanonical_workspace={}\nexplicit_ahr={}\ngenerated_ahr={}",
+            relative_workspace.display(),
+            canonical_workspace.display(),
+            explicit_ahr.display(),
+            generated_ahr.display()
+        ))?;
+        anyhow::ensure!(
+            explicit_ahr == canonical_workspace.join("explicit-relative.ahr")
+                && generated_ahr.is_absolute()
+                && generated_ahr.starts_with(&canonical_workspace)
+                && generated_ahr.extension() == Some(std::ffi::OsStr::new("ahr")),
+            "recorder AHR paths did not resolve against the canonical workspace; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// String-valued Codex environment/config surfaces cannot represent a
+    /// non-UTF-8 workspace. Reject it before creating `.codex` rather than
+    /// partially mutating a launch that cannot succeed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_native_launch_rejects_non_utf8_workspace_without_state_writes() -> Result<()> {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let log = NativeTuiTestLog::new(
+            "codex_native_launch_rejects_non_utf8_workspace_without_state_writes",
+        )?;
+        let temp_dir = TempDir::new()?;
+        let workspace = temp_dir.path().join(OsString::from_vec(b"codex-workspace-\xff".to_vec()));
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Codex)
+            .working_dir(workspace.clone())
+            .proxy_port(12_354)
+            .build()
+            .await?;
+        let command_result = harness.build_agent_command();
+        let state_created = workspace.join(".codex").exists();
+        log.append(format!(
+            "workspace={workspace:?}\ncommand_result={command_result:#?}\nstate_created={state_created}"
+        ))?;
+        anyhow::ensure!(
+            command_result
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("not valid UTF-8"))
+                && !state_created,
+            "non-UTF-8 Codex workspace was mutated or not rejected early; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Native command construction must not follow nested state symlinks into
+    /// the developer's real Codex home.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_native_launch_rejects_nested_state_symlinks() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let log = NativeTuiTestLog::new("codex_native_launch_rejects_nested_state_symlinks")?;
+        let temp_dir = TempDir::new()?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+
+        let config_workspace = temp_dir.path().join("config-workspace");
+        let config_home = config_workspace.join(".codex");
+        fs::create_dir_all(&config_home)?;
+        let external_config = temp_dir.path().join("developer-config.toml");
+        fs::write(&external_config, "developer-state-must-survive\n")?;
+        symlink(&external_config, config_home.join("config.toml"))?;
+        let config_harness = NativeTuiHarnessBuilder::new(scenario_path.clone())
+            .agent_type(AgentType::Codex)
+            .working_dir(config_workspace)
+            .proxy_port(12_351)
+            .build()
+            .await?;
+        let config_result = config_harness.build_agent_command();
+        log.append(format!("config_command_result={config_result:#?}"))?;
+        let config_error = config_result.err().with_context(|| {
+            format!(
+                "symlinked Codex config unexpectedly produced a native command; {}",
+                log.failure_hint()
+            )
+        })?;
+        let external_config_after = fs::read_to_string(&external_config)?;
+
+        let sessions_workspace = temp_dir.path().join("sessions-workspace");
+        let sessions_home = sessions_workspace.join(".codex");
+        fs::create_dir_all(&sessions_home)?;
+        let external_sessions = temp_dir.path().join("developer-sessions");
+        fs::create_dir(&external_sessions)?;
+        let external_rollout = external_sessions.join("rollout-must-not-be-read.jsonl");
+        fs::write(&external_rollout, "developer-session-must-survive\n")?;
+        symlink(&external_sessions, sessions_home.join("sessions"))?;
+        let sessions_harness = NativeTuiHarnessBuilder::new(scenario_path.clone())
+            .agent_type(AgentType::Codex)
+            .working_dir(sessions_workspace)
+            .proxy_port(12_352)
+            .build()
+            .await?;
+        let sessions_result = sessions_harness.build_agent_command();
+        log.append(format!("sessions_command_result={sessions_result:#?}"))?;
+        let sessions_error = sessions_result.err().with_context(|| {
+            format!(
+                "symlinked Codex sessions unexpectedly produced a native command; {}",
+                log.failure_hint()
+            )
+        })?;
+        let external_rollout_after = fs::read_to_string(&external_rollout)?;
+
+        let calendar_workspace = temp_dir.path().join("calendar-workspace");
+        let calendar_sessions = calendar_workspace.join(".codex/sessions");
+        fs::create_dir_all(&calendar_sessions)?;
+        let external_calendar = temp_dir.path().join("developer-calendar");
+        fs::create_dir(&external_calendar)?;
+        let external_calendar_marker = external_calendar.join("must-not-be-touched");
+        fs::write(
+            &external_calendar_marker,
+            "developer-calendar-must-survive\n",
+        )?;
+        symlink(&external_calendar, calendar_sessions.join("2026"))?;
+        let calendar_harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Codex)
+            .working_dir(calendar_workspace)
+            .proxy_port(12_353)
+            .build()
+            .await?;
+        let calendar_result = calendar_harness.build_agent_command();
+        log.append(format!("calendar_command_result={calendar_result:#?}"))?;
+        let calendar_error = calendar_result.err().with_context(|| {
+            format!(
+                "nested symlinked Codex calendar unexpectedly produced a native command; {}",
+                log.failure_hint()
+            )
+        })?;
+        let external_calendar_after = fs::read_to_string(&external_calendar_marker)?;
+        log.append(format!(
+            "config_error={config_error:#}\nsessions_error={sessions_error:#}\n\
+             calendar_error={calendar_error:#}\n\
+             external_config_after={external_config_after:?}\n\
+             external_rollout_after={external_rollout_after:?}\n\
+             external_calendar_after={external_calendar_after:?}"
+        ))?;
+
+        anyhow::ensure!(
+            config_error.to_string().contains("symlinked isolated Codex config")
+                && external_config_after == "developer-state-must-survive\n",
+            "symlinked config was not rejected without mutation; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            calendar_error.to_string().contains("symlinked isolated Codex state entry")
+                && external_calendar_after == "developer-calendar-must-survive\n",
+            "nested symlinked Codex calendar was not rejected without mutation; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            sessions_error
+                .to_string()
+                .contains("symlinked isolated Codex sessions directory")
+                && external_rollout_after == "developer-session-must-survive\n",
+            "symlinked sessions directory was not rejected without mutation; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Regular hard links are not detectable as links via `symlink_metadata`.
+    /// Replacing the config directory entry atomically must leave the external
+    /// inode untouched while giving Codex its own trust file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_trust_config_replaces_hard_link_without_mutating_external_inode() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let log = NativeTuiTestLog::new(
+            "codex_trust_config_replaces_hard_link_without_mutating_external_inode",
+        )?;
+        let temp_dir = TempDir::new()?;
+        let workspace = temp_dir.path().join("hard-link-workspace");
+        let codex_home = workspace.join(".codex");
+        fs::create_dir_all(&codex_home)?;
+        let external = temp_dir.path().join("developer-config.toml");
+        fs::write(&external, "developer-state-must-survive\n")?;
+        let config_path = codex_home.join("config.toml");
+        fs::hard_link(&external, &config_path)?;
+        let shared_inode = fs::metadata(&external)?.ino();
+
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Codex)
+            .working_dir(workspace.clone())
+            .proxy_port(12_355)
+            .build()
+            .await?;
+        let command_result = harness.build_agent_command();
+        let external_after = fs::read_to_string(&external)?;
+        let config_inode_after = fs::metadata(&config_path)?.ino();
+        log.append(format!(
+            "command_result={command_result:#?}\nshared_inode={shared_inode}\nconfig_inode_after={config_inode_after}\nexternal_after={external_after:?}"
+        ))?;
+        command_result.with_context(|| {
+            format!(
+                "hard-linked config could not be replaced safely; {}",
+                log.failure_hint()
+            )
+        })?;
+        anyhow::ensure!(
+            external_after == "developer-state-must-survive\n"
+                && config_inode_after != shared_inode,
+            "Codex trust config mutated an external hard-linked inode; {}",
+            log.failure_hint()
+        );
+        assert_codex_trust_config(&workspace, &log)?;
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Validate nested file links and Unix special files independently from
+    /// directory links. Neither external content nor a live socket endpoint may
+    /// be followed, replaced, or removed while rejecting the launch.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_native_launch_rejects_nested_file_links_and_special_files() -> Result<()> {
+        use std::os::unix::fs::{FileTypeExt, symlink};
+        use std::os::unix::net::UnixListener;
+
+        let log = NativeTuiTestLog::new(
+            "codex_native_launch_rejects_nested_file_links_and_special_files",
+        )?;
+        let temp_dir = TempDir::new()?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+
+        let linked_workspace = temp_dir.path().join("nested-file-link-workspace");
+        let linked_calendar = linked_workspace.join(".codex/sessions/2026/08/16");
+        fs::create_dir_all(&linked_calendar)?;
+        let external = temp_dir.path().join("developer-history.jsonl");
+        fs::write(&external, "developer-history-must-survive\n")?;
+        symlink(&external, linked_calendar.join("history.jsonl"))?;
+        let linked_harness = NativeTuiHarnessBuilder::new(scenario_path.clone())
+            .agent_type(AgentType::Codex)
+            .working_dir(linked_workspace)
+            .proxy_port(12_356)
+            .build()
+            .await?;
+        let linked_result = linked_harness.build_agent_command();
+        let external_after = fs::read_to_string(&external)?;
+
+        let special_workspace = temp_dir.path().join("special-file-workspace");
+        let special_sessions = special_workspace.join(".codex/sessions");
+        fs::create_dir_all(&special_sessions)?;
+        let socket_path = special_sessions.join("state.sock");
+        let listener = UnixListener::bind(&socket_path)?;
+        let special_harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Codex)
+            .working_dir(special_workspace)
+            .proxy_port(12_357)
+            .build()
+            .await?;
+        let special_result = special_harness.build_agent_command();
+        let socket_is_live = listener.local_addr().is_ok()
+            && fs::symlink_metadata(&socket_path)?.file_type().is_socket();
+        log.append(format!(
+            "linked_result={linked_result:#?}\nexternal_after={external_after:?}\n\
+             special_result={special_result:#?}\nsocket_is_live={socket_is_live}"
+        ))?;
+
+        anyhow::ensure!(
+            linked_result.as_ref().is_err_and(|error| error
+                .to_string()
+                .contains("symlinked isolated Codex state entry"))
+                && external_after == "developer-history-must-survive\n",
+            "nested Codex state file link was followed or not rejected; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            special_result
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("is not a regular file"))
+                && socket_is_live,
+            "special Codex state file was mutated or not rejected; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Initialization starts the proxy before constructing the native command.
+    /// A state-validation error must therefore roll back that already-running
+    /// child and restore reinitialization state before returning the error.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_initialization_error_rolls_back_proxy_and_process_state() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let log =
+            NativeTuiTestLog::new("codex_initialization_error_rolls_back_proxy_and_process_state")?;
+        let temp_dir = TempDir::new()?;
+        let workspace = temp_dir.path().join("initialization-rollback-workspace");
+        let codex_home = workspace.join(".codex");
+        fs::create_dir_all(&codex_home)?;
+        let external_sessions = temp_dir.path().join("external-sessions");
+        fs::create_dir(&external_sessions)?;
+        symlink(&external_sessions, codex_home.join("sessions"))?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Codex)
+            .working_dir(workspace)
+            .proxy_port(0)
+            .build()
+            .await?;
+
+        let initialize_result = tokio::time::timeout(Duration::from_secs(30), harness.initialize())
+            .await
+            .context("Codex initialization rollback timed out")?;
+        let state = (
+            harness.proxy.lock().unwrap().is_none(),
+            harness.pty_child.lock().unwrap().is_none(),
+            harness.pty_output_thread.lock().unwrap().is_none(),
+            harness.recorder.lock().unwrap().is_none(),
+            harness.effective_proxy_port(),
+            harness.initialized.load(Ordering::Acquire),
+        );
+        let cleanup_result = harness.cleanup().await;
+        log.append(format!(
+            "initialize_result={initialize_result:#?}\nstate={state:?}\ncleanup_result={cleanup_result:#?}"
+        ))?;
+        anyhow::ensure!(
+            initialize_result.as_ref().is_err_and(|error| error
+                .to_string()
+                .contains("symlinked isolated Codex sessions directory"))
+                && state == (true, true, true, true, 0, false)
+                && cleanup_result.is_ok(),
+            "failed Codex initialization left proxy/process/reinitialization state behind; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn codex_readiness_only_capture_keeps_a_bounded_suffix() -> Result<()> {
+        let log = NativeTuiTestLog::new("codex_readiness_only_capture_keeps_a_bounded_suffix")?;
+        let input = (0..COMPOSER_READINESS_CAPTURE_LIMIT + 31)
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<_>>();
+        let mut bounded = VecDeque::new();
+        append_pty_output(&mut bounded, &input, Some(COMPOSER_READINESS_CAPTURE_LIMIT));
+        let bounded_bytes = bounded.iter().copied().collect::<Vec<_>>();
+        let expected = &input[input.len() - COMPOSER_READINESS_CAPTURE_LIMIT..];
+        let mut full = VecDeque::new();
+        append_pty_output(&mut full, &input, None);
+        log.append(format!(
+            "input_len={}\nbounded_len={}\nfull_len={}\nexpected_suffix_len={}",
+            input.len(),
+            bounded.len(),
+            full.len(),
+            expected.len()
+        ))?;
+        anyhow::ensure!(
+            bounded_bytes == expected && full.len() == input.len(),
+            "Codex readiness capture did not bound only the implicit stream; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// A silent PTY used to wedge the async interaction path in a blocking
+    /// `Read::read`. Keep the real Unix master open while cancellation runs: a
+    /// reader that still relies on EOF will miss the deadline. The master is
+    /// then dropped before joining on failure so this regression never leaves a
+    /// detached test thread behind.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn codex_silent_pty_reader_is_cancellable_without_closing_master() -> Result<()> {
+        let log =
+            NativeTuiTestLog::new("codex_silent_pty_reader_is_cancellable_without_closing_master")?;
+        let pair = portable_pty::native_pty_system().openpty(PtySize {
+            rows: DEFAULT_ROWS,
+            cols: DEFAULT_COLS,
+            pixel_width: 0,
+            pixel_height: 0,
+        })?;
+        configure_cancellable_pty_reader(pair.master.as_ref())?;
+        let reader = pair.master.try_clone_reader()?;
+        let output = Arc::new(Mutex::new(VecDeque::new()));
+        let status = Arc::new(Mutex::new(None));
+        let reader_thread = spawn_pty_output_reader(
+            "native-tui-codex-cancellation-regression".to_string(),
+            reader,
+            Arc::clone(&output),
+            Arc::clone(&status),
+            Some(COMPOSER_READINESS_CAPTURE_LIMIT),
+        )?;
+
+        // This timer runs on a single-thread Tokio runtime while the PTY is
+        // silent. It would not fire if terminal reading moved back onto the
+        // async executor.
+        tokio::time::timeout(
+            Duration::from_millis(250),
+            tokio::time::sleep(Duration::from_millis(25)),
+        )
+        .await
+        .context("silent PTY read blocked the current-thread async runtime")?;
+        reader_thread.request_stop();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !reader_thread.thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let stopped_while_master_open = reader_thread.thread.is_finished();
+        log.append(format!(
+            "stopped_while_master_open={stopped_while_master_open}\nstatus={:?}\noutput_len={}",
+            status.lock().unwrap(),
+            output.lock().unwrap().len()
+        ))?;
+
+        // Release the kernel endpoint before joining even on assertion failure.
+        drop(pair);
+        reader_thread.join()?;
+        anyhow::ensure!(
+            stopped_while_master_open && matches!(&*status.lock().unwrap(), Some(Ok(()))),
+            "silent PTY reader did not stop cooperatively; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Reader teardown must still finish when child signaling and polling both
+    /// fail. This directly guards against the former timeout branch that
+    /// returned an error after silently detaching the reader JoinHandle.
+    #[tokio::test]
+    async fn direct_pty_cleanup_joins_reader_when_child_cleanup_fails() -> Result<()> {
+        let log =
+            NativeTuiTestLog::new("direct_pty_cleanup_joins_reader_when_child_cleanup_fails")?;
+        let temp_dir = TempDir::new()?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Codex)
+            .working_dir(temp_dir.path().to_path_buf())
+            .build()
+            .await?;
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader = Box::new(WouldBlockReader {
+            dropped: Arc::clone(&dropped),
+            reads: Arc::clone(&reads),
+        });
+        let reader_thread = spawn_pty_output_reader(
+            "native-tui-codex-failing-cleanup-regression".to_string(),
+            reader,
+            Arc::clone(&harness.captured_output_bytes),
+            Arc::clone(&harness.pty_output_status),
+            Some(COMPOSER_READINESS_CAPTURE_LIMIT),
+        )?;
+        *harness.pty_child.lock().unwrap() = Some(Box::new(FailingCleanupChild));
+        *harness.pty_output_thread.lock().unwrap() = Some(reader_thread);
+
+        let read_deadline = Instant::now() + Duration::from_millis(500);
+        while reads.load(Ordering::Acquire) == 0 && Instant::now() < read_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let started = reads.load(Ordering::Acquire) > 0;
+        let cleanup_started = Instant::now();
+        let cleanup_result = harness.kill_agent().await;
+        let cleanup_elapsed = cleanup_started.elapsed();
+        let reader_status = harness.pty_output_status.lock().unwrap().clone();
+        log.append(format!(
+            "started={started}\ncleanup_elapsed={cleanup_elapsed:?}\ncleanup_result={cleanup_result:#?}\nreader_status={reader_status:?}\nreader_dropped={}",
+            dropped.load(Ordering::Acquire)
+        ))?;
+
+        let cleanup_error = cleanup_result.context("injected child cleanup unexpectedly succeeded");
+        anyhow::ensure!(
+            cleanup_error.is_err()
+                && started
+                && cleanup_elapsed < Duration::from_secs(1)
+                && dropped.load(Ordering::Acquire)
+                && matches!(reader_status, Some(Ok(())))
+                && harness.pty_output_thread.lock().unwrap().is_none(),
+            "failed child cleanup did not synchronously join the PTY reader; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// A watcher error must not short-circuit any later cleanup step. Exercise
+    /// the top-level teardown with a live proxy and reader so the regression
+    /// proves all independently owned state is released before the aggregated
+    /// watcher failure is returned.
+    #[tokio::test]
+    async fn cleanup_continues_after_watcher_error_and_clears_all_state() -> Result<()> {
+        let log =
+            NativeTuiTestLog::new("cleanup_continues_after_watcher_error_and_clears_all_state")?;
+        let temp_dir = TempDir::new()?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Codex)
+            .working_dir(temp_dir.path().to_path_buf())
+            .proxy_port(0)
+            .build()
+            .await?;
+        harness.start_proxy().await?;
+        harness.initialized.store(true, Ordering::Release);
+
+        let stop_called = Arc::new(AtomicBool::new(false));
+        *harness.session_watcher.lock().unwrap() = Some(Box::new(FailingStopWatcher {
+            path: temp_dir.path().join("rollout.jsonl"),
+            stop_called: Arc::clone(&stop_called),
+        }));
+        let (_tx, rx) = mpsc::channel(1);
+        *harness.event_rx.lock().await = Some(rx);
+
+        let reader_dropped = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader_thread = spawn_pty_output_reader(
+            "native-tui-cleanup-after-watcher-error".to_string(),
+            Box::new(WouldBlockReader {
+                dropped: Arc::clone(&reader_dropped),
+                reads: Arc::clone(&reads),
+            }),
+            Arc::clone(&harness.captured_output_bytes),
+            Arc::clone(&harness.pty_output_status),
+            Some(COMPOSER_READINESS_CAPTURE_LIMIT),
+        )?;
+        *harness.pty_output_thread.lock().unwrap() = Some(reader_thread);
+        let read_deadline = Instant::now() + Duration::from_millis(500);
+        while reads.load(Ordering::Acquire) == 0 && Instant::now() < read_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let cleanup_result = harness.cleanup().await;
+        let watcher_cleared = harness.session_watcher.lock().unwrap().is_none();
+        let receiver_cleared = harness.event_rx.lock().await.is_none();
+        let reader_cleared = harness.pty_output_thread.lock().unwrap().is_none();
+        let proxy_cleared = harness.proxy.lock().unwrap().is_none();
+        log.append(format!(
+            "cleanup_result={cleanup_result:#?}\nstop_called={}\nwatcher_cleared={watcher_cleared}\n\
+             receiver_cleared={receiver_cleared}\nreader_cleared={reader_cleared}\n\
+             reader_dropped={}\nproxy_cleared={proxy_cleared}\neffective_proxy_port={}\n\
+             initialized={}",
+            stop_called.load(Ordering::Acquire),
+            reader_dropped.load(Ordering::Acquire),
+            harness.effective_proxy_port(),
+            harness.initialized.load(Ordering::Acquire),
+        ))?;
+        anyhow::ensure!(
+            cleanup_result.as_ref().is_err_and(|error| {
+                let message = error.to_string();
+                message.contains("watcher:") && message.contains("injected watcher stop failure")
+            }) && stop_called.load(Ordering::Acquire)
+                && watcher_cleared
+                && receiver_cleared
+                && reader_cleared
+                && reader_dropped.load(Ordering::Acquire)
+                && proxy_cleared
+                && harness.effective_proxy_port() == 0
+                && !harness.initialized.load(Ordering::Acquire),
+            "watcher failure short-circuited full harness cleanup; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
     /// The recorder and its native-session watcher must receive the same
     /// isolated Codex roots as the `sh -c` child. Keeping these assignments only
     /// inside the shell command makes the watcher fall back to the host's global
@@ -5468,28 +9884,45 @@ mod tests {
         let log = NativeTuiTestLog::new(
             "codex_recorder_extracts_isolated_roots_as_structured_environment",
         )?;
-        let temp_dir = TempDir::new().context("create isolated Codex recorder workspace")?;
+        let temp_dir = TempDir::new().context("create isolated Codex recorder root")?;
+        let workspace = temp_dir.path().join("recorder workspace;$(not-a-command)'quoted");
+        fs::create_dir_all(&workspace).context("create metacharacter Codex recorder workspace")?;
         let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
-        let harness = NativeTuiHarnessBuilder::new(scenario_path)
-            .agent_type(AgentType::Codex)
-            .working_dir(temp_dir.path().to_path_buf())
-            .proxy_port(12_348)
-            .native_tui_question_flow(true)
-            .build()
-            .await
-            .with_context(|| format!("build Codex recorder harness; {}", log.failure_hint()))?;
-        let command = harness
-            .build_agent_command_string()
-            .with_context(|| format!("build Codex recorder command; {}", log.failure_hint()))?;
-        let structured_environment = leading_shell_environment(&command).with_context(|| {
-            format!("extract leading Codex environment; {}", log.failure_hint())
-        })?;
-        log.append(format!("structured_environment={structured_environment:?}"))?;
+        let harness = logged_test_result(
+            &log,
+            "build_codex_recorder_harness",
+            NativeTuiHarnessBuilder::new(scenario_path)
+                .agent_type(AgentType::Codex)
+                .working_dir(workspace.clone())
+                .proxy_port(12_348)
+                .use_recorder(true)
+                .build()
+                .await,
+        )?;
+        let command = logged_test_result(
+            &log,
+            "build_codex_recorder_command",
+            harness.build_agent_command_string(),
+        )?;
+        let (structured_environment, recorder_argv) = logged_test_result(
+            &log,
+            "split_codex_recorder_command",
+            crate::recorder_handle::split_recorder_command(&command),
+        )?;
+        let direct_command = logged_test_result(
+            &log,
+            "build_matching_direct_codex_command",
+            harness.build_agent_command(),
+        )?;
+        let direct_argv = utf8_command_argv(&direct_command)?;
+        log.append(format!(
+            "structured_environment={structured_environment:?}\nrecorder_argv={recorder_argv:?}\ndirect_argv={direct_argv:?}"
+        ))?;
 
         let environment =
             structured_environment.into_iter().collect::<std::collections::HashMap<_, _>>();
-        let expected_home = temp_dir.path().to_path_buf();
-        let expected_codex_home = temp_dir.path().join(".codex");
+        let expected_home = dunce::canonicalize(&workspace).unwrap_or_else(|_| workspace.clone());
+        let expected_codex_home = expected_home.join(".codex");
 
         // Compare the PATHS, not their spelling. The command string is consumed
         // by `sh -c`, so it writes `CODEX_HOME={home}/.codex` with a POSIX
@@ -5503,90 +9936,772 @@ mod tests {
                 std::path::Path::new(value).components().eq(expected.components())
             })
         };
+        for key in ["HOME", "USERPROFILE"] {
+            anyhow::ensure!(
+                same_path(environment.get(key), &expected_home),
+                "structured recorder {key} did not match its isolated child: {:?}; {}",
+                environment.get(key),
+                log.failure_hint()
+            );
+        }
         anyhow::ensure!(
-            same_path(environment.get("HOME"), &expected_home),
-            "structured recorder HOME did not match its isolated child: {:?}; {}",
-            environment.get("HOME"),
-            log.failure_hint()
-        );
-        anyhow::ensure!(
-            same_path(environment.get("CODEX_HOME"), &expected_codex_home),
-            "structured recorder CODEX_HOME did not match its isolated child: {:?}; {}",
+            same_path(environment.get("CODEX_HOME"), &expected_codex_home)
+                && !environment.contains_key("CODEX_CONFIG_DIR"),
+            "structured recorder did not preserve CODEX_HOME-only isolation: CODEX_HOME={:?} CODEX_CONFIG_DIR={:?}; {}",
             environment.get("CODEX_HOME"),
+            environment.get("CODEX_CONFIG_DIR"),
             log.failure_hint()
         );
-        anyhow::ensure!(
-            environment.get("OPENAI_BASE_URL").map(String::as_str)
-                == Some("http://localhost:12348/v1"),
-            "structured recorder environment lost the child proxy endpoint: {:?}; {}",
-            environment.get("OPENAI_BASE_URL"),
-            log.failure_hint()
-        );
+        let base_url = "http://localhost:12348/v1";
+        for key in ["OPENAI_BASE_URL", "OPENAI_API_BASE", "CODEX_API_BASE"] {
+            anyhow::ensure!(
+                environment.get(key).map(String::as_str) == Some(base_url),
+                "structured recorder environment lost {key}: {:?}; {}",
+                environment.get(key),
+                log.failure_hint()
+            );
+        }
+        for key in ["OPENAI_API_KEY", "CODEX_API_KEY"] {
+            anyhow::ensure!(
+                environment.get(key).map(String::as_str) == Some("test-session"),
+                "structured recorder environment lost {key}: {:?}; {}",
+                environment.get(key),
+                log.failure_hint()
+            );
+        }
         anyhow::ensure!(
             !environment.contains_key("model_provider"),
             "shell assignments after the Codex executable were misclassified as environment: {environment:?}; {}",
+            log.failure_hint()
+        );
+        assert_codex_native_argv(&recorder_argv, base_url, &log)?;
+        anyhow::ensure!(
+            recorder_argv == direct_argv,
+            "direct and recorder Codex argv drifted: direct={direct_argv:?} recorder={recorder_argv:?}; {}",
+            log.failure_hint()
+        );
+        assert_codex_trust_config(&workspace, &log)?;
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Every recorder-backed Codex process needs a live AHR screen for the
+    /// readiness gate, including callers that only requested recorder IPC.
+    #[tokio::test]
+    async fn codex_recorder_allocates_unique_workspace_readiness_ahr() -> Result<()> {
+        let log = NativeTuiTestLog::new("codex_recorder_allocates_unique_workspace_readiness_ahr")?;
+        let temp_dir = TempDir::new().context("create Codex recorder-readiness workspace")?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+
+        let first = logged_test_result(
+            &log,
+            "build_first_codex_readiness_ahr_harness",
+            NativeTuiHarnessBuilder::new(scenario_path.clone())
+                .agent_type(AgentType::Codex)
+                .working_dir(temp_dir.path().to_path_buf())
+                .use_recorder(true)
+                .build()
+                .await,
+        )?;
+        let second = logged_test_result(
+            &log,
+            "build_second_codex_readiness_ahr_harness",
+            NativeTuiHarnessBuilder::new(scenario_path)
+                .agent_type(AgentType::Codex)
+                .working_dir(temp_dir.path().to_path_buf())
+                .use_recorder(true)
+                .build()
+                .await,
+        )?;
+        log.append(format!(
+            "first_ahr_option={:?}\nsecond_ahr_option={:?}",
+            first.ahr_output_file(),
+            second.ahr_output_file()
+        ))?;
+        let first_ahr = first.ahr_output_file().with_context(|| {
+            format!(
+                "first recorder-backed Codex harness omitted readiness AHR; {}",
+                log.failure_hint()
+            )
+        })?;
+        let second_ahr = second.ahr_output_file().with_context(|| {
+            format!(
+                "second recorder-backed Codex harness omitted readiness AHR; {}",
+                log.failure_hint()
+            )
+        })?;
+        log.append(format!(
+            "first_ahr={}\nsecond_ahr={}",
+            first_ahr.display(),
+            second_ahr.display()
+        ))?;
+        anyhow::ensure!(
+            first_ahr.starts_with(temp_dir.path())
+                && second_ahr.starts_with(temp_dir.path())
+                && first_ahr.extension() == Some(std::ffi::OsStr::new("ahr"))
+                && second_ahr.extension() == Some(std::ffi::OsStr::new("ahr"))
+                && first_ahr != second_ahr,
+            "generated Codex readiness AHRs were not unique workspace-contained files: \
+             first={} second={}; {}",
+            first_ahr.display(),
+            second_ahr.display(),
             log.failure_hint()
         );
         log.append("result=ok")?;
         Ok(())
     }
 
-    /// Regression for Qwen 0.14.5 aborting its Ink UI before the first proxy
-    /// request when the Nix test shell's `NO_COLOR=1` selected an empty gradient.
-    /// Exercise both launch paths: the direct PTY command removes the inherited
-    /// variable, while the recorder shell command overrides it with an empty
-    /// value (which is false in Qwen's `process.env["NO_COLOR"]` check).
+    /// AntiGravity always uses the recorder two-hop, and its prompt driver reads
+    /// that recorder's live screen. An omitted explicit output path must still
+    /// allocate the AHR that makes the readiness predicate observable.
     #[tokio::test]
-    async fn qwen_native_tui_neutralizes_no_color_before_startup() -> Result<()> {
-        let log = NativeTuiTestLog::new("qwen_native_tui_neutralizes_no_color_before_startup")?;
-        let temp_dir = TempDir::new().context("create Qwen launch regression workspace")?;
-        let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
-        log.append(format!("scenario={}", scenario_path.display()))?;
-        anyhow::ensure!(
-            scenario_path.exists(),
-            "test scenario does not exist: {}; {}",
-            scenario_path.display(),
-            log.failure_hint()
-        );
+    async fn antigravity_recorder_allocates_unique_workspace_readiness_ahr() -> Result<()> {
+        let log =
+            NativeTuiTestLog::new("antigravity_recorder_allocates_unique_workspace_readiness_ahr")?;
+        let temp_dir = TempDir::new().context("create AntiGravity recorder-readiness workspace")?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
 
-        let mut inherited_command = CommandBuilder::new("qwen");
-        inherited_command.env("NO_COLOR", "1");
-        anyhow::ensure!(
-            inherited_command.get_env("NO_COLOR") == Some(std::ffi::OsStr::new("1")),
-            "regression fixture did not model inherited NO_COLOR; {}",
-            log.failure_hint()
-        );
-        enable_qwen_tui_colors(&mut inherited_command);
-        anyhow::ensure!(
-            inherited_command.get_env("NO_COLOR").is_none(),
-            "direct Qwen PTY command retained inherited NO_COLOR; {}",
-            log.failure_hint()
-        );
-
-        let harness = NativeTuiHarnessBuilder::new(scenario_path)
-            .agent_type(AgentType::Qwen)
+        let first = NativeTuiHarnessBuilder::new(scenario_path.clone())
+            .agent_type(AgentType::AntiGravity)
             .working_dir(temp_dir.path().to_path_buf())
-            .proxy_port(12_349)
             .build()
             .await
-            .with_context(|| format!("build Qwen harness; {}", log.failure_hint()))?;
-        let direct_command = harness
-            .build_agent_command()
-            .with_context(|| format!("build direct Qwen command; {}", log.failure_hint()))?;
+            .with_context(|| format!("build first AntiGravity harness; {}", log.failure_hint()))?;
+        let second = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::AntiGravity)
+            .working_dir(temp_dir.path().to_path_buf())
+            .build()
+            .await
+            .with_context(|| format!("build second AntiGravity harness; {}", log.failure_hint()))?;
+        let first_ahr = first.ahr_output_file().with_context(|| {
+            format!(
+                "first recorder-backed AntiGravity harness omitted readiness AHR; {}",
+                log.failure_hint()
+            )
+        })?;
+        let second_ahr = second.ahr_output_file().with_context(|| {
+            format!(
+                "second recorder-backed AntiGravity harness omitted readiness AHR; {}",
+                log.failure_hint()
+            )
+        })?;
+        log.append(format!(
+            "first_ahr={}\nsecond_ahr={}",
+            first_ahr.display(),
+            second_ahr.display()
+        ))?;
         anyhow::ensure!(
-            direct_command.get_env("NO_COLOR").is_none(),
-            "built direct Qwen PTY command retained inherited NO_COLOR; {}",
+            first_ahr.starts_with(temp_dir.path())
+                && second_ahr.starts_with(temp_dir.path())
+                && first_ahr.extension() == Some(std::ffi::OsStr::new("ahr"))
+                && second_ahr.extension() == Some(std::ffi::OsStr::new("ahr"))
+                && first_ahr != second_ahr,
+            "generated AntiGravity readiness AHRs were not unique workspace-contained files: \
+             first={} second={}; {}",
+            first_ahr.display(),
+            second_ahr.display(),
             log.failure_hint()
         );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn codex_composer_readiness_rejects_partial_or_blocked_frames() -> Result<()> {
+        let log =
+            NativeTuiTestLog::new("codex_composer_readiness_rejects_partial_or_blocked_frames")?;
+        let ready = format!(
+            "OpenAI Codex (v0.144.1)\nmodel: {CODEX_NATIVE_SMOKE_MODEL}\n› Implement {{feature}}"
+        );
+        let inserted_prompt = "Add authentication to the API - pick the approach you think is best";
+        let prompt_screen = format!(
+            "OpenAI Codex (v0.144.1)\nmodel: {CODEX_NATIVE_SMOKE_MODEL}\n› {inserted_prompt}"
+        );
+        let rejected = [
+            "OpenAI Codex\n›".to_string(),
+            format!("model: {CODEX_NATIVE_SMOKE_MODEL}\n›"),
+            format!("OpenAI Codex\nmodel: {CODEX_NATIVE_SMOKE_MODEL}"),
+            format!(
+                "OpenAI Codex\nmodel: {CODEX_NATIVE_SMOKE_MODEL}\n›\nDo you trust the contents"
+            ),
+            format!("OpenAI Codex\nmodel: {CODEX_NATIVE_SMOKE_MODEL}\n›\nShutting down..."),
+        ];
+        log.append(format!(
+            "ready={ready:?}\nprompt_screen={prompt_screen:?}\nrejected={rejected:?}"
+        ))?;
+        anyhow::ensure!(
+            NativeTuiHarness::codex_composer_ready_in_output(&ready)
+                && !NativeTuiHarness::rendered_prompt_visible(&ready, inserted_prompt)
+                && NativeTuiHarness::rendered_prompt_visible(&prompt_screen, inserted_prompt)
+                && rejected
+                    .iter()
+                    .all(|frame| !NativeTuiHarness::codex_composer_ready_in_output(frame)),
+            "Codex readiness predicate accepted an incomplete/blocked frame; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn copilot_composer_readiness_rejects_partial_or_blocked_frames() -> Result<()> {
+        let log =
+            NativeTuiTestLog::new("copilot_composer_readiness_rejects_partial_or_blocked_frames")?;
+        let ready = format!(
+            "GitHub Copilot v1.0.40\nDescribe a task to get started.\n\
+             / commands\n? help\n{COPILOT_NATIVE_SMOKE_MODEL}"
+        );
+        let prompt = "What is 2+2?";
+        let prompt_screen = format!("{ready}\n{prompt}");
+        let rejected = [
+            format!(
+                "Describe a task to get started.\n/ commands\n? help\n\
+                 {COPILOT_NATIVE_SMOKE_MODEL}"
+            ),
+            "GitHub Copilot v1.0.40\nDescribe a task to get started.".to_string(),
+            format!(
+                "GitHub Copilot v1.0.40\nDescribe a task to get started.\n/ commands\n\
+                 ? help\n{COPILOT_NATIVE_SMOKE_MODEL}\nConfirm folder trust"
+            ),
+            format!(
+                "GitHub Copilot v1.0.40\nDescribe a task to get started.\n/ commands\n\
+                 ? help\n{COPILOT_NATIVE_SMOKE_MODEL}\nAuthentication failed"
+            ),
+            format!(
+                "GitHub Copilot v1.0.40\nDescribe a task to get started.\n/ commands\n\
+                 ? help\n{COPILOT_NATIVE_SMOKE_MODEL}\nError: provider unavailable"
+            ),
+        ];
+        log.append(format!(
+            "ready={ready:?}\nprompt_screen={prompt_screen:?}\nrejected={rejected:?}"
+        ))?;
+        anyhow::ensure!(
+            NativeTuiHarness::copilot_composer_ready_in_output(&ready)
+                && !NativeTuiHarness::rendered_prompt_visible(&ready, prompt)
+                && NativeTuiHarness::rendered_prompt_visible(&prompt_screen, prompt)
+                && rejected
+                    .iter()
+                    .all(|frame| !NativeTuiHarness::copilot_composer_ready_in_output(frame)),
+            "Copilot readiness predicate accepted an incomplete/blocked frame; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// The shared native launcher must retain Codex's capability-model launch
+    /// flag when the recorder drives the genuine question flow.
+    #[tokio::test]
+    async fn codex_recorder_question_flow_preserves_launch_flag() -> Result<()> {
+        let log = NativeTuiTestLog::new("codex_recorder_question_flow_preserves_launch_flag")?;
+        let temp_dir = TempDir::new().context("create Codex question-flow workspace")?;
+        let scenario_path = scenarios_dir().join("e2e/native_tui_request_user_input.yaml");
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Codex)
+            .working_dir(temp_dir.path().to_path_buf())
+            .proxy_port(12_349)
+            .use_recorder(true)
+            .native_tui_question_flow(true)
+            .build()
+            .await
+            .with_context(|| {
+                format!("build Codex question-flow harness; {}", log.failure_hint())
+            })?;
+
+        let command = harness.build_agent_command_string().with_context(|| {
+            format!(
+                "build Codex question-flow recorder command; {}",
+                log.failure_hint()
+            )
+        })?;
+        let (_, argv) =
+            crate::recorder_handle::split_recorder_command(&command).with_context(|| {
+                format!(
+                    "split Codex question-flow recorder command; {}",
+                    log.failure_hint()
+                )
+            })?;
+        log.append(format!("command={command:?}\nargv={argv:?}"))?;
+        assert_codex_native_argv(&argv, "http://localhost:12349/v1", &log)?;
+        let launch_flag_count = argv
+            .windows(2)
+            .filter(|pair| {
+                pair[0] == "-c" && pair[1] == "features.default_mode_request_user_input=true"
+            })
+            .count();
+        anyhow::ensure!(
+            launch_flag_count == 1,
+            "Codex question flow lost or duplicated its request_user_input launch flag: \
+             argv={argv:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn codex_session_discovery_recurses_calendar_directories() -> Result<()> {
+        let log = NativeTuiTestLog::new("codex_session_discovery_recurses_calendar_directories")?;
+        let temp_dir = TempDir::new().context("create Codex discovery workspace")?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Codex)
+            .working_dir(temp_dir.path().to_path_buf())
+            .build()
+            .await?;
+        let session_root = harness.get_session_directory()?;
+        let rollout_directory = session_root.join("1900/01/02");
+        fs::create_dir_all(&rollout_directory)?;
+        let rollout = rollout_directory.join("rollout-local-calendar-test.jsonl");
+        fs::write(&rollout, "{}\n")?;
+
+        let discovered = harness.find_newest_session_file(&session_root)?;
+        log.append(format!(
+            "session_root={}\nrollout={}\ndiscovered={discovered:?}",
+            session_root.display(),
+            rollout.display()
+        ))?;
+        anyhow::ensure!(
+            session_root == temp_dir.path().join(".codex/sessions")
+                && discovered.as_deref() == Some(rollout.as_path()),
+            "Codex direct discovery did not recurse its isolated calendar tree: \
+             root={} discovered={discovered:?}; {}",
+            session_root.display(),
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Discovery must not follow a rollout-shaped file symlink out of the
+    /// isolated sessions tree.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_session_discovery_rejects_symlinked_rollout_files() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let log = NativeTuiTestLog::new("codex_session_discovery_rejects_symlinked_rollout_files")?;
+        let temp_dir = TempDir::new()?;
+        let workspace = temp_dir.path().join("workspace");
+        fs::create_dir(&workspace)?;
+        let harness =
+            NativeTuiHarnessBuilder::new(scenarios_dir().join("basic/simple_text_short.yaml"))
+                .agent_type(AgentType::Codex)
+                .working_dir(workspace)
+                .build()
+                .await?;
+        harness.build_agent_command()?;
+        let session_root = harness.get_session_directory()?;
+        let calendar_directory = session_root.join("1900/01/02");
+        fs::create_dir_all(&calendar_directory)?;
+        let external_rollout = temp_dir.path().join("developer-rollout.jsonl");
+        fs::write(&external_rollout, "developer-state-must-not-be-read\n")?;
+        let linked_rollout = calendar_directory.join("rollout-symlink.jsonl");
+        symlink(&external_rollout, &linked_rollout)?;
+
+        let discovered = harness.find_newest_session_file(&session_root)?;
+        log.append(format!(
+            "session_root={}\nlinked_rollout={}\nexternal_rollout={}\ndiscovered={discovered:?}",
+            session_root.display(),
+            linked_rollout.display(),
+            external_rollout.display()
+        ))?;
+        anyhow::ensure!(
+            discovered.is_none(),
+            "Codex discovery followed a symlinked rollout file; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// The direct PTY child, recorder shell child, watcher discovery, and
+    /// session-directory calculation must all agree on one isolated Goose
+    /// state tree. This catches both host XDG leakage and regressions back to
+    /// the legacy-only `*.jsonl` matcher.
+    #[tokio::test]
+    async fn goose_native_tui_uses_isolated_sqlite_session_store() -> Result<()> {
+        let log = NativeTuiTestLog::new("goose_native_tui_uses_isolated_sqlite_session_store")?;
+        let temp_dir = TempDir::new().context("create isolated Goose workspace")?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Goose)
+            .working_dir(temp_dir.path().to_path_buf())
+            .proxy_port(12_350)
+            .build()
+            .await
+            .with_context(|| format!("build Goose harness; {}", log.failure_hint()))?;
+
+        let direct = harness
+            .build_agent_command()
+            .with_context(|| format!("build direct Goose command; {}", log.failure_hint()))?;
+        let expected_environment = goose_isolated_home_env(temp_dir.path());
+        for (key, expected) in &expected_environment {
+            anyhow::ensure!(
+                direct.get_env(key) == Some(expected.as_os_str()),
+                "direct Goose command retained a host value for {key}: {:?}; {}",
+                direct.get_env(key),
+                log.failure_hint()
+            );
+        }
+        let expected_path_root = goose_isolated_path_root(temp_dir.path());
+        anyhow::ensure!(
+            direct.get_env(GOOSE_PATH_ROOT_ENV_VAR) == Some(expected_path_root.as_os_str()),
+            "direct Goose command did not override GOOSE_PATH_ROOT: {:?}; {}",
+            direct.get_env(GOOSE_PATH_ROOT_ENV_VAR),
+            log.failure_hint()
+        );
+
+        let recorder_command = harness
+            .build_agent_command_string()
+            .with_context(|| format!("build recorder Goose command; {}", log.failure_hint()))?;
+        let (recorder_environment, recorder_argv) =
+            crate::recorder_handle::split_recorder_command(&recorder_command)
+                .with_context(|| format!("parse recorder Goose command; {}", log.failure_hint()))?;
+        let recorder_environment =
+            recorder_environment.into_iter().collect::<std::collections::HashMap<_, _>>();
+        for (key, expected) in &expected_environment {
+            anyhow::ensure!(
+                recorder_environment.get(*key).map(String::as_str)
+                    == Some(expected.to_string_lossy().as_ref()),
+                "recorder Goose command retained a host value for {key}: {:?}; {}",
+                recorder_environment.get(*key),
+                log.failure_hint()
+            );
+        }
+        anyhow::ensure!(
+            recorder_environment.get(GOOSE_PATH_ROOT_ENV_VAR).map(String::as_str)
+                == Some(expected_path_root.to_string_lossy().as_ref()),
+            "recorder Goose child did not override GOOSE_PATH_ROOT: {:?}; {}",
+            recorder_environment.get(GOOSE_PATH_ROOT_ENV_VAR),
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            recorder_argv.first().map(String::as_str) == Some(AgentType::Goose.binary_name())
+                && !recorder_argv.iter().any(|argument| argument == "env"),
+            "recorder Goose argv retained a platform-specific env wrapper: {recorder_argv:?}; {}",
+            log.failure_hint()
+        );
+
+        let expected_sessions = goose_sessions_dir_under_path_root(&expected_path_root);
+        let actual_sessions = harness
+            .get_session_directory()
+            .with_context(|| format!("resolve Goose session directory; {}", log.failure_hint()))?;
+        anyhow::ensure!(
+            actual_sessions == expected_sessions,
+            "Goose watcher escaped isolated state: expected={} actual={}; {}",
+            expected_sessions.display(),
+            actual_sessions.display(),
+            log.failure_hint()
+        );
+        let database = actual_sessions.join(GOOSE_SESSIONS_DB_FILE);
+        anyhow::ensure!(
+            harness.matches_session_file_pattern(&database),
+            "native-TUI discovery rejected Goose sessions.db; {}",
+            log.failure_hint()
+        );
+        let (_, inferred) = create_watcher_for_path(&database)
+            .await
+            .with_context(|| format!("create Goose SQLite watcher; {}", log.failure_hint()))?;
+        anyhow::ensure!(
+            inferred == ah_core::observed_events::AgentType::Goose,
+            "generic watcher inferred sessions.db as {inferred:?}; {}",
+            log.failure_hint()
+        );
+
+        for agent in [
+            AgentType::OpenCode,
+            AgentType::Codex,
+            AgentType::ClaudeCode,
+            AgentType::Goose,
+            AgentType::Grok,
+            AgentType::Gemini,
+            AgentType::Qwen,
+            AgentType::Copilot,
+            AgentType::Amp,
+            AgentType::Cursor,
+            AgentType::AntiGravity,
+        ] {
+            let expected = ah_domain_types::AgentSoftware::try_from(agent)
+                .map_err(anyhow::Error::msg)?
+                .cli_arg();
+            anyhow::ensure!(
+                canonical_recorder_agent_software(agent).as_deref() == Some(expected),
+                "recorder identity followed an executable/proxy alias for {agent:?}; {}",
+                log.failure_hint()
+            );
+        }
+
+        log.append(format!(
+            "direct_environment={expected_environment:#?}\n\
+             recorder_command={recorder_command}\n\
+             recorder_argv={recorder_argv:?}\n\
+             sessions_db={}",
+            database.display()
+        ))?;
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Direct and recorder transports must materialize one exact pinned Qwen
+    /// launch, including fresh-session, local-provider, and isolated-state
+    /// controls. Empty environment values deliberately override ambient state.
+    #[tokio::test]
+    async fn qwen_native_launch_is_shared_pinned_isolated_and_fresh() -> Result<()> {
+        let log = NativeTuiTestLog::new("qwen_native_launch_is_shared_pinned_isolated_and_fresh")?;
+        let temp_dir = TempDir::new().context("create Qwen launch regression workspace")?;
+        let workspace = temp_dir.path().join("workspace with spaces;$(quoted)'name");
+        fs::create_dir(&workspace).context("create Qwen launch workspace")?;
+        let ambient_env = "OPENAI_API_KEY=ambient-credential-must-not-load\n\
+                           OPENAI_BASE_URL=https://ambient.invalid/v1\n\
+                           OPENAI_MODEL=ambient-model\n\
+                           HTTPS_PROXY=https://ambient-proxy.invalid\n\
+                           NO_COLOR=1\n";
+        fs::write(workspace.join(".env"), ambient_env)?;
+        let pinned = temp_dir.path().join("qwen-packaged-cli.js");
+        fs::write(&pinned, "packaged-qwen-fixture")?;
+        let canonical_pinned = dunce::canonicalize(&pinned)?;
+        let harness =
+            NativeTuiHarnessBuilder::new(scenarios_dir().join("basic/simple_text_short.yaml"))
+                .agent_type(AgentType::Qwen)
+                .working_dir(workspace.clone())
+                .proxy_port(12_349)
+                .agent_launch_override(ResolvedAgentLaunch::native(pinned))
+                .build()
+                .await
+                .with_context(|| format!("build Qwen harness; {}", log.failure_hint()))?;
+        let launch = harness.native_qwen_launch()?;
+        let direct = harness
+            .build_agent_command()
+            .with_context(|| format!("build direct Qwen command; {}", log.failure_hint()))?;
+        let direct_argv = utf8_command_argv(&direct)?;
         let recorder_command = harness
             .build_agent_command_string()
             .with_context(|| format!("build Qwen recorder command; {}", log.failure_hint()))?;
-        let no_color = command_environment_value(&recorder_command, "NO_COLOR")
-            .with_context(|| format!("parse Qwen recorder command; {}", log.failure_hint()))?;
-        log.append(format!("recorder_command={recorder_command}"))?;
+        let (recorder_environment, recorder_argv) =
+            crate::recorder_handle::split_recorder_command(&recorder_command)?;
+        let expected_argv = std::iter::once(launch.program.clone())
+            .chain(launch.arguments.iter().cloned())
+            .collect::<Vec<_>>();
+        let canonical_workspace = dunce::canonicalize(&workspace)?;
+        let qwen_dir = canonical_workspace.join(".qwen");
+        let settings: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(qwen_dir.join("settings.json"))?)?;
+        let qwen_env = fs::read(qwen_dir.join(".env"))?;
+        let mut logged_settings = settings.clone();
+        logged_settings["security"]["auth"]["apiKey"] = "<redacted>".into();
+        let session_root = harness.get_session_directory()?;
+        let session_id = harness.qwen_session_id().context("Qwen session ID unavailable")?;
+        let empty_overrides = [
+            "OPENAI_API_KEY",
+            "QWEN_OAUTH",
+            "DASHSCOPE_API_KEY",
+            "QWEN_API_KEY",
+            "QWEN_BASE_URL",
+            "OPENAI_API_BASE",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "AWS_ACCESS_KEY_ID",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+        ];
+        let unique_environment_keys = launch
+            .environment
+            .iter()
+            .map(|(key, _)| key)
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            == launch.environment.len();
+        log.append(format!(
+            "workspace={}\npinned={}\nlaunch={launch:#?}\ndirect_argv={direct_argv:?}\n\
+             recorder_command={recorder_command}\nrecorder_environment={recorder_environment:#?}\n\
+             recorder_argv={recorder_argv:?}\nsession_root={}\nsession_id={session_id}\n\
+             settings={logged_settings:#?}\nqwen_env={qwen_env:?}",
+            canonical_workspace.display(),
+            canonical_pinned.display(),
+            session_root.display()
+        ))?;
         anyhow::ensure!(
-            no_color.as_deref() == Some(""),
-            "recorder Qwen command did not neutralize inherited NO_COLOR: {no_color:?}; {}",
+            launch.program == canonical_pinned.to_string_lossy()
+                && direct_argv == expected_argv
+                && recorder_argv == expected_argv
+                && recorder_environment == launch.environment
+                && launch.environment.iter().all(|(key, value)| {
+                    direct.get_env(key) == Some(std::ffi::OsStr::new(value))
+                })
+                && unique_environment_keys
+                && launch.environment.iter().any(|(key, value)| {
+                    key == "HOME" && value == qwen_dir.to_string_lossy().as_ref()
+                })
+                && launch.environment.iter().any(|(key, value)| {
+                    key == "USERPROFILE" && value == qwen_dir.to_string_lossy().as_ref()
+                })
+                && launch.environment.iter().any(|(key, value)| {
+                    key == "QWEN_HOME" && value == qwen_dir.to_string_lossy().as_ref()
+                })
+                && launch.environment.iter().any(|(key, value)| {
+                    key == "QWEN_RUNTIME_DIR" && value == qwen_dir.to_string_lossy().as_ref()
+                })
+                && launch
+                    .environment
+                    .iter()
+                    .any(|(key, value)| key == "NO_COLOR" && value.is_empty())
+                && launch
+                    .environment
+                    .iter()
+                    .any(|(key, value)| { key == "QWEN_CODE_NO_RELAUNCH" && value == "true" })
+                && launch
+                    .environment
+                    .iter()
+                    .any(|(key, value)| key == "QWEN_DISABLE_AUTO_TITLE" && value == "1")
+                && launch
+                    .environment
+                    .iter()
+                    .any(|(key, value)| key == "AH_CMDTRACE_LOG" && value == "0")
+                && launch
+                    .environment
+                    .iter()
+                    .any(|(key, value)| key == "STACKABLE_HOOKS_LOG" && value == "0")
+                && !launch.environment.iter().any(|(key, _)| key == "AH_CMDTRACE_DISABLE_SHIM")
+                && empty_overrides.iter().all(|expected_key| {
+                    launch
+                        .environment
+                        .iter()
+                        .any(|(key, value)| key == expected_key && value.is_empty())
+                })
+                && launch
+                    .arguments
+                    .windows(2)
+                    .any(|pair| { pair[0] == "--session-id" && pair[1] == session_id })
+                && launch.arguments.windows(2).any(|pair| {
+                    pair[0] == "--openai-base-url" && pair[1] == "http://127.0.0.1:12349/v1"
+                })
+                && !launch.arguments.iter().any(|argument| argument == "--openai-api-key")
+                && !launch.arguments.iter().any(|argument| argument == QWEN_NATIVE_TEST_CREDENTIAL)
+                && !launch
+                    .environment
+                    .iter()
+                    .any(|(_, value)| value == QWEN_NATIVE_TEST_CREDENTIAL)
+                && !direct_argv.iter().any(|argument| argument == QWEN_NATIVE_TEST_CREDENTIAL)
+                && !recorder_command.contains(QWEN_NATIVE_TEST_CREDENTIAL)
+                && !recorder_command.contains("ambient-credential-must-not-load")
+                && !recorder_command.contains("ambient.invalid")
+                && launch
+                    .arguments
+                    .windows(2)
+                    .any(|pair| { pair[0] == "--model" && pair[1] == QWEN_NATIVE_SMOKE_MODEL })
+                && !launch
+                    .arguments
+                    .iter()
+                    .any(|argument| matches!(argument.as_str(), "--continue" | "--resume"))
+                && session_root
+                    == harness
+                        .qwen_session_file_path()?
+                        .parent()
+                        .context("Qwen fixture session path omitted parent")?
+                && fs::read_dir(&session_root)?.next().is_none()
+                && settings["general"]["chatRecording"] == true
+                && settings["security"]["auth"]["selectedType"] == "openai"
+                && settings["security"]["auth"]["apiKey"] == QWEN_NATIVE_TEST_CREDENTIAL
+                && settings["memory"]["enableManagedAutoMemory"] == false
+                && settings["memory"]["enableManagedAutoDream"] == false
+                && settings["memory"]["enableAutoSkill"] == false
+                && settings["memory"]["enableTeamMemory"] == false
+                && settings["memory"]["enableTeamMemorySync"] == false
+                && settings["security"]["folderTrust"]["enabled"] == false
+                && settings["tools"]["approvalMode"] == "yolo"
+                && qwen_env == QWEN_ENV_BOUNDARY
+                && fs::read_to_string(canonical_workspace.join(".env"))? == ambient_env,
+            "Qwen direct/recorder launch contract drifted or admitted ambient state; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn qwen_launch_rejects_linked_state_and_rolls_back_partial_setup() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let log =
+            NativeTuiTestLog::new("qwen_launch_rejects_linked_state_and_rolls_back_partial_setup")?;
+        let temp_dir = TempDir::new()?;
+        let workspace = temp_dir.path().join("workspace");
+        let qwen_dir = workspace.join(".qwen");
+        fs::create_dir(&workspace)?;
+        fs::create_dir(&qwen_dir)?;
+        let external_settings = temp_dir.path().join("external-settings.json");
+        fs::write(
+            &external_settings,
+            "developer-settings-must-remain-unchanged",
+        )?;
+        let settings_link = qwen_dir.join("settings.json");
+        symlink(&external_settings, &settings_link)?;
+        let pinned = temp_dir.path().join("qwen-packaged-cli.js");
+        fs::write(&pinned, "packaged-qwen-fixture")?;
+        let harness =
+            NativeTuiHarnessBuilder::new(scenarios_dir().join("basic/simple_text_short.yaml"))
+                .agent_type(AgentType::Qwen)
+                .working_dir(workspace)
+                .agent_launch_override(ResolvedAgentLaunch::native(pinned.clone()))
+                .build()
+                .await?;
+
+        let launch = harness.native_qwen_launch();
+        let mut remaining = fs::read_dir(&qwen_dir)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        remaining.sort();
+        let external_contents = fs::read_to_string(&external_settings)?;
+        log.append(format!(
+            "launch={launch:#?}\nqwen_dir={}\nremaining={remaining:?}\nexternal_contents={external_contents:?}",
+            qwen_dir.display()
+        ))?;
+        anyhow::ensure!(
+            launch.is_err()
+                && remaining == vec![settings_link]
+                && external_contents == "developer-settings-must-remain-unchanged"
+                && !qwen_dir.join("projects").exists()
+                && !qwen_dir.join("tmp").exists()
+                && !qwen_dir.join("history").exists(),
+            "Qwen linked-state rejection followed a link or left partial launch state; {}",
+            log.failure_hint()
+        );
+
+        // A late failure after settings creation must remove that owned file
+        // before the newly created directories are rolled back.
+        let file_rollback_workspace = temp_dir.path().join("file-rollback-workspace");
+        let file_rollback_qwen = file_rollback_workspace.join(".qwen");
+        let env_directory = file_rollback_qwen.join(".env");
+        fs::create_dir_all(&env_directory)?;
+        let file_rollback_harness =
+            NativeTuiHarnessBuilder::new(scenarios_dir().join("basic/simple_text_short.yaml"))
+                .agent_type(AgentType::Qwen)
+                .working_dir(file_rollback_workspace)
+                .agent_launch_override(ResolvedAgentLaunch::native(pinned))
+                .build()
+                .await?;
+        let file_rollback_launch = file_rollback_harness.native_qwen_launch();
+        let mut file_rollback_remaining = fs::read_dir(&file_rollback_qwen)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        file_rollback_remaining.sort();
+        log.append(format!(
+            "file_rollback_launch={file_rollback_launch:#?}\n\
+             file_rollback_remaining={file_rollback_remaining:?}"
+        ))?;
+        anyhow::ensure!(
+            file_rollback_launch.is_err()
+                && file_rollback_remaining == vec![env_directory]
+                && !file_rollback_qwen.join("settings.json").exists()
+                && !file_rollback_qwen.join("projects").exists()
+                && !file_rollback_qwen.join("tmp").exists()
+                && !file_rollback_qwen.join("history").exists(),
+            "Qwen late state failure left an owned file or directory behind; {}",
             log.failure_hint()
         );
         log.append("result=ok")?;
@@ -5601,18 +10716,39 @@ mod tests {
         let log =
             NativeTuiTestLog::new("qwen_prompt_readiness_requires_completed_real_composer_frame")?;
         let hook_only = "[stackable-hooks] resolving hook chain\nShim Ready\nQwen - workspace";
-        let still_initializing = ">_ Qwen Code (v0.14.5)\nInitializing...\n\
+        let approval_mode = if cfg!(windows) {
+            "YOLO mode (tab to cycle)"
+        } else {
+            "YOLO mode (shift + tab to cycle)"
+        };
+        let still_initializing = ">_ Qwen Code (v0.19.9)\nInitializing...\n\
                                   Type your message or @path/to/file";
-        let ready = ">_ Qwen Code (v0.14.5)\nAPI Key | qwen3.5-plus\n\
-                     Type your message or @path/to/file\nYOLO mode";
-        let ready_with_retained_initializing = ">_ Qwen Code (v0.14.5)\nInitializing...\n\
-             Type your message or @path/to/file\nYOLO mode\n\
-             Type your message or @path/to/file\nYOLO mode";
+        let ready = format!(
+            ">_ Qwen Code (v0.19.9)\nAPI Key | qwen3.5-plus\n\
+             Type your message or @path/to/file\n{approval_mode}"
+        );
+        let ready_with_retained_initializing = format!(
+            ">_ Qwen Code (v0.19.9)\nInitializing...\n\
+             API Key | qwen3.5-plus\nType your message or @path/to/file\n{approval_mode}"
+        );
+        let exact_paste = NativeTuiHarness::ink_bracketed_paste("Qwen punctuation !?[]{}")?;
+        let wrapped_prompt = "> Qwen punctuation !?\n[]{}\nYOLO mode";
+        let control_results = [
+            "unsafe\u{1b}[201~suffix",
+            "two\nturns",
+            "carriage\rreturn",
+            "nul\0byte",
+            "tab\tkey",
+            "c1\u{009b}sequence",
+        ]
+        .map(NativeTuiHarness::ink_bracketed_paste);
         log.append(format!("hook_only={hook_only:?}"))?;
         log.append(format!("still_initializing={still_initializing:?}"))?;
         log.append(format!("ready={ready:?}"))?;
         log.append(format!(
-            "ready_with_retained_initializing={ready_with_retained_initializing:?}"
+            "ready_with_retained_initializing={ready_with_retained_initializing:?}\n\
+             exact_paste={exact_paste:?}\nwrapped_prompt={wrapped_prompt:?}\n\
+             control_results={control_results:#?}"
         ))?;
 
         anyhow::ensure!(
@@ -5626,13 +10762,27 @@ mod tests {
             log.failure_hint()
         );
         anyhow::ensure!(
-            NativeTuiHarness::qwen_composer_ready_on_screen(ready),
+            NativeTuiHarness::qwen_composer_ready_on_screen(&ready),
             "completed Qwen composer frame was not recognized; {}",
             log.failure_hint()
         );
         anyhow::ensure!(
-            NativeTuiHarness::qwen_composer_ready_on_screen(ready_with_retained_initializing),
-            "Qwen redraw after initialization was hidden by retained terminal history; {}",
+            !NativeTuiHarness::qwen_composer_ready_on_screen(&ready_with_retained_initializing),
+            "Qwen readiness accepted a current screen that still showed initialization; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            exact_paste == b"\x1b[200~Qwen punctuation !?[]{}\x1b[201~"
+                && NativeTuiHarness::rendered_prompt_visible(
+                    wrapped_prompt,
+                    "Qwen punctuation !?[]{}"
+                )
+                && !NativeTuiHarness::rendered_prompt_visible(
+                    wrapped_prompt,
+                    "Qwen punctuation !?[]()"
+                )
+                && control_results.iter().all(Result::is_err),
+            "Qwen bracketed-paste/render/control-sequence contract drifted; {}",
             log.failure_hint()
         );
         log.append("result=ok")?;
@@ -5646,11 +10796,17 @@ mod tests {
         let wrapper_only = "[stackable-hooks] resolved connect\nWhat is 2+2?";
         let signing_in = "Welcome to the Antigravity CLI. You are currently not signed in.\n\
                           Signing in...";
-        let ready = "Antigravity CLI 1.0.15\nagent-harbor@example.invalid\n\
+        let ready = "Antigravity CLI 1.1.10\nagent-harbor@example.invalid\n\
                      Agent Harbor Test\n>\n? for shortcuts";
+        let prompt = "What is 2+2?";
+        let prompt_screen = format!(
+            "Antigravity CLI 1.1.10\nagent-harbor@example.invalid\n\
+             Agent Harbor Test\n> {prompt}\n? for shortcuts"
+        );
         log.append(format!("wrapper_only={wrapper_only:?}"))?;
         log.append(format!("signing_in={signing_in:?}"))?;
         log.append(format!("ready={ready:?}"))?;
+        log.append(format!("prompt_screen={prompt_screen:?}"))?;
 
         anyhow::ensure!(
             !NativeTuiHarness::antigravity_composer_ready_on_screen(wrapper_only),
@@ -5663,8 +10819,10 @@ mod tests {
             log.failure_hint()
         );
         anyhow::ensure!(
-            NativeTuiHarness::antigravity_composer_ready_on_screen(ready),
-            "agy's signed-in composer was not recognized; {}",
+            NativeTuiHarness::antigravity_composer_ready_on_screen(ready)
+                && !NativeTuiHarness::rendered_prompt_visible(ready, prompt)
+                && NativeTuiHarness::rendered_prompt_visible(&prompt_screen, prompt),
+            "agy's signed-in composer/prompt screen was not recognized; {}",
             log.failure_hint()
         );
         log.append("result=ok")?;
@@ -5936,15 +11094,21 @@ mod tests {
             .build()
             .await?;
 
-        // On Unix, recorder is disabled by default.
-        // On Windows, recorder is always force-enabled (ConPTY workaround),
-        // but ahr_output_file remains None unless explicitly set by the builder.
+        // On Unix, recorder is disabled by default. On Windows, the ConPTY
+        // workaround force-enables recorder mode and the composer readiness
+        // gate therefore owns a unique workspace-local AHR.
         if cfg!(windows) {
             assert!(harness.is_using_recorder());
+            let ahr_path = harness
+                .ahr_output_file()
+                .context("Windows Claude recorder fallback omitted readiness AHR")?;
+            assert!(ahr_path.is_absolute());
+            assert!(ahr_path.starts_with(dunce::canonicalize(temp_dir.path())?));
+            assert_eq!(ahr_path.extension(), Some(std::ffi::OsStr::new("ahr")));
         } else {
             assert!(!harness.is_using_recorder());
+            assert!(harness.ahr_output_file().is_none());
         }
-        assert!(harness.ahr_output_file().is_none());
 
         Ok(())
     }
@@ -6070,6 +11234,165 @@ mod tests {
             "The answer is 4.\n",
             "error\n"
         ));
+    }
+
+    #[tokio::test]
+    async fn grok_command_output_survives_empty_pty_projection() -> Result<()> {
+        let log = NativeTuiTestLog::new("grok_command_output_survives_empty_pty_projection")?;
+        let temp_dir = TempDir::new().context("create Grok command-output workspace")?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Grok)
+            .working_dir(temp_dir.path().to_path_buf())
+            .capture_terminal_output(true)
+            .build()
+            .await
+            .with_context(|| format!("build Grok output harness; {}", log.failure_hint()))?;
+
+        harness.capture_grok_output("The answer is 4.\n", "");
+        let captured = harness.get_captured_output();
+        let matcher_events = harness.get_output_matcher_events();
+        log.append(format!(
+            "captured={captured:?}\nmatcher_events={matcher_events:#?}"
+        ))?;
+        anyhow::ensure!(
+            captured == ["The answer is 4."]
+                && matcher_events.iter().any(|event| {
+                    matches!(event, TestEvent::Text { content, .. } if content.contains("The answer is 4."))
+                }),
+            "Grok's piped command output was erased or not matched; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn grok_capture_reset_discards_output_from_the_previous_run() -> Result<()> {
+        let log =
+            NativeTuiTestLog::new("grok_capture_reset_discards_output_from_the_previous_run")?;
+        let temp_dir = TempDir::new().context("create Grok capture-reset workspace")?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Grok)
+            .working_dir(temp_dir.path().to_path_buf())
+            .capture_terminal_output(true)
+            .build()
+            .await
+            .with_context(|| format!("build Grok capture-reset harness; {}", log.failure_hint()))?;
+
+        harness.capture_grok_output("stale first-run output\n", "");
+        harness.reset_terminal_capture();
+        harness.capture_grok_output("The answer is 4.\n", "");
+        let captured = harness.get_captured_output();
+        let matcher_events = harness.get_output_matcher_events();
+        log.append(format!(
+            "captured={captured:?}\nmatcher_events={matcher_events:#?}"
+        ))?;
+        anyhow::ensure!(
+            captured == ["The answer is 4."]
+                && matcher_events.iter().any(|event| {
+                    matches!(event, TestEvent::Text { content, .. } if content.contains("The answer is 4."))
+                }),
+            "Grok capture reset retained stale output or lost the new run; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recorder_ahr_output_projects_into_antigravity_matcher() -> Result<()> {
+        let log = NativeTuiTestLog::new("recorder_ahr_output_projects_into_antigravity_matcher")?;
+        let temp_dir = TempDir::new().context("create recorder projection workspace")?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let ahr_path = temp_dir.path().join("recorder-output-projection.ahr");
+        let mut writer =
+            ah_recorder::AhrWriter::create(&ahr_path, ah_recorder::WriterConfig::default())
+                .with_context(|| format!("create projection AHR; {}", log.failure_hint()))?;
+        writer.append_record(ah_recorder::Record::Resize(
+            ah_recorder::format::RecResize::new(1, 80, 24),
+        ))?;
+        writer.append_record(ah_recorder::Record::Data(ah_recorder::RecData::new(
+            2,
+            0,
+            b"\x1b[?1049h\x1b[2J\x1b[H\x1b[32m\xe2\x8f\xba The answer i\x1b[0m".to_vec(),
+        )))?;
+        writer.append_record(ah_recorder::Record::Data(ah_recorder::RecData::new(
+            3,
+            42,
+            b"\r\x1b[2K\x1b[32m\xe2\x8f\xba The answer is 4.\x1b[0m".to_vec(),
+        )))?;
+        writer.append_record(ah_recorder::Record::Data(ah_recorder::RecData::new(
+            4,
+            87,
+            b"\x1b[?1049l\r\nResume with -c".to_vec(),
+        )))?;
+        writer.finalize()?;
+
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::AntiGravity)
+            .working_dir(temp_dir.path().to_path_buf())
+            .use_recorder(true)
+            .capture_terminal_output(true)
+            .ahr_output_file(&ahr_path)
+            .build()
+            .await
+            .with_context(|| {
+                format!("build recorder projection harness; {}", log.failure_hint())
+            })?;
+        let line_count = harness
+            .project_finalized_recorder_output()
+            .with_context(|| format!("project recorder output; {}", log.failure_hint()))?;
+        let captured = harness.get_captured_output();
+        let matcher_events = harness.get_output_matcher_events();
+        log.append(format!(
+            "line_count={line_count}\ncaptured={captured:?}\nmatcher_events={matcher_events:#?}"
+        ))?;
+        anyhow::ensure!(
+            line_count >= 2
+                && captured.iter().any(|line| line.contains("⏺ The answer is 4."))
+                && captured.iter().all(|line| line.trim() != "⏺ The answer i")
+                && matcher_events.iter().any(|event| {
+                    matches!(event, TestEvent::Text { content, .. } if content == "The answer is 4.")
+                }),
+            "finalized recorder bytes did not reach the AntiGravity output matcher; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_unclosed_harness_terminates_direct_child() -> Result<()> {
+        use std::os::unix::process::CommandExt;
+
+        let log = NativeTuiTestLog::new("dropping_unclosed_harness_terminates_direct_child")?;
+        let temp_dir = TempDir::new().context("create drop-fallback workspace")?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Codex)
+            .working_dir(temp_dir.path().to_path_buf())
+            .build()
+            .await
+            .with_context(|| format!("build drop-fallback harness; {}", log.failure_hint()))?;
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "exec sleep 30"]).process_group(0);
+        let child = command.spawn().context("spawn drop-fallback child")?;
+        let pid = child.id();
+        *harness.pty_child.lock().unwrap() = Some(Box::new(WaitableChild::new(child)));
+        drop(harness);
+
+        let probe = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None);
+        log.append(format!("pid={pid}\npost_drop_probe={probe:?}"))?;
+        anyhow::ensure!(
+            matches!(probe, Err(nix::errno::Errno::ESRCH)),
+            "NativeTuiHarness Drop left direct child {pid} alive; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
     }
 
     #[tokio::test]

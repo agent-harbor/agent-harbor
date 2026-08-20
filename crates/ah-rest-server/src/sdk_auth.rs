@@ -412,6 +412,11 @@ fn authorize_task_sdk_tail(method: &Method, tail: &str) -> Result<(), ServerErro
 fn authorize_session_sdk_tail(method: &Method, tail: &str) -> Result<(), ServerError> {
     match tail {
         "/events" => allow_method(method, &[Method::GET]),
+        // `submitResult` is NOT role-gated: it writes only the calling session's
+        // own record. What bounds it is the check above — the session must
+        // belong to the token's task — not who the caller claims to be. See
+        // `handlers::sdk::submit_result`.
+        "/result" => allow_method(method, &[Method::POST]),
         "/pause" | "/resume" | "/stop" => allow_method(method, &[Method::POST]),
         "/branch" => allow_method(method, &[Method::POST]),
         "" => allow_method(method, &[Method::DELETE]),

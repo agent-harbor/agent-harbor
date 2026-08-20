@@ -3,7 +3,7 @@
 * Document
 :PROPERTIES:
 :next_steps: M8-M12 and M14 are complete. M13 is partially_completed: every deliverable and all three of its own verifications are demonstrated end to end on a real LocalSystem service, but two claims do not hold as written — the spawn chokepoint covers the DAEMON, not the repository (~10 other sites create agent processes without the guard), and the Unix path has never been through a compiler on this Windows-only host. Both are recorded under M13 Outstanding Tasks, together with the unclamped privileged-identity hole and the headless-executor inertness.
-:last_updated: 2026-08-18
+:last_updated: 2026-08-19
 :current_milestone: M13
 :executive_summary: M1-M7 delivered the phase-oriented commands (research, spec, plan, implement). M8-M11 moved their loop bodies out of Rust into overridable ah-lib TypeScript: generation routes through the workflow engine and asks providers via POST /api/v1/ask, `ah exec` runs as a task holding that endpoint's task-scoped SDK token (M8), every `ah spec refine` loop mode plus consolidate and status run the ah-lib loop (M9), `ah implement` runs all four documented loop modes on the engine (M10), and the loop-mode matrix carries no ignored tests (M11). M14 then corrected how that matrix tests: only the LLM PROVIDER is mocked, never the agent, so all five agent CLIs run for real against `llm-api-proxy test-server` and each case proves which agent actually spoke. M12 installs Agent Harbor as an OS service — SCM, systemd and launchd, previously TODO stubs on every platform. M13 makes a service-hosted daemon spawn sessions as the requesting user rather than LocalSystem, resolving identity by configuration, then the local requester, then an inference from the workspace that is logged as a guess and fails closed.
 :END:
@@ -1126,29 +1126,95 @@ and a milestone closed through =ah milestone complete=.
   in the harness can answer one; a scripted DEVELOPER — a way to pre-seed
   a feedback response — would cover finalization for design and any other
   loop that asks
-- [ ] nextest intermittently reports =LEAK= for a handful of loop-mode
-  cases — five on one full run, none on the next. The harness kills its
-  daemon by pid on =Drop= and tree-kills a bounded run, but a campaign's
-  grandchildren can outlive both. It does not fail a run and did not
-  before this milestone; it is recorded because the session-driven modes
-  make it more likely
+- [X] nextest intermittently reported =LEAK= for loop-mode cases. RESOLVED:
+  the suite exported =AH_DAEMON_PID_FILE=, =AH_DAEMON_CONTROL_SOCK= and
+  =AH_DAEMON_DB_PATH=, which took precedence over each harness's private
+  =AH_HOME=. Detached daemons consequently shared the suite endpoints while
+  the harness discovered and stopped only its assumed per-test PID. Every
+  child now receives explicit private daemon, REST, task-manager, WebUI,
+  recorder and related state endpoints, and ambient aliases are removed.
+  PID and REST discovery use those exact configured paths. Teardown reuses
+  =TestDaemonEnvironment= to verify the daemon executable and private
+  endpoints, terminate namespace clients and descendants children-first,
+  escalate after the flush window, and prove quiescence before deleting the
+  temporary directory. The production regression
+  =ambient_suite_endpoints_do_not_cross_concurrent_loop_daemon_namespaces=
+  poisons the ambient endpoints, overlaps two real =ah= runs, verifies
+  distinct daemon/PID/control/DB/REST/ACP/task-manager/task identities, cleans
+  one namespace while the other stays live, then proves both exact daemon
+  identities and their namespaces are gone. The hard-timeout fallback also
+  matches cached-target modern daemons, private standalone REST servers,
+  recorders and copied provider shims through the exact suite-owner tuple on
+  Linux. On =ps=/CIM hosts, normal exit uses the exact current-run temp root;
+  startup may reclaim a worktree-hashed abandoned run only after the owner
+  registry proves that no peer suite is live. The full package result is =101
+  tests run: 95 passed, 6 timed out, 0 skipped=. There were no
+  namespace, provider-exhaustion, empty-trace or missing-binary failures. Exit
+  cleanup reclaimed 14 exact-run processes and repeated suite-ID/temp-root
+  scans found no survivor.
+- [X] The aggregate follow-up to process cleanup is independently verified and
+  complete. The root cause was confirmed rather than inferred: nested suite
+  wrappers minted a new suite ID while retaining the outer suite's temp root
+  and conventional daemon endpoints, and cleanup rejected that inherited root
+  before exact Linux owner evidence could decide the candidate. The independent
+  review found one additional fail-closed defect: a process with any partial,
+  duplicate or malformed suite tuple, or cleanup invoked with a partial or
+  malformed current tuple, could fall through to unmarked exact-temp proof.
+  Suite IDs, owner PIDs/start identities and marker cardinality are now validated
+  as one complete tuple before ownership is considered. A complete stale tuple
+  is still reclaimable only when the recorded owner PID/start identity is dead
+  or reused; a live foreign tuple and every incomplete tuple remain protected.
+  Direct =AH_TEST_TMPDIR=-scoped maintenance reclaims an unmarked exact-temp
+  process and demonstrably stale complete tuples without broadening that rule.
+  Ownership remains one final decision: exact live argv/environment plus the
+  current owner tuple, an exact current temp namespace, or conservative broad
+  cleanup only when the live-owner registry permits it. PID identity is
+  revalidated before every signal; generation bounds, late-child recollection
+  and TERM/KILL escalation remain strict.
+
+  Nested wrappers allocate a distinct suite ID and temp root, clear inherited
+  current-run scope before startup cleanup, and rebase only conventional
+  inherited =AH_HOME=, daemon PID/control/WebUI, socket and chroot defaults.
+  Explicit custom endpoint overrides remain byte-for-byte explicit. The nested
+  owner regression proves that startup and exit cannot claim an outer process
+  whose argv shares the worktree hash, and simultaneous exits leave no suite
+  registry entry or blocked cleanup path.
+
+  Independent verification evidence: the original aggregate passed =11/11=
+  in one nextest invocation (=45= filtered, zero timeout), and the strengthened
+  ownership/nesting set passed =5/5= (=51= filtered, zero timeout). The complete
+  resource-config target ran =56=: =54= passed and only the two protected
+  nextest selector assertions failed. The owning package ran =814=: =812=
+  passed and the same two assertions failed, with zero skipped or timed out.
+  Mandatory unqualified =just test-rust= discovered =21,979= main tests:
+  =21,974= passed, =5= failed, =93= configured skips and zero timeouts. The
+  failures were the two protected selector assertions plus three independent
+  native-agent anomalies (=matrix_native_tui_simple_text=,
+  =test_native_tui_multi_agent= and =snapshot_indicator_qwen_tui=); every
+  cleanup/runner test passed. Platform was fully green at =505/505= with zero
+  skips or timeouts. Bash syntax, shfmt, Rust fmt, full Rust lint, scoped =prek=,
+  spec lint and milestone lint all passed. Retained JUnit evidence is
+  =target/test-logs/verifier/cleanup-full-main-20260818T133037.junit.xml=
+  (SHA-256 =2b96dd064b31b3c56bc64585c06afa1ae618b0a3c8e1ff5e225b6faf24bef241=)
+  and =target/test-logs/verifier/cleanup-full-platform-20260818T133237.junit.xml= (SHA-256
+  =52c96ae1332c3e5d825dcf3df3f85b3beb89ee762a058461c00a2393ef6cefc2=).
+  Both owner registries were empty after the runs, all ten PIDs reported by
+  main-suite exit cleanup were gone, and no process referenced a verifier temp
+  root. All removable verifier roots were deleted; one non-live root-owned
+  =run-4087008/.tmpXPXkgr/agent-workspace/output/result.json= artifact remains
+  because non-interactive =sudo= was unavailable.
 - [X] The matrix is now ~17 minutes wall-clock at two threads
   (=98 tests run: 98 passed, 0 skipped=, 1013s), against ~3.5 minutes
-  before. The cap exists because each case starts its own daemon; raising
-  it needs daemon start-up to stop being the scaling limit, not a bigger
-  number. RESOLVED on verification: the reason for the cap was the SHARED
-  endpoint, not start-up cost, and this milestone's own
-  =AH_SOCKET_DIR= / =AH_TASK_MANAGER_PIPE= isolation removed it — the
-  control socket (=$AH_HOME/daemon.sock=) and the ACP socket
-  (=--acp-uds $AH_HOME/acp.sock=) were already =AH_HOME=-derived, so all
-  three per-user endpoints are now per-test. Measured on a 24-core host
-  over five full runs, 98/98 green on every one: =max-threads = 2= took
-  1022s and 1012s; 6 took 364s, 369s and 369s. The group is now 6. Going
-  higher needs the same measurement rather than a guess — daemon start-up
-  is still each case's fixed cost, so the return flattens well short of
-  the core count. The =LEAK= below is independent of this number: it
-  appeared on two of the five runs (two cases at 2 threads, six at 6) and
-  on none of the other three
+  before. The original isolation account was incomplete: suite-level
+  explicit PID, control-socket and database variables still overrode the
+  per-test =AH_HOME=, so the historical green runs did not prove daemon
+  namespace isolation. The current fix explicitly scopes every endpoint and
+  adds a concurrent production-path isolation regression. The earlier
+  throughput measurements remain useful: on a 24-core host, five full runs
+  were 98/98 green; =max-threads = 2= took 1022s and 1012s, while 6 took
+  364s, 369s and 369s. The group remains 6. Raising it still needs measured
+  evidence because daemon start-up is a fixed per-case cost and the return
+  flattens well short of the core count.
 
 *** Key Source Files
 - =tests/e2e-tests/loop-modes/src/lib.rs= — the agent pins for both seams, the per-test IPC isolation, the placeholder LLM endpoint, the workspace repository
@@ -2344,46 +2410,35 @@ developers whose accounts would be spent. It is now opt-IN
 **** CLOSED — the REST executor was the third launch path, and was left out of the credential precedence
 `32bf5f047` gave `ah ask`'s dispatch and `ah agent start`'s session one
 shared decision about which credential a proxied agent presents
-(`ah_agents::llm_credentials`), and left the REST server's task executor
-— `configure_llm_provider_env_vars`, the same function defect 8 above is
-about — writing `llm_provider.api_key` into every credential variable
+(`ah_agents::llm_credentials`), and initially left the REST task executor
+writing `llm_provider.api_key` into every credential variable
 unconditionally. Its key is `"default-key"` whenever the deployment
-declared only `execution.default-llm-provider-url`, injected at
-`handlers/tasks.rs`: a deployment that declares a default ENDPOINT has
-not thereby declared a default CREDENTIAL, and that literal was being
-typed as one.
+declares only `execution.default-llm-provider-url`: a deployment that
+declares a default ENDPOINT has not thereby declared a default CREDENTIAL.
 
-*The claim that its behaviour was unchanged holds, but not for the
-reason recorded.* The executor's `env_vars` do not reach the launcher as
-`AgentLaunchConfig::env_vars` — they are set on the `ah agent record`
-process (`agent_executor.rs`, `cmd.env` per entry) and reach the agent by
-INHERITANCE, and the launcher's own `cmd.env("ANTHROPIC_API_KEY", …)`
-overrides an inherited value rather than losing to it. The behaviour was
-unchanged because the two values were IDENTICAL: the executor also passes
-`--llm-api-key <same key>`, which the launcher typed as `Configured`. So
-the ordering was not what preserved it, and the second half of the fix
-follows from that: the flag has to be typed too.
+The production REST path now carries a server-owned, non-wire provenance bit
+from the handler's injected provider into the stored session. A raw task body
+that names that field is rejected before typed decoding, with a fixed error
+that cannot echo a supplied key. A caller-configured key is configured even if
+its value happens to equal `default-key`; value equality alone never grants
+placeholder semantics or access to the executor operator's ambient key.
 
-Both halves are in:
-- `configure_llm_provider_env_vars` now routes every credential variable
-  through `llm_credentials::credential_for_var`, off an `AgentCredential`
-  built from the value (`provider_credential`) — so `default-key` is a
-  `Placeholder` and a key a caller actually named is `Configured`. Agents
-  with no role table (`opencode`, `goose`, `grok`, the generic arm) keep
-  the unconditional write rather than being handed a guess about which of
-  their variables are aliases.
-- `AgentLaunchConfig::credential()` types a key as a placeholder when the
-  VALUE is one, not only when the builder said so. The value crosses a
-  process boundary — the REST executor assembles a command line — and a
-  flag arriving as a bare string is the form the rule has to survive.
+`configure_llm_provider_env_vars` resolves the whole credential-role group for
+all complete REST launcher families, with configured > operator-exported >
+placeholder precedence, and writes credential environment entries last. The
+nested launcher applies the same rule from explicit provenance. Complete
+families keep the credential out of argv; only the exhaustively classified
+compatibility families retain `--llm-api-key`. Endpoint, provider type and
+provider model are pinned in the environment. Copilot rejects a missing or
+blank BYOK model before mutating the launch environment, and the provider model
+is kept distinct from the WebUI's agent-catalog model.
 
 **** CLOSED — two independent copies of the placeholder list
 `ah-cli`'s `api_key_is_known_placeholder` and `ah-agents`'
 `codex_api_key_is_known_placeholder` each carried their own copy of the
 same strings. The list decides whether a value may be sent to a remote
-executor, whether an unattended Codex launch may proceed against the real
-provider, and (now) whether a value may displace an operator's
-credential; two owners drift, and the copy that drifts LOW is the one
+executor and whether an unattended Codex launch may proceed against the
+real provider; two owners drift, and the copy that drifts LOW is the one
 that lets a fake credential be treated as a real one.
 
 There is now one registry, in `ah_agents::llm_credentials`, and both
@@ -2392,6 +2447,8 @@ literals scattered across three crates — the ask dispatch's
 `ah-proxy-managed`, the custom-endpoint `agent-harbor-custom-llm-api-key`,
 Codex's `ah-mock-api-key` and the REST server's `default-key` — and
 distinguishes the ones Agent Harbor ISSUES from the generic test values.
+This registry is a narrow compatibility guard; it does not type an untrusted
+REST task's configured credential. That requires the trusted provenance above.
 
 *The remote-executor DECISION is preserved, not merged.* A remote agent
 runs on another machine where the local operator's environment does not
@@ -2659,6 +2716,73 @@ therefore each declare their own `require_agent!` before delegating to
 `drive_spec_refine_fixed`. A gap that is not countable per case cannot
 be checked against the matrix.
 
+**** Production REST-routing hardening follow-up (2026-08-19)
+
+The latest M14 integration was re-audited on product revision
+=4c016722aaf3cdfa9be8537600a1cb81d44e730d= with platform gitlink
+=dea67a128b95cb5b891a6b27c7d654e1d66c33b6=. The upstream third-launch-path
+work and privileged-identity refusal remain the foundation; this follow-up does
+not duplicate either one. It closes residual production routing seams found by
+tracing a WebUI-shaped request through both process-launch stages:
+
+- REST default-provider placeholder provenance is trusted, in-process-only and
+  omitted from the wire contract. Raw =POST /tasks= input cannot forge the
+  marker, and the rejection does not echo the supplied key. Remote delegation
+  drops a local trusted placeholder so the target server injects its own
+  default, while forwarding a caller-configured provider unchanged.
+- Configured > operator-exported > placeholder precedence now reaches both the
+  REST executor and the nested launcher for Claude, Codex, Copilot, Gemini,
+  Amp, OpenCode, Goose, Qwen and Grok. The remaining agent variants are an
+  explicit compatibility set that retains the legacy credential argv handoff;
+  adding an =AgentSoftware= variant requires a conscious classification.
+- Endpoint and provider-type variables are pinned, and a non-blank provider
+  model wins over the WebUI agent-catalog model. Copilot's blank/missing BYOK
+  model fails before environment mutation. OpenCode's inline provider document
+  uses the resolved credential, not the placeholder it was handed.
+- Command diagnostics share recursive redaction for split options,
+  =--option=value=, credential environment assignments and nested shell argv;
+  the launch argv itself is unchanged. Amp's non-interactive path has a
+  bounded behavioral stdin-EOF regression test in addition to the launch-shape
+  assertion.
+
+Evidence recorded in this implementation worktree:
+
+- =cargo check --locked -p ah-domain-types -p ah-rest-api-contract -p ah-agents
+  -p ah-rest-server -p ah-core -p ah-recorder -p ah-cli --tests= — passed at the
+  exact product revision and platform gitlink above.
+- =just build-loop-driver= and =just fmt-rust-check= — passed.
+- =just test-rust-package ah-domain-types= — 175 passed, zero skipped. This
+  includes all three recursive command-diagnostic redaction regressions.
+- =just test-rust-package ah-rest-api-contract= — 241 passed. Its five skipped
+  tests are the unchanged, pre-existing future idempotency-key cases; this
+  follow-up adds no ignored or weakened test. The placeholder-provenance wire
+  compatibility regression ran and passed.
+- =just test-rust-package ah-agents= — 1,144 passed. Its sole skipped test is
+  the unchanged, pre-existing live Grok binary integration. Every new
+  configured/operator/placeholder precedence regression and Amp's bounded
+  stdin-EOF behavior ran and passed.
+- A canonical =just test-rust-package ah-rest-server= selection ran the nine
+  routing, bound-HTTP and delegation regressions: 9 passed with no selected
+  skip or failure. The selection includes the 18-variant credential-transport
+  exhaustiveness assertion, a real HTTP request carrying the literal
+  =default-key= as a configured credential, and the WebUI-shaped default
+  provider provenance/model path.
+- The repository-wide =just lint-specs= reaches the changed public spec with
+  zero findings, but remains red on three pre-existing Markdown findings in
+  untouched =third_party/winfsp-sys/README.md=.
+- =cargo clippy --locked -p ah-domain-types -p ah-rest-api-contract -p ah-agents
+  -p ah-rest-server -p ah-core -p ah-recorder -p ah-cli --tests -- -D warnings=
+  — passed.
+- =cargo run --locked -q -p ah-cli --bin ah -- lint --check-tests
+  specs/Public/ah-workflow-commands.milestones.org= — passed: the exact updated
+  milestone file had no structural, vocabulary or referenced-test issue.
+
+This is not a claim that the broad =just test-rust= suite, the 101-case real
+agent M14 matrix, live providers, or Windows headless/service gates passed in
+this worktree; none has been rerun here. M13's recorded repository-wide spawn
+chokepoint, Unix compilation and remaining privileged/service-user gaps also
+remain governed by M13's own outstanding section.
+
 *** Key Source Files
 - =tests/e2e-tests/loop-modes/= — the harness (`src/lib.rs`, `src/proxy.rs`), the scenarios, the matrix
 - =crates/ah-cli/src/parallel_query.rs= — the codex provider declaration and the `.cmd` resolution
@@ -2677,7 +2801,7 @@ be checked against the matrix.
 
 ** M15: a sub-session's answer has a declared shape
 :PROPERTIES:
-:status: planned
+:status: partially_completed
 :depends_on: M8
 :END:
 
@@ -2694,23 +2818,24 @@ validates it, per [[file:Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]]
 §Structured results.
 
 *** Deliverables
-- [ ] =spawnSession= accepts =outputSchema= and =outputRepairAttempts= (default 2)
-- [ ] =POST /api/v1/sessions/{id}/result= validates synchronously and returns 422 with per-path errors while the session is STILL RUNNING, so the agent repairs in the context that produced the output rather than in a fresh session that has to reconstruct why it was wrong
-- [ ] Exhausted repair attempts terminate the session =failed= with reason =output_schema_unsatisfied= — never =succeeded= with an absent result
-- [ ] =SessionInfo.result= carries the validated value; =null= when unsubmitted or unsuccessful
-- [ ] =submitResult= is NOT role-gated (it writes only the caller's own record) and this is asserted, not merely omitted
-- [ ] =POST /api/v1/ask= accepts =schema=; the server requests structured output natively per provider and validates before returning
-- [ ] A provider that cannot satisfy the schema comes back as a result carrying =error=, so a 3-of-4 fan-out is still a success and names the one that could not
-- [ ] =sdk.ask= and =spawnSession= TypeScript types infer the result type from the schema, so a loop that reads a field the schema does not declare fails to compile
-- [ ] =refinement.ts= and the convergence gate consume =result=, not prose
+- [X] =spawnSession= accepts =outputSchema= and =outputRepairAttempts= (default 2). The schema is COMPILED at spawn, so an unusable one is a 400 against the caller that declared it rather than a failure charged to the session that obeyed it, and =outputRepairAttempts= without an =outputSchema= is refused instead of ignored
+- [X] =POST /api/v1/sessions/{id}/result= validates synchronously and returns 422 with per-path errors while the session is STILL RUNNING. The test asserts BOTH halves of that — the session's status is =running= when the 422 lands, and the task's session COUNT does not move across the exchange, so a repair implemented by spawning a fresh session fails the test rather than quietly becoming the design
+- [X] Exhausted repair attempts terminate the session =failed= with reason =output_schema_unsatisfied= — never =succeeded= with an absent result. The last rejected body is also discarded from the label, but that half is IMPLEMENTED, not asserted: =task_session_result= returns =None= for a =failed= session whatever the label holds, so a mutation leaving the rejected body in =sdk.result= still passes all eight tests (measured). Anything that later reads the label directly is unprotected by this suite
+- [X] =SessionInfo.result= carries the validated value; =null= when unsubmitted or unsuccessful. Asserted for the =failed= path. NOT asserted: the =cancelled= path, and the "recorded a conforming result and then did not succeed" path — both hold by construction in =task_session_result= and neither has a test. =Stopped= is a known inconsistency: =submitResult= treats it as terminal (409) but =task_session_result= does not filter it, so a stopped session's recorded result stays readable
+- [X] =submitResult= is NOT role-gated, asserted over EIGHT role values including one no vocabulary defines (a future author adding a gate would most plausibly write an allowlist, and the test has to fail for that too). What does bound it is asserted beside it: a token for another task is refused 403, and a spawner cannot pre-write its child's =sdk.result= label
+- [ ] =POST /api/v1/ask= accepts =schema= and validates before returning — but NOT "natively per provider". See *The one deliverable that is not met* below: the ask fan-out's two transports are browser chat sessions and agent CLIs, and neither exposes a response-format knob to request natively
+- [X] A provider that cannot satisfy the schema comes back as a result carrying =error= with no =value=, its siblings keep their validated values, and the call is a =200= — asserted in a MIXED fan-out, because only a mixed one shows that one provider's failure does not take the others down
+- [X] =sdk.ask= and =spawnSession= TypeScript types infer the result type from the schema (=InferSchema<S>= plus =const= type parameters, so no =as const= is required at the call site)
+- [X] =refinement.ts= and the TypeScript convergence gate consume =result=, not prose. The triage and frame-challenge lenses declare a shape and read a validated value; an unreadable verdict is a THIRD outcome beside clean and dirty, and =packages/workflow-sdk/src/ledger.ts= counts only reviewers whose verdicts were read
+- [ ] The NATIVE convergence gate over the same ledger is not tightened with it. =crates/ah-cli/src/spec.rs::convergence_signals= still counts the survived-re-review streak as =take_while(new_must_fix_count == 0)=, with no reviewer floor per round — see *Two gates over one ledger, and they now disagree* below. This is not a regression (both gates used that rule before this milestone; only the TypeScript one was tightened), but it leaves the DURABLE =:status:= / =:convergence_verdict:= stamp on the older rule
 
 *** Verification
-- [ ] Integration test: a session submitting a non-conforming result gets 422 with the failing paths, submits a corrected one, and succeeds — asserting the session was still running for the retry
-- [ ] Integration test: repair attempts exhausted ⇒ session status =failed=, reason =output_schema_unsatisfied=, =result= null
-- [ ] Regression test: an unparseable/absent reviewer verdict does NOT count as a clean round (this is the bug the milestone exists for; assert on the gate's count, not on the parse)
-- [ ] Scenario test: =ask= with a schema against the MITM proxy, scripted to return in-shape, out-of-shape-then-repaired, and never-in-shape — the last asserting an =error= result rather than a thrown call
-- [ ] Type test: reading an undeclared field from a schema'd result is a compile error
-- [ ] No test in this milestone reaches a real provider; all provider behaviour is scripted through =llm-api-proxy= scenarios (campaign test policy, M14)
+- [X] Integration test: =a_rejected_result_is_repaired_inside_the_still_running_session= (=crates/ah-rest-server/tests/sdk_structured_results.rs=)
+- [X] Integration test: =exhausted_repair_attempts_fail_the_session_rather_than_succeeding_empty= — asserts =failed=, the reason label, =result= null, AND separately that the status is not =completed=
+- [X] Regression test: =ah-lib/tests/refinement-unreadable-verdict.test.ts=. Runs a real =runRefinementRound=, renders its rounds into the ledger's own org drawer format, parses them back through the real =parseRefinementLedger=, and asserts =convergenceSignals().cleanIndependentReviewers == 1=, =survivedReReviews == 0= and =subsystemHasConverged() == false= — the gate's count, not the parse. It carries its own CONTROL: the same evidence with both verdicts readable converges, so the test cannot pass merely by never converging. The RENDER is the test's own, because there is no TypeScript renderer to reuse — the durable write is native (=ah spec record-round=), and =recordRound= passes it =round.reviewers=, so the filtered list does reach the file
+- [X] Scenario test: =ask_with_a_declared_schema_validates_repairs_and_reports_the_provider_that_cannot= (=tests/e2e-tests/loop-modes/tests/loop_modes.rs= + =scenarios/ask-schema.yaml=) — all three outcomes through the real =claude= CLI and the real =llm-api-proxy= MITM seam, with the never-in-shape case asserting a =200= carrying =error= rather than a thrown call, and the repair asserted on what the agent SENT upstream
+- [X] Type test: =js-libs/sdk/tests/schema-types.type-test.ts=, checked by =tsc -p tsconfig.tests.json= (=just test-sdk=). Every =@ts-expect-error= is an assertion that FAILS the build if the line compiles, which was verified by temporarily adding a directive over a line that does compile
+- [X] No test in this milestone reaches a real provider: the server-side suites script the fan-out with =StubAskService=, and the E2E ones script it with =llm-api-proxy= scenarios (campaign test policy, M14)
 
 *** Implementation Details
 The repair loop is the same shape as M9's voice-lint repair: bounded
@@ -2721,6 +2846,342 @@ Schema validation belongs in one place on the server, shared by =ask=
 and =submitResult=; two validators disagreeing about the same JSON
 Schema dialect is exactly the class of bug =shim_artifact= was created
 to remove elsewhere in the tree.
+
+*** Implementation Notes — as built
+
+**** One validator, and a test that would notice a second
+=crates/ah-rest-server/src/output_schema.rs= is the whole of it:
+=compile=, =validate= returning =[{path, message}]=, the repair-prompt
+renderer, and a =extract_json= that recovers a document from the prose
+and code fences providers actually return. Both =submitResult= and
+=ask= call it, on =jsonschema 0.29= — the version =ah-rest-api-contract=,
+=ah-domain-types= and =ah-plugin-protocol= already pin. (=ah-credentials=
+and =config-core= still sit on =0.17=; they validate configuration, not
+SDK payloads, so they are outside this seam — but the split is worth
+knowing about before anyone adds a third validation site.)
+
+The sharing is asserted rather than assumed:
+=ask_and_submit_result_reject_the_same_document_the_same_way= sends ONE
+non-conforming document through both surfaces and requires every path
+and message =submitResult= reports to appear in the error =ask= reports.
+A second validator would have to reproduce the first's error strings
+exactly to pass it.
+
+**** Where the declaration and the result actually live
+On the session's own =task.labels= map — =sdk.outputSchema=,
+=sdk.outputRepairAttempts=, =sdk.outputSchemaAttemptsUsed=,
+=sdk.result=, =sdk.failureReason= — which is the same side-channel
+=sdk.role= and =sdk.metadata= already use, and it persists through the
+existing session store with no schema migration.
+
+That makes one thing load-bearing that would otherwise be invisible:
+=spawnSession= STRIPS the server-owned keys from caller-supplied
+labels. Without that a Manager could spawn a reviewer whose
+=sdk.result= was already filled in and then read the verdict it wrote
+itself — the same failure this milestone exists to close, arriving by a
+shorter route. =a_spawner_cannot_pre_write_its_child_result= pins it,
+and also pins that the caller's OWN labels survive the strip.
+
+=TaskSessionInfo= gained a real =result= field (and lost its derived
+=Eq=, since =serde_json::Value= has none). The committed OpenAPI golden
+at =public-repo/api/openapi.json= is regenerated from it —
+=ah server --dump-openapi=, or =cargo run --example dump_openapi -p
+ah-rest-api-contract=; two tests in =ah-rest-api-contract= fail until it
+is.
+
+**** The one deliverable that is not met, and why
+"the server requests structured output NATIVELY per provider" is not
+implemented, and cannot be at this seam. =POST /api/v1/ask= fans out
+through =CliAskService=, whose transports are browser chat sessions
+(=ChatService=) and local agent CLIs. A chat window has no
+response-format field and an agent CLI takes a prompt, not a grammar —
+there is no native knob to reach for. What is implemented instead:
+
+1. the schema is rendered into the prompt as an explicit instruction;
+2. every answer is parsed and VALIDATED server-side before the caller
+   sees it, using the one validator;
+3. a non-conforming provider is re-asked, bounded by
+   =schemaRepairAttempts= (default 2), with the validator's own words
+   fed back verbatim — M9's voice-lint repair shape;
+4. a provider that still cannot comply is reported through that
+   result's =error=.
+
+So the GUARANTEE the deliverable exists for (a caller never parses
+prose, and a provider that cannot answer in shape is named) holds. The
+mechanism is not native. Closing the gap properly means reaching
+providers through their own APIs rather than through a browser or a CLI,
+which is a different capability than =ask= has today.
+
+*Verification pass judgement: this is a SPEC bug, and the wording should
+change rather than the code.* "Natively per provider" presupposes the
+server holds a provider API client — somewhere a =response_format= field
+or a forced tool call is a request parameter. =ask= deliberately holds
+no such client, and that is not an oversight either: the same spec says
+provider credentials are never visible to loop code and that discovery,
+browser profiles and login acquisition are resolved server-side,
+precisely so an ask can spend a browser subscription instead of a
+metered API key. A deliverable asking a browser chat window for a
+grammar is asking for something the seam structurally cannot have.
+
+What is genuinely lost by not being native is a HIGHER FAILURE RATE, not
+a weaker contract: prompt-based shaping misses more often than a
+grammar, so the repair budget does real work and spends real asks. That
+cost is bounded (=schemaRepairAttempts=) and reported (=error= names the
+provider), which is what the rest of M15 actually depends on.
+
+Note for whoever picks this up: [[file:Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]]
+§"Structured results" carries the SAME over-claim in its own prose ("the
+server asks the provider for structured output using whatever the
+provider supports natively — a forced tool call, a response-format
+constraint, a grammar"). This milestone's deliverable was derived from
+that sentence, so correcting only the milestone leaves the next reader
+to re-derive the impossible version. The public spec sentence was left
+untouched here deliberately — a verification pass corrects the
+milestone's claims about its own work, not a second public document.
+
+**** The repair prompt carries the original question
+Found by a failing E2E run, and it is not a detail. Each ask over REST
+starts a FRESH chat, so a repair prompt carrying only the errors asks a
+model to fix an answer to a question it can no longer see. It also made
+the repair request unrecognisable to the scenario harness, whose roles
+route on prompt content — the re-ask matched no role and was answered by
+whatever the fixture had left. =structured_output_repair_instruction=
+now takes the original prompt as its first argument.
+
+**** The refinement loop: a third outcome, not a second
+=dispatchTriage= returns =TriageOutcome= — =read= with its accepted
+findings, or =unreadable= with a reason — instead of a
+=TriagedFinding[]= that collapsed "found nothing" into "could not be
+read". =runRefinementRound= keeps three sets: clean reviewers,
+reviewers whose verdict was READ, and unreadable ones. Two consequences:
+
+- =LedgerRound.reviewers= now records only the reviewers whose verdicts
+  were read. =convergenceSignals= counts that field as the round's
+  independent reviewers, so a reviewer nobody could parse can no longer
+  be counted as having certified a bundle it never spoke about.
+- =ledger.ts= gained =countsAsSurvivedReReview=: a round joins the
+  survived-re-review streak only if it was clean AND had at least
+  =MIN_CLEAN_INDEPENDENT_REVIEWERS= of them. Without this, silence would
+  still accumulate into a convergence claim one round at a time — the
+  same bug, slowed down rather than fixed.
+
+An unreadable FRAME CHALLENGE now counts as one OPEN challenge rather
+than zero, for the same reason: =frameChallengeOpenCount == 0= is a gate
+condition, so a JSON parse error used to be a vote for "the frame
+survives scrutiny". The lens has to SAY the frame survives.
+
+The eligibility check that used to THROW when a clean round had fewer
+than two clean reviewers now SPLITS. A shortfall with no unreadable
+verdict is still a hard, immediate failure: the roster itself is too
+small, which is a configuration error, and recording rounds towards a
+verdict that can never be reached would only burn a reviewer budget to
+say so slowly. A shortfall CAUSED by an unreadable verdict is recorded
+and warned instead, so the round becomes visible evidence rather than a
+stack trace — and the durable gate is where its refusal belongs. Both
+halves are tested.
+
+**** =ah research refine= is still on the prose parser
+Discovered while fixing =spec_writing_from_scratch_e2e=, and worth
+knowing before M16. =ah spec refine --loop rigid= runs the ah-lib
+TypeScript loop; =ah research refine --loop rigid= runs the NATIVE Rust
+refinement runtime (=crates/ah-cli/src/spec.rs=,
+=RefinementDomain::Research=) with its own =UNPRIMED_TRIAGE_PROMPT= and
+its own =parse_triaged_findings=. The scenario file's own header
+comment says the two "share one implementation", and that is no longer
+true — it may never have been.
+
+M15's scope is =ah-lib/=, so the native triage was left as it is, and
+=tests/unified-e2e/scenarios/spec-writing-from-scratch.yaml= now carries
+BOTH shapes with roles named by a line only each template contains
+(=Judge each review finding= vs =Return one item per finding=).
+Answering one loop in the other's shape is a silent zero-finding round,
+which is exactly the failure this milestone is about — so the two must
+never share a role. **The native research triage still has the M15 bug.**
+
+*Confirmed by the verification pass, and it is worse than stated.* The
+routing is =matches!(self.domain, RefinementDomain::Spec)= (=spec.rs=
+~1108), so every Research and Plan refinement falls through to
+=run_rigid_round=. There, =parse_triaged_findings= returns =Ok(vec![])=
+for any prose containing no =STATUS: ACCEPT= block — an unreadable
+verdict is a zero-finding round, exactly as before. Two further
+instances of the same shape sit beside it, neither of which the ah-lib
+fix reaches:
+
+- the native round records =reviewers:= as EVERY dispatched reviewer
+  (=providers.iter().map(...)=), not the ones whose verdicts were read,
+  so an unreadable reviewer still certifies a bundle it never spoke
+  about;
+- =frame_challenge_open_count= is hard-coded =0= on the native round, so
+  the frame-challenge gate condition is satisfied by construction rather
+  than by a lens saying the frame survives.
+
+This is a real scope hole and it deserves its own milestone item rather
+than a note: it is the whole of M15 again, for the Research and Plan
+domains, and =ah plan='s admission gate reads those ledgers.
+
+**** Two gates over one ledger, and they now disagree
+Found by the verification pass; NOT recorded by the implementation.
+
+There are two implementations of the convergence gate over the same
+durable ledger — =packages/workflow-sdk/src/ledger.ts= (TypeScript) and
+=crates/ah-cli/src/spec.rs= (Rust) — and before this milestone they
+agreed. =countsAsSurvivedReReview= tightened the TypeScript one only, so
+they now differ on exactly the case the milestone exists for:
+
+| round | new_must_fix | reviewers read |
+| 1     | 0            | 1              |
+| 2     | 0            | 1              |
+| 3     | 0            | 2              |
+
+TypeScript: =survivedReReviews == 1= -> NOT converged. Rust, measured by
+a temporary probe against =subsystem_has_converged=:
+=native converged=true clean_reviewers=2 survived=3=.
+
+That matters because the RUST one is what writes the file.
+=recordRound= (=ah-lib/loops/refinement.ts=) shells out to =ah spec
+record-round=, which calls =record_round_in_ledger= ->
+=refresh_subsystem_progress= -> =subsystem_has_converged=, and that
+function stamps =:convergence_verdict: converged= and =:status:
+completed= into the git-tracked ledger. So the sequence above leaves a
+durable "completed" subsystem while the TypeScript loop, reading its own
+gate, correctly keeps going. Every native consumer then reads the
+stamp: =refinement_ledger_fully_converged=, =ah plan='s admission gate,
+=ah spec status=, and the subsystem status a human reviews.
+
+*This is not a regression.* Before this milestone an unreadable verdict
+counted as a clean reviewer, so the same campaign converged NATIVELY at
+round 2 rather than round 3; the change made it strictly harder, not
+easier. What it did not do is finish.
+
+*It is, however, the answer to whether recording a sub-floor round
+instead of throwing was sound.* Recording is right in principle — the
+round happened, its signals are real, and the durable gate is where a
+refusal belongs — but it is only safe once the durable gate enforces the
+reviewer floor. Until then, throw-to-record is precisely what makes a
+sub-floor round reachable by the native writer, and the native writer
+still applies the older rule. The one-line fix is the reviewer floor in
+=convergence_signals='s =take_while=; it was NOT applied here because
+that function has fifteen-plus call sites across the Research and Plan
+domains and changing a shared gate is not a verification pass's job.
+
+**** A session that has ENDED cannot still be producing
+=submitResult= refuses a terminal session with =409=. Without it, a
+session already failed =output_schema_unsatisfied= could submit a
+conforming body afterwards, clear its own failure reason, and turn
+"never satisfied its schema" back into a clean record after the fact —
+the exact distinction M16's failure semantics rest on. Asserted at the
+end of the exhausted-budget test.
+
+**** What was run
+- =crates/ah-rest-server=: the whole package. **1684 tests run: 1676
+  passed, 8 failed, 9 skipped**, twice. All 8 failures are
+  =hosted_boot_pg= / =hosted_rls_boot=, which assert =DATABASE_URL=
+  names the ephemeral PostgreSQL from
+  =just test-hosted-serving-split-pg= and refuse a vacuous pass; they
+  fail at that precondition, on their first line, before any handler
+  runs.
+- =loop-modes-e2e=: **16 tests run: 16 passed** in 299s — all 15
+  =spec_refine_*= cases (rigid and smart, across =amp=, =claude=,
+  =codex=, =copilot=, =gemini=) on the new structured triage, plus the
+  new =ask_with_a_declared_schema_...= case.
+- =loop-modes-e2e= whole matrix: **110 tests run: 106 passed, 4 failed**
+  in 1092s. The four are =spec_new_deep_{amp,codex,copilot,gemini}=,
+  failing =assert_only_the_named_agent_spoke= with "also sent traffic as
+  [claude]". They are PRE-EXISTING and were confirmed as such by
+  stashing this work, rebuilding =ah=, and reproducing
+  =spec_new_deep_codex= identically on the unmodified tree. They are an
+  M14 defect of the same class M14 fixed eight of — =ah spec new --deep='s
+  hand-off still reaches a phase that does not name the campaign's agent
+  — and they belong to whoever picks that up, not to M15.
+
+**** What the verification pass re-ran, and where the figures differ
+An independent pass reproduced every claim above that it could, on the
+same Windows host, and two figures did not hold.
+
+- =crates/ah-rest-server=, whole package: **1684 run, 1676 passed, 8
+  failed, 9 skipped** — reproduced EXACTLY. All 8 are
+  =hosted_boot_pg= / =hosted_rls_boot= panicking on their first line
+  with "DATABASE_URL must name the real ephemeral PostgreSQL from
+  =just test-hosted-serving-split-pg=; refusing a vacuous pass". The
+  failure mode is the stated one, not something wearing its name. None
+  of M15's own tests is =#[ignore]=d, skipped or feature-gated off: the
+  8 new integration tests and the 8 new unit tests all RUN and pass.
+- =loop-modes-e2e= whole matrix: **111 run, 104 passed, 4 failed, 3
+  timed out, 0 skipped** in 1202s — NOT the reported 110/106/4. The
+  count is 111 because this milestone adds a case; "110" was a
+  pre-M15 baseline. The seven red cases resolve as:
+  - =spec_new_deep_{copilot,gemini}= — genuine, and CONFIRMED
+    pre-existing: both reproduce at =28333a5a= with this work stashed
+    AND =ah-lib/dist= + =workflow-sdk/dist= rebuilt from HEAD sources
+    (the dists are gitignored, so a stash alone would not have been a
+    baseline), with the identical "also sent traffic as [\"claude\"]"
+    message.
+  - =spec_new_deep_{amp,claude,codex}= — TIMEOUT at 480s under six-way
+    concurrency, which the implementation did not report at all. Not
+    diagnosed further here; =spec_new_deep_claude= being red at all
+    contradicts the claim that exactly four of five fail.
+  - =design_fanout_gemini= and =spec_refine_rigid_amp= — CONCURRENCY
+    FLAKES, not regressions. Each fails only in the full matrix and
+    passes alone (220s and 86s), and =spec_refine_rigid_amp='s message
+    is "Every provider failed ... Unexpected error inside Amp CLI",
+    which is M14's documented contention signature rather than an
+    attribution failure.
+  - =ask_with_a_declared_schema_...= PASSES, both in the matrix and
+    alone (37s). All five agent CLIs are installed on this host, so no
+    case passed vacuously through =require_agent!=.
+- TypeScript reproduced exactly: =ah-lib= 95, =packages/workflow-sdk=
+  143, =js-libs/sdk= 7, and =tsc -p js-libs/sdk/tsconfig.tests.json=
+  clean.
+- =cargo clippy -p ah-rest-server -p ah-rest-api-contract --all-targets
+  -- -D warnings= could NOT be reproduced as "clean": it never reaches
+  those crates, because =ah-agents= — untouched by this milestone —
+  fails first with two lints (=needless_return=,
+  =collapsible_else_if=). Both reproduce at HEAD, so they are
+  pre-existing, but the claim as written is not runnable here.
+  =cargo fmt -p ah-rest-server -p ah-rest-api-contract -p ah-cli --
+  --check= is clean.
+- NOT run by the verification pass: =unified-e2e::spec_writing_from_scratch_e2e=,
+  the coverage-matrix gates, =just test-rust= at large, and the
+  =llm-api-proxy= / =acp-client-runs-scenario= suites. The
+  implementation's claims about those stand unverified.
+
+**** Which regression claims were mutation-tested
+Each was checked by reverting the behaviour in the production code and
+confirming the named test goes red, then restoring the file byte-exactly.
+A test that passes when its subject is absent is not a test.
+
+| behaviour reverted | test that caught it |
+| unreadable verdict counts as a clean reviewer | =refinement-unreadable-verdict= — =expected 2 to be 1= on =cleanIndependentReviewers= |
+| =countsAsSurvivedReReview= back to =newMustFixCount === 0= | =ledger.test.ts=, and =refinement-unreadable-verdict= once =dist= is current — =expected 2 to be +0= |
+| unreadable frame challenge returns 0 | =refinement-unreadable-verdict= — =expected 0 to be greater than 0= |
+| session terminated on the FIRST rejection | =a_rejected_result_is_repaired_inside_the_still_running_session= — "the 422 must reach a session that is STILL RUNNING" |
+| exhausted budget marks =completed= | =exhausted_repair_attempts_...= — "an unsatisfied schema is a FAILURE" |
+| a role allowlist added to =submitResult= | =submit_result_is_not_role_gated= — "role implementation was refused" |
+| server-owned label strip removed | =a_spawner_cannot_pre_write_its_child_result= |
+| no schema compile at spawn | =an_uncompilable_output_schema_is_refused_at_spawn= |
+| =ask= given its own error vocabulary | =ask_and_submit_result_reject_the_same_document_the_same_way= — printed both surfaces' disagreeing text |
+| terminal-session 409 removed | =exhausted_repair_attempts_...= — "a finished session must not still be writing results" |
+| =InferSchema= widened to =any= | =tsc -p tsconfig.tests.json= — six =Unused '@ts-expect-error' directive= |
+| an undeclared field read | =tsc= — =TS2339 Property 'thisFieldDoesNotExist' does not exist= |
+
+One claimed behaviour survived its mutation and is therefore NOT
+asserted: leaving the last rejected body in the =sdk.result= label
+instead of discarding it passes all eight integration tests. See the
+=SessionInfo.result= deliverable above.
+- =unified-e2e::spec_writing_from_scratch_e2e= passes, and so do the two
+  coverage-matrix gates (=POST /api/v1/sessions/{id}/result= is
+  registered in =complete-rest-coverage.yaml=). The spec-writing case
+  was confirmed GREEN at the unmodified tree first, so when this work
+  broke it, "it was already red" was ruled out rather than assumed —
+  which is how the native/ah-lib triage split above was found.
+- TypeScript: =ah-lib= 95, =packages/workflow-sdk= 143, =js-libs/sdk= 7,
+  plus =tsc -p js-libs/sdk/tsconfig.tests.json= for the type test.
+- =cargo clippy -p ah-rest-server -p ah-rest-api-contract --all-targets=
+  is clean for the touched crates.
+- The pre-existing failures NOT touched here: three =antigravity= tests
+  in =llm-api-proxy= (Windows path normalisation), and
+  =acp-client-runs-scenario= failing to compile against a stable
+  toolchain (=windows_by_handle=).
 
 ** M16: the plan is a durable graph, not a call stack
 :PROPERTIES:
@@ -2924,7 +3385,7 @@ agent is added.
 
 ** M20: the scenario format can drive a full orchestration session
 :PROPERTIES:
-:status: planned
+:status: partially_completed
 :depends_on: M14
 :END:
 
@@ -2944,20 +3405,31 @@ Most of the machinery is already there and is NOT re-built here:
 across concurrent rollouts, already exercised with one parent and two
 children.
 
+*Status.* Five of the six deliverables are done and their tests are
+green. The sixth — placement observable to the test and not to the
+client — is BLOCKED ON M19: nothing in the tree keeps a placement
+record, =requires= / =tier= do not exist on any API, and the scenario
+side of an assertion whose data source has not been designed would be a
+guess at M19's shape rather than a hook into it. It is left unchecked
+rather than stubbed.
+
 *** Deliverables
-- [ ] Token usage becomes a DIRECTIVE, not only an assertion. =TokenUsage= today appears only in =AcpSessionAssertion= and =ExpectedPromptResponse= — what the agent is expected to REPORT — while the =usage= blocks =llm-api-proxy= emits are hardcoded literals. A scenario must be able to script "this turn burned N tokens", or no M17 budget test can be written at all
-- [ ] The causal barrier composes across MORE THAN ONE level, so a grandparent can wait on a grandchild through an intermediate role. Program mode is manager → authored program → graph nodes → sub-sessions, which is four levels with fan-out at the third and fourth
-- [ ] Whether it already composes is established BY A TEST THAT FAILS WITHOUT IT, not by reading the implementation and concluding it probably works
-- [ ] A role can match a dynamic sibling SET — =pipeline= over N milestones produces N structurally identical nodes differing only by an interpolated id — via generated roles or a pattern-matching role holding per-match state
-- [ ] The harness REFUSES a role that declares no content predicate rather than falling back to arrival order, so an ordinal match cannot be reintroduced by omission
-- [ ] Placement is observable to the test and NOT to the client: a scenario can assert which executor and tier ran a node, through the same server-side record M19 keeps hidden from SDK responses
+- [X] Token usage becomes a DIRECTIVE, not only an assertion. =TokenUsage= today appears only in =AcpSessionAssertion= and =ExpectedPromptResponse= — what the agent is expected to REPORT — while the =usage= blocks =llm-api-proxy= emits are hardcoded literals. A scenario must be able to script "this turn burned N tokens", or no M17 budget test can be written at all. Done as a =usage:= element beside =think= / =assistant= inside =llmResponse=; the proxy emits exactly it in all three dialects, streaming and not
+- [X] The causal barrier composes across MORE THAN ONE level, so a grandparent can wait on a grandchild through an intermediate role. Program mode is manager → authored program → graph nodes → sub-sessions, which is four levels with fan-out at the third and fourth. It already did compose — the gates are keyed per (session, role) and each level's parent joins on its own child — and the finding is recorded rather than a change being invented to celebrate
+- [X] Whether it already composes is established BY A TEST THAT FAILS WITHOUT IT, not by reading the implementation and concluding it probably works
+- [X] A role can match a dynamic sibling SET — =pipeline= over N milestones produces N structurally identical nodes differing only by an interpolated id — via generated roles or a pattern-matching role holding per-match state. Done as =${match:name}= in =promptContains=, which instantiates the role once per captured value, each instance holding its own playback cursor
+- [X] The harness REFUSES a role that declares no content predicate rather than falling back to arrival order, so an ordinal match cannot be reintroduced by omission
+- [ ] Placement is observable to the test and NOT to the client: a scenario can assert which executor and tier ran a node, through the same server-side record M19 keeps hidden from SDK responses — BLOCKED ON M19, which is =:status: planned=: there is no placement record, no =requires=, no =tier=, and no capability field on create-task, so there is nothing for a scenario to read
 
 *** Verification
-- [ ] Test: a scenario scripts per-turn token usage and the task's =GET /budget= reflects exactly it — the gap that blocks every M17 case, asserted directly rather than through a budget behaviour that could pass for another reason
-- [ ] Test: a four-level rollout (manager → program → node → reviewer) completes deterministically, and the SAME scenario fails when the multi-level barrier is disabled. Both halves are the deliverable; the passing half alone would not distinguish a real barrier from a lucky scheduler
-- [ ] Test: a =pipeline= of N milestones is driven by ONE role definition and the graph's width comes from the input, asserted by running the same scenario at two widths without editing the role
-- [ ] Test: a role with neither =promptContains= nor =promptExcludes= is rejected at scenario load with a message naming the role
-- [ ] SOAK: the fan-out scenario passes repeatedly under the =single= nextest profile AND the default multi-threaded one. Arrival order differs between them, which is precisely what an ordinal match would hide — and is how the loop-mode matrix's 101/101 turned out to be luck rather than proof
+- [ ] Test: a scenario scripts per-turn token usage and the task's =GET /budget= reflects exactly it — the gap that blocks every M17 case, asserted directly rather than through a budget behaviour that could pass for another reason. BLOCKED ON M17: =GET /tasks/{id}/budget= does not exist. The DIRECTIVE half is done and tested (below); the endpoint half belongs to M17 and this line stays open until it can be written
+- [X] Test: the scripted usage is what the mocked provider EMITS, in every backend style it speaks — Anthropic, OpenAI chat completions and OpenAI Responses, streaming and non-streaming — asserted over every =usage= block in the response rather than one canonical field name (=a_scripted_turn_reports_its_own_token_usage_in_every_backend_style=), with the pre-existing literals kept as the default so no existing scenario's reported COUNTS move (=an_unscripted_turn_keeps_the_usage_the_proxy_always_sent=). Two field NAMES did move, additively, and a reader checking wire compatibility needs to know: the NON-STREAMING OpenAI Responses =usage= block now also carries =input_tokens= / =output_tokens= beside the =prompt_tokens= / =completion_tokens= it already sent, matching what its own streamed form and the real API emit. Nothing was removed and no number changed
+- [X] Test: the same directive reaches the wire END TO END through a real agent binary against the real =llm-api-proxy= process — read back out of the mock's own response log, where the numbers appear in no prompt and so cannot have come from anywhere but the directive (=loop_mode_design_fanout_*=)
+- [X] Test: a four-level rollout (manager → program → node → reviewer) completes deterministically, and the SAME scenario fails when the multi-level barrier is disabled. Both halves are the deliverable; the passing half alone would not distinguish a real barrier from a lucky scheduler. Driven through the real =ScenarioPlayer= and its real gates at four scenario levels (=the_causal_barrier_composes_across_four_levels= / =without_the_barrier_no_level_of_the_rollout_waits_for_its_child=); four levels of real AGENT PROCESSES needs program mode, which is M18
+- [X] Test: a =pipeline= of N milestones is driven by ONE role definition and the graph's width comes from the input, asserted by running the same scenario at two widths without editing the role. Expressed against =ah design --loop rigid=, whose =--styles= fan-out is the widest one that exists today (=pipeline= is M16/M18): the same =design-fanout.yaml= is run at two and at three concepts and the width is read off the workspace and off the directions that reached an agent. Also at the player level at widths three and five (=one_role_definition_serves_a_sibling_set_whose_width_comes_from_the_input=)
+- [X] Test: a role with neither =promptContains= nor =promptExcludes= is rejected at scenario load with a message naming the role (=a_role_with_no_content_predicate_is_refused_at_load_and_named=)
+- [X] SOAK: the fan-out scenario passes repeatedly under the =single= nextest profile AND the default multi-threaded one. Arrival order differs between them, which is precisely what an ordinal match would hide — and is how the loop-mode matrix's 101/101 turned out to be luck rather than proof. Default profile, all five agents at once: **5 passed in 530s**. =single= profile: **5 passed**, run per agent (4 passed in one 1810s run and the fifth was cut by the profile's own 30-minute =global-timeout=, so =gemini= was re-run alone: 1 passed in 284s). Every agent's case is two campaigns, so the soak is ten campaigns per profile. INDEPENDENTLY REPRODUCED at verification, and the reproduction is what the numbers above should be read against: default profile, whole package, **107 tests, 105 passed in 906s** with all five =design_fanout= cases green; =single= profile, run in two batches, **claude / codex / copilot / gemini passed first time and =amp= passed on a retry after failing once**. =amp= is FLAKY ON THIS HOST INDEPENDENTLY OF THIS WORK — =loop_mode_implement_rigid_amp= fails at =HEAD= without any of M20 applied, and =loop_mode_implement_smart_amp= failed once in three =HEAD= runs — so the retry is charged to the agent, not to the fan-out. What is NOT claimed is the 1810s endurance figure above: verification ran each profile once, not repeatedly
+- [X] REGRESSION: the amp change (its own role matcher and its own cursors) does not move the rest of the matrix — all 18 =*_amp= loop-mode cases pass (**18 passed in 346s**), and the three =acp-client-runs-scenario= session-format scenarios whose =main_agent= role gained =matchApiKey: true= still pass (**4 passed in 298s**). Reproduced: the five =session_format= cases pass (**5 passed in 100s**), and the only two =*_amp= cases that fail — =implement_rigid_amp= and =implement_smart_amp= — fail at =HEAD= too, so the amp matcher did not move them
 
 *** Implementation Details
 The determinism rule is CONTENT-KEYED, NEVER ARRIVAL-ORDER-KEYED, and
@@ -2970,3 +3442,275 @@ Genuine ordering that is part of the contract — a supervisor must not
 run before its reviewers — is expressed with the causal barrier, which
 states causality, rather than by relying on the scheduler to happen to
 produce it.
+
+*** Implementation Notes — what was found and what was built
+
+**** Token usage: a turn element, and the old literals kept as the default
+=ResponseElement= gains =Usage { usage: TokenUsage }=, so a scenario
+writes =- usage: { inputTokens: 41000, outputTokens: 850 }= beside
+=think= and =assistant= inside one =llmResponse=. It flows through
+=ResponsePart::Usage= into =AggregatedResponse=, and every =usage= block
+the six response builders emit — Anthropic message and stream, OpenAI
+chat and stream, OpenAI Responses and stream — is now written from it.
+
+Three details are load-bearing rather than incidental:
+
+1. *An unstated total is the two halves added*, not a fixed default. A
+   turn that says 41000 in and 850 out means 41850, and a default there
+   would report a spend contradicting its own components. An EXPLICIT
+   total is honoured as written, because a provider counting cache reads
+   really does report one that is not the sum.
+2. *The old literals are the DEFAULT*, not deleted. Every scenario in
+   the repository predates the directive; a moved default would change
+   what all of them put on the wire. Anthropic's streamed =message_delta=
+   even carried a different literal (150) from its =message_start= (50),
+   and that split is preserved for an unscripted turn while a SCRIPTED
+   turn reports its one cost in both places. One thing DID change on the
+   wire, additively, and it is recorded rather than glossed: the
+   non-streaming OpenAI Responses =usage= block now carries
+   =input_tokens= / =output_tokens= as well as the =prompt_tokens= /
+   =completion_tokens= it always sent — the pair its own STREAMED form
+   and the real API already emit, so the two shapes agree. No key was
+   removed and no count moved, but "no existing scenario's wire bytes
+   move" would have been false as written.
+3. *Several =usage= elements in one API response ADD.* A scripted text
+   turn is sometimes bundled with the tool use that follows it, and the
+   response then really did carry both turns.
+
+=amp= is the one agent this cannot reach, and the reason is protocol
+rather than effort: amp runs its inference SERVER-SIDE and never sends
+an LLM request, so there is no response for a =usage= block to ride on.
+The E2E case asserts that positively — amp reports no usage at all AND
+every request it sent really was its own thread-actor protocol — so a
+dialect-speaking agent that stopped reporting usage cannot land in
+amp's branch quietly.
+
+**** The barrier already composed; the test is what establishes it
+The four-level test was written expecting to have to build something,
+and found nothing to build. =RoleTerminalGate= is keyed by
+=(scenario, session, role)= and =parent_wait_for_child_terminal_handle=
+selects a child role by =parentRole == the requesting role=, so a chain
+of hops each gets its own gate and each releases on its own child. The
+negative half is what makes that a claim rather than a hope: with the
+two =parentWaitsForTerminalAfterTool= / =parentRole= lines removed and
+NOTHING else changed, every collecting request is served immediately and
+the positive test fails at its first assertion.
+
+Recorded because it is easy to get wrong when reading the code: the
+release order is not "everything opens when the grandchild answers". The
+grandchild's terminal opens exactly ONE gate — its own parent's — and
+the test asserts that the two levels above are still closed at that
+moment. That is the difference between a barrier that composes and three
+barriers that all happen to be satisfied.
+
+One guardrail was added: a role that declares a barrier AND a
+=${match:…}= pattern is refused at load. One gate between a parent and N
+siblings would release on whichever sibling answered first, which is
+arrival order wearing a causal barrier's clothes.
+
+**** Dynamic sibling sets: `${match:name}` and per-instance cursors
+=promptContains= literals may carry =${match:name}=, which captures one
+BARE TOKEN out of the live prompt. A role whose predicate matches with
+captures is instantiated as =role#name=value=, and every instance holds
+its own scenario session and therefore its own playback cursor. The
+captures are then substitutable into that instance's scripted turns —
+assistant text, tool arguments, file-edit paths and bodies — so one
+definition can answer for each sibling in the sibling's own terms.
+
+The capture is a bare token (=[A-Za-z0-9._-]+=) on purpose. An unbounded
+capture would swallow the rest of the prompt and make two siblings look
+like one, and it would also make the instance name — which is a map key
+and a session key — ambiguous to encode.
+
+An undeclared capture (=${match:milestone}= where the predicate declares
+=${match:id}=) is an ERROR, for the same reason an unsatisfiable
+=${prompt_between:…}= is. Making that error VISIBLE required one further
+change: the player answers a request it cannot place with a minimal
+response, and that fallback was swallowing placeholder failures too. A
+scenario that cannot be PLAYED is now a distinct =Error::ScenarioAuthoring=
+which the fallback never absorbs — so a typo in a path surfaces as a
+message naming the capture instead of as a file written where the loop
+is not looking.
+
+*amp needed the same language.* amp's role routing is not the scenario
+player's — it never sends an LLM request, so it has its own matcher and
+its own per-role cursors in =amp-poc-backend=. Left alone it would have
+been the single agent that could not run a fan-out scenario. It now
+takes a =PromptMatcher= callback from the host for exactly the reason it
+already takes a =PromptResolver=: the scenario LANGUAGE has one
+definition, and a second implementation of =${match:…}= would disagree
+with the first in the direction that answers a prompt rather than
+declining it. Its cursors are now keyed per =(role, instance)=.
+
+**** A role must say how requests reach it
+Scenario load refuses a role that declares none of =promptContains=,
+=promptExcludes=, =matchHeader= or =matchApiKey=, naming every offending
+role at once.
+
+=matchApiKey: true= is the new field and it is the interesting half. A
+blanket "content or nothing" rule would have been false: roles routed by
+the harness's own =test-key-<role>= convention are matched
+deterministically, just not by content. The rule the milestone actually
+wants is that this cannot happen by OMISSION — so the non-content routes
+have to be DECLARED. Thirty-two roles across five existing scenario files
+were routed that way silently and now say so
+(=tests/unified-e2e/scenarios/{extended-pipeline,multi-phase-loop}.yaml=,
+=tests/e2e-tests/acp-client-runs-scenario/scenarios/session_format/*.yaml=).
+
+**** The E2E fan-out case, and why it runs the campaign twice
+=design-fanout.yaml= is =design-logo.yaml='s campaign with the
+per-style roles collapsed into one =explore=, one =review= and one
+=refine=. The old file is exactly the anti-pattern the design document
+names — its fan-out width comes from the FIXTURE — and the difference
+shows up only across two widths: a file with a role per style agrees
+with a 2-wide input whether or not the loop read =--styles= at all. So
+=drive_design_fanout= runs the same unedited file at two concepts and at
+three, and compares.
+
+The case is a real fan-out on the wire: exploration runs concurrently, so
+the sessions' requests reach the mocked provider in no fixed order and
+every one of them is placed by what its own prompt says. Both widths are
+asserted per agent, all five agents pass, and the case is scheduled with
+three times the matrix's per-case budget because it is two campaigns
+(~280s alone, 515s for =copilot= with three in flight).
+
+One assertion had to be rewritten during the run and the reason is worth
+keeping: counting the REQUESTS that carried an exploration prompt gave 6
+for a 2-wide run. How many times a CLI sends its opening turn is the
+CLI's own business; what a fan-out width is a claim about is how many
+DISTINCT directions were dispatched. The case now compares the SET of
+directions that reached an agent against the set the developer named,
+which is invariant to any of that.
+
+**** What is NOT done
+- *Placement observability* (deliverable 6) is blocked on M19. There is
+  no placement record anywhere in the tree, and =requires= / =tier= exist
+  on no API, so a scenario-side hook would be a guess at M19's shape.
+- *=GET /budget=* (verification 1) is blocked on M17; the endpoint does
+  not exist. What M20 owed that milestone — a scenario that can say what
+  a turn cost — is done and tested on both the unit and the E2E side.
+- *Four levels of real AGENT PROCESSES* is blocked on M18: program mode's
+  manager → authored program → graph node → reviewer chain has no
+  implementation to drive. The barrier is established at four scenario
+  levels through the real player and the real gates.
+- Three =antigravity= tests in =llm-api-proxy= fail on this Windows host
+  and did so before this work: they compare a POSIX =/tmp/…= literal
+  against a path the tool profile absolutizes to =D:\tmp\…=. Verified by
+  stashing this branch's changes and re-running them. The rest of the
+  package is green: =cargo nextest run -p ah-scenario-format -p
+  llm-api-proxy= reports **746 tests run: 743 passed, 3 failed, 1
+  skipped**, the three being exactly those.
+- The =single= profile cannot hold the whole five-agent fan-out soak in
+  one run: its =global-timeout= is 30 minutes and ten campaigns run
+  serially exceed it. That is a property of the profile rather than of
+  the case — =single= exists to narrow to one test — so the soak is run
+  per agent there and all at once under the default profile.
+
+**** Found at verification, and fixed here
+- *The =design_fanout= override was placed at the HEAD of
+  =profile.default.overrides=*, which broke two invariant tests in
+  =cargo-test-catalog::nextest_resource_config_tests=: one requires the
+  production WebUI CSR build to be override [0], the other requires that
+  nothing but it precede the =shared-pgcrypto-authority= allowlist. The
+  rule this milestone needs — =design_fanout= before the package-wide
+  =package(loop-modes-e2e)= override, because nextest applies the FIRST
+  match — is RELATIVE to that override, not absolute, so both loop-mode
+  overrides now sit immediately after the two protected ones. The
+  constraint is written into the comment so the next author does not
+  rediscover it. =cargo nextest run -p cargo-test-catalog --test
+  nextest_resource_config_tests= now reports **36 passed**.
+- *=loop_mode_design_fanout_amp= is flaky under load*, and honesty about
+  which flake this is matters: it passed 3/3 alone under the default
+  profile and 105/107 in the whole package, and failed once under the
+  =single= profile and once in a 19805-test workspace run. amp's own
+  E2E cases flake at =HEAD= without any of this work, so the fan-out
+  case inherits that rather than causing it. It is NOT a fan-out
+  determinism defect: an ordinal match would fail on ORDER, and this
+  fails with the loop's session dying.
+
+*** Outstanding Tasks — a barrier over a dynamic sibling SET
+The two features this milestone adds do not compose with each other, and
+that is a real gap rather than an oversight. A causal barrier names ONE
+child rollout; a pattern role names a SET of them. Declaring both on one
+role is refused, because a single gate between a parent and N siblings
+would release on whichever sibling answered first — arrival order wearing
+a causal barrier's clothes, which is exactly what the barrier exists to
+replace.
+
+The design's topology fans out at levels three and four, so M18 will
+eventually want "the graph node waits for ALL of its reviewers", which
+today can only be written by enumerating the reviewers — i.e. by
+hardcoding the width again. Closing it needs a barrier form that names a
+role rather than a tool-call id and joins on every instance of it. It is
+declared here, with its shape, rather than discovered as a mysterious
+release when program mode lands.
+
+** M21: one convergence gate, and it covers every refinement domain
+:PROPERTIES:
+:status: planned
+:depends_on: M15
+:END:
+
+M15 gave reviewer verdicts a declared shape and taught the TypeScript
+convergence gate to count only verdicts it could actually read. It
+missed that there are TWO gates over ONE ledger, and that the one it
+did not fix is the one that WRITES.
+
+=crates/ah-cli/src/spec.rs::convergence_signals= still computes the
+streak as =take_while(new_must_fix_count == 0)= with no per-round
+reviewer floor. Measured on rounds of (1, 1, 2) readable reviewers, the
+two gates disagree:
+
+: PROBE: native converged=true clean_reviewers=2 survived=3
+
+TypeScript says NOT converged. The native gate says converged — and
+=recordRound= shells out to =ah spec record-round= →
+=refresh_subsystem_progress= → =subsystem_has_converged=, which stamps
+=:status: completed= into the git-tracked ledger that =ah plan='s
+admission gate reads. A campaign can therefore be declared done by the
+gate M15 did not tighten, which is the exact failure M15 existed to
+prevent.
+
+This is NOT a regression — both gates used the old rule before M15 —
+which is why the M15 verification pass recorded it rather than blocking
+on it. It is also why the =throw= → =record= change M15 made to
+=runRefinementRound= is only half-safe today: recording a sub-floor
+round is right in principle, because the round DID happen and refusal
+belongs in the durable gate, but it is safe only once the durable gate
+enforces the floor.
+
+The second half is that the native path never had M15 at all, for two
+whole domains. Routing is =matches!(self.domain, RefinementDomain::Spec)=,
+so RESEARCH and PLAN fall through to =parse_triaged_findings=, which
+returns =Ok(vec![])= for any prose lacking =STATUS: ACCEPT= — an
+unreadable verdict reading as "no findings", directional in the
+direction that advances the gate. Beside it: the native round records
+EVERY DISPATCHED reviewer rather than every read one, and hard-codes
+=frame_challenge_open_count: 0=.
+
+*** Deliverables
+- [ ] =convergence_signals= enforces the same per-round reviewer floor as the TypeScript gate, so the durable ledger cannot be stamped =completed= by a rule the in-memory gate would refuse
+- [ ] The floor is defined ONCE and consumed by both gates rather than restated — two gates that agree today because someone kept them in step is the defect this milestone exists to remove, not a fix for it
+- [ ] Research and Plan reach the structured triage; =matches!(self.domain, RefinementDomain::Spec)= stops being the routing condition
+- [ ] The native round records only reviewers whose verdict was READ, not every reviewer dispatched
+- [ ] =frame_challenge_open_count= is computed, and an unreadable frame challenge counts as one OPEN challenge rather than zero (the M15 rule, applied where it was missed)
+- [ ] =parse_triaged_findings= distinguishes "read, no findings" from "could not read", and never returns the former for the latter
+- [ ] The 15+ call sites of =convergence_signals= across the Spec, Research and Plan domains are audited, not just the one that motivated the change
+
+*** Verification
+- [ ] The PROBE case becomes a test: rounds of (1, 1, 2) readable reviewers must produce the SAME verdict from the native and TypeScript gates. It must fail if either gate is changed alone — that divergence is the bug, and a test that only pins the native side would let the pair drift again
+- [ ] Test: a Research-domain and a Plan-domain refinement round with an unreadable verdict does NOT advance the streak, asserted on the durable ledger's =:status:= rather than on an in-memory count, because the ledger is what =ah plan= reads
+- [ ] Test: =parse_triaged_findings= on prose lacking =STATUS: ACCEPT= reports unreadable, and the round is refused; a genuine no-findings verdict is still accepted, so the fix does not simply make everything unreadable
+- [ ] Test: a round dispatching three reviewers of which one is unreadable records TWO, not three
+- [ ] SECURITY-shaped test: no sequence of unreadable verdicts can stamp =:status: completed= into the ledger. This is M16's skip-cannot-manufacture-convergence assertion, one layer down and against the durable artifact
+- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+
+*** Implementation Details
+=convergence_signals= is a SHARED gate with 15+ call sites across three
+domains, which is why the M15 verification pass deliberately did not
+apply the one-line change: altering a shared gate is not a verification
+pass's job, and a one-line fix to a rule that three domains depend on
+is exactly the change that wants its own review.
+
+Do not fix this by editing both gates to match. Two implementations of
+one rule is the defect; the rule needs one home and two callers.

@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 /// Root Scenario-Format structure (see specs/Public/Scenario-Format.md).
@@ -586,10 +586,160 @@ pub struct ServerConfig {
     pub roles: Option<HashMap<String, RoleConfig>>,
 }
 
+/// The placeholder that turns a `promptContains` literal into a PATTERN.
+///
+/// `${match:style}` stands for one bare token the live prompt supplies. It is
+/// what lets ONE role definition serve a dynamic sibling SET — N structurally
+/// identical nodes differing only by an id interpolated into the prompt — so a
+/// scenario does not have to enumerate the fan-out and therefore does not
+/// hardcode its width.
+pub const PROMPT_MATCH_CAPTURE_PREFIX: &str = "${match:";
+
+/// The separator between a role's declared name and the captures that pin one
+/// INSTANCE of it (`explore#style=Minimalist`).
+///
+/// A role instance is a distinct playback cursor: two siblings matched by the
+/// same pattern hold independent positions in the timeline, which is what makes
+/// "per-match state" work without a role per sibling in the file.
+pub const ROLE_INSTANCE_SEPARATOR: char = '#';
+
+/// Whether `ch` may appear inside a `${match:…}` capture.
+///
+/// Deliberately a BARE TOKEN rather than "anything": the case this exists for is
+/// an interpolated id (`M2`, `Minimalist`, `node-3`), and an unbounded capture
+/// would happily swallow the rest of a prompt and make two siblings look like
+/// one. It also keeps the instance name — which is a map key and a session key —
+/// unambiguous to encode and to parse back.
+fn is_capture_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-')
+}
+
+/// One piece of a parsed `promptContains` literal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PatternSegment {
+    Literal(String),
+    Capture(String),
+}
+
+/// Split a literal into its literal and `${match:…}` segments.
+///
+/// A `${match:` with no closing brace is NOT a capture — it stays literal text,
+/// so a prompt that genuinely contains the sequence is still matchable.
+fn parse_pattern(literal: &str) -> Vec<PatternSegment> {
+    let mut segments = Vec::new();
+    let mut rest = literal;
+    while let Some(start) = rest.find(PROMPT_MATCH_CAPTURE_PREFIX) {
+        let after = &rest[start + PROMPT_MATCH_CAPTURE_PREFIX.len()..];
+        let Some(end) = after.find('}') else {
+            break;
+        };
+        let name = &after[..end];
+        if name.is_empty() || !name.chars().all(is_capture_char) {
+            // Not a well-formed capture name: leave the text alone rather than
+            // silently matching something the author did not write.
+            let consumed = start + PROMPT_MATCH_CAPTURE_PREFIX.len();
+            segments.push(PatternSegment::Literal(rest[..consumed].to_string()));
+            rest = &rest[consumed..];
+            continue;
+        }
+        if start > 0 {
+            segments.push(PatternSegment::Literal(rest[..start].to_string()));
+        }
+        segments.push(PatternSegment::Capture(name.to_string()));
+        rest = &after[end + 1..];
+    }
+    if !rest.is_empty() {
+        segments.push(PatternSegment::Literal(rest.to_string()));
+    }
+    segments
+}
+
+/// Try to match `segments` against `haystack` starting exactly at `at`.
+fn match_segments_at(
+    segments: &[PatternSegment],
+    haystack: &str,
+    at: usize,
+    captures: &mut BTreeMap<String, String>,
+) -> bool {
+    let Some((first, rest)) = segments.split_first() else {
+        return true;
+    };
+    match first {
+        PatternSegment::Literal(text) => {
+            if !haystack[at..].starts_with(text.as_str()) {
+                return false;
+            }
+            match_segments_at(rest, haystack, at + text.len(), captures)
+        }
+        PatternSegment::Capture(name) => {
+            let run: String =
+                haystack[at..].chars().take_while(|ch| is_capture_char(*ch)).collect();
+            if run.is_empty() {
+                return false;
+            }
+            // Longest first: with no trailing literal the capture is the whole
+            // token, which is what `direction: ${match:style}\n` means.
+            let mut end = run.len();
+            while end > 0 {
+                let candidate = &run[..end];
+                let previous = captures.get(name).cloned();
+                let consistent = previous.as_deref().is_none_or(|seen| seen == candidate);
+                if consistent {
+                    captures.insert(name.clone(), candidate.to_string());
+                    if match_segments_at(rest, haystack, at + end, captures) {
+                        return true;
+                    }
+                    match previous {
+                        Some(previous) => captures.insert(name.clone(), previous),
+                        None => captures.remove(name),
+                    };
+                }
+                end -= 1;
+                while end > 0 && !run.is_char_boundary(end) {
+                    end -= 1;
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Find `segments` anywhere in `haystack`, recording any captures.
+fn capture_pattern_in(
+    segments: &[PatternSegment],
+    haystack: &str,
+    captures: &mut BTreeMap<String, String>,
+) -> bool {
+    // A pattern that is one plain literal is exactly `contains`, and is by far
+    // the common case, so it does not pay for the scan.
+    if let [PatternSegment::Literal(text)] = segments {
+        return haystack.contains(text.as_str());
+    }
+    let anchors: Vec<usize> = match segments.first() {
+        Some(PatternSegment::Literal(text)) => {
+            haystack.match_indices(text.as_str()).map(|(index, _)| index).collect()
+        }
+        _ => (0..=haystack.len()).filter(|index| haystack.is_char_boundary(*index)).collect(),
+    };
+    for anchor in anchors {
+        let mut attempt = captures.clone();
+        if match_segments_at(segments, haystack, anchor, &mut attempt) {
+            *captures = attempt;
+            return true;
+        }
+    }
+    false
+}
+
 /// One or more literals a prompt is matched against.
 ///
 /// Accepts a bare string for the common single-marker case and a list when a
 /// role can only be told apart by a combination of markers.
+///
+/// A literal may carry `${match:name}` placeholders, which capture one bare
+/// token out of the live prompt. That is how one role definition serves a
+/// dynamic sibling set: the captured values name the INSTANCE, and each
+/// instance gets its own playback cursor.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum PromptMatch {
@@ -631,13 +781,83 @@ impl PromptMatch {
 
     /// Whether every literal appears in `haystack`.
     pub fn all_present_in(&self, haystack: &str) -> bool {
-        self.literals().iter().all(|needle| haystack.contains(needle.as_str()))
+        self.captures_in(haystack).is_some()
     }
 
     /// Whether any literal appears in `haystack`.
+    ///
+    /// Used for `promptExcludes`, which is deliberately LITERAL: a role is
+    /// disqualified by text the prompt carries, and a pattern there would mean
+    /// "disqualified by something shaped like this", which no scenario needs and
+    /// which would make an exclusion hard to read.
     pub fn any_present_in(&self, haystack: &str) -> bool {
         self.literals().iter().any(|needle| haystack.contains(needle.as_str()))
     }
+
+    /// The captures this match makes against `haystack`, or `None` when it does
+    /// not match.
+    ///
+    /// Every literal must match the SAME text, and a capture name that occurs in
+    /// more than one literal must capture the same value in each — otherwise two
+    /// unrelated siblings whose prompts each satisfy half the markers would
+    /// select one role instance between them.
+    ///
+    /// A match with no placeholders returns an empty map, which is how a plain
+    /// `promptContains` keeps behaving exactly as it did.
+    pub fn captures_in(&self, haystack: &str) -> Option<BTreeMap<String, String>> {
+        let mut captures = BTreeMap::new();
+        for literal in self.literals() {
+            let segments = parse_pattern(literal);
+            if !capture_pattern_in(&segments, haystack, &mut captures) {
+                return None;
+            }
+        }
+        Some(captures)
+    }
+
+    /// Whether any literal carries a `${match:…}` placeholder.
+    pub fn is_pattern(&self) -> bool {
+        self.literals().iter().any(|literal| {
+            parse_pattern(literal).iter().any(|s| matches!(s, PatternSegment::Capture(_)))
+        })
+    }
+}
+
+/// The instance name for `role` under `captures`.
+///
+/// `explore` with `{style: Minimalist}` becomes `explore#style=Minimalist`. With
+/// no captures the role's own name is returned unchanged, so a scenario that
+/// uses no patterns sees no new names anywhere.
+pub fn role_instance_name(role: &str, captures: &BTreeMap<String, String>) -> String {
+    if captures.is_empty() {
+        return role.to_string();
+    }
+    let encoded = captures
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join(";");
+    format!("{role}{ROLE_INSTANCE_SEPARATOR}{encoded}")
+}
+
+/// The declared role name behind a possibly-instantiated one.
+///
+/// Everything that looks a role up in `server.roles`, or compares it against a
+/// `parentRole`, reads this rather than the instance name.
+pub fn role_base_name(role: &str) -> &str {
+    role.split_once(ROLE_INSTANCE_SEPARATOR).map(|(base, _)| base).unwrap_or(role)
+}
+
+/// The captures encoded in a role instance name.
+pub fn role_instance_captures(role: &str) -> BTreeMap<String, String> {
+    let Some((_, encoded)) = role.split_once(ROLE_INSTANCE_SEPARATOR) else {
+        return BTreeMap::new();
+    };
+    encoded
+        .split(';')
+        .filter_map(|entry| entry.split_once('='))
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect()
 }
 
 /// Per-role LLM API configuration for multi-role scenarios.
@@ -683,6 +903,29 @@ pub struct RoleConfig {
     /// before the transport safety deadline. Tool-bearing responses flow
     /// immediately so the role can initialize and complete its scripted tools.
     pub hold_until_interrupt: Option<bool>,
+    /// This role is routed by the test harness's `test-key-<role>` API key (or
+    /// an `X-AH-E2E-Role` header) rather than by what its prompt SAYS.
+    ///
+    /// It exists so that "no content predicate" cannot happen by OMISSION.
+    /// Scenario load refuses a role that declares neither `promptContains` nor
+    /// `promptExcludes` nor one of the explicit routing keys, because a role
+    /// with no predicate at all is the door through which ordinal matching —
+    /// "answer the third request" — comes back, and under fan-out that passes
+    /// locally and flakes in CI.
+    pub match_api_key: Option<bool>,
+}
+
+impl RoleConfig {
+    /// Whether this role says how a request is recognised as belonging to it.
+    ///
+    /// Content first (`promptContains` / `promptExcludes`), and otherwise an
+    /// EXPLICIT declaration that the harness routes it by key or header.
+    pub fn declares_routing_predicate(&self) -> bool {
+        self.prompt_contains.is_some()
+            || self.prompt_excludes.is_some()
+            || self.match_header.is_some()
+            || self.match_api_key == Some(true)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1307,6 +1550,18 @@ pub enum ResponseElement {
     Error { error: ErrorData },
     #[serde(rename = "agentPlan")]
     AgentPlan { agent_plan: AgentPlanData },
+    /// What this turn COST, as a directive to the mocked provider.
+    ///
+    /// `TokenUsage` elsewhere in this file describes what the agent is expected
+    /// to REPORT. Here it is the other direction: the mock emits exactly these
+    /// numbers in the `usage` block of the response it serves, in whichever
+    /// dialect the client speaks. Without it the `usage` the proxy sends is a
+    /// hardcoded literal, and no scenario can say "this turn burned 40k tokens"
+    /// — which is what every budget test needs before it can be written at all.
+    ///
+    /// Declared last so an element carrying any other key cannot land here.
+    #[serde(rename = "usage")]
+    Usage { usage: TokenUsage },
 }
 
 /// `(milliseconds, text)`
@@ -2283,12 +2538,28 @@ pub struct ExpectedPromptResponse {
     pub meta: Option<serde_yaml::Value>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenUsage {
     pub input_tokens: Option<u32>,
     pub output_tokens: Option<u32>,
     pub total_tokens: Option<u32>,
+}
+
+impl TokenUsage {
+    /// The three counts a provider actually puts on the wire, with every
+    /// omitted field filled from `defaults`.
+    ///
+    /// `totalTokens` defaults to input + output rather than to the default's
+    /// total: a scenario that scripts 40000 in and 900 out and says nothing
+    /// about the total means 40900, and a fixed default there would report a
+    /// spend that contradicts its own two halves.
+    pub fn resolved(&self, defaults: (u32, u32)) -> (u32, u32, u32) {
+        let input = self.input_tokens.unwrap_or(defaults.0);
+        let output = self.output_tokens.unwrap_or(defaults.1);
+        let total = self.total_tokens.unwrap_or(input.saturating_add(output));
+        (input, output, total)
+    }
 }
 
 /// Agent plan creation/updates

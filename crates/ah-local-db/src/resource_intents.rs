@@ -650,7 +650,13 @@ impl ResourceIntentStore {
         .await?;
         let lock_sql = portable(
             &self.pool,
-            "UPDATE resource_branches SET last_seen = last_seen WHERE id = ?",
+            r#"
+            UPDATE resource_branches
+            SET last_seen = last_seen
+            WHERE id = (
+                SELECT branch_id FROM resource_intents WHERE id = ?
+            )
+            "#,
         )
         .await?;
         let update_sql = portable(
@@ -664,19 +670,26 @@ impl ResourceIntentStore {
         .await?;
 
         let mut tx = self.pool.begin().await?;
-        let Some(row) = sqlx::query(&branch_sql).bind(intent_id).fetch_optional(&mut *tx).await?
-        else {
+        // This must be the transaction's first statement. A deferred SQLite
+        // transaction that reads the intent and only then attempts this write
+        // can fail its read-to-write upgrade immediately with SQLITE_BUSY when
+        // another connection already owns the writer slot; busy_timeout cannot
+        // wait out that deadlock. Acquiring write authority through the intent
+        // subquery makes ordinary writer contention wait at a safe boundary.
+        if sqlx::query(&lock_sql).bind(intent_id).execute(&mut *tx).await?.rows_affected() == 0 {
+            let branch = sqlx::query(&branch_sql).bind(intent_id).fetch_optional(&mut *tx).await?;
             tx.rollback().await?;
-            return Err(Error::generic(format!(
-                "cannot transition missing resource intent '{intent_id}' to 'terminating'"
-            )));
-        };
-        let branch_id = row.try_get::<String, _>("branch_id")?;
-        if sqlx::query(&lock_sql).bind(&branch_id).execute(&mut *tx).await?.rows_affected() == 0 {
-            tx.rollback().await?;
-            return Err(Error::generic(format!(
-                "cannot terminate resource intent '{intent_id}': owning branch '{branch_id}' is missing"
-            )));
+            return match branch {
+                Some(row) => {
+                    let branch_id = row.try_get::<String, _>("branch_id")?;
+                    Err(Error::generic(format!(
+                        "cannot terminate resource intent '{intent_id}': owning branch '{branch_id}' is missing"
+                    )))
+                }
+                None => Err(Error::generic(format!(
+                    "cannot transition missing resource intent '{intent_id}' to 'terminating'"
+                ))),
+            };
         }
         let now = db_now_conn(&mut tx).await?;
         if sqlx::query(&update_sql)
@@ -1173,6 +1186,108 @@ mod tests {
         assert_eq!(terminated.state, ResourceIntentState::Terminated);
     }
 
+    /// SQLite cannot wait out a deferred transaction's read-to-write upgrade
+    /// when another connection already owns the writer slot. Teardown must make
+    /// its branch-fencing write the first statement, wait for the active writer,
+    /// and then complete without surfacing SQLITE_BUSY.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mark_terminating_waits_for_concurrent_sqlite_writer() {
+        let log_dir = std::path::PathBuf::from("target/test-logs/ah-local-db");
+        std::fs::create_dir_all(&log_dir).expect("create resource contention log directory");
+        let log = log_dir.join(format!(
+            "mark-terminating-writer-contention-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &log,
+            "test=mark_terminating_waits_for_concurrent_sqlite_writer\n",
+        )
+        .expect("initialize resource contention log");
+        let _failure_log = FailureLog(log.clone());
+
+        let temp = tempfile::tempdir().expect("create resource contention database directory");
+        let url = format!(
+            "sqlite:{}",
+            temp.path().join("resource-intents.sqlite").display()
+        );
+        let first_db = Database::open(&url, &PoolConfig::default()).await.expect("open first db");
+        let second_db = Database::open(&url, &PoolConfig::default()).await.expect("open second db");
+        let blocker_store = ResourceIntentStore::new(first_db.pool());
+        let target_store = ResourceIntentStore::new(second_db.pool());
+        blocker_store
+            .ensure_branch("writer-blocker")
+            .await
+            .expect("create blocker branch");
+        target_store
+            .ensure_branch("teardown-target")
+            .await
+            .expect("create target branch");
+        let target = target_store
+            .commit_intent(&plan("teardown-target", "teardown-target-token"))
+            .await
+            .expect("create target intent");
+
+        let (writer_locked_tx, writer_locked_rx) = tokio::sync::oneshot::channel();
+        let (release_writer_tx, release_writer_rx) = tokio::sync::oneshot::channel();
+        let blocker = tokio::spawn(async move {
+            blocker_store
+                .provision_fenced(
+                    &plan("writer-blocker", "writer-blocker-token"),
+                    move |_intent| async move {
+                        writer_locked_tx.send(()).map_err(|_| {
+                            Error::generic("contention test did not observe writer lock")
+                        })?;
+                        release_writer_rx.await.map_err(|_| {
+                            Error::generic("contention test writer release was dropped")
+                        })?;
+                        Ok(((), "writer-blocker-identity".to_owned()))
+                    },
+                )
+                .await
+        });
+        writer_locked_rx.await.expect("blocker acquired SQLite writer slot");
+
+        let target_id = target.id.clone();
+        let mut transition =
+            tokio::spawn(async move { target_store.mark_terminating(&target_id).await });
+        let premature =
+            tokio::time::timeout(std::time::Duration::from_secs(1), &mut transition).await;
+        if let Ok(result) = premature {
+            let _ = release_writer_tx.send(());
+            let blocker_result = blocker.await.expect("join writer blocker");
+            let transition_result = result.expect("join premature teardown transition");
+            panic!(
+                "teardown returned before the concurrent writer released its lock: \
+                 transition={transition_result:?} blocker={blocker_result:?}; log={}",
+                log.display()
+            );
+        }
+
+        release_writer_tx.send(()).expect("release SQLite writer slot");
+        blocker.await.expect("join writer blocker").expect("writer blocker completed");
+        let transitioned = transition
+            .await
+            .expect("join teardown transition")
+            .expect("teardown waited for concurrent writer");
+        assert_eq!(
+            transitioned.state,
+            ResourceIntentState::Terminating,
+            "teardown did not reach terminating after writer release; log={}",
+            log.display()
+        );
+        use std::io::Write as _;
+        writeln!(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log)
+                .expect("open contention log"),
+            "result=waited-for-writer state={}",
+            transitioned.state.as_db_str()
+        )
+        .expect("record contention result");
+    }
+
     /// Branch-before-resource: committing an intent for an unknown branch fails.
     #[tokio::test]
     async fn test_intent_requires_branch_first() {
@@ -1505,7 +1620,7 @@ mod tests {
         let mut termination =
             tokio::spawn(async move { termination_store.mark_terminating(&intent_id).await });
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(50), &mut termination)
+            tokio::time::timeout(std::time::Duration::from_secs(1), &mut termination)
                 .await
                 .is_err(),
             "cleanup must remain fenced while allocation and R2 are incomplete; log={}",

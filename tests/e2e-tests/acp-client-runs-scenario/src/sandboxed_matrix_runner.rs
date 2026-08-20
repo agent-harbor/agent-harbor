@@ -86,6 +86,9 @@ use crate::sandbox_verification::{SandboxVerificationResult, SandboxVerifier};
 use crate::test_filesystem_detection::{SandboxProfile, TestFilesystemCapabilities};
 use crate::test_harness::{TestEvent, TestHarness};
 
+use ah_core::agent_paths::{
+    GOOSE_PATH_ROOT_ENV_VAR, goose_isolated_home_env, goose_isolated_path_root,
+};
 use ah_domain_types::AgentSoftware;
 use ah_rest_api_contract::{LlmApiStyle, LlmProviderConfig};
 
@@ -348,6 +351,23 @@ fn hermetic_real_agent_env(agent: AgentType, source_path: &Path) -> Result<Vec<(
     }
 
     if agent == AgentType::Goose {
+        // REST matrix cells launch an explicit ACP command, bypassing the
+        // production Goose launcher that normally supplies these overrides.
+        // Publish the complete cross-platform contract here and replace the
+        // higher-priority GOOSE_PATH_ROOT with a cell-owned root.
+        for (key, path) in goose_isolated_home_env(&home) {
+            let value = path.to_string_lossy().into_owned();
+            if let Some((_, configured)) = env.iter_mut().find(|(name, _)| name == key) {
+                *configured = value;
+            } else {
+                env.push((key.to_string(), value));
+            }
+        }
+        env.push((
+            GOOSE_PATH_ROOT_ENV_VAR.to_string(),
+            goose_isolated_path_root(&home).to_string_lossy().into_owned(),
+        ));
+
         // Goose 1.28 starts an auxiliary model request to name each session.
         // The simple-text fixture deliberately has one response, so that
         // background request would race the actual prompt for it.
@@ -2232,6 +2252,7 @@ async fn run_scenario_via_rest_api(
             .parse()
             .expect("valid URL"),
             api_key: "test-api-key".to_string(),
+            api_key_is_placeholder: false,
             model: match agent {
                 AgentType::OpenCode => Some(config_gen::OPENCODE_TEST_MODEL_ID.to_string()),
                 AgentType::Goose => Some("gpt-4o".to_string()),
@@ -2987,6 +3008,23 @@ mod tests {
             goose.get("GOOSE_DISABLE_SESSION_NAMING").map(String::as_str),
             Some("true"),
             "Goose fixture must reserve its single response for the prompt; log={log_hint}"
+        );
+
+        let goose_home = source.path().join(".ah-test-agent-home").join("goose-local");
+        for (key, path) in goose_isolated_home_env(&goose_home) {
+            let expected = path.to_string_lossy().into_owned();
+            assert_eq!(
+                goose.get(key).map(String::as_str),
+                Some(expected.as_str()),
+                "Goose {key} did not use the complete isolated path contract; log={log_hint}"
+            );
+        }
+        let expected_path_root =
+            goose_isolated_path_root(&goose_home).to_string_lossy().into_owned();
+        assert_eq!(
+            goose.get(GOOSE_PATH_ROOT_ENV_VAR).map(String::as_str),
+            Some(expected_path_root.as_str()),
+            "Goose did not neutralize inherited GOOSE_PATH_ROOT; log={log_hint}"
         );
     }
 

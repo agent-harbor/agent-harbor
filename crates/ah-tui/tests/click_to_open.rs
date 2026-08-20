@@ -232,6 +232,61 @@ fn hosted_pane_text(session: &SwitchableSession, id: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Wait for a real PTY readiness event, then fold available bytes into the
+/// hosted terminal. This avoids assuming that a fork/exec will finish within a
+/// fixed scheduling sleep under a saturated workspace run.
+#[cfg(unix)]
+fn wait_for_hosted_text(
+    session: &mut SwitchableSession,
+    id: &str,
+    expected: &str,
+    diagnostics: &TestDiagnostics,
+) -> String {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        session.pump_interactive_panes();
+        let pane_text = hosted_pane_text(session, id);
+        if pane_text.contains(expected) {
+            diagnostics.record(format!("observed={expected:?}\npane={pane_text:?}"));
+            return pane_text;
+        }
+
+        let Some(pane) = session.compositor().hosted_pane(id) else {
+            diagnostics.record("hosted pane disappeared before expected output");
+            return pane_text;
+        };
+        if !pane.is_running() || Instant::now() >= deadline {
+            diagnostics.record(format!("state={:?}\npane={pane_text:?}", pane.state()));
+            return pane_text;
+        }
+        let Some(fd) = pane.master_fd() else {
+            diagnostics.record("running hosted pane has no PTY master descriptor");
+            return pane_text;
+        };
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let mut descriptor = libc::pollfd {
+            fd,
+            events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+            revents: 0,
+        };
+        // SAFETY: `descriptor` points to one initialized pollfd and `fd` remains
+        // owned by the hosted pane for the duration of this call.
+        let result = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
+        if result < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            diagnostics.record(format!("PTY poll failed: {error}"));
+            return pane_text;
+        }
+    }
+}
+
 /// Flatten a rendered `TestBackend` buffer into text (row-major).
 #[cfg(unix)]
 fn buffer_text(backend: &TestBackend) -> String {
@@ -451,9 +506,8 @@ fn test_click_to_open_in_viewer_respects_file_open_split_mode() {
 #[cfg(unix)]
 #[test]
 fn test_click_to_open_in_viewer_spawns_editor_command_in_pane_pty() {
-    use std::time::{Duration, Instant};
-
     const MARKER: &str = "CTO-EDITOR-PTY-MARKER";
+    let diagnostics = TestDiagnostics::new("in-viewer-editor-pty");
 
     let target = LinkTarget::new("src/foo.rs", true);
     let editor_open_command = format!("printf {MARKER}");
@@ -481,39 +535,13 @@ fn test_click_to_open_in_viewer_spawns_editor_command_in_pane_pty() {
         other => panic!("expected in-viewer open, got {other:?}"),
     };
 
-    // Pump the pane's PTY until the spawned command's marker output is folded into
-    // its terminal state — proof the editor command really ran inside the pane.
-    //
-    // This budget covers a real process spawn, not just the pump loop: the editor
-    // stand-in has to be fork/exec'd into the pane's PTY before it can emit
-    // anything. On macOS that path goes through the SIP-protected shell, whose
-    // exec incurs code-signature validation, and this binary is NOT in nextest's
-    // `host-interactive-e2e` group (its sibling `e2e_click_to_open` is), so it
-    // runs at full workspace parallelism. Under a saturated runner the spawn
-    // alone can outlast a 5s budget — that is what failed here, at 10.5s wall
-    // with the old value, while the same test passes in 0.55s in isolation.
-    //
-    // 20s absorbs that scheduling latency and still leaves wide margin under
-    // nextest's 60s hard kill for this profile (30s slow-timeout x 2), so a real
-    // regression — the editor never spawning, or spawning without a PTY — still
-    // fails here on the assertion below rather than as an opaque termination.
-    // Lengthening it cannot mask a defect: the marker is emitted only by the
-    // spawned process, so no amount of waiting invents one.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut pane_text = String::new();
-    let mut found = false;
-    while Instant::now() < deadline {
-        session.pump_interactive_panes();
-        pane_text = hosted_pane_text(&session, &id);
-        if pane_text.contains(MARKER) {
-            found = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // PTY readability is the readiness handshake proving that the spawned
+    // command produced output; no scheduler-delay assumption is involved.
+    let pane_text = wait_for_hosted_text(&mut session, &id, MARKER, &diagnostics);
     assert!(
-        found,
-        "spawned editor's output must appear in the pane's PTY; pane was:\n{pane_text}"
+        pane_text.contains(MARKER),
+        "spawned editor's output must appear in the pane's PTY; pane was:\n{pane_text}; {}",
+        diagnostics.hint(),
     );
 
     // And it renders through the hosted full-screen view onto the frame.
@@ -522,6 +550,133 @@ fn test_click_to_open_in_viewer_spawns_editor_command_in_pane_pty() {
     assert!(
         screen.contains(MARKER),
         "editor output must render in the hosted view; screen was:\n{screen}"
+    );
+}
+
+/// A short-lived editor must remain hosted until the compositor has rendered the
+/// terminal state containing its final PTY bytes. This covers the production
+/// pump/reap path, where draining and immediate removal in one tick used to make
+/// fast editor output impossible to observe.
+#[cfg(unix)]
+#[test]
+fn test_click_to_open_renders_final_pty_frame_before_reaping_view() {
+    const MARKER: &str = "CTO-FINAL-FRAME-MARKER";
+    let diagnostics = TestDiagnostics::new("final-pty-frame-before-reap");
+    let target = LinkTarget::new("src/foo.rs", true);
+    let mut session = make_cto_session(
+        "ah",
+        EditorPlacement::NewPane,
+        SplitMode::None,
+        &format!("printf {MARKER}"),
+        "see src/foo.rs here",
+        terminal_span(4, 14, vec![target]),
+    );
+
+    render(&mut session);
+    let (col, row) = link_cell(&session);
+    session
+        .handle_mouse_click(col, row, &mut RecordingSwitch)
+        .expect("open short-lived editor");
+    let id = match session.last_open() {
+        Some(LastOpen::InViewer { id, .. }) => id.clone(),
+        other => panic!(
+            "expected in-viewer open, got {other:?}; {}",
+            diagnostics.hint()
+        ),
+    };
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !hosted_pane_text(&session, &id).contains(MARKER) && std::time::Instant::now() < deadline
+    {
+        session.pump_and_reap_editors();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let pane_text = hosted_pane_text(&session, &id);
+    diagnostics.record(format!("before_render={pane_text:?}"));
+    assert!(
+        pane_text.contains(MARKER),
+        "final PTY output was not drained; pane={pane_text:?}; {}",
+        diagnostics.hint()
+    );
+
+    for _ in 0..3 {
+        session.pump_and_reap_editors();
+    }
+    assert!(
+        session.compositor().hosted_pane(&id).is_some(),
+        "exited view was reaped before any frame presented it; {}",
+        diagnostics.hint()
+    );
+
+    let terminal = render(&mut session);
+    let screen = buffer_text(terminal.backend());
+    diagnostics.record(format!("final_screen={screen:?}"));
+    assert!(
+        screen.contains(MARKER),
+        "final PTY output did not reach the composed frame; {}",
+        diagnostics.hint()
+    );
+
+    assert!(
+        session.pump_and_reap_editors(),
+        "rendered exited view should be reaped"
+    );
+    assert!(
+        session.compositor().hosted_pane(&id).is_none(),
+        "rendered exited view remained hosted; {}",
+        diagnostics.hint()
+    );
+}
+
+/// Workspace file names are arguments, never shell source. A repository can
+/// contain shell metacharacters, and clicking such a path must not execute them.
+#[cfg(unix)]
+#[test]
+fn test_click_to_open_in_viewer_treats_file_name_as_literal_argv() {
+    const MALICIOUS_FILE: &str = "$(touch${IFS}CTO-SHELL-INJECTION)";
+    const EXPECTED: &str = "SAFE:$(touch${IFS}CTO-SHELL-INJECTION)";
+
+    let diagnostics = TestDiagnostics::new("in-viewer-literal-file-argv");
+    let workspace = tempfile::tempdir().expect("create literal argv workspace");
+    fs::write(workspace.path().join(MALICIOUS_FILE), "fixture\n")
+        .expect("create metacharacter file name");
+
+    let target = LinkTarget::new(MALICIOUS_FILE, true);
+    let mut session = make_cto_session(
+        "ah",
+        EditorPlacement::NewPane,
+        SplitMode::None,
+        "printf SAFE:%s {file}",
+        MALICIOUS_FILE,
+        terminal_span(0, MALICIOUS_FILE.len() as u32, vec![target]),
+    );
+    session.set_workspace_root(workspace.path());
+
+    render(&mut session);
+    let (col, row) = link_cell(&session);
+    let mut switch = RecordingSwitch;
+    session
+        .handle_mouse_click(col, row, &mut switch)
+        .expect("open metacharacter path");
+    let id = match session.last_open() {
+        Some(LastOpen::InViewer { id, .. }) => id.clone(),
+        other => panic!(
+            "expected in-viewer open, got {other:?}; {}",
+            diagnostics.hint()
+        ),
+    };
+    let pane_text = wait_for_hosted_text(&mut session, &id, EXPECTED, &diagnostics);
+    let injected_marker = workspace.path().join("CTO-SHELL-INJECTION");
+
+    assert!(
+        pane_text.contains(EXPECTED),
+        "editor did not receive the literal file argument; pane={pane_text:?}; {}",
+        diagnostics.hint(),
+    );
+    assert!(
+        !injected_marker.exists(),
+        "repository-controlled file name executed as shell source; {}",
+        diagnostics.hint(),
     );
 }
 

@@ -28,7 +28,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use ah_core::agent_paths::{
-    goose_data_home_env_var, goose_sessions_dir, goose_sessions_dir_under_data_home,
+    GOOSE_PATH_ROOT_ENV_VAR, goose_data_home_env_var, goose_sessions_dir,
+    goose_sessions_dir_under_data_home, goose_sessions_dir_under_path_root,
 };
 use ah_core::observed_events::AgentType;
 use fs2::FileExt as _;
@@ -37,8 +38,9 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::session_watchers::{
-    AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher, GooseSessionWatcher,
-    GrokSessionWatcher, OpenCodeSessionWatcher, SessionFileEvent, SessionFileWatcher,
+    AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher,
+    CopilotSessionWatcher, GeminiSessionWatcher, GooseSessionWatcher, GrokSessionWatcher,
+    OpenCodeSessionWatcher, QwenSessionWatcher, SessionFileEvent, SessionFileWatcher,
 };
 
 /// Poll interval while waiting for the agent's native session file to appear.
@@ -131,7 +133,7 @@ pub struct NativeSessionWatchPlan {
 /// rotation / atomic replace) rather than an appended-to one. `len` and
 /// `modified` are deliberately kept out of it — a rotation can reproduce both.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-struct NativeSessionFileIdentity {
+pub(super) struct NativeSessionFileIdentity {
     primary: u64,
     secondary: u64,
 }
@@ -190,13 +192,16 @@ impl NativeSessionSourceProof {
 }
 
 impl NativeSessionFileIdentity {
-    fn is_available(self) -> bool {
+    pub(super) fn is_available(self) -> bool {
         self != Self::default()
     }
 }
 
 #[cfg(unix)]
-fn native_session_file_identity(_path: &Path, metadata: &Metadata) -> NativeSessionFileIdentity {
+pub(super) fn native_session_file_identity(
+    _path: &Path,
+    metadata: &Metadata,
+) -> NativeSessionFileIdentity {
     use std::os::unix::fs::MetadataExt as _;
 
     // `(st_dev, st_ino)` is already carried by the `stat` we performed, so no
@@ -233,7 +238,10 @@ fn native_session_file_identity(_path: &Path, metadata: &Metadata) -> NativeSess
 /// sentinel as unavailable and fails closed rather than forwarding from a path
 /// whose replacement cannot be detected.
 #[cfg(windows)]
-fn native_session_file_identity(path: &Path, _metadata: &Metadata) -> NativeSessionFileIdentity {
+pub(super) fn native_session_file_identity(
+    path: &Path,
+    _metadata: &Metadata,
+) -> NativeSessionFileIdentity {
     use std::os::windows::fs::OpenOptionsExt as _;
     use std::os::windows::io::AsRawHandle as _;
 
@@ -266,7 +274,10 @@ fn native_session_file_identity(path: &Path, _metadata: &Metadata) -> NativeSess
 }
 
 #[cfg(not(any(unix, windows)))]
-fn native_session_file_identity(_path: &Path, metadata: &Metadata) -> NativeSessionFileIdentity {
+pub(super) fn native_session_file_identity(
+    _path: &Path,
+    metadata: &Metadata,
+) -> NativeSessionFileIdentity {
     let created = metadata
         .created()
         .ok()
@@ -286,6 +297,9 @@ pub fn agent_has_recorder_session_watcher(agent: &AgentType) -> bool {
             | AgentType::Goose
             | AgentType::OpenCode
             | AgentType::Grok
+            | AgentType::Gemini
+            | AgentType::Qwen
+            | AgentType::Copilot
             | AgentType::AntiGravity
     )
 }
@@ -334,6 +348,9 @@ fn ah_managed_native_home(agent: &AgentType, env: &[(String, String)]) -> Option
         AgentType::Goose => "goose",
         AgentType::OpenCode => "opencode",
         AgentType::Grok => "grok",
+        AgentType::Gemini => "gemini",
+        AgentType::Qwen => "qwen",
+        AgentType::Copilot => "copilot",
         AgentType::AntiGravity => "agy",
         _ => return None,
     };
@@ -356,6 +373,9 @@ fn explicit_ah_managed_native_home(agent: &AgentType, env: &[(String, String)]) 
         AgentType::Goose => "goose",
         AgentType::OpenCode => "opencode",
         AgentType::Grok => "grok",
+        AgentType::Gemini => "gemini",
+        AgentType::Qwen => "qwen",
+        AgentType::Copilot => "copilot",
         AgentType::AntiGravity => "agy",
         _ => return None,
     };
@@ -414,23 +434,34 @@ fn native_session_watch_roots(agent: &AgentType, env: &[(String, String)]) -> Ve
             }
         }
         AgentType::Goose => {
-            // Goose's session store is PLATFORM-SPECIFIC: it resolves its data
-            // dir through `etcetera`, whose Windows strategy anchors on
-            // `%APPDATA%` and ignores `XDG_DATA_HOME` entirely. Watching the XDG
-            // path on Windows observes a directory goose never writes, so every
-            // root here goes through the shared derivation in
-            // `ah_core::agent_paths` — including which env var carries the
-            // platform's data-home root.
-            if let Some(data_home) =
-                child_env_lookup(env, goose_data_home_env_var()).map(PathBuf::from)
+            // Goose 1.28 checks GOOSE_PATH_ROOT before its platform strategy.
+            // Honour an explicit child override first; otherwise derive the
+            // platform-specific etcetera root (XDG data on unix, roaming
+            // APPDATA on Windows). Watching lower-precedence roots when an
+            // explicit path root exists would miss the real store and could
+            // ingest unrelated state.
+            if let Some(path_root) =
+                child_env_lookup(env, GOOSE_PATH_ROOT_ENV_VAR).map(PathBuf::from)
             {
                 push(
                     &mut roots,
-                    Some(goose_sessions_dir_under_data_home(&data_home)),
+                    Some(goose_sessions_dir_under_path_root(&path_root)),
                 );
-            } else if let Some(home) = explicit_child_home(env) {
-                push(&mut roots, Some(goose_sessions_dir(&home)));
+            } else {
+                if let Some(data_home) =
+                    child_env_lookup(env, goose_data_home_env_var()).map(PathBuf::from)
+                {
+                    push(
+                        &mut roots,
+                        Some(goose_sessions_dir_under_data_home(&data_home)),
+                    );
+                } else if let Some(home) = explicit_child_home(env) {
+                    push(&mut roots, Some(goose_sessions_dir(&home)));
+                }
             }
+            // `ah goose` wrappers provision their native home below an explicit
+            // AH_HOME and remove GOOSE_PATH_ROOT in GooseAgent::prepare_launch.
+            // Retain that second explicit producer root when present.
             push(
                 &mut roots,
                 explicit_ah_managed_native_home(agent, env).map(|h| goose_sessions_dir(&h)),
@@ -478,6 +509,73 @@ fn native_session_watch_roots(agent: &AgentType, env: &[(String, String)]) -> Ve
                 );
             }
         }
+        AgentType::Gemini => {
+            // Gemini 0.40.1 treats GEMINI_CLI_HOME as a homedir override and
+            // appends `.gemini` itself. Honor that explicit producer root ahead
+            // of HOME, then retain an explicit AH wrapper root when present.
+            // Never add the recorder's ambient home beside an explicit root.
+            if let Some(home) = child_env_lookup(env, "GEMINI_CLI_HOME").map(PathBuf::from) {
+                push(&mut roots, Some(home.join(".gemini/tmp")));
+            } else if let Some(home) = explicit_child_home(env) {
+                push(&mut roots, Some(home.join(".gemini/tmp")));
+            }
+            push(
+                &mut roots,
+                explicit_ah_managed_native_home(agent, env).map(|h| h.join(".gemini/tmp")),
+            );
+            if roots.is_empty() {
+                push(
+                    &mut roots,
+                    ah_managed_native_home(agent, env).map(|h| h.join(".gemini/tmp")),
+                );
+            }
+        }
+        AgentType::Qwen => {
+            // Qwen treats QWEN_RUNTIME_DIR as the runtime output base itself;
+            // QWEN_HOME is the lower-precedence config/runtime base and likewise
+            // does not append `.qwen`. Session transcripts live below
+            // projects/<cwd-slug>/chats.
+            if let Some(runtime_dir) = child_env_lookup(env, "QWEN_RUNTIME_DIR").map(PathBuf::from)
+            {
+                push(&mut roots, Some(runtime_dir.join("projects")));
+            } else if let Some(qwen_home) = child_env_lookup(env, "QWEN_HOME").map(PathBuf::from) {
+                push(&mut roots, Some(qwen_home.join("projects")));
+            } else if let Some(home) = explicit_child_home(env) {
+                push(&mut roots, Some(home.join(".qwen/projects")));
+            }
+            push(
+                &mut roots,
+                explicit_ah_managed_native_home(agent, env).map(|home| home.join(".qwen/projects")),
+            );
+            if roots.is_empty() {
+                push(
+                    &mut roots,
+                    ah_managed_native_home(agent, env).map(|home| home.join(".qwen/projects")),
+                );
+            }
+        }
+        AgentType::Copilot => {
+            // Copilot 1.0.40 resolves all session state below COPILOT_HOME,
+            // falling back to `<os.homedir()>/.copilot`. XDG_STATE_HOME and
+            // XDG_CONFIG_HOME are migration inputs, not live state roots.
+            if let Some(copilot_home) = child_env_lookup(env, "COPILOT_HOME").map(PathBuf::from) {
+                push(&mut roots, Some(copilot_home.join("session-state")));
+            } else if let Some(home) = explicit_child_home(env) {
+                push(&mut roots, Some(home.join(".copilot/session-state")));
+            }
+            push(
+                &mut roots,
+                explicit_ah_managed_native_home(agent, env)
+                    .map(|home| home.join(".copilot/session-state")),
+            );
+            if roots.is_empty() {
+                push(
+                    &mut roots,
+                    ah_managed_native_home(agent, env)
+                        .map(|home| home.join(".copilot/session-state")),
+                );
+            }
+        }
         AgentType::AntiGravity => {
             if let Some(gemini_dir) = child_env_lookup(env, "GEMINI_DIR").map(PathBuf::from) {
                 push(
@@ -510,7 +608,12 @@ fn is_native_session_file(path: &Path, agent: &AgentType) -> bool {
     let path_str = path.to_string_lossy().replace('\\', "/");
     match agent {
         AgentType::ClaudeCode => path.extension().is_some_and(|ext| ext == "jsonl"),
-        AgentType::Goose => path.extension().is_some_and(|ext| ext == "jsonl" || ext == "db"),
+        AgentType::Goose => {
+            path.extension().is_some_and(|ext| ext == "jsonl")
+                || path
+                    .file_name()
+                    .is_some_and(|name| name == ah_core::agent_paths::GOOSE_SESSIONS_DB_FILE)
+        }
         AgentType::Codex => {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 return false;
@@ -524,6 +627,27 @@ fn is_native_session_file(path: &Path, agent: &AgentType) -> bool {
                     && path_str.contains("/storage/session/"))
         }
         AgentType::Grok => path.file_name().is_some_and(|name| name == "chat_history.jsonl"),
+        AgentType::Gemini => {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                return false;
+            };
+            name.starts_with("session-")
+                && name.ends_with(".jsonl")
+                && path.parent().and_then(Path::file_name).is_some_and(|name| name == "chats")
+        }
+        AgentType::Qwen => {
+            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                return false;
+            };
+            path.extension().is_some_and(|extension| extension == "jsonl")
+                && path.parent().and_then(Path::file_name).is_some_and(|name| name == "chats")
+                && uuid::Uuid::parse_str(stem)
+                    .is_ok_and(|session_id| session_id.to_string() == stem)
+        }
+        AgentType::Copilot => {
+            path.file_name().is_some_and(|name| name == "events.jsonl")
+                && crate::session_watchers::copilot::copilot_session_id_from_path(path).is_some()
+        }
         AgentType::AntiGravity => {
             path.file_name().is_some_and(|name| name == "transcript.jsonl")
                 && path.parent().and_then(Path::file_name).is_some_and(|name| name == "logs")
@@ -712,6 +836,55 @@ fn open_ownership_lock(path: &Path) -> io::Result<File> {
         options.mode(0o600);
     }
     options.open(path)
+}
+
+fn native_session_metadata_is_single_link_regular(metadata: &Metadata) -> bool {
+    if !metadata.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if metadata.nlink() != 1 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Open one native metadata/source file without following a final-component
+/// symlink and pin the filesystem identity observed through the descriptor.
+fn open_native_regular_file(path: &Path) -> Option<(File, NativeSessionFileIdentity)> {
+    let before = std::fs::symlink_metadata(path).ok()?;
+    if !native_session_metadata_is_single_link_regular(&before) {
+        return None;
+    }
+    let expected_identity = native_session_file_identity(path, &before);
+    if !expected_identity.is_available() {
+        return None;
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+    let file = options.open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !native_session_metadata_is_single_link_regular(&opened)
+        || native_session_file_identity(path, &opened) != expected_identity
+    {
+        return None;
+    }
+    let after = std::fs::symlink_metadata(path).ok()?;
+    if !native_session_metadata_is_single_link_regular(&after)
+        || native_session_file_identity(path, &after) != expected_identity
+    {
+        return None;
+    }
+    Some((file, expected_identity))
 }
 
 fn native_session_root_identity(path: &Path) -> io::Result<NativeSessionFileIdentity> {
@@ -989,6 +1162,392 @@ fn declared_jsonl_metadata(path: &Path, agent: &AgentType) -> NativeSessionFileM
     NativeSessionFileMetadata::default()
 }
 
+fn read_first_stable_native_jsonl_record(path: &Path) -> Option<serde_json::Value> {
+    let (file, identity) = open_native_regular_file(path)?;
+    let mut limited =
+        std::io::BufReader::new(file).take(NATIVE_SESSION_METADATA_BYTE_LIMIT.saturating_add(1));
+    let mut line = Vec::new();
+    limited.read_until(b'\n', &mut line).ok()?;
+    if line.is_empty()
+        || line.len() as u64 > NATIVE_SESSION_METADATA_BYTE_LIMIT
+        || line.last() != Some(&b'\n')
+    {
+        return None;
+    }
+    line.pop();
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+
+    let after = std::fs::symlink_metadata(path).ok()?;
+    if !native_session_metadata_is_single_link_regular(&after)
+        || native_session_file_identity(path, &after) != identity
+    {
+        return None;
+    }
+    serde_json::from_slice(&line).ok()
+}
+
+fn single_line_utf8(bytes: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let text = text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(text);
+    (!text.is_empty() && !text.contains(['\r', '\n', '\0'])).then_some(text)
+}
+
+/// Match a path against its canonical spelling without rejecting Windows'
+/// extended-length prefix. Node writes ordinary drive/UNC paths to Gemini's
+/// marker, while `std::fs::canonicalize` returns the equivalent `\\?\` form.
+fn native_path_is_canonical(path: &Path) -> bool {
+    let Ok(canonical) = path.canonicalize() else {
+        return false;
+    };
+    if canonical == path {
+        return true;
+    }
+
+    #[cfg(windows)]
+    {
+        let Some(canonical) = canonical.to_str() else {
+            return false;
+        };
+        let ordinary = canonical
+            .strip_prefix(r"\\?\UNC\")
+            .map(|path| PathBuf::from(format!(r"\\{path}")))
+            .or_else(|| canonical.strip_prefix(r"\\?\").map(PathBuf::from));
+        return ordinary.as_deref() == Some(path);
+    }
+
+    #[cfg(not(windows))]
+    false
+}
+
+/// Derive the per-workspace directory name used by Qwen Code 0.19.9.
+///
+/// Qwen replaces every non-ASCII-alphanumeric character in the absolute cwd
+/// with `-`; JavaScript's full Unicode lower-casing runs first on Windows.
+fn qwen_project_slug_text(cwd: &str, windows: bool) -> String {
+    let cwd = if windows {
+        cwd.to_lowercase()
+    } else {
+        cwd.to_owned()
+    };
+    cwd.chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn qwen_project_slug(cwd: &Path) -> Option<String> {
+    cwd.to_str().map(|cwd| qwen_project_slug_text(cwd, cfg!(windows)))
+}
+
+/// Read Qwen's first user record as an immutable ownership declaration.
+///
+/// The launch-created transcript path and first complete JSONL record repeat
+/// the session UUID, while the record's cwd independently determines the
+/// project directory. Requiring all of those fields prevents a fresh but
+/// unrelated JSONL under a shared Qwen home from being attributed to this
+/// recorder launch.
+fn declared_qwen_metadata(path: &Path) -> NativeSessionFileMetadata {
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return NativeSessionFileMetadata::default();
+    };
+    let Some(session_id) = file_name.strip_suffix(".jsonl") else {
+        return NativeSessionFileMetadata::default();
+    };
+    let Ok(parsed_session_id) = uuid::Uuid::parse_str(session_id) else {
+        return NativeSessionFileMetadata::default();
+    };
+    if parsed_session_id.to_string() != session_id {
+        return NativeSessionFileMetadata::default();
+    }
+
+    let Some(chats_dir) = path.parent() else {
+        return NativeSessionFileMetadata::default();
+    };
+    let Some(project_dir) = chats_dir.parent() else {
+        return NativeSessionFileMetadata::default();
+    };
+    let Some(projects_dir) = project_dir.parent() else {
+        return NativeSessionFileMetadata::default();
+    };
+    if chats_dir.file_name().and_then(|name| name.to_str()) != Some("chats")
+        || projects_dir.file_name().and_then(|name| name.to_str()) != Some("projects")
+        || !native_path_is_canonical(chats_dir)
+        || !native_path_is_canonical(project_dir)
+        || !native_path_is_canonical(projects_dir)
+    {
+        return NativeSessionFileMetadata::default();
+    }
+
+    let Some(record) = read_first_stable_native_jsonl_record(path) else {
+        return NativeSessionFileMetadata::default();
+    };
+    let Some(cwd) = record
+        .get("cwd")
+        .and_then(serde_json::Value::as_str)
+        .filter(|cwd| !cwd.trim().is_empty())
+        .map(PathBuf::from)
+    else {
+        return NativeSessionFileMetadata::default();
+    };
+    let valid_record = record.get("type").and_then(serde_json::Value::as_str) == Some("user")
+        && record.get("parentUuid").is_some_and(serde_json::Value::is_null)
+        && record.get("sessionId").and_then(serde_json::Value::as_str) == Some(session_id)
+        && record
+            .get("uuid")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| uuid::Uuid::parse_str(value).ok())
+            .is_some()
+        && record
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|version| !version.trim().is_empty())
+        && json_path(&record, &["message", "role"]).and_then(serde_json::Value::as_str)
+            == Some("user")
+        && json_path(&record, &["message", "parts"])
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|parts| !parts.is_empty())
+        && project_dir.file_name().and_then(|name| name.to_str())
+            == qwen_project_slug(&cwd).as_deref();
+    if !valid_record {
+        return NativeSessionFileMetadata::default();
+    }
+
+    NativeSessionFileMetadata {
+        session_id: Some(session_id.to_owned()),
+        cwd: Some(cwd),
+        session_started_at: declared_json_timestamp(&record),
+        parent_session_id: None,
+        is_subagent: false,
+    }
+}
+
+/// Read Gemini's immutable ownership chain for one current auto-session.
+///
+/// The transcript header intentionally has no cwd. Gemini binds it to a
+/// workspace through both the project registry and the per-project marker;
+/// requiring those independent vendor-owned records plus `projectHash` avoids
+/// attributing an arbitrary new JSONL below a shared HOME to this launch.
+fn declared_gemini_metadata(path: &Path) -> NativeSessionFileMetadata {
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return NativeSessionFileMetadata::default();
+    };
+    let Some(stem) =
+        file_name.strip_prefix("session-").and_then(|name| name.strip_suffix(".jsonl"))
+    else {
+        return NativeSessionFileMetadata::default();
+    };
+    let Some((filename_timestamp, id_prefix)) = stem.rsplit_once('-') else {
+        return NativeSessionFileMetadata::default();
+    };
+    if id_prefix.len() != 8
+        || !id_prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        || chrono::NaiveDateTime::parse_from_str(filename_timestamp, "%Y-%m-%dT%H-%M").is_err()
+    {
+        return NativeSessionFileMetadata::default();
+    }
+
+    let Some(chats_dir) = path.parent() else {
+        return NativeSessionFileMetadata::default();
+    };
+    let Some(project_dir) = chats_dir.parent() else {
+        return NativeSessionFileMetadata::default();
+    };
+    let Some(tmp_dir) = project_dir.parent() else {
+        return NativeSessionFileMetadata::default();
+    };
+    let Some(gemini_dir) = tmp_dir.parent() else {
+        return NativeSessionFileMetadata::default();
+    };
+    let Some(project_slug) = project_dir.file_name().and_then(|name| name.to_str()) else {
+        return NativeSessionFileMetadata::default();
+    };
+    if project_slug.is_empty()
+        || chats_dir.file_name().and_then(|name| name.to_str()) != Some("chats")
+        || tmp_dir.file_name().and_then(|name| name.to_str()) != Some("tmp")
+        || !native_path_is_canonical(chats_dir)
+        || !native_path_is_canonical(project_dir)
+        || !native_path_is_canonical(tmp_dir)
+    {
+        return NativeSessionFileMetadata::default();
+    }
+
+    let Some(marker_bytes) = read_stable_bounded_native_file(&project_dir.join(".project_root"))
+    else {
+        return NativeSessionFileMetadata::default();
+    };
+    let Some(project_root) = single_line_utf8(&marker_bytes) else {
+        return NativeSessionFileMetadata::default();
+    };
+    let project_root = PathBuf::from(project_root);
+    if !project_root.is_absolute() || !native_path_is_canonical(&project_root) {
+        return NativeSessionFileMetadata::default();
+    }
+    let Some(project_root_text) = project_root.to_str() else {
+        return NativeSessionFileMetadata::default();
+    };
+
+    let Some(registry_bytes) = read_stable_bounded_native_file(&gemini_dir.join("projects.json"))
+    else {
+        return NativeSessionFileMetadata::default();
+    };
+    let Ok(registry) = serde_json::from_slice::<serde_json::Value>(&registry_bytes) else {
+        return NativeSessionFileMetadata::default();
+    };
+    let Some(projects) = registry.get("projects").and_then(serde_json::Value::as_object) else {
+        return NativeSessionFileMetadata::default();
+    };
+    if projects.get(project_root_text).and_then(serde_json::Value::as_str) != Some(project_slug)
+        || projects.values().filter(|value| value.as_str() == Some(project_slug)).count() != 1
+    {
+        return NativeSessionFileMetadata::default();
+    }
+
+    let Some(header) = read_first_stable_native_jsonl_record(path) else {
+        return NativeSessionFileMetadata::default();
+    };
+    if header.get("type").is_some()
+        || header.get("kind").and_then(serde_json::Value::as_str) != Some("main")
+    {
+        return NativeSessionFileMetadata::default();
+    }
+    let Some(session_id) = header.get("sessionId").and_then(serde_json::Value::as_str) else {
+        return NativeSessionFileMetadata::default();
+    };
+    let Ok(session_uuid) = uuid::Uuid::parse_str(session_id) else {
+        return NativeSessionFileMetadata::default();
+    };
+    if session_uuid.get_version() != Some(uuid::Version::Random)
+        || !session_uuid.to_string().starts_with(id_prefix)
+    {
+        return NativeSessionFileMetadata::default();
+    }
+
+    let expected_hash = format!("{:x}", Sha256::digest(project_root_text.as_bytes()));
+    if header.get("projectHash").and_then(serde_json::Value::as_str) != Some(expected_hash.as_str())
+    {
+        return NativeSessionFileMetadata::default();
+    }
+    let Some(session_started_at) = header.get("startTime").and_then(timestamp_from_json_value)
+    else {
+        return NativeSessionFileMetadata::default();
+    };
+    let started_at = chrono::DateTime::<chrono::Utc>::from(session_started_at);
+    if started_at.format("%Y-%m-%dT%H-%M").to_string() != filename_timestamp {
+        return NativeSessionFileMetadata::default();
+    }
+
+    NativeSessionFileMetadata {
+        session_id: Some(session_uuid.to_string()),
+        cwd: Some(project_root),
+        session_started_at: Some(session_started_at),
+        parent_session_id: None,
+        is_subagent: false,
+    }
+}
+
+/// Read the immutable ownership fields from Copilot's first `session.start`
+/// record. Copilot 1.0.40 makes `context` optional in the general schema, but
+/// recorder discovery deliberately requires its `cwd`: without it, a newly
+/// created file in a shared native home cannot be attributed to this launch.
+fn declared_copilot_metadata(path: &Path) -> NativeSessionFileMetadata {
+    let Some(path_session_id) =
+        crate::session_watchers::copilot::copilot_session_id_from_path(path)
+    else {
+        return NativeSessionFileMetadata::default();
+    };
+    // Production ingestion accepts only the current 1.0.40 layout. The legacy
+    // flat JSONL path remains readable through the general session-file UX,
+    // but Copilot migrates it before writing and it is not a new launch source.
+    if path.file_name().and_then(|name| name.to_str()) != Some("events.jsonl") {
+        return NativeSessionFileMetadata::default();
+    }
+
+    let Ok(file) = File::open(path) else {
+        return NativeSessionFileMetadata::default();
+    };
+    let mut first_record = None;
+    for line in std::io::BufReader::new(file).take(NATIVE_SESSION_METADATA_BYTE_LIMIT).lines() {
+        let Ok(line) = line else {
+            return NativeSessionFileMetadata::default();
+        };
+        if !line.trim().is_empty() {
+            first_record = Some(line);
+            break;
+        }
+    }
+    let Some(line) = first_record else {
+        return NativeSessionFileMetadata::default();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+        return NativeSessionFileMetadata::default();
+    };
+    if value.get("type").and_then(serde_json::Value::as_str) != Some("session.start") {
+        return NativeSessionFileMetadata::default();
+    }
+    let valid_event_id = value
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|event_id| uuid::Uuid::parse_str(event_id).ok())
+        .is_some_and(|event_id| event_id.get_version() == Some(uuid::Version::Random));
+    let valid_event_timestamp =
+        value.get("timestamp").and_then(timestamp_from_json_value).is_some();
+    if !valid_event_id
+        || !valid_event_timestamp
+        || !value.get("parentId").is_some_and(serde_json::Value::is_null)
+    {
+        return NativeSessionFileMetadata::default();
+    }
+    let Some(data) = value.get("data") else {
+        return NativeSessionFileMetadata::default();
+    };
+    let Some(declared_session_id) = data
+        .get("sessionId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|session_id| *session_id == path_session_id)
+    else {
+        return NativeSessionFileMetadata::default();
+    };
+    if data.get("producer").and_then(serde_json::Value::as_str) != Some("copilot-agent") {
+        return NativeSessionFileMetadata::default();
+    }
+    if !data.get("version").is_some_and(serde_json::Value::is_number) {
+        return NativeSessionFileMetadata::default();
+    }
+    let Some(_copilot_version) = data
+        .get("copilotVersion")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
+    else {
+        return NativeSessionFileMetadata::default();
+    };
+    let cwd = data
+        .get("context")
+        .and_then(|context| context.get("cwd"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|cwd| !cwd.is_empty());
+    let session_started_at = data.get("startTime").and_then(timestamp_from_json_value);
+
+    NativeSessionFileMetadata {
+        session_id: Some(declared_session_id.to_owned()),
+        cwd: cwd.map(PathBuf::from),
+        session_started_at,
+        parent_session_id: None,
+        is_subagent: false,
+    }
+}
+
 fn antigravity_user_request(content: &str) -> Option<&str> {
     let (_, body) = content.split_once("<USER_REQUEST>")?;
     let (request, _) = body.split_once("</USER_REQUEST>")?;
@@ -1131,9 +1690,8 @@ fn antigravity_history_sessions(
 /// mixed or replaced read must never become an ownership proof.
 fn read_stable_bounded_native_file(path: &Path) -> Option<Vec<u8>> {
     fn read_once(path: &Path, expected_identity: NativeSessionFileIdentity) -> Option<Vec<u8>> {
-        let file = File::open(path).ok()?;
-        let opened = file.metadata().ok()?;
-        if native_session_file_identity(path, &opened) != expected_identity {
+        let (file, opened_identity) = open_native_regular_file(path)?;
+        if opened_identity != expected_identity {
             return None;
         }
         let mut contents = Vec::new();
@@ -1143,7 +1701,9 @@ fn read_stable_bounded_native_file(path: &Path) -> Option<Vec<u8>> {
     }
 
     let before = std::fs::symlink_metadata(path).ok()?;
-    if !before.file_type().is_file() || before.len() > NATIVE_SESSION_METADATA_BYTE_LIMIT {
+    if !native_session_metadata_is_single_link_regular(&before)
+        || before.len() > NATIVE_SESSION_METADATA_BYTE_LIMIT
+    {
         return None;
     }
     let identity = native_session_file_identity(path, &before);
@@ -1152,7 +1712,7 @@ fn read_stable_bounded_native_file(path: &Path) -> Option<Vec<u8>> {
     }
     let first = read_once(path, identity)?;
     let between = std::fs::symlink_metadata(path).ok()?;
-    if !between.file_type().is_file()
+    if !native_session_metadata_is_single_link_regular(&between)
         || between.len() != before.len()
         || native_session_file_identity(path, &between) != identity
     {
@@ -1160,7 +1720,7 @@ fn read_stable_bounded_native_file(path: &Path) -> Option<Vec<u8>> {
     }
     let second = read_once(path, identity)?;
     let after = std::fs::symlink_metadata(path).ok()?;
-    if !after.file_type().is_file()
+    if !native_session_metadata_is_single_link_regular(&after)
         || after.len() != before.len()
         || native_session_file_identity(path, &after) != identity
         || first != second
@@ -1508,7 +2068,10 @@ fn is_opencode_sqlite_store(path: &Path, agent: &AgentType) -> bool {
 }
 
 fn is_goose_sqlite_store(path: &Path, agent: &AgentType) -> bool {
-    matches!(agent, AgentType::Goose) && path.extension().is_some_and(|ext| ext == "db")
+    matches!(agent, AgentType::Goose)
+        && path
+            .file_name()
+            .is_some_and(|name| name == ah_core::agent_paths::GOOSE_SESSIONS_DB_FILE)
 }
 
 fn is_shared_sqlite_store(path: &Path, agent: &AgentType) -> bool {
@@ -1679,6 +2242,9 @@ fn native_session_file_declared_metadata(
     let mut metadata = match agent {
         AgentType::OpenCode => declared_opencode_metadata(path),
         AgentType::Grok => declared_grok_metadata(path),
+        AgentType::Gemini => declared_gemini_metadata(path),
+        AgentType::Qwen => declared_qwen_metadata(path),
+        AgentType::Copilot => declared_copilot_metadata(path),
         AgentType::ClaudeCode | AgentType::Codex | AgentType::Goose => {
             declared_jsonl_metadata(path, agent)
         }
@@ -2012,7 +2578,7 @@ fn make_watcher(
     Some(match agent {
         AgentType::ClaudeCode => Box::new(ClaudeCodeSessionWatcher::new(path)),
         AgentType::Codex => Box::new(CodexSessionWatcher::new(path)),
-        AgentType::Goose if path.extension().is_some_and(|ext| ext == "db") => {
+        AgentType::Goose if is_goose_sqlite_store(&path, agent) => {
             Box::new(GooseSessionWatcher::new_pinned(path, session_id.to_owned()))
         }
         AgentType::Goose => Box::new(GooseSessionWatcher::new(path)),
@@ -2021,6 +2587,9 @@ fn make_watcher(
             session_id.to_owned(),
         )),
         AgentType::Grok => Box::new(GrokSessionWatcher::new(path)),
+        AgentType::Gemini => Box::new(GeminiSessionWatcher::new(path)),
+        AgentType::Qwen => Box::new(QwenSessionWatcher::new(path)),
+        AgentType::Copilot => Box::new(CopilotSessionWatcher::new(path)),
         AgentType::AntiGravity => Box::new(AntiGravitySessionWatcher::new(path)),
         _ => return None,
     })
@@ -2477,6 +3046,13 @@ mod tests {
         }
     }
 
+    impl Drop for RecorderIngestTestLog {
+        #[allow(clippy::disallowed_methods)] // Test output reports the full-log path and size.
+        fn drop(&mut self) {
+            println!("test log: {}", self.failure_hint());
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn open_descriptors_below(root: &Path) -> Result<Vec<PathBuf>> {
         let mut descriptors = Vec::new();
@@ -2595,6 +3171,205 @@ mod tests {
             + "\n"
     }
 
+    fn copilot_session(cwd: &Path, session_id: &str, user: &str, assistant: &str) -> String {
+        let start_event_id = uuid::Uuid::new_v4().to_string();
+        let user_event_id = uuid::Uuid::new_v4().to_string();
+        let assistant_event_id = uuid::Uuid::new_v4().to_string();
+        let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        [
+            serde_json::json!({
+                "type": "session.start",
+                "data": {
+                    "sessionId": session_id,
+                    "version": 1,
+                    "producer": "copilot-agent",
+                    "copilotVersion": "1.0.40",
+                    "startTime": timestamp,
+                    "context": {"cwd": cwd}
+                },
+                "id": start_event_id,
+                "timestamp": timestamp,
+                "parentId": null
+            }),
+            serde_json::json!({
+                "type": "user.message",
+                "data": {"content": user},
+                "id": user_event_id,
+                "timestamp": timestamp,
+                "parentId": start_event_id
+            }),
+            serde_json::json!({
+                "type": "assistant.message",
+                "data": {
+                    "messageId": "message-1",
+                    "content": assistant
+                },
+                "id": assistant_event_id,
+                "timestamp": timestamp,
+                "parentId": user_event_id
+            }),
+        ]
+        .into_iter()
+        .map(|value| value.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n"
+    }
+
+    fn write_gemini_project_state(home: &Path, workspace: &Path, slug: &str) -> Result<PathBuf> {
+        let workspace =
+            workspace.canonicalize().context("canonicalize Gemini fixture workspace")?;
+        let workspace_text = workspace.to_str().context("UTF-8 Gemini fixture workspace")?;
+        let project_dir = home.join(".gemini/tmp").join(slug);
+        std::fs::create_dir_all(project_dir.join("chats"))
+            .context("create Gemini fixture chats")?;
+        std::fs::write(project_dir.join(".project_root"), workspace_text)
+            .context("write Gemini fixture project marker")?;
+        let registry_path = home.join(".gemini/projects.json");
+        let mut registry = std::fs::read(&registry_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .unwrap_or_else(|| serde_json::json!({"projects": {}}));
+        registry["projects"][workspace_text] = serde_json::Value::String(slug.to_owned());
+        std::fs::write(&registry_path, serde_json::to_vec(&registry)?)
+            .context("write Gemini fixture project registry")?;
+        Ok(project_dir)
+    }
+
+    fn write_gemini_session(
+        project_dir: &Path,
+        workspace: &Path,
+        session_id: uuid::Uuid,
+        user: &str,
+        assistant: &str,
+    ) -> Result<PathBuf> {
+        let workspace =
+            workspace.canonicalize().context("canonicalize Gemini session workspace")?;
+        let workspace_text = workspace.to_str().context("UTF-8 Gemini session workspace")?;
+        let started_at = chrono::Utc::now();
+        let session_path = project_dir.join("chats").join(format!(
+            "session-{}-{}.jsonl",
+            started_at.format("%Y-%m-%dT%H-%M"),
+            &session_id.to_string()[..8]
+        ));
+        let timestamp = started_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let records = [
+            serde_json::json!({
+                "sessionId": session_id,
+                "projectHash": format!("{:x}", Sha256::digest(workspace_text.as_bytes())),
+                "startTime": timestamp,
+                "lastUpdated": timestamp,
+                "kind": "main"
+            }),
+            serde_json::json!({
+                "id": uuid::Uuid::new_v4(),
+                "timestamp": timestamp,
+                "type": "user",
+                "content": [{"text": user}]
+            }),
+            serde_json::json!({
+                "id": uuid::Uuid::new_v4(),
+                "timestamp": timestamp,
+                "type": "gemini",
+                "content": assistant,
+                "thoughts": [],
+                "tokens": {"input": 100, "output": 50, "total": 150},
+                "model": "gemini-2.5-flash"
+            }),
+        ];
+        let contents = records
+            .into_iter()
+            .map(|record| record.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&session_path, contents).context("write Gemini fixture session")?;
+        Ok(session_path)
+    }
+
+    fn write_qwen_session(
+        runtime_dir: &Path,
+        workspace: &Path,
+        session_id: uuid::Uuid,
+        user: &str,
+        assistant: &str,
+    ) -> Result<PathBuf> {
+        let workspace = workspace.canonicalize().context("canonicalize Qwen fixture workspace")?;
+        let slug = qwen_project_slug(&workspace).context("derive Qwen fixture project slug")?;
+        let chats_dir = runtime_dir.join("projects").join(slug).join("chats");
+        std::fs::create_dir_all(&chats_dir).context("create Qwen fixture chats")?;
+        let session_path = chats_dir.join(format!("{session_id}.jsonl"));
+        let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let user_uuid = uuid::Uuid::new_v4();
+        let telemetry_uuid = uuid::Uuid::new_v4();
+        let attribution_uuid = uuid::Uuid::new_v4();
+        let file_history_uuid = uuid::Uuid::new_v4();
+        let records = [
+            serde_json::json!({
+                "uuid": user_uuid,
+                "parentUuid": null,
+                "sessionId": session_id,
+                "timestamp": timestamp,
+                "type": "user",
+                "cwd": workspace,
+                "version": "0.19.9",
+                "message": {"role": "user", "parts": [{"text": user}]}
+            }),
+            serde_json::json!({
+                "uuid": telemetry_uuid,
+                "parentUuid": user_uuid,
+                "sessionId": session_id,
+                "timestamp": timestamp,
+                "type": "system",
+                "subtype": "ui_telemetry",
+                "cwd": workspace,
+                "version": "0.19.9",
+                "systemPayload": {"uiEvent": {"type": "submit"}}
+            }),
+            serde_json::json!({
+                "uuid": attribution_uuid,
+                "parentUuid": telemetry_uuid,
+                "sessionId": session_id,
+                "timestamp": timestamp,
+                "type": "system",
+                "subtype": "attribution_snapshot",
+                "cwd": workspace,
+                "version": "0.19.9",
+                "systemPayload": {"snapshot": {"promptCount": 1}}
+            }),
+            serde_json::json!({
+                "uuid": file_history_uuid,
+                "parentUuid": attribution_uuid,
+                "sessionId": session_id,
+                "timestamp": timestamp,
+                "type": "system",
+                "subtype": "file_history_snapshot",
+                "cwd": workspace,
+                "version": "0.19.9",
+                "systemPayload": {"snapshots": [{"id": "initial"}]}
+            }),
+            serde_json::json!({
+                "uuid": uuid::Uuid::new_v4(),
+                "parentUuid": file_history_uuid,
+                "sessionId": session_id,
+                "timestamp": timestamp,
+                "type": "assistant",
+                "cwd": workspace,
+                "version": "0.19.9",
+                "model": "qwen3.5-plus",
+                "message": {"role": "model", "parts": [{"text": assistant}]}
+            }),
+        ];
+        let contents = records
+            .into_iter()
+            .map(|record| record.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&session_path, contents).context("write Qwen fixture session")?;
+        Ok(session_path)
+    }
+
     fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
     }
@@ -2617,6 +3392,556 @@ mod tests {
         anyhow::ensure!(
             roots.contains(&PathBuf::from("/home/u/.codex/sessions")),
             "explicit child HOME was ignored: roots={roots:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn gemini_watch_root_prefers_explicit_gemini_cli_home() -> Result<()> {
+        let log = RecorderIngestTestLog::new("gemini-watch-root-explicit-cli-home")?;
+        let roots = native_session_watch_roots(
+            &AgentType::Gemini,
+            &env(&[
+                ("GEMINI_CLI_HOME", "/launch/gemini-home"),
+                ("HOME", "/launch/home-that-must-not-win"),
+                ("USERPROFILE", r"C:\Users\that-must-not-win"),
+            ]),
+        );
+        log.append(format!("roots={roots:?}"))?;
+        anyhow::ensure!(
+            roots == vec![PathBuf::from("/launch/gemini-home/.gemini/tmp")],
+            "GEMINI_CLI_HOME did not take exclusive precedence over HOME/ambient state: \
+             roots={roots:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn gemini_watch_root_and_metadata_follow_current_project_registry() -> Result<()> {
+        let log = RecorderIngestTestLog::new("gemini-current-project-registry-metadata")?;
+        let temp = tempfile::TempDir::new().context("create Gemini metadata fixture")?;
+        let home = temp.path().join("home");
+        let workspace = temp.path().join("workspace");
+        let foreign_workspace = temp.path().join("foreign-workspace");
+        std::fs::create_dir_all(&home).context("create Gemini fixture home")?;
+        std::fs::create_dir(&workspace).context("create Gemini fixture workspace")?;
+        std::fs::create_dir(&foreign_workspace).context("create foreign Gemini workspace")?;
+        let home_text = home.to_str().context("UTF-8 Gemini fixture home")?;
+        let roots = native_session_watch_roots(&AgentType::Gemini, &env(&[("HOME", home_text)]));
+        let project = write_gemini_project_state(&home, &workspace, "workspace")?;
+        let session_id = uuid::Uuid::new_v4();
+        let session = write_gemini_session(
+            &project,
+            &workspace,
+            session_id,
+            "What is 2+2?",
+            "The answer is 4.",
+        )?;
+        let launch_started_at = SystemTime::now()
+            .checked_sub(Duration::from_secs(1))
+            .context("construct Gemini launch boundary")?;
+        let owned = native_session_file_matching_metadata(
+            &session,
+            &AgentType::Gemini,
+            &workspace,
+            launch_started_at,
+        );
+        let foreign = native_session_file_matching_metadata(
+            &session,
+            &AgentType::Gemini,
+            &foreign_workspace,
+            launch_started_at,
+        );
+        log.append(format!(
+            "roots={roots:?}\nsession={}\nowned={owned:?}\nforeign={foreign:?}",
+            session.display()
+        ))?;
+        anyhow::ensure!(
+            agent_has_recorder_session_watcher(&AgentType::Gemini)
+                && roots == vec![home.join(".gemini/tmp")]
+                && is_native_session_file(&session, &AgentType::Gemini)
+                && owned.as_ref().and_then(|metadata| metadata.session_id.as_deref())
+                    == Some(session_id.to_string().as_str())
+                && owned.as_ref().and_then(|metadata| metadata.cwd.as_deref())
+                    == Some(workspace.canonicalize()?.as_path())
+                && foreign.is_none(),
+            "Gemini recorder metadata did not enforce the current project ownership chain; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gemini_metadata_rejects_linked_special_and_replaced_ownership_files() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::symlink;
+
+        let log = RecorderIngestTestLog::new("gemini-linked-special-ownership-rejection")?;
+        let temp = tempfile::TempDir::new().context("create Gemini link fixture")?;
+        let home = temp.path().join("home");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&home).context("create Gemini link home")?;
+        std::fs::create_dir(&workspace).context("create Gemini link workspace")?;
+        let project = write_gemini_project_state(&home, &workspace, "workspace")?;
+        let session_id = uuid::Uuid::new_v4();
+        let session = write_gemini_session(&project, &workspace, session_id, "owned", "answer")?;
+        let launch_started_at = SystemTime::now()
+            .checked_sub(Duration::from_secs(1))
+            .context("construct Gemini link launch boundary")?;
+        let matches = |path: &Path| {
+            native_session_file_matches_launch_filters(
+                path,
+                &AgentType::Gemini,
+                &workspace,
+                launch_started_at,
+            )
+        };
+        anyhow::ensure!(
+            matches(&session),
+            "valid Gemini fixture was rejected; {}",
+            log.failure_hint()
+        );
+
+        let hard_link_path = temp.path().join("gemini-session-hard-link");
+        std::fs::hard_link(&session, &hard_link_path).context("create Gemini hard link")?;
+        let hard_link_rejected = !matches(&session);
+        std::fs::remove_file(&hard_link_path).context("remove Gemini hard link")?;
+
+        let marker = project.join(".project_root");
+        let external_marker = temp.path().join("external-project-root");
+        std::fs::write(
+            &external_marker,
+            workspace.canonicalize()?.as_os_str().as_bytes(),
+        )
+        .context("write external Gemini marker")?;
+        std::fs::remove_file(&marker).context("remove Gemini project marker")?;
+        symlink(&external_marker, &marker).context("link Gemini project marker")?;
+        let marker_link_rejected = !matches(&session);
+        std::fs::remove_file(&marker).context("remove linked Gemini project marker")?;
+        std::fs::write(&marker, workspace.canonicalize()?.as_os_str().as_bytes())
+            .context("restore Gemini project marker")?;
+
+        let external_session = temp.path().join("external-session.jsonl");
+        std::fs::copy(&session, &external_session).context("copy external Gemini session")?;
+        std::fs::remove_file(&session).context("remove owned Gemini session")?;
+        symlink(&external_session, &session).context("link Gemini session source")?;
+        let session_link_rejected = !matches(&session);
+        std::fs::remove_file(&session).context("remove linked Gemini session")?;
+
+        let fifo_id = uuid::Uuid::new_v4();
+        let fifo = project.join("chats").join(format!(
+            "session-{}-{}.jsonl",
+            chrono::Utc::now().format("%Y-%m-%dT%H-%M"),
+            &fifo_id.to_string()[..8]
+        ));
+        let fifo_path = std::ffi::CString::new(fifo.as_os_str().as_bytes())?;
+        let mkfifo_result = unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) };
+        anyhow::ensure!(
+            mkfifo_result == 0,
+            "create Gemini FIFO: {}",
+            io::Error::last_os_error()
+        );
+        let fifo_rejected = !matches(&fifo);
+        let external_contents = std::fs::read_to_string(&external_session)?;
+        log.append(format!(
+            "hard_link_rejected={hard_link_rejected}\nmarker_link_rejected={marker_link_rejected}\n\
+             session_link_rejected={session_link_rejected}\nfifo_rejected={fifo_rejected}\n\
+             external_session_bytes={}",
+            external_contents.len()
+        ))?;
+        anyhow::ensure!(
+            hard_link_rejected
+                && marker_link_rejected
+                && session_link_rejected
+                && fifo_rejected
+                && external_contents.contains("owned"),
+            "Gemini recorder ownership accepted a linked/special source; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gemini_recorder_watcher_projects_one_owned_turn_and_fails_closed_on_ambiguity()
+    -> Result<()> {
+        let log = RecorderIngestTestLog::new("gemini-owned-turn-and-ambiguity")?;
+        let temp = tempfile::TempDir::new().context("create Gemini watcher fixture")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).context("create Gemini watcher workspace")?;
+
+        let run_workspace = workspace.clone();
+        let run = move |home: PathBuf, ambiguous: bool| {
+            let workspace = run_workspace.clone();
+            async move {
+                std::fs::create_dir_all(&home).context("create Gemini watcher home")?;
+                let home_text = home.to_str().context("UTF-8 Gemini watcher home")?;
+                let plan = prepare_recorder_session_watcher(
+                    &AgentType::Gemini,
+                    &env(&[("HOME", home_text)]),
+                    &workspace,
+                )?;
+                let project = write_gemini_project_state(&home, &workspace, "workspace")?;
+                let first = write_gemini_session(
+                    &project,
+                    &workspace,
+                    uuid::Uuid::new_v4(),
+                    "What is 2+2?",
+                    "The answer is 4.",
+                )?;
+                let second = ambiguous
+                    .then(|| {
+                        write_gemini_session(
+                            &project,
+                            &workspace,
+                            uuid::Uuid::new_v4(),
+                            "second independent turn",
+                            "must not be projected",
+                        )
+                    })
+                    .transpose()?;
+                let stop = Arc::new(AtomicBool::new(false));
+                let mut receiver =
+                    spawn_recorder_session_watcher(AgentType::Gemini, plan, Arc::clone(&stop))
+                        .context("Gemini recorder watcher was not registered")?;
+                let received: std::result::Result<Vec<SessionFileEvent>, String> = if ambiguous {
+                    match tokio::time::timeout(Duration::from_millis(900), receiver.recv()).await {
+                        Ok(Some(event)) => Ok(vec![event]),
+                        Ok(None) => Ok(Vec::new()),
+                        Err(error) => Err(error.to_string()),
+                    }
+                } else {
+                    match tokio::time::timeout(Duration::from_secs(4), async {
+                        let mut events = Vec::new();
+                        while events.len() < 3 {
+                            let event = receiver
+                                .recv()
+                                .await
+                                .context("Gemini recorder watcher channel closed")?;
+                            events.push(event);
+                        }
+                        Result::<Vec<SessionFileEvent>>::Ok(events)
+                    })
+                    .await
+                    {
+                        Ok(Ok(events)) => Ok(events),
+                        Ok(Err(error)) => Err(format!("{error:#}")),
+                        Err(error) => Err(error.to_string()),
+                    }
+                };
+                stop.store(true, Ordering::Relaxed);
+                let drained = tokio::time::timeout(Duration::from_secs(3), async {
+                    while receiver.recv().await.is_some() {}
+                })
+                .await;
+                Ok::<_, anyhow::Error>((first, second, received, drained))
+            }
+        };
+
+        let owned = run(temp.path().join("owned-home"), false).await?;
+        let ambiguous = run(temp.path().join("ambiguous-home"), true).await?;
+        log.append(format!("owned={owned:#?}\nambiguous={ambiguous:#?}"))?;
+        let owned_events = owned
+            .2
+            .map_err(|error| anyhow::anyhow!("owned Gemini watcher failed: {error}"))?;
+        anyhow::ensure!(
+            owned.3.is_ok()
+                && owned_events.len() == 3
+                && matches!(
+                    &owned_events[0].entry_type,
+                    SessionEntryType::SessionHeader { session_id, cwd, .. }
+                        if !session_id.is_empty() && cwd.is_empty()
+                )
+                && matches!(
+                    &owned_events[1].entry_type,
+                    SessionEntryType::UserMessage { content } if content == "What is 2+2?"
+                )
+                && matches!(
+                    &owned_events[2].entry_type,
+                    SessionEntryType::AgentMessage { content, is_thinking: false }
+                        if content == "The answer is 4."
+                )
+                && ambiguous.2.is_err()
+                && ambiguous.3.is_ok(),
+            "Gemini recorder watcher did not project exactly one owned turn or reject ambiguity; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn qwen_runtime_override_and_metadata_bind_exact_session_workspace() -> Result<()> {
+        let log = RecorderIngestTestLog::new("qwen-runtime-and-ownership-metadata")?;
+        let roots = native_session_watch_roots(
+            &AgentType::Qwen,
+            &env(&[
+                ("QWEN_RUNTIME_DIR", "/launch/qwen-runtime"),
+                ("HOME", "/launch/home-that-must-not-win"),
+                ("USERPROFILE", r"C:\Users\that-must-not-win"),
+            ]),
+        );
+        let qwen_home_roots = native_session_watch_roots(
+            &AgentType::Qwen,
+            &env(&[
+                ("QWEN_HOME", "/launch/qwen-home"),
+                ("HOME", "/launch/home-that-must-not-win"),
+            ]),
+        );
+        let temp = tempfile::TempDir::new().context("create Qwen metadata fixture")?;
+        let workspace = temp.path().join("workspace.with-punctuation");
+        let foreign_workspace = temp.path().join("foreign-workspace");
+        let runtime = temp.path().join("runtime");
+        std::fs::create_dir(&workspace).context("create Qwen fixture workspace")?;
+        std::fs::create_dir(&foreign_workspace).context("create foreign Qwen workspace")?;
+        let session_id = uuid::Uuid::new_v4();
+        let session = write_qwen_session(
+            &runtime,
+            &workspace,
+            session_id,
+            "Qwen prompt: punctuation !?[]{}",
+            "Qwen exact answer.",
+        )?;
+        let launch_started_at = SystemTime::now()
+            .checked_sub(Duration::from_secs(1))
+            .context("construct Qwen launch boundary")?;
+        let owned = native_session_file_matching_metadata(
+            &session,
+            &AgentType::Qwen,
+            &workspace,
+            launch_started_at,
+        );
+        let foreign = native_session_file_matching_metadata(
+            &session,
+            &AgentType::Qwen,
+            &foreign_workspace,
+            launch_started_at,
+        );
+        let uppercase_name = session.with_file_name(format!(
+            "{}.jsonl",
+            session_id.to_string().to_ascii_uppercase()
+        ));
+        log.append(format!(
+            "roots={roots:?}\nqwen_home_roots={qwen_home_roots:?}\nsession={}\nowned={owned:?}\nforeign={foreign:?}\nuppercase={}",
+            session.display(),
+            uppercase_name.display()
+        ))?;
+        anyhow::ensure!(
+            roots == vec![PathBuf::from("/launch/qwen-runtime/projects")],
+            "QWEN_RUNTIME_DIR did not take exclusive runtime-base precedence: {roots:?}; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            qwen_home_roots == vec![PathBuf::from("/launch/qwen-home/projects")]
+                && qwen_project_slug_text(r"C:\Work\Kelvin", true) == "c--work-kelvin"
+                && agent_has_recorder_session_watcher(&AgentType::Qwen)
+                && is_native_session_file(&session, &AgentType::Qwen)
+                && !is_native_session_file(&uppercase_name, &AgentType::Qwen)
+                && owned.as_ref().and_then(|metadata| metadata.session_id.as_deref())
+                    == Some(session_id.to_string().as_str())
+                && owned.as_ref().and_then(|metadata| metadata.cwd.as_deref())
+                    == Some(workspace.canonicalize()?.as_path())
+                && foreign.is_none(),
+            "Qwen ownership did not bind the canonical path, session UUID, cwd, and start time; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn qwen_metadata_rejects_links_special_files_and_source_replacement() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::symlink;
+
+        let log = RecorderIngestTestLog::new("qwen-source-identity-rejection")?;
+        let temp = tempfile::TempDir::new().context("create Qwen source fixture")?;
+        let workspace = temp.path().join("workspace");
+        let runtime = temp.path().join("runtime");
+        std::fs::create_dir(&workspace).context("create Qwen source workspace")?;
+        let session_id = uuid::Uuid::new_v4();
+        let session = write_qwen_session(
+            &runtime,
+            &workspace,
+            session_id,
+            "owned prompt",
+            "owned answer",
+        )?;
+        let launch_started_at = SystemTime::now()
+            .checked_sub(Duration::from_secs(1))
+            .context("construct Qwen source launch boundary")?;
+        let matches = |path: &Path| {
+            native_session_file_matches_launch_filters(
+                path,
+                &AgentType::Qwen,
+                &workspace,
+                launch_started_at,
+            )
+        };
+        anyhow::ensure!(
+            matches(&session),
+            "valid Qwen fixture was rejected; {}",
+            log.failure_hint()
+        );
+        let source_proof = native_session_file_source_proof(
+            &session,
+            &AgentType::Qwen,
+            &workspace,
+            launch_started_at,
+        )
+        .context("capture Qwen source proof")?;
+
+        let hard_link = temp.path().join("qwen-session-hard-link");
+        std::fs::hard_link(&session, &hard_link).context("create Qwen session hard link")?;
+        let hard_link_rejected = !matches(&session);
+        std::fs::remove_file(&hard_link).context("remove Qwen session hard link")?;
+
+        let original = std::fs::read(&session).context("read Qwen source")?;
+        let external = temp.path().join("external-qwen-session.jsonl");
+        std::fs::write(&external, &original).context("write external Qwen source")?;
+        std::fs::remove_file(&session).context("remove Qwen source before symlink")?;
+        symlink(&external, &session).context("link Qwen source")?;
+        let symlink_rejected = !matches(&session);
+        std::fs::remove_file(&session).context("remove linked Qwen source")?;
+
+        let replacement = session.with_extension("replacement");
+        std::fs::write(&replacement, &original).context("write Qwen replacement")?;
+        std::fs::rename(&replacement, &session).context("install Qwen replacement")?;
+        let replacement_still_valid = matches(&session);
+        let pinned_identity_rejected =
+            !source_proof.still_matches(&session, &AgentType::Qwen, &workspace, launch_started_at);
+
+        let fifo_id = uuid::Uuid::new_v4();
+        let fifo = session.with_file_name(format!("{fifo_id}.jsonl"));
+        let fifo_path = std::ffi::CString::new(fifo.as_os_str().as_bytes())?;
+        let mkfifo_result = unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) };
+        anyhow::ensure!(
+            mkfifo_result == 0,
+            "create Qwen FIFO: {}",
+            io::Error::last_os_error()
+        );
+        let fifo_rejected = !matches(&fifo);
+        log.append(format!(
+            "hard_link_rejected={hard_link_rejected}\nsymlink_rejected={symlink_rejected}\n\
+             replacement_still_valid={replacement_still_valid}\n\
+             pinned_identity_rejected={pinned_identity_rejected}\nfifo_rejected={fifo_rejected}"
+        ))?;
+        anyhow::ensure!(
+            hard_link_rejected
+                && symlink_rejected
+                && replacement_still_valid
+                && pinned_identity_rejected
+                && fifo_rejected,
+            "Qwen discovery accepted a linked/special source or retained a replaced identity; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn qwen_recorder_projects_exact_owned_turn_and_rejects_ambiguity() -> Result<()> {
+        let log = RecorderIngestTestLog::new("qwen-owned-turn-and-ambiguity")?;
+        let temp = tempfile::TempDir::new().context("create Qwen watcher fixture")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).context("create Qwen watcher workspace")?;
+
+        let run_workspace = workspace.clone();
+        let run = move |runtime: PathBuf, ambiguous: bool| {
+            let workspace = run_workspace.clone();
+            async move {
+                let runtime_text = runtime.to_str().context("UTF-8 Qwen runtime")?;
+                let plan = prepare_recorder_session_watcher(
+                    &AgentType::Qwen,
+                    &env(&[("QWEN_RUNTIME_DIR", runtime_text)]),
+                    &workspace,
+                )?;
+                let first = write_qwen_session(
+                    &runtime,
+                    &workspace,
+                    uuid::Uuid::new_v4(),
+                    "Qwen owned prompt !?[]{}",
+                    "Qwen owned answer.",
+                )?;
+                let second = ambiguous
+                    .then(|| {
+                        write_qwen_session(
+                            &runtime,
+                            &workspace,
+                            uuid::Uuid::new_v4(),
+                            "Qwen competing prompt",
+                            "must not be projected",
+                        )
+                    })
+                    .transpose()?;
+                let stop = Arc::new(AtomicBool::new(false));
+                let mut receiver =
+                    spawn_recorder_session_watcher(AgentType::Qwen, plan, Arc::clone(&stop))
+                        .context("Qwen recorder watcher was not registered")?;
+                let received: std::result::Result<Vec<SessionFileEvent>, String> = if ambiguous {
+                    match tokio::time::timeout(Duration::from_millis(900), receiver.recv()).await {
+                        Ok(Some(event)) => Ok(vec![event]),
+                        Ok(None) => Ok(Vec::new()),
+                        Err(error) => Err(error.to_string()),
+                    }
+                } else {
+                    match tokio::time::timeout(Duration::from_secs(4), async {
+                        let mut events = Vec::new();
+                        while events.len() < 2 {
+                            events.push(
+                                receiver
+                                    .recv()
+                                    .await
+                                    .context("Qwen recorder watcher channel closed")?,
+                            );
+                        }
+                        Result::<Vec<SessionFileEvent>>::Ok(events)
+                    })
+                    .await
+                    {
+                        Ok(Ok(events)) => Ok(events),
+                        Ok(Err(error)) => Err(format!("{error:#}")),
+                        Err(error) => Err(error.to_string()),
+                    }
+                };
+                let unexpected = if ambiguous {
+                    None
+                } else {
+                    Some(tokio::time::timeout(Duration::from_millis(400), receiver.recv()).await)
+                };
+                stop.store(true, Ordering::Relaxed);
+                drop(receiver);
+                Ok::<_, anyhow::Error>((first, second, received, unexpected))
+            }
+        };
+
+        let owned = run(temp.path().join("owned-runtime"), false).await?;
+        let ambiguous = run(temp.path().join("ambiguous-runtime"), true).await?;
+        log.append(format!("owned={owned:#?}\nambiguous={ambiguous:#?}"))?;
+        let owned_events =
+            owned.2.map_err(|error| anyhow::anyhow!("Qwen owned watcher failed: {error}"))?;
+        anyhow::ensure!(
+            owned_events.len() == 2
+                && matches!(
+                    &owned_events[0].entry_type,
+                    SessionEntryType::UserMessage { content }
+                        if content == "Qwen owned prompt !?[]{}"
+                )
+                && matches!(
+                    &owned_events[1].entry_type,
+                    SessionEntryType::AgentMessage { content, is_thinking: false }
+                        if content == "Qwen owned answer."
+                )
+                && owned.3.is_some_and(|unexpected| unexpected.is_err())
+                && ambiguous.2.is_err(),
+            "Qwen recorder did not emit one exact ordered turn or reject ambiguity; {}",
             log.failure_hint()
         );
         log.append("result=ok")?;
@@ -2666,6 +3991,21 @@ mod tests {
                 PathBuf::from("/launch/ah-home/agents/grok/.grok/sessions"),
             ),
             (
+                AgentType::Gemini,
+                PathBuf::from("/launch/child-home/.gemini/tmp"),
+                PathBuf::from("/launch/ah-home/agents/gemini/.gemini/tmp"),
+            ),
+            (
+                AgentType::Qwen,
+                PathBuf::from("/launch/child-home/.qwen/projects"),
+                PathBuf::from("/launch/ah-home/agents/qwen/.qwen/projects"),
+            ),
+            (
+                AgentType::Copilot,
+                PathBuf::from("/launch/child-home/.copilot/session-state"),
+                PathBuf::from("/launch/ah-home/agents/copilot/.copilot/session-state"),
+            ),
+            (
                 AgentType::AntiGravity,
                 PathBuf::from("/launch/child-home/.gemini/antigravity-cli/brain"),
                 PathBuf::from("/launch/ah-home/agents/agy/.gemini/antigravity-cli/brain"),
@@ -2693,6 +4033,244 @@ mod tests {
                 log.failure_hint()
             );
         }
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn copilot_root_and_file_filter_follow_installed_1_0_40_layout() -> Result<()> {
+        let log = RecorderIngestTestLog::new("copilot-root-and-file-filter")?;
+        let roots = native_session_watch_roots(
+            &AgentType::Copilot,
+            &env(&[
+                ("COPILOT_HOME", "/isolated/copilot-root"),
+                ("HOME", "/home/that-must-not-win"),
+                ("USERPROFILE", r"C:\Users\that-must-not-win"),
+                ("XDG_CONFIG_HOME", "/xdg/config-that-must-not-win"),
+                ("XDG_STATE_HOME", "/xdg/state-that-must-not-win"),
+            ]),
+        );
+        let root = PathBuf::from("/isolated/copilot-root/session-state");
+        let valid = root.join("40000000-0000-4000-8000-000000000001").join("events.jsonl");
+        let metadata = valid.with_file_name("workspace.yaml");
+        let wrong_name = valid.with_file_name("other.jsonl");
+        let wrong_id = root.join("not-a-uuid/events.jsonl");
+        log.append(format!(
+            "roots={roots:?}\nvalid={}\nmetadata={}\nwrong_name={}\nwrong_id={}",
+            valid.display(),
+            metadata.display(),
+            wrong_name.display(),
+            wrong_id.display()
+        ))?;
+
+        anyhow::ensure!(
+            roots == vec![root],
+            "Copilot live root did not give COPILOT_HOME exclusive precedence: {roots:?}; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            agent_has_recorder_session_watcher(&AgentType::Copilot)
+                && is_native_session_file(&valid, &AgentType::Copilot)
+                && !is_native_session_file(&metadata, &AgentType::Copilot)
+                && !is_native_session_file(&wrong_name, &AgentType::Copilot)
+                && !is_native_session_file(&wrong_id, &AgentType::Copilot),
+            "Copilot discovery admitted a non-events.jsonl source; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn copilot_ownership_requires_matching_header_path_workspace_and_start_time() -> Result<()> {
+        let log = RecorderIngestTestLog::new("copilot-ownership-metadata")?;
+        let temp = tempfile::TempDir::new().context("create Copilot ownership fixture")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).context("create Copilot ownership workspace")?;
+        let root = temp.path().join(".copilot/session-state");
+        let valid_id = uuid::Uuid::new_v4().to_string();
+        let valid = root.join(&valid_id).join("events.jsonl");
+        std::fs::create_dir_all(valid.parent().context("valid events parent")?)?;
+        std::fs::write(
+            &valid,
+            copilot_session(&workspace, &valid_id, "VALID_USER", "VALID_ASSISTANT"),
+        )?;
+        let cutoff = SystemTime::now() - Duration::from_secs(1);
+        let metadata =
+            native_session_file_matching_metadata(&valid, &AgentType::Copilot, &workspace, cutoff);
+
+        let mismatch_id = uuid::Uuid::new_v4().to_string();
+        let mismatch = root.join(&mismatch_id).join("events.jsonl");
+        std::fs::create_dir_all(mismatch.parent().context("mismatch events parent")?)?;
+        std::fs::write(
+            &mismatch,
+            copilot_session(&workspace, &valid_id, "MISMATCH", "MISMATCH"),
+        )?;
+
+        let malformed_id = uuid::Uuid::new_v4().to_string();
+        let malformed = root.join(&malformed_id).join("events.jsonl");
+        std::fs::create_dir_all(malformed.parent().context("malformed events parent")?)?;
+        std::fs::write(
+            &malformed,
+            br#"{"type":"session.start","data":{"sessionId":"unterminated"#,
+        )?;
+
+        let no_cwd_id = uuid::Uuid::new_v4().to_string();
+        let no_cwd = root.join(&no_cwd_id).join("events.jsonl");
+        std::fs::create_dir_all(no_cwd.parent().context("no-cwd events parent")?)?;
+        let mut no_cwd_start = serde_json::from_str::<serde_json::Value>(
+            copilot_session(&workspace, &no_cwd_id, "NO_CWD", "NO_CWD")
+                .lines()
+                .next()
+                .context("Copilot start fixture")?,
+        )?;
+        no_cwd_start["data"]
+            .as_object_mut()
+            .context("Copilot start data object")?
+            .remove("context");
+        std::fs::write(&no_cwd, format!("{no_cwd_start}\n"))?;
+
+        let mismatch_metadata = native_session_file_matching_metadata(
+            &mismatch,
+            &AgentType::Copilot,
+            &workspace,
+            cutoff,
+        );
+        let malformed_metadata = native_session_file_matching_metadata(
+            &malformed,
+            &AgentType::Copilot,
+            &workspace,
+            cutoff,
+        );
+        let no_cwd_metadata =
+            native_session_file_matching_metadata(&no_cwd, &AgentType::Copilot, &workspace, cutoff);
+        log.append(format!(
+            "valid={metadata:?}\nmismatch={mismatch_metadata:?}\nmalformed={malformed_metadata:?}\nno_cwd={no_cwd_metadata:?}"
+        ))?;
+        anyhow::ensure!(
+            metadata.as_ref().and_then(|metadata| metadata.session_id.as_deref())
+                == Some(valid_id.as_str()),
+            "valid Copilot ownership metadata was rejected: {metadata:?}; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            mismatch_metadata.is_none()
+                && malformed_metadata.is_none()
+                && no_cwd_metadata.is_none(),
+            "invalid Copilot ownership metadata was accepted; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn copilot_recorder_discovers_only_new_launch_owned_events_jsonl() -> Result<()> {
+        let log = RecorderIngestTestLog::new("copilot-recorder-launch-isolation")?;
+        let temp = tempfile::TempDir::new().context("create Copilot recorder fixture")?;
+        let workspace = temp.path().join("workspace");
+        let foreign_workspace = temp.path().join("foreign-workspace");
+        let copilot_home = temp.path().join("copilot-home");
+        let root = copilot_home.join("session-state");
+        std::fs::create_dir_all(&workspace).context("create target workspace")?;
+        std::fs::create_dir_all(&foreign_workspace).context("create foreign workspace")?;
+        std::fs::create_dir_all(&root).context("create Copilot session-state root")?;
+
+        let historical_id = uuid::Uuid::new_v4().to_string();
+        let historical = root.join(&historical_id).join("events.jsonl");
+        std::fs::create_dir_all(historical.parent().context("historical parent")?)?;
+        std::fs::write(
+            &historical,
+            copilot_session(
+                &workspace,
+                &historical_id,
+                "HISTORICAL_USER",
+                "HISTORICAL_ASSISTANT",
+            ),
+        )?;
+
+        let watcher_env = env(&[(
+            "COPILOT_HOME",
+            copilot_home.to_str().context("UTF-8 Copilot home")?,
+        )]);
+        let plan = prepare_recorder_session_watcher(&AgentType::Copilot, &watcher_env, &workspace)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events = spawn_recorder_session_watcher(AgentType::Copilot, plan, stop.clone())
+            .context("Copilot recorder watcher unavailable")?;
+
+        let foreign_id = uuid::Uuid::new_v4().to_string();
+        let foreign = root.join(&foreign_id).join("events.jsonl");
+        std::fs::create_dir_all(foreign.parent().context("foreign parent")?)?;
+        std::fs::write(
+            &foreign,
+            copilot_session(
+                &foreign_workspace,
+                &foreign_id,
+                "FOREIGN_USER",
+                "FOREIGN_ASSISTANT",
+            ),
+        )?;
+
+        let target_id = uuid::Uuid::new_v4().to_string();
+        let target_dir = root.join(&target_id);
+        let target = target_dir.join("events.jsonl");
+        std::fs::create_dir_all(&target_dir).context("target session parent")?;
+        std::fs::write(target_dir.join("workspace.yaml"), "cwd: foreign\n")?;
+        std::fs::write(
+            &target,
+            copilot_session(&workspace, &target_id, "TARGET_USER", "TARGET_ASSISTANT"),
+        )?;
+
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while received.len() < 3 {
+                let Some(event) = events.recv().await else {
+                    break;
+                };
+                received.push(event);
+            }
+        })
+        .await
+        .with_context(|| format!("wait for Copilot recorder events; {}", log.failure_hint()))?;
+        let unexpected = tokio::time::timeout(Duration::from_millis(500), events.recv()).await;
+        log.append(format!(
+            "historical={}\nforeign={}\ntarget={}\nreceived={received:#?}\nunexpected={unexpected:?}",
+            historical.display(),
+            foreign.display(),
+            target.display()
+        ))?;
+        anyhow::ensure!(
+            received.len() == 3
+                && matches!(
+                    &received[0].entry_type,
+                    SessionEntryType::SessionHeader { session_id, cwd, .. }
+                        if session_id == &target_id && Path::new(cwd) == workspace
+                )
+                && matches!(
+                    &received[1].entry_type,
+                    SessionEntryType::UserMessage { content } if content == "TARGET_USER"
+                )
+                && matches!(
+                    &received[2].entry_type,
+                    SessionEntryType::AgentMessage { content, is_thinking: false }
+                        if content == "TARGET_ASSISTANT"
+                ),
+            "Copilot recorder did not emit the exact target semantic stream: {received:#?}; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            unexpected.is_err()
+                && received.iter().all(|event| {
+                    !event
+                        .raw_json
+                        .as_deref()
+                        .is_some_and(|raw| raw.contains("HISTORICAL_") || raw.contains("FOREIGN_"))
+                }),
+            "historical/foreign Copilot data crossed the recorder boundary; {}",
+            log.failure_hint()
+        );
+        stop.store(true, Ordering::Relaxed);
+        drop(events);
         log.append("result=ok")?;
         Ok(())
     }
@@ -2743,6 +4321,27 @@ mod tests {
         anyhow::ensure!(
             normalized.ends_with(expected_tail),
             "goose session store {normalized} does not end with {expected_tail}; {}",
+            log.failure_hint()
+        );
+
+        let explicit_path_root = PathBuf::from("/launch/isolated-goose-root");
+        let explicit_roots = native_session_watch_roots(
+            &AgentType::Goose,
+            &env(&[
+                (GOOSE_PATH_ROOT_ENV_VAR, "/launch/isolated-goose-root"),
+                ("HOME", "/developer/home-that-must-not-win"),
+                ("XDG_DATA_HOME", "/developer/xdg-that-must-not-win"),
+                ("APPDATA", "/developer/appdata-that-must-not-win"),
+            ]),
+        );
+        let expected_explicit = goose_sessions_dir_under_path_root(&explicit_path_root);
+        log.append(format!(
+            "explicit_path_root={} explicit_roots={explicit_roots:?}",
+            explicit_path_root.display()
+        ))?;
+        anyhow::ensure!(
+            explicit_roots == vec![expected_explicit],
+            "GOOSE_PATH_ROOT did not take exclusive precedence over lower state roots: {explicit_roots:?}; {}",
             log.failure_hint()
         );
 
@@ -3962,6 +5561,51 @@ mod tests {
         anyhow::ensure!(
             !accepted,
             "replacement inherited the original source proof; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn same_size_copilot_replacement_cannot_inherit_recorder_source_proof() -> Result<()> {
+        let log = RecorderIngestTestLog::new("copilot-same-size-replacement-source-proof")?;
+        let temp = tempfile::TempDir::new().context("create Copilot replacement fixture")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).context("create Copilot replacement workspace")?;
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let session_dir = temp.path().join("session-state").join(&session_id);
+        let events = session_dir.join("events.jsonl");
+        let replacement = session_dir.join("events.replacement");
+        std::fs::create_dir_all(&session_dir).context("create Copilot replacement session")?;
+        let original = copilot_session(&workspace, &session_id, "TARGET_USER_A", "TARGET_REPLY_A");
+        let rotated = copilot_session(&workspace, &session_id, "ALIEN__USER_B", "ALIEN__REPLY_B");
+        anyhow::ensure!(
+            original.len() == rotated.len(),
+            "same-size replacement fixture diverged; {}",
+            log.failure_hint()
+        );
+        std::fs::write(&events, original).context("write original Copilot events")?;
+        let launch_started_at = SystemTime::now() - Duration::from_secs(1);
+        let proof = native_session_file_source_proof(
+            &events,
+            &AgentType::Copilot,
+            &workspace,
+            launch_started_at,
+        )
+        .context("establish original Copilot source proof")?;
+        std::fs::write(&replacement, rotated).context("write replacement Copilot events")?;
+        std::fs::remove_file(&events).context("remove original Copilot events")?;
+        std::fs::rename(&replacement, &events).context("replace Copilot events path")?;
+        let still_matches =
+            proof.still_matches(&events, &AgentType::Copilot, &workspace, launch_started_at);
+        log.append(format!(
+            "events={}\nsession_id={session_id}\nproof={proof:?}\nstill_matches={still_matches}",
+            events.display()
+        ))?;
+        anyhow::ensure!(
+            !still_matches,
+            "same-size Copilot replacement inherited pinned recorder trust; {}",
             log.failure_hint()
         );
         log.append("result=ok")?;

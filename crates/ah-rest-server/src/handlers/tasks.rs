@@ -773,6 +773,24 @@ fn default_api_style_for_agent(software: AgentSoftware) -> LlmApiStyle {
     }
 }
 
+/// Reject any attempt to put the server's in-process provenance marker on the
+/// public task wire, independent of the submitted value's JSON type.
+///
+/// `LlmProviderConfig` itself skips this field during deserialization so every
+/// other typed request/persistence boundary is non-forgeable. This explicit
+/// check gives the task endpoint a useful fixed diagnostic instead of silently
+/// accepting metadata that can never take effect.
+fn request_claims_server_owned_provider_provenance(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|body| {
+            body.get("llmProvider")
+                .and_then(serde_json::Value::as_object)
+                .map(|provider| provider.contains_key("apiKeyIsPlaceholder"))
+        })
+        .unwrap_or(false)
+}
+
 // =============================================================================
 // Task Endpoints
 // =============================================================================
@@ -820,6 +838,12 @@ pub async fn create_task(
         tracing::info!("Request body contains acpStdioLaunchCommand");
     } else {
         tracing::debug!("Request body does NOT contain acpStdioLaunchCommand");
+    }
+    if request_claims_server_owned_provider_provenance(&body_bytes) {
+        return Err(ServerError::BadRequest(
+            "llmProvider.apiKeyIsPlaceholder is server-managed and cannot be supplied by a task caller"
+                .to_string(),
+        ));
     }
     let request: CreateTaskRequest = serde_json::from_slice(&body_bytes).map_err(|e| {
         tracing::error!(error = %e, body_len = body_bytes.len(), "Failed to deserialize CreateTaskRequest");
@@ -896,6 +920,7 @@ pub async fn create_task(
                 // precedence for a proxied agent".
                 api_key: ah_agents::llm_credentials::REST_DEFAULT_PROVIDER_PLACEHOLDER_KEY
                     .to_string(),
+                api_key_is_placeholder: true,
                 // The operator's `execution.default_model`, not `None`.
                 //
                 // For most agents the model is optional and the endpoint
@@ -3699,6 +3724,7 @@ pub async fn get_task_sessions(
                 starting_point_fallback_reason: s.starting_point_fallback_reason,
                 head_snapshot: s.head_snapshot,
                 prompt: Some(s.task.prompt),
+                result: task_session_result(&s.task.labels, &s.status),
                 labels: s.task.labels,
             }
         })
@@ -3709,6 +3735,33 @@ pub async fn get_task_sessions(
         sessions: session_infos,
         total,
     }))
+}
+
+/// A session's VALIDATED result, or `None`.
+///
+/// `None` covers three cases that a Manager must not have to distinguish by
+/// guessing: the session submitted nothing, its submissions never satisfied its
+/// `outputSchema`, or it did not succeed. The last is why `status` is read here
+/// rather than trusting the stored value alone — a session that recorded a
+/// conforming result and then crashed did not succeed, and its half-finished
+/// answer must not be readable as the session's output.
+///
+/// The value is server-written (`handlers::sdk::submit_result`) and was
+/// validated before it was stored, so nothing unvalidated can surface here.
+fn task_session_result(
+    labels: &HashMap<String, String>,
+    status: &ah_rest_api_contract::SessionStatus,
+) -> Option<serde_json::Value> {
+    if matches!(
+        status,
+        ah_rest_api_contract::SessionStatus::Failed
+            | ah_rest_api_contract::SessionStatus::Cancelled
+    ) {
+        return None;
+    }
+    labels
+        .get(crate::output_schema::RESULT_LABEL)
+        .and_then(|raw| serde_json::from_str(raw).ok())
 }
 
 fn task_session_response_role(

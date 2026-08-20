@@ -2412,6 +2412,7 @@ impl RestTaskHarnessBuilder {
     ///     api_style: Some("openai".to_string()),
     ///     base_url: "http://localhost:8000".to_string(),
     ///     api_key: "test-key".to_string(),
+    ///     api_key_is_placeholder: false,
     ///     model: Some("gpt-4".to_string()),
     /// };
     ///
@@ -2723,6 +2724,7 @@ mod tests {
             api_style: ah_rest_api_contract::LlmApiStyle::OpenAi,
             base_url: "http://127.0.0.1:43123".parse()?,
             api_key: "test-api-key".to_string(),
+            api_key_is_placeholder: false,
             model: Some("agent-harbor-test".to_string()),
         };
         let harness = RestTaskHarnessBuilder::new_real_agent("agy")

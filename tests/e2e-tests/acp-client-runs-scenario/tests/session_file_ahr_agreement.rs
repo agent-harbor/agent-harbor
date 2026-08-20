@@ -40,9 +40,10 @@
 //! Nix dev-shell) and fails fast with a remediation hint if missing.
 
 use acp_client_runs_scenario::agent_types::AgentType;
-use acp_client_runs_scenario::orchestrator::TestOrchestrator;
+use acp_client_runs_scenario::orchestrator::{ProxySpawnDiagnostics, TestOrchestrator};
 use acp_client_runs_scenario::test_daemon::ScopedTestDaemonEnvironment;
 use acp_client_runs_scenario::version_matrix::{ResolvedAgentLaunch, agent_archive_dir_for};
+use ah_agents::session_watchers::codex::CodexSessionEventParser;
 use ah_agents::session_watchers::{GrokSessionWatcher, SessionEntryType, SessionFileEvent};
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
@@ -89,6 +90,44 @@ fn init_tracing() {
 /// Get the path to scenario files within this crate.
 fn scenarios_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scenarios/session_format")
+}
+
+fn diagnostic_file_component(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn agreement_diagnostic_paths(config: &AgreementTestConfig) -> (PathBuf, PathBuf) {
+    let version = config.agent_version.as_deref().unwrap_or("path-fallback");
+    let run_id = uuid::Uuid::new_v4();
+    let stem = format!(
+        "{}-{}-{run_id}",
+        diagnostic_file_component(config.name),
+        diagnostic_file_component(version),
+    );
+    let directory =
+        workspace_root().join("target/test-logs/acp-client-runs-scenario/session-file-agreement");
+    (
+        directory.join(format!("{stem}.requests.jsonl")),
+        directory.join(format!("{stem}.proxy.log")),
+    )
+}
+
+fn require_agreement_scenario(path: &Path) -> Result<()> {
+    anyhow::ensure!(
+        path.is_file(),
+        "session-file agreement scenario is missing: {}",
+        path.display()
+    );
+    Ok(())
 }
 
 /// Initialize a minimal git repo in the given directory.
@@ -843,143 +882,35 @@ fn convert_claude_entry(entry: &ah_agents::claude_code::ClaudeSessionEntry) -> S
 
 /// Parse a Codex native rollout JSONL file into SessionFileEvents.
 fn parse_codex_session_file(path: &Path) -> Result<Vec<SessionFileEvent>> {
-    use ah_agents::codex_session::{CodexContentBlock, CodexRolloutItem, CodexRolloutLine};
-
-    let content = std::fs::read_to_string(path)
+    let content = std::fs::read(path)
         .with_context(|| format!("Failed to read Codex session file: {}", path.display()))?;
-
+    let mut parser = CodexSessionEventParser::new(0);
     let mut events = Vec::new();
 
-    for (offset, line) in content.split('\n').enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let raw_value: serde_json::Value = match serde_json::from_str(trimmed) {
-            Ok(value) => value,
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to parse Codex rollout JSON at line {}: {}",
-                    offset,
-                    e
-                );
-                continue;
+    let mut append_results =
+        |results: Vec<ah_agents::session_watchers::SessionWatcherResult<Vec<SessionFileEvent>>>| {
+            for result in results {
+                match result {
+                    Ok(projected) => events.extend(projected),
+                    Err(error) => tracing::warn!(
+                        path = %path.display(),
+                        %error,
+                        "Failed to project Codex rollout record"
+                    ),
+                }
             }
         };
 
-        if raw_value.get("type").and_then(|value| value.as_str()) == Some("response_item") {
-            if let Some(entry_type) = codex_response_item_entry(&raw_value) {
-                let mut event = SessionFileEvent::new(
-                    format!("codex-parse-{}", offset),
-                    entry_type,
-                    offset as u64,
-                    ah_core::observed_events::AgentType::Codex,
-                );
-                event.raw_json = Some(trimmed.to_string());
-                events.push(event);
-            }
-            continue;
-        }
-
-        if let Some(entry_type) = codex_current_rollout_entry(&raw_value) {
-            let mut event = SessionFileEvent::new(
-                format!("codex-parse-{}", offset),
-                entry_type,
-                offset as u64,
-                ah_core::observed_events::AgentType::Codex,
-            );
-            event.raw_json = Some(trimmed.to_string());
-            events.push(event);
-            continue;
-        }
-
-        if matches!(
-            raw_value.get("type").and_then(|value| value.as_str()),
-            Some("turn_context" | "event_msg" | "compacted")
-        ) {
-            continue;
-        }
-
-        match serde_json::from_value::<CodexRolloutLine>(raw_value) {
-            Ok(rollout_line) => {
-                let entry_type = match &rollout_line.item {
-                    CodexRolloutItem::LocalShellCall { payload } => SessionEntryType::ToolUse {
-                        tool_name: "Bash".to_string(),
-                        tool_id: Some(payload.call_id.clone()),
-                        args: serde_json::json!({
-                            "command": payload.action.command,
-                        }),
-                    },
-                    CodexRolloutItem::FunctionCall { payload } => {
-                        let args = serde_json::from_str(&payload.arguments)
-                            .unwrap_or(serde_json::json!({}));
-                        SessionEntryType::ToolUse {
-                            tool_name: payload.name.clone(),
-                            tool_id: Some(payload.call_id.clone()),
-                            args,
-                        }
-                    }
-                    CodexRolloutItem::Message { payload } => match payload.role.as_str() {
-                        "user" => {
-                            let text = payload
-                                .content
-                                .iter()
-                                .filter_map(|block| {
-                                    if let CodexContentBlock::Text { text, .. } = block {
-                                        Some(text.as_str())
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            SessionEntryType::UserMessage { content: text }
-                        }
-                        _ => {
-                            let text = payload
-                                .content
-                                .iter()
-                                .filter_map(|block| {
-                                    if let CodexContentBlock::Text { text, .. } = block {
-                                        Some(text.as_str())
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            SessionEntryType::AgentMessage {
-                                content: text,
-                                is_thinking: false,
-                            }
-                        }
-                    },
-                    CodexRolloutItem::SessionMeta { .. } => SessionEntryType::SessionHeader {
-                        session_id: String::new(),
-                        cwd: String::new(),
-                        metadata: serde_json::json!({}),
-                    },
-                    _ => SessionEntryType::Unknown {
-                        description: "Unknown Codex rollout item".to_string(),
-                    },
-                };
-
-                let event = SessionFileEvent::new(
-                    format!("codex-parse-{}", offset),
-                    entry_type,
-                    offset as u64,
-                    ah_core::observed_events::AgentType::Codex,
-                );
-                events.push(event);
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to parse Codex rollout line at line {}: {}",
-                    offset,
-                    e
-                );
-            }
-        }
+    append_results(parser.parse_new_content(&content));
+    if let Some(final_record) = parser.finish() {
+        append_results(vec![final_record]);
+    }
+    if parser.has_partial_record() {
+        tracing::warn!(
+            path = %path.display(),
+            offset = parser.offset(),
+            "Codex rollout retained an unprojected final record"
+        );
     }
 
     Ok(events)
@@ -1100,88 +1031,6 @@ fn parse_grok_session_files(paths: &[PathBuf]) -> Result<Vec<SessionFileEvent>> 
     }
     events.sort_by_key(|event| event.file_offset);
     Ok(events)
-}
-
-fn codex_current_rollout_entry(raw_value: &serde_json::Value) -> Option<SessionEntryType> {
-    if raw_value.get("type").and_then(|value| value.as_str()) != Some("session_meta") {
-        return None;
-    }
-
-    let payload = raw_value.get("payload")?;
-    let meta = payload.get("meta").unwrap_or(payload);
-    let session_id = meta.get("id").and_then(|value| value.as_str())?;
-    let cwd = meta.get("cwd").and_then(|value| value.as_str()).unwrap_or_default();
-
-    Some(SessionEntryType::SessionHeader {
-        session_id: session_id.to_string(),
-        cwd: cwd.to_string(),
-        metadata: payload.clone(),
-    })
-}
-
-fn codex_response_item_entry(raw_value: &serde_json::Value) -> Option<SessionEntryType> {
-    let payload = raw_value.get("payload")?;
-    match payload.get("type").and_then(|value| value.as_str()).unwrap_or("") {
-        "message" => {
-            let role = payload.get("role").and_then(|value| value.as_str()).unwrap_or("assistant");
-            let content = codex_response_item_text(payload.get("content")?);
-            if content.is_empty() {
-                return None;
-            }
-            if role == "user" {
-                Some(SessionEntryType::UserMessage { content })
-            } else {
-                Some(SessionEntryType::AgentMessage {
-                    content,
-                    is_thinking: false,
-                })
-            }
-        }
-        "function_call" => {
-            let tool_name =
-                payload.get("name").and_then(|value| value.as_str()).unwrap_or("unknown");
-            let call_id = payload.get("call_id").and_then(|value| value.as_str()).unwrap_or("");
-            let arguments =
-                payload.get("arguments").and_then(|value| value.as_str()).unwrap_or("{}");
-            let args = serde_json::from_str(arguments)
-                .unwrap_or_else(|_| serde_json::json!({ "raw": arguments }));
-            Some(SessionEntryType::ToolUse {
-                tool_name: tool_name.to_string(),
-                tool_id: Some(call_id.to_string()),
-                args,
-            })
-        }
-        "function_call_output" => {
-            let call_id = payload.get("call_id").and_then(|value| value.as_str()).unwrap_or("");
-            let output = payload.get("output").and_then(|value| value.as_str()).unwrap_or_default();
-            Some(SessionEntryType::ToolResult {
-                tool_id: call_id.to_string(),
-                content: output.to_string(),
-                is_error: false,
-            })
-        }
-        "reasoning" => None,
-        other => Some(SessionEntryType::Unknown {
-            description: format!("Codex response_item type: {other}"),
-        }),
-    }
-}
-
-fn codex_response_item_text(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::String(text) => text.clone(),
-        serde_json::Value::Array(items) => items
-            .iter()
-            .filter_map(|item| {
-                item.get("text")
-                    .or_else(|| item.get("thinking"))
-                    .or_else(|| item.get("content"))
-                    .and_then(|value| value.as_str())
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
-    }
 }
 
 /// Parse an OpenCode native session by reading the multi-file storage format.
@@ -2180,10 +2029,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
     }
 
     let scenario_path = scenarios_dir().join(config.scenario);
-    if !scenario_path.exists() {
-        tracing::warn!("SKIP: Scenario file not found: {}", scenario_path.display());
-        return Ok(());
-    }
+    require_agreement_scenario(&scenario_path)?;
     let temp_dir = tempfile::tempdir()?;
     let ah_binary = ah_core::agent_executor::ah_full_path()
         .map(PathBuf::from)
@@ -2211,12 +2057,9 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
 
     let recordings_dir = temp_dir.path().join("recordings");
     let db_path = temp_dir.path().join("session_file_ahr.sqlite");
-    let request_log_dir =
-        std::env::current_dir()?.join("target").join("session-file-agreement-logs");
-    std::fs::create_dir_all(&request_log_dir)?;
-    let request_log = request_log_dir.join(format!("{}-requests.jsonl", config.name));
-    let request_log_str = request_log.to_string_lossy().to_string();
-    let _ = std::fs::remove_file(&request_log);
+    let (request_log, proxy_process_log) = agreement_diagnostic_paths(&config);
+    let mut diagnostic_artifacts =
+        AgreementDiagnosticArtifacts::new([request_log.clone(), proxy_process_log.clone()]);
 
     // Keep all Agent Harbor state and native agent session files under this
     // test's temp directory. These values are passed through the REST server's
@@ -2347,22 +2190,42 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         .with_notification_socket();
 
     let proxy = orchestrator
-        .spawn_proxy_for_agent_with_options(
+        .spawn_proxy_for_agent_with_diagnostics(
             &scenario_path,
             0,
             config.proxy_agent_type,
             None,
-            Some(Path::new(request_log_str.as_str())),
+            ProxySpawnDiagnostics {
+                request_log: Some(&request_log),
+                pinned_agent_version: config.agent_version.as_deref(),
+                process_log: Some(&proxy_process_log),
+            },
         )
         .await
         .context("Failed to spawn LlmMockServer proxy")?;
 
+    assert_eq!(
+        proxy.process_log_path(),
+        Some(proxy_process_log.as_path()),
+        "[{}] proxy handle did not retain its persistent process log path",
+        config.name,
+    );
+    if let Some(version) = config.agent_version.as_deref() {
+        assert_eq!(
+            proxy.command_option_value("--agent-version"),
+            Some(std::ffi::OsStr::new(version)),
+            "[{}] the exact spawned proxy command did not receive the pinned agent version",
+            config.name,
+        );
+    }
+
     tracing::info!(
-        "[{}] LlmMockServer proxy started on port {} (PID: {}, request_log={})",
+        "[{}] LlmMockServer proxy started on port {} (PID: {}, request_log={}, process_log={})",
         config.name,
         proxy.port(),
         proxy.pid(),
         request_log.display(),
+        proxy_process_log.display(),
     );
 
     let proxy_url = match config.software {
@@ -2532,6 +2395,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         api_style: config.api_style,
         base_url: Url::parse(&proxy_url).context("Failed to parse proxy URL")?,
         api_key: agreement_api_key_for(&config),
+        api_key_is_placeholder: false,
         model: Some(launch_model.to_string()),
     };
 
@@ -3204,6 +3068,20 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             proxy_cleanup.context("shut down agreement proxy")?;
             orchestrator_cleanup.context("shut down agreement orchestrator")?;
             daemon_cleanup.context("terminate agreement test auto-daemon tree")?;
+            for artifact in [&request_log, &proxy_process_log] {
+                let metadata = std::fs::metadata(artifact).with_context(|| {
+                    format!(
+                        "agreement diagnostic was not created: {}",
+                        artifact.display()
+                    )
+                })?;
+                anyhow::ensure!(
+                    metadata.len() > 0,
+                    "agreement diagnostic is empty: {}",
+                    artifact.display()
+                );
+            }
+            diagnostic_artifacts.mark_succeeded();
             tracing::info!(
                 "[{}] Session file / AHR agreement test completed",
                 config.name,
@@ -3235,7 +3113,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
                     config.name,
                 );
             }
-            Err(error)
+            Err(error.context(diagnostic_artifacts.failure_context()))
         }
         Err(panic_payload) => {
             if let Err(cleanup_error) = server_cleanup {
@@ -3264,6 +3142,51 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             }
             std::panic::resume_unwind(panic_payload)
         }
+    }
+}
+
+struct AgreementDiagnosticArtifacts {
+    paths: [PathBuf; 2],
+    succeeded: bool,
+}
+
+impl AgreementDiagnosticArtifacts {
+    fn new(paths: [PathBuf; 2]) -> Self {
+        Self {
+            paths,
+            succeeded: false,
+        }
+    }
+
+    fn mark_succeeded(&mut self) {
+        self.succeeded = true;
+    }
+
+    fn failure_context(&self) -> String {
+        self.paths
+            .iter()
+            .map(|path| {
+                let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+                format!("{} ({size} bytes)", path.display())
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+impl Drop for AgreementDiagnosticArtifacts {
+    fn drop(&mut self) {
+        if self.succeeded {
+            return;
+        }
+        use std::io::Write as _;
+
+        let mut stderr = std::io::stderr().lock();
+        let _ = writeln!(
+            stderr,
+            "session-file agreement diagnostics: {}",
+            self.failure_context()
+        );
     }
 }
 
@@ -3297,6 +3220,55 @@ fn write_test_log(name: &str, content: &str) -> TestLogArtifact {
     let log_path = log_dir.join(format!("{}-{}.log", name, uuid::Uuid::new_v4()));
     std::fs::write(&log_path, content).expect("write test log");
     TestLogArtifact { path: log_path }
+}
+
+#[test]
+fn agreement_diagnostics_are_unique_and_version_identified() {
+    let mut config = AgreementTestConfig::new_unversioned(
+        "claude_code",
+        "claude_code_all_events.yaml",
+        AgentSoftware::Claude,
+        LlmApiStyle::Anthropic,
+        AgentType::ClaudeCode,
+    );
+    config.agent_version = Some("2.1.153".to_string());
+    let first = agreement_diagnostic_paths(&config);
+    let second = agreement_diagnostic_paths(&config);
+    let _log = write_test_log(
+        "agreement_diagnostics_are_unique_and_version_identified",
+        &format!("first={first:?}\nsecond={second:?}\n"),
+    );
+
+    assert_ne!(
+        first, second,
+        "parallel/versioned cases must never share logs"
+    );
+    for path in [first.0, first.1, second.0, second.1] {
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        assert!(
+            name.contains("claude_code-2.1.153-"),
+            "diagnostic file does not identify its matrix cell: {}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn missing_agreement_scenario_is_an_error() {
+    let missing = std::env::temp_dir().join(format!(
+        "missing-session-file-agreement-{}.yaml",
+        uuid::Uuid::new_v4()
+    ));
+    let result = require_agreement_scenario(&missing);
+    let _log = write_test_log(
+        "missing_agreement_scenario_is_an_error",
+        &format!("path={}\nresult={result:?}\n", missing.display()),
+    );
+    let error = result.expect_err("a missing agreement scenario must fail the test");
+    assert!(
+        error.to_string().contains("scenario is missing"),
+        "missing-scenario failure lost its diagnostic: {error:#}"
+    );
 }
 
 #[test]
@@ -3416,13 +3388,61 @@ fn codex_session_file_discovery_accepts_current_rollout_names() {
 
 #[test]
 fn codex_response_item_session_parsing_extracts_user_and_tool_events() {
+    fn append_record(bytes: &mut Vec<u8>, record: &str, terminator: &[u8]) -> u64 {
+        let offset = bytes.len() as u64;
+        bytes.extend_from_slice(b" \t");
+        bytes.extend_from_slice(record.as_bytes());
+        bytes.extend_from_slice(b"  ");
+        bytes.extend_from_slice(terminator);
+        offset
+    }
+
     let temp_dir = tempfile::TempDir::new().expect("create temp dir");
     let session_file = temp_dir
         .path()
         .join("rollout-2026-05-07T02-15-00-019e0000-0000-7000-8000.jsonl");
-    let lines = [
+    let records = [
         serde_json::json!({
             "timestamp": "2026-05-07T02:15:00.000Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "Use the configured workspace." }]
+            }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-05-07T02:15:00.100Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{
+                    "type": "input_text",
+                    "text": "<environment_context>\n<cwd>/workspace</cwd>\n</environment_context>"
+                }]
+            }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-05-07T02:15:00.200Z",
+            "type": "world_state",
+            "payload": {
+                "turn_id": "turn-019e",
+                "cwd": "/workspace",
+                "approval_policy": "never"
+            }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-05-07T02:15:00.300Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "system",
+                "content": [{ "type": "input_text", "text": "Synthetic system control" }]
+            }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-05-07T02:15:01.000Z",
             "type": "response_item",
             "payload": {
                 "type": "message",
@@ -3431,7 +3451,19 @@ fn codex_response_item_session_parsing_extracts_user_and_tool_events() {
             }
         }),
         serde_json::json!({
-            "timestamp": "2026-05-07T02:15:01.000Z",
+            "timestamp": "2026-05-07T02:15:02.000Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{
+                    "type": "input_text",
+                    "text": "Explain the literal <environment_context> marker in this file."
+                }]
+            }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-05-07T02:15:03.000Z",
             "type": "response_item",
             "payload": {
                 "type": "function_call",
@@ -3441,7 +3473,7 @@ fn codex_response_item_session_parsing_extracts_user_and_tool_events() {
             }
         }),
         serde_json::json!({
-            "timestamp": "2026-05-07T02:15:02.000Z",
+            "timestamp": "2026-05-07T02:15:04.000Z",
             "type": "response_item",
             "payload": {
                 "type": "function_call_output",
@@ -3449,28 +3481,105 @@ fn codex_response_item_session_parsing_extracts_user_and_tool_events() {
                 "output": "config contents"
             }
         }),
+        serde_json::json!({
+            "timestamp": "2026-05-07T02:15:05.000Z",
+            "type": "local_shell_call",
+            "payload": {
+                "call_id": "legacy_shell",
+                "status": "failed",
+                "action": { "command": "cat missing", "cwd": "/workspace" },
+                "output": "missing file"
+            }
+        }),
     ];
-    std::fs::write(
-        &session_file,
-        lines.iter().map(serde_json::Value::to_string).collect::<Vec<_>>().join("\n"),
-    )
-    .expect("write Codex response_item rollout");
+    let records = records.iter().map(serde_json::Value::to_string).collect::<Vec<_>>();
+    let mut bytes = b"\r\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, record) in records.iter().enumerate() {
+        if index == 4 {
+            offsets.push(append_record(&mut bytes, r#"{"timestamp":"broken""#, b"\n"));
+        }
+        let terminator: &[u8] = if index + 1 == records.len() {
+            b""
+        } else if index % 2 == 0 {
+            b"\r\n"
+        } else {
+            b"\n"
+        };
+        offsets.push(append_record(&mut bytes, record, terminator));
+    }
+    std::fs::write(&session_file, &bytes).expect("write mixed Codex rollout bytes");
 
     let events = parse_codex_session_file(&session_file).expect("parse Codex rollout");
     let tools = extract_session_file_tool_names(&events);
+    let tool_identities = extract_session_file_tool_identities(&events);
     let users = extract_session_file_user_messages(&events);
 
     let _log = write_test_log(
         "codex_response_item_session_parsing_extracts_user_and_tool_events",
-        &format!("events={events:?}\ntools={tools:?}\nusers={users:?}"),
+        &format!(
+            "bytes={}\noffsets={offsets:?}\nevents={events:?}\ntools={tools:?}\n\
+             tool_identities={tool_identities:?}\nusers={users:?}",
+            bytes.len()
+        ),
     );
 
-    assert_eq!(users, vec!["Create validation helpers"]);
-    assert_eq!(tools, vec!["exec_command"]);
+    assert_eq!(
+        users,
+        vec![
+            "Create validation helpers",
+            "Explain the literal <environment_context> marker in this file.",
+        ],
+        "only complete control envelopes are suppressed; genuine user text remains exact"
+    );
+    assert_eq!(tools, vec!["exec_command", "Bash"]);
+    assert_eq!(
+        tool_identities,
+        vec![
+            ("bash".to_string(), "call_read_config".to_string()),
+            ("bash".to_string(), "legacy_shell".to_string()),
+        ],
+        "production projection must preserve the exact canonical tool identity"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.entry_type, SessionEntryType::ToolResult { .. }))
+            .count(),
+        2,
+        "both current function output and legacy terminal shell output must survive"
+    );
     assert!(
         events
             .iter()
-            .any(|event| matches!(event.entry_type, SessionEntryType::ToolResult { .. }))
+            .all(|event| !matches!(event.entry_type, SessionEntryType::Unknown { .. })),
+        "known Codex control/state records must not leak as unknown semantic events"
+    );
+    assert!(
+        events.iter().all(|event| {
+            event
+                .raw_json
+                .as_deref()
+                .is_some_and(|raw| !raw.contains('\r') && raw == raw.trim())
+        }),
+        "historical projection must use live JSONL raw_json normalization"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter_map(|event| match &event.entry_type {
+                SessionEntryType::ToolUse {
+                    tool_id: Some(tool_id),
+                    ..
+                } => Some((tool_id.as_str(), event.file_offset)),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        vec![
+            ("call_read_config", offsets[7]),
+            ("legacy_shell", offsets[9]),
+        ],
+        "current and unterminated legacy records must retain physical byte offsets"
     );
 }
 

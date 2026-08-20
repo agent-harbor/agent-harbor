@@ -53,8 +53,8 @@ use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ah_daemon::test_support::TestDaemonEnvironment;
-use ah_recorder::format::EVENT_TAG_TOOL_EXECUTION;
-use ah_recorder::{AhrEvent, LineIndex, TerminalState, replay_ahr_file};
+use ah_recorder::format::{EVENT_TAG_TOOL_EXECUTION, RecData, RecResize, RecSnapshot, Record};
+use ah_recorder::{AhrEvent, AhrWriter, LineIndex, TerminalState, WriterConfig, replay_ahr_file};
 use ah_rest_api_contract::types::SessionEvent;
 use anyhow::Context;
 use tokio::{
@@ -2010,11 +2010,16 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
         root: Option<std::process::Child>,
         descendant: Option<TrackedProcess>,
         namespace_client: Option<std::process::Child>,
-        replacement_pid_file: Option<PathBuf>,
+        foreign_namespace_client: Option<std::process::Child>,
+        partial_namespace_client: Option<std::process::Child>,
+        namespace: Option<TestDaemonEnvironment>,
     }
 
     impl Drop for FixtureProcesses {
         fn drop(&mut self) {
+            if let Some(namespace) = self.namespace.take() {
+                let _ = namespace.terminate();
+            }
             if let Some(identity) = self
                 .descendant
                 .take()
@@ -2024,18 +2029,15 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
                     libc::kill(identity.pid, libc::SIGKILL);
                 }
             }
-            if let Some(path) = self.replacement_pid_file.take() {
-                let replacement_pid = std::fs::read_to_string(path)
-                    .ok()
-                    .and_then(|value| value.trim().parse::<i32>().ok())
-                    .filter(|pid| *pid > 1);
-                if let Some(pid) = replacement_pid {
-                    unsafe {
-                        libc::kill(pid, libc::SIGKILL);
-                    }
-                }
-            }
             if let Some(mut client) = self.namespace_client.take() {
+                let _ = client.kill();
+                let _ = client.wait();
+            }
+            if let Some(mut client) = self.foreign_namespace_client.take() {
+                let _ = client.kill();
+                let _ = client.wait();
+            }
+            if let Some(mut client) = self.partial_namespace_client.take() {
                 let _ = client.kill();
                 let _ = client.wait();
             }
@@ -2061,7 +2063,9 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
             root: Some(
                 std::process::Command::new(&shell)
                     .arg("-c")
-                    .arg("sleep 300 & child=$!; printf '%s\\n' \"$child\" > \"$1\"; wait")
+                    .arg(
+                        "sh -c 'trap \"\" TERM; while :; do sleep 300; done' & child=$!; printf '%s\\n' \"$child\" > \"$1\"; wait",
+                    )
                     .arg("ah-test-daemon-fixture")
                     .arg(&ready_file)
                     .args([
@@ -2073,6 +2077,11 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
                         OsStr::new("--control-sock"),
                         runtime.daemon_control_sock.as_os_str(),
                     ])
+                    // Every real daemon descendant inherits these endpoints.
+                    // Keep the TERM-resistant fixture faithful so a child that
+                    // reparents during escalation remains namespace-discoverable.
+                    .env("AH_DAEMON_PID_FILE", &runtime.daemon_pid_file)
+                    .env("AH_DAEMON_CONTROL_SOCK", &runtime.daemon_control_sock)
                     .stdout(stdout)
                     .stderr(stderr)
                     .spawn()
@@ -2080,7 +2089,13 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
             ),
             descendant: None,
             namespace_client: None,
-            replacement_pid_file: Some(replacement_pid_file.clone()),
+            foreign_namespace_client: None,
+            partial_namespace_client: None,
+            namespace: Some(TestDaemonEnvironment::new(
+                runtime.daemon_pid_file.clone(),
+                runtime.daemon_control_sock.clone(),
+                shell.clone(),
+            )),
         };
         let root_pid = fixture.root.as_ref().expect("fixture root").id();
         let ready_deadline = Instant::now() + Duration::from_secs(2);
@@ -2139,6 +2154,37 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
             std::thread::sleep(Duration::from_millis(10));
         }
 
+        // A detached helper can carry the exact namespace endpoints without
+        // sharing the daemon executable. This mirrors loop campaigns that
+        // launch `ah-rest-server` and then reparent it before harness Drop.
+        let sleep = which::which("sleep").context("locate foreign namespace fixture")?;
+        fixture.foreign_namespace_client = Some(
+            std::process::Command::new(sleep)
+                .arg("300")
+                .env("AH_DAEMON_PID_FILE", &runtime.daemon_pid_file)
+                .env("AH_DAEMON_CONTROL_SOCK", &runtime.daemon_control_sock)
+                .spawn()
+                .context("spawn foreign-executable namespace client fixture")?,
+        );
+        let foreign_namespace_client_pid =
+            fixture.foreign_namespace_client.as_ref().expect("foreign client fixture").id();
+        let foreign_namespace_client = capture_process(foreign_namespace_client_pid as i32)?;
+
+        // One endpoint is not namespace ownership. This process deliberately
+        // shares the PID-file value but not the control endpoint and must stay
+        // live while the exact namespace is reclaimed.
+        fixture.partial_namespace_client = Some(
+            std::process::Command::new(which::which("sleep")?)
+                .arg("300")
+                .env("AH_DAEMON_PID_FILE", &runtime.daemon_pid_file)
+                .env_remove("AH_DAEMON_CONTROL_SOCK")
+                .spawn()
+                .context("spawn partial namespace false-positive fixture")?,
+        );
+        let partial_namespace_client_pid =
+            fixture.partial_namespace_client.as_ref().expect("partial client fixture").id();
+        let partial_namespace_client = capture_process(partial_namespace_client_pid as i32)?;
+
         write_pid_file_atomic(
             &runtime.daemon_pid_file,
             &DaemonPidFile {
@@ -2168,12 +2214,25 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
             terminated.contains(&namespace_client_pid) && terminated.contains(&replacement_pid),
             "cleanup did not capture namespace client {namespace_client_pid} and replacement daemon {replacement_pid}: {terminated:?}"
         );
+        anyhow::ensure!(
+            terminated.contains(&foreign_namespace_client_pid),
+            "cleanup did not capture foreign-executable namespace client {foreign_namespace_client_pid}: {terminated:?}"
+        );
+        anyhow::ensure!(
+            !terminated.contains(&partial_namespace_client_pid)
+                && process_exists(partial_namespace_client),
+            "cleanup crossed into partial namespace client {partial_namespace_client_pid}: {terminated:?}"
+        );
         let status = fixture.root.as_mut().expect("fixture root").wait()?;
         fixture.root = None;
         let client_status = fixture.namespace_client.as_mut().expect("client fixture").wait()?;
         fixture.namespace_client = None;
-        fixture.replacement_pid_file = None;
-
+        let foreign_client_status = fixture
+            .foreign_namespace_client
+            .as_mut()
+            .expect("foreign client fixture")
+            .wait()?;
+        fixture.foreign_namespace_client = None;
         let gone_deadline = Instant::now() + Duration::from_secs(2);
         while process_exists(descendant) && Instant::now() < gone_deadline {
             std::thread::sleep(Duration::from_millis(10));
@@ -2182,7 +2241,48 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
             !process_exists(descendant),
             "daemon fixture descendant {descendant_pid} survived cleanup"
         );
+        anyhow::ensure!(
+            !process_exists(foreign_namespace_client),
+            "foreign-executable namespace client {foreign_namespace_client_pid} survived cleanup"
+        );
         fixture.descendant = None;
+
+        let stale_runtime = IsolatedAhRuntime::new(&temp_dir.path().join("stale-pid"))?;
+        write_pid_file_atomic(
+            &stale_runtime.daemon_pid_file,
+            &DaemonPidFile {
+                pid: partial_namespace_client_pid,
+                version: "test-fixture".to_string(),
+                started_at: "test-fixture".to_string(),
+                control_sock: stale_runtime.daemon_control_sock.clone(),
+                rest: None,
+                fleet: None,
+                acp_sock: None,
+                task_manager_sock: None,
+            },
+        )?;
+        let stale_guard = TestDaemonEnvironment::new(
+            stale_runtime.daemon_pid_file.clone(),
+            stale_runtime.daemon_control_sock.clone(),
+            which::which("sleep")?,
+        );
+        let stale_error = stale_guard
+            .terminate()
+            .expect_err("a stale PID file without both endpoint assignments must be rejected");
+        anyhow::ensure!(
+            stale_error.to_string().contains("does not match the owned test daemon"),
+            "unexpected stale-PID diagnostic: {stale_error:#}"
+        );
+        anyhow::ensure!(
+            process_exists(partial_namespace_client),
+            "stale PID-file rejection signaled an unowned process"
+        );
+        let partial_status = {
+            let client = fixture.partial_namespace_client.as_mut().expect("partial client fixture");
+            client.kill()?;
+            client.wait()?
+        };
+        fixture.partial_namespace_client = None;
 
         let caller_runtime = IsolatedAhRuntime::new(&temp_dir.path().join("caller"))?;
         write_pid_file_atomic(
@@ -2211,7 +2311,7 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
         );
 
         log.replace(&format!(
-            "root_pid={root_pid}\ndescendant_pid={descendant_pid}\nroot_status={status}\nnamespace_client_pid={namespace_client_pid}\nnamespace_client_status={client_status}\nreplacement_pid={replacement_pid}\nterminated={terminated:?}\ncaller_pid={}\ncaller_rejected=true\n",
+            "root_pid={root_pid}\ndescendant_pid={descendant_pid}\nterm_resistant_descendant=true\nroot_status={status}\nnamespace_client_pid={namespace_client_pid}\nnamespace_client_status={client_status}\nforeign_namespace_client_pid={foreign_namespace_client_pid}\nforeign_namespace_client_status={foreign_client_status}\npartial_namespace_client_pid={partial_namespace_client_pid}\npartial_namespace_client_status={partial_status}\nstale_pid_rejected=true\nreplacement_pid={replacement_pid}\nterminated={terminated:?}\ncaller_pid={}\ncaller_rejected=true\n",
             std::process::id()
         ));
         Ok(())
@@ -4953,28 +5053,37 @@ fn validate_qwen_tui_recording_snapshot_positions(
         let effective_line = snapshot.effective_indicator_line();
         let effective_content = line_content_for_failure(&state, effective_line);
 
-        let expected_completed_tool_line = find_following_line_matching(
+        // Qwen redraws its transcript into virtual scrollback, so the same
+        // completed tool row can appear in several captured frames. Match the
+        // nearest preceding copy for this snapshot instead of the first copy
+        // in the full transcript.
+        let marker_search_end = LineIndex(effective_line.as_usize().saturating_sub(1));
+        let marker_search_distance =
+            marker_search_end.as_usize().saturating_sub(marker_search_start.as_usize());
+        let expected_completed_tool_line = find_preceding_line_matching(
             &state,
-            marker_search_start,
-            state.total_output_lines(),
+            marker_search_end,
+            marker_search_distance,
             |line| {
                 TerminalState::completed_gemini_tui_tool_marker_matches_tool_name(line, tool_name)
             },
-        );
+        )
+        .filter(|line| *line >= marker_search_start);
 
         let expected_tool_line = if let Some(line) = expected_completed_tool_line {
             line
         } else {
-            let line = find_following_line_matching(
+            let line = find_preceding_line_matching(
                 &state,
-                marker_search_start,
-                state.total_output_lines(),
+                marker_search_end,
+                marker_search_distance,
                 |line| {
                     TerminalState::active_gemini_tui_tool_marker_matches_tool_name(
                         line, tool_name,
                     )
                 },
             )
+            .filter(|line| *line >= marker_search_start)
             .with_context(|| {
                 format!(
                     "Qwen TUI snapshot {:?} did not have a matching durable tool marker for tool {tool_name:?} in sequence; raw line {}, effective line {} ({:?})\nNearby lines:\n{}",
@@ -5017,13 +5126,14 @@ fn validate_qwen_tui_recording_snapshot_positions(
         );
         anyhow::ensure!(
             effective_line.as_usize().saturating_sub(expected_tool_line.as_usize()) <= 30,
-            "Qwen TUI snapshot {:?} drifted too far from durable tool marker at line {} ({:?}); effective line {} ({:?}), raw line {}",
+            "Qwen TUI snapshot {:?} drifted too far from durable tool marker at line {} ({:?}); effective line {} ({:?}), raw line {}\nNearby effective lines:\n{}",
             snapshot.label,
             expected_tool_line,
             line_content_for_failure(&state, expected_tool_line),
             effective_line,
             effective_content,
-            snapshot.line
+            snapshot.line,
+            terminal_lines_for_failure(&state, effective_line, 30)
         );
         if let Some(next_operation_line) = next_operation_line {
             anyhow::ensure!(
@@ -5065,6 +5175,49 @@ fn validate_qwen_tui_recording_snapshot_positions(
         recording_path.display(),
         completed_tool_boundary_count
     );
+    Ok(())
+}
+
+/// The Qwen structural validator must project a tail-appended snapshot from its
+/// logical PTY anchor, not from its physical AHR record position.
+#[test]
+fn qwen_snapshot_validator_replays_late_interior_anchor() -> anyhow::Result<()> {
+    let recording = tempfile::NamedTempFile::new()?;
+    let prefix = b"Qwen Code\r\n";
+    let suffix = concat!(
+        "\u{2502} \u{2713}  Shell printf hello > test.txt\r\n",
+        "\u{2502}    Created test.txt\r\n",
+        "\u{2570}\u{2500}\u{2500}\u{2500}\u{256F}\r\n",
+        "\r\n",
+        "Done. Created test.txt.\r\n",
+    )
+    .as_bytes();
+    let mut terminal_data = prefix.to_vec();
+    terminal_data.extend_from_slice(suffix);
+
+    let mut writer = AhrWriter::create(recording.path(), WriterConfig::default())?;
+    writer.append_record(Record::Resize(RecResize::new(1, 100, 16)))?;
+    writer.append_record(Record::Data(RecData::new(2, 0, terminal_data)))?;
+    writer.append_record(Record::Snapshot(RecSnapshot::new(
+        3,
+        1,
+        prefix.len() as u64,
+        Some(0),
+        0,
+        "shim-tool-result-shell:qwen-shell-write-test".to_string(),
+    )))?;
+    writer.finalize()?;
+
+    validate_qwen_tui_recording_snapshot_positions(recording.path(), 1)?;
+    let state = replay_terminal_state_from_recording(recording.path())?;
+    let snapshot = state.all_snapshots().first().context("replayed Qwen snapshot")?;
+    assert_eq!(snapshot.anchor_byte, prefix.len() as u64);
+    assert_eq!(
+        snapshot.line,
+        LineIndex(1),
+        "raw cursor position must reflect only bytes before the anchor"
+    );
+
     Ok(())
 }
 

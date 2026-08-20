@@ -21,11 +21,11 @@
 //! - `test_native_tui_tool_scenario` - Verifies tool execution scenarios work
 //! - `test_native_tui_multi_agent` - Verifies multiple agent types work
 //!
-//! # Graceful Degradation
+//! # Availability Policy
 //!
-//! Tests skip gracefully if:
-//! - Agent binaries are not available
-//! - Scenario files are not found
+//! Legacy focused probes retain tracked skips for unavailable optional agents.
+//! The all-agent smoke and dedicated AntiGravity acceptance tests are strict:
+//! missing binaries, scenarios, requests, events, or terminal evidence fail.
 //!
 //! PTY availability is NOT a skip reason: `portable-pty` is cross-platform
 //! (it ships a Windows ConPTY backend), so these tests run on Windows too.
@@ -91,10 +91,107 @@ fn native_tui_agents() -> [AgentType; 9] {
 
 const NATIVE_TUI_QUESTION_HARNESS_TIMEOUT: Duration = Duration::from_secs(50);
 const NATIVE_TUI_QUESTION_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
-const NATIVE_TUI_SMOKE_MAX_CONCURRENCY: usize = 4;
+// Native TUIs share host terminal and user-level state. Running these probes
+// concurrently can prevent otherwise healthy agents from creating the session
+// file that the harness watches.
+const NATIVE_TUI_SMOKE_MAX_CONCURRENCY: usize = 1;
 const NATIVE_TUI_SMOKE_PER_AGENT_CAP: Duration = Duration::from_secs(100);
-const NATIVE_TUI_SMOKE_SINGLE_PROFILE_TIMEOUT: Duration = Duration::from_secs(360);
+// Recorder teardown can spend up to 8s escalating its process tree and proxy
+// teardown up to 10s. Reserve both plus watcher/diagnostic headroom inside the
+// provider cap instead of letting cleanup run after the advertised deadline.
+const NATIVE_TUI_SMOKE_CLEANUP_RESERVE: Duration = Duration::from_secs(25);
+// Nine sequential 100-second agent budgets plus 30 seconds of aggregate
+// headroom require 930 seconds. Nextest is configured in 60-second periods, so
+// both default and focused profiles use the next honest boundary: 960 seconds.
+const NATIVE_TUI_SMOKE_PROFILE_TIMEOUT: Duration = Duration::from_secs(960);
 const NATIVE_TUI_SMOKE_TIMEOUT_HEADROOM: Duration = Duration::from_secs(30);
+
+fn native_tui_smoke_passes_strictly(failed_count: usize, unavailable_count: usize) -> bool {
+    failed_count == 0 && unavailable_count == 0
+}
+
+async fn run_native_tui_smoke_agent(
+    agent_type: AgentType,
+    scenario_path: PathBuf,
+) -> std::result::Result<usize, String> {
+    let lifecycle_started = Instant::now();
+    let lifecycle_deadline = tokio::time::Instant::now() + NATIVE_TUI_SMOKE_PER_AGENT_CAP;
+    let work_deadline = lifecycle_deadline
+        .checked_sub(NATIVE_TUI_SMOKE_CLEANUP_RESERVE)
+        .expect("native-TUI cleanup reserve must fit inside the provider cap");
+
+    let temp_dir = TempDir::new().map_err(|error| format!("workspace setup failed: {error}"))?;
+    let builder = NativeTuiHarnessBuilder::new(scenario_path)
+        .agent_type(agent_type)
+        .working_dir(temp_dir.path().to_path_buf())
+        .timeout(Duration::from_secs(60))
+        .idle_timeout(Duration::from_secs(10));
+    let build_result = tokio::time::timeout_at(work_deadline, builder.build()).await;
+    let mut harness = match build_result {
+        Ok(Ok(harness)) => harness,
+        Ok(Err(error)) => return Err(format!("harness creation failed: {error:#}")),
+        Err(_) => {
+            return Err(format!(
+                "setup/build exhausted the {:?} provider work budget (the {:?} lifecycle cap \
+                 reserves {:?} for cleanup)",
+                NATIVE_TUI_SMOKE_PER_AGENT_CAP - NATIVE_TUI_SMOKE_CLEANUP_RESERVE,
+                NATIVE_TUI_SMOKE_PER_AGENT_CAP,
+                NATIVE_TUI_SMOKE_CLEANUP_RESERVE
+            ));
+        }
+    };
+
+    let prompt_result =
+        tokio::time::timeout_at(work_deadline, harness.send_prompt("What is 2+2?")).await;
+    // Cleanup is unconditional after ownership exists. If its absolute deadline
+    // expires, dropping the harness invokes process-tree-aware fallbacks for the
+    // recorder/proxy and synchronously terminates any direct PTY child.
+    let cleanup_result = tokio::time::timeout_at(lifecycle_deadline, harness.cleanup()).await;
+    let lifecycle_elapsed = lifecycle_started.elapsed();
+
+    let result = match (prompt_result, cleanup_result) {
+        (Ok(Ok(events)), Ok(Ok(()))) if events.is_empty() => {
+            Err("prompt completed without producing session events".to_string())
+        }
+        (Ok(Ok(events)), Ok(Ok(()))) => Ok(events.len()),
+        (Ok(Err(prompt_error)), Ok(Err(cleanup_error))) => Err(format!(
+            "prompt failed: {prompt_error:#}; cleanup also failed: {cleanup_error:#}"
+        )),
+        (Ok(Err(prompt_error)), Ok(Ok(()))) => {
+            Err(format!("prompt failed: {prompt_error:#}"))
+        }
+        (Ok(Ok(_)), Ok(Err(cleanup_error))) => {
+            Err(format!("cleanup failed: {cleanup_error:#}"))
+        }
+        (Err(_), Ok(Err(cleanup_error))) => Err(format!(
+            "prompt exhausted the provider work budget; cleanup also failed: {cleanup_error:#}"
+        )),
+        (Err(_), Ok(Ok(()))) => {
+            Err("prompt exhausted the provider work budget".to_string())
+        }
+        (Ok(Ok(_)), Err(_)) => Err("cleanup exhausted the 100s provider lifecycle cap".to_string()),
+        (Ok(Err(prompt_error)), Err(_)) => Err(format!(
+            "prompt failed: {prompt_error:#}; cleanup exhausted the 100s provider lifecycle cap"
+        )),
+        (Err(_), Err(_)) => Err(
+            "prompt exhausted the provider work budget and cleanup exhausted the 100s provider lifecycle cap"
+                .to_string(),
+        ),
+    };
+
+    if lifecycle_elapsed > NATIVE_TUI_SMOKE_PER_AGENT_CAP {
+        return Err(format!(
+            "provider lifecycle completed in {lifecycle_elapsed:?}, exceeding {:?}: {result:?}",
+            NATIVE_TUI_SMOKE_PER_AGENT_CAP
+        ));
+    }
+    info!(
+        ?agent_type,
+        ?lifecycle_elapsed,
+        "native-TUI smoke provider lifecycle completed"
+    );
+    result
+}
 
 fn write_native_tui_test_log(name: &str, content: &str) -> PathBuf {
     let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -273,6 +370,129 @@ async fn matrix_native_tui_simple_text() -> Result<()> {
     assert_text_event_contains(&output_events, "The answer is 4.", "Grok output matcher");
 
     info!("Grok Native TUI simple_text_short captured session and output matcher events");
+    Ok(())
+}
+
+/// AntiGravity M12 acceptance: the real `agy` native TUI reaches the local
+/// scenario proxy through the recorder two-hop's transparent request capture,
+/// and its session watcher and output matcher project the same assistant text.
+#[tokio::test(flavor = "multi_thread")]
+async fn matrix_native_tui_simple_text_agy() -> Result<()> {
+    init_logging();
+    info!("Test: matrix_native_tui_simple_text_agy");
+
+    which::which("llm-api-proxy").context("AntiGravity native-TUI test requires llm-api-proxy")?;
+    which::which("agy").context("AntiGravity native-TUI test requires agy")?;
+    let scenario_path = scenarios_dir().join("basic").join("simple_text_short.yaml");
+    anyhow::ensure!(
+        scenario_path.exists(),
+        "AntiGravity native-TUI scenario is missing: {}",
+        scenario_path.display()
+    );
+
+    let log_path = write_native_tui_test_log(
+        "matrix_native_tui_simple_text_agy",
+        &format!(
+            "scenario={}\nstarted_at={:?}\n",
+            scenario_path.display(),
+            chrono::Utc::now()
+        ),
+    );
+    let log_hint = || native_tui_log_hint(&log_path);
+    let temp_dir = TempDir::new().with_context(log_hint)?;
+    let ahr_path = temp_dir.path().join("native_tui_simple_text_agy.ahr");
+    let request_log = temp_dir.path().join("llm-api-proxy-requests.jsonl");
+    let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
+        .agent_type(AgentType::AntiGravity)
+        .working_dir(temp_dir.path().to_path_buf())
+        .timeout(Duration::from_secs(60))
+        .idle_timeout(Duration::from_secs(10))
+        .capture_terminal_output(true)
+        .ahr_output_file(&ahr_path)
+        .build()
+        .await
+        .with_context(log_hint)?;
+
+    let prompt_result = harness.send_prompt("What is 2+2?").await;
+    let cleanup_result = harness.cleanup().await;
+    let events = match (prompt_result, cleanup_result) {
+        (Ok(events), Ok(())) => events,
+        (Err(prompt_error), Err(cleanup_error)) => {
+            let artifacts = persist_native_tui_failure_artifacts(
+                AgentType::AntiGravity,
+                &ahr_path,
+                &request_log,
+            );
+            anyhow::bail!(
+                "AntiGravity prompt failed: {prompt_error:#}; cleanup also failed: \
+                 {cleanup_error:#}; {artifacts}; {}",
+                log_hint()
+            );
+        }
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => {
+            let artifacts = persist_native_tui_failure_artifacts(
+                AgentType::AntiGravity,
+                &ahr_path,
+                &request_log,
+            );
+            return Err(error.context(format!("{artifacts}; {}", log_hint())));
+        }
+    };
+
+    let output_events = harness.get_output_matcher_events();
+    let captured_output = harness.get_captured_output();
+    let request_bytes = std::fs::read(&request_log)
+        .with_context(|| format!("read AntiGravity proxy request log; {}", log_hint()))?;
+    let terminal_bytes = ahr_terminal_bytes(&ahr_path);
+    let terminal_text = String::from_utf8_lossy(&terminal_bytes);
+    let final_screen = ahr_final_screen(&ahr_path).unwrap_or_default();
+    append_native_tui_test_log(
+        &log_path,
+        &format!(
+            "watcher_events={}\noutput_matcher_events={}\ncaptured_output={captured_output:#?}\n\
+             request_bytes={}\nterminal_bytes={}\nfinal_screen={final_screen:?}",
+            events.len(),
+            output_events.len(),
+            request_bytes.len(),
+            terminal_bytes.len()
+        ),
+    );
+
+    anyhow::ensure!(
+        !events.is_empty(),
+        "AntiGravity NativeTuiHarness returned no session watcher events; {}",
+        log_hint()
+    );
+    assert_text_event_contains(&events, "The answer is 4.", "AntiGravity session watcher");
+    anyhow::ensure!(
+        !captured_output.is_empty(),
+        "AntiGravity recorder output projection was empty; {}",
+        log_hint()
+    );
+    anyhow::ensure!(
+        !output_events.is_empty(),
+        "AntiGravity output matcher produced no events from recorder output; {}",
+        log_hint()
+    );
+    assert_text_event_contains(
+        &output_events,
+        "The answer is 4.",
+        "AntiGravity output matcher",
+    );
+    anyhow::ensure!(
+        !request_bytes.is_empty(),
+        "AntiGravity sent no request to the deterministic local proxy; {}",
+        log_hint()
+    );
+    anyhow::ensure!(
+        terminal_text.contains("The answer is 4.") || final_screen.contains("The answer is 4."),
+        "AntiGravity recording contained no rendered assistant output; {}",
+        log_hint()
+    );
+
+    info!(
+        "AntiGravity native TUI simple_text_short captured watcher, output-matcher, proxy, and AHR evidence"
+    );
     Ok(())
 }
 
@@ -1608,94 +1828,57 @@ async fn test_native_tui_tool_scenario() -> Result<()> {
 
 /// Test: NativeTuiHarness supports multiple agent types
 ///
-/// This test verifies that the NativeTuiHarness correctly handles different
-/// agent types (OpenCode, Codex, ClaudeCode, Goose) with their specific
-/// configuration requirements.
+/// This test verifies the common simple-session contract for all nine supported
+/// native-TUI agents.
 ///
 /// # Agent-Specific Configuration
 ///
-/// Each agent has different requirements:
-/// - OpenCode: Uses opencode.jsonc config file
-/// - Codex: Uses OPENAI_BASE_URL environment variable
-/// - ClaudeCode: Uses ANTHROPIC_BASE_URL environment variable
-/// - Goose: Uses OPENAI_HOST environment variable
+/// Each agent uses its production-specific configuration, input, and watcher
+/// path while sharing one strict proxy/session-event assertion.
 ///
-/// # Graceful Degradation
+/// # Strict Availability
 ///
-/// For each agent, the test skips if the binary is not available.
+/// The proxy, scenario, and every agent binary are required. Any unavailable
+/// agent, setup error, lifecycle timeout, cleanup failure, or empty event stream
+/// fails the matrix after all available agents have been attempted serially.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_native_tui_multi_agent() -> Result<()> {
     init_logging();
     info!("Test: test_native_tui_multi_agent");
 
-    // Check required binaries (with tracked skip if missing)
-    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+    which::which("llm-api-proxy")
+        .context("strict native-TUI smoke matrix requires llm-api-proxy")?;
 
-    // Check scenario file
     let scenario_path = scenarios_dir().join("basic").join("simple_text_short.yaml");
-    skip_if_path_missing!(&scenario_path, "Test scenario file not found");
+    anyhow::ensure!(
+        scenario_path.exists(),
+        "strict native-TUI smoke scenario is missing: {}",
+        scenario_path.display()
+    );
 
-    // Test each available agent type (excluding MockAgent which doesn't support native TUI)
+    // Exercise the established full native-TUI matrix through the generic
+    // simple-session path. Agent-specific consent/question tests are additive;
+    // they must never replace this common smoke contract.
     let agent_types = native_tui_agents();
 
-    let available_agents = agent_types
-        .iter()
-        .copied()
-        .filter(|agent_type| {
+    let (available_agents, unavailable_agents) =
+        agent_types.iter().copied().partition::<Vec<_>, _>(|agent_type| {
             let available = is_agent_available(*agent_type);
             if !available {
-                info!("SKIP: {:?} binary not available", agent_type);
+                warn!("Strict native-TUI smoke binary unavailable: {agent_type:?}");
             }
             available
-        })
-        .collect::<Vec<_>>();
-    let unavailable_count = agent_types.len() - available_agents.len();
+        });
+    let unavailable_count = unavailable_agents.len();
 
     // Every agent gets an independent wall-clock budget that includes session
-    // discovery. Run a small number of isolated temp-dir/proxy/PTY pipelines at
-    // once so one release that never creates its session file cannot consume
-    // the aggregate nextest timeout before the remaining agents are attempted.
+    // discovery. Keep the isolated temp-dir/proxy/PTY pipelines serial because
+    // native TUIs share host terminal and user-level state.
     let outcomes = stream::iter(available_agents.into_iter().map(|agent_type| {
         let scenario_path = scenario_path.clone();
         async move {
-            let outcome = async {
-                info!("Testing agent: {:?}", agent_type);
-                let temp_dir = TempDir::new().map_err(|error| error.to_string())?;
-                let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
-                    .agent_type(agent_type)
-                    .working_dir(temp_dir.path().to_path_buf())
-                    .timeout(Duration::from_secs(60))
-                    .idle_timeout(Duration::from_secs(10))
-                    .build()
-                    .await
-                    .map_err(|error| format!("harness creation failed: {error}"))?;
-
-                info!("NativeTuiHarness created for {:?}", agent_type);
-                let prompt_result = tokio::time::timeout(
-                    NATIVE_TUI_SMOKE_PER_AGENT_CAP,
-                    harness.send_prompt("What is 2+2?"),
-                )
-                .await;
-                let cleanup_result = harness.cleanup().await;
-
-                let events = match prompt_result {
-                    Ok(Ok(events)) => events,
-                    Ok(Err(error)) => return Err(format!("prompt failed: {error:#}")),
-                    Err(_) => {
-                        return Err(format!(
-                            "prompt exceeded {:?}",
-                            NATIVE_TUI_SMOKE_PER_AGENT_CAP
-                        ));
-                    }
-                };
-                cleanup_result.map_err(|error| format!("cleanup failed: {error:#}"))?;
-                if events.is_empty() {
-                    return Err("prompt completed without producing session events".to_string());
-                }
-
-                Ok(events.len())
-            }
-            .await;
+            info!("Testing agent: {:?}", agent_type);
+            let outcome = run_native_tui_smoke_agent(agent_type, scenario_path).await;
             (agent_type, outcome)
         }
     }))
@@ -1705,7 +1888,10 @@ async fn test_native_tui_multi_agent() -> Result<()> {
 
     let mut tested_count = 0;
     let mut failed_count = 0;
-    let mut outcome_log = Vec::new();
+    let mut outcome_log = unavailable_agents
+        .iter()
+        .map(|agent_type| format!("{agent_type:?}: unavailable"))
+        .collect::<Vec<_>>();
     for (agent_type, outcome) in outcomes {
         match outcome {
             Ok(event_count) => {
@@ -1727,27 +1913,20 @@ async fn test_native_tui_multi_agent() -> Result<()> {
         tested_count, failed_count, unavailable_count
     );
 
-    // Test requires at least one agent to be successfully tested.
-    // If all agents are skipped, the test FAILS with an explanatory message
-    // because we cannot verify the pipeline works without actual testing.
-    if tested_count == 0 {
-        if unavailable_count == agent_types.len() {
-            // All agents were skipped - fail with clear message about what's needed
-            anyhow::bail!(
-                "All {} agents were skipped. No actual testing occurred. \
-                At least one of these agent binaries must be available: {:?}. \
-                The test cannot pass without verifying the pipeline works.",
-                unavailable_count,
-                agent_types.iter().map(|a| a.binary_name()).collect::<Vec<_>>()
-            );
-        } else {
-            anyhow::bail!(
-                "No agents were successfully tested (tested={}, failed={}, unavailable={})",
-                tested_count,
-                failed_count,
-                unavailable_count
-            );
-        }
+    let strict_success = native_tui_smoke_passes_strictly(failed_count, unavailable_count);
+    if !strict_success {
+        anyhow::bail!(
+            "strict all-nine native-TUI smoke failed: {} agent(s) failed, {} unavailable \
+             ({:?}), {} passed. {}",
+            failed_count,
+            unavailable_count,
+            unavailable_agents,
+            tested_count,
+            native_tui_log_hint(&write_native_tui_test_log(
+                "test_native_tui_multi_agent_failures",
+                &outcome_log.join("\n"),
+            ))
+        );
     }
 
     info!(
@@ -1809,6 +1988,71 @@ mod tests {
         assert!(
             native_tui_agents.contains(&AgentType::Grok),
             "Grok should be in the native TUI test list"
+        );
+        assert_eq!(
+            native_tui_agents,
+            [
+                AgentType::OpenCode,
+                AgentType::Codex,
+                AgentType::ClaudeCode,
+                AgentType::Goose,
+                AgentType::Grok,
+                AgentType::Gemini,
+                AgentType::Qwen,
+                AgentType::Copilot,
+                AgentType::AntiGravity,
+            ],
+            "the generic native-TUI smoke matrix must retain every supported agent"
+        );
+    }
+
+    #[test]
+    fn native_tui_smoke_rejects_failed_or_unavailable_agents() {
+        let log_path = write_native_tui_test_log(
+            "native_tui_smoke_rejects_failed_or_unavailable_agents",
+            "checking strict matrix outcome policy\n",
+        );
+        let log_hint = || native_tui_log_hint(&log_path);
+        assert!(native_tui_smoke_passes_strictly(0, 0));
+        for (failed_count, unavailable_count) in [(1, 0), (0, 1), (1, 1), (0, 9)] {
+            append_native_tui_test_log(
+                &log_path,
+                &format!(
+                    "failed={failed_count} unavailable={unavailable_count} accepted={}",
+                    native_tui_smoke_passes_strictly(failed_count, unavailable_count)
+                ),
+            );
+            assert!(
+                !native_tui_smoke_passes_strictly(failed_count, unavailable_count),
+                "strict all-nine policy accepted failed={failed_count}, \
+                 unavailable={unavailable_count}; {}",
+                log_hint()
+            );
+        }
+    }
+
+    #[test]
+    fn native_tui_smoke_lifecycle_budget_includes_cleanup() {
+        let work_budget = NATIVE_TUI_SMOKE_PER_AGENT_CAP - NATIVE_TUI_SMOKE_CLEANUP_RESERVE;
+        let worst_case = NATIVE_TUI_SMOKE_PER_AGENT_CAP * native_tui_agents().len() as u32
+            + NATIVE_TUI_SMOKE_TIMEOUT_HEADROOM;
+        let log_path = write_native_tui_test_log(
+            "native_tui_smoke_lifecycle_budget_includes_cleanup",
+            &format!(
+                "per_agent_cap={NATIVE_TUI_SMOKE_PER_AGENT_CAP:?}\n\
+                 cleanup_reserve={NATIVE_TUI_SMOKE_CLEANUP_RESERVE:?}\n\
+                 work_budget={work_budget:?}\nworst_case={worst_case:?}\n\
+                 profile_timeout={NATIVE_TUI_SMOKE_PROFILE_TIMEOUT:?}\n"
+            ),
+        );
+        assert!(
+            NATIVE_TUI_SMOKE_CLEANUP_RESERVE > Duration::ZERO
+                && NATIVE_TUI_SMOKE_CLEANUP_RESERVE < NATIVE_TUI_SMOKE_PER_AGENT_CAP
+                && work_budget == Duration::from_secs(75)
+                && worst_case == Duration::from_secs(930)
+                && NATIVE_TUI_SMOKE_PROFILE_TIMEOUT == Duration::from_secs(960),
+            "native-TUI lifecycle/profile budget contract drifted; {}",
+            native_tui_log_hint(&log_path)
         );
     }
 
@@ -2491,7 +2735,7 @@ fn native_tui_smoke_concurrency_fits_single_profile_timeout() {
         "agents={agent_count}\nconcurrency={NATIVE_TUI_SMOKE_MAX_CONCURRENCY}\n\
          waves={waves}\nper_agent_cap={NATIVE_TUI_SMOKE_PER_AGENT_CAP:?}\n\
          headroom={NATIVE_TUI_SMOKE_TIMEOUT_HEADROOM:?}\nworst_case={worst_case:?}\n\
-         profile_timeout={NATIVE_TUI_SMOKE_SINGLE_PROFILE_TIMEOUT:?}\n"
+         profile_timeout={NATIVE_TUI_SMOKE_PROFILE_TIMEOUT:?}\n"
     );
     write_native_tui_test_log(
         "native_tui_smoke_concurrency_fits_single_profile_timeout",
@@ -2499,7 +2743,7 @@ fn native_tui_smoke_concurrency_fits_single_profile_timeout() {
     );
 
     assert!(
-        worst_case <= NATIVE_TUI_SMOKE_SINGLE_PROFILE_TIMEOUT,
+        worst_case <= NATIVE_TUI_SMOKE_PROFILE_TIMEOUT,
         "native-TUI smoke matrix can outlive the focused nextest PTY timeout:\n{detail}"
     );
 }

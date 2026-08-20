@@ -81,9 +81,15 @@ pub fn find_workspace_root(start: &Path) -> Option<PathBuf> {
 
 /// Resolve the Cargo build directory from an explicit `CARGO_TARGET_DIR` value.
 ///
-/// A relative value resolves against the workspace root, matching Cargo's own
-/// interpretation; an absolute one is used as-is. `None` yields the default
-/// `<workspace>/target`.
+/// A relative value resolves against the workspace root; an absolute one is
+/// used as-is. `None` yields the default `<workspace>/target`.
+///
+/// This is the repository test-runner contract: its `just` recipes invoke
+/// Cargo from the workspace root, and `scripts/rust-test-binary-env.sh`
+/// normalizes relative values against that same directory. Cargo itself
+/// resolves an environment-supplied relative value against its invocation
+/// directory, so a caller that launches Cargo elsewhere must normalize the
+/// value before passing it here.
 pub fn resolve_target_dir(cargo_target_dir: Option<&OsStr>, workspace_root: &Path) -> PathBuf {
     match cargo_target_dir.filter(|value| !value.is_empty()) {
         Some(value) => {
@@ -100,7 +106,8 @@ pub fn resolve_target_dir(cargo_target_dir: Option<&OsStr>, workspace_root: &Pat
 
 /// The on-disk file name of an executable target, with the platform suffix.
 ///
-/// Cargo emits `foo.exe` on Windows; a bare `foo` path fails the
+/// `name` is the Cargo target name without a suffix. Cargo emits `foo.exe` on
+/// Windows; a bare `foo` path fails the
 /// executable-file checks used throughout the test harnesses.
 pub fn executable_file_name(name: &str) -> String {
     if cfg!(windows) {
@@ -125,11 +132,15 @@ pub fn shared_library_file_name(stem: &str) -> String {
     }
 }
 
-/// True when `path` is a file the current process could execute.
+/// True when `path` is a regular file accepted as executable on this platform.
 ///
 /// A directory named like the binary, or a non-executable leftover, must not
 /// satisfy a lookup — spawning it would fail later with a far less obvious
-/// error than "not found".
+/// error than "not found". Filesystem symlinks are followed, so a symlink is
+/// accepted only when its target is a regular executable file. Windows does
+/// not expose a Unix-style executable mode bit, so any regular file passes the
+/// permission check there; profile-search candidates still use
+/// [`executable_file_name`] to require the platform's `.exe` name.
 pub fn is_executable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
@@ -161,6 +172,32 @@ fn search_profiles(
         .iter()
         .map(|profile| target_dir.join(profile).join(file_name))
         .find(|candidate| accept(candidate))
+}
+
+/// Locate a workspace executable from explicit resolver inputs.
+///
+/// `cargo_bin_exe` models Cargo's `CARGO_BIN_EXE_<name>` pointer and takes
+/// priority when it names an executable file. A missing or invalid pointer is
+/// treated as an unavailable Cargo hint, after which the standard debug and
+/// release locations under `target_dir` are searched. Taking both inputs
+/// explicitly keeps higher-level harness resolvers testable without mutating
+/// process-global environment variables.
+pub fn find_executable_with_inputs(
+    name: &str,
+    cargo_bin_exe: Option<&OsStr>,
+    target_dir: &Path,
+) -> Option<PathBuf> {
+    if let Some(path) = cargo_bin_exe.map(PathBuf::from) {
+        if is_executable_file(&path) {
+            return Some(path);
+        }
+    }
+    search_profiles(
+        target_dir,
+        DEFAULT_PROFILES,
+        &executable_file_name(name),
+        is_executable_file,
+    )
 }
 
 /// Search the `deps/` directory of each profile for a hash-suffixed cdylib.
@@ -241,21 +278,12 @@ pub fn profile_dir(profile: &str) -> PathBuf {
 /// Search order:
 /// 1. `CARGO_BIN_EXE_<name>` — set by Cargo for the package under test, and by
 ///    `scripts/rust-test-binary-env.sh` for the cross-package binaries the
-///    suite pre-builds. An explicit pointer always wins.
+///    suite pre-builds. A pointer wins when it names an executable file;
+///    otherwise it is ignored as an unavailable Cargo hint.
 /// 2. `<target-dir>/debug/<name>`, then `<target-dir>/release/<name>`.
 pub fn find_executable(name: &str) -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os(format!("CARGO_BIN_EXE_{name}")) {
-        let path = PathBuf::from(path);
-        if is_executable_file(&path) {
-            return Some(path);
-        }
-    }
-    search_profiles(
-        target_dir(),
-        DEFAULT_PROFILES,
-        &executable_file_name(name),
-        is_executable_file,
-    )
+    let cargo_bin_exe = std::env::var_os(format!("CARGO_BIN_EXE_{name}"));
+    find_executable_with_inputs(name, cargo_bin_exe.as_deref(), target_dir())
 }
 
 /// Locate a workspace executable in one specific profile.
@@ -446,6 +474,33 @@ mod tests {
     }
 
     #[test]
+    fn cargo_binary_pointer_precedes_target_profiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("relocated-target");
+        touch_exe(&target.join("debug"), "tool");
+        let cargo_pointer = touch_exe(&tmp.path().join("cargo-pointer"), "tool");
+
+        assert_eq!(
+            find_executable_with_inputs("tool", Some(cargo_pointer.as_os_str()), &target),
+            Some(cargo_pointer)
+        );
+    }
+
+    #[test]
+    fn invalid_cargo_binary_pointer_falls_back_to_target_profiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("relocated-target");
+        let fallback = touch_exe(&target.join("debug"), "tool");
+        let invalid_pointer = tmp.path().join("tool-pointer");
+        fs::create_dir(&invalid_pointer).unwrap();
+
+        assert_eq!(
+            find_executable_with_inputs("tool", Some(invalid_pointer.as_os_str()), &target),
+            Some(fallback)
+        );
+    }
+
+    #[test]
     fn directories_do_not_satisfy_an_executable_lookup() {
         let tmp = tempfile::tempdir().unwrap();
         let target = tmp.path();
@@ -480,6 +535,24 @@ mod tests {
         assert!(!is_executable_file(&path));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn executable_file_check_follows_symlinks_without_accepting_directories() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let executable = touch_exe(&tmp.path().join("bin"), "tool");
+        let executable_link = tmp.path().join("tool-link");
+        symlink(&executable, &executable_link).unwrap();
+        assert!(is_executable_file(&executable_link));
+
+        let directory = tmp.path().join("directory");
+        fs::create_dir(&directory).unwrap();
+        let directory_link = tmp.path().join("directory-link");
+        symlink(&directory, &directory_link).unwrap();
+        assert!(!is_executable_file(&directory_link));
+    }
+
     #[test]
     fn hash_suffixed_cdylibs_are_found_under_deps() {
         let tmp = tempfile::tempdir().unwrap();
@@ -506,6 +579,16 @@ mod tests {
             assert_eq!(name, "libagentfs_interpose_shim.dylib");
         } else {
             assert_eq!(name, "libagentfs_interpose_shim.so");
+        }
+    }
+
+    #[test]
+    fn executable_name_matches_the_platform_convention() {
+        let name = executable_file_name("scripted-agent");
+        if cfg!(windows) {
+            assert_eq!(name, "scripted-agent.exe");
+        } else {
+            assert_eq!(name, "scripted-agent");
         }
     }
 

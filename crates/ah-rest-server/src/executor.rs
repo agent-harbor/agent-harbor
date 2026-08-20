@@ -11,8 +11,10 @@ use crate::starting_point_image_launcher::{
     ProviderNativeImageLaunchHandoff, ProviderNativeImageLaunchOutcome,
     ProviderNativeImageLaunchRequest, ProviderNativeImageLauncher,
 };
-use ah_agents::llm_credentials::AgentCredential;
-use ah_agents::{CommandTraceBridge, CommandTraceBridgeConfig};
+use ah_agents::{
+    CommandTraceBridge, CommandTraceBridgeConfig,
+    llm_credentials::{self, AgentCredential, CredentialRole},
+};
 use ah_command_trace_proto::messages::{
     CommandChunk as ProtoCommandChunk, CommandEnd as ProtoCommandEnd,
     CommandStart as ProtoCommandStart, FileWrite as ProtoFileWrite,
@@ -503,7 +505,17 @@ fn remote_rest_create_task_request_for_session(
         secret_shielding: None,
         sudo: None,
         agents: vec![agent],
-        llm_provider: session.llm_provider.clone(),
+        // Placeholder provenance is trusted in-process state and is never a
+        // public REST credential claim. Do not serialize it into a second
+        // server's task request: the target must inject its own operator-pinned
+        // default endpoint/model (and mark that clone trusted locally). A real
+        // configured credential remains an intentional caller value and is
+        // forwarded unchanged.
+        llm_provider: session
+            .llm_provider
+            .as_ref()
+            .filter(|provider| !provider.api_key_is_placeholder)
+            .cloned(),
         statistics: None,
         delivery: None,
         output,
@@ -800,6 +812,9 @@ fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&str> {
         AgentType::Grok => Ok("grok"),
         AgentType::Gemini => Ok("gemini"),
         AgentType::Qwen => Ok("qwen"),
+        AgentType::Copilot => {
+            anyhow::bail!("Copilot session writing/resume is not supported")
+        }
         AgentType::AntiGravity => Ok("agy"),
         AgentType::MockAgent => anyhow::bail!("mock agent has no production resume executable"),
         AgentType::Unknown(name) => {
@@ -840,81 +855,107 @@ fn grok_max_turns_setting(session: &Session) -> Option<u64> {
         .filter(|turns| *turns > 0)
 }
 
-/// What this session's provider configuration has to offer the agent as its
-/// credential, in the vocabulary of [`ah_agents::llm_credentials`].
+/// The credential roles understood at the REST executor boundary.
 ///
-/// `LlmProviderConfig::api_key` is a bare `String`, so the KIND of value it
-/// holds has to be read off the value itself. Most of the time it is a real
-/// credential a caller named in the task request. But when the deployment
-/// declares only `execution.default-llm-provider-url`, the handler injects a
-/// provider whose key is the literal `default-key`
-/// ([`ah_agents::llm_credentials::REST_DEFAULT_PROVIDER_PLACEHOLDER_KEY`]) — a
-/// deployment that declared a default ENDPOINT has not thereby declared a
-/// default CREDENTIAL, and that
-/// literal is a stand-in for the one it did not declare. Typing it as a
-/// configured credential is what let it displace a key the operator exported
-/// for themselves.
+/// The direct ask/session launchers share the five-agent table in
+/// `ah_agents::llm_credentials`. The REST executor supports additional agent
+/// families, so it adds only those extra roles here while reusing the shared
+/// precedence algorithm for every role.
+fn rest_provider_credential_roles(agent_software: &AgentSoftware) -> &'static [CredentialRole] {
+    let shared = llm_credentials::credential_roles(agent_software.cli_arg());
+    if !shared.is_empty() {
+        return shared;
+    }
+
+    match agent_software {
+        AgentSoftware::Opencode => &[llm_credentials::OPENCODE_API_KEY_ROLE],
+        AgentSoftware::Goose | AgentSoftware::Qwen => &[llm_credentials::OPENAI_API_KEY_ROLE],
+        AgentSoftware::Grok => &[llm_credentials::XAI_API_KEY_ROLE],
+        // Keep the historical generic OpenAI fallback for agent families
+        // without a dedicated REST-provider contract. The endpoint mapping is
+        // likewise generic in `configure_llm_provider_env_vars` below.
+        _ => &[CredentialRole {
+            vars: &["OPENAI_API_KEY"],
+            equivalents: &[],
+        }],
+    }
+}
+
+/// Interpret only trusted in-process provenance, never an API-key-shaped value.
 fn provider_credential(llm_provider: &LlmProviderConfig) -> AgentCredential {
-    if ah_agents::llm_credentials::is_known_placeholder_api_key(&llm_provider.api_key) {
+    if llm_provider.api_key_is_placeholder {
         AgentCredential::Placeholder(llm_provider.api_key.clone())
     } else {
         AgentCredential::Configured(llm_provider.api_key.clone())
     }
 }
 
-/// The name [`ah_agents::llm_credentials`] knows this agent by, when it knows
-/// it at all.
+/// Whether the REST boundary has a complete agent-specific credential mapping.
 ///
-/// `None` for an agent with no credential role table there. Those keep the
-/// pre-policy behaviour — the key is written into their variables
-/// unconditionally — rather than being handed a guess about which variables are
-/// aliases of one another, which is what the role table exists to know.
-fn credential_policy_agent_name(agent_software: &AgentSoftware) -> Option<&'static str> {
+/// For these agents the resolved credential can stay out of argv: the outer
+/// recorder process receives it in its environment, and the nested launcher
+/// applies the same provenance-aware precedence before spawning the real CLI.
+/// Other agent families keep the legacy `--llm-api-key` handoff until they gain
+/// an explicit endpoint/credential contract; dropping it globally would turn a
+/// configured key into AgentStart's synthetic placeholder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestProviderCredentialTransport {
+    /// Both TaskExecutor and AgentStart have an agent-specific environment
+    /// contract, so no credential needs to appear in argv.
+    EnvironmentComplete,
+    /// The nested launcher has no complete contract yet; preserve the legacy
+    /// `--llm-api-key` handoff until that family gains one.
+    CompatibilityArgv,
+}
+
+fn rest_provider_credential_transport(
+    agent_software: &AgentSoftware,
+) -> RestProviderCredentialTransport {
+    // Deliberately exhaustive. A newly added AgentSoftware variant must make a
+    // conscious transport choice before it can compile; defaulting it into the
+    // argv-removal branch could silently drop the only credential handoff.
     match agent_software {
-        AgentSoftware::Claude => Some("claude"),
-        AgentSoftware::Codex => Some("codex"),
-        AgentSoftware::Copilot => Some("copilot"),
-        AgentSoftware::Gemini => Some("gemini"),
-        AgentSoftware::Amp => Some("amp"),
-        _ => None,
+        AgentSoftware::Claude
+        | AgentSoftware::Codex
+        | AgentSoftware::Copilot
+        | AgentSoftware::Gemini
+        | AgentSoftware::Amp
+        | AgentSoftware::Opencode
+        | AgentSoftware::Goose
+        | AgentSoftware::Qwen
+        | AgentSoftware::Grok => RestProviderCredentialTransport::EnvironmentComplete,
+        AgentSoftware::CursorCli
+        | AgentSoftware::Cursor
+        | AgentSoftware::AntiGravity
+        | AgentSoftware::Antigravity
+        | AgentSoftware::Acp
+        | AgentSoftware::CloudCodex
+        | AgentSoftware::CloudCopilot
+        | AgentSoftware::CloudCursor
+        | AgentSoftware::CloudJules => RestProviderCredentialTransport::CompatibilityArgv,
     }
 }
 
-/// Append `var` with the value the credential precedence chooses for it.
+/// Append the public provider endpoint and only the credential transport that
+/// this agent family has explicitly classified.
 ///
-/// The precedence is the one in `specs/Public/LLM-Request-Capture.md`
-/// §"Credential precedence for a proxied agent", applied here for the same
-/// reason it is applied in `ah ask`'s dispatch and `ah agent start`'s session:
-/// a credential configured FOR THE DEPLOYMENT wins; otherwise one the operator
-/// exported is left exactly as they exported it and reaches the endpoint
-/// verbatim; otherwise the placeholder, because several CLIs refuse to launch
-/// without some key. The BASE URL is pushed unconditionally either way —
-/// keeping the operator's credential does not take the agent off the endpoint.
-///
-/// "The operator exported it" means this launch's own environment entries
-/// first (`agent_env_overrides` and anything pushed above) and then the REST
-/// server's process environment.
-fn push_provider_credential(
+/// Keeping the transport decision beside argv construction gives the
+/// exhaustive classification test a production-shaped boundary to exercise:
+/// complete launchers must never regress to putting their secret in argv,
+/// while compatibility launchers must not silently lose their only supported
+/// second-stage handoff.
+fn append_rest_provider_cli_args(
     agent_software: &AgentSoftware,
-    credential: &AgentCredential,
-    var: &str,
-    env_vars: &mut Vec<(String, String)>,
+    llm_provider: &LlmProviderConfig,
+    extra_cli_args: &mut Vec<String>,
 ) {
-    let value = match credential_policy_agent_name(agent_software) {
-        Some(agent_name) => {
-            ah_agents::llm_credentials::credential_for_var(agent_name, var, credential, &|name| {
-                env_vars
-                    .iter()
-                    .find(|(key, _)| key == name)
-                    .map(|(_, value)| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-                    .or_else(|| ah_agents::llm_credentials::exported_in_process_env(name))
-            })
-        }
-        None => credential.value().map(str::to_string),
-    };
-    if let Some(value) = value {
-        env_vars.push((var.to_string(), value));
+    extra_cli_args.push("--llm-api".to_string());
+    extra_cli_args.push(llm_provider.base_url.as_str().to_string());
+    if rest_provider_credential_transport(agent_software)
+        == RestProviderCredentialTransport::CompatibilityArgv
+    {
+        extra_cli_args.push("--llm-api-key".to_string());
+        extra_cli_args.push(llm_provider.api_key.clone());
     }
 }
 
@@ -949,12 +990,41 @@ fn configure_llm_provider_env_vars(
     agent_software: &AgentSoftware,
     llm_provider: &LlmProviderConfig,
     env_vars: &mut Vec<(String, String)>,
-) {
-    let base_url = llm_provider.base_url.as_str();
-    // The credential, typed. Every `push_provider_credential` below applies the
-    // precedence to it; the base-URL pushes stay unconditional.
+) -> Result<()> {
+    // Copilot BYOK has no meaningful model default: without an explicit model
+    // it refuses to launch. Validate at the production TaskExecutor boundary,
+    // before any environment mutation, so an inherited COPILOT_MODEL cannot
+    // silently select a model this session did not authorize.
+    let copilot_model = if *agent_software == AgentSoftware::Copilot {
+        Some(
+            llm_provider
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+                .context(
+                    "Copilot BYOK provider requires a non-empty explicit model before agent launch",
+                )?,
+        )
+    } else {
+        None
+    };
+
     let credential = provider_credential(llm_provider);
-    let key = &credential;
+    let credential_env = llm_credentials::credential_env_for_roles(
+        rest_provider_credential_roles(agent_software),
+        &credential,
+        &|name| {
+            env_vars
+                .iter()
+                .rev()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .or_else(|| llm_credentials::exported_in_process_env(name))
+        },
+    );
+    let base_url = llm_provider.base_url.as_str();
 
     match agent_software {
         AgentSoftware::Opencode => {
@@ -962,8 +1032,14 @@ fn configure_llm_provider_env_vars(
             // described in config, not only via generic OpenAI environment vars.
             let url = ensure_v1_suffix(base_url);
             env_vars.push(("OPENAI_BASE_URL".to_string(), url));
-            push_provider_credential(agent_software, key, "OPENAI_API_KEY", env_vars);
-            env_vars.extend(opencode_llm_provider_env_vars(llm_provider));
+            let resolved_api_key = credential_env
+                .iter()
+                .find_map(|(key, value)| (key == "OPENAI_API_KEY").then_some(value.as_str()))
+                .context("OpenCode REST provider requires a resolved API credential")?;
+            env_vars.extend(opencode_llm_provider_env_vars(
+                llm_provider,
+                resolved_api_key,
+            ));
             debug!("Configured OpenCode with inline provider config and OpenAI env fallback");
         }
         AgentSoftware::Codex => {
@@ -973,22 +1049,18 @@ fn configure_llm_provider_env_vars(
             env_vars.push(("OPENAI_BASE_URL".to_string(), url.clone()));
             env_vars.push(("OPENAI_API_BASE".to_string(), url.clone()));
             env_vars.push(("CODEX_API_BASE".to_string(), url));
-            push_provider_credential(agent_software, key, "OPENAI_API_KEY", env_vars);
-            push_provider_credential(agent_software, key, "CODEX_API_KEY", env_vars);
             debug!("Configured Codex with OpenAI and Codex-compatible API env vars");
         }
         AgentSoftware::Claude => {
             // Claude Code uses ANTHROPIC_BASE_URL (without /v1 suffix) and ANTHROPIC_API_KEY
             let url = strip_v1_suffix(base_url);
             env_vars.push(("ANTHROPIC_BASE_URL".to_string(), url));
-            push_provider_credential(agent_software, key, "ANTHROPIC_API_KEY", env_vars);
             debug!("Configured Claude Code with ANTHROPIC_BASE_URL and ANTHROPIC_API_KEY");
         }
         AgentSoftware::Goose => {
             // Goose uses OPENAI_HOST (host-only URL) and OPENAI_API_KEY
             let url = extract_host_url(base_url);
             env_vars.push(("OPENAI_HOST".to_string(), url));
-            push_provider_credential(agent_software, key, "OPENAI_API_KEY", env_vars);
             // Also set Goose-specific provider and model env vars
             env_vars.push(("GOOSE_PROVIDER".to_string(), "openai".to_string()));
             if let Some(ref model) = llm_provider.model {
@@ -1003,7 +1075,6 @@ fn configure_llm_provider_env_vars(
             ));
             env_vars.push(("GROK_API_BASE_URL".to_string(), base_url.to_string()));
             env_vars.push(("GROK_MODELS_BASE_URL".to_string(), base_url.to_string()));
-            push_provider_credential(agent_software, key, "XAI_API_KEY", env_vars);
             debug!(
                 "Configured Grok with GROK_CLI_CHAT_PROXY_BASE_URL, GROK_API_BASE_URL, GROK_MODELS_BASE_URL, and XAI_API_KEY"
             );
@@ -1022,17 +1093,13 @@ fn configure_llm_provider_env_vars(
                 ensure_v1_suffix(base_url),
             ));
             env_vars.push(("COPILOT_PROVIDER_TYPE".to_string(), "openai".to_string()));
-            // Copilot authenticates as GitHub separately from its BYOK
-            // provider, and refuses to start unauthenticated. The two are
-            // separate credential ROLES, decided independently.
-            push_provider_credential(agent_software, key, "GH_TOKEN", env_vars);
-            push_provider_credential(agent_software, key, "GITHUB_TOKEN", env_vars);
-            push_provider_credential(agent_software, key, "COPILOT_PROVIDER_API_KEY", env_vars);
-            if let Some(ref model) = llm_provider.model {
-                // Not a preference — BYOK exits with "BYOK providers require an
-                // explicit model" without it.
-                env_vars.push(("COPILOT_MODEL".to_string(), model.clone()));
-            }
+            // Not a preference — BYOK exits with "BYOK providers require an
+            // explicit model" without it. The preflight above guarantees this
+            // is the session-authorized model, never an ambient fallback.
+            env_vars.push((
+                "COPILOT_MODEL".to_string(),
+                copilot_model.unwrap().to_string(),
+            ));
             debug!("Configured Copilot with COPILOT_PROVIDER_* BYOK env vars");
         }
         AgentSoftware::Gemini => {
@@ -1045,23 +1112,26 @@ fn configure_llm_provider_env_vars(
                 "GOOGLE_GEMINI_BASE_URL".to_string(),
                 strip_v1_suffix(base_url),
             ));
-            push_provider_credential(agent_software, key, "GEMINI_API_KEY", env_vars);
-            push_provider_credential(agent_software, key, "GOOGLE_API_KEY", env_vars);
             debug!("Configured Gemini with GOOGLE_GEMINI_BASE_URL and both key aliases");
         }
         AgentSoftware::Amp => {
             env_vars.push(("AMP_URL".to_string(), strip_v1_suffix(base_url)));
-            push_provider_credential(agent_software, key, "AMP_API_KEY", env_vars);
             debug!("Configured Amp with AMP_URL and AMP_API_KEY");
         }
         _ => {
             // For other agents, fall back to generic OpenAI-style env vars
             let url = ensure_v1_suffix(base_url);
             env_vars.push(("OPENAI_BASE_URL".to_string(), url));
-            push_provider_credential(agent_software, key, "OPENAI_API_KEY", env_vars);
             debug!(agent = ?agent_software, "Configured agent with generic OpenAI env vars");
         }
     }
+
+    // Credential values are added last so a deployment-configured credential
+    // deliberately displaces operator environment aliases, while a placeholder
+    // has already resolved to the operator's value (or to itself only when no
+    // operator credential exists). No value is logged.
+    env_vars.extend(credential_env);
+    Ok(())
 }
 
 fn opencode_model_parts(model: Option<&str>) -> (&str, &str) {
@@ -1095,7 +1165,41 @@ fn normalize_opencode_model_for_llm_provider(
     format!("{OPENCODE_REST_PROVIDER_ID}/{trimmed}")
 }
 
-fn opencode_llm_provider_env_vars(llm_provider: &LlmProviderConfig) -> Vec<(String, String)> {
+/// Select the model passed to the nested agent launcher.
+///
+/// A WebUI catalog choice (often the literal `default`) describes which agent
+/// build was selected. When a session carries an LLM provider, its non-blank
+/// model is the model that endpoint authorized and must win at launch.
+fn rest_launch_model(
+    agent_software: &AgentSoftware,
+    agent_catalog_model: &str,
+    llm_provider: Option<&LlmProviderConfig>,
+    acp_launch_command: Option<&AcpLaunchCommand>,
+) -> String {
+    if is_grok_acp_launch_command(acp_launch_command)
+        || is_agy_acp_launch_command(acp_launch_command)
+    {
+        return String::new();
+    }
+
+    let provider_model = llm_provider
+        .and_then(|provider| provider.model.as_deref())
+        .map(str::trim)
+        .filter(|model| !model.is_empty());
+    if *agent_software == AgentSoftware::Opencode {
+        normalize_opencode_model_for_llm_provider(
+            provider_model.unwrap_or(agent_catalog_model),
+            llm_provider,
+        )
+    } else {
+        provider_model.unwrap_or(agent_catalog_model).to_string()
+    }
+}
+
+fn opencode_llm_provider_env_vars(
+    llm_provider: &LlmProviderConfig,
+    api_key: &str,
+) -> Vec<(String, String)> {
     let base_url = ensure_v1_suffix(llm_provider.base_url.as_str());
     let (provider_id, model_id) = opencode_model_parts(llm_provider.model.as_deref());
     let model = format!("{provider_id}/{model_id}");
@@ -1107,7 +1211,7 @@ fn opencode_llm_provider_env_vars(llm_provider: &LlmProviderConfig) -> Vec<(Stri
                 "npm": "@ai-sdk/openai-compatible",
                 "options": {
                     "baseURL": base_url,
-                    "apiKey": llm_provider.api_key,
+                    "apiKey": api_key,
                 },
                 "models": {
                     model_id: {
@@ -3078,7 +3182,7 @@ impl TaskExecutor {
                 &internal_session.session.agent.agent.software,
                 llm_provider,
                 &mut env_vars,
-            );
+            )?;
             if skip_llm_api_base_url_override {
                 info!(
                     session_id = %session_id,
@@ -3094,10 +3198,18 @@ impl TaskExecutor {
                 // try to load the user's registry account (e.g. ~/Library/Application
                 // Support/agent-harbor/credentials/keys/<account>/<agent>.json) and
                 // fail when the user's environment is unrelated to the REST session.
-                extra_cli_args.push("--llm-api".to_string());
-                extra_cli_args.push(llm_provider.base_url.as_str().to_string());
-                extra_cli_args.push("--llm-api-key".to_string());
-                extra_cli_args.push(llm_provider.api_key.clone());
+                // Fallback families do not yet have a complete second-stage
+                // environment contract. Preserve their configured key in argv
+                // instead of silently replacing it with AgentStart's
+                // custom-endpoint placeholder. Complete families keep it out
+                // of argv. Diagnostics redact both supported CLI spellings;
+                // the compatibility branch can disappear as each family gains
+                // an explicit provider contract.
+                append_rest_provider_cli_args(
+                    &internal_session.session.agent.agent.software,
+                    llm_provider,
+                    &mut extra_cli_args,
+                );
                 info!(
                     session_id = %session_id,
                     base_url = %llm_provider.base_url,
@@ -3144,20 +3256,12 @@ impl TaskExecutor {
         } else {
             internal_session.session.agent.agent.software.cli_arg().to_string()
         };
-        let launch_model = if is_grok_acp_launch_command(
+        let launch_model = rest_launch_model(
+            &internal_session.session.agent.agent.software,
+            &internal_session.session.agent.model,
+            internal_session.session.llm_provider.as_ref(),
             internal_session.session.agent.acp_stdio_launch_command.as_ref(),
-        ) || is_agy_acp_launch_command(
-            internal_session.session.agent.acp_stdio_launch_command.as_ref(),
-        ) {
-            String::new()
-        } else if internal_session.session.agent.agent.software == AgentSoftware::Opencode {
-            normalize_opencode_model_for_llm_provider(
-                &internal_session.session.agent.model,
-                internal_session.session.llm_provider.as_ref(),
-            )
-        } else {
-            internal_session.session.agent.model.clone()
-        };
+        );
 
         // Determine the working copy mode for the agent process.
         //
@@ -7617,7 +7721,16 @@ mod tests {
             api_style: LlmApiStyle::OpenAi,
             base_url: Url::parse("http://127.0.0.1:18081").unwrap(),
             api_key: "test-key".to_string(),
+            api_key_is_placeholder: false,
             model: model.map(str::to_string),
+        }
+    }
+
+    fn test_placeholder_provider(model: Option<&str>) -> LlmProviderConfig {
+        LlmProviderConfig {
+            api_key: llm_credentials::REST_DEFAULT_PROVIDER_PLACEHOLDER_KEY.to_string(),
+            api_key_is_placeholder: true,
+            ..test_llm_provider(model)
         }
     }
 
@@ -7897,7 +8010,7 @@ mod tests {
     #[test]
     fn opencode_llm_provider_env_includes_inline_hermetic_config() {
         let provider = test_llm_provider(Some("test-model"));
-        let env_vars = opencode_llm_provider_env_vars(&provider);
+        let env_vars = opencode_llm_provider_env_vars(&provider, "test-key");
         let env: HashMap<_, _> = env_vars.into_iter().collect();
 
         assert_eq!(
@@ -7936,7 +8049,8 @@ mod tests {
         let provider = test_llm_provider(Some("test-model"));
         let mut env_vars = Vec::new();
 
-        configure_llm_provider_env_vars(&AgentSoftware::Codex, &provider, &mut env_vars);
+        configure_llm_provider_env_vars(&AgentSoftware::Codex, &provider, &mut env_vars)
+            .expect("configure Codex provider environment");
 
         let env: HashMap<_, _> = env_vars.into_iter().collect();
         assert_eq!(
@@ -7973,9 +8087,7 @@ mod tests {
     /// proxy is impossible by construction.
     #[test]
     fn the_default_provider_placeholder_does_not_displace_an_exported_credential() {
-        let mut provider = test_llm_provider(None);
-        provider.api_key =
-            ah_agents::llm_credentials::REST_DEFAULT_PROVIDER_PLACEHOLDER_KEY.to_string();
+        let provider = test_placeholder_provider(None);
 
         // The operator's own credential, as this launch's environment already
         // carries it (`agent_env_overrides`, or the REST server's own env).
@@ -7983,7 +8095,8 @@ mod tests {
             "ANTHROPIC_API_KEY".to_string(),
             "sk-ant-the-operators-own".to_string(),
         )];
-        configure_llm_provider_env_vars(&AgentSoftware::Claude, &provider, &mut env_vars);
+        configure_llm_provider_env_vars(&AgentSoftware::Claude, &provider, &mut env_vars)
+            .expect("configure placeholder Claude provider");
 
         let env: HashMap<_, _> = env_vars.into_iter().collect();
         assert_eq!(
@@ -8008,7 +8121,8 @@ mod tests {
             "ANTHROPIC_API_KEY".to_string(),
             "sk-ant-the-operators-own".to_string(),
         )];
-        configure_llm_provider_env_vars(&AgentSoftware::Claude, &provider, &mut env_vars);
+        configure_llm_provider_env_vars(&AgentSoftware::Claude, &provider, &mut env_vars)
+            .expect("configure configured Claude provider");
 
         let env: HashMap<_, _> = env_vars.into_iter().collect();
         assert_eq!(
@@ -8024,15 +8138,14 @@ mod tests {
     /// outcome a coin toss.
     #[test]
     fn gemini_key_aliases_are_decided_as_one_credential() {
-        let mut provider = test_llm_provider(None);
-        provider.api_key =
-            ah_agents::llm_credentials::REST_DEFAULT_PROVIDER_PLACEHOLDER_KEY.to_string();
+        let provider = test_placeholder_provider(None);
 
         let mut env_vars = vec![(
             "GEMINI_API_KEY".to_string(),
             "the-operators-own".to_string(),
         )];
-        configure_llm_provider_env_vars(&AgentSoftware::Gemini, &provider, &mut env_vars);
+        configure_llm_provider_env_vars(&AgentSoftware::Gemini, &provider, &mut env_vars)
+            .expect("configure placeholder Gemini provider");
 
         let env: HashMap<_, _> = env_vars.into_iter().collect();
         assert_eq!(
@@ -8051,12 +8164,11 @@ mod tests {
     /// second, and Copilot refuses to start without the second.
     #[test]
     fn copilot_github_identity_and_byok_key_stay_separate() {
-        let mut provider = test_llm_provider(Some("test-model"));
-        provider.api_key =
-            ah_agents::llm_credentials::REST_DEFAULT_PROVIDER_PLACEHOLDER_KEY.to_string();
+        let provider = test_placeholder_provider(Some("test-model"));
 
         let mut env_vars = vec![("GH_TOKEN".to_string(), "ghp-the-operators-own".to_string())];
-        configure_llm_provider_env_vars(&AgentSoftware::Copilot, &provider, &mut env_vars);
+        configure_llm_provider_env_vars(&AgentSoftware::Copilot, &provider, &mut env_vars)
+            .expect("configure placeholder Copilot provider");
 
         let env: HashMap<_, _> = env_vars.into_iter().collect();
         assert_eq!(
@@ -8075,11 +8187,214 @@ mod tests {
     }
 
     #[test]
+    fn configured_copilot_provider_pins_native_byok_contract_and_wins_precedence() {
+        let provider = test_llm_provider(Some("gpt-5.4-production"));
+        let mut env_vars = vec![
+            (
+                "COPILOT_PROVIDER_BASE_URL".to_string(),
+                "https://ambient.invalid".to_string(),
+            ),
+            ("COPILOT_PROVIDER_TYPE".to_string(), "azure".to_string()),
+            (
+                "COPILOT_PROVIDER_API_KEY".to_string(),
+                "operator-provider-key".to_string(),
+            ),
+            ("GH_TOKEN".to_string(), "operator-github-token".to_string()),
+            ("COPILOT_MODEL".to_string(), "ambient-model".to_string()),
+        ];
+
+        configure_llm_provider_env_vars(&AgentSoftware::Copilot, &provider, &mut env_vars)
+            .expect("configure Copilot BYOK provider");
+        let env: HashMap<_, _> = env_vars.into_iter().collect();
+
+        assert_eq!(
+            env.get("COPILOT_PROVIDER_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:18081/v1")
+        );
+        assert_eq!(
+            env.get("COPILOT_PROVIDER_TYPE").map(String::as_str),
+            Some("openai")
+        );
+        for name in ["COPILOT_PROVIDER_API_KEY", "GH_TOKEN", "GITHUB_TOKEN"] {
+            assert_eq!(
+                env.get(name).map(String::as_str),
+                Some("test-key"),
+                "a deployment-configured credential wins for {name}"
+            );
+        }
+        assert_eq!(
+            env.get("COPILOT_MODEL").map(String::as_str),
+            Some("gpt-5.4-production")
+        );
+        assert!(!env.contains_key("OPENAI_BASE_URL"));
+    }
+
+    #[test]
+    fn copilot_provider_without_explicit_model_fails_before_environment_mutation() {
+        for model in [None, Some("   ")] {
+            let provider = test_llm_provider(model);
+            let mut env_vars = vec![("COPILOT_MODEL".to_string(), "ambient-model".to_string())];
+            let before = env_vars.clone();
+            let error =
+                configure_llm_provider_env_vars(&AgentSoftware::Copilot, &provider, &mut env_vars)
+                    .expect_err("Copilot BYOK requires the session-authorized model");
+
+            assert_eq!(env_vars, before);
+            assert!(
+                error
+                    .to_string()
+                    .contains("requires a non-empty explicit model before agent launch")
+            );
+            assert!(!error.to_string().contains("test-key"));
+        }
+    }
+
+    #[test]
+    fn amp_provider_uses_native_root_and_preserves_operator_key_for_placeholder() {
+        let mut provider = test_placeholder_provider(Some("ignored-by-amp"));
+        provider.base_url = Url::parse("https://provider.example.test/v1/").unwrap();
+        let mut env_vars = vec![("AMP_API_KEY".to_string(), "operator-amp-key".to_string())];
+
+        configure_llm_provider_env_vars(&AgentSoftware::Amp, &provider, &mut env_vars)
+            .expect("configure Amp provider");
+        let env: HashMap<_, _> = env_vars.into_iter().collect();
+
+        assert_eq!(
+            env.get("AMP_URL").map(String::as_str),
+            Some("https://provider.example.test")
+        );
+        assert_eq!(
+            env.get("AMP_API_KEY").map(String::as_str),
+            Some("operator-amp-key")
+        );
+        assert!(!env.contains_key("OPENAI_BASE_URL"));
+        assert!(!env.contains_key("COPILOT_MODEL"));
+    }
+
+    #[test]
+    fn opencode_placeholder_uses_operator_alias_in_inline_provider_config() {
+        let provider = test_placeholder_provider(Some("opencode-production"));
+        let mut env_vars = vec![(
+            "OPENCODE_API_KEY".to_string(),
+            "operator-opencode-key".to_string(),
+        )];
+
+        configure_llm_provider_env_vars(&AgentSoftware::Opencode, &provider, &mut env_vars)
+            .expect("configure OpenCode provider");
+        let env: HashMap<_, _> = env_vars.into_iter().collect();
+        for name in ["OPENCODE_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"] {
+            assert_eq!(
+                env.get(name).map(String::as_str),
+                Some("operator-opencode-key")
+            );
+        }
+        let inline: serde_json::Value =
+            serde_json::from_str(env.get("OPENCODE_CONFIG_CONTENT").unwrap()).unwrap();
+        assert_eq!(
+            inline["provider"]["agent-harbor"]["options"]["apiKey"],
+            "operator-opencode-key"
+        );
+        assert_eq!(inline["model"], "agent-harbor/opencode-production");
+    }
+
+    #[test]
+    fn every_agent_software_has_an_explicit_credential_transport_category() {
+        let complete: HashSet<_> = AgentSoftware::all()
+            .iter()
+            .copied()
+            .filter(|agent| {
+                rest_provider_credential_transport(agent)
+                    == RestProviderCredentialTransport::EnvironmentComplete
+            })
+            .collect();
+        assert_eq!(
+            complete,
+            HashSet::from([
+                AgentSoftware::Claude,
+                AgentSoftware::Codex,
+                AgentSoftware::Copilot,
+                AgentSoftware::Gemini,
+                AgentSoftware::Amp,
+                AgentSoftware::Opencode,
+                AgentSoftware::Goose,
+                AgentSoftware::Qwen,
+                AgentSoftware::Grok,
+            ])
+        );
+        let compatibility: HashSet<_> = AgentSoftware::all()
+            .iter()
+            .copied()
+            .filter(|agent| {
+                rest_provider_credential_transport(agent)
+                    == RestProviderCredentialTransport::CompatibilityArgv
+            })
+            .collect();
+        assert_eq!(
+            compatibility,
+            HashSet::from([
+                AgentSoftware::CursorCli,
+                AgentSoftware::Cursor,
+                AgentSoftware::AntiGravity,
+                AgentSoftware::Antigravity,
+                AgentSoftware::Acp,
+                AgentSoftware::CloudCodex,
+                AgentSoftware::CloudCopilot,
+                AgentSoftware::CloudCursor,
+                AgentSoftware::CloudJules,
+            ])
+        );
+        assert_eq!(
+            complete.len() + compatibility.len(),
+            AgentSoftware::all().len()
+        );
+
+        let provider = test_llm_provider(Some("transport-model"));
+        for agent in AgentSoftware::all() {
+            let mut args = vec!["--existing".to_string(), "value".to_string()];
+            append_rest_provider_cli_args(agent, &provider, &mut args);
+
+            assert_eq!(
+                &args[..4],
+                [
+                    "--existing",
+                    "value",
+                    "--llm-api",
+                    provider.base_url.as_str()
+                ]
+            );
+            let key_positions: Vec<_> = args
+                .iter()
+                .enumerate()
+                .filter_map(|(index, arg)| (arg == "--llm-api-key").then_some(index))
+                .collect();
+            match rest_provider_credential_transport(agent) {
+                RestProviderCredentialTransport::EnvironmentComplete => {
+                    assert!(
+                        key_positions.is_empty(),
+                        "complete {agent:?} transport must keep its credential out of argv: {args:?}"
+                    );
+                    assert_eq!(args.len(), 4);
+                }
+                RestProviderCredentialTransport::CompatibilityArgv => {
+                    assert_eq!(
+                        key_positions,
+                        vec![4],
+                        "compatibility {agent:?} transport must append one scoped credential flag: {args:?}"
+                    );
+                    assert_eq!(args.get(5), Some(&provider.api_key));
+                    assert_eq!(args.len(), 6);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn grok_llm_provider_env_uses_grok_proxy_vars() {
         let provider = test_llm_provider(Some("grok-composer-2.5-fast"));
         let mut env_vars = Vec::new();
 
-        configure_llm_provider_env_vars(&AgentSoftware::Grok, &provider, &mut env_vars);
+        configure_llm_provider_env_vars(&AgentSoftware::Grok, &provider, &mut env_vars)
+            .expect("configure Grok provider environment");
 
         let env: HashMap<_, _> = env_vars.into_iter().collect();
         assert_eq!(
@@ -8119,6 +8434,30 @@ mod tests {
         assert_eq!(
             normalize_opencode_model_for_llm_provider("test-model", None),
             "test-model"
+        );
+    }
+
+    #[test]
+    fn provider_authorized_model_wins_over_webui_catalog_default_at_launch() {
+        let provider = test_llm_provider(Some("gpt-5.4-production"));
+        assert_eq!(
+            rest_launch_model(&AgentSoftware::Copilot, "default", Some(&provider), None),
+            "gpt-5.4-production"
+        );
+        assert_eq!(
+            rest_launch_model(&AgentSoftware::Opencode, "default", Some(&provider), None),
+            "agent-harbor/gpt-5.4-production"
+        );
+
+        let blank_provider = test_llm_provider(Some("   "));
+        assert_eq!(
+            rest_launch_model(
+                &AgentSoftware::Codex,
+                "catalog-fallback",
+                Some(&blank_provider),
+                None,
+            ),
+            "catalog-fallback"
         );
     }
 
@@ -12589,6 +12928,16 @@ mod tests {
         assert_eq!(delegated.agents[0].model, request.agents[0].model);
         assert_eq!(delegated.sandbox, request.sandbox);
         assert_eq!(delegated.llm_provider, request.llm_provider);
+        let mut server_default_session = internal.session.clone();
+        server_default_session.llm_provider = Some(test_placeholder_provider(Some("remote-model")));
+        let server_default_delegation = remote_rest_create_task_request_for_session(
+            &server_default_session,
+            &target_workspace_identity,
+        )?;
+        assert!(
+            server_default_delegation.llm_provider.is_none(),
+            "server-owned placeholder provenance must not cross a public REST hop; the target server injects its own operator default"
+        );
         assert_eq!(
             delegated.labels.get("purpose").map(String::as_str),
             Some("remote-rest-dispatch")

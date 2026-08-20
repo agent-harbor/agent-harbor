@@ -2431,7 +2431,6 @@ version = "0.4.0"
 dependencies = [
  "ah-mux-core",
  "ah-proc-contain",
- "ah-recorder",
  "crossterm 0.28.1",
  "insta",
  "libc",
@@ -2599,6 +2598,7 @@ dependencies = [
  "ah-domain-types",
  "ah-ipc",
  "ah-passthrough-protocol",
+ "ah-proc-contain",
  "ah-rest-api-contract",
  "anyhow",
  "brotli 7.0.0",
@@ -2614,6 +2614,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serial_test",
+ "sysinfo",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
@@ -2917,6 +2918,7 @@ dependencies = [
  "hex",
  "httpdate",
  "hyper 1.10.1",
+ "jsonschema 0.29.1",
  "jsonwebtoken 10.4.0",
  "lettre",
  "libc",
@@ -3400,6 +3402,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "shell-words",
  "similar",
  "ssz_rs",
  "strsim",
@@ -7311,7 +7314,6 @@ name = "detours-rs"
 version = "0.2.0"
 source = "git+https://github.com/blocksense-network/detours-rs.git?rev=d2551ceb4dc734f3f4fb36e3e6a0a533cdabd014#d2551ceb4dc734f3f4fb36e3e6a0a533cdabd014"
 dependencies = [
- "cc",
  "windows 0.48.0",
 ]
 
@@ -11439,11 +11441,15 @@ dependencies = [
 name = "loop-modes-e2e"
 version = "0.1.0"
 dependencies = [
+ "ah-daemon",
+ "ah-test-paths",
  "anyhow",
  "ci-skip-tracker",
  "serde_json",
+ "sysinfo",
  "tempfile",
  "ureq 2.12.1",
+ "uuid",
  "which 7.0.3",
 ]
 
@@ -14852,10 +14858,12 @@ dependencies = [
 name = "review-harness"
 version = "0.1.0"
 dependencies = [
+ "ah-credentials",
  "anyhow",
  "ci-skip-tracker",
  "serde_json",
  "tempfile",
+ "tokio",
  "tracing",
 ]
 

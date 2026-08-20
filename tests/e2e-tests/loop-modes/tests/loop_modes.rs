@@ -1245,5 +1245,374 @@ fn drive_design_agentic(agent: &str) {
     t.assert_only_the_named_agent_spoke();
 }
 
+/// The style directions the fan-out campaign explores, in the order the widths
+/// take them: a 2-wide run gets the first two, a 3-wide run gets all three.
+///
+/// They are ordinary words rather than fixture ids, because the scenario does
+/// not know them — it captures whichever direction the prompt carries.
+const DESIGN_FANOUT_STYLES: [&str; 3] = ["Minimalist", "Brutalist", "Editorial"];
+
+/// Every style direction that actually reached an exploring agent, read off
+/// what the agents sent upstream.
+///
+/// A SET rather than a count, deliberately. The number of requests carrying a
+/// prompt is the agent's own business — a CLI that re-sends its opening turn, or
+/// probes the endpoint with it first, makes a count say three where one session
+/// ran. What the fan-out width is a claim about is how many DISTINCT directions
+/// were dispatched, and that is invariant to any of it.
+fn explored_directions(t: &LoopModeTest) -> std::collections::BTreeSet<String> {
+    const MARKER: &str = "Your assigned direction: ";
+    let mut directions = std::collections::BTreeSet::new();
+    for prompt in t.agent_prompts() {
+        for (index, _) in prompt.match_indices(MARKER) {
+            let rest = &prompt[index + MARKER.len()..];
+            let direction = rest.split_whitespace().next().unwrap_or_default();
+            if !direction.is_empty() {
+                directions.insert(direction.to_string());
+            }
+        }
+    }
+    directions
+}
+
+/// One campaign at one width, driven by `design-fanout.yaml`.
+///
+/// Returns the set of directions the run actually explored, read off the
+/// workspace and off what the agents sent upstream.
+fn run_design_fanout(agent: &str, width: usize) -> std::collections::BTreeSet<String> {
+    let styles = &DESIGN_FANOUT_STYLES[..width];
+    let t = setup(agent, "design-fanout.yaml");
+
+    let mut args: Vec<String> = vec![
+        "design".into(),
+        "--loop".into(),
+        "rigid".into(),
+        "--agent".into(),
+        agent.into(),
+    ];
+    for style in styles {
+        args.push("--styles".into());
+        args.push((*style).into());
+    }
+    args.extend(
+        [
+            "--max-rounds",
+            "3",
+            "--score-threshold",
+            "8",
+            "--content-dir",
+            "previews",
+            "logo",
+            "A mark for a task manager",
+        ]
+        .iter()
+        .map(|arg| (*arg).to_string()),
+    );
+    let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    let (stdout, stderr, ok) = t.run_ah(&borrowed);
+    let trace = t.prompt_trace();
+    assert!(
+        ok,
+        "width {width}: {stdout}\n{stderr}\n--- prompts seen ---\n{trace}"
+    );
+
+    // Every direction the DEVELOPER named was explored, and each concept's
+    // artifacts carry that concept's own name — so one role definition really
+    // did answer for each sibling rather than one answer being reused.
+    for style in styles {
+        let slug = style.to_lowercase();
+        assert!(
+            trace.contains(&format!("Your assigned direction: {style}")),
+            "width {width}: the {style} direction was never explored; prompts seen:\n{trace}"
+        );
+        for artifact in ["logo.svg", "preview.html", "review.json", "refined.txt"] {
+            assert!(
+                t.exists(&format!("previews/{slug}/{artifact}")),
+                "width {width}: previews/{slug}/{artifact} is missing; prompts seen:\n{trace}"
+            );
+        }
+        assert!(
+            t.read(&format!("previews/{slug}/preview.html")).contains(style),
+            "width {width}: the {style} preview must be the {style} concept's own"
+        );
+        assert!(
+            t.read(&format!("previews/{slug}/refined.txt")).contains(style),
+            "width {width}: the {style} refinement must name the concept it refined"
+        );
+    }
+    // …and no OTHER direction was: a scenario whose fan-out came from the
+    // fixture would keep exploring the ones it had roles for.
+    for style in DESIGN_FANOUT_STYLES.iter().skip(width) {
+        assert!(
+            !t.exists(&format!("previews/{}", style.to_lowercase())),
+            "width {width}: {style} was explored although the run did not ask for it"
+        );
+        assert!(
+            !trace.contains(&format!("Your assigned direction: {style}")),
+            "width {width}: {style} reached an agent although the run did not ask for it"
+        );
+    }
+
+    // Each concept walked its OWN score curve, off its own cursor: 6, then 9.
+    // A shared cursor would hand the second concept the first one's exhausted
+    // position and score it "already good" on its first look.
+    let below_bar = stdout.matches("6/8").count();
+    let cleared = stdout.matches("9/8").count();
+    assert_eq!(
+        below_bar, width,
+        "width {width}: every concept must be scored below the bar once; stdout was:\n{stdout}"
+    );
+    assert_eq!(
+        cleared, width,
+        "width {width}: every concept must then clear the bar; stdout was:\n{stdout}"
+    );
+
+    // The refinement turn scripted what it COST, and the mocked provider put
+    // exactly that on the wire. Read off the provider's own response log —
+    // these numbers appear in no prompt, so nothing but the directive could
+    // have produced them.
+    //
+    // `amp` is the exception, and it is an exception about the PROTOCOL rather
+    // than a tolerance: amp runs its inference server-side and never sends an
+    // LLM request, so there is no response for a `usage` block to ride on and
+    // inventing one would be inventing wire format. That case is asserted
+    // POSITIVELY — no usage at all, and every request really is amp's own
+    // thread-actor protocol — so a dialect-speaking agent that stopped
+    // reporting usage cannot land here quietly.
+    let usage = t.upstream_usage_pairs();
+    if usage.is_empty() {
+        let requests = t.upstream_requests();
+        let wires: Vec<Option<&str>> = requests.iter().map(|r| r.wire.as_deref()).collect();
+        assert_eq!(
+            agent, "amp",
+            "width {width}: `{agent}` reported no token usage at all. Only an agent that sends no \
+             LLM request may do that, and `{agent}` is not one; wires seen: {wires:?}"
+        );
+        assert!(
+            wires.iter().all(|wire| *wire == Some("amp")),
+            "width {width}: `amp` reported no token usage, but it did send LLM traffic, so the \
+             usage directive should have reached it; wires seen: {wires:?}"
+        );
+    } else {
+        assert!(
+            usage.contains(&(41000, 850)),
+            "width {width}: the scripted per-turn usage never reached the wire; the provider \
+             reported {usage:?}"
+        );
+    }
+
+    // The fan-out the run PRODUCED, read two independent ways: the concept
+    // directories on disk, and the directions that reached an agent.
+    let concept_dirs = std::fs::read_dir(t.workspace().join("previews"))
+        .expect("the campaign writes its concepts under previews/")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_dir())
+        .count();
+    assert_eq!(
+        concept_dirs, width,
+        "width {width}: the campaign produced {concept_dirs} concept directories. The scenario \
+         file names no width at all, so this is the width the developer asked for or it is a bug"
+    );
+
+    t.assert_only_the_named_agent_spoke();
+
+    explored_directions(&t)
+}
+
+/// ONE role definition per phase, fanned out to as many concepts as the INPUT
+/// names — asserted by running the SAME scenario at two widths.
+///
+/// The point of the pair is what a single width cannot show. A fixture with a
+/// role per style passes a 2-wide assertion whether or not the loop read the
+/// `--styles` flag at all, because the fixture and the input happen to agree.
+/// Running the same unedited file at 2 and at 3 separates them: the width has
+/// to come from the command line, because the file does not contain it.
+///
+/// This is also the case that exercises interleaved fan-out end to end — the
+/// exploration sessions run concurrently, so their requests reach the mocked
+/// provider in no fixed order, and every one of them is placed by what its own
+/// prompt says.
+fn drive_design_fanout(agent: &str) {
+    require_agent!(agent, Seam::SessionEdit);
+    let expected = |width: usize| -> std::collections::BTreeSet<String> {
+        DESIGN_FANOUT_STYLES[..width].iter().map(|style| (*style).to_string()).collect()
+    };
+    let narrow = run_design_fanout(agent, 2);
+    let wide = run_design_fanout(agent, 3);
+    assert_eq!(
+        narrow,
+        expected(2),
+        "a 2-wide run must explore exactly the two directions it named"
+    );
+    assert_eq!(
+        wide,
+        expected(3),
+        "a 3-wide run must explore exactly the three directions it named"
+    );
+    assert!(
+        wide.len() > narrow.len(),
+        "the same scenario file must produce a wider fan-out for a wider input, or the width came \
+         from the fixture rather than from the developer"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ask with a declared output shape (M15)
+// ---------------------------------------------------------------------------
+
+/// A workflow that puts three schema'd asks to the real fan-out and records what
+/// came back.
+///
+/// It talks to the SDK over plain HTTP rather than importing `@agent-harbor/sdk`
+/// because it is written into the run's temp workspace, where nothing resolves a
+/// workspace package. What is under test is the SERVER's behaviour, and the wire
+/// shape is the same either way.
+///
+/// The marker in each prompt is what routes the request to its scenario role —
+/// content, never arrival order. A repair re-ask lands between the three asks,
+/// so an ordinal fixture would answer the wrong one.
+const ASK_SCHEMA_DRIVER: &str = r#"import * as fs from 'node:fs';
+
+const base = process.env.AH_SDK_BASE_URL;
+const token = process.env.AH_SDK_TOKEN;
+const agent = process.argv[2];
+if (!base || !token) {
+  throw new Error(`the workflow was not handed SDK credentials: base=${base} token=${!!token}`);
+}
+
+const schema = {
+  type: 'object',
+  required: ['category', 'confidence'],
+  properties: {
+    category: { enum: ['flake', 'regression', 'infra'] },
+    confidence: { type: 'number', minimum: 0, maximum: 1 },
+  },
+};
+
+async function ask(marker) {
+  const response = await fetch(`${base}/ask`, {
+    method: 'POST',
+    headers: { Authorization: `AhSdkToken ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      prompt: `Classify this failure. Case marker: ${marker}`,
+      onlyAgents: true,
+      include: [agent],
+      incognito: true,
+      modality: 'instant',
+      schema,
+    }),
+  });
+  const text = await response.text();
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    body = { unparseable: text };
+  }
+  return { status: response.status, body };
+}
+
+const out = {
+  ok: await ask('ASK-SCHEMA-CASE-OK'),
+  repair: await ask('ASK-SCHEMA-CASE-REPAIR'),
+  never: await ask('ASK-SCHEMA-CASE-NEVER'),
+};
+fs.writeFileSync('ask-schema-result.json', JSON.stringify(out, null, 2));
+console.log('ASK SCHEMA DRIVER DONE');
+"#;
+
+/// `ask` with a declared schema, end to end, with only the PROVIDER mocked.
+///
+/// The three outcomes the milestone names, in one run against the real agent CLI
+/// and the real `llm-api-proxy` MITM seam:
+///
+/// - in shape on the first turn         -> a validated `value`, no error;
+/// - out of shape, then repaired        -> a validated `value`, no error, and
+///   the repair carried the validator's own words back to the provider;
+/// - never in shape                     -> a RESULT carrying `error`, and a
+///   `200` — not a thrown call, because a fan-out where the other providers
+///   answered is still a success.
+///
+/// The last case is the one worth stating twice: a schema that made an
+/// unsatisfiable answer throw would take a four-way fan-out down over one
+/// provider, and the caller would lose three answers it had already paid for.
+///
+/// Not expanded over the agent matrix: the property is the SERVER's, and the
+/// per-agent seam is covered by the modes above. It still names its agent and
+/// still asserts that only that agent spoke.
+#[test]
+fn ask_with_a_declared_schema_validates_repairs_and_reports_the_provider_that_cannot() {
+    require_agent!("claude", Seam::Ask);
+    let t = setup("claude", "ask-schema.yaml");
+    std::fs::write(t.workspace().join("ask-schema-driver.mjs"), ASK_SCHEMA_DRIVER)
+        .expect("write the ask driver");
+
+    t.run_ah_ok(&["exec", "ask-schema-driver.mjs", "claude"]);
+
+    let recorded: serde_json::Value =
+        serde_json::from_str(&t.read("ask-schema-result.json")).expect("driver wrote JSON");
+
+    let case = |name: &str| -> &serde_json::Value { &recorded[name] };
+    let sole_result = |name: &str| -> &serde_json::Value {
+        let results = case(name)["body"]["results"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no results for {name}: {}", case(name)));
+        assert_eq!(
+            results.len(),
+            1,
+            "the driver asked one provider for {name}: {}",
+            case(name)
+        );
+        &results[0]
+    };
+
+    // Every ask is a 200: none of the three is an endpoint failure.
+    for name in ["ok", "repair", "never"] {
+        assert_eq!(
+            case(name)["status"].as_u64(),
+            Some(200),
+            "{name} must be answered, not refused: {}",
+            case(name)
+        );
+    }
+
+    let ok = sole_result("ok");
+    assert!(ok["error"].is_null(), "in-shape answer carried an error: {ok}");
+    assert_eq!(ok["value"]["category"].as_str(), Some("flake"), "{ok}");
+
+    let repaired = sole_result("repair");
+    assert!(
+        repaired["error"].is_null(),
+        "a provider that repaired its answer is not an error: {repaired}"
+    );
+    assert_eq!(
+        repaired["value"]["category"].as_str(),
+        Some("regression"),
+        "the REPAIRED answer is the one returned: {repaired}"
+    );
+
+    let never = sole_result("never");
+    assert!(
+        never["error"].as_str().is_some_and(|error| !error.is_empty()),
+        "a provider that could not satisfy the schema must carry `error`: {never}"
+    );
+    assert!(never["value"].is_null(), "and no value: {never}");
+
+    // The repair fed the validator's own words back to the PROVIDER — asserted
+    // on what the agent actually sent upstream, not on the scenario's text.
+    let upstream = t.prompt_trace();
+    assert!(
+        upstream.contains("did not satisfy the required"),
+        "no repair re-ask reached the provider:\n{upstream}"
+    );
+    assert!(
+        upstream.contains("/category") && upstream.contains("/confidence"),
+        "the repair must name the failing paths:\n{upstream}"
+    );
+
+    t.assert_only_the_named_agent_spoke();
+}
+
 // The generated loop-mode × agent matrix.
 include!(concat!(env!("OUT_DIR"), "/loop_mode_matrix.rs"));

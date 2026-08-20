@@ -479,6 +479,11 @@ impl AgentLaunchConfig {
                             args.push(id);
                         }
                     }
+                    AgentType::Copilot => {
+                        // Copilot session reading is supported, but no native
+                        // session writer/fork registration exists yet. Do not
+                        // invent a file-path resume spelling here.
+                    }
                     AgentType::Grok => {
                         if let Some(target) = resume_target {
                             args.push("--resume".to_string());
@@ -501,7 +506,7 @@ impl AgentLaunchConfig {
 
         // Gemini uses the child process working directory and does not expose
         // a `--cwd` option. Other launchers accept the explicit path flag.
-        if self.agent_type != AgentType::Gemini {
+        if !matches!(self.agent_type, AgentType::Gemini | AgentType::Copilot) {
             args.push("--cwd".to_string());
             args.push(self.workspace_path.to_string_lossy().to_string());
         }
@@ -1028,6 +1033,9 @@ impl SessionForker {
                     .join(encoded)
                     .join("chats")
                     .join(format!("{session_id}.jsonl"))
+            }
+            AgentType::Copilot => {
+                return Err(ForkError::UnsupportedAgent(AgentType::Copilot));
             }
             AgentType::AntiGravity => {
                 // agy resumes by conversation id (`--conversation <ID>`) and

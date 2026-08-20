@@ -43,6 +43,8 @@ endpoints:
         verify_config_reload_marketplace_subsystem_rescans_and_diffs,
         verify_config_reload_requires_admin,
       ]
+  - endpoint: POST /api/v1/ask
+    scenarios: [complete-rest-workflow-sdk-credential-lifecycle]
   - endpoint: POST /api/v1/tasks
     scenarios:
       [complete-rest-m1-task-details-prompt-and-stop, complete-rest-m3-single-host-fleet-pin]
@@ -62,6 +64,10 @@ endpoints:
     scenarios: [complete-rest-m2-stop-stops-actionable-sessions]
   - endpoint: DELETE /api/v1/tasks/{id}
     scenarios: [complete-rest-m2-cancel-kills-running-processes]
+  - endpoint: POST /api/v1/tasks/{id}/sdk-token
+    scenarios: [complete-rest-workflow-sdk-credential-lifecycle]
+  - endpoint: POST /api/v1/tasks/{id}/close
+    scenarios: [complete-rest-workflow-sdk-credential-lifecycle]
   - endpoint: POST /api/v1/tasks/{id}/feedback
     scenarios: [complete-rest-m17-custom-form-feedback]
   - endpoint: GET /api/v1/tasks/{id}/feedback
@@ -184,6 +190,10 @@ endpoints:
   - endpoint: GET /api/v1/sdk
     scenarios: [complete-rest-m19-planning-loop]
   - endpoint: POST /api/v1/tasks/{id}/sub-sessions
+    scenarios: [complete-rest-m19-planning-loop]
+  # A sub-session declares what it produced, validated against the outputSchema
+  # its spawner declared (Task-Orchestration-SDK.md §Structured results, M15).
+  - endpoint: POST /api/v1/sessions/{id}/result
     scenarios: [complete-rest-m19-planning-loop]
   - endpoint: GET /api/v1/tasks/{id}/loop-state
     scenarios: [complete-rest-m19-planning-loop]

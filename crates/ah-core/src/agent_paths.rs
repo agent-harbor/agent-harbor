@@ -16,14 +16,13 @@
 //! Goose resolves its config/data directories through the [`etcetera`] crate:
 //!
 //! ```text
-//! // goose: crates/goose/src/config/base.rs
-//! pub static APP_STRATEGY: Lazy<AppStrategyArgs> = Lazy::new(|| AppStrategyArgs {
-//!     top_level_domain: "Block".to_string(),
-//!     author: "Block".to_string(),
-//!     app_name: "goose".to_string(),
-//! });
-//! let strategy = choose_app_strategy(APP_STRATEGY.clone())?;
-//! let data_dir = strategy.data_dir();       // + "sessions/sessions.db"
+//! // goose 1.28: crates/goose/src/config/paths.rs
+//! if let Ok(root) = std::env::var("GOOSE_PATH_ROOT") {
+//!     PathBuf::from(root).join("data")
+//! } else {
+//!     choose_app_strategy(/* Block, Block, goose */)?.data_dir()
+//! }
+//! // + "sessions/sessions.db"
 //! ```
 //!
 //! `etcetera::choose_app_strategy` selects the `Xdg` strategy on unix and the
@@ -42,7 +41,7 @@
 //! `<home>/.local/share/goose/sessions` there observes nothing.
 //!
 //! References:
-//! - goose app strategy: <https://github.com/block/goose/blob/main/crates/goose/src/config/base.rs>
+//! - goose path precedence: <https://github.com/block/goose/blob/main/crates/goose/src/config/paths.rs>
 //! - goose session store: <https://github.com/block/goose/blob/main/crates/goose/src/session/session_manager.rs>
 //! - `etcetera` Windows strategy: <https://docs.rs/etcetera/latest/etcetera/app_strategy/struct.Windows.html>
 //! - `etcetera` XDG strategy: <https://docs.rs/etcetera/latest/etcetera/app_strategy/struct.Xdg.html>
@@ -54,6 +53,25 @@ use std::path::{Path, PathBuf};
 /// Filename of goose's single SQLite session store. Goose only resumes from a
 /// file with exactly this name inside [`goose_sessions_dir`].
 pub const GOOSE_SESSIONS_DB_FILE: &str = "sessions.db";
+
+/// Goose's highest-precedence path override.
+///
+/// Goose 1.28 checks this before resolving any platform home/XDG directory.
+/// An inherited developer value would therefore defeat an otherwise complete
+/// isolated `HOME` setup. Launchers that intend to isolate Goose must remove
+/// this variable after applying caller-provided environment overrides.
+pub const GOOSE_PATH_ROOT_ENV_VAR: &str = "GOOSE_PATH_ROOT";
+
+/// Private explicit path root used by launch surfaces that cannot portably
+/// remove environment variables from a serialized child command.
+///
+/// Goose maps this root to `<root>/{config,data,state}`. Overriding an inherited
+/// `GOOSE_PATH_ROOT` with this launch-local value is equivalent to removing it
+/// for isolation purposes, while remaining representable as a cross-platform
+/// `KEY=VALUE` child-environment override.
+pub fn goose_isolated_path_root(home: &Path) -> PathBuf {
+    home.join(".goose-path-root")
+}
 
 /// Trailing path fragment identifying goose's data directory on Windows
 /// (`%APPDATA%\Block\goose\data`), expressed with `/` separators.
@@ -147,6 +165,19 @@ pub fn goose_sessions_dir_under_data_home(data_home: &Path) -> PathBuf {
     goose_data_dir_under_data_home(data_home).join("sessions")
 }
 
+/// Goose's session-store directory below an explicit `GOOSE_PATH_ROOT`.
+///
+/// Unlike a platform data-home, Goose itself appends the `data` directory to
+/// this root before appending `sessions`.
+pub fn goose_sessions_dir_under_path_root(path_root: &Path) -> PathBuf {
+    path_root.join("data").join("sessions")
+}
+
+/// Goose's SQLite store below an explicit `GOOSE_PATH_ROOT`.
+pub fn goose_sessions_db_path_under_path_root(path_root: &Path) -> PathBuf {
+    goose_sessions_dir_under_path_root(path_root).join(GOOSE_SESSIONS_DB_FILE)
+}
+
 /// Name of the environment variable whose value is goose's platform data-home
 /// root: `XDG_DATA_HOME` on unix, `APPDATA` on Windows.
 ///
@@ -159,6 +190,27 @@ pub fn goose_data_home_env_var() -> &'static str {
     } else {
         "XDG_DATA_HOME"
     }
+}
+
+/// Environment values that make Goose's platform directory resolution
+/// hermetic below `home`.
+///
+/// The complete set is returned on every platform. That keeps launch code
+/// portable and prevents an inherited `XDG_DATA_HOME`, `%APPDATA%`, or
+/// `%USERPROFILE%` from winning when the same command is moved between hosts.
+/// Callers must also remove [`GOOSE_PATH_ROOT_ENV_VAR`], whose precedence is
+/// higher than all of these variables in current Goose.
+pub fn goose_isolated_home_env(home: &Path) -> Vec<(&'static str, PathBuf)> {
+    vec![
+        ("HOME", home.to_path_buf()),
+        ("USERPROFILE", home.to_path_buf()),
+        ("XDG_CONFIG_HOME", home.join(".config")),
+        ("XDG_DATA_HOME", home.join(".local").join("share")),
+        ("XDG_STATE_HOME", home.join(".local").join("state")),
+        ("XDG_CACHE_HOME", home.join(".cache")),
+        ("APPDATA", home.join("AppData").join("Roaming")),
+        ("LOCALAPPDATA", home.join("AppData").join("Local")),
+    ]
 }
 
 #[cfg(test)]
