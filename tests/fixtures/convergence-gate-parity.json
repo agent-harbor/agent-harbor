@@ -1,0 +1,107 @@
+{
+  "_comment": [
+    "ONE statement of the convergence gate's behaviour, read by BOTH gates over the",
+    "refinement ledger:",
+    "",
+    "  * the NATIVE gate, `crates/ah-cli/src/spec.rs::subsystem_has_converged` — the",
+    "    one that stamps `:status: completed` into the git-tracked ledger that",
+    "    `ah plan`'s admission gate reads;",
+    "  * the TYPESCRIPT gate, `packages/workflow-sdk/src/ledger.ts::subsystemHasConverged`",
+    "    — the one the loop consults between rounds.",
+    "",
+    "The cases live here rather than in either test file because a case written twice",
+    "is a case that can be changed on one side only, which is the divergence M21",
+    "exists to close. A gate changed alone fails its own side of this fixture.",
+    "",
+    "`reviewers` holds the reviewers whose verdicts were READ. A reviewer nobody",
+    "could parse never reaches the ledger's `:reviewers:` field, so a round with one",
+    "unreadable verdict out of two is written here as a one-reviewer round."
+  ],
+  "cases": [
+    {
+      "name": "the PROBE case: rounds of 1, 1, 2 readable reviewers",
+      "why": [
+        "The measurement that opened M21. Before the fix the native gate said",
+        "converged (its streak was `take_while(new_must_fix_count == 0)`, which counts",
+        "all three rounds) while the TypeScript gate said not converged (its streak",
+        "applies the reviewer floor to every round of the streak, so only the last",
+        "round counts). The durable ledger was stamped by the looser of the two."
+      ],
+      "rounds": [
+        { "reviewers": ["mock:security"], "newMustFixCount": 0, "contradictionsIntroduced": 0, "frameChallengeOpenCount": 0 },
+        { "reviewers": ["mock:security"], "newMustFixCount": 0, "contradictionsIntroduced": 0, "frameChallengeOpenCount": 0 },
+        { "reviewers": ["mock:security", "mock:sre"], "newMustFixCount": 0, "contradictionsIntroduced": 0, "frameChallengeOpenCount": 0 }
+      ],
+      "expectConverged": false
+    },
+    {
+      "name": "two clean rounds, two distinct readable reviewers each",
+      "why": [
+        "The CONTROL. Without it the fixture could be satisfied by a gate that never",
+        "converges anything, which would pass every other case here and stall every",
+        "real campaign."
+      ],
+      "rounds": [
+        { "reviewers": ["mock:security", "mock:sre"], "newMustFixCount": 0, "contradictionsIntroduced": 0, "frameChallengeOpenCount": 0 },
+        { "reviewers": ["mock:security", "mock:sre"], "newMustFixCount": 0, "contradictionsIntroduced": 0, "frameChallengeOpenCount": 0 }
+      ],
+      "expectConverged": true
+    },
+    {
+      "name": "one reviewer answering twice is one opinion",
+      "why": "Two entries, one distinct identity: the floor counts perspectives, not lines.",
+      "rounds": [
+        { "reviewers": ["mock:security", "mock:security"], "newMustFixCount": 0, "contradictionsIntroduced": 0, "frameChallengeOpenCount": 0 },
+        { "reviewers": ["mock:security", "mock:security"], "newMustFixCount": 0, "contradictionsIntroduced": 0, "frameChallengeOpenCount": 0 }
+      ],
+      "expectConverged": false
+    },
+    {
+      "name": "a long silence: five rounds nobody could read",
+      "why": [
+        "The SECURITY shape. Every round records zero findings because there were no",
+        "findings to record — not because the bundle is clean. No number of them may",
+        "accumulate into a convergence claim."
+      ],
+      "rounds": [
+        { "reviewers": [], "newMustFixCount": 0, "contradictionsIntroduced": 0, "frameChallengeOpenCount": 0 },
+        { "reviewers": [], "newMustFixCount": 0, "contradictionsIntroduced": 0, "frameChallengeOpenCount": 0 },
+        { "reviewers": [], "newMustFixCount": 0, "contradictionsIntroduced": 0, "frameChallengeOpenCount": 0 },
+        { "reviewers": [], "newMustFixCount": 0, "contradictionsIntroduced": 0, "frameChallengeOpenCount": 0 },
+        { "reviewers": [], "newMustFixCount": 0, "contradictionsIntroduced": 0, "frameChallengeOpenCount": 0 }
+      ],
+      "expectConverged": false
+    },
+    {
+      "name": "a dirty round breaks the streak",
+      "why": "The round before last found something, so the subsystem has survived one re-review, not two.",
+      "rounds": [
+        { "reviewers": ["mock:security", "mock:sre"], "newMustFixCount": 0, "contradictionsIntroduced": 0, "frameChallengeOpenCount": 0 },
+        { "reviewers": ["mock:security", "mock:sre"], "newMustFixCount": 2, "contradictionsIntroduced": 0, "frameChallengeOpenCount": 0 },
+        { "reviewers": ["mock:security", "mock:sre"], "newMustFixCount": 0, "contradictionsIntroduced": 0, "frameChallengeOpenCount": 0 }
+      ],
+      "expectConverged": false
+    },
+    {
+      "name": "an open frame challenge holds the gate shut",
+      "why": [
+        "Gate signal 3. An unreadable frame-challenge answer is recorded as ONE open",
+        "challenge, so this is also the shape a lens nobody could parse produces."
+      ],
+      "rounds": [
+        { "reviewers": ["mock:security", "mock:sre"], "newMustFixCount": 0, "contradictionsIntroduced": 0, "frameChallengeOpenCount": 0 },
+        { "reviewers": ["mock:security", "mock:sre"], "newMustFixCount": 0, "contradictionsIntroduced": 0, "frameChallengeOpenCount": 1 }
+      ],
+      "expectConverged": false
+    },
+    {
+      "name": "a contradiction introduced by the latest round holds the gate shut",
+      "why": "Gate signal 2, included so the fixture pins all four signals rather than only the reviewer floor.",
+      "rounds": [
+        { "reviewers": ["mock:security", "mock:sre"], "newMustFixCount": 0, "contradictionsIntroduced": 0, "frameChallengeOpenCount": 0 },
+        { "reviewers": ["mock:security", "mock:sre"], "newMustFixCount": 0, "contradictionsIntroduced": 1, "frameChallengeOpenCount": 0 }
+      ],
+      "expectConverged": false
+    }
+  ]
+}

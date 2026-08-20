@@ -180,6 +180,27 @@ timeline:
   - *frame_out
   - *frame_in
   - *frame_out
+  # M21: the NATIVE rigid round dispatches the frame-challenge lens too, so a
+  # research campaign now consumes this role as well as the spec campaign. The
+  # lens is gate signal 3 and an answer nobody can read counts as ONE OPEN
+  # challenge, so a campaign that ran out of lens answers would stall at the
+  # gate rather than pass with a warning — which is why the pool is generous.
+  - *frame_in
+  - *frame_out
+  - *frame_in
+  - *frame_out
+  - *frame_in
+  - *frame_out
+  - *frame_in
+  - *frame_out
+  - *frame_in
+  - *frame_out
+  - *frame_in
+  - *frame_out
+  - *frame_in
+  - *frame_out
+  - *frame_in
+  - *frame_out
 
   # --- triage: accept while findings arrive ----------------------------------
   - &triage_accept_in

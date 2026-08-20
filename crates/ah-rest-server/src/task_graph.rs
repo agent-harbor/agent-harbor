@@ -1482,6 +1482,48 @@ mod tests {
         assert_eq!(gate.uncounted_reviewers.len(), 1);
     }
 
+    /// M21: the floor this gate ENFORCES is the floor the shared module DEFINES.
+    ///
+    /// Probed behaviourally rather than compared against the constant it already
+    /// mentions: a gate holding its own literal `2` would pass a constant
+    /// comparison, because the constant is 2. This measures the smallest number
+    /// of clean reviewer nodes the gate actually accepts, so raising the shared
+    /// floor fails here until this gate moves with it.
+    ///
+    /// Its two siblings do the same on their own sides:
+    /// `ah-cli::spec::the_native_gate_enforces_the_shared_reviewer_floor` and
+    /// `packages/workflow-sdk/tests/ledger.test.ts`, which reads the floor from
+    /// the GENERATED view of this same module.
+    #[test]
+    fn the_graph_gate_enforces_the_shared_reviewer_floor() {
+        let accepts = |clean: usize| {
+            let nodes: Vec<GraphNode> = (0..clean)
+                .map(|index| node(&format!("review-{index}"), "reviewer", &[]))
+                .collect();
+            let mut document = GraphDocument::initial(graph(nodes));
+            for state in &mut document.nodes {
+                state.status = NodeStatus::Succeeded;
+                state.result = Some(json!({ "findings": [] }));
+            }
+            convergence(&document).converged
+        };
+        // A graph with no reviewers at all is a degenerate case the gate must
+        // never call converged — otherwise "delete the reviewers" is a route to
+        // convergence.
+        assert!(
+            !accepts(0),
+            "a graph with no reviewers has certified nothing"
+        );
+        let measured_floor = (1..8)
+            .find(|clean| accepts(*clean))
+            .expect("some reviewer count clears the gate; otherwise nothing ever converges");
+        assert_eq!(
+            measured_floor, MIN_CLEAN_INDEPENDENT_REVIEWERS,
+            "the graph gate's reviewer floor must BE the shared one, not a local \
+             literal that happens to match it today"
+        );
+    }
+
     #[test]
     fn two_clean_reviewers_do_converge() {
         // The control: without this the gate could pass merely by never

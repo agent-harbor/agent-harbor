@@ -3664,7 +3664,7 @@ release when program mode lands.
 
 ** M21: one convergence gate, and it covers every refinement domain
 :PROPERTIES:
-:status: planned
+:status: partially_completed
 :depends_on: M15
 :END:
 
@@ -3706,23 +3706,24 @@ EVERY DISPATCHED reviewer rather than every read one, and hard-codes
 =frame_challenge_open_count: 0=.
 
 *** Deliverables
-- [ ] =convergence_signals= enforces the same per-round reviewer floor as the TypeScript gate, so the durable ledger cannot be stamped =completed= by a rule the in-memory gate would refuse
-- [ ] The floor is defined ONCE and consumed by both gates rather than restated — two gates that agree today because someone kept them in step is the defect this milestone exists to remove, not a fix for it
-- [ ] Research and Plan reach the structured triage; =matches!(self.domain, RefinementDomain::Spec)= stops being the routing condition
-- [ ] The native round records only reviewers whose verdict was READ, not every reviewer dispatched
-- [ ] =frame_challenge_open_count= is computed, and an unreadable frame challenge counts as one OPEN challenge rather than zero (the M15 rule, applied where it was missed)
-- [ ] =parse_triaged_findings= distinguishes "read, no findings" from "could not read", and never returns the former for the latter
-- [ ] The 15+ call sites of =convergence_signals= across the Spec, Research and Plan domains are audited, not just the one that motivated the change
-- [ ] INHERITED FROM M16's verification — the reviewer floor now has THREE homes, not one. M16 added =crates/ah-domain-types/src/convergence.rs= as a correct shared definition, but it has exactly ONE consumer (the graph gate): =ledger.ts= still declares its own =MIN_CLEAN_INDEPENDENT_REVIEWERS= and =subsystem_has_converged= still hard-codes the literal =2=. M16 built the HOME and honestly said so; it did not reduce the restatement count. M21 is what makes both existing gates consume it — and until they do, adding a shared definition has made the problem marginally worse, not better
-- [ ] Test: deleting or changing the shared floor makes ALL THREE gates change together. A test that pins only one gate would let the trio drift again, which is the defect rather than the fix
+- [X] =convergence_signals= enforces the same per-round reviewer floor as the TypeScript gate, so the durable ledger cannot be stamped =completed= by a rule the in-memory gate would refuse
+- [X] The floor is defined ONCE and consumed by both gates rather than restated — two gates that agree today because someone kept them in step is the defect this milestone exists to remove, not a fix for it
+- [ ] Research and Plan reach the structured triage; =matches!(self.domain, RefinementDomain::Spec)= stops being the routing condition — the FIRST clause is met and the second is not; see *The routing condition is still the routing condition* below
+- [X] The native round records only reviewers whose verdict was READ, not every reviewer dispatched
+- [X] =frame_challenge_open_count= is computed IN THE RIGID ROUND — the runtime all three domains share — and an unreadable frame challenge counts as one OPEN challenge rather than zero (the M15 rule, applied where it was missed)
+- [ ] The OTHER two native write sites still supply gate inputs by assertion rather than measurement; found by the M21 verification pass, see *What the verification pass found* below
+- [X] =parse_triaged_findings= distinguishes "read, no findings" from "could not read", and never returns the former for the latter
+- [X] The 15+ call sites of =convergence_signals= across the Spec, Research and Plan domains are audited, not just the one that motivated the change
+- [X] INHERITED FROM M16's verification — the reviewer floor now has THREE homes, not one. M16 added =crates/ah-domain-types/src/convergence.rs= as a correct shared definition, but it has exactly ONE consumer (the graph gate): =ledger.ts= still declares its own =MIN_CLEAN_INDEPENDENT_REVIEWERS= and =subsystem_has_converged= still hard-codes the literal =2=. M16 built the HOME and honestly said so; it did not reduce the restatement count. M21 is what makes both existing gates consume it — and until they do, adding a shared definition has made the problem marginally worse, not better
+- [X] Test: deleting or changing the shared floor makes ALL THREE gates change together. A test that pins only one gate would let the trio drift again, which is the defect rather than the fix
 
 *** Verification
-- [ ] The PROBE case becomes a test: rounds of (1, 1, 2) readable reviewers must produce the SAME verdict from the native and TypeScript gates. It must fail if either gate is changed alone — that divergence is the bug, and a test that only pins the native side would let the pair drift again
-- [ ] Test: a Research-domain and a Plan-domain refinement round with an unreadable verdict does NOT advance the streak, asserted on the durable ledger's =:status:= rather than on an in-memory count, because the ledger is what =ah plan= reads
-- [ ] Test: =parse_triaged_findings= on prose lacking =STATUS: ACCEPT= reports unreadable, and the round is refused; a genuine no-findings verdict is still accepted, so the fix does not simply make everything unreadable
-- [ ] Test: a round dispatching three reviewers of which one is unreadable records TWO, not three
-- [ ] SECURITY-shaped test: no sequence of unreadable verdicts can stamp =:status: completed= into the ledger. This is M16's skip-cannot-manufacture-convergence assertion, one layer down and against the durable artifact
-- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+- [X] The PROBE case becomes a test: rounds of (1, 1, 2) readable reviewers must produce the SAME verdict from the native and TypeScript gates. It must fail if either gate is changed alone — that divergence is the bug, and a test that only pins the native side would let the pair drift again
+- [X] Test: a Research-domain and a Plan-domain refinement round with an unreadable verdict does NOT advance the streak, asserted on the durable ledger's =:status:= rather than on an in-memory count, because the ledger is what =ah plan= reads
+- [X] Test: =parse_triaged_findings= on prose lacking =STATUS: ACCEPT= reports unreadable, and the round is refused; a genuine no-findings verdict is still accepted, so the fix does not simply make everything unreadable
+- [X] Test: a round dispatching three reviewers of which one is unreadable records TWO, not three
+- [X] SECURITY-shaped test: no sequence of unreadable verdicts can stamp =:status: completed= into the ledger. This is M16's skip-cannot-manufacture-convergence assertion, one layer down and against the durable artifact
+- [X] Scenario-driven only — no real provider (campaign test policy, M14)
 
 *** Implementation Details
 =convergence_signals= is a SHARED gate with 15+ call sites across three
@@ -3733,6 +3734,323 @@ is exactly the change that wants its own review.
 
 Do not fix this by editing both gates to match. Two implementations of
 one rule is the defect; the rule needs one home and two callers.
+
+*** Implementation Notes — as built
+
+**** The seam: one home, four callers, and a build that breaks on drift
+The home is =crates/ah-domain-types/src/convergence.rs=. It now holds
+=MIN_CLEAN_INDEPENDENT_REVIEWERS=, =MIN_SURVIVED_RE_REVIEWS=,
+=meets_reviewer_floor=, =meets_survived_re_review_floor= and
+=round_counts_as_survived_re_review= — the streak rule moved here too,
+because =survived_re_reviews >= 2= was a third gate condition spelled as
+a literal in three files.
+
+The two Rust callers =use= it directly. TypeScript cannot, so the seam
+for the two TS callers is GENERATED CONSTANTS:
+=convergence::typescript_module()= renders
+=packages/workflow-sdk/src/generated/convergence.ts=, =ledger.ts=
+imports and re-exports it, and =ah-lib/loops/refinement.ts= aliases
+=MIN_INDEPENDENT_REVIEWERS= to the re-export instead of declaring a
+fourth =2=.
+
+*The generated file cannot drift, and that is the whole point of picking
+this seam.* =generated_typescript_is_in_sync= (in =convergence.rs=)
+renders the module and compares it to the checked-in file. Change the
+floor in Rust and that test fails until you run
+=AH_UPDATE_GENERATED=1 cargo nextest run -p ah-domain-types generated_typescript=;
+hand-edit the generated file and it fails the same way. So the file is
+not a copy someone has to remember to update — it is a copy the test
+suite refuses to let you forget.
+
+Three alternative seams were considered and rejected. A shared JSON
+schema carries no behaviour and would still need two readers, so the
+=roundCountsAsSurvivedReReview= rule would be restated anyway. Making
+the CLI the single evaluator would put a subprocess spawn inside a pure
+predicate that =ledger.ts= calls from a render path. Publishing the
+constant from TypeScript and having Rust read it inverts the dependency:
+the gate that WRITES the durable ledger would then depend on a Node
+package at build time.
+
+**** Proving it: the floor was actually moved
+Not argued — run. =MIN_CLEAN_INDEPENDENT_REVIEWERS= was temporarily set
+to =3= and the suites re-run. All three gates moved:
+
+- =ah-rest-server task_graph::tests::two_clean_reviewers_do_converge= FAILED (graph gate);
+- =ah-cli spec::tests::the_convergence_gate_parity_fixture_holds_for_the_native_gate= FAILED (durable ledger gate);
+- =ah-domain-types convergence::tests::generated_typescript_is_in_sync= FAILED (the TS view was stale);
+- after regenerating, =packages/workflow-sdk tests/ledger.test.ts= FAILED 4 of 28, including the shared-fixture case =two clean rounds, two distinct readable reviewers= (TypeScript gate).
+
+The value was then restored to =2= and the generated file regenerated.
+
+Beside the fixture, each gate carries a BEHAVIOURAL floor probe —
+=the_native_gate_enforces_the_shared_reviewer_floor=,
+=the_graph_gate_enforces_the_shared_reviewer_floor=, and =enforces the
+shared reviewer floor, not a local literal= in =ledger.test.ts=. Each
+measures the smallest reviewer count its own gate actually accepts and
+requires it to equal the shared constant. A probe is used rather than a
+constant comparison deliberately: a gate that had kept its own literal
+=2= would pass a constant comparison, because the constant is also 2.
+
+**** One fixture, two gates
+=tests/fixtures/convergence-gate-parity.json= holds seven cases —
+including the (1, 1, 2) PROBE that opened this milestone — and BOTH
+gates read it. The Rust side records each case's rounds through the real
+=record_round_in_ledger= and asserts the DURABLE =:status:= the ledger
+file carries; the TypeScript side renders the same rounds into the org
+drawer format and asserts =subsystemHasConverged=. A gate changed alone
+fails its own side. The fixture carries its own CONTROL (two clean
+rounds of two distinct reviewers DO converge), so neither side can pass
+by never converging anything.
+
+**** What the native gate was actually doing
+=convergence_signals= computed the streak as
+=take_while(new_must_fix_count == 0)=, with no reviewer floor per round.
+It now delegates to =round_counts_as_survived_re_review=, which requires
+BOTH no findings AND the reviewer floor of distinct RECORDED reviewers.
+=subsystem_has_converged= and
+=subsystem_is_convergence_eligible_pending_consolidation= — the only two
+production readers of the raw signals — both lost their literal =2= and
+=>= 2=.
+
+**** The call-site audit
+=convergence_signals= has exactly three production readers:
+=subsystem_has_converged=,
+=subsystem_is_convergence_eligible_pending_consolidation=, and itself.
+The "15+ call sites" the milestone text describes are the sites that
+reach the gate THROUGH those: =subsystem_is_converged= (the per-bundle
+skip in the rigid round, the review-only round and =ah spec record-round=),
+=all_selected_bundles_converged= (the campaign loop's stop),
+=refinement_ledger_fully_converged= (the relaunch watchdog's probe, and
+=ah plan='s reader in =plan.rs=), =refresh_subsystem_progress= (the
+=:status:= / =:convergence_verdict:= write), =refresh_ledger_progress=
+(the ledger-level =:status:= and =:next_steps:=), and
+=render_refinement_status= (all three domain dashboards). Every one of
+them now sees the tightened rule, because none of them restates it —
+they all call =subsystem_has_converged=. That was already true before
+M21; what was NOT true is that =subsystem_has_converged= agreed with the
+loop's gate.
+
+**** The native triage: three outcomes, and Research and Plan get them
+=parse_triaged_findings= returns =TriageOutcome::Read(findings)= or
+=TriageOutcome::Unreadable(reason)= instead of a =Vec= that collapsed
+"found nothing" into "could not be read". Readability is decided by
+whether the answer carries a status token the prompt asked for —
+=ACCEPT=, =ALREADY_PRESENT= or the new =NO_FINDINGS=. The prompt gained
+that third token because before it there was NO WAY for a native triage
+to say "nothing survived" positively: silence and prose were the only
+options, and both parsed as zero findings.
+
+A =STATUS: ACCEPT= block missing a field the apply step needs is also
+reported unreadable rather than aborting the run: the old behaviour
+failed the whole campaign over one malformed block, and neither counting
+it clean nor killing the campaign is right.
+
+Both native round bodies (the rigid round and =--review-only=) now keep
+three sets — clean, READ, and unreadable — and record only the READ ones
+in =:reviewers:=. This applies in all three domains, because the parse
+is domain-agnostic and the rigid round is the runtime Research and Plan
+already share.
+
+The eligibility check SPLITS the same way M15 split it on the TypeScript
+side, in =enforce_round_eligibility=: no readable verdict at all is a
+hard error (recording it would assert a re-review that never happened);
+a shortfall with nothing unreadable is a hard error (the roster is too
+small, which is a configuration error); a shortfall CAUSED by an
+unreadable verdict is recorded and warned, and the refusal belongs to
+the durable gate — which is only safe because the durable gate now
+enforces the floor.
+
+**** The frame-challenge lens exists natively now
+=frame_challenge_open_count: 0= was hard-coded at every native record
+site because the native rigid round never dispatched the lens at all.
+The RIGID ROUND dispatches it now (=FRAME_CHALLENGE_PROMPT=, wording tracking
+=ah-lib/workflows/spec-refinement/frame-challenge.md= so one scenario
+role can serve both loops), dispatched once per round to the resolved
+roster. =frame_challenge_open_count= parses the JSON answer and returns
+ONE open challenge for anything it cannot read — unparseable output,
+valid JSON that does not answer the question, or no provider answering
+at all. Returning zero would make a parse error a vote for "the frame
+survives scrutiny".
+
+The rigid round is the only write site that measures it. The two others
+still assert it, and the verification pass records that below rather
+than letting "computed" stand unqualified.
+
+This is the change with the widest blast radius: fourteen existing
+=spec::tests= failed on it, because every scripted query double is a
+FIFO queue and the lens dispatch shifted every response by one. Rather
+than thread a clean lens answer through fourteen queues by hand — which
+would make each of those tests depend on the dispatch ORDER of a signal
+none of them assert on — a =scripted_answer= helper answers the lens and
+leaves the queue for the answers the test actually wrote.
+=test_reviews_run_isolated= is the one that DOES assert on it: it now
+requires five calls per round and pins the lens to the resolved roster.
+
+**** What a reader should check first if this drifts again
+Three things, in this order. =generated_typescript_is_in_sync= is the
+only thing standing between the Rust home and the TypeScript view; the
+three behavioural floor probes are the only things standing between each
+gate and a local literal; and
+=tests/fixtures/convergence-gate-parity.json= is the only place the two
+LEDGER gates' expectations are written down. Deleting any one of them
+re-opens the drift this milestone closed, and none of them will look
+important at a glance.
+
+**** The routing condition is still the routing condition
+=matches!(self.domain, RefinementDomain::Spec)= still selects native vs
+ah-lib for refine, consolidate and status. What changed is that it no
+longer decides whether M15's rule applies: the structured triage is now
+in the NATIVE runtime, which is the runtime Research and Plan use, so
+both domains get the readable/unreadable distinction, the read-reviewers-
+only ledger write and the computed frame-challenge count without being
+routed anywhere.
+
+Removing the condition itself is a PORT, not a routing flip.
+=ah-lib/workflows/research.ts= and =plan.ts= have no =refine= action at
+all — =research.ts= is the discovery workflow — so routing them would
+mean new workflow actions, new loop entry scripts, and domain-specific
+prompt templates for a loop whose campaign prompts are spec-shaped even
+though its ledger paths and column vocabulary are already
+domain-parameterised. The native code comments call that out as
+deliberate ("Research and Plan refinement, which share =SpecRefineArgs=
+but have not been ported and must not silently change meaning"), and
+doing it inside a milestone about the convergence gate would bury a port
+inside a gate fix. The GUARANTEE the deliverable exists for holds; the
+mechanism is that the native path was tightened rather than retired.
+
+**** Test policy, stated precisely
+No test added here reaches a provider, so M14 holds absolutely. The
+mechanism differs by layer, and the "scenario-driven only" wording is
+worth reading carefully:
+
+- the new Rust tests drive the REAL round bodies
+  (=run_rigid_round_with_query=) with scripted query doubles — the same
+  seam the existing =spec::tests= use, not a scenario file;
+- the new TypeScript tests are pure functions over an org fixture;
+- the SCENARIO-driven coverage is
+  =unified-e2e::spec_writing_from_scratch_e2e=, which runs the native
+  research campaign through the real =ah= binary and the real =claude=
+  CLI with only =llm-api-proxy= answering. Its scenario gained a wider
+  frame-challenge response pool, because the native rounds now consume
+  that role too. It PASSES (58 of 62 in that suite pass; the four
+  failures are =complete_rest_m16_final_gate= — "spawn WebUI SSR dev
+  server: program not found" — plus =recording_replay_e2e= x2 and
+  =ultimate_e2e=, none of which touch the convergence gate).
+
+The only LLM-shaped thing any of the new tests touches is a string.
+
+**** What the verification pass found
+An independent pass re-ran every claim above rather than reading it.
+Five held under a test that tried to break them; three corrections and
+two new findings came out of it.
+
+*The seam breaks in both directions — measured, not argued.* Hand-editing
+=packages/workflow-sdk/src/generated/convergence.ts= to say =3= fails
+=generated_typescript_is_in_sync=; changing the Rust constant and leaving
+the file alone fails the same test. The generated file cannot drift.
+
+*Changing the floor moves every gate.* With
+=MIN_CLEAN_INDEPENDENT_REVIEWERS= temporarily at =3=: =ah-domain-types=
+178/180 (=generated_typescript_is_in_sync= and
+=two_distinct_clean_reviewers_clear_the_floor=); =ah-rest-server=
+=task_graph::tests::two_clean_reviewers_do_converge= FAILED;
+=ah-cli= spec/plan/research 134/144, including
+=the_convergence_gate_parity_fixture_holds_for_the_native_gate= and the
+three domain dashboards; and after regenerating, =ledger.test.ts= 24/28
+including the shared CONTROL case. Restored to =2= and regenerated; the
+working tree came back byte-identical.
+
+*The three behavioural probes genuinely measure.* Each was tested by
+giving its gate a local literal =2= while the shared floor said =3=.
+All three FAILED —
+=task_graph::tests::the_graph_gate_enforces_the_shared_reviewer_floor=,
+=spec::tests::the_native_gate_enforces_the_shared_reviewer_floor=, and
+='enforces the shared reviewer floor, not a local literal'= — while the
+fixture-driven tests beside them PASSED, which is exactly the case the
+probes exist to catch.
+
+*The shared fixture fails on whichever side diverges.* Reverting the
+native streak rule to its pre-M21 form fails
+=the_convergence_gate_parity_fixture_holds_for_the_native_gate= and
+NOTHING ELSE in 144 tests; reverting the TypeScript streak rule to its
+pre-M15 form fails the fixture's PROBE case on the TypeScript side. The
+fixture is load-bearing in both directions.
+
+*Correction — the SECURITY test is an invariant guard, not evidence of
+this fix.* =no_sequence_of_unreadable_verdicts_stamps_completed_into_the_ledger=
+also passes under the pre-M21 rule, because a zero-reviewer round already
+failed the =clean_independent_reviewers >= 2= condition. It is worth
+keeping and it does assert on the durable file, but the test that
+discriminates the old gate from the new is the (1, 1, 2) PROBE case.
+
+*Correction — =scripted_answer= does not weaken the fourteen tests it
+touches.* It intercepts only prompts starting =# Frame Challenge=, a
+dispatch that did not exist before, and answers with the same zero open
+challenges the code previously hard-coded, so those tests keep their
+prior semantics exactly. Nor is it inert: changing the scripted lens to
+report ONE open challenge fails five convergence-reaching tests, so the
+signal it supplies is observed rather than ignored.
+
+*The scenario-driven coverage was re-run, not taken on trust.*
+=unified-e2e::spec_writing_from_scratch_e2e::e2e_from_scratch_chains_discover_refine_new_refine_plan=
+passes in 324s. Its =frame_challenge= role matches on the literal
+=# Frame Challenge= prefix, which is what =FRAME_CHALLENGE_PROMPT=
+opens with, so the widened response pool is exercised rather than
+decorative.
+
+*New finding — two native WRITE sites still assert the gate's inputs.*
+The call-site audit above is an audit of the READ side. On the WRITE
+side, =--review-only= records =frame_challenge_open_count: 0= without
+ever dispatching the lens, and the standalone =ah spec consolidate=
+round (=run_consolidation_pass=) records EVERY apply provider in
+=:reviewers:= with =new_must_fix_count: 0= — which
+=round_counts_as_survived_re_review= accepts, so two consolidation passes
+over two providers stamp =:status: completed= with no review having
+happened. Neither is a regression; both predate M21 and both are the
+same shape as the defect it closed, one layer earlier.
+
+*New finding — a fifth restatement of both floors survives, in a
+renderer.* =ah-lib/loops/subcommands/spec-status.ts= still prints
+="clean independent reviewers: N/2"= and ="survived re-reviews: N/2"=
+from literals. It gates nothing, so it cannot stamp anything, but it
+would tell an operator =2/2= while the gate demanded three.
+
+*The judgement calls are accepted.* The unchecked routing box is genuine:
+=ah-lib/workflows/research.ts= and =plan.ts= carry no =refine= action, so
+removing the condition is a port and wants its own milestone. Reporting
+a malformed =STATUS: ACCEPT= block as unreadable rather than aborting is
+the right direction — but note that it also DISCARDS the findings that
+reviewer had already parsed, which is the gate-advancing direction; a
+stricter form would keep the parsed findings and still refuse to count
+the reviewer clean.
+
+**** Test output, as run
+: ah-domain-types            180 tests run: 180 passed, 0 skipped
+: ah-cli (full)              2501 tests run: 2493 passed, 8 failed, 6 skipped
+: ah-cli spec::/plan::/research  144 tests run: 144 passed
+: ah-rest-server             1716 tests run: 1708 passed, 8 failed, 9 skipped
+: packages/workflow-sdk      154 passed (9 files); ledger.test.ts 28 passed
+: ah-lib                     95 passed (9 files)
+: unified-e2e                62 tests run: 58 passed, 4 failed, 0 skipped
+
+The ah-cli and ah-rest-server failures are the pre-existing ones this
+host always has: five =server::in_vm_local_services= / =agent::start=
+tests, two Windows =sandbox_workspace_agentfs_windows= interpose tests,
+and the eight =hosted_boot_pg= / =hosted_rls_boot= tests that need the
+real ephemeral PostgreSQL the wrapper does not supply. None are in
+=spec::=, =plan::=, =research= or =task_graph=.
+
+The verification pass re-ran those seven ah-cli cases with this work
+STASHED, at =0c706be9c=: all seven fail there too. It also spot-checked
+the three =llm-api-proxy= =antigravity= failures M23 carries, and
+reproduced them on the stated cause —
+=Some("D:\\tmp\\...") != Some("/tmp/...")=.
+
+The eighth ah-cli failure in the full run,
+=daemon_discovery::cold_spawns_daemon_and_returns_stream=, is NOT
+pre-existing in the same sense: it passes alone and passes at HEAD, so
+it is a contention flake and belongs in M23's flake list rather than in
+this table.
 
 ** M22: the agent-attribution gate is incomplete
 :PROPERTIES:
@@ -3791,6 +4109,8 @@ could hide in the noise.
 - [ ] A flaky test is MARKED as such in the suite rather than known only in a milestone's prose, so a reader of a red run can tell a flake from a regression without asking
 - [ ] =cargo fmt --all= works on this host, or the repo documents =cargo fmt -p= as the supported form and CI does not depend on the broken one
 - [ ] A guard against LF→CRLF churn: three separate agents in this campaign rewrote whole files to CRLF via shell redirects, inflating one diff to 13933 insertions against a real change of 910. =.gitattributes= or a pre-commit check should make this impossible rather than something a reviewer has to notice
+- [ ] =ah-lib/dist= is GITIGNORED but LOAD-BEARING, and nothing rebuilds it. =ah-lib= has no =package.json=; its tests and the =ah= binary both load the compiled =dist/= tree, which =.gitignore='s blanket =dist/= rule excludes — so a checkout without it, or with a stale one, runs code that does not match the source and reports a green suite for the OLD behaviour. M21 hit this: the alias from =MIN_INDEPENDENT_REVIEWERS= to the shared floor only took effect after a manual =tsc=. Either the build pipeline rebuilds both =dist/= trees before any suite runs, or a check fails loudly when =dist/= is older than its sources. The same applies to =packages/workflow-sdk/dist=
+- [ ] =ah-cli::daemon_discovery cold_spawns_daemon_and_returns_stream= is a contention flake: it fails under a full =-p ah-cli= run and passes alone and at HEAD. Same treatment as the fanout flakes above — fixed, or marked in the suite
 - [ ] =substitute_captures= in =amp-poc-backend= no longer duplicates the proxy's =resolve_match_captures= (~25 lines, same semantics). The MATCHER is already shared; the substituter is not, and two copies of one rule is the defect this campaign keeps finding
 - [ ] The =#[cfg(unix)]= arm of =AhPane::has_pty()= is compiled and tested on a Unix host. It was written on Windows and its Unix arm has never been built
 

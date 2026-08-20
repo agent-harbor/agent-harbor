@@ -23,6 +23,15 @@ use crate::parallel_query::{self, QueryConfig};
 use crate::provider_discovery::{self, SelectionMode};
 use ah_config_types::ask::ThinkingLevel;
 use ah_config_types::bundles::BundlesConfig;
+// The convergence floors have ONE home. This module is the gate that WRITES
+// `:status: completed` into the git-tracked ledger `ah plan`'s admission gate
+// reads, so a floor restated here — as a literal `2`, or as a streak rule with
+// no per-round floor at all — is a durable stamp on a rule the in-memory gate
+// would refuse. See `crates/ah-domain-types/src/convergence.rs`.
+use ah_domain_types::convergence::{
+    MIN_CLEAN_INDEPENDENT_REVIEWERS, meets_reviewer_floor, meets_survived_re_review_floor,
+    round_counts_as_survived_re_review,
+};
 use ah_lib_loader::AhLib;
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
@@ -1894,6 +1903,12 @@ impl SpecRefineArgs {
             let topic = bundle_topic(bundle_name, bundle_content);
             let mut findings = Vec::new();
             let mut clean_reviewers = BTreeSet::new();
+            // The reviewers whose verdicts were READ, and the ones nobody could
+            // read. Only the first set reaches the ledger: a reviewer whose
+            // answer could not be parsed has certified nothing, and recording it
+            // would count it as having reviewed a bundle it never spoke about.
+            let mut read_reviewers = Vec::new();
+            let mut unreadable_reviewers: Vec<(String, String)> = Vec::new();
             let mut counter = 0usize;
             for reviewer in providers {
                 let review = query_reviewer_with_retry(
@@ -1919,7 +1934,20 @@ impl SpecRefineArgs {
                 )
                 .await;
                 let triage = first_successful_result(&triage_results)?;
-                let triaged_findings = parse_triaged_findings(&triage.content)?;
+                let triaged_findings = match parse_triaged_findings(&triage.content) {
+                    TriageOutcome::Unreadable(reason) => {
+                        warn!(
+                            reviewer = %reviewer.distinct_perspective_key,
+                            bundle = %bundle_name,
+                            "{reason}; this reviewer does NOT count as a clean round"
+                        );
+                        unreadable_reviewers
+                            .push((reviewer.distinct_perspective_key.clone(), reason));
+                        continue;
+                    }
+                    TriageOutcome::Read(findings) => findings,
+                };
+                read_reviewers.push(reviewer.distinct_perspective_key.clone());
                 if triaged_findings.is_empty() {
                     clean_reviewers.insert(reviewer.distinct_perspective_key.clone());
                 }
@@ -1945,31 +1973,24 @@ impl SpecRefineArgs {
             // helper a rigid round uses, so the mechanical convergence gate sees
             // the review rounds. `--review-only` applies nothing, so the round
             // carries no checkpoint commit and introduces no contradictions; its
-            // `new_must_fix_count` is the finding count this round. A round where
-            // fewer than 2 distinct reviewers came back clean cannot certify
-            // convergence — matching the rigid path's two-reviewer floor — so we
-            // refuse to record a false "clean" round in that case.
-            if findings.is_empty() && clean_reviewers.len() < 2 {
-                match self.domain {
-                    RefinementDomain::Spec => anyhow::bail!(
-                        "review-only round for {bundle_name} is not convergence-eligible: need at least 2 distinct reviewers, got {}",
-                        clean_reviewers.len()
-                    ),
-                    RefinementDomain::Research => anyhow::bail!(
-                        "completeness claim for {bundle_name} refused: a single facet angle cannot certify completeness — need at least 2 independent facet angles, got {}",
-                        clean_reviewers.len()
-                    ),
-                    RefinementDomain::Plan => anyhow::bail!(
-                        "coherence claim for {bundle_name} refused: a single reviewer cannot certify milestone-graph coherence — need at least 2 independent coherence reviewers, got {}",
-                        clean_reviewers.len()
-                    ),
-                }
-            }
+            // `new_must_fix_count` is the finding count this round. A round that
+            // draws fewer than the reviewer floor of clean reviewers cannot
+            // certify convergence — the shared floor, not a local literal.
+            enforce_round_eligibility(
+                self.domain,
+                bundle_name,
+                "review-only round",
+                findings.len(),
+                clean_reviewers.len(),
+                read_reviewers.len(),
+                &unreadable_reviewers,
+            )?;
             let ledger_record = LedgerRoundRecord {
-                reviewers: providers
-                    .iter()
-                    .map(|reviewer| reviewer.distinct_perspective_key.clone())
-                    .collect(),
+                // Only the reviewers whose verdicts were READ. `:reviewers:` is
+                // what the durable gate counts as the round's independent
+                // reviewers, so recording every reviewer DISPATCHED would count
+                // an unreadable one as having certified the bundle.
+                reviewers: read_reviewers.clone(),
                 new_must_fix_count: findings.len(),
                 contradictions_introduced: 0,
                 frame_challenge_open_count: 0,
@@ -2264,6 +2285,38 @@ impl SpecRefineArgs {
                     subsystem_contradictory_keys(project_dir, &bundle_topic);
                 let mut all_findings = Vec::new();
                 let mut clean_reviewers = BTreeSet::new();
+                let mut read_reviewers = Vec::new();
+                let mut unreadable_reviewers: Vec<(String, String)> = Vec::new();
+
+                // Gate signal 3, dispatched to the RESOLVED roster rather than
+                // whatever the server would select by default: an open frame
+                // challenge is a gate signal, so which model produced it is part
+                // of the campaign's evidence.
+                let frame_open_challenges = {
+                    let frame_prompt = render_frame_challenge_prompt(bundle_content);
+                    let frame_results = query(&frame_prompt, &apply_providers, query_config).await;
+                    let count = match first_successful_result(&frame_results) {
+                        Ok(answer) => {
+                            std::fs::write(
+                                triage_dir.join(format!("{bundle_name}--frame-challenge.txt")),
+                                &answer.content,
+                            )?;
+                            frame_challenge_open_count(&answer.content)
+                        }
+                        // Nobody answered the lens at all. Same rule: silence is
+                        // not the frame surviving scrutiny.
+                        Err(_) => 1,
+                    };
+                    if count > 0 {
+                        warn!(
+                            bundle = %bundle_name,
+                            open_challenges = count,
+                            "the frame-challenge lens left challenges open; the convergence \
+                             gate stays shut until they are answered"
+                        );
+                    }
+                    count
+                };
 
                 for reviewer in providers {
                     let review = query_reviewer_with_retry(
@@ -2292,7 +2345,32 @@ impl SpecRefineArgs {
                         triage_dir.join(format!("{bundle_name}--{}.md", reviewer.artifact_slug));
                     std::fs::write(&triage_path, &triage.content)?;
 
-                    let findings = parse_triaged_findings(&triage.content)?;
+                    let findings = match parse_triaged_findings(&triage.content) {
+                        TriageOutcome::Unreadable(reason) => {
+                            // The bug this milestone closes for Research and
+                            // Plan. An unreadable verdict used to parse to an
+                            // empty finding list, which is indistinguishable
+                            // from a clean reviewer — and a clean reviewer
+                            // advances the gate that stamps the durable ledger.
+                            warn!(
+                                reviewer = %reviewer.distinct_perspective_key,
+                                bundle = %bundle_name,
+                                "{reason}; this reviewer does NOT count as a clean round"
+                            );
+                            std::fs::write(
+                                triage_dir.join(format!(
+                                    "{bundle_name}--{}.unreadable.txt",
+                                    reviewer.artifact_slug
+                                )),
+                                &reason,
+                            )?;
+                            unreadable_reviewers
+                                .push((reviewer.distinct_perspective_key.clone(), reason));
+                            continue;
+                        }
+                        TriageOutcome::Read(findings) => findings,
+                    };
+                    read_reviewers.push(reviewer.distinct_perspective_key.clone());
                     if findings.is_empty() {
                         clean_reviewers.insert(reviewer.distinct_perspective_key.clone());
                     } else {
@@ -2301,13 +2379,12 @@ impl SpecRefineArgs {
                 }
 
                 let mut ledger_record = LedgerRoundRecord {
-                    reviewers: providers
-                        .iter()
-                        .map(|reviewer| reviewer.distinct_perspective_key.clone())
-                        .collect(),
+                    // Only the reviewers whose verdicts were READ — see
+                    // `enforce_round_eligibility`.
+                    reviewers: read_reviewers.clone(),
                     new_must_fix_count: all_findings.len(),
                     contradictions_introduced: 0,
-                    frame_challenge_open_count: 0,
+                    frame_challenge_open_count: frame_open_challenges,
                     consolidation_passes: 1,
                     convergence_verdict: "needs_changes".to_string(),
                     checkpoint_commit: None,
@@ -2317,22 +2394,15 @@ impl SpecRefineArgs {
                         .collect(),
                 };
 
-                if all_findings.is_empty() && clean_reviewers.len() < 2 {
-                    match self.domain {
-                        RefinementDomain::Spec => anyhow::bail!(
-                            "refinement round for {bundle_name} is not convergence-eligible: need at least 2 distinct reviewers, got {}",
-                            clean_reviewers.len()
-                        ),
-                        RefinementDomain::Research => anyhow::bail!(
-                            "completeness claim for {bundle_name} refused: a single facet angle cannot certify completeness — need at least 2 independent facet angles, got {}",
-                            clean_reviewers.len()
-                        ),
-                        RefinementDomain::Plan => anyhow::bail!(
-                            "coherence claim for {bundle_name} refused: a single reviewer cannot certify milestone-graph coherence — need at least 2 independent coherence reviewers, got {}",
-                            clean_reviewers.len()
-                        ),
-                    }
-                }
+                enforce_round_eligibility(
+                    self.domain,
+                    bundle_name,
+                    "refinement round",
+                    all_findings.len(),
+                    clean_reviewers.len(),
+                    read_reviewers.len(),
+                    &unreadable_reviewers,
+                )?;
 
                 if !all_findings.is_empty() {
                     let touched = apply(project_dir, &all_findings).await?;
@@ -3366,11 +3436,57 @@ Return one item per finding in this exact format:
 SEVERITY carries the review's severity for that finding, lower-cased
 (one of critical, high, medium, low).
 
+If NO finding survives triage, say so explicitly by returning exactly:
+- STATUS: NO_FINDINGS
+
+Do not answer with prose that names no STATUS. An answer carrying no STATUS
+line is not a verdict: it is counted as a reviewer that said nothing, and it
+neither advances nor blocks the convergence gate.
+
 ## Current subsystem bundle
 {{SUBSYSTEM_BUNDLE}}
 
 ## Review findings
 {{REVIEW_OUTPUT}}
+"#;
+
+/// The frame-challenge lens — gate signal 3, in the NATIVE loop.
+///
+/// Wording tracks `ah-lib/workflows/spec-refinement/frame-challenge.md` so the
+/// two loops ask the same question of the same models and a scenario role can
+/// serve both.
+const FRAME_CHALLENGE_PROMPT: &str = r#"# Frame Challenge
+
+Do not look for defects inside the design. Challenge the FRAME.
+
+The other reviewers are asking "is this built correctly?". You are asking a different
+question: **is this the right thing to build at all?**
+
+- Is this the right problem, or a proxy for the real one?
+- Is this the right decomposition? Would a competent architect who had never seen this
+  document have drawn the boundaries here?
+- Are these the right concepts, or are they artifacts of how the design happened to grow?
+- What is this subsystem assuming that nobody has written down?
+- Is there a simpler design that makes a whole class of these requirements unnecessary?
+
+This lens is one of the four signals in the convergence gate, and it is the one that stays
+productive long after gap-finding has gone quiet. An empty result is a real answer — but it
+is only worth recording when you genuinely could not fault the framing, not when you could
+not think of anything.
+
+## Subsystem under review
+
+{{SUBSYSTEM_BUNDLE}}
+
+## Required output
+
+Answer with a JSON object and nothing else. Do NOT edit any specification file:
+
+```json
+{ "openChallenges": ["<a framing question the design has not answered>", "..."] }
+```
+
+An empty array means the frame survives scrutiny.
 "#;
 
 const CONSOLIDATION_PROMPT: &str = r#"# Specification Consolidation
@@ -3501,6 +3617,43 @@ fn render_unprimed_triage_prompt(bundle_content: &str, review_output: &str) -> S
     UNPRIMED_TRIAGE_PROMPT
         .replace("{{SUBSYSTEM_BUNDLE}}", bundle_content)
         .replace("{{REVIEW_OUTPUT}}", review_output)
+}
+
+fn render_frame_challenge_prompt(bundle_content: &str) -> String {
+    FRAME_CHALLENGE_PROMPT.replace("{{SUBSYSTEM_BUNDLE}}", bundle_content)
+}
+
+/// How many OPEN frame challenges a lens answer reports.
+///
+/// An answer nobody can read is ONE open challenge, not zero. Returning zero
+/// would be the same silent, directional failure as an unreadable verdict
+/// counting as clean: `frame_challenge_open_count == 0` is one of the four gate
+/// conditions, so a JSON parse error would be a vote for "the frame survives
+/// scrutiny". The lens has to SAY the frame survives; failing to speak is not
+/// saying it.
+fn frame_challenge_open_count(answer: &str) -> usize {
+    let Some(document) = extract_json_object(answer) else {
+        return 1;
+    };
+    match serde_json::from_str::<serde_json::Value>(&document) {
+        Ok(value) => match value.get("openChallenges").and_then(|value| value.as_array()) {
+            Some(challenges) => challenges.len(),
+            // Valid JSON that does not answer the question asked is not an
+            // answer either.
+            None => 1,
+        },
+        Err(_) => 1,
+    }
+}
+
+/// Recover a JSON object from an answer that may be wrapped in prose or fences.
+fn extract_json_object(answer: &str) -> Option<String> {
+    let start = answer.find('{')?;
+    let end = answer.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    Some(answer[start..=end].to_string())
 }
 
 fn render_consolidation_prompt(document_name: &str, document_content: &str) -> String {
@@ -3970,19 +4123,138 @@ fn synthesize_project_bundle(project_dir: &Path) -> Result<String> {
     Ok(bundle)
 }
 
-fn parse_triaged_findings(content: &str) -> Result<Vec<TriagedFinding>> {
+/// One reviewer's triage, as a fact a round can act on.
+///
+/// THREE outcomes, not two. `Read` with an empty finding list is a CLEAN
+/// reviewer — a positive statement by a model that answered in shape.
+/// `Unreadable` is a reviewer that said nothing anyone can count, and the two
+/// must never collapse into one another: an empty finding list ADVANCES the
+/// convergence gate, so before this distinction existed any prose the parser
+/// did not understand was a silent vote for "done" — the failure M15 closed on
+/// the TypeScript side and left open here for Research and Plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TriageOutcome {
+    /// The verdict was read. The findings are what survived triage; an empty
+    /// list means the reviewer genuinely reported nothing new.
+    Read(Vec<TriagedFinding>),
+    /// Nothing countable came back, with the reason an operator needs.
+    Unreadable(String),
+}
+
+impl TriageOutcome {
+    #[cfg(test)]
+    fn findings(&self) -> &[TriagedFinding] {
+        match self {
+            Self::Read(findings) => findings,
+            Self::Unreadable(_) => &[],
+        }
+    }
+
+    #[cfg(test)]
+    fn is_unreadable(&self) -> bool {
+        matches!(self, Self::Unreadable(_))
+    }
+}
+
+/// The status tokens the un-primed triage prompt asks for. A verdict carrying
+/// none of them is not a verdict at all.
+const TRIAGE_STATUS_TOKENS: [&str; 3] = ["ACCEPT", "ALREADY_PRESENT", "NO_FINDINGS"];
+
+/// Whether a round with no findings may be recorded at all, and on what terms.
+///
+/// The shortfall SPLITS by cause, exactly as `runRefinementRound` does on the
+/// TypeScript side:
+///
+/// * No readable verdict from anybody — a broken round. Recording it would write
+///   a ledger entry asserting a re-review that never happened.
+/// * Too few clean reviewers and nothing was unreadable — the ROSTER is too
+///   small. Nothing went wrong in this round; there were simply never enough
+///   independent perspectives for a convergence claim, which is a configuration
+///   error that fails immediately rather than burning a reviewer budget to reach
+///   the same verdict slowly.
+/// * Too few clean reviewers BECAUSE a verdict was unreadable — the round
+///   happened and its signals are real. It is recorded and warned about, and the
+///   refusal belongs to the durable gate: `convergence_signals` counts the READ
+///   reviewers and stalls the subsystem. That is only safe because the durable
+///   gate now enforces the same floor.
+fn enforce_round_eligibility(
+    domain: RefinementDomain,
+    bundle_name: &str,
+    round_label: &str,
+    findings_len: usize,
+    clean_reviewers: usize,
+    read_reviewers: usize,
+    unreadable_reviewers: &[(String, String)],
+) -> Result<()> {
+    if findings_len > 0 {
+        return Ok(());
+    }
+    if read_reviewers == 0 {
+        let reasons = unreadable_reviewers
+            .iter()
+            .map(|(key, reason)| format!("  - {key}: {reason}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        anyhow::bail!(
+            "{round_label} for {bundle_name} produced no readable verdict from any reviewer:\n\
+             {reasons}"
+        );
+    }
+    if meets_reviewer_floor(clean_reviewers) {
+        return Ok(());
+    }
+    if unreadable_reviewers.is_empty() {
+        match domain {
+            RefinementDomain::Spec => anyhow::bail!(
+                "{round_label} for {bundle_name} is not convergence-eligible: need at least {MIN_CLEAN_INDEPENDENT_REVIEWERS} distinct reviewers, got {clean_reviewers}"
+            ),
+            RefinementDomain::Research => anyhow::bail!(
+                "completeness claim for {bundle_name} refused: a single facet angle cannot certify completeness — need at least {MIN_CLEAN_INDEPENDENT_REVIEWERS} independent facet angles, got {clean_reviewers}"
+            ),
+            RefinementDomain::Plan => anyhow::bail!(
+                "coherence claim for {bundle_name} refused: a single reviewer cannot certify milestone-graph coherence — need at least {MIN_CLEAN_INDEPENDENT_REVIEWERS} independent coherence reviewers, got {clean_reviewers}"
+            ),
+        }
+    }
+    warn!(
+        bundle = %bundle_name,
+        clean_reviewers,
+        unreadable = unreadable_reviewers.len(),
+        needed = MIN_CLEAN_INDEPENDENT_REVIEWERS,
+        "{round_label} is not convergence-eligible; recording it so the round is visible \
+         evidence, and leaving the refusal to the durable convergence gate"
+    );
+    Ok(())
+}
+
+/// Parse the native un-primed triage output, distinguishing "read, no findings"
+/// from "could not read".
+///
+/// Readability is decided by whether the answer carries a status token the
+/// prompt asked for. `ALREADY_PRESENT` and `NO_FINDINGS` are both positive
+/// statements that nothing new survived triage; free prose that names no status
+/// at all is a reviewer nobody can count, and it is reported as such rather than
+/// returned as an empty finding list.
+fn parse_triaged_findings(content: &str) -> TriageOutcome {
     let mut findings = Vec::new();
     let normalized = if content.contains("\n- STATUS: ") {
         content.to_string()
     } else {
         format!("- STATUS: {content}")
     };
+    let mut saw_status_token = false;
     for block in normalized.split("\n- STATUS: ").filter(|block| !block.trim().is_empty()) {
-        let block = if block.starts_with("ACCEPT") || block.starts_with("ALREADY_PRESENT") {
+        let block = if TRIAGE_STATUS_TOKENS.iter().any(|token| block.starts_with(token)) {
             format!("- STATUS: {block}")
         } else {
             block.to_string()
         };
+        if TRIAGE_STATUS_TOKENS
+            .iter()
+            .any(|token| block.contains(&format!("STATUS: {token}")))
+        {
+            saw_status_token = true;
+        }
         if !block.contains("STATUS: ACCEPT") {
             continue;
         }
@@ -3992,15 +4264,36 @@ fn parse_triaged_findings(content: &str) -> Result<Vec<TriagedFinding>> {
         let severity = extract_triage_field(&block, "SEVERITY")
             .map(|value| value.trim().to_ascii_lowercase())
             .unwrap_or_else(|_| "unset".to_string());
-        findings.push(TriagedFinding {
-            location: extract_triage_field(&block, "LOCATION")?,
-            section: extract_triage_field(&block, "SECTION")?,
-            summary: extract_triage_field(&block, "SUMMARY")?,
-            instruction: extract_triage_field(&block, "INSTRUCTION")?,
-            severity,
-        });
+        // A block that CLAIMS to be an accepted finding and then omits a field
+        // the apply step needs is not a finding and is not a clean review
+        // either. Reporting it unreadable keeps it out of both counts; the old
+        // hard error aborted the whole campaign over one malformed block.
+        let parsed = (|| {
+            Ok::<_, anyhow::Error>(TriagedFinding {
+                location: extract_triage_field(&block, "LOCATION")?,
+                section: extract_triage_field(&block, "SECTION")?,
+                summary: extract_triage_field(&block, "SUMMARY")?,
+                instruction: extract_triage_field(&block, "INSTRUCTION")?,
+                severity,
+            })
+        })();
+        match parsed {
+            Ok(finding) => findings.push(finding),
+            Err(error) => {
+                return TriageOutcome::Unreadable(format!(
+                    "a `STATUS: ACCEPT` block could not be read: {error}"
+                ));
+            }
+        }
     }
-    Ok(findings)
+    if !saw_status_token {
+        return TriageOutcome::Unreadable(format!(
+            "no `- STATUS:` verdict in the triage answer (expected one of {}); \
+             a verdict nobody can read is neither clean nor dirty",
+            TRIAGE_STATUS_TOKENS.join(", ")
+        ));
+    }
+    TriageOutcome::Read(findings)
 }
 
 fn extract_triage_field(block: &str, key: &str) -> Result<String> {
@@ -4486,9 +4779,9 @@ fn subsystem_is_convergence_eligible_pending_consolidation(
         .find(|subsystem| subsystem.bundle_name == bundle_name)
         .and_then(convergence_signals)
         .is_some_and(|signals| {
-            signals.clean_independent_reviewers >= 2
+            meets_reviewer_floor(signals.clean_independent_reviewers)
                 && signals.frame_challenge_open_count == 0
-                && signals.survived_re_reviews >= 2
+                && meets_survived_re_review_floor(signals.survived_re_reviews)
         }))
 }
 
@@ -5180,19 +5473,40 @@ fn last_rounds_since_new_must_fix(section: &str) -> Option<usize> {
         .next_back()
 }
 
+/// Distinct reviewers whose verdicts a round RECORDED.
+///
+/// The ledger's `:reviewers:` field holds only the reviewers whose verdicts were
+/// read — a reviewer nobody could parse never reaches it — so counting the
+/// distinct entries is counting the opinions that actually exist. Counting a set
+/// rather than a list matters: one reviewer that answered twice is one reviewer.
+fn distinct_recorded_reviewers(round: &RecordedLedgerRound) -> usize {
+    round.reviewers.iter().collect::<BTreeSet<_>>().len()
+}
+
+/// Whether a recorded round joins the survived-re-review streak.
+///
+/// Delegates to the shared rule. Before M21 this was `new_must_fix_count == 0`
+/// with no reviewer floor at all, so a run of rounds nobody could read — each
+/// recording zero findings because there were no findings to record —
+/// accumulated into a convergence claim one silent round at a time, and stamped
+/// it into the durable ledger.
+fn counts_as_survived_re_review(round: &RecordedLedgerRound) -> bool {
+    round_counts_as_survived_re_review(round.new_must_fix_count, distinct_recorded_reviewers(round))
+}
+
 fn convergence_signals(subsystem: &RefinementSubsystem) -> Option<ConvergenceSignals> {
     let latest = subsystem.rounds.last()?;
     let clean_independent_reviewers = if latest.new_must_fix_count == 0 {
-        latest.reviewers.iter().collect::<BTreeSet<_>>().len()
+        distinct_recorded_reviewers(latest)
     } else {
         0
     };
-    let survived_re_reviews = if latest.new_must_fix_count == 0 {
+    let survived_re_reviews = if counts_as_survived_re_review(latest) {
         subsystem
             .rounds
             .iter()
             .rev()
-            .take_while(|round| round.new_must_fix_count == 0)
+            .take_while(|round| counts_as_survived_re_review(round))
             .count()
     } else {
         0
@@ -5209,10 +5523,10 @@ pub(crate) fn subsystem_has_converged(subsystem: &RefinementSubsystem) -> bool {
     let Some(signals) = convergence_signals(subsystem) else {
         return false;
     };
-    signals.clean_independent_reviewers >= 2
+    meets_reviewer_floor(signals.clean_independent_reviewers)
         && signals.contradictions_introduced == 0
         && signals.frame_challenge_open_count == 0
-        && signals.survived_re_reviews >= 2
+        && meets_survived_re_review_floor(signals.survived_re_reviews)
 }
 
 pub(crate) fn render_refinement_status(
@@ -6331,7 +6645,7 @@ mod tests {
   SUMMARY: Vendor vs customer hold ambiguity
   INSTRUCTION: Distinguish vendor-owned vs customer-owned holds.
 ";
-        let triaged = parse_triaged_findings(triage).unwrap();
+        let triaged = parse_triaged_findings(triage).findings().to_vec();
         assert_eq!(triaged.len(), 2);
         // Severity is captured and normalized to lower-case.
         assert_eq!(triaged[0].severity, "critical");
@@ -6392,7 +6706,7 @@ mod tests {
   SUMMARY: Severity emitted
   INSTRUCTION: Do the other thing.
 ";
-        let triaged = parse_triaged_findings(triage).unwrap();
+        let triaged = parse_triaged_findings(triage).findings().to_vec();
         assert_eq!(triaged.len(), 2);
         assert_eq!(
             triaged[0].severity, "unset",
@@ -6629,11 +6943,12 @@ mod tests {
         ])));
 
         let reviewers = test_reviewers(&["mock:security"]);
-        let query = move |_prompt: &str,
+        let query = move |prompt: &str,
                           _providers: &[provider_discovery::Provider],
                           _config: &QueryConfig| {
             let responses = Arc::clone(&responses);
-            async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
+            let prompt = prompt.to_string();
+            async move { scripted_answer(&prompt, &responses) }
         };
         let apply = apply_via_query_double(&query, &reviewers);
         let err = args
@@ -6811,11 +7126,12 @@ mod tests {
             ),
         ])));
         let reviewers = test_reviewers(&["mock:security", "mock:sre"]);
-        let query = move |_prompt: &str,
+        let query = move |prompt: &str,
                           _providers: &[provider_discovery::Provider],
                           _config: &QueryConfig| {
             let responses = Arc::clone(&responses);
-            async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
+            let prompt = prompt.to_string();
+            async move { scripted_answer(&prompt, &responses) }
         };
 
         // The in-place editing-agent DOUBLE: apply the finding by a SURGICAL edit
@@ -6996,9 +7312,10 @@ mod tests {
         );
 
         let responses = one_finding_round_responses();
-        let query = move |_p: &str, _r: &[provider_discovery::Provider], _c: &QueryConfig| {
+        let query = move |prompt: &str, _r: &[provider_discovery::Provider], _c: &QueryConfig| {
             let responses = Arc::clone(&responses);
-            async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
+            let prompt = prompt.to_string();
+            async move { scripted_answer(&prompt, &responses) }
         };
         let apply = surgical_apply_double();
 
@@ -7100,9 +7417,10 @@ mod tests {
         );
 
         let responses = one_finding_round_responses();
-        let query = move |_p: &str, _r: &[provider_discovery::Provider], _c: &QueryConfig| {
+        let query = move |prompt: &str, _r: &[provider_discovery::Provider], _c: &QueryConfig| {
             let responses = Arc::clone(&responses);
-            async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
+            let prompt = prompt.to_string();
+            async move { scripted_answer(&prompt, &responses) }
         };
         let apply = surgical_apply_double();
 
@@ -7193,9 +7511,10 @@ mod tests {
         );
 
         let responses = one_finding_round_responses();
-        let query = move |_p: &str, _r: &[provider_discovery::Provider], _c: &QueryConfig| {
+        let query = move |prompt: &str, _r: &[provider_discovery::Provider], _c: &QueryConfig| {
             let responses = Arc::clone(&responses);
-            async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
+            let prompt = prompt.to_string();
+            async move { scripted_answer(&prompt, &responses) }
         };
         let apply = surgical_apply_double();
         let commit = args.delivery_commit_closure(&default_git_commit);
@@ -7499,8 +7818,8 @@ mod tests {
             let seen_prompts = Arc::clone(&seen_prompts_for_query);
             let prompt = prompt.to_string();
             async move {
-                seen_prompts.lock().unwrap().push(prompt);
-                vec![mock_result(responses.lock().unwrap().pop_front().unwrap())]
+                seen_prompts.lock().unwrap().push(prompt.clone());
+                scripted_answer(&prompt, &responses)
             }
         };
         let apply = apply_via_query_double(&query, &reviewers);
@@ -7568,7 +7887,12 @@ mod tests {
             let security_reviews = Arc::clone(&security_reviews);
             let apply_calls = Arc::clone(&apply_calls);
             Box::pin(async move {
-                let response = if prompt.contains("# External Design Review") {
+                let response = if prompt.starts_with("# Frame Challenge") {
+                    // Gate signal 3. The lens has to SAY the frame survives; a
+                    // campaign whose lens answered nothing would never converge,
+                    // which is the point of the rule, not a fixture detail.
+                    FRAME_CHALLENGE_CLEAN.to_string()
+                } else if prompt.contains("# External Design Review") {
                     // A review dispatch. The persona was substituted into the
                     // prompt, so we can tell the two reviewers apart.
                     let is_security = prompt.contains("security");
@@ -7985,9 +8309,12 @@ mod tests {
                 name: "mock".to_string(),
             }],
             &test_query_config(),
-            &move |_prompt, _providers, _config| {
+            &move |prompt: &str,
+                   _providers: &[provider_discovery::Provider],
+                   _config: &QueryConfig| {
                 let responses = Arc::clone(&responses);
-                async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
+                let prompt = prompt.to_string();
+                async move { scripted_answer(&prompt, &responses) }
             },
             &default_git_commit,
         )
@@ -8071,7 +8398,12 @@ mod tests {
             |prompt: &str, _providers: &[provider_discovery::Provider], _config: &QueryConfig| {
                 let prompt = prompt.to_string();
                 async move {
-                    let response = if prompt.contains("# External Design Review") {
+                    let response = if prompt.starts_with("# Frame Challenge") {
+                        // Gate signal 3. The lens has to SAY the frame survives; a
+                        // campaign whose lens answered nothing would never converge,
+                        // which is the point of the rule, not a fixture detail.
+                        FRAME_CHALLENGE_CLEAN.to_string()
+                    } else if prompt.contains("# External Design Review") {
                         "SEVERITY: MEDIUM\nLocation: Billing.md / Plans\n\
                      Problem: Enterprise pricing is under-specified.\n\
                      External dependencies I could not verify: none.\n"
@@ -8310,11 +8642,12 @@ write-off transition.\n";
         ])));
 
         let reviewers = test_reviewers(&["mock:security", "mock:sre"]);
-        let query = move |_prompt: &str,
+        let query = move |prompt: &str,
                           _providers: &[provider_discovery::Provider],
                           _config: &QueryConfig| {
             let responses = Arc::clone(&responses);
-            async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
+            let prompt = prompt.to_string();
+            async move { scripted_answer(&prompt, &responses) }
         };
         let apply = apply_via_query_double(&query, &reviewers);
         args.run_rigid_round_with_query(
@@ -8386,7 +8719,7 @@ write-off transition.\n";
             let incognito = config.incognito;
             async move {
                 calls.lock().unwrap().push((provider_count, incognito, prompt.clone()));
-                vec![mock_result(responses.lock().unwrap().pop_front().unwrap())]
+                scripted_answer(&prompt, &responses)
             }
         };
         let apply = apply_via_query_double(&query, &reviewers);
@@ -8404,7 +8737,23 @@ write-off transition.\n";
         .unwrap();
 
         let calls = calls.lock().unwrap();
-        assert_eq!(calls.len(), 4);
+        // Two reviews, two triages, and ONE frame-challenge lens dispatch — gate
+        // signal 3 is asked, not assumed empty.
+        assert_eq!(calls.len(), 5);
+        let frame_calls = calls
+            .iter()
+            .filter(|(_, _, prompt)| prompt.starts_with("# Frame Challenge"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            frame_calls.len(),
+            1,
+            "the frame-challenge lens is dispatched once per round"
+        );
+        assert_eq!(
+            frame_calls[0].0, 2,
+            "the lens goes to the RESOLVED roster, so which model produced an open \
+             challenge is part of the campaign's evidence"
+        );
         let review_calls = calls
             .iter()
             .filter(|(_, _, prompt)| prompt.contains("# External Design Review"))
@@ -8455,15 +8804,16 @@ write-off transition.\n";
         ])));
 
         let reviewers = test_reviewers(&["mock:security", "mock:sre"]);
-        let query = move |_prompt: &str,
+        let query = move |prompt: &str,
                           _providers: &[provider_discovery::Provider],
                           config: &QueryConfig| {
             let seen = Arc::clone(&seen_for_query);
             let responses = Arc::clone(&responses);
             let config = config.clone();
+            let prompt = prompt.to_string();
             async move {
                 seen.lock().unwrap().push((config.deep_research, config.thinking_level));
-                vec![mock_result(responses.lock().unwrap().pop_front().unwrap())]
+                scripted_answer(&prompt, &responses)
             }
         };
         let apply = apply_via_query_double(&query, &reviewers);
@@ -9552,11 +9902,12 @@ write-off transition.\n";
         ])));
 
         let reviewers = test_reviewers(&["mock:security", "mock:sre"]);
-        let query = move |_prompt: &str,
+        let query = move |prompt: &str,
                           _providers: &[provider_discovery::Provider],
                           _config: &QueryConfig| {
             let responses = Arc::clone(&responses);
-            async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
+            let prompt = prompt.to_string();
+            async move { scripted_answer(&prompt, &responses) }
         };
         let apply = apply_via_query_double(&query, &reviewers);
         let err = args
@@ -9662,7 +10013,12 @@ write-off transition.\n";
             let market_angles = Arc::clone(&market_angles);
             let apply_calls = Arc::clone(&apply_calls);
             Box::pin(async move {
-                let response = if prompt.contains("# External Design Review") {
+                let response = if prompt.starts_with("# Frame Challenge") {
+                    // Gate signal 3. The lens has to SAY the frame survives; a
+                    // campaign whose lens answered nothing would never converge,
+                    // which is the point of the rule, not a fixture detail.
+                    FRAME_CHALLENGE_CLEAN.to_string()
+                } else if prompt.contains("# External Design Review") {
                     // A facet-angle dispatch. The facet was substituted as the
                     // persona in the review header, so we tell the two angles apart
                     // by the persona line — NOT by a bare `contains("market")`,
@@ -9859,11 +10215,12 @@ write-off transition.\n";
         ])));
 
         let reviewers = test_reviewers(&["mock:market"]);
-        let query = move |_prompt: &str,
+        let query = move |prompt: &str,
                           _providers: &[provider_discovery::Provider],
                           _config: &QueryConfig| {
             let responses = Arc::clone(&responses);
-            async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
+            let prompt = prompt.to_string();
+            async move { scripted_answer(&prompt, &responses) }
         };
         let apply = apply_via_query_double(&query, &reviewers);
         let err = args
@@ -10107,6 +10464,25 @@ write-off transition.\n";
         }
     }
 
+    /// A frame-challenge lens answer that leaves the frame standing.
+    const FRAME_CHALLENGE_CLEAN: &str = r#"{ "openChallenges": [] }"#;
+
+    /// One scripted answer, with the frame-challenge lens served for free.
+    ///
+    /// Every rigid round dispatches the lens once (gate signal 3), and it is not
+    /// what these tests are about: they script REVIEW and TRIAGE answers and
+    /// assert on findings, applies and the ledger. Threading a clean lens answer
+    /// through each queue by hand would make every one of them depend on the
+    /// dispatch ORDER of a signal none of them assert on — so the lens is
+    /// answered here and the queue is left for the answers the test actually
+    /// wrote. Tests that DO assert on the lens script it explicitly instead.
+    fn scripted_answer(prompt: &str, responses: &Mutex<VecDeque<String>>) -> Vec<ProviderResult> {
+        if prompt.starts_with("# Frame Challenge") {
+            return vec![mock_result(FRAME_CHALLENGE_CLEAN.to_string())];
+        }
+        vec![mock_result(responses.lock().unwrap().pop_front().unwrap())]
+    }
+
     fn test_reviewers(specs: &[&str]) -> Vec<ResolvedReviewer> {
         specs
             .iter()
@@ -10185,5 +10561,553 @@ write-off transition.\n";
         let output = Command::new("git").args(args).current_dir(repo).output().unwrap();
         assert!(output.status.success(), "git {:?} failed", args);
         String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    // =====================================================================
+    // M21 — ONE convergence gate, over every refinement domain
+    //
+    // The rule these tests defend is that the gate which WRITES
+    // `:status: completed` into the durable ledger cannot be looser than the
+    // gate the loop reads between rounds. Every assertion here is on the
+    // DURABLE artifact where it can be, because the durable artifact is what
+    // `ah plan`'s admission gate reads — an in-memory count that disagreed
+    // with the file would be the same bug wearing a different hat.
+    // =====================================================================
+
+    use ah_domain_types::convergence::MIN_SURVIVED_RE_REVIEWS;
+
+    /// A subsystem's `:status:` as the ledger FILE records it.
+    ///
+    /// Deliberately re-read from disk rather than taken from a return value:
+    /// `ah plan` reads the file, so the file is the assertion surface.
+    fn durable_subsystem_status(ledger_path: &Path, bundle_name: &str) -> String {
+        maybe_durable_subsystem_status(ledger_path, bundle_name)
+            .unwrap_or_else(|| panic!("no subsystem {bundle_name} in the ledger"))
+    }
+
+    /// The same, for callers that must distinguish "not converged" from "the
+    /// subsystem was never created" — a zero-round probe reaches the second.
+    fn maybe_durable_subsystem_status(ledger_path: &Path, bundle_name: &str) -> Option<String> {
+        let ledger = read_refinement_ledger(ledger_path).unwrap();
+        ledger
+            .subsystems
+            .iter()
+            .find(|subsystem| subsystem.bundle_name == bundle_name)
+            .map(|subsystem| subsystem.status.clone())
+    }
+
+    #[derive(serde::Deserialize)]
+    struct ParityRound {
+        reviewers: Vec<String>,
+        #[serde(rename = "newMustFixCount")]
+        new_must_fix_count: usize,
+        #[serde(rename = "contradictionsIntroduced")]
+        contradictions_introduced: usize,
+        #[serde(rename = "frameChallengeOpenCount")]
+        frame_challenge_open_count: usize,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct ParityCase {
+        name: String,
+        rounds: Vec<ParityRound>,
+        #[serde(rename = "expectConverged")]
+        expect_converged: bool,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct ParityFixture {
+        cases: Vec<ParityCase>,
+    }
+
+    fn repo_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("crates/ah-cli sits two levels below the repo root")
+            .to_path_buf()
+    }
+
+    fn parity_fixture() -> ParityFixture {
+        let path = repo_root().join("tests/fixtures/convergence-gate-parity.json");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        serde_json::from_str(&raw).expect("the parity fixture parses")
+    }
+
+    /// Seed an empty ledger for a bundle and return its path.
+    fn seed_empty_ledger(root: &Path, bundle_name: &str) -> PathBuf {
+        let project_dir = root.join("specs").join("demo");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let ledger_path = root.join(".spec-refinement").join("demo.milestones.org");
+        std::fs::create_dir_all(ledger_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &ledger_path,
+            initial_refinement_ledger("demo", &project_dir, RefinementDomain::Spec),
+        )
+        .unwrap();
+        let _ = bundle_name;
+        ledger_path
+    }
+
+    /// THE PARITY TEST. The same fixture drives this gate and
+    /// `packages/workflow-sdk/tests/ledger.test.ts`; a gate changed alone fails
+    /// its own side of it, which is what stops the pair drifting again.
+    ///
+    /// The assertion is on the DURABLE `:status:` the ledger file carries after
+    /// the rounds are recorded — not on an in-memory verdict — because
+    /// `:status: completed` is what `ah plan`'s admission gate admits on.
+    #[test]
+    fn the_convergence_gate_parity_fixture_holds_for_the_native_gate() {
+        for case in parity_fixture().cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let bundle_name = "full-spec";
+            let ledger_path = seed_empty_ledger(tmp.path(), bundle_name);
+            let bundle_content = "# File: Architecture.md\n";
+
+            for round in &case.rounds {
+                record_round_in_ledger(
+                    &ledger_path,
+                    bundle_name,
+                    bundle_content,
+                    &LedgerRoundRecord {
+                        reviewers: round.reviewers.clone(),
+                        new_must_fix_count: round.new_must_fix_count,
+                        contradictions_introduced: round.contradictions_introduced,
+                        frame_challenge_open_count: round.frame_challenge_open_count,
+                        consolidation_passes: 1,
+                        convergence_verdict: "needs_changes".to_string(),
+                        checkpoint_commit: None,
+                        accepted_summaries: Vec::new(),
+                    },
+                )
+                .unwrap();
+            }
+
+            let status = durable_subsystem_status(&ledger_path, bundle_name);
+            let expected_status = if case.expect_converged {
+                "completed"
+            } else {
+                "in_progress"
+            };
+            assert_eq!(
+                status, expected_status,
+                "case {:?}: the DURABLE ledger status disagrees with the fixture",
+                case.name
+            );
+
+            let ledger = read_refinement_ledger(&ledger_path).unwrap();
+            let subsystem = ledger
+                .subsystems
+                .iter()
+                .find(|subsystem| subsystem.bundle_name == bundle_name)
+                .unwrap();
+            assert_eq!(
+                subsystem_has_converged(subsystem),
+                case.expect_converged,
+                "case {:?}: the native gate disagrees with the fixture",
+                case.name
+            );
+        }
+    }
+
+    /// Build a subsystem with `rounds` clean rounds of `reviewers_per_round`
+    /// DISTINCT reviewers each, and ask the native gate about it.
+    fn native_gate_accepts(rounds: usize, reviewers_per_round: usize) -> bool {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle_name = "full-spec";
+        let ledger_path = seed_empty_ledger(tmp.path(), bundle_name);
+        for _ in 0..rounds {
+            record_round_in_ledger(
+                &ledger_path,
+                bundle_name,
+                "# File: Architecture.md\n",
+                &LedgerRoundRecord {
+                    reviewers: (0..reviewers_per_round)
+                        .map(|index| format!("mock:reviewer-{index}"))
+                        .collect(),
+                    new_must_fix_count: 0,
+                    contradictions_introduced: 0,
+                    frame_challenge_open_count: 0,
+                    consolidation_passes: 1,
+                    convergence_verdict: "needs_changes".to_string(),
+                    checkpoint_commit: None,
+                    accepted_summaries: Vec::new(),
+                },
+            )
+            .unwrap();
+        }
+        maybe_durable_subsystem_status(&ledger_path, bundle_name).as_deref() == Some("completed")
+    }
+
+    /// The floor this gate ENFORCES is the floor the shared module DEFINES.
+    ///
+    /// Probed behaviourally rather than read off a constant: a gate that had
+    /// kept its own literal `2` would pass a test that only compared constants,
+    /// because the constant would still be 2. This measures the smallest
+    /// reviewer count the gate actually accepts and requires it to equal
+    /// `MIN_CLEAN_INDEPENDENT_REVIEWERS` — so raising the shared floor to 3
+    /// fails here until this gate moves with it.
+    ///
+    /// Its two siblings do the same on their own sides:
+    /// `ah-rest-server::task_graph::the_graph_gate_enforces_the_shared_reviewer_floor`
+    /// and `packages/workflow-sdk/tests/ledger.test.ts`, which reads the floor
+    /// from the GENERATED view of this same module.
+    #[test]
+    fn the_native_gate_enforces_the_shared_reviewer_floor() {
+        let rounds = MIN_SURVIVED_RE_REVIEWS;
+        let measured_floor = (0..8)
+            .find(|reviewers| native_gate_accepts(rounds, *reviewers))
+            .expect("some reviewer count clears the gate; otherwise nothing ever converges");
+        assert_eq!(
+            measured_floor, MIN_CLEAN_INDEPENDENT_REVIEWERS,
+            "the durable gate's reviewer floor must BE the shared one, not a local \
+             literal that happens to match it today"
+        );
+    }
+
+    /// And the streak floor, measured the same way.
+    #[test]
+    fn the_native_gate_enforces_the_shared_survived_re_review_floor() {
+        let measured_floor = (0..8)
+            .find(|rounds| native_gate_accepts(*rounds, MIN_CLEAN_INDEPENDENT_REVIEWERS))
+            .expect("some streak length clears the gate");
+        assert_eq!(measured_floor, MIN_SURVIVED_RE_REVIEWS);
+    }
+
+    /// SECURITY: no sequence of unreadable verdicts can stamp
+    /// `:status: completed` into the ledger.
+    ///
+    /// M16's skip-cannot-manufacture-convergence assertion, one layer down and
+    /// against the durable artifact. An unreadable verdict never reaches
+    /// `:reviewers:`, so each of these rounds records zero reviewers and zero
+    /// findings — the shape that used to accumulate into a convergence claim one
+    /// silent round at a time.
+    #[test]
+    fn no_sequence_of_unreadable_verdicts_stamps_completed_into_the_ledger() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle_name = "full-spec";
+        let ledger_path = seed_empty_ledger(tmp.path(), bundle_name);
+
+        for round in 1..=25 {
+            record_round_in_ledger(
+                &ledger_path,
+                bundle_name,
+                "# File: Architecture.md\n",
+                &LedgerRoundRecord {
+                    reviewers: Vec::new(),
+                    new_must_fix_count: 0,
+                    contradictions_introduced: 0,
+                    frame_challenge_open_count: 0,
+                    consolidation_passes: 1,
+                    convergence_verdict: "needs_changes".to_string(),
+                    checkpoint_commit: None,
+                    accepted_summaries: Vec::new(),
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                durable_subsystem_status(&ledger_path, bundle_name),
+                "in_progress",
+                "round {round}: silence must never become a convergence claim"
+            );
+        }
+
+        let ledger_text = std::fs::read_to_string(&ledger_path).unwrap();
+        assert!(
+            !ledger_text.contains(":convergence_verdict: converged"),
+            "no round may be stamped converged by silence:\n{ledger_text}"
+        );
+    }
+
+    /// `parse_triaged_findings` reports "could not read" for prose that names no
+    /// STATUS, and still accepts a genuine no-findings verdict — so the fix does
+    /// not simply make everything unreadable.
+    #[test]
+    fn triage_distinguishes_read_with_no_findings_from_unreadable() {
+        let prose = "The bundle looks fine to me. I have no concerns about the design.";
+        let outcome = parse_triaged_findings(prose);
+        assert!(
+            outcome.is_unreadable(),
+            "prose naming no STATUS is a reviewer nobody can count, got {outcome:?}"
+        );
+
+        // A genuine no-findings verdict, in either shape the prompt allows.
+        for clean in [
+            "- STATUS: NO_FINDINGS\n",
+            "- STATUS: ALREADY_PRESENT\n  LOCATION: A.md\n  SECTION: S\n  \
+             SUMMARY: Already covered.\n  INSTRUCTION: None.\n",
+        ] {
+            let outcome = parse_triaged_findings(clean);
+            assert_eq!(
+                outcome,
+                TriageOutcome::Read(Vec::new()),
+                "a positive no-findings verdict is READ and CLEAN, not unreadable"
+            );
+        }
+
+        // A real finding still parses.
+        let accepted = "- STATUS: ACCEPT\n  SEVERITY: high\n  LOCATION: A.md\n  \
+                        SECTION: S\n  SUMMARY: s\n  INSTRUCTION: i\n";
+        assert_eq!(parse_triaged_findings(accepted).findings().len(), 1);
+
+        // A block that CLAIMS a finding and omits a field the apply step needs is
+        // unreadable, not a clean review.
+        let truncated = "- STATUS: ACCEPT\n  SEVERITY: high\n  LOCATION: A.md\n";
+        assert!(parse_triaged_findings(truncated).is_unreadable());
+    }
+
+    /// An unreadable frame-challenge answer is ONE open challenge, not zero.
+    #[test]
+    fn an_unreadable_frame_challenge_is_an_open_challenge() {
+        assert_eq!(frame_challenge_open_count(r#"{"openChallenges": []}"#), 0);
+        assert_eq!(
+            frame_challenge_open_count(
+                r#"Sure! ```json {"openChallenges": ["is this the right problem?"]} ```"#
+            ),
+            1
+        );
+        // The three ways a lens can fail to SAY the frame survives.
+        assert_eq!(frame_challenge_open_count("I could not decide."), 1);
+        assert_eq!(frame_challenge_open_count("{ not json at all"), 1);
+        assert_eq!(frame_challenge_open_count(r#"{"verdict": "fine"}"#), 1);
+    }
+
+    /// A round dispatching THREE reviewers of which one is unreadable records
+    /// TWO — asserted on the ledger's `:reviewers:` field, which is what the
+    /// durable gate counts.
+    #[tokio::test]
+    async fn a_round_with_one_unreadable_verdict_records_only_the_readable_reviewers() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".spec-refinement");
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre", "mock:cost"]);
+        args.until_converged = false;
+        args.rounds = Some(1);
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        // The third reviewer's triage answers in prose that names no STATUS.
+        let triage_calls = Arc::new(Mutex::new(0usize));
+        let triage_calls_for_query = Arc::clone(&triage_calls);
+        let query = move |prompt: &str,
+                          _providers: &[provider_discovery::Provider],
+                          _config: &QueryConfig| {
+            let prompt = prompt.to_string();
+            let triage_calls = Arc::clone(&triage_calls_for_query);
+            async move {
+                let response = if prompt.starts_with("# Frame Challenge") {
+                    FRAME_CHALLENGE_CLEAN.to_string()
+                } else if prompt.contains("# Un-primed Triage") {
+                    let mut seen = triage_calls.lock().unwrap();
+                    *seen += 1;
+                    if *seen == 3 {
+                        "Everything looks good to me, nothing to report.".to_string()
+                    } else {
+                        "- STATUS: NO_FINDINGS\n".to_string()
+                    }
+                } else {
+                    "SEVERITY: LOW\nLocation: Architecture.md / Reliability\n\
+                     Problem: No additional issues found in Architecture.md.\n\
+                     External dependencies I could not verify: none.\n"
+                        .to_string()
+                };
+                vec![mock_result(response)]
+            }
+        };
+        let reviewers = test_reviewers(&["mock:security", "mock:sre", "mock:cost"]);
+        let apply = apply_via_query_double(&query, &reviewers);
+        args.run_rigid_round_with_query(
+            &project_dir,
+            &ledger_path,
+            BundlesConfig::new(),
+            &reviewers,
+            &test_query_config(),
+            &query,
+            &apply,
+            &default_git_commit,
+        )
+        .await
+        .unwrap();
+
+        let ledger = read_refinement_ledger(&ledger_path).unwrap();
+        let subsystem = &ledger.subsystems[0];
+        let round = subsystem.rounds.last().expect("the round was recorded");
+        assert_eq!(
+            round.reviewers.len(),
+            2,
+            "three reviewers were dispatched and one could not be read; the ledger \
+             records the TWO whose verdicts exist, got {:?}",
+            round.reviewers
+        );
+        assert!(
+            !round.reviewers.iter().any(|key| key.contains("cost")),
+            "the unreadable reviewer must not appear in the ledger: {:?}",
+            round.reviewers
+        );
+        // And the round is recorded rather than thrown away: the refusal belongs
+        // to the durable gate, which is where it now lives.
+        assert_eq!(
+            durable_subsystem_status(&ledger_path, &subsystem.bundle_name),
+            "in_progress"
+        );
+    }
+
+    /// Drive `rounds` native rigid rounds in `domain` where one of two reviewers
+    /// is always unreadable, and report the durable `:status:` afterwards.
+    async fn unreadable_verdict_campaign_status(domain: RefinementDomain, rounds: usize) -> String {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".refinement");
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        args.domain = domain;
+        args.until_converged = true;
+        args.rounds = Some(rounds);
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        let triage_calls = Arc::new(Mutex::new(0usize));
+        let triage_calls_for_query = Arc::clone(&triage_calls);
+        let query = move |prompt: &str,
+                          _providers: &[provider_discovery::Provider],
+                          _config: &QueryConfig| {
+            let prompt = prompt.to_string();
+            let triage_calls = Arc::clone(&triage_calls_for_query);
+            async move {
+                let response = if prompt.starts_with("# Frame Challenge") {
+                    FRAME_CHALLENGE_CLEAN.to_string()
+                } else if prompt.contains("# Un-primed Triage") {
+                    let mut seen = triage_calls.lock().unwrap();
+                    *seen += 1;
+                    // Every second triage is prose the parser cannot read. Before
+                    // M21 this parsed to an empty finding list, which reads as a
+                    // clean reviewer and advances the gate.
+                    if (*seen).is_multiple_of(2) {
+                        "Looks complete to me — I have nothing to add.".to_string()
+                    } else {
+                        "- STATUS: NO_FINDINGS\n".to_string()
+                    }
+                } else {
+                    "SEVERITY: LOW\nLocation: Architecture.md / Reliability\n\
+                     Problem: No additional issues found in Architecture.md.\n\
+                     External dependencies I could not verify: none.\n"
+                        .to_string()
+                };
+                vec![mock_result(response)]
+            }
+        };
+        let reviewers = test_reviewers(&["mock:security", "mock:sre"]);
+        let apply = apply_via_query_double(&query, &reviewers);
+        args.run_rigid_round_with_query(
+            &project_dir,
+            &ledger_path,
+            BundlesConfig::new(),
+            &reviewers,
+            &test_query_config(),
+            &query,
+            &apply,
+            &default_git_commit,
+        )
+        .await
+        .unwrap();
+
+        let ledger = read_refinement_ledger(&ledger_path).unwrap();
+        let subsystem = &ledger.subsystems[0];
+        assert_eq!(
+            subsystem.rounds.len(),
+            rounds,
+            "every round HAPPENED and was recorded as evidence"
+        );
+        for round in &subsystem.rounds {
+            assert_eq!(
+                round.reviewers.len(),
+                1,
+                "one of the two reviewers was unreadable in every round"
+            );
+        }
+        durable_subsystem_status(&ledger_path, &subsystem.bundle_name)
+    }
+
+    /// The half of M15 the native path never got: RESEARCH and PLAN reach the
+    /// same readable/unreadable triage, so an unreadable verdict does not
+    /// advance their streak either.
+    ///
+    /// Asserted on the durable `:status:` rather than an in-memory count,
+    /// because the ledger is what `ah plan` reads.
+    #[tokio::test]
+    async fn an_unreadable_research_verdict_never_advances_the_durable_gate() {
+        assert_eq!(
+            unreadable_verdict_campaign_status(RefinementDomain::Research, 4).await,
+            "in_progress",
+            "four rounds of half-unreadable verdicts must not complete a research campaign"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_plan_verdict_never_advances_the_durable_gate() {
+        assert_eq!(
+            unreadable_verdict_campaign_status(RefinementDomain::Plan, 4).await,
+            "in_progress",
+            "four rounds of half-unreadable verdicts must not complete a plan campaign"
+        );
+    }
+
+    /// The CONTROL for the two above: the same campaign with BOTH verdicts
+    /// readable converges, so those tests cannot pass merely by never
+    /// converging anything.
+    #[tokio::test]
+    async fn a_research_campaign_whose_verdicts_are_all_readable_still_converges() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".refinement");
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        args.domain = RefinementDomain::Research;
+        args.until_converged = true;
+        args.rounds = Some(4);
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        let query = move |prompt: &str,
+                          _providers: &[provider_discovery::Provider],
+                          _config: &QueryConfig| {
+            let prompt = prompt.to_string();
+            async move {
+                let response = if prompt.starts_with("# Frame Challenge") {
+                    FRAME_CHALLENGE_CLEAN.to_string()
+                } else if prompt.contains("# Un-primed Triage") {
+                    "- STATUS: NO_FINDINGS\n".to_string()
+                } else {
+                    "SEVERITY: LOW\nLocation: Architecture.md / Reliability\n\
+                     Problem: No additional issues found in Architecture.md.\n\
+                     External dependencies I could not verify: none.\n"
+                        .to_string()
+                };
+                vec![mock_result(response)]
+            }
+        };
+        let reviewers = test_reviewers(&["mock:security", "mock:sre"]);
+        let apply = apply_via_query_double(&query, &reviewers);
+        args.run_rigid_round_with_query(
+            &project_dir,
+            &ledger_path,
+            BundlesConfig::new(),
+            &reviewers,
+            &test_query_config(),
+            &query,
+            &apply,
+            &default_git_commit,
+        )
+        .await
+        .unwrap();
+
+        let ledger = read_refinement_ledger(&ledger_path).unwrap();
+        assert_eq!(
+            durable_subsystem_status(&ledger_path, &ledger.subsystems[0].bundle_name),
+            "completed",
+            "two clean rounds from two readable reviewers converge"
+        );
     }
 }

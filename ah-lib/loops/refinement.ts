@@ -59,6 +59,7 @@ import {
   convergenceSignals,
   designVoiceViolations,
   lintDesignAsPlannedVoice,
+  MIN_CLEAN_INDEPENDENT_REVIEWERS,
   newlyIntroducedContradictions,
   parseRefinementLedger,
   reviewIsOnTopic,
@@ -110,8 +111,17 @@ export function completionProbeFor(
  *  convergence claim (`Spec-Writing.md` §"Consolidation is not optional"). */
 export const CONSOLIDATE_EVERY = 3;
 
-/** The spec refuses a convergence claim from fewer than this many reviewers. */
-export const MIN_INDEPENDENT_REVIEWERS = 2;
+/**
+ * The spec refuses a convergence claim from fewer than this many reviewers.
+ *
+ * An ALIAS, not a second definition. The floor lives in
+ * `crates/ah-domain-types/src/convergence.rs` and reaches TypeScript through the
+ * generated module `@agent-harbor/workflow-sdk` re-exports, so the round's
+ * eligibility check here and the durable gate that closes the campaign cannot
+ * drift apart. The name is kept because this loop's error messages and its
+ * roster resolution read in "independent reviewers" vocabulary.
+ */
+export const MIN_INDEPENDENT_REVIEWERS = MIN_CLEAN_INDEPENDENT_REVIEWERS;
 
 /** Default persona lenses when `--reviewers` is not given. */
 export const DEFAULT_REVIEWER_LENSES = ['security', 'sre', 'cost'];
