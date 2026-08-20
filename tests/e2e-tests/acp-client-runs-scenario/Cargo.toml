@@ -35,6 +35,14 @@ harness = true
 [target.'cfg(target_os = "linux")'.dependencies]
 ah-proc-contain = { workspace = true }
 
+# The isolated-transcript identity check needs the Windows analogue of a Unix
+# `(dev, ino, nlink)` triple. `GetFileInformationByHandle` supplies all three;
+# the `std::os::windows::fs::MetadataExt` accessors that expose the same fields
+# are nightly-only behind `windows_by_handle`. See `windows_file_identity` in
+# `src/native_tui_harness.rs`.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = ["Win32_Storage_FileSystem"] }
+
 [[test]]
 name = "api_styles"
 path = "tests/api_styles.rs"

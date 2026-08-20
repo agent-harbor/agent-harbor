@@ -1157,21 +1157,101 @@ fn open_isolated_regular_file(path: &Path) -> Result<Option<fs::File>> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        if opened_metadata.number_of_links() != Some(1)
-            || path_metadata.number_of_links() != Some(1)
-        {
+        // `std::os::windows::fs::MetadataExt`'s `number_of_links` /
+        // `volume_serial_number` / `file_index` are the direct analogues of the
+        // Unix arm above, but they are nightly-only behind the
+        // `windows_by_handle` library feature
+        // (<https://github.com/rust-lang/rust/issues/63010>) and so do not
+        // build on stable. They also only carry a value when the `Metadata`
+        // came from an open handle, which `fs::symlink_metadata` is not
+        // guaranteed to provide — the path side would compare `None`.
+        //
+        // Query the documented Win32 call on explicit handles instead, which is
+        // the same approach (and the same call) `ah-harness-vm`'s
+        // `filesystem_device_id` uses.
+        // <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfileinformationbyhandle>
+        let opened_identity = windows_file_identity(&file)
+            .with_context(|| format!("inspect opened transcript {}", path.display()))?;
+
+        // Re-open the path itself WITHOUT following a reparse point, so a
+        // symlink swapped in after the first open cannot pass this check.
+        let path_handle = windows_open_no_follow(path)
+            .with_context(|| format!("reopen isolated transcript {}", path.display()))?;
+        let path_identity = windows_file_identity(&path_handle)
+            .with_context(|| format!("reinspect isolated transcript {}", path.display()))?;
+
+        if opened_identity.number_of_links != 1 || path_identity.number_of_links != 1 {
             return Ok(None);
         }
         anyhow::ensure!(
-            opened_metadata.volume_serial_number() == path_metadata.volume_serial_number()
-                && opened_metadata.file_index() == path_metadata.file_index(),
+            opened_identity.volume_serial_number == path_identity.volume_serial_number
+                && opened_identity.file_index == path_identity.file_index,
             "isolated transcript changed while it was opened: {}",
             path.display()
         );
     }
 
     Ok(Some(file))
+}
+
+/// The Windows analogue of a Unix `(dev, ino, nlink)` triple, read from an open
+/// handle via [`GetFileInformationByHandle`].
+///
+/// `dwVolumeSerialNumber` identifies the volume the way `st_dev` does, and the
+/// 64-bit file index formed from `nFileIndexHigh`/`nFileIndexLow` identifies the
+/// file within it the way `st_ino` does.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/ns-fileapi-by_handle_file_information>
+#[cfg(windows)]
+pub struct WindowsFileIdentity {
+    pub volume_serial_number: u32,
+    pub file_index: u64,
+    pub number_of_links: u32,
+}
+
+/// Open `path` for a metadata query WITHOUT following a reparse point, so a
+/// symlink swapped in between two checks cannot pass an identity comparison.
+///
+/// Zero desired access is sufficient — `GetFileInformationByHandle` needs no
+/// read permission — and `FILE_FLAG_BACKUP_SEMANTICS` is what permits opening a
+/// directory as well as a file.
+#[cfg(windows)]
+pub fn windows_open_no_follow(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+#[cfg(windows)]
+pub fn windows_file_identity(file: &fs::File) -> std::io::Result<WindowsFileIdentity> {
+    use std::os::windows::io::AsRawHandle as _;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain-old-data struct of
+    // integers, for which an all-zero bit pattern is a valid value.
+    #[allow(unsafe_code)]
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` owns a live handle for the duration of the call and `info`
+    // is a correctly sized, properly aligned out-parameter.
+    #[allow(unsafe_code)]
+    let queried = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &raw mut info) };
+    if queried == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(WindowsFileIdentity {
+        volume_serial_number: info.dwVolumeSerialNumber,
+        file_index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        number_of_links: info.nNumberOfLinks,
+    })
 }
 
 /// Append terminal bytes, optionally retaining only the newest bounded window.
@@ -1544,8 +1624,10 @@ impl Drop for NativeTuiHarness {
         }
 
         if let Some(mut child) = self.pty_child.get_mut().ok().and_then(Option::take) {
+            // Only the Unix arm has a signal to send; on Windows `child.kill()`
+            // below is the whole story, so the pid is deliberately unused there.
+            #[cfg(unix)]
             if let Some(pid) = child.process_id() {
-                #[cfg(unix)]
                 let _ = ah_recorder::signal_pty_process(pid, libc::SIGKILL);
             }
             let _ = child.kill();
@@ -4500,8 +4582,15 @@ impl NativeTuiHarness {
         let Some(transcript) = open_isolated_regular_file(&expected_path)? else {
             return Ok(None);
         };
+        #[cfg_attr(windows, allow(unused_variables))]
         let opened_metadata = transcript
             .metadata()
+            .with_context(|| format!("inspect Qwen transcript {}", expected_path.display()))?;
+        // Captured BEFORE `transcript` is consumed by the reader below, so the
+        // post-read comparison can prove the handle we actually read from is
+        // still the file at `expected_path`.
+        #[cfg(windows)]
+        let opened_identity = windows_file_identity(&transcript)
             .with_context(|| format!("inspect Qwen transcript {}", expected_path.display()))?;
         let mut line = Vec::new();
         std::io::BufReader::new(transcript)
@@ -4534,6 +4623,27 @@ impl NativeTuiHarness {
                     && path_metadata.nlink() == 1
                     && opened_metadata.dev() == path_metadata.dev()
                     && opened_metadata.ino() == path_metadata.ino(),
+                "Qwen transcript identity changed during bounded read: {}",
+                expected_path.display()
+            );
+        }
+        // The Windows counterpart was missing entirely — only the `cfg(unix)`
+        // arm above existed, so this guard silently did not run on Windows and
+        // a swapped or hard-linked transcript would have gone undetected.
+        #[cfg(windows)]
+        {
+            let current_identity = windows_file_identity(
+                &windows_open_no_follow(&expected_path).with_context(|| {
+                    format!("reinspect Qwen transcript {}", expected_path.display())
+                })?,
+            )
+            .with_context(|| format!("reinspect Qwen transcript {}", expected_path.display()))?;
+            anyhow::ensure!(
+                opened_identity.number_of_links == 1
+                    && current_identity.number_of_links == 1
+                    && opened_identity.volume_serial_number
+                        == current_identity.volume_serial_number
+                    && opened_identity.file_index == current_identity.file_index,
                 "Qwen transcript identity changed during bounded read: {}",
                 expected_path.display()
             );

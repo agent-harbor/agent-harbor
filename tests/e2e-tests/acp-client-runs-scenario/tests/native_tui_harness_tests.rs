@@ -1032,14 +1032,26 @@ fn read_owned_qwen_file(path: &Path, limit: u64, description: &str) -> Result<Ve
         use std::os::unix::fs::MetadataExt as _;
         anyhow::ensure!(before.nlink() == 1, "Qwen {description} was hard-linked");
     }
+    // The Windows arms below go through `GetFileInformationByHandle` rather
+    // than `std::os::windows::fs::MetadataExt`. Those accessors are nightly-only
+    // behind `windows_by_handle`
+    // (<https://github.com/rust-lang/rust/issues/63010>) so they do not build on
+    // stable, and they only carry a value for handle-derived `Metadata` — the
+    // `symlink_metadata` values compared here would be `None` on both sides,
+    // making the check vacuously true. See `windows_file_identity`.
     #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
+    let before_identity = {
+        use acp_client_runs_scenario::native_tui_harness::{
+            windows_file_identity, windows_open_no_follow,
+        };
+        let handle = windows_open_no_follow(path)?;
+        let identity = windows_file_identity(&handle)?;
         anyhow::ensure!(
-            before.number_of_links() == Some(1),
+            identity.number_of_links == 1,
             "Qwen {description} was hard-linked"
         );
-    }
+        identity
+    };
 
     let mut options = OpenOptions::new();
     options.read(true);
@@ -1059,10 +1071,10 @@ fn read_owned_qwen_file(path: &Path, limit: u64, description: &str) -> Result<Ve
             path.display()
         )
     })?;
-    let opened = file.metadata()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
+        let opened = file.metadata()?;
         anyhow::ensure!(
             opened.dev() == before.dev() && opened.ino() == before.ino() && opened.nlink() == 1,
             "Qwen {description} identity changed while opening"
@@ -1070,11 +1082,12 @@ fn read_owned_qwen_file(path: &Path, limit: u64, description: &str) -> Result<Ve
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt as _;
+        use acp_client_runs_scenario::native_tui_harness::windows_file_identity;
+        let opened_identity = windows_file_identity(&file)?;
         anyhow::ensure!(
-            opened.volume_serial_number() == before.volume_serial_number()
-                && opened.file_index() == before.file_index()
-                && opened.number_of_links() == Some(1),
+            opened_identity.volume_serial_number == before_identity.volume_serial_number
+                && opened_identity.file_index == before_identity.file_index
+                && opened_identity.number_of_links == 1,
             "Qwen {description} identity changed while opening"
         );
     }
@@ -1085,10 +1098,10 @@ fn read_owned_qwen_file(path: &Path, limit: u64, description: &str) -> Result<Ve
         bytes.len() as u64 <= limit,
         "Qwen {description} exceeded its bounded read"
     );
-    let after = std::fs::symlink_metadata(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
+        let after = std::fs::symlink_metadata(path)?;
         anyhow::ensure!(
             after.dev() == before.dev() && after.ino() == before.ino() && after.nlink() == 1,
             "Qwen {description} identity changed during its bounded read"
@@ -1096,11 +1109,14 @@ fn read_owned_qwen_file(path: &Path, limit: u64, description: &str) -> Result<Ve
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt as _;
+        use acp_client_runs_scenario::native_tui_harness::{
+            windows_file_identity, windows_open_no_follow,
+        };
+        let after_identity = windows_file_identity(&windows_open_no_follow(path)?)?;
         anyhow::ensure!(
-            after.volume_serial_number() == before.volume_serial_number()
-                && after.file_index() == before.file_index()
-                && after.number_of_links() == Some(1),
+            after_identity.volume_serial_number == before_identity.volume_serial_number
+                && after_identity.file_index == before_identity.file_index
+                && after_identity.number_of_links == 1,
             "Qwen {description} identity changed during its bounded read"
         );
     }
