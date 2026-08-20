@@ -3644,3 +3644,73 @@ hardcoding the width again. Closing it needs a barrier form that names a
 role rather than a tool-call id and joins on every instance of it. It is
 declared here, with its shape, rather than discovered as a mysterious
 release when program mode lands.
+
+** M21: one convergence gate, and it covers every refinement domain
+:PROPERTIES:
+:status: planned
+:depends_on: M15
+:END:
+
+M15 gave reviewer verdicts a declared shape and taught the TypeScript
+convergence gate to count only verdicts it could actually read. It
+missed that there are TWO gates over ONE ledger, and that the one it
+did not fix is the one that WRITES.
+
+=crates/ah-cli/src/spec.rs::convergence_signals= still computes the
+streak as =take_while(new_must_fix_count == 0)= with no per-round
+reviewer floor. Measured on rounds of (1, 1, 2) readable reviewers, the
+two gates disagree:
+
+: PROBE: native converged=true clean_reviewers=2 survived=3
+
+TypeScript says NOT converged. The native gate says converged — and
+=recordRound= shells out to =ah spec record-round= →
+=refresh_subsystem_progress= → =subsystem_has_converged=, which stamps
+=:status: completed= into the git-tracked ledger that =ah plan='s
+admission gate reads. A campaign can therefore be declared done by the
+gate M15 did not tighten, which is the exact failure M15 existed to
+prevent.
+
+This is NOT a regression — both gates used the old rule before M15 —
+which is why the M15 verification pass recorded it rather than blocking
+on it. It is also why the =throw= → =record= change M15 made to
+=runRefinementRound= is only half-safe today: recording a sub-floor
+round is right in principle, because the round DID happen and refusal
+belongs in the durable gate, but it is safe only once the durable gate
+enforces the floor.
+
+The second half is that the native path never had M15 at all, for two
+whole domains. Routing is =matches!(self.domain, RefinementDomain::Spec)=,
+so RESEARCH and PLAN fall through to =parse_triaged_findings=, which
+returns =Ok(vec![])= for any prose lacking =STATUS: ACCEPT= — an
+unreadable verdict reading as "no findings", directional in the
+direction that advances the gate. Beside it: the native round records
+EVERY DISPATCHED reviewer rather than every read one, and hard-codes
+=frame_challenge_open_count: 0=.
+
+*** Deliverables
+- [ ] =convergence_signals= enforces the same per-round reviewer floor as the TypeScript gate, so the durable ledger cannot be stamped =completed= by a rule the in-memory gate would refuse
+- [ ] The floor is defined ONCE and consumed by both gates rather than restated — two gates that agree today because someone kept them in step is the defect this milestone exists to remove, not a fix for it
+- [ ] Research and Plan reach the structured triage; =matches!(self.domain, RefinementDomain::Spec)= stops being the routing condition
+- [ ] The native round records only reviewers whose verdict was READ, not every reviewer dispatched
+- [ ] =frame_challenge_open_count= is computed, and an unreadable frame challenge counts as one OPEN challenge rather than zero (the M15 rule, applied where it was missed)
+- [ ] =parse_triaged_findings= distinguishes "read, no findings" from "could not read", and never returns the former for the latter
+- [ ] The 15+ call sites of =convergence_signals= across the Spec, Research and Plan domains are audited, not just the one that motivated the change
+
+*** Verification
+- [ ] The PROBE case becomes a test: rounds of (1, 1, 2) readable reviewers must produce the SAME verdict from the native and TypeScript gates. It must fail if either gate is changed alone — that divergence is the bug, and a test that only pins the native side would let the pair drift again
+- [ ] Test: a Research-domain and a Plan-domain refinement round with an unreadable verdict does NOT advance the streak, asserted on the durable ledger's =:status:= rather than on an in-memory count, because the ledger is what =ah plan= reads
+- [ ] Test: =parse_triaged_findings= on prose lacking =STATUS: ACCEPT= reports unreadable, and the round is refused; a genuine no-findings verdict is still accepted, so the fix does not simply make everything unreadable
+- [ ] Test: a round dispatching three reviewers of which one is unreadable records TWO, not three
+- [ ] SECURITY-shaped test: no sequence of unreadable verdicts can stamp =:status: completed= into the ledger. This is M16's skip-cannot-manufacture-convergence assertion, one layer down and against the durable artifact
+- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+
+*** Implementation Details
+=convergence_signals= is a SHARED gate with 15+ call sites across three
+domains, which is why the M15 verification pass deliberately did not
+apply the one-line change: altering a shared gate is not a verification
+pass's job, and a one-line fix to a rule that three domains depend on
+is exactly the change that wants its own review.
+
+Do not fix this by editing both gates to match. Two implementations of
+one rule is the defect; the rule needs one home and two callers.
