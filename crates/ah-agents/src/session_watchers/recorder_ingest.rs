@@ -447,17 +447,15 @@ fn native_session_watch_roots(agent: &AgentType, env: &[(String, String)]) -> Ve
                     &mut roots,
                     Some(goose_sessions_dir_under_path_root(&path_root)),
                 );
-            } else {
-                if let Some(data_home) =
-                    child_env_lookup(env, goose_data_home_env_var()).map(PathBuf::from)
-                {
-                    push(
-                        &mut roots,
-                        Some(goose_sessions_dir_under_data_home(&data_home)),
-                    );
-                } else if let Some(home) = explicit_child_home(env) {
-                    push(&mut roots, Some(goose_sessions_dir(&home)));
-                }
+            } else if let Some(data_home) =
+                child_env_lookup(env, goose_data_home_env_var()).map(PathBuf::from)
+            {
+                push(
+                    &mut roots,
+                    Some(goose_sessions_dir_under_data_home(&data_home)),
+                );
+            } else if let Some(home) = explicit_child_home(env) {
+                push(&mut roots, Some(goose_sessions_dir(&home)));
             }
             // `ah goose` wrappers provision their native home below an explicit
             // AH_HOME and remove GOOSE_PATH_ROOT in GooseAgent::prepare_launch.
@@ -1214,7 +1212,9 @@ fn native_path_is_canonical(path: &Path) -> bool {
             .strip_prefix(r"\\?\UNC\")
             .map(|path| PathBuf::from(format!(r"\\{path}")))
             .or_else(|| canonical.strip_prefix(r"\\?\").map(PathBuf::from));
-        return ordinary.as_deref() == Some(path);
+        // Tail expression, not `return`: on Windows the `cfg(not(windows))`
+        // arm below is compiled out, so this block IS the function's tail.
+        ordinary.as_deref() == Some(path)
     }
 
     #[cfg(not(windows))]

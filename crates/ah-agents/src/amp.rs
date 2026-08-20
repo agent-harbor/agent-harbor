@@ -814,11 +814,15 @@ mod tests {
     use super::*;
     use crate::test_support::HomeGuard;
 
+    // Constructed only by the `cfg(unix)` non-interactive-stdin test below, so
+    // the helper is gated the same way its single user is.
+    #[cfg(unix)]
     struct TestLog {
         path: PathBuf,
         file: std::fs::File,
     }
 
+    #[cfg(unix)]
     impl TestLog {
         fn new(name: &str) -> Self {
             use std::io::Write as _;
@@ -840,6 +844,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for TestLog {
         fn drop(&mut self) {
             if std::thread::panicking() {
