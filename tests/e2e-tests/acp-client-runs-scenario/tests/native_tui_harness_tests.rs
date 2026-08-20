@@ -49,7 +49,18 @@ use tracing::info;
 use uuid::Uuid;
 
 const VERIFIED_CODEX_VERSION: &str = "0.144.1";
+// Gemini is the one agent whose dev-shell build is NOT pinned by
+// `nix/agent-versions.nix`: the Nix shell exposes `pkgs.gemini-cli` straight
+// from the pinned nixpkgs (see `reviewCodingAgents` in
+// `nix/package-sets/tools.nix`), so its identity is the exact store output
+// below rather than an `agentVersions` attribute. On Windows there is no store
+// and no `pkgs.gemini-cli`; the DIY sync installs `gemini-default` from
+// `nix/agent-versions.nix` instead, so the Windows arm of
+// [`current_packaged_gemini`] proves THAT pin. Both constants are therefore
+// Nix-host-only.
+#[cfg(unix)]
 const VERIFIED_GEMINI_VERSION: &str = "0.40.1";
+#[cfg(unix)]
 const VERIFIED_GEMINI_BINARY: &str =
     "/nix/store/81qvf2m11bq43sr1svid7gvwhnppxk6f-gemini-cli-0.40.1/bin/gemini";
 const QWEN_LIVE_TRANSCRIPT_LIMIT: u64 = 1024 * 1024;
@@ -113,11 +124,27 @@ struct QwenSessionState {
     contents: String,
 }
 
+/// The exact Gemini build a live test is allowed to drive, plus the version it
+/// was PROVEN to be. The version is threaded into the proxy-trace assertion
+/// rather than hard-coded, because the pinned build differs by host: a Nix shell
+/// serves `pkgs.gemini-cli` from the pinned nixpkgs, while the Windows DIY sync
+/// installs `gemini-default` from `nix/agent-versions.nix`.
+#[derive(Clone, Debug)]
+struct PinnedGeminiPackage {
+    version: String,
+    launch: ResolvedAgentLaunch,
+}
+
+/// The exact Qwen build a live test is allowed to drive.
+///
+/// `out_path` is the immutable directory the build came from — a `/nix/store`
+/// output on Nix hosts, the DIY sync's `<InstallRoot>/qwen/<version>` install
+/// directory on Windows — and is retained purely as failure evidence.
 #[derive(Clone, Debug)]
 struct PinnedQwenPackage {
     version: String,
     out_path: PathBuf,
-    binary: PathBuf,
+    launch: ResolvedAgentLaunch,
 }
 
 fn collect_claude_session_paths(directory: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
@@ -273,29 +300,329 @@ fn read_claude_session_states(session_root: &Path) -> Result<Vec<ClaudeSessionSt
         .collect()
 }
 
-fn current_claude_flake_pin(log: &PersistentTestLog) -> Result<String> {
-    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .and_then(Path::parent)
-        .context("resolve workspace root from native-TUI test package")?
-        .to_path_buf();
-    let versions_path = workspace_root.join("nix/agent-versions.nix");
+// ===========================================================================
+// Pinned-agent identity
+// ===========================================================================
+//
+// Every live test in this file must drive the build this repo PINS, never some
+// arbitrary agent that happens to sit on `PATH`. That intent is
+// platform-neutral; only the available PROOF is not.
+//
+// * On Nix hosts the dev shell puts a content-addressed store output on `PATH`,
+//   so the store path itself names the exact build
+//   (`/nix/store/<hash>-<pname>-<version>/bin/<tool>`). Those assertions are
+//   unchanged below.
+// * Windows has no store. `scripts/windows-devenv/windows-diy-sync.ps1`
+//   installs every pinned version under `<InstallRoot>/<agent>/<version>/` and
+//   `scripts/windows-devenv/env.ps1` publishes those directories in
+//   `AH_INSTALLED_<AGENT>_VERSIONS`. The default version is exposed on `PATH`
+//   either as a byte-for-byte `Copy-Item` of the install's executable
+//   (`Install-ExeShim`, used for claude / codex) or as a generated `.cmd`
+//   launcher that `call`s `node "<abs js entry>" %*` (used for the npm agents,
+//   gemini / qwen). So the Windows arms prove identity by CONTENT and by
+//   INSTALL CONTAINMENT plus the build's own `--version` self-report, which is
+//   at least as strict as a store-path shape check: a store PREFIX check only
+//   says "this file sits under a directory whose name contains the version",
+//   whereas a SHA-256 match says "this file IS that build, byte for byte".
+
+/// Parse the `<key> = "<value>";` scalar pins declared in
+/// `nix/agent-versions.nix`, returning the file that was read plus EVERY match
+/// so callers can assert the pin is unique rather than silently taking the
+/// first.
+///
+/// `nix/agent-versions.nix` is the one place this repo declares which build of
+/// each agent it targets: the Nix package set evaluates it as `agentVersions.*`
+/// and the Windows DIY sync mirrors it into
+/// `scripts/windows-devenv/toolchain-versions.env`. Reading the file directly
+/// keeps the assertion grounded in the pin on every platform, and needs no
+/// `nix` binary to do it.
+fn nix_agent_version_pins(key: &str) -> Result<(PathBuf, Vec<String>)> {
+    let versions_path =
+        acp_client_runs_scenario::version_matrix::workspace_root().join("nix/agent-versions.nix");
     let versions = std::fs::read_to_string(&versions_path)
-        .with_context(|| format!("read Claude flake pin {}", versions_path.display()))?;
+        .with_context(|| format!("read agent version pins {}", versions_path.display()))?;
     let pins = versions
         .lines()
         .filter_map(|line| {
             let (name, value) = line.trim().split_once('=')?;
-            (name.trim() == "claude-code-default")
+            (name.trim() == key)
                 .then(|| value.trim().trim_end_matches(';').trim().trim_matches('"').to_string())
         })
         .collect::<Vec<_>>();
+    Ok((versions_path, pins))
+}
+
+/// The single, uniquely declared `<key>` pin from `nix/agent-versions.nix`.
+fn unique_nix_agent_version_pin(key: &str, log: &PersistentTestLog) -> Result<String> {
+    let (versions_path, pins) = nix_agent_version_pins(key)?;
+    log.append(format!(
+        "nix_version_pin_path={}\nnix_version_pin_key={key}\nnix_version_pins={pins:?}",
+        versions_path.display()
+    ))?;
     anyhow::ensure!(
         pins.len() == 1 && !pins[0].is_empty(),
-        "Claude flake pin was not unique: {pins:?}; {}",
+        "{key} in {} was not a unique non-empty pin: {pins:?}; {}",
+        versions_path.display(),
         log.failure_hint()
     );
+    Ok(pins.into_iter().next().expect("validated exactly one pin"))
+}
+
+/// Windows: the DIY-sync install directory holding `version` of `agent`, taken
+/// from the semicolon-joined list `env_var` published by
+/// `scripts/windows-devenv/env.ps1`.
+///
+/// An unset/empty list is a hard failure rather than a skip: the pinned install
+/// is a prerequisite this host can actually provide, so the right response is to
+/// provision it (enter the DIY dev shell / re-run the sync), not to quietly
+/// stop asserting.
+#[cfg(windows)]
+fn pinned_install_dir(
+    env_var: &str,
+    agent: &str,
+    version: &str,
+    log: &PersistentTestLog,
+) -> Result<PathBuf> {
+    let published = std::env::var(env_var).unwrap_or_default();
+    let entries = published
+        .split(';')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(PathBuf::from)
+        .collect::<Vec<_>>();
+    log.append(format!(
+        "pinned_install_env={env_var}\npinned_install_agent={agent}\n\
+         pinned_install_version={version}\npinned_install_entries={entries:?}"
+    ))?;
+    anyhow::ensure!(
+        !entries.is_empty(),
+        "{env_var} is unset or empty, so the pinned {agent} {version} install cannot be located. \
+         Enter the Windows DIY dev shell (./env.ps1 republishes {env_var}) or run \
+         scripts\\windows-devenv\\windows-diy-sync.ps1 to install it; {}",
+        log.failure_hint()
+    );
+    let matched = entries
+        .iter()
+        .filter(|entry| entry.file_name().and_then(|name| name.to_str()) == Some(version))
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        matched.len() == 1 && matched[0].is_dir(),
+        "{env_var} does not publish exactly one existing install directory for the pinned {agent} \
+         {version}: {matched:?}. Align the DIY_* version list in \
+         scripts\\windows-devenv\\toolchain-versions.env with nix/agent-versions.nix and re-run \
+         scripts\\windows-devenv\\windows-diy-sync.ps1; {}",
+        log.failure_hint()
+    );
+    dunce::canonicalize(matched[0])
+        .with_context(|| format!("canonicalize pinned install dir {}", matched[0].display()))
+}
+
+/// Windows: SHA-256 of a file's contents, hex-encoded.
+#[cfg(windows)]
+fn sha256_file(path: &Path) -> Result<String> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("read {} for content identity", path.display()))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+/// Windows: prove the image a `PATH` lookup resolved is byte-identical to the
+/// executable inside the pinned version's DIY install directory.
+///
+/// This is the Windows counterpart of the Nix arm's store-path assertion, and a
+/// strictly stronger statement: it identifies the file by CONTENT rather than by
+/// the shape of the directory it happens to live in.
+#[cfg(windows)]
+fn assert_windows_path_image_is_pinned_install(
+    agent: &str,
+    tool: &str,
+    env_var: &str,
+    version: &str,
+    image: &Path,
+    log: &PersistentTestLog,
+) -> Result<()> {
+    let install_dir = pinned_install_dir(env_var, agent, version, log)?;
+    // Resolve through THE shared version-matrix resolver so this arm can never
+    // fall behind the DIY-sync install layouts the record/resume/native-TUI
+    // matrices already handle.
+    let pinned = acp_client_runs_scenario::version_matrix::resolve_agent_launch_in_install(
+        &install_dir,
+        tool,
+    )
+    .with_context(|| {
+        format!(
+            "resolve the pinned {agent} {version} executable under {}",
+            install_dir.display()
+        )
+    })?;
+    let pinned_image = dunce::canonicalize(pinned.single_program_path()).with_context(|| {
+        format!(
+            "canonicalize pinned {agent} {version} image {}",
+            pinned.single_program_path().display()
+        )
+    })?;
+    let image_digest = sha256_file(image)?;
+    let pinned_digest = sha256_file(&pinned_image)?;
+    log.append(format!(
+        "windows_pinned_install_dir={}\nwindows_pinned_image={}\nwindows_path_image={}\n\
+         windows_path_image_sha256={image_digest}\nwindows_pinned_image_sha256={pinned_digest}",
+        install_dir.display(),
+        pinned_image.display(),
+        image.display()
+    ))?;
+    anyhow::ensure!(
+        image_digest == pinned_digest,
+        "{agent} on PATH is not the pinned {version} build: {} (sha256 {image_digest}) is not \
+         byte-identical to the pinned install image {} (sha256 {pinned_digest}). Re-run \
+         scripts\\windows-devenv\\windows-diy-sync.ps1 so the PATH shim is refreshed from the \
+         pinned install; {}",
+        image.display(),
+        pinned_image.display(),
+        log.failure_hint()
+    );
+    Ok(())
+}
+
+/// Windows: prove a launch resolved inside a pinned install directory really
+/// BINDS to that build, both structurally and behaviourally.
+///
+/// 1. **Structural.** The image that will execute — the JS entry for an npm
+///    node-wrap, the binary itself for a native install — must live inside the
+///    pinned install directory. The harness embeds that absolute path in the
+///    launch it spawns, so no `PATH` lookup sits between the pin and the
+///    process, which makes containment decisive about which files run.
+/// 2. **Behavioural.** `<launch> --version` must report exactly `version`.
+///
+/// Mirrors `prove_pinned_launch_binds` in `tests/matrix_native_tui.rs`, which
+/// pins the same DIY installs for the native-TUI question matrix. Unlike that
+/// one, no "is `--version` install-discriminating?" fallback is needed here:
+/// gemini and qwen are npm installs whose JS entry prints its own package
+/// version, so a disagreement is always a real mis-bind.
+#[cfg(windows)]
+fn assert_windows_pinned_launch_binds(
+    agent: &str,
+    version: &str,
+    install_dir: &Path,
+    launch: &ResolvedAgentLaunch,
+    log: &PersistentTestLog,
+) -> Result<()> {
+    let image = launch.single_program_path();
+    let canonical_image = dunce::canonicalize(image)
+        .with_context(|| format!("canonicalize pinned {agent} image {}", image.display()))?;
+    let reported = acp_client_runs_scenario::version_matrix::probe_launch_version(launch);
+    log.append(format!(
+        "windows_pinned_launch_agent={agent}\nwindows_pinned_launch_version={version}\n\
+         windows_pinned_launch={}\nwindows_pinned_launch_image={}\n\
+         windows_pinned_install_dir={}\nwindows_pinned_launch_reported={reported:?}",
+        launch.describe(),
+        canonical_image.display(),
+        install_dir.display()
+    ))?;
+    anyhow::ensure!(
+        canonical_image.starts_with(install_dir),
+        "pinned {agent} {version} launch `{}` would run {}, which is OUTSIDE the pinned install \
+         dir {} — the test would exercise a different build than it reports; {}",
+        launch.describe(),
+        canonical_image.display(),
+        install_dir.display(),
+        log.failure_hint()
+    );
+    anyhow::ensure!(
+        reported.as_deref() == Some(version),
+        "pinned {agent} launch `{}` reported version {reported:?}, not the pinned {version}; {}",
+        launch.describe(),
+        log.failure_hint()
+    );
+    Ok(())
+}
+
+/// Windows: prove the `<tool>` a `PATH` lookup resolves is the SAME pinned build
+/// the test drives, so a live test can never pass while the dev shell's default
+/// agent is a different version. This is the Windows counterpart of the Nix
+/// arm's `which(<tool>) == <the pinned store path>` equality.
+///
+/// The DIY sync exposes npm agents through a generated `.cmd` launcher that
+/// `call`s `node "<abs js entry>" %*`, so the `PATH` entry NAMES the pinned
+/// image rather than being it. Both shapes are accepted, and nothing else is.
+#[cfg(windows)]
+fn assert_windows_path_tool_is_pinned_launch(
+    agent: &str,
+    tool: &str,
+    version: &str,
+    launch: &ResolvedAgentLaunch,
+    log: &PersistentTestLog,
+) -> Result<()> {
+    let resolved = which::which(tool)
+        .with_context(|| format!("resolve packaged {agent} ({tool}) from PATH"))?;
+    let canonical_resolved = dunce::canonicalize(&resolved)
+        .with_context(|| format!("canonicalize PATH {tool} {}", resolved.display()))?;
+    let pinned_image = dunce::canonicalize(launch.single_program_path())?;
+    // A launcher shim is text; a native executable is not valid UTF-8 and reads
+    // back as an empty string, which correctly fails the "names it" branch and
+    // leaves the identity branch to decide. Windows paths are case-insensitive,
+    // so the two spellings (one written by the sync, one produced by
+    // `dunce::canonicalize`) are compared case-folded — that is path equality on
+    // this platform, not a loosened match.
+    let launcher_text = std::fs::read_to_string(&canonical_resolved).unwrap_or_default();
+    let names_pinned_image = launcher_text
+        .to_lowercase()
+        .contains(&pinned_image.to_string_lossy().to_lowercase());
+    log.append(format!(
+        "windows_path_tool={tool}\nwindows_path_resolved={}\nwindows_pinned_image={}\n\
+         windows_path_launcher_names_pinned_image={names_pinned_image}",
+        canonical_resolved.display(),
+        pinned_image.display()
+    ))?;
+    anyhow::ensure!(
+        canonical_resolved == pinned_image || names_pinned_image,
+        "{agent} on PATH ({}) is neither the pinned {version} image {} nor a launcher that runs \
+         it, so the dev shell's default {tool} is a different build than this test pins. Align \
+         scripts\\windows-devenv\\toolchain-versions.env with nix/agent-versions.nix and re-run \
+         scripts\\windows-devenv\\windows-diy-sync.ps1; {}",
+        canonical_resolved.display(),
+        pinned_image.display(),
+        log.failure_hint()
+    );
+    Ok(())
+}
+
+/// Nix hosts: the packaged Claude on `PATH` must be the pinned store output.
+#[cfg(unix)]
+fn assert_claude_path_image_is_pinned(
+    version: &str,
+    image: &Path,
+    log: &PersistentTestLog,
+) -> Result<()> {
+    let expected_store_suffix = format!("-claude-code-{version}/bin/claude");
+    let image_text = image.to_string_lossy();
+    anyhow::ensure!(
+        image.starts_with("/nix/store") && image_text.contains(&expected_store_suffix),
+        "Claude on PATH is not the uniquely pinned Nix package {version}: {}; {}",
+        image.display(),
+        log.failure_hint()
+    );
+    Ok(())
+}
+
+/// Windows: the packaged Claude on `PATH` must be byte-identical to the pinned
+/// version's DIY install image.
+#[cfg(windows)]
+fn assert_claude_path_image_is_pinned(
+    version: &str,
+    image: &Path,
+    log: &PersistentTestLog,
+) -> Result<()> {
+    assert_windows_path_image_is_pinned_install(
+        "Claude",
+        "claude",
+        "AH_INSTALLED_CLAUDE_CODE_VERSIONS",
+        version,
+        image,
+        log,
+    )
+}
+
+fn current_claude_flake_pin(log: &PersistentTestLog) -> Result<String> {
+    let pin = unique_nix_agent_version_pin("claude-code-default", log)?;
     let claude_path = which::which("claude").context("resolve packaged Claude from PATH")?;
     let canonical_claude_path = dunce::canonicalize(&claude_path).with_context(|| {
         format!(
@@ -303,16 +630,8 @@ fn current_claude_flake_pin(log: &PersistentTestLog) -> Result<String> {
             claude_path.display()
         )
     })?;
-    let expected_store_suffix = format!("-claude-code-{}/bin/claude", pins[0]);
-    let canonical_claude_text = canonical_claude_path.to_string_lossy();
-    anyhow::ensure!(
-        canonical_claude_path.starts_with("/nix/store")
-            && canonical_claude_text.contains(&expected_store_suffix),
-        "Claude on PATH is not the uniquely pinned Nix package {}: {}; {}",
-        pins[0],
-        canonical_claude_path.display(),
-        log.failure_hint()
-    );
+    // Ask the resolved build what it is BEFORE asserting anything, so a failure
+    // leaves the version evidence in the persistent log instead of an empty file.
     let output = std::process::Command::new(&canonical_claude_path)
         .arg("--version")
         .output()
@@ -323,19 +642,18 @@ fn current_claude_flake_pin(log: &PersistentTestLog) -> Result<String> {
         String::from_utf8_lossy(&output.stderr)
     );
     log.append(format!(
-        "claude_version_pin_path={}\nclaude_version_pins={pins:?}\nclaude_path={}\n\
-         canonical_claude_path={}\ninstalled_version={installed_version:?}",
-        versions_path.display(),
+        "claude_pin={pin}\nclaude_path={}\ncanonical_claude_path={}\n\
+         installed_version={installed_version:?}",
         claude_path.display(),
         canonical_claude_path.display()
     ))?;
+    assert_claude_path_image_is_pinned(&pin, &canonical_claude_path, log)?;
     anyhow::ensure!(
-        output.status.success() && installed_version.split_whitespace().any(|word| word == pins[0]),
-        "installed packaged Claude did not match unique flake pin {:?}; {}",
-        pins[0],
+        output.status.success() && installed_version.split_whitespace().any(|word| word == pin),
+        "installed packaged Claude did not match unique flake pin {pin:?}; {}",
         log.failure_hint()
     );
-    Ok(pins.into_iter().next().expect("validated one Claude pin"))
+    Ok(pin)
 }
 
 fn assert_claude_messages_request(
@@ -481,7 +799,10 @@ fn assert_current_claude_session(
     Ok(())
 }
 
-fn current_packaged_gemini(log: &PersistentTestLog) -> Result<PathBuf> {
+/// Nix hosts: the Gemini on `PATH` must be the exact `pkgs.gemini-cli` store
+/// output the dev shell ships (see [`VERIFIED_GEMINI_BINARY`]).
+#[cfg(unix)]
+fn current_packaged_gemini(log: &PersistentTestLog) -> Result<PinnedGeminiPackage> {
     let resolved = which::which("gemini").context("resolve packaged Gemini from PATH")?;
     let canonical = dunce::canonicalize(&resolved)
         .with_context(|| format!("canonicalize packaged Gemini {}", resolved.display()))?;
@@ -509,7 +830,35 @@ fn current_packaged_gemini(log: &PersistentTestLog) -> Result<PathBuf> {
         "Gemini on PATH was not the exact Nix-managed {VERIFIED_GEMINI_VERSION} package; {}",
         log.failure_hint()
     );
-    Ok(canonical)
+    Ok(PinnedGeminiPackage {
+        version: VERIFIED_GEMINI_VERSION.to_string(),
+        launch: ResolvedAgentLaunch::native(canonical),
+    })
+}
+
+/// Windows: there is no `/nix/store` and no `pkgs.gemini-cli`. The DIY sync
+/// installs the `gemini-default` pin from `nix/agent-versions.nix` under
+/// `<InstallRoot>/gemini/<version>/` as an npm package, so identity is proven
+/// the equivalent way: the launch resolves inside the pinned install directory,
+/// reports exactly the pinned version, and is the same build the dev shell's
+/// `gemini` on `PATH` runs.
+#[cfg(windows)]
+fn current_packaged_gemini(log: &PersistentTestLog) -> Result<PinnedGeminiPackage> {
+    let version = unique_nix_agent_version_pin("gemini-default", log)?;
+    let install_dir = pinned_install_dir("AH_INSTALLED_GEMINI_VERSIONS", "Gemini", &version, log)?;
+    let launch = acp_client_runs_scenario::version_matrix::resolve_agent_launch_in_install(
+        &install_dir,
+        "gemini",
+    )
+    .with_context(|| {
+        format!(
+            "resolve the pinned Gemini {version} launch under {}",
+            install_dir.display()
+        )
+    })?;
+    assert_windows_pinned_launch_binds("Gemini", &version, &install_dir, &launch, log)?;
+    assert_windows_path_tool_is_pinned_launch("Gemini", "gemini", &version, &launch, log)?;
+    Ok(PinnedGeminiPackage { version, launch })
 }
 
 fn gemini_value_text(value: &serde_json::Value) -> String {
@@ -749,8 +1098,14 @@ fn assert_current_gemini_session(
     Ok(())
 }
 
+/// `expected_version` is the version [`current_packaged_gemini`] PROVED the
+/// driven build to be — not a constant — because the pinned Gemini differs by
+/// host (nixpkgs' `gemini-cli` on Nix, the `gemini-default` pin on Windows).
+/// The proxy records whatever `<launch> --version` reported, so this still
+/// pins the trace to one exact build.
 fn assert_gemini_normalized_provider_request(
     contents: &str,
+    expected_version: &str,
     log: &PersistentTestLog,
 ) -> Result<()> {
     let requests = contents
@@ -788,7 +1143,7 @@ fn assert_gemini_normalized_provider_request(
             && requests.iter().all(|request| {
                 let body = &request["body"];
                 request["agent"] == "gemini-cli"
-                    && request["version"] == VERIFIED_GEMINI_VERSION
+                    && request["version"] == expected_version
                     && request["wire"] == "chat"
                     && request["method"] == "POST"
                     && request["path"] == "/v1/chat/completions"
@@ -847,6 +1202,9 @@ fn assert_gemini_native_provider_route(contents: &str, log: &PersistentTestLog) 
     Ok(())
 }
 
+/// Run `nix` in the workspace root. Nix-host only: there is no `nix` on Windows,
+/// where [`current_packaged_qwen`] proves the same pin without it.
+#[cfg(unix)]
 fn run_nix(
     workspace_root: &Path,
     arguments: &[String],
@@ -873,13 +1231,11 @@ fn run_nix(
     Ok(stdout)
 }
 
+/// Nix hosts: build the flake's default Qwen package and prove the flake's own
+/// agent set selects exactly it.
+#[cfg(unix)]
 fn current_packaged_qwen(log: &PersistentTestLog) -> Result<PinnedQwenPackage> {
-    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .and_then(Path::parent)
-        .context("resolve workspace root from native-TUI test package")?
-        .to_path_buf();
+    let workspace_root = acp_client_runs_scenario::version_matrix::workspace_root();
     let system = run_nix(
         &workspace_root,
         &[
@@ -986,7 +1342,44 @@ fn current_packaged_qwen(log: &PersistentTestLog) -> Result<PinnedQwenPackage> {
     Ok(PinnedQwenPackage {
         version,
         out_path,
-        binary,
+        launch: ResolvedAgentLaunch::native(binary),
+    })
+}
+
+/// Windows: there is no `nix` to evaluate the flake with, but the flake's
+/// `agentVersions.qwen-default` attribute IS `nix/agent-versions.nix` — the same
+/// file the DIY sync mirrors — so the pin is read from the identical source of
+/// truth rather than approximated. Identity is then proven exactly as the Nix
+/// arm proves it: the launch resolves inside the pinned install directory, that
+/// build reports the pinned version, and the dev shell's `qwen` on `PATH` is the
+/// same build.
+///
+/// The one assertion with no Windows counterpart is the `reviewCodingAgents`
+/// check above, which is a statement about the FLAKE's package set (that its
+/// agent bundle selects exactly the default Qwen output) rather than about the
+/// build this test drives. It is a Nix-only invariant with a Nix-only home; the
+/// substance of the enclosing tests — a real Qwen under a PTY, its owned
+/// transcript, and its provider trace — runs here in full.
+#[cfg(windows)]
+fn current_packaged_qwen(log: &PersistentTestLog) -> Result<PinnedQwenPackage> {
+    let version = unique_nix_agent_version_pin("qwen-default", log)?;
+    let install_dir = pinned_install_dir("AH_INSTALLED_QWEN_VERSIONS", "Qwen", &version, log)?;
+    let launch = acp_client_runs_scenario::version_matrix::resolve_agent_launch_in_install(
+        &install_dir,
+        "qwen",
+    )
+    .with_context(|| {
+        format!(
+            "resolve the pinned Qwen {version} launch under {}",
+            install_dir.display()
+        )
+    })?;
+    assert_windows_pinned_launch_binds("Qwen", &version, &install_dir, &launch, log)?;
+    assert_windows_path_tool_is_pinned_launch("Qwen", "qwen", &version, &launch, log)?;
+    Ok(PinnedQwenPackage {
+        version,
+        out_path: install_dir,
+        launch,
     })
 }
 
@@ -1660,30 +2053,13 @@ fn assert_codex_responses_request(contents: &str, log: &PersistentTestLog) -> Re
 }
 
 fn assert_codex_version_matches_flake_pin(log: &PersistentTestLog) -> Result<()> {
-    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .and_then(Path::parent)
-        .context("resolve workspace root from native-TUI test package")?
-        .to_path_buf();
-    let versions_path = workspace_root.join("nix/agent-versions.nix");
-    let versions = std::fs::read_to_string(&versions_path)
-        .with_context(|| format!("read Codex flake pin {}", versions_path.display()))?;
-    let pins = versions
-        .lines()
-        .filter_map(|line| {
-            let (name, value) = line.trim().split_once('=')?;
-            (name.trim() == "codex-default")
-                .then(|| value.trim().trim_end_matches(';').trim().trim_matches('"').to_string())
-        })
-        .collect::<Vec<_>>();
+    let pin = unique_nix_agent_version_pin("codex-default", log)?;
     log.append(format!(
-        "codex_version_pin_path={}\ncodex_version_pins={pins:?}\nverified_version={VERIFIED_CODEX_VERSION}",
-        versions_path.display()
+        "codex_pin={pin}\nverified_version={VERIFIED_CODEX_VERSION}"
     ))?;
     anyhow::ensure!(
-        pins == [VERIFIED_CODEX_VERSION],
-        "live Codex assertion version drifted from the unique flake pin: {pins:?}; {}",
+        pin == VERIFIED_CODEX_VERSION,
+        "live Codex assertion version drifted from the unique flake pin: {pin:?}; {}",
         log.failure_hint()
     );
     Ok(())
@@ -1733,13 +2109,46 @@ fn assert_current_codex_rollout(
         state.path.display(),
         log.failure_hint()
     );
-    let canonical_workspace = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
+    // Compare the recorded working directory as a PATH, not as a spelling.
+    // `std::fs::canonicalize` returns Windows paths in their `\\?\` VERBATIM
+    // form, which no agent ever writes into its own metadata, so a string
+    // comparison against it can only ever fail there — and the previous
+    // `unwrap_or_else(|_| workspace)` fallback silently downgraded a
+    // canonicalization failure into a comparison against a different spelling.
+    // `dunce::canonicalize` keeps the plain `D:\...` shape on Windows and is
+    // identical to `std::fs::canonicalize` on Unix (so macOS still resolves
+    // `/var/folders/...` to `/private/var/folders/...`). Both sides are now
+    // canonicalized and the result is required, which asserts the very same
+    // thing — Codex recorded THIS workspace — without depending on which of the
+    // directory's equivalent spellings each side happened to produce.
+    let canonical_workspace = dunce::canonicalize(workspace).with_context(|| {
+        format!(
+            "canonicalize Codex rollout workspace {}; {}",
+            workspace.display(),
+            log.failure_hint()
+        )
+    })?;
+    let recorded_cwd = state.session_meta["cwd"].as_str().with_context(|| {
+        format!(
+            "Codex session metadata omitted a string cwd; {}",
+            log.failure_hint()
+        )
+    })?;
+    let canonical_recorded_cwd = dunce::canonicalize(recorded_cwd).with_context(|| {
+        format!(
+            "canonicalize Codex-recorded cwd {recorded_cwd}; {}",
+            log.failure_hint()
+        )
+    })?;
     anyhow::ensure!(
-        state.session_meta["cwd"] == canonical_workspace.to_string_lossy().as_ref()
+        canonical_recorded_cwd == canonical_workspace
             && state.session_meta["originator"] == "codex-tui"
             && state.session_meta["cli_version"] == VERIFIED_CODEX_VERSION
             && state.session_meta["model_provider"] == "agent_harbor",
-        "unexpected packaged Codex {VERIFIED_CODEX_VERSION} session metadata; {}",
+        "unexpected packaged Codex {VERIFIED_CODEX_VERSION} session metadata \
+         (recorded cwd {} vs workspace {}); {}",
+        canonical_recorded_cwd.display(),
+        canonical_workspace.display(),
         log.failure_hint()
     );
     anyhow::ensure!(
@@ -2159,10 +2568,12 @@ async fn live_gemini_direct_pty_projects_owned_session_twice() -> Result<()> {
     for attempt in 1..=2 {
         let temp = TempDir::new().context("create isolated direct-PTY Gemini workspace")?;
         log.append(format!(
-            "attempt={attempt}\nworkspace={}\nscenario={}\npackaged_gemini={}",
+            "attempt={attempt}\nworkspace={}\nscenario={}\npackaged_gemini={}\n\
+             packaged_gemini_version={}",
             temp.path().display(),
             scenario_path.display(),
-            packaged_gemini.display()
+            packaged_gemini.launch.describe(),
+            packaged_gemini.version
         ))?;
         let mut harness = NativeTuiHarnessBuilder::new(scenario_path.clone())
             .agent_type(AgentType::Gemini)
@@ -2170,7 +2581,7 @@ async fn live_gemini_direct_pty_projects_owned_session_twice() -> Result<()> {
             .timeout(Duration::from_secs(60))
             .idle_timeout(Duration::from_secs(8))
             .capture_terminal_output(true)
-            .agent_launch_override(ResolvedAgentLaunch::native(packaged_gemini.clone()))
+            .agent_launch_override(packaged_gemini.launch.clone())
             .build()
             .await
             .with_context(|| {
@@ -2179,9 +2590,19 @@ async fn live_gemini_direct_pty_projects_owned_session_twice() -> Result<()> {
                     log.failure_hint()
                 )
             })?;
+        // `NativeTuiHarnessBuilder::build` routes EVERY PTY-driven agent except
+        // OpenCode and Grok through the `ah agent record` wrapper on Windows, to
+        // work around ConPTY returning EOF immediately on a directly opened PTY.
+        // "Direct" therefore means "not recorder-backed" only on Unix; on
+        // Windows the same transport necessarily runs under the recorder and
+        // every other assertion in this test still applies unchanged. This is
+        // the same platform-aware routing contract the Claude direct-PTY
+        // regression below already pins.
         anyhow::ensure!(
-            !harness.is_using_recorder(),
-            "Gemini direct regression unexpectedly selected recorder mode; {}",
+            harness.is_using_recorder() == cfg!(windows),
+            "Gemini direct-PTY routing changed: recorder={}, windows={}; {}",
+            harness.is_using_recorder(),
+            cfg!(windows),
             log.failure_hint()
         );
 
@@ -2241,7 +2662,7 @@ async fn live_gemini_direct_pty_projects_owned_session_twice() -> Result<()> {
                 log.failure_hint()
             )
         })?;
-        assert_gemini_normalized_provider_request(&request_log, &log)?;
+        assert_gemini_normalized_provider_request(&request_log, &packaged_gemini.version, &log)?;
         assert_gemini_native_provider_route(&proxy_process_log, &log)?;
         assert_current_gemini_session(&session_states, temp.path(), &log)?;
         anyhow::ensure!(
@@ -2270,10 +2691,11 @@ async fn live_gemini_owned_session_is_captured_in_ahr() -> Result<()> {
     let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
     let ahr_path = temp.path().join("gemini-live.ahr");
     log.append(format!(
-        "workspace={}\nscenario={}\npackaged_gemini={}\nahr={}",
+        "workspace={}\nscenario={}\npackaged_gemini={}\npackaged_gemini_version={}\nahr={}",
         temp.path().display(),
         scenario_path.display(),
-        packaged_gemini.display(),
+        packaged_gemini.launch.describe(),
+        packaged_gemini.version,
         ahr_path.display()
     ))?;
     anyhow::ensure!(
@@ -2289,7 +2711,7 @@ async fn live_gemini_owned_session_is_captured_in_ahr() -> Result<()> {
         .idle_timeout(Duration::from_secs(8))
         .use_recorder(true)
         .ahr_output_file(&ahr_path)
-        .agent_launch_override(ResolvedAgentLaunch::native(packaged_gemini))
+        .agent_launch_override(packaged_gemini.launch.clone())
         .build()
         .await
         .with_context(|| {
@@ -2361,7 +2783,7 @@ async fn live_gemini_owned_session_is_captured_in_ahr() -> Result<()> {
         )
     })?;
     let ahr_events = ahr_result?;
-    assert_gemini_normalized_provider_request(&request_log, &log)?;
+    assert_gemini_normalized_provider_request(&request_log, &packaged_gemini.version, &log)?;
     assert_gemini_native_provider_route(&proxy_process_log, &log)?;
     assert_current_gemini_session(&session_states, temp.path(), &log)?;
     anyhow::ensure!(
@@ -2448,7 +2870,7 @@ async fn live_qwen_direct_pty_projects_owned_session_twice() -> Result<()> {
             .timeout(Duration::from_secs(60))
             .idle_timeout(Duration::from_secs(8))
             .capture_terminal_output(true)
-            .agent_launch_override(ResolvedAgentLaunch::native(packaged_qwen.binary.clone()))
+            .agent_launch_override(packaged_qwen.launch.clone())
             .build()
             .await
             .with_context(|| {
@@ -2461,9 +2883,15 @@ async fn live_qwen_direct_pty_projects_owned_session_twice() -> Result<()> {
             .qwen_session_id()
             .context("direct Qwen harness omitted launch session ID")?
             .to_owned();
+        // See the Gemini direct-PTY regression: on Windows the harness routes
+        // every PTY-driven agent except OpenCode / Grok through `ah agent
+        // record` (the ConPTY EOF workaround), so "direct" means
+        // "not recorder-backed" only on Unix.
         anyhow::ensure!(
-            !harness.is_using_recorder(),
-            "Qwen direct regression unexpectedly selected recorder mode; {}",
+            harness.is_using_recorder() == cfg!(windows),
+            "Qwen direct-PTY routing changed: recorder={}, windows={}; {}",
+            harness.is_using_recorder(),
+            cfg!(windows),
             log.failure_hint()
         );
         log.append(format!(
@@ -2473,7 +2901,7 @@ async fn live_qwen_direct_pty_projects_owned_session_twice() -> Result<()> {
             scenario_path.display(),
             packaged_qwen.version,
             packaged_qwen.out_path.display(),
-            packaged_qwen.binary.display()
+            packaged_qwen.launch.describe()
         ))?;
 
         let drive_result =
@@ -2575,7 +3003,7 @@ async fn live_qwen_owned_session_is_captured_in_ahr() -> Result<()> {
         .idle_timeout(Duration::from_secs(8))
         .use_recorder(true)
         .ahr_output_file(&ahr_path)
-        .agent_launch_override(ResolvedAgentLaunch::native(packaged_qwen.binary.clone()))
+        .agent_launch_override(packaged_qwen.launch.clone())
         .build()
         .await
         .with_context(|| format!("build recorder-backed Qwen harness; {}", log.failure_hint()))?;
@@ -2595,7 +3023,7 @@ async fn live_qwen_owned_session_is_captured_in_ahr() -> Result<()> {
         scenario_path.display(),
         packaged_qwen.version,
         packaged_qwen.out_path.display(),
-        packaged_qwen.binary.display(),
+        packaged_qwen.launch.describe(),
         ahr_path.display()
     ))?;
 
