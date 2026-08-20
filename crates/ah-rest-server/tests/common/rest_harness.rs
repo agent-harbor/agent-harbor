@@ -229,6 +229,7 @@ impl RestHarness {
             ask_accounting: std::sync::Arc::new(
                 ah_rest_server::ask_service::AskAccounting::default(),
             ),
+            graph_admission: std::sync::Arc::new(ah_rest_server::task_graph::AlwaysFunded),
             active_vm_session_launches: std::sync::Arc::new(tokio::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),

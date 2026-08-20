@@ -1464,22 +1464,21 @@ impl AgentExecutor for ClaudeAgent {
             cmd.env("ANTHROPIC_BASE_URL", api_server);
         }
 
-        // Add API key if specified.
-        //
-        // `credential_for_var` rather than `config.api_key` directly: a key
-        // that is only a start-it-up PLACEHOLDER must not overwrite a
-        // credential the operator exported for themselves — theirs travels to
-        // the proxy verbatim, and the base URL above keeps the traffic on the
-        // proxy either way. A deployment-configured key still wins. See
-        // `crate::llm_credentials` and `specs/Public/LLM-Request-Capture.md`.
-        if let Some(api_key) = config.credential_for_var("claude", "ANTHROPIC_API_KEY") {
-            cmd.env("ANTHROPIC_API_KEY", api_key);
-        }
-
         // Add additional environment variables
         for (key, value) in &config.env_vars {
             cmd.env(key, value);
         }
+
+        // Credential precedence is enforced last, at the spawned-command
+        // boundary. A configured API key must suppress Claude's higher-priority
+        // subscription aliases even when they came from the parent process or
+        // were reintroduced through `env_vars` above. Placeholder and inherit
+        // launches retain the operator's exact form. See
+        // `specs/Public/LLM-Request-Capture.md`.
+        config.apply_credential_role_to_command(
+            crate::llm_credentials::CLAUDE_API_KEY_ROLE,
+            &mut cmd,
+        );
 
         if config.api_key.is_none() && !has_auth_env_override {
             if let Some(token) = projected_claude_auth_token(&config).await? {

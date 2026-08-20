@@ -233,6 +233,178 @@ describe('TaskOrchestrationSDK', () => {
     expect(Object.keys(askBody ?? {}).sort()).toEqual(['prompt', 'schema']);
     expect(response.results[0]?.value).toEqual({ category: 'flake', confidence: 0.5 });
   });
+
+  // -------------------------------------------------------------------------
+  // Task graphs (M16)
+  // -------------------------------------------------------------------------
+
+  it('pipeline emits per-item chains with NO barrier between stages', () => {
+    const sdk = new TaskOrchestrationSDK({
+      baseUrl: 'http://localhost:3001/api/v1',
+      token: 'token-1',
+      taskId: 'task-1',
+    });
+
+    const milestones = [{ id: 'M1' }, { id: 'M2' }, { id: 'M3' }];
+    const graph = sdk.pipeline(
+      milestones,
+      (_previous, milestone) => ({
+        id: `impl-${milestone.id}`,
+        role: 'implementation' as const,
+        prompt: `Complete ${milestone.id}`,
+      }),
+      (previous, milestone) => ({
+        id: `review-${milestone.id}`,
+        role: 'reviewer' as const,
+        prompt: `Review {{ inputs.${previous!.id}.summary }}`,
+      }),
+    );
+
+    expect(graph.nodes.map(node => node.id)).toEqual([
+      'impl-M1',
+      'review-M1',
+      'impl-M2',
+      'review-M2',
+      'impl-M3',
+      'review-M3',
+    ]);
+    // The assertion that matters is the EDGE SET, not the node count: a review
+    // depends on its OWN implementation and on nothing else. A review that
+    // depended on all three would be a barrier, which is the shape this
+    // constructor exists to avoid, and the node list alone would not show it.
+    for (const milestone of milestones) {
+      const review = graph.nodes.find(node => node.id === `review-${milestone.id}`);
+      expect(review?.dependsOn).toEqual([`impl-${milestone.id}`]);
+      const implementation = graph.nodes.find(node => node.id === `impl-${milestone.id}`);
+      expect(implementation?.dependsOn).toEqual([]);
+    }
+    // And the fan-out width came from the INPUT, not from a fixture: three
+    // milestones in, three chains out.
+    expect(graph.nodes.filter(node => node.role === 'implementation')).toHaveLength(
+      milestones.length,
+    );
+  });
+
+  it('parallel adds exactly one barrier, and only when asked', () => {
+    const sdk = new TaskOrchestrationSDK({
+      baseUrl: 'http://localhost:3001/api/v1',
+      token: 'token-1',
+      taskId: 'task-1',
+    });
+
+    const reviewers = ['correctness', 'security', 'perf'].map(lens => ({
+      id: `review-${lens}`,
+      role: 'reviewer' as const,
+      prompt: `Review for ${lens}.`,
+    }));
+
+    const barriered = sdk.parallel(reviewers, {
+      then: { id: 'decide', role: 'supervisor', prompt: 'CONTINUE / NEW_ROUND / COMPLETE' },
+    });
+    expect(barriered.nodes).toHaveLength(4);
+    expect(barriered.nodes.at(-1)?.dependsOn).toEqual([
+      'review-correctness',
+      'review-security',
+      'review-perf',
+    ]);
+    for (const reviewer of reviewers) {
+      expect(barriered.nodes.find(node => node.id === reviewer.id)?.dependsOn).toEqual([]);
+    }
+
+    // Without `then` there is no barrier node at all — `parallel` must not
+    // invent one.
+    const bare = sdk.parallel(reviewers);
+    expect(bare.nodes).toHaveLength(3);
+    expect(bare.nodes.every(node => node.dependsOn?.length === 0)).toBe(true);
+  });
+
+  it('neither constructor reaches the server', async () => {
+    // `pipeline` and `parallel` are CLIENT-SIDE: they add no server surface of
+    // their own. A future implementation that asked the server to expand a
+    // pipeline would pass every other assertion in this file.
+    const fetchMock = vi.fn(async () => json({}));
+    const sdk = new TaskOrchestrationSDK({
+      baseUrl: 'http://localhost:3001/api/v1',
+      token: 'token-1',
+      taskId: 'task-1',
+      fetch: fetchMock as typeof fetch,
+    });
+
+    sdk.pipeline([{ id: 'M1' }], (_previous, m) => ({
+      id: `impl-${m.id}`,
+      role: 'implementation',
+      prompt: 'go',
+    }));
+    sdk.parallel([{ id: 'review', role: 'reviewer', prompt: 'go' }]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('putGraph sends If-Match and readGraph reports the gate', async () => {
+    let putBody: unknown;
+    let ifMatch: string | null = null;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/tasks/task-1/graph') && init?.method === 'PUT') {
+        ifMatch = new Headers(init.headers).get('If-Match');
+        putBody = JSON.parse(String(init.body));
+        return json({ etag: '"v2"', nodes: [], convergence: gate });
+      }
+      if (url.endsWith('/tasks/task-1/graph')) {
+        return json({ graph: { nodes: [] }, etag: '"v2"', nodes: [], convergence: gate });
+      }
+      throw new Error(`unexpected URL ${url}`);
+    });
+    const gate = {
+      cleanReviewers: 0,
+      dirtyReviewers: 0,
+      uncountedReviewers: [{ id: 'review-a', status: 'skipped' }],
+      requiredCleanReviewers: 2,
+      converged: false,
+      stalled: true,
+      reason: 'reviewer nodes are uncounted',
+    };
+
+    const sdk = new TaskOrchestrationSDK({
+      baseUrl: 'http://localhost:3001/api/v1',
+      token: 'token-1',
+      taskId: 'task-1',
+      fetch: fetchMock as typeof fetch,
+    });
+
+    await sdk.putGraph({ nodes: [{ id: 'a', role: 'implementation', prompt: 'go' }] }, '"v1"');
+    expect(ifMatch).toBe('"v1"');
+    expect(putBody).toEqual({ nodes: [{ id: 'a', role: 'implementation', prompt: 'go' }] });
+
+    const read = await sdk.readGraph();
+    expect(read.convergence.converged).toBe(false);
+    expect(read.convergence.cleanReviewers).toBe(0);
+  });
+
+  it('a refused graph raises a typed error that names the cycle', async () => {
+    const fetchMock = vi.fn(async () =>
+      json(
+        {
+          error: 'graph_cycle',
+          detail: 'the graph is not acyclic: a -> b -> c -> a',
+          cycle: ['a', 'b', 'c', 'a'],
+          node: 'a',
+        },
+        400,
+      ),
+    );
+    const sdk = new TaskOrchestrationSDK({
+      baseUrl: 'http://localhost:3001/api/v1',
+      token: 'token-1',
+      taskId: 'task-1',
+      fetch: fetchMock as typeof fetch,
+    });
+
+    await expect(sdk.putGraph({ nodes: [] })).rejects.toMatchObject({
+      name: 'GraphRejected',
+      error: 'graph_cycle',
+      cycle: ['a', 'b', 'c', 'a'],
+    });
+  });
 });
 
 function json(body: unknown, status = 200): Response {

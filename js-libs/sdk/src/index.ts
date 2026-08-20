@@ -7,6 +7,17 @@ export interface SdkCapabilities {
   version: string;
   taskId: string;
   capabilities: string[];
+  /**
+   * The ceilings, reported rather than merely enforced. A Manager that can read
+   * `graphNodes` splits a plan; one that cannot gets a `400` after it has
+   * already spent the tokens composing the graph.
+   */
+  limits: {
+    memoryPerFileBytes: number;
+    memoryTotalBytes: number;
+    graphNodes: number;
+    graphDepth: number;
+  };
 }
 
 export type SubSessionRole =
@@ -133,6 +144,110 @@ export interface TaskSessionInfo<R = unknown> {
 export interface LoopStateRead {
   stateJson: unknown;
   etag: string;
+}
+
+/**
+ * What a node's own failure means.
+ *
+ * `fail` is the default and that default is load-bearing. `retry` re-runs a
+ * session that may already have pushed a commit, opened a PR, or sent a
+ * notification — side effects that live outside the graph and are not undone
+ * by the retry. It is correct for a node whose only output is its `result`
+ * (review, triage, research) and wrong for one that acts on the world.
+ */
+export type NodeFailurePolicy = 'fail' | 'retry' | 'skip';
+
+/**
+ * One unit of work in a plan.
+ *
+ * Note what is absent, and note that it is absent on purpose: no agent, no
+ * model, no executor, no sandbox. Those come from the parent task's envelope,
+ * which is what keeps a prompt-injected Manager from escalating to hardware or
+ * a model the user did not authorize. The server refuses a node that names one
+ * rather than silently ignoring the field.
+ */
+export interface TaskGraphNode {
+  id: string;
+  role: SubSessionRole;
+  /**
+   * The work. `{{ inputs.<depId> }}` and `{{ inputs.<depId>.<path> }}` resolve
+   * to that dependency's VALIDATED result — `dependsOn` binds the data as well
+   * as the order. A template naming something that is not a dependency is
+   * refused at submission; a dependency that produced nothing is an error at
+   * admission, never an empty string.
+   */
+  prompt: string;
+  dependsOn?: string[];
+  outputSchema?: JsonSchema;
+  onFailure?: NodeFailurePolicy;
+  /** Only meaningful with `onFailure: 'retry'`; refused otherwise. */
+  maxAttempts?: number;
+  onExhausted?: 'fail' | 'skip';
+}
+
+export interface TaskGraph {
+  nodes: TaskGraphNode[];
+  /** Shared schemas an `outputSchema` may reach with `{ $ref: '#/schemas/X' }`. */
+  schemas?: Record<string, JsonSchema>;
+}
+
+export type NodeStatus =
+  | 'pending'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'skipped'
+  | 'deferred';
+
+export interface NodeState {
+  id: string;
+  role: string;
+  status: NodeStatus;
+  dependsOn: string[];
+  attempts: number;
+  sessionId?: string;
+  /**
+   * ABSENT — not `null`, not `{}` — unless the node succeeded and recorded one.
+   * A `skipped` node has no result and nothing downstream may read one.
+   */
+  result?: unknown;
+  reason?: string;
+}
+
+/**
+ * The convergence gate, over the graph.
+ *
+ * **Counts `succeeded` reviewer nodes only.** A `skipped`, `failed` or
+ * `deferred` reviewer is neither a clean review nor a dirty one: it does not
+ * contribute to the ≥2-distinct-reviewers requirement and it does not satisfy
+ * it. Without that, `onFailure: 'skip'` becomes a way to manufacture
+ * convergence — a campaign whose reviewers keep timing out would skip its way
+ * to two "clean" rounds and declare the work done.
+ */
+export interface GraphConvergence {
+  cleanReviewers: number;
+  dirtyReviewers: number;
+  uncountedReviewers: Array<{ id: string; status: NodeStatus; reason?: string }>;
+  requiredCleanReviewers: number;
+  converged: boolean;
+  /** Nothing left to run, and not clean. The campaign is stuck, and says why. */
+  stalled: boolean;
+  reason?: string;
+}
+
+export interface GraphRead {
+  graph: TaskGraph;
+  etag: string;
+  nodes: NodeState[];
+  halted?: string;
+  convergence: GraphConvergence;
+}
+
+export interface GraphWrite {
+  etag: string;
+  nodes: NodeState[];
+  halted?: string;
+  convergence: GraphConvergence;
 }
 
 export interface AppendMilestoneEntryRequest {
@@ -269,6 +384,28 @@ export class LoopStateConflict extends SdkError {
 }
 
 /**
+ * The `400` from `putGraph`: this plan was refused, and here is which node.
+ *
+ * `cycle` is populated for `graph_cycle` and NAMES the loop rather than merely
+ * reporting one — a Manager told only "your graph has a cycle" has to find it,
+ * and a scheduler that spins instead is what this refusal exists to prevent.
+ */
+export class GraphRejected extends SdkError {
+  override readonly name = 'GraphRejected';
+
+  constructor(
+    message: string,
+    status: number,
+    detail: unknown,
+    public readonly error: string,
+    public readonly cycle?: string[],
+    public readonly node?: string,
+  ) {
+    super(message, status, detail);
+  }
+}
+
+/**
  * The `422` from `submitResult`: this result did not satisfy the declared
  * shape, and here is exactly why.
  *
@@ -378,6 +515,98 @@ export class TaskOrchestrationSDK {
       headers: { 'If-Match': etag },
       body: JSON.stringify(stateJson),
     });
+  }
+
+  /**
+   * The plan, where every node has got to, and the convergence gate's count.
+   *
+   * Not role-gated: a reviewer reading the plan it is part of is how it learns
+   * what it is reviewing. Reading is also what ADVANCES the plan — the server
+   * folds in what every bound session did and starts whatever became ready, so
+   * a stateless Manager's first act on waking is the same act that moves the
+   * campaign forward.
+   */
+  async readGraph(): Promise<GraphRead> {
+    const taskId = await this.taskId();
+    return this.request<GraphRead>(`/tasks/${encodeURIComponent(taskId)}/graph`);
+  }
+
+  /**
+   * Submit the plan. Role-gated to `{manager, supervisor}`.
+   *
+   * A cycle is refused with `400 graph_cycle` naming the cycle. Iteration is
+   * expressed by submitting a NEW graph for the next round, which keeps each
+   * round individually inspectable and the scheduler's termination argument
+   * trivial.
+   *
+   * `etag` defaults to `'*'` — the first submission of a task has nothing to
+   * be concurrent with. Pass the ETag from `readGraph` for every submission
+   * after that, or a second Manager's round silently replaces yours.
+   */
+  async putGraph(graph: TaskGraph, etag = '*'): Promise<GraphWrite> {
+    const taskId = await this.taskId();
+    return this.request<GraphWrite>(`/tasks/${encodeURIComponent(taskId)}/graph`, {
+      method: 'PUT',
+      headers: { 'If-Match': etag },
+      body: JSON.stringify(graph),
+    });
+  }
+
+  /**
+   * Each item runs through every stage independently. **No barrier between
+   * stages**: item A can be in review while item B is still implementing.
+   *
+   * Client-side, and that is the whole design — it emits a `TaskGraph` and
+   * hands it to `putGraph`, adding no server surface of its own. It exists
+   * because the shape is common enough that writing the node list by hand is
+   * where the mistakes go.
+   *
+   * `pipeline` is the default and `parallel` is the exception, for a
+   * wall-clock reason rather than a matter of taste: sub-session durations vary
+   * by an order of magnitude, so a barrier costs the difference between the
+   * fastest and slowest item in the round, repeated per stage, for every item.
+   */
+  pipeline<T>(
+    items: readonly T[],
+    ...stages: Array<(previous: TaskGraphNode | undefined, item: T, index: number) => TaskGraphNode>
+  ): TaskGraph {
+    const nodes: TaskGraphNode[] = [];
+    items.forEach((item, index) => {
+      let previous: TaskGraphNode | undefined;
+      for (const stage of stages) {
+        const node = stage(previous, item, index);
+        // The edge is implied by the stage order, not written out per call —
+        // an author who has to repeat `dependsOn` for every stage eventually
+        // omits one, and an omitted edge is a barrier-free race rather than a
+        // visible error.
+        const dependsOn = node.dependsOn ?? (previous ? [previous.id] : []);
+        const staged: TaskGraphNode = { ...node, dependsOn };
+        nodes.push(staged);
+        previous = staged;
+      }
+    });
+    return { nodes };
+  }
+
+  /**
+   * A barrier: `then` depends on all of them.
+   *
+   * Earn it. A barrier is right when a stage genuinely needs ALL of the
+   * previous stage at once — deduplicating findings across reviewers before
+   * verification, or an early exit when the total count is zero. "I need to
+   * flatten the results first" is not such a case, and it is the most common
+   * reason a barrier gets written.
+   */
+  parallel(nodes: readonly TaskGraphNode[], options?: { then?: TaskGraphNode }): TaskGraph {
+    const fanOut = nodes.map((node) => ({ ...node, dependsOn: node.dependsOn ?? [] }));
+    const all: TaskGraphNode[] = [...fanOut];
+    if (options?.then) {
+      all.push({
+        ...options.then,
+        dependsOn: options.then.dependsOn ?? fanOut.map((node) => node.id),
+      });
+    }
+    return { nodes: all };
   }
 
   async appendMilestoneEntry(
@@ -684,6 +913,16 @@ async function errorFromResponse(response: Response): Promise<SdkError> {
     detail = await response.text().catch(() => response.statusText);
   }
   const message = problemDetail(detail) ?? `HTTP ${response.status}`;
+  if (response.status === 400 && isGraphRejection(detail)) {
+    return new GraphRejected(
+      message,
+      response.status,
+      detail,
+      detail.error,
+      Array.isArray(detail.cycle) ? detail.cycle : undefined,
+      typeof detail.node === 'string' ? detail.node : undefined,
+    );
+  }
   if (response.status === 403) {
     return new SdkScopeViolation(message, response.status, detail);
   }
@@ -708,6 +947,17 @@ async function errorFromResponse(response: Response): Promise<SdkError> {
     );
   }
   return new SdkError(message, response.status, detail);
+}
+
+function isGraphRejection(
+  detail: unknown,
+): detail is { error: string; cycle?: unknown; node?: unknown } {
+  return (
+    typeof detail === 'object' &&
+    detail !== null &&
+    typeof (detail as { error?: unknown }).error === 'string' &&
+    (detail as { error: string }).error.startsWith('graph_')
+  );
 }
 
 function problemDetail(detail: unknown): string | undefined {

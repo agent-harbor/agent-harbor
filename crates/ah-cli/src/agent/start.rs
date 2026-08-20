@@ -2475,12 +2475,19 @@ impl AgentStartArgs {
             AgentSoftware::Claude => &[
                 "ANTHROPIC_API_KEY",
                 "ANTHROPIC_AUTH_TOKEN",
+                // A setup token is self-contained and can cross an executor
+                // boundary verbatim. ANTHROPIC_API_KEY_FILE is deliberately
+                // absent: its value is a host path, not portable credential
+                // material. Native credential files use credential_files.
+                "CLAUDE_CODE_OAUTH_TOKEN",
                 "ANTHROPIC_BASE_URL",
             ],
             AgentSoftware::Codex => &[
                 "OPENAI_API_KEY",
                 "CODEX_API_KEY",
-                "OPENAI_API_KEY_FILE",
+                // OPENAI_API_KEY_FILE is a host path. Codex's native
+                // auth.json can be projected through credential_files, but an
+                // arbitrary host key-file path cannot be valid in the guest.
                 "OPENAI_BASE_URL",
                 "OPENAI_API_BASE",
             ],
@@ -2514,7 +2521,8 @@ impl AgentStartArgs {
             AgentSoftware::Grok => &[
                 "XAI_API_KEY",
                 "GROK_CODE_XAI_API_KEY",
-                "GROK_HOME",
+                // GROK_HOME is host-local. Its auth.json is projected to the
+                // guest's native .grok/auth.json path instead.
                 "GROK_CLI_CHAT_PROXY_BASE_URL",
                 "GROK_API_BASE_URL",
                 "GROK_MODELS_BASE_URL",
@@ -2522,7 +2530,13 @@ impl AgentStartArgs {
             // agy has no API-key env surface; credentials are the stored OAuth
             // token, reached by relocating GEMINI_DIR.
             AgentSoftware::AntiGravity => &[],
-            AgentSoftware::Copilot => &["GITHUB_TOKEN", "GITHUB_COPILOT_TOKEN"],
+            AgentSoftware::Copilot => &[
+                "GH_TOKEN",
+                "GITHUB_TOKEN",
+                "COPILOT_GITHUB_TOKEN",
+                "GITHUB_COPILOT_TOKEN",
+                "COPILOT_PROVIDER_API_KEY",
+            ],
             AgentSoftware::CursorCli | AgentSoftware::Cursor => {
                 &["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"]
             }
@@ -2668,26 +2682,81 @@ impl AgentStartArgs {
         Self::push_remote_credential_env(env, seen, name, value);
     }
 
+    fn configured_credential_suppresses_remote_alias(
+        agent: AgentSoftware,
+        credential: &ah_agents::llm_credentials::AgentCredential,
+        name: &str,
+    ) -> bool {
+        let Some(configured_name) = Self::primary_api_key_env_for_agent(agent) else {
+            return false;
+        };
+        matches!(
+            credential,
+            ah_agents::llm_credentials::AgentCredential::Configured(_)
+        ) && ah_agents::llm_credentials::credential_names_share_role(
+            agent.cli_arg(),
+            configured_name,
+            name,
+        )
+    }
+
+    fn remote_role_has_transportable_credential(
+        agent: AgentSoftware,
+        config: &AgentLaunchConfig,
+        allowlist: &HashSet<&'static str>,
+        primary_name: &str,
+    ) -> bool {
+        allowlist.iter().copied().any(|name| {
+            if !ah_agents::llm_credentials::credential_names_share_role(
+                agent.cli_arg(),
+                primary_name,
+                name,
+            ) {
+                return false;
+            }
+
+            let value = config
+                .env_vars
+                .iter()
+                .rev()
+                .find(|(candidate, _)| candidate == name)
+                .map(|(_, value)| value.clone())
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| std::env::var(name).ok().filter(|value| !value.trim().is_empty()));
+            value.is_some_and(|value| {
+                Self::remote_credential_env_entry_is_usable(agent, config, name, &value)
+            })
+        })
+    }
+
     fn remote_credential_env_for_config(
         agent: AgentSoftware,
         config: &AgentLaunchConfig,
     ) -> Vec<AgentCredentialEnv> {
         let allowlist: HashSet<&'static str> =
             Self::credential_env_allowlist(agent).iter().copied().collect();
+        let credential = config.credential();
         let mut env = Vec::new();
         let mut seen = HashSet::new();
 
         if let (Some(name), Some(key)) =
             (Self::primary_api_key_env_for_agent(agent), &config.api_key)
         {
-            Self::push_usable_remote_credential_env(
-                agent,
-                config,
-                &mut env,
-                &mut seen,
-                name,
-                key.clone(),
-            );
+            let transportable_operator_credential = matches!(
+                &credential,
+                ah_agents::llm_credentials::AgentCredential::Placeholder(_)
+            )
+                && Self::remote_role_has_transportable_credential(agent, config, &allowlist, name);
+            if !transportable_operator_credential {
+                Self::push_usable_remote_credential_env(
+                    agent,
+                    config,
+                    &mut env,
+                    &mut seen,
+                    name,
+                    key.clone(),
+                );
+            }
         }
 
         if let Some(api_server) = &config.api_server {
@@ -2698,8 +2767,13 @@ impl AgentStartArgs {
             }
         }
 
-        for (name, value) in &config.env_vars {
-            if allowlist.contains(name.as_str()) {
+        // Agent launchers apply env_vars in order, so duplicate names are
+        // last-value-wins. Walk backwards here to reconstruct the same
+        // effective environment while `seen` keeps one wire entry per name.
+        for (name, value) in config.env_vars.iter().rev() {
+            if allowlist.contains(name.as_str())
+                && !Self::configured_credential_suppresses_remote_alias(agent, &credential, name)
+            {
                 Self::push_usable_remote_credential_env(
                     agent,
                     config,
@@ -2713,6 +2787,9 @@ impl AgentStartArgs {
 
         for name in allowlist {
             if seen.contains(name) {
+                continue;
+            }
+            if Self::configured_credential_suppresses_remote_alias(agent, &credential, name) {
                 continue;
             }
             if let Ok(value) = std::env::var(name) {
@@ -3004,8 +3081,12 @@ impl AgentStartArgs {
         credential_env: &[AgentCredentialEnv],
     ) -> bool {
         let auth_names: &[&str] = match agent {
-            AgentSoftware::Claude => &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
-            AgentSoftware::Codex => &["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_API_KEY_FILE"],
+            AgentSoftware::Claude => &[
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+            ],
+            AgentSoftware::Codex => &["OPENAI_API_KEY", "CODEX_API_KEY"],
             AgentSoftware::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
             AgentSoftware::Qwen => &["QWEN_API_KEY", "OPENAI_API_KEY"],
             AgentSoftware::Goose => &[
@@ -3025,19 +3106,20 @@ impl AgentStartArgs {
                 "GEMINI_API_KEY",
                 "OPENCODE_API_KEY",
             ],
-            AgentSoftware::Grok => &[
-                "XAI_API_KEY",
-                "GROK_CODE_XAI_API_KEY",
-                "GROK_HOME",
-                "GROK_CLI_CHAT_PROXY_BASE_URL",
-                "GROK_API_BASE_URL",
-                "GROK_MODELS_BASE_URL",
-            ],
+            AgentSoftware::Grok => &["XAI_API_KEY", "GROK_CODE_XAI_API_KEY"],
             // agy has no API-key env surface; credentials are the stored OAuth
             // token, reached by relocating GEMINI_DIR.
             AgentSoftware::AntiGravity => &[],
-            AgentSoftware::Copilot => &["GITHUB_TOKEN", "GITHUB_COPILOT_TOKEN"],
-            AgentSoftware::CursorCli => &["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"],
+            AgentSoftware::Copilot => &[
+                "GH_TOKEN",
+                "GITHUB_TOKEN",
+                "COPILOT_GITHUB_TOKEN",
+                "GITHUB_COPILOT_TOKEN",
+                "COPILOT_PROVIDER_API_KEY",
+            ],
+            AgentSoftware::CursorCli | AgentSoftware::Cursor => {
+                &["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"]
+            }
             _ => &[],
         };
         credential_env.iter().any(|entry| {
@@ -3187,7 +3269,8 @@ impl AgentStartArgs {
         let has_explicit_config_api_key = !config.api_key_is_placeholder
             && config.api_key.as_deref().is_some_and(|value| !value.trim().is_empty());
         let has_explicit_env_auth = config.env_vars.iter().any(|(name, value)| {
-            matches!(name.as_str(), "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN")
+            Self::credential_env_allowlist(agent).contains(&name.as_str())
+                && ah_agents::llm_credentials::is_credential_alias(agent.cli_arg(), name)
                 && !value.trim().is_empty()
                 && !Self::api_key_is_known_placeholder(value)
         });
@@ -3339,10 +3422,7 @@ impl AgentStartArgs {
         };
         if selected_claude_projection {
             credential_env.retain(|entry| {
-                !matches!(
-                    entry.name.as_str(),
-                    "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN"
-                )
+                !ah_agents::llm_credentials::is_credential_alias(agent.cli_arg(), &entry.name)
             });
         }
         Self::ensure_remote_noninteractive_credentials(
@@ -13848,6 +13928,48 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(remote_credential_home)]
+    async fn remote_codex_rejects_a_host_only_api_key_file_path() {
+        let log = create_test_log("remote-codex-host-api-key-file");
+        let _failure_log = FailureLog(log.clone());
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+        let _openai_file = EnvVarGuard::remove("OPENAI_API_KEY_FILE");
+        let agent_home = tempfile::TempDir::new().expect("remote Codex home should be created");
+        let host_key_dir = tempfile::TempDir::new().expect("host key directory should be created");
+        let host_key_path = host_key_dir.path().join("openai.key");
+        tokio::fs::write(&host_key_path, "sk-host-file-key")
+            .await
+            .expect("host API key file should be written");
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .copy_credentials(false)
+            .interactive(false)
+            .env("OPENAI_API_KEY_FILE", host_key_path.to_string_lossy());
+
+        let (files, env) =
+            AgentStartArgs::remote_credentials_for_config(AgentSoftware::Codex, &config)
+                .await
+                .expect("remote credential collection should classify the host path");
+        assert!(files.is_empty());
+        assert!(
+            env.iter().all(|entry| entry.name != "OPENAI_API_KEY_FILE"),
+            "the host path must never be serialized into the guest environment: {env:?}"
+        );
+        let error = AgentStartArgs::ensure_remote_noninteractive_credentials(
+            AgentSoftware::Codex,
+            &config,
+            &files,
+            &env,
+        )
+        .expect_err("a host-only API key path cannot satisfy remote preflight");
+        assert!(error.to_string().contains("No usable scoped credentials"));
+        append_test_log(
+            &log,
+            "host OPENAI_API_KEY_FILE was suppressed and remote preflight failed closed",
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
     async fn remote_credentials_for_config_drops_placeholder_env_when_file_is_usable() {
         let _log = create_test_log("remote-credentials-drop-placeholder-env-with-file");
         let _openai_key = EnvVarGuard::set("OPENAI_API_KEY", "test-api-key");
@@ -14110,6 +14232,383 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(remote_credential_home)]
+    async fn managed_proxy_claude_key_suppresses_ambient_aliases_in_remote_payload() {
+        let log = create_test_log("managed-proxy-claude-remote-credential-precedence");
+        let _failure_log = FailureLog(log.clone());
+        let _anthropic_key = EnvVarGuard::set("ANTHROPIC_API_KEY", "ambient-api-key");
+        let _anthropic_auth = EnvVarGuard::set("ANTHROPIC_AUTH_TOKEN", "ambient-auth-token");
+        let _claude_oauth = EnvVarGuard::set("CLAUDE_CODE_OAUTH_TOKEN", "ambient-setup-token");
+        let _anthropic_file =
+            EnvVarGuard::set("ANTHROPIC_API_KEY_FILE", "/host-only/anthropic-key");
+        let fallback_home = tempfile::TempDir::new().expect("fallback home should be created");
+        let selected_home = tempfile::TempDir::new().expect("selected home should be created");
+        write_projected_claude_oauth(
+            selected_home.path(),
+            "selected-provider-token",
+            4_102_444_800_000,
+        )
+        .await;
+
+        let proxy_url = "http://managed-proxy.invalid";
+        let session_key = "proxy-session-key";
+        let cases = [
+            (
+                "managed proxy with environment fallback",
+                AgentLaunchConfig::new(fallback_home.path())
+                    .copy_credentials(false)
+                    .interactive(false)
+                    .api_server(proxy_url)
+                    .api_key(session_key),
+                0,
+                Some(proxy_url),
+            ),
+            (
+                "managed proxy with selected account",
+                selected_projected_claude_config(selected_home.path())
+                    .api_server(proxy_url)
+                    .api_key(session_key),
+                1,
+                Some(proxy_url),
+            ),
+            (
+                "direct configured API key",
+                AgentLaunchConfig::new(fallback_home.path())
+                    .copy_credentials(false)
+                    .interactive(false)
+                    .api_key(session_key),
+                0,
+                None,
+            ),
+        ];
+
+        for (case, config, expected_file_count, expected_base_url) in cases {
+            let (files, env) = AgentStartArgs::checked_remote_credentials_for_config(
+                AgentSoftware::Claude,
+                &config,
+            )
+            .await
+            .expect("configured proxy credential should satisfy remote preflight");
+            assert_eq!(files.len(), expected_file_count, "{case}");
+            if case == "managed proxy with selected account" {
+                assert!(files[0].contents_utf8.contains("selected-provider-token"));
+            }
+
+            let env_by_name: HashMap<&str, &str> =
+                env.iter().map(|entry| (entry.name.as_str(), entry.value.as_str())).collect();
+            let mut expected_env = HashMap::from([("ANTHROPIC_API_KEY", session_key)]);
+            if let Some(base_url) = expected_base_url {
+                expected_env.insert("ANTHROPIC_BASE_URL", base_url);
+            }
+            assert_eq!(
+                env_by_name, expected_env,
+                "{case}: a proxy-issued configured key must be the guest's only Claude credential"
+            );
+            assert!(env.iter().all(|entry| {
+                entry.name == "ANTHROPIC_API_KEY"
+                    || !ah_agents::llm_credentials::is_credential_alias(
+                        AgentSoftware::Claude.cli_arg(),
+                        &entry.name,
+                    )
+            }));
+            append_test_log(
+                &log,
+                &format!("{case}: only proxy session credential emitted"),
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn remote_claude_environment_fallback_preserves_transportable_aliases_exactly() {
+        let log = create_test_log("remote-claude-environment-fallback-aliases");
+        let _failure_log = FailureLog(log.clone());
+        let _anthropic_key = EnvVarGuard::set("ANTHROPIC_API_KEY", "ambient-api-key");
+        let _anthropic_auth = EnvVarGuard::set("ANTHROPIC_AUTH_TOKEN", "ambient-auth-token");
+        let _claude_oauth = EnvVarGuard::set("CLAUDE_CODE_OAUTH_TOKEN", "ambient-setup-token");
+        let _anthropic_file =
+            EnvVarGuard::set("ANTHROPIC_API_KEY_FILE", "/host-only/anthropic-key");
+        let home = tempfile::TempDir::new().expect("fallback home should be created");
+        let config = AgentLaunchConfig::new(home.path())
+            .copy_credentials(false)
+            .interactive(false)
+            .env("ANTHROPIC_AUTH_TOKEN", "stale-launch-auth-token")
+            .env("ANTHROPIC_AUTH_TOKEN", "effective-launch-auth-token");
+
+        let (files, env) =
+            AgentStartArgs::checked_remote_credentials_for_config(AgentSoftware::Claude, &config)
+                .await
+                .expect("ambient Claude credentials should satisfy remote preflight");
+        assert!(files.is_empty());
+        let env_by_name: HashMap<&str, &str> =
+            env.iter().map(|entry| (entry.name.as_str(), entry.value.as_str())).collect();
+        assert_eq!(
+            env_by_name,
+            HashMap::from([
+                ("ANTHROPIC_API_KEY", "ambient-api-key"),
+                ("ANTHROPIC_AUTH_TOKEN", "effective-launch-auth-token"),
+                ("CLAUDE_CODE_OAUTH_TOKEN", "ambient-setup-token"),
+            ]),
+            "environment fallback must preserve aliases and launch-local last-value-wins semantics"
+        );
+        assert!(
+            !env_by_name.contains_key("ANTHROPIC_API_KEY_FILE"),
+            "a host-only file path must not be presented as a guest credential path"
+        );
+
+        let placeholder_config = AgentLaunchConfig::new(home.path())
+            .copy_credentials(false)
+            .interactive(false)
+            .api_server("http://custom-endpoint.invalid")
+            .placeholder_api_key(CUSTOM_LLM_API_PLACEHOLDER_KEY);
+        let (_, placeholder_env) = AgentStartArgs::checked_remote_credentials_for_config(
+            AgentSoftware::Claude,
+            &placeholder_config,
+        )
+        .await
+        .expect("a startup placeholder must defer to transportable ambient credentials");
+        let placeholder_env_by_name: HashMap<&str, &str> = placeholder_env
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.value.as_str()))
+            .collect();
+        assert_eq!(
+            placeholder_env_by_name,
+            HashMap::from([
+                ("ANTHROPIC_API_KEY", "ambient-api-key"),
+                ("ANTHROPIC_AUTH_TOKEN", "ambient-auth-token"),
+                ("CLAUDE_CODE_OAUTH_TOKEN", "ambient-setup-token"),
+                ("ANTHROPIC_BASE_URL", "http://custom-endpoint.invalid"),
+            ]),
+            "a placeholder must not occupy the primary alias before environment fallback runs"
+        );
+
+        {
+            let _without_api_key = EnvVarGuard::remove("ANTHROPIC_API_KEY");
+            let _without_auth_token = EnvVarGuard::remove("ANTHROPIC_AUTH_TOKEN");
+            let _without_setup_token = EnvVarGuard::remove("CLAUDE_CODE_OAUTH_TOKEN");
+            let file_only = AgentLaunchConfig::new(home.path())
+                .copy_credentials(false)
+                .interactive(false)
+                .env("ANTHROPIC_API_KEY_FILE", "/host-only/anthropic-key");
+            let error = AgentStartArgs::checked_remote_credentials_for_config(
+                AgentSoftware::Claude,
+                &file_only,
+            )
+            .await
+            .expect_err("a host-only Claude key-file path cannot authenticate the guest");
+            assert!(error.to_string().contains("No usable scoped credentials"));
+        }
+        append_test_log(
+            &log,
+            "API key, auth token, and setup token preserved under their original aliases for inherit and placeholder launches",
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_remote_copilot_identity_preserves_the_provider_credential_role() {
+        let log = create_test_log("remote-copilot-independent-credential-roles");
+        let _failure_log = FailureLog(log.clone());
+        let home = tempfile::TempDir::new().expect("remote Copilot home should be created");
+        let config = AgentLaunchConfig::new(home.path())
+            .copy_credentials(false)
+            .interactive(false)
+            .api_key("configured-github-identity")
+            .env("GH_TOKEN", "ambient-gh-token")
+            .env("GITHUB_TOKEN", "ambient-github-token")
+            .env("COPILOT_GITHUB_TOKEN", "ambient-copilot-github-token")
+            .env("GITHUB_COPILOT_TOKEN", "ambient-legacy-copilot-token")
+            .env("COPILOT_PROVIDER_API_KEY", "ambient-provider-key");
+
+        let (files, env) =
+            AgentStartArgs::checked_remote_credentials_for_config(AgentSoftware::Copilot, &config)
+                .await
+                .expect("configured Copilot identity should satisfy remote preflight");
+        assert!(files.is_empty());
+        let env_by_name: HashMap<&str, &str> =
+            env.iter().map(|entry| (entry.name.as_str(), entry.value.as_str())).collect();
+        assert_eq!(
+            env_by_name,
+            HashMap::from([
+                ("GITHUB_TOKEN", "configured-github-identity"),
+                ("COPILOT_PROVIDER_API_KEY", "ambient-provider-key"),
+            ]),
+            "configured identity aliases must be suppressed without suppressing Copilot's independent BYOK role"
+        );
+        append_test_log(
+            &log,
+            "configured GitHub identity suppressed only its own aliases and preserved BYOK",
+        );
+    }
+
+    #[test]
+    fn configured_remote_credentials_are_suppressed_by_role_for_every_supported_agent() {
+        struct Case {
+            agent: AgentSoftware,
+            primary: &'static str,
+            expected_ambient: &'static [&'static str],
+        }
+
+        let log = create_test_log("remote-configured-credential-role-boundaries");
+        let _failure_log = FailureLog(log.clone());
+        let home = tempfile::TempDir::new().expect("remote agent home should be created");
+        let cases = [
+            Case {
+                agent: AgentSoftware::Claude,
+                primary: "ANTHROPIC_API_KEY",
+                expected_ambient: &["ANTHROPIC_BASE_URL"],
+            },
+            Case {
+                agent: AgentSoftware::Codex,
+                primary: "OPENAI_API_KEY",
+                expected_ambient: &["OPENAI_BASE_URL", "OPENAI_API_BASE"],
+            },
+            Case {
+                agent: AgentSoftware::Gemini,
+                primary: "GEMINI_API_KEY",
+                expected_ambient: &[],
+            },
+            Case {
+                agent: AgentSoftware::Qwen,
+                primary: "OPENAI_API_KEY",
+                expected_ambient: &["QWEN_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE"],
+            },
+            Case {
+                agent: AgentSoftware::Goose,
+                primary: "OPENAI_API_KEY",
+                expected_ambient: &[
+                    "ANTHROPIC_API_KEY",
+                    "GOOGLE_API_KEY",
+                    "GEMINI_API_KEY",
+                    "GOOSE_OPENAI_API_KEY",
+                    "GOOSE_ANTHROPIC_API_KEY",
+                    "GOOSE_GOOGLE_API_KEY",
+                    "GOOSE_GEMINI_API_KEY",
+                    "OPENAI_HOST",
+                    "OPENAI_BASE_URL",
+                ],
+            },
+            Case {
+                agent: AgentSoftware::Opencode,
+                primary: "OPENAI_API_KEY",
+                expected_ambient: &["GOOGLE_API_KEY", "GEMINI_API_KEY", "OPENAI_BASE_URL"],
+            },
+            Case {
+                agent: AgentSoftware::Grok,
+                primary: "XAI_API_KEY",
+                expected_ambient: &[
+                    "GROK_CLI_CHAT_PROXY_BASE_URL",
+                    "GROK_API_BASE_URL",
+                    "GROK_MODELS_BASE_URL",
+                ],
+            },
+            Case {
+                agent: AgentSoftware::Copilot,
+                primary: "GITHUB_TOKEN",
+                expected_ambient: &["COPILOT_PROVIDER_API_KEY"],
+            },
+            Case {
+                agent: AgentSoftware::CursorCli,
+                primary: "CURSOR_API_KEY",
+                expected_ambient: &[],
+            },
+            Case {
+                agent: AgentSoftware::Cursor,
+                primary: "CURSOR_API_KEY",
+                expected_ambient: &[],
+            },
+        ];
+
+        for case in cases {
+            let mut config = AgentLaunchConfig::new(home.path())
+                .copy_credentials(false)
+                .interactive(false)
+                .api_key("configured-credential");
+            for name in AgentStartArgs::credential_env_allowlist(case.agent) {
+                config.env_vars.push(((*name).to_string(), format!("ambient-{name}")));
+            }
+
+            let env = AgentStartArgs::remote_credential_env_for_config(case.agent, &config);
+            let env_by_name: HashMap<String, String> =
+                env.into_iter().map(|entry| (entry.name, entry.value)).collect();
+            let mut expected = HashMap::from([(
+                case.primary.to_string(),
+                "configured-credential".to_string(),
+            )]);
+            for name in case.expected_ambient {
+                expected.insert((*name).to_string(), format!("ambient-{name}"));
+            }
+            assert_eq!(
+                env_by_name,
+                expected,
+                "{} remote credentials crossed a central role boundary",
+                case.agent.cli_arg()
+            );
+        }
+        append_test_log(
+            &log,
+            "configured credentials suppressed only central same-role aliases for ten remote agent paths",
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn host_only_claude_key_file_does_not_bypass_selected_account_preflight() {
+        let log = create_test_log("selected-claude-host-key-file-preflight");
+        let _failure_log = FailureLog(log.clone());
+        let _anthropic_key =
+            EnvVarGuard::set("ANTHROPIC_API_KEY", "ambient-api-key-that-must-not-win");
+        let _anthropic_auth =
+            EnvVarGuard::set("ANTHROPIC_AUTH_TOKEN", "ambient-auth-that-must-not-win");
+        let _claude_oauth = EnvVarGuard::set(
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ambient-setup-token-that-must-not-win",
+        );
+        let _anthropic_file = EnvVarGuard::remove("ANTHROPIC_API_KEY_FILE");
+        let home = tempfile::TempDir::new().expect("selected Claude home should be created");
+        write_projected_claude_oauth(home.path(), "stale-selected-token", 1_000_000_000_000).await;
+        let config = selected_projected_claude_config(home.path()).env(
+            "ANTHROPIC_API_KEY_FILE",
+            "/host-only/selected-anthropic-key",
+        );
+
+        let ((files, env), next) = AgentStartArgs::prepare_remote_launch_with(
+            AgentSoftware::Claude,
+            &config,
+            |path| async move {
+                let refreshed = serde_json::json!({
+                    "claudeAiOauth": {
+                        "accessToken": "refreshed-selected-token",
+                        "refreshToken": "refreshed-selected-refresh-token",
+                        "expiresAt": 4_102_444_800_000_u64
+                    }
+                });
+                tokio::fs::write(path, refreshed.to_string())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(true)
+            },
+            || async { Ok("starting-point") },
+        )
+        .await
+        .expect("the selected account should refresh despite the unusable host key-file path");
+
+        assert_eq!(next, "starting-point");
+        assert_eq!(files.len(), 1);
+        assert!(files[0].contents_utf8.contains("refreshed-selected-token"));
+        assert!(!files[0].contents_utf8.contains("stale-selected-token"));
+        assert!(env.iter().all(|entry| {
+            !ah_agents::llm_credentials::is_credential_alias(
+                AgentSoftware::Claude.cli_arg(),
+                &entry.name,
+            )
+        }));
+        append_test_log(
+            &log,
+            "host key-file path was rejected as remote auth; selected account refreshed and remained authoritative",
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
     async fn selected_claude_oauth_refresh_precedes_starting_point_and_updates_payload() {
         use std::sync::Mutex;
 
@@ -14165,10 +14664,12 @@ mod tests {
             "credential payload must be re-read after refresh"
         );
         assert!(
-            env.iter().all(|entry| !matches!(
-                entry.name.as_str(),
-                "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN"
-            )),
+            env.iter().all(|entry| {
+                !ah_agents::llm_credentials::is_credential_alias(
+                    AgentSoftware::Claude.cli_arg(),
+                    &entry.name,
+                )
+            }),
             "the selected projected OAuth account must exclude ambient Claude auth: {env:?}"
         );
         append_test_log(&log, "refresh, payload re-read, starting-point");
@@ -14282,6 +14783,14 @@ mod tests {
             "ANTHROPIC_AUTH_TOKEN",
             "ambient-auth-token-that-must-not-win",
         );
+        let _claude_oauth = EnvVarGuard::set(
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ambient-setup-token-that-must-not-win",
+        );
+        let _anthropic_file = EnvVarGuard::set(
+            "ANTHROPIC_API_KEY_FILE",
+            "/host-only/selected-account-conflict",
+        );
         let home = tempfile::TempDir::new().expect("temp agent home should be created");
         let calls = AtomicUsize::new(0);
 
@@ -14306,10 +14815,12 @@ mod tests {
         assert_eq!(next, "starting-point");
         assert_eq!(files.len(), 1);
         assert!(files[0].contents_utf8.contains("selected-account-api-key"));
-        assert!(env.iter().all(|entry| !matches!(
-            entry.name.as_str(),
-            "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN"
-        )));
+        assert!(env.iter().all(|entry| {
+            !ah_agents::llm_credentials::is_credential_alias(
+                AgentSoftware::Claude.cli_arg(),
+                &entry.name,
+            )
+        }));
 
         // Credentials-Management.md, "Credential Precedence for Proxied Agent
         // Sessions": a resolved account is tier 1 and ambient exports are tier
@@ -14649,10 +15160,12 @@ mod tests {
             assert_eq!(next, "starting-point");
             assert_eq!(files.len(), 1);
             assert!(files[0].contents_utf8.contains("minimal-access-token"));
-            assert!(env.iter().all(|entry| !matches!(
-                entry.name.as_str(),
-                "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN"
-            )));
+            assert!(env.iter().all(|entry| {
+                !ah_agents::llm_credentials::is_credential_alias(
+                    AgentSoftware::Claude.cli_arg(),
+                    &entry.name,
+                )
+            }));
         }
 
         assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -14758,10 +15271,12 @@ mod tests {
         assert_eq!(access_only_next_phase, "access-only-starting-point");
         assert_eq!(files.len(), 1);
         assert!(
-            env.iter().all(|entry| !matches!(
-                entry.name.as_str(),
-                "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN"
-            )),
+            env.iter().all(|entry| {
+                !ah_agents::llm_credentials::is_credential_alias(
+                    AgentSoftware::Claude.cli_arg(),
+                    &entry.name,
+                )
+            }),
             "selected access-only OAuth must exclude ambient Claude auth: {env:?}"
         );
 
@@ -15017,6 +15532,46 @@ mod tests {
         assert!(
             !message.contains("starting point"),
             "starting-point resolution should not run before credential preflight, got: {message}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(grok_credentials_env)]
+    async fn remote_grok_projects_auth_from_grok_home_without_forwarding_the_host_path() {
+        let log = create_test_log("remote-grok-home-credential-projection");
+        let _failure_log = FailureLog(log.clone());
+        let _xai_key = EnvVarGuard::remove("XAI_API_KEY");
+        let _legacy_xai_key = EnvVarGuard::remove("GROK_CODE_XAI_API_KEY");
+        let _chat_proxy = EnvVarGuard::remove("GROK_CLI_CHAT_PROXY_BASE_URL");
+        let _api_base = EnvVarGuard::remove("GROK_API_BASE_URL");
+        let _models_base = EnvVarGuard::remove("GROK_MODELS_BASE_URL");
+        let host_grok_home = tempfile::TempDir::new().expect("host Grok home should be created");
+        let _grok_home = EnvVarGuard::set_path("GROK_HOME", host_grok_home.path());
+        tokio::fs::write(
+            host_grok_home.path().join("auth.json"),
+            r#"{"api_key":"xai-projected-host-key"}"#,
+        )
+        .await
+        .expect("host Grok auth should be written");
+        let agent_home = tempfile::TempDir::new().expect("remote Grok home should be created");
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .copy_credentials(true)
+            .interactive(false);
+
+        let (files, env) =
+            AgentStartArgs::checked_remote_credentials_for_config(AgentSoftware::Grok, &config)
+                .await
+                .expect("projected Grok auth should satisfy remote preflight");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].relative_path, ".grok/auth.json");
+        assert!(files[0].contents_utf8.contains("xai-projected-host-key"));
+        assert!(
+            env.iter().all(|entry| entry.name != "GROK_HOME"),
+            "the guest must use its projected native path, not the host GROK_HOME: {env:?}"
+        );
+        append_test_log(
+            &log,
+            "GROK_HOME auth.json projected to .grok/auth.json without forwarding the host path",
         );
     }
 

@@ -3076,6 +3076,16 @@ pub struct AppState {
     /// this is what bounds it instead.
     pub ask_accounting: std::sync::Arc<crate::ask_service::AskAccounting>,
 
+    /// May a task graph's ready node be started, or must it be `deferred`?
+    ///
+    /// M16 defines `deferred` as "admitted but unfunded" and requires the
+    /// convergence gate to exclude it. There is no budget until M17, so the
+    /// default [`crate::task_graph::AlwaysFunded`] admits everything — but the
+    /// TRANSITION exists here rather than in M17, because a node status the
+    /// gate excludes and the scheduler can never produce is one nothing can
+    /// test. M17 replaces this implementation with the real accounting.
+    pub graph_admission: std::sync::Arc<dyn crate::task_graph::AdmissionFunding>,
+
     /// Active `/vm-sessions/launch` specs keyed by REST session id.
     ///
     /// A launch handler can be cancelled by a client disconnect before it

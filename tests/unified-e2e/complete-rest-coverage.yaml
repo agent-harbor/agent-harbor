@@ -199,6 +199,14 @@ endpoints:
     scenarios: [complete-rest-m19-planning-loop]
   - endpoint: PUT /api/v1/tasks/{id}/loop-state
     scenarios: [complete-rest-m19-planning-loop]
+  # The plan as a durable document the server schedules
+  # (Task-Orchestration-SDK.md §Task graphs, M16). Covered by
+  # crates/ah-rest-server/tests/sdk_task_graph.rs, which drives both methods
+  # through the bound production router.
+  - endpoint: GET /api/v1/tasks/{id}/graph
+    scenarios: [sdk-task-graph-m16]
+  - endpoint: PUT /api/v1/tasks/{id}/graph
+    scenarios: [sdk-task-graph-m16]
   - endpoint: POST /api/v1/tasks/{id}/milestones/append
     scenarios: [complete-rest-m19-planning-loop]
   - endpoint: GET /api/v1/tasks/{id}/memory/{filename}

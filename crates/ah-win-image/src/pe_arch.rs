@@ -200,15 +200,77 @@ mod tests {
         assert!(executable_arch(&dir.path().join("nope.exe")).is_err());
     }
 
-    /// Read a real PE produced by this build: the running test binary. It
-    /// must classify as the host's own bitness.
+    /// Check the parser against the host's actual test binary. Windows test
+    /// artifacts must be PE images of the host's bitness; executables built
+    /// for other hosts must be rejected as non-PE.
     #[test]
-    fn current_executable_matches_host_bitness() {
+    fn current_executable_has_expected_host_format() {
+        use std::io::Write as _;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct FailureLog(std::path::PathBuf);
+
+        impl Drop for FailureLog {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let size =
+                        std::fs::metadata(&self.0).map(|metadata| metadata.len()).unwrap_or(0);
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "test log: {} ({size} bytes)",
+                        self.0.display()
+                    );
+                }
+            }
+        }
+
+        let log_directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-win-image-pe-arch");
+        std::fs::create_dir_all(&log_directory).expect("create PE architecture test log directory");
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before Unix epoch")
+            .as_nanos();
+        let failure_log = FailureLog(log_directory.join(format!(
+            "current-executable-host-format-{}-{timestamp}.log",
+            std::process::id()
+        )));
+        let mut log = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&failure_log.0)
+            .expect("create unique PE architecture test log");
+
         let exe = std::env::current_exe().expect("current exe");
-        let arch = executable_arch(&exe).expect("read current exe").expect("current exe is a PE");
-        assert!(
-            arch.accepts_dll_for_host(host_is_64bit()),
-            "the running test binary must accept a shim built for this host, got {arch:?}"
+        writeln!(
+            log,
+            "executable={} host_os={} pointer_width={}",
+            exe.display(),
+            std::env::consts::OS,
+            usize::BITS
+        )
+        .expect("write PE architecture test log");
+        log.flush().expect("flush PE architecture test log");
+
+        let observed = executable_arch(&exe).expect("read current exe");
+        writeln!(log, "observed={observed:?}").expect("write PE architecture test result");
+        log.flush().expect("flush PE architecture test result");
+
+        #[cfg(windows)]
+        assert_eq!(
+            observed,
+            Some(if host_is_64bit() {
+                ExecutableArch::Bits64
+            } else {
+                ExecutableArch::Bits32
+            }),
+            "the running Windows test binary must be a PE image matching the host bitness"
+        );
+
+        #[cfg(not(windows))]
+        assert_eq!(
+            observed, None,
+            "the running non-Windows test binary must be rejected as non-PE"
         );
     }
 

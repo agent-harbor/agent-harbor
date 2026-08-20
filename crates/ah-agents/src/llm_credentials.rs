@@ -153,6 +153,20 @@ pub struct CredentialRole {
     pub equivalents: &'static [&'static str],
 }
 
+/// Claude's API key and subscription-token forms are one credential role.
+///
+/// Claude Code prefers the subscription forms to `ANTHROPIC_API_KEY`, so a
+/// configured deployment key must remove them while a placeholder must defer
+/// to any one of them.
+pub const CLAUDE_API_KEY_ROLE: CredentialRole = CredentialRole {
+    vars: &["ANTHROPIC_API_KEY"],
+    equivalents: &[
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_API_KEY_FILE",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ],
+};
+
 /// The single OpenAI-compatible API-key role used by Qwen and Goose.
 pub const OPENAI_API_KEY_ROLE: CredentialRole = CredentialRole {
     vars: &["OPENAI_API_KEY"],
@@ -171,7 +185,19 @@ pub const XAI_API_KEY_ROLE: CredentialRole = CredentialRole {
     equivalents: &["GROK_CODE_XAI_API_KEY"],
 };
 
+/// Cursor's API key and hosted-service bearer token authenticate the same
+/// agent role, but the token must retain its own spelling.
+pub const CURSOR_API_KEY_ROLE: CredentialRole = CredentialRole {
+    vars: &["CURSOR_API_KEY"],
+    equivalents: &["CURSOR_AUTH_TOKEN"],
+};
+
 impl CredentialRole {
+    /// True when `name` is any accepted spelling of this role.
+    fn contains(&self, name: &str) -> bool {
+        self.vars.contains(&name) || self.equivalents.contains(&name)
+    }
+
     /// The operator's own credential for this role, in a form Agent Harbor can
     /// write, preferring `var` itself over its aliases.
     ///
@@ -206,27 +232,15 @@ impl CredentialRole {
 /// be added to one and forgotten in the other.
 pub fn credential_roles(agent_name: &str) -> &'static [CredentialRole] {
     match agent_name {
-        // `ANTHROPIC_AUTH_TOKEN` and `CLAUDE_CODE_OAUTH_TOKEN` are the
-        // SUBSCRIPTION forms of the same credential — `claude setup-token`
-        // exports the latter — and Claude Code prefers them to an API key. A
-        // developer who is logged in that way has supplied this role, so a
-        // placeholder must not be written into `ANTHROPIC_API_KEY` beside them.
-        "claude" => &[CredentialRole {
-            vars: &["ANTHROPIC_API_KEY"],
-            equivalents: &[
-                "ANTHROPIC_AUTH_TOKEN",
-                "ANTHROPIC_API_KEY_FILE",
-                "CLAUDE_CODE_OAUTH_TOKEN",
-            ],
-        }],
+        "claude" => &[CLAUDE_API_KEY_ROLE],
         "codex" => &[CredentialRole {
             vars: &["OPENAI_API_KEY", "CODEX_API_KEY"],
-            equivalents: &[],
+            equivalents: &["OPENAI_API_KEY_FILE"],
         }],
         "copilot" => &[
             CredentialRole {
                 vars: &["GH_TOKEN", "GITHUB_TOKEN"],
-                equivalents: &[],
+                equivalents: &["COPILOT_GITHUB_TOKEN", "GITHUB_COPILOT_TOKEN"],
             },
             CredentialRole {
                 vars: &["COPILOT_PROVIDER_API_KEY"],
@@ -246,6 +260,51 @@ pub fn credential_roles(agent_name: &str) -> &'static [CredentialRole] {
         }],
         _ => &[],
     }
+}
+
+/// The credential roles used by all in-process agent launchers.
+///
+/// [`credential_roles`] is intentionally coupled to the narrower `ah ask`
+/// dispatch roster. Session and REST launchers support additional agents and
+/// already use the explicit shared role constants above. Remote environment
+/// reconstruction needs the union so alias suppression follows the same role
+/// definitions as the launcher that ultimately starts the CLI.
+pub fn launch_credential_roles(agent_name: &str) -> &'static [CredentialRole] {
+    let roles = credential_roles(agent_name);
+    if !roles.is_empty() {
+        return roles;
+    }
+
+    match agent_name {
+        "opencode" => &[OPENCODE_API_KEY_ROLE],
+        "goose" | "qwen" => &[OPENAI_API_KEY_ROLE],
+        "grok" => &[XAI_API_KEY_ROLE],
+        "cursor" | "cursor-cli" | "cursor-gui" => &[CURSOR_API_KEY_ROLE],
+        _ => &[],
+    }
+}
+
+/// True when `name` is any accepted spelling of one of `agent_name`'s
+/// credential roles.
+///
+/// This includes both variables Agent Harbor writes and equivalent forms it
+/// only preserves. Launch boundaries that reconstruct an environment (for
+/// example, inside a remote VM) must ask this shared table when a configured
+/// credential suppresses ambient aliases; maintaining a second alias list at
+/// that boundary would let the two precedence decisions drift apart.
+pub fn is_credential_alias(agent_name: &str, name: &str) -> bool {
+    launch_credential_roles(agent_name).iter().any(|role| role.contains(name))
+}
+
+/// True when `left` and `right` are spellings of the same credential role.
+///
+/// Agent-wide membership is not enough for precedence decisions: Copilot's
+/// GitHub identity and BYOK provider key are both credentials, but configuring
+/// one must not suppress an exported credential for the other.
+pub fn credential_names_share_role(agent_name: &str, left: &str, right: &str) -> bool {
+    launch_credential_roles(agent_name)
+        .iter()
+        .any(|role| role.contains(left) && role.contains(right))
 }
 
 /// Every agent whose credential variables are known here.
@@ -381,6 +440,44 @@ pub fn credential_env_for_roles(
         .collect()
 }
 
+/// Apply one credential role at the child-process boundary.
+///
+/// This must run after generic per-launch environment variables have been
+/// applied. [`AgentCredential::Configured`] removes every spelling of this
+/// role from both the inherited environment and earlier
+/// [`std::process::Command::env`] calls, then writes the configured value under
+/// the role's writable names. It cannot affect an independent credential role
+/// because the API accepts exactly one [`CredentialRole`].
+///
+/// [`AgentCredential::Placeholder`] writes only when the operator supplied no
+/// accepted form. [`AgentCredential::Inherit`] writes nothing. In both cases a
+/// real operator value remains byte-for-byte under the name the operator chose;
+/// this local command already inherits the environment and does not need the
+/// reconstruction performed by [`credential_env_for_roles`].
+pub fn apply_credential_role_to_command(
+    command: &mut std::process::Command,
+    role: CredentialRole,
+    credential: &AgentCredential,
+    exported: &dyn Fn(&str) -> Option<String>,
+) {
+    match credential {
+        AgentCredential::Configured(value) => {
+            for name in role.vars.iter().chain(role.equivalents.iter()) {
+                command.env_remove(name);
+            }
+            for name in role.vars {
+                command.env(name, value);
+            }
+        }
+        AgentCredential::Placeholder(value) if !role.is_supplied_by_operator(exported) => {
+            for name in role.vars {
+                command.env(name, value);
+            }
+        }
+        AgentCredential::Placeholder(_) | AgentCredential::Inherit => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,6 +609,22 @@ mod tests {
     /// key, and Copilot refuses to start without the latter.
     #[test]
     fn copilots_github_identity_and_byok_key_are_separate_roles() {
+        assert!(credential_names_share_role(
+            "copilot",
+            "GH_TOKEN",
+            "GITHUB_TOKEN"
+        ));
+        assert!(credential_names_share_role(
+            "copilot",
+            "GITHUB_TOKEN",
+            "COPILOT_GITHUB_TOKEN"
+        ));
+        assert!(!credential_names_share_role(
+            "copilot",
+            "GITHUB_TOKEN",
+            "COPILOT_PROVIDER_API_KEY"
+        ));
+
         let env = credential_env(
             "copilot",
             &AgentCredential::Placeholder("ah-proxy-managed".to_string()),
@@ -612,10 +725,20 @@ mod tests {
             "CLAUDE_CODE_OAUTH_TOKEN",
         ] {
             assert!(
+                is_credential_alias("claude", form),
+                "{form} must stay in Claude's central alias group"
+            );
+            assert!(
                 operator_supplied_credential("claude", &lookup(&[(form, "already-logged-in")])),
                 "{form} is Claude's credential in one of the forms its CLI accepts"
             );
         }
+        assert!(is_credential_alias("codex", "OPENAI_API_KEY_FILE"));
+        assert!(credential_names_share_role(
+            "codex",
+            "OPENAI_API_KEY",
+            "OPENAI_API_KEY_FILE"
+        ));
         // One of Copilot's two roles is enough to count as "an explicit auth
         // input was given" for the copy fence — the developer named a
         // credential, so the session is not relying on projected home state.
@@ -644,5 +767,37 @@ mod tests {
                 "{agent} is listed but has no credential roles"
             );
         }
+
+        for (agent, left, right) in [
+            ("claude", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"),
+            ("codex", "OPENAI_API_KEY", "CODEX_API_KEY"),
+            ("gemini", "GEMINI_API_KEY", "GOOGLE_API_KEY"),
+            ("opencode", "OPENAI_API_KEY", "OPENCODE_API_KEY"),
+            ("grok", "XAI_API_KEY", "GROK_CODE_XAI_API_KEY"),
+            ("cursor-cli", "CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"),
+            ("qwen", "OPENAI_API_KEY", "OPENAI_API_KEY"),
+            ("goose", "OPENAI_API_KEY", "OPENAI_API_KEY"),
+            ("amp", "AMP_API_KEY", "AMP_API_KEY"),
+        ] {
+            assert!(
+                credential_names_share_role(agent, left, right),
+                "{agent} launcher aliases {left} and {right} must share one role"
+            );
+        }
+        assert!(!credential_names_share_role(
+            "qwen",
+            "OPENAI_API_KEY",
+            "QWEN_API_KEY"
+        ));
+        assert!(!credential_names_share_role(
+            "goose",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY"
+        ));
+        assert!(!credential_names_share_role(
+            "opencode",
+            "OPENAI_API_KEY",
+            "GOOGLE_API_KEY"
+        ));
     }
 }

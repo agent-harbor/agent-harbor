@@ -125,15 +125,36 @@ impl SdkTokenIssuer {
         org_id: Option<&str>,
         active_team_id: Option<&str>,
     ) -> Result<String, ServerError> {
+        self.mint_token_for_role(task_id, "manager", org_id, active_team_id)
+    }
+
+    /// Mint an SDK token carrying a role other than `manager`.
+    ///
+    /// Until M16 every token was minted `manager`, so `SdkAuthContext::role`
+    /// existed but no handler could usefully read it and the role gate the spec
+    /// describes could not be written OR tested. `putGraph` is the first
+    /// capability that is genuinely role-bounded rather than scope-bounded, and
+    /// a gate that only ever sees one role value is a gate nothing proves.
+    ///
+    /// The token is otherwise identical: same signature, same task scope, same
+    /// expiry. A sub-session token is not weaker in what it can REACH — it is
+    /// weaker in what it may REWRITE.
+    pub fn mint_token_for_role(
+        &self,
+        task_id: &str,
+        role: &str,
+        org_id: Option<&str>,
+        active_team_id: Option<&str>,
+    ) -> Result<String, ServerError> {
         let exp = chrono::Utc::now().timestamp() + self.ttl_secs;
         let claims = SdkTokenClaims {
-            sub: format!("manager:{task_id}"),
+            sub: format!("{role}:{task_id}"),
             exp: exp as usize,
             scope: SDK_SCOPE.to_string(),
             task_id: task_id.to_string(),
             org_id: org_id.map(str::to_string),
             active_team_id: active_team_id.map(str::to_string),
-            role: "manager".to_string(),
+            role: role.to_string(),
         };
         encode(
             &Header::new(Algorithm::HS256),
@@ -391,6 +412,12 @@ fn authorize_task_sdk_tail(method: &Method, tail: &str) -> Result<(), ServerErro
         )),
         "/sub-sessions" => allow_method(method, &[Method::POST]),
         "/loop-state" => allow_method(method, &[Method::GET, Method::PUT]),
+        // Both methods are allowed HERE; the `{manager, supervisor}` role gate
+        // on `PUT` lives in `handlers::sdk::put_graph`, because this function
+        // is given a method and a path tail and never sees the claims. Reading
+        // the plan is deliberately open to any session in the task — a reviewer
+        // learns what it is reviewing that way.
+        "/graph" => allow_method(method, &[Method::GET, Method::PUT]),
         "/milestones" => allow_method(method, &[Method::GET]),
         "/milestones/append" => allow_method(method, &[Method::POST]),
         tail if tail == "/context-files" || tail.starts_with("/context-files/") => allow_method(

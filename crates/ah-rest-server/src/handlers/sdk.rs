@@ -50,6 +50,12 @@ const SDK_CAPABILITIES: &[&str] = &[
     "appendMilestoneEntry",
     "readLoopState",
     "writeLoopState",
+    // `pipeline` and `parallel` are deliberately absent: they are CLIENT-SIDE
+    // constructors that emit a `TaskGraph` and hand it to `putGraph`. They add
+    // no server surface, so advertising them here would be advertising an
+    // endpoint that does not exist.
+    "readGraph",
+    "putGraph",
     "contextFiles",
     "feedback",
     "memory",
@@ -63,6 +69,21 @@ pub struct SdkCapabilitiesResponse {
     version: &'static str,
     task_id: String,
     capabilities: &'static [&'static str],
+    limits: SdkLimits,
+}
+
+/// The ceilings a loop would otherwise discover by hitting one.
+///
+/// Reported rather than merely enforced because a Manager that can read the
+/// graph-node limit can split a plan; a Manager that cannot gets a `400` after
+/// it has already spent the tokens composing the graph.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SdkLimits {
+    memory_per_file_bytes: u64,
+    memory_total_bytes: u64,
+    graph_nodes: usize,
+    graph_depth: usize,
 }
 
 /// How a caller names the agent a sub-session should run.
@@ -260,6 +281,12 @@ pub async fn discover_sdk(
         version: SDK_VERSION,
         task_id: sdk.task_id,
         capabilities: SDK_CAPABILITIES,
+        limits: SdkLimits {
+            memory_per_file_bytes: MEMORY_FILE_LIMIT_BYTES,
+            memory_total_bytes: MEMORY_WORKSPACE_LIMIT_BYTES,
+            graph_nodes: crate::task_graph::MAX_GRAPH_NODES,
+            graph_depth: crate::task_graph::MAX_GRAPH_DEPTH,
+        },
     }))
 }
 
@@ -335,6 +362,27 @@ pub async fn spawn_sub_session(
     Json(request): Json<SpawnSubSessionRequest>,
 ) -> ServerResult<(StatusCode, Json<TaskSessionInfo>)> {
     ensure_sdk_task(&sdk, &task_id)?;
+    let info = create_sub_session(&state, &tenant_ctx, &task_id, request).await?;
+    Ok((StatusCode::CREATED, Json(info)))
+}
+
+/// Create a sub-session inside the task's envelope.
+///
+/// Extracted from [`spawn_sub_session`] because the task-graph scheduler
+/// (`Task-Orchestration-SDK.md` §"Task graphs", M16) admits nodes through the
+/// SAME path. That is not a convenience: "graph nodes inherit the task's
+/// infrastructure envelope" is a property of the code that decides the agent,
+/// runtime, workspace, sandbox and provider, and a second copy of it would
+/// eventually decide differently.
+pub(crate) async fn create_sub_session(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    request: SpawnSubSessionRequest,
+) -> ServerResult<TaskSessionInfo> {
+    let task_id = task_id.to_string();
+    let tenant_ctx = tenant_ctx.clone();
+    let state = state.clone();
     validate_sub_session_role(&request.role)?;
     if request.prompt.trim().is_empty() {
         return Err(ServerError::BadRequest(
@@ -546,31 +594,28 @@ pub async fn spawn_sub_session(
             })?;
     }
 
-    Ok((
-        StatusCode::CREATED,
-        Json(TaskSessionInfo {
-            id: session_id,
-            task_id: Some(task_id),
-            agent: Some(session.agent.agent.software.to_string()),
-            role: Some(request.role),
-            iteration: None,
-            status: session.status.to_string(),
-            started_at: String::new(),
-            ended_at: None,
-            parent_session_ids: session.parent_session_ids,
-            continues_from: session.continues_from,
-            forked_from: None,
-            agentfs_branch_id: None,
-            base_snapshot: None,
-            starting_point_selection: None,
-            starting_point_fallback_reason: None,
-            head_snapshot: None,
-            prompt: Some(prompt),
-            labels: session.task.labels,
-            // A session that has not run cannot have produced anything.
-            result: None,
-        }),
-    ))
+    Ok(TaskSessionInfo {
+        id: session_id,
+        task_id: Some(task_id),
+        agent: Some(session.agent.agent.software.to_string()),
+        role: Some(request.role),
+        iteration: None,
+        status: session.status.to_string(),
+        started_at: String::new(),
+        ended_at: None,
+        parent_session_ids: session.parent_session_ids,
+        continues_from: session.continues_from,
+        forked_from: None,
+        agentfs_branch_id: None,
+        base_snapshot: None,
+        starting_point_selection: None,
+        starting_point_fallback_reason: None,
+        head_snapshot: None,
+        prompt: Some(prompt),
+        labels: session.task.labels,
+        // A session that has not run cannot have produced anything.
+        result: None,
+    })
 }
 
 /// `POST /api/v1/sessions/{id}/result` — a session declares what it produced.
@@ -869,6 +914,303 @@ pub async fn write_loop_state(
         StatusCode::OK,
         resp_headers,
         Json(LoopStateWriteResponse { etag }),
+    )
+        .into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Task graphs — `Task-Orchestration-SDK.md` §"Task graphs" (M16)
+// ---------------------------------------------------------------------------
+
+/// `GET /api/v1/tasks/{id}/graph` body.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphReadResponse {
+    graph: crate::task_graph::TaskGraph,
+    etag: String,
+    nodes: Vec<crate::task_graph::NodeState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    halted: Option<String>,
+    convergence: crate::task_graph::GraphConvergence,
+}
+
+/// `PUT /api/v1/tasks/{id}/graph` body — the same shape minus the plan the
+/// caller just sent.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphWriteResponse {
+    etag: String,
+    nodes: Vec<crate::task_graph::NodeState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    halted: Option<String>,
+    convergence: crate::task_graph::GraphConvergence,
+}
+
+fn graph_file(workspace: &FsPath) -> PathBuf {
+    workspace.join(".ah").join("graph").join("graph.json")
+}
+
+async fn graph_path(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+) -> ServerResult<PathBuf> {
+    let task = task_record(state, tenant_ctx, task_id).await?;
+    Ok(graph_file(&task_workspace(&task, task_id)?))
+}
+
+/// The ETag covers the PLAN, not the node states.
+///
+/// This is the one place the graph's concurrency contract differs from
+/// loop-state's, and it is deliberate. Node states advance every time the
+/// scheduler observes a session, so an ETag over the whole document would
+/// change under a Manager that did nothing wrong and make `If-Match`
+/// unusable — every `putGraph` would 412 on the first sub-session that
+/// finished. What optimistic concurrency has to protect here is two Managers
+/// submitting conflicting PLANS, and that is exactly what this hashes.
+fn graph_etag(graph: &crate::task_graph::TaskGraph) -> ServerResult<String> {
+    let bytes = serde_json::to_vec(graph)
+        .map_err(|err| ServerError::Internal(format!("failed to hash graph: {err}")))?;
+    Ok(etag_for_bytes(&bytes))
+}
+
+async fn read_graph_document(path: &FsPath) -> ServerResult<crate::task_graph::GraphDocument> {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(err) => {
+            return Err(ServerError::Internal(format!(
+                "failed to read task graph: {err}"
+            )));
+        }
+    };
+    serde_json::from_slice(&bytes)
+        .map_err(|err| ServerError::Internal(format!("stored task graph is unreadable: {err}")))
+}
+
+async fn write_graph_document(
+    path: &FsPath,
+    document: &crate::task_graph::GraphDocument,
+) -> ServerResult<()> {
+    let bytes = serde_json::to_vec_pretty(document)
+        .map_err(|err| ServerError::Internal(format!("failed to serialize task graph: {err}")))?;
+    write_atomic(path, &bytes)
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to write task graph: {err}")))
+}
+
+fn graph_rejection(rejection: crate::task_graph::GraphRejection) -> Response {
+    (StatusCode::BAD_REQUEST, Json(rejection)).into_response()
+}
+
+/// Advance the plan: fold what every bound session did into the node states,
+/// then start whatever became ready.
+///
+/// Runs on BOTH `readGraph` and `putGraph`, which is what makes the restart
+/// story work without a background scheduler thread: a stateless Manager's
+/// first act on waking is to read the graph, and reading it is what moves it.
+/// A node already `succeeded` is never re-admitted, because `admit_ready_nodes`
+/// only ever looks at `pending` ones — that is the whole of "resumes without
+/// re-running any succeeded node".
+async fn advance_graph(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    document: &mut crate::task_graph::GraphDocument,
+) -> ServerResult<bool> {
+    if document.graph.nodes.is_empty() {
+        return Ok(false);
+    }
+    let before = serde_json::to_value(&*document).ok();
+
+    let sessions = task_sessions(state, tenant_ctx, task_id).await?;
+    let mut observed = HashMap::new();
+    for session in &sessions {
+        let mut status = session.status.clone();
+        if let Ok(events) = state.session_store.get_session_events(&session.id).await {
+            if let Some(latest) = crate::handlers::tasks::latest_session_status(&events) {
+                status = latest;
+            }
+        }
+        let result = if matches!(status, SessionStatus::Failed | SessionStatus::Cancelled) {
+            None
+        } else {
+            session
+                .task
+                .labels
+                .get(crate::output_schema::RESULT_LABEL)
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        };
+        observed.insert(
+            session.id.clone(),
+            crate::task_graph::ObservedSession { status, result },
+        );
+    }
+
+    // Loop: starting a node can complete nothing, but a node whose funding is
+    // refused becomes `deferred` immediately, and its dependents have to see
+    // that in the same pass rather than a wake-up later.
+    for _ in 0..crate::task_graph::MAX_GRAPH_DEPTH {
+        let admissions = crate::task_graph::reconcile(document, &observed);
+        if admissions.is_empty() {
+            break;
+        }
+        for admission in admissions {
+            if let Err(reason) = state.graph_admission.may_admit(task_id, &admission.node_id).await
+            {
+                crate::task_graph::mark_deferred(document, &admission.node_id, &reason);
+                continue;
+            }
+            let request = SpawnSubSessionRequest {
+                role: admission.role.clone(),
+                prompt: admission.prompt.clone(),
+                // The envelope: nothing here names an agent, a model, an
+                // executor or a sandbox, because a node cannot.
+                agent: None,
+                parent_session_ids: Vec::new(),
+                continues_from: None,
+                compaction_prompt: None,
+                labels: HashMap::from([("sdk.graphNode".to_string(), admission.node_id.clone())]),
+                metadata: Value::Null,
+                timeout_minutes: None,
+                output_schema: admission.output_schema.clone(),
+                output_repair_attempts: None,
+            };
+            match create_sub_session(state, tenant_ctx, task_id, request).await {
+                Ok(info) => {
+                    crate::task_graph::mark_started(document, &admission.node_id, &info.id);
+                }
+                Err(err) => {
+                    // A node that could not be STARTED is a node failure, and
+                    // it goes through the same `onFailure` table as one that
+                    // started and then failed. Silently leaving it pending
+                    // would stall the graph with no reason recorded.
+                    tracing::warn!(
+                        task_id = %task_id,
+                        node = %admission.node_id,
+                        error = %err,
+                        "task-graph node could not be started"
+                    );
+                    crate::task_graph::mark_deferred(
+                        document,
+                        &admission.node_id,
+                        &format!("node could not be started: {err}"),
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(before != serde_json::to_value(&*document).ok())
+}
+
+/// `GET /api/v1/tasks/{id}/graph` — the plan, where it has got to, and the gate.
+///
+/// **Not role-gated.** A sub-session reading the plan it is part of is how a
+/// reviewer learns what it is reviewing; what it must not be able to do is
+/// REWRITE the plan, which is [`put_graph`]'s gate.
+pub async fn read_graph(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(sdk): Extension<SdkAuthContext>,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+) -> ServerResult<Response> {
+    ensure_sdk_task(&sdk, &task_id)?;
+    let path = graph_path(&state, &tenant_ctx, &task_id).await?;
+    let lock = loop_state_lock(&path)?;
+    let _guard = lock.lock().await;
+    let mut document = read_graph_document(&path).await?;
+    if advance_graph(&state, &tenant_ctx, &task_id, &mut document).await? {
+        write_graph_document(&path, &document).await?;
+    }
+
+    let etag = graph_etag(&document.graph)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::ETAG,
+        HeaderValue::from_str(&etag)
+            .map_err(|err| ServerError::Internal(format!("invalid ETag: {err}")))?,
+    );
+    let convergence = crate::task_graph::convergence(&document);
+    Ok((
+        StatusCode::OK,
+        headers,
+        Json(GraphReadResponse {
+            graph: document.graph,
+            etag,
+            nodes: document.nodes,
+            halted: document.halted,
+            convergence,
+        }),
+    )
+        .into_response())
+}
+
+/// `PUT /api/v1/tasks/{id}/graph` — submit the plan.
+///
+/// **Role-gated to `{manager, supervisor}`**, unlike `submitResult`. The
+/// difference is what the write reaches: `submitResult` writes the calling
+/// session's own record, while this replaces the plan every other session in
+/// the task will be scheduled by. A prompt-injected reviewer that could
+/// `putGraph` would be able to delete the reviewers that disagree with it.
+pub async fn put_graph(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(sdk): Extension<SdkAuthContext>,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ServerResult<Response> {
+    ensure_sdk_task(&sdk, &task_id)?;
+    ensure_sdk_role(&sdk, &["manager", "supervisor"], "putGraph")?;
+
+    let graph = match crate::task_graph::parse_and_validate(&body) {
+        Ok(graph) => graph,
+        Err(err) => return Ok(graph_rejection(err.into_rejection())),
+    };
+
+    let path = graph_path(&state, &tenant_ctx, &task_id).await?;
+    let lock = loop_state_lock(&path)?;
+    let _guard = lock.lock().await;
+    let existing = read_graph_document(&path).await?;
+    let current_etag = graph_etag(&existing.graph)?;
+    let if_match = headers
+        .get(header::IF_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| ServerError::BadRequest("If-Match header is required".to_string()))?;
+    if if_match.trim() != "*" && if_match.trim() != current_etag {
+        return Err(ServerError::PreconditionFailed(format!(
+            "If-Match '{}' does not match current graph ETag '{}'",
+            if_match.trim(),
+            current_etag
+        )));
+    }
+
+    // A new plan is a new round. Node state from the previous plan is NOT
+    // carried over even where ids collide: iteration is expressed by submitting
+    // a new graph, and silently inheriting a `succeeded` from the last round
+    // would make round two's reviewer clean before it ran.
+    let mut document = crate::task_graph::GraphDocument::initial(graph);
+    advance_graph(&state, &tenant_ctx, &task_id, &mut document).await?;
+    write_graph_document(&path, &document).await?;
+
+    let etag = graph_etag(&document.graph)?;
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::ETAG,
+        HeaderValue::from_str(&etag)
+            .map_err(|err| ServerError::Internal(format!("invalid ETag: {err}")))?,
+    );
+    let convergence = crate::task_graph::convergence(&document);
+    Ok((
+        StatusCode::OK,
+        resp_headers,
+        Json(GraphWriteResponse {
+            etag,
+            nodes: document.nodes,
+            halted: document.halted,
+            convergence,
+        }),
     )
         .into_response())
 }
@@ -1626,6 +1968,30 @@ fn ensure_sdk_task(sdk: &SdkAuthContext, task_id: &str) -> ServerResult<()> {
     }
 }
 
+/// The first ROLE gate on the SDK surface.
+///
+/// Everything else on this surface is bounded by scope — the token names one
+/// task, and a handler may only touch that task. That is the right bound for
+/// almost every capability, and `submit_result` documents at length why a role
+/// gate there would buy nothing. `putGraph` is the exception because of what it
+/// reaches: not the caller's own record but the PLAN every sibling session in
+/// the task is scheduled by.
+///
+/// An ALLOWLIST, not a denylist, and that direction is the point: a role
+/// nothing in the vocabulary defines must be refused rather than admitted by
+/// having escaped enumeration.
+fn ensure_sdk_role(sdk: &SdkAuthContext, allowed: &[&str], capability: &str) -> ServerResult<()> {
+    if allowed.iter().any(|role| *role == sdk.role) {
+        Ok(())
+    } else {
+        Err(ServerError::Forbidden(format!(
+            "{capability} is limited to {}; this token's role is '{}'",
+            allowed.join(", "),
+            sdk.role
+        )))
+    }
+}
+
 async fn task_record(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -1744,7 +2110,7 @@ fn default_runtime() -> RuntimeConfig {
     }
 }
 
-fn validate_sub_session_role(role: &str) -> ServerResult<()> {
+pub(crate) fn validate_sub_session_role(role: &str) -> ServerResult<()> {
     match role {
         "implementation" | "coordinator" | "reviewer" | "supervisor" | "research" | "planning"
         | "synthesizer" => Ok(()),
