@@ -310,6 +310,13 @@ impl AskService for CliAskService {
                 duration_ms: result.duration_ms,
                 error: result.error,
                 conversation_id: result.conversation_id,
+                // Shape is not this layer's business. Neither transport the
+                // fan-out has — a browser chat session, an agent CLI — exposes a
+                // response-format knob, so the schema is enforced where the ONE
+                // validator lives: `ah_rest_server::output_schema`, called by the
+                // `/ask` handler after this returns. Filling `value` here would
+                // be a second validator disagreeing with the first.
+                value: None,
             })
             .collect();
 

@@ -37,6 +37,7 @@ static LOOP_STATE_LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>
 
 const SDK_CAPABILITIES: &[&str] = &[
     "spawnSession",
+    "submitResult",
     "pauseSession",
     "resumeSession",
     "stopSession",
@@ -122,6 +123,40 @@ pub struct SpawnSubSessionRequest {
     metadata: Value,
     #[serde(default)]
     timeout_minutes: Option<u64>,
+    /// The shape this session's result must have
+    /// (`Task-Orchestration-SDK.md` §"Structured results").
+    ///
+    /// Declaring it here rather than asserting it afterwards is the point: the
+    /// server validates `submitResult` synchronously against it and hands the
+    /// errors back to the session while it is still running, so the agent
+    /// repairs in the context that produced the output.
+    #[serde(default)]
+    output_schema: Option<Value>,
+    /// How many rejected submissions this session may make before it fails.
+    ///
+    /// Defaults to [`crate::output_schema::DEFAULT_OUTPUT_REPAIR_ATTEMPTS`].
+    #[serde(default)]
+    output_repair_attempts: Option<u32>,
+}
+
+/// `POST /api/v1/sessions/{id}/result` body — any JSON the session produced.
+///
+/// Deliberately `Value` rather than a typed envelope: what a result IS, is
+/// whatever the spawner's `outputSchema` says. A wrapper here would be a second
+/// schema nobody declared.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmitResultAccepted {
+    accepted: bool,
+}
+
+/// The `422` body: the concrete failing paths, and what budget is left.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmitResultRejected {
+    accepted: bool,
+    errors: Vec<crate::output_schema::SchemaViolation>,
+    attempts_remaining: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -327,7 +362,26 @@ pub async fn spawn_sub_session(
         .or_else(|| template.map(|session| session.workspace.mount_path.clone()))
         .unwrap_or_else(|| ".".to_string());
 
+    // A declared schema is compiled HERE, where the caller declared it. A schema
+    // nobody can evaluate must not become the sub-session's problem to discover
+    // at submission time — that would fail the session that obeyed it and say
+    // nothing about the request that was actually wrong.
+    if let Some(schema) = request.output_schema.as_ref() {
+        crate::output_schema::compile(schema).map_err(|err| {
+            ServerError::BadRequest(format!("outputSchema is not a valid JSON Schema: {err}"))
+        })?;
+    }
+    if request.output_repair_attempts.is_some() && request.output_schema.is_none() {
+        return Err(ServerError::BadRequest(
+            "outputRepairAttempts has no meaning without an outputSchema".to_string(),
+        ));
+    }
+
     let mut labels = request.labels;
+    // Strip the labels the SERVER owns. A spawner that could pre-write its
+    // child's `sdk.result` would be manufacturing the child's verdict, which is
+    // exactly what a declared shape exists to prevent.
+    labels.retain(|key, _| !crate::output_schema::is_server_owned_label(key));
     labels.insert("sdk.role".to_string(), request.role.clone());
     if let Some(timeout_minutes) = request.timeout_minutes {
         labels.insert(
@@ -339,6 +393,19 @@ pub async fn spawn_sub_session(
         labels.insert(
             "sdk.metadata".to_string(),
             serde_json::to_string(&request.metadata).unwrap_or_else(|_| "{}".to_string()),
+        );
+    }
+    if let Some(schema) = request.output_schema.as_ref() {
+        labels.insert(
+            crate::output_schema::OUTPUT_SCHEMA_LABEL.to_string(),
+            schema.to_string(),
+        );
+        labels.insert(
+            crate::output_schema::OUTPUT_REPAIR_ATTEMPTS_LABEL.to_string(),
+            request
+                .output_repair_attempts
+                .unwrap_or(crate::output_schema::DEFAULT_OUTPUT_REPAIR_ATTEMPTS)
+                .to_string(),
         );
     }
 
@@ -500,8 +567,242 @@ pub async fn spawn_sub_session(
             head_snapshot: None,
             prompt: Some(prompt),
             labels: session.task.labels,
+            // A session that has not run cannot have produced anything.
+            result: None,
         }),
     ))
+}
+
+/// `POST /api/v1/sessions/{id}/result` — a session declares what it produced.
+///
+/// The CALLEE's end of `Task-Orchestration-SDK.md` §"Structured results".
+///
+/// **Synchronous by design.** When the session was spawned with an
+/// `outputSchema`, the body is validated before this call returns and a failure
+/// comes back as `422` carrying the concrete failing paths — *to the session
+/// that is still running*. That is the whole design: the agent repairs its own
+/// output in the context that produced it. The alternative shape, spawning a
+/// repair session, is strictly worse — a fresh session has to reconstruct why
+/// the shape was wrong from a transcript it never saw.
+///
+/// **Bounded, then terminal.** Rejections are counted against the session's
+/// `outputRepairAttempts` (default two, the same bound and the same
+/// errors-fed-back-verbatim shape as M9's voice-lint repair). When the budget is
+/// exhausted the session terminates `failed` with reason
+/// [`crate::output_schema::OUTPUT_SCHEMA_UNSATISFIED`] — never `succeeded` with
+/// an absent result, because a Manager reading `result == null` on a `succeeded`
+/// session cannot tell "produced nothing" from "produced garbage", and only the
+/// second must stop a campaign.
+///
+/// **Not role-gated, deliberately.** The only record this writes is the calling
+/// session's own. A prompt-injected implementer can lie about its own result —
+/// which it could already do in prose — but the path check in
+/// [`crate::sdk_auth`] keeps it inside its own task, and the schema keeps the
+/// lie in a shape the Manager can reason about. A role gate here would buy
+/// nothing and would push a reviewer into laundering its verdict through a
+/// manager session.
+pub async fn submit_result(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(sdk): Extension<SdkAuthContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Json(body): Json<Value>,
+) -> ServerResult<Response> {
+    // Belt and braces: the SDK middleware already refused a session belonging to
+    // another task, but this handler must never depend on middleware ordering to
+    // stop a cross-task write.
+    let session_ids = task_sessions(&state, &tenant_ctx, &sdk.task_id)
+        .await?
+        .into_iter()
+        .map(|session| session.id)
+        .collect::<HashSet<_>>();
+    if !session_ids.contains(&session_id) {
+        return Err(ServerError::Forbidden(
+            "a session may only submit a result for its own task".to_string(),
+        ));
+    }
+
+    let mut internal = state
+        .session_store
+        .get_session_for_tenant(&session_id, tenant_ctx.org_id().as_ref(), false)
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to load session: {err}")))?
+        .ok_or_else(|| ServerError::SessionNotFound(session_id.clone()))?;
+
+    // A session that has ended cannot still be producing. Without this, a
+    // session already terminated `output_schema_unsatisfied` could submit a
+    // conforming body afterwards and quietly clear its own failure reason —
+    // turning "never satisfied its schema" back into a clean record after the
+    // fact, which is precisely the distinction M16's failure semantics rest on.
+    if matches!(
+        internal.session.status,
+        SessionStatus::Completed
+            | SessionStatus::Failed
+            | SessionStatus::Cancelled
+            | SessionStatus::Stopped
+    ) {
+        return Err(ServerError::Conflict(format!(
+            "session {session_id} has already ended ({}); a result is submitted by a \
+             running session, not written to a finished one",
+            internal.session.status
+        )));
+    }
+
+    let declared = internal
+        .session
+        .task
+        .labels
+        .get(crate::output_schema::OUTPUT_SCHEMA_LABEL)
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+
+    // No declared shape: any JSON is the result, recorded as submitted. A
+    // session whose spawner asked for nothing in particular still has somewhere
+    // to put its answer, and that answer is still read from a field rather than
+    // parsed out of prose.
+    let Some(schema) = declared else {
+        record_result(&state, &mut internal, body).await?;
+        return Ok((
+            StatusCode::OK,
+            Json(SubmitResultAccepted { accepted: true }),
+        )
+            .into_response());
+    };
+
+    let budget = internal
+        .session
+        .task
+        .labels
+        .get(crate::output_schema::OUTPUT_REPAIR_ATTEMPTS_LABEL)
+        .and_then(|raw| raw.parse::<u32>().ok())
+        .unwrap_or(crate::output_schema::DEFAULT_OUTPUT_REPAIR_ATTEMPTS);
+    let used = internal
+        .session
+        .task
+        .labels
+        .get(crate::output_schema::OUTPUT_ATTEMPTS_USED_LABEL)
+        .and_then(|raw| raw.parse::<u32>().ok())
+        .unwrap_or(0);
+
+    match crate::output_schema::validate(&schema, &body) {
+        Ok(()) => {
+            record_result(&state, &mut internal, body).await?;
+            Ok((
+                StatusCode::OK,
+                Json(SubmitResultAccepted { accepted: true }),
+            )
+                .into_response())
+        }
+        Err(errors) => {
+            let used = used + 1;
+            let attempts_remaining = budget.saturating_sub(used);
+            if attempts_remaining == 0 {
+                terminate_output_schema_unsatisfied(&state, &mut internal, used, &errors).await?;
+            } else {
+                internal.session.task.labels.insert(
+                    crate::output_schema::OUTPUT_ATTEMPTS_USED_LABEL.to_string(),
+                    used.to_string(),
+                );
+                internal.touch();
+                state.session_store.update_session(&session_id, &internal).await.map_err(
+                    |err| ServerError::Internal(format!("failed to record repair attempt: {err}")),
+                )?;
+            }
+
+            Ok((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(SubmitResultRejected {
+                    accepted: false,
+                    errors,
+                    attempts_remaining,
+                }),
+            )
+                .into_response())
+        }
+    }
+}
+
+/// Store a validated result on the session's own record.
+async fn record_result(
+    state: &AppState,
+    internal: &mut InternalSession,
+    value: Value,
+) -> ServerResult<()> {
+    let session_id = internal.session.id.clone();
+    internal.session.task.labels.insert(
+        crate::output_schema::RESULT_LABEL.to_string(),
+        value.to_string(),
+    );
+    // A conforming submission clears the repair counter and any earlier
+    // failure verdict: the session DID satisfy its schema, and a stale
+    // `output_schema_unsatisfied` beside a present result would be a lie.
+    internal
+        .session
+        .task
+        .labels
+        .remove(crate::output_schema::OUTPUT_ATTEMPTS_USED_LABEL);
+    internal.session.task.labels.remove(crate::output_schema::FAILURE_REASON_LABEL);
+    internal.touch();
+    state
+        .session_store
+        .update_session(&session_id, internal)
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to record session result: {err}")))
+}
+
+/// End a session that never produced a conforming result.
+///
+/// `failed`, with the reason named. The status is what M16's failure semantics
+/// read, so it must not be `succeeded`-with-nothing under any path.
+async fn terminate_output_schema_unsatisfied(
+    state: &AppState,
+    internal: &mut InternalSession,
+    attempts_used: u32,
+    errors: &[crate::output_schema::SchemaViolation],
+) -> ServerResult<()> {
+    let session_id = internal.session.id.clone();
+    let now = chrono::Utc::now();
+    internal.session.task.labels.insert(
+        crate::output_schema::OUTPUT_ATTEMPTS_USED_LABEL.to_string(),
+        attempts_used.to_string(),
+    );
+    internal.session.task.labels.insert(
+        crate::output_schema::FAILURE_REASON_LABEL.to_string(),
+        crate::output_schema::OUTPUT_SCHEMA_UNSATISFIED.to_string(),
+    );
+    // No result: an unsatisfied schema leaves the field ABSENT rather than
+    // holding the last rejected body, so nothing downstream can read a value the
+    // server refused.
+    internal.session.task.labels.remove(crate::output_schema::RESULT_LABEL);
+    internal.session.status = SessionStatus::Failed;
+    internal.session.ended_at = Some(now);
+    internal.touch_at(now);
+    let failed = ah_rest_api_contract::SessionEvent::status(
+        SessionStatus::Failed,
+        now.timestamp_millis() as u64,
+    );
+    internal.events.push(failed.clone());
+    // Also through the store's own event log: `GET /tasks/{id}/sessions`
+    // reconciles a session's reported status from the events, so a status
+    // written only onto the record would be silently overwritten by the last
+    // event — a session that is `failed` in the row and `running` on the wire.
+    if let Err(err) = state.session_store.add_session_event(&session_id, failed).await {
+        tracing::warn!(
+            session_id = %session_id,
+            error = %err,
+            "could not append the output-schema failure status event"
+        );
+    }
+    tracing::warn!(
+        session_id = %session_id,
+        reason = crate::output_schema::OUTPUT_SCHEMA_UNSATISFIED,
+        errors = %crate::output_schema::violations_text(errors),
+        "session exhausted its output repair attempts"
+    );
+    state
+        .session_store
+        .update_session(&session_id, internal)
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to fail the session: {err}")))
 }
 
 pub async fn read_loop_state(
@@ -870,9 +1171,31 @@ pub async fn ask(
     // no profile authenticated. `Internal` would flatten all of those to
     // "Internal server error" and strand the loop author with nothing to act
     // on, so the cause is reported.
+    // A declared shape is compiled before a single provider is reached: an
+    // unusable schema is the caller's mistake, and discovering it after the
+    // fan-out has spent money would charge them for it.
+    if let Some(schema) = request.schema.as_ref() {
+        crate::output_schema::compile(schema).map_err(|err| {
+            ServerError::BadRequest(format!("ask schema is not a valid JSON Schema: {err}"))
+        })?;
+    }
+
     let started_at = chrono::Utc::now();
     let clock = std::time::Instant::now();
-    let results = state.ask_service.ask(&request).await.map_err(ServerError::ServiceUnavailable)?;
+    let mut dispatch = request.clone();
+    if let Some(schema) = request.schema.as_ref() {
+        dispatch
+            .prompt
+            .push_str(&crate::output_schema::structured_output_instruction(schema));
+    }
+    let mut results = state
+        .ask_service
+        .ask(&dispatch)
+        .await
+        .map_err(ServerError::ServiceUnavailable)?;
+    if let Some(schema) = request.schema.as_ref() {
+        enforce_ask_schema(&state, &request, schema, &mut results).await;
+    }
     let elapsed_ms = clock.elapsed().as_millis() as u64;
 
     // Book the ask against its task as a nested session. Best-effort by
@@ -903,6 +1226,117 @@ pub async fn ask(
         asks_spent: spent,
         ask_limit: state.ask_accounting.limit(),
     }))
+}
+
+/// Hold every provider's answer to the declared schema, repairing in place.
+///
+/// Runs on THIS side of the SDK boundary, using the same validator
+/// `submitResult` uses ([`crate::output_schema`]), so an answer accepted by one
+/// surface cannot be rejected by the other.
+///
+/// Per provider, and never as a fan-out-wide verdict: a provider whose answer
+/// did not validate is re-asked with the validator's own words fed back — the
+/// bounded, errors-verbatim shape M9's voice-lint repair established — and if it
+/// still cannot comply it is reported as a result carrying `error`. Its siblings
+/// keep their validated values. Three of four answering in shape is a success
+/// that names the one that could not; the alternative, throwing the whole
+/// fan-out away, discards three answers the caller already paid for.
+async fn enforce_ask_schema(
+    state: &AppState,
+    original: &crate::ask_service::AskRequest,
+    schema: &Value,
+    results: &mut [crate::ask_service::AskProviderResult],
+) {
+    let budget = original
+        .schema_repair_attempts
+        .unwrap_or(crate::output_schema::DEFAULT_OUTPUT_REPAIR_ATTEMPTS);
+
+    for result in results.iter_mut() {
+        // A provider that already failed for its OWN reasons — down, timed out,
+        // unauthenticated — is not a schema failure and must keep its message.
+        if result.error.is_some() {
+            continue;
+        }
+
+        let mut content = result.content.clone();
+        let mut attempt = 0u32;
+        loop {
+            let parsed = crate::output_schema::extract_json(&content);
+            let violations = match parsed.as_ref() {
+                Some(value) => match crate::output_schema::validate(schema, value) {
+                    Ok(()) => {
+                        result.content = content;
+                        result.value = parsed;
+                        break;
+                    }
+                    Err(violations) => violations,
+                },
+                None => vec![crate::output_schema::SchemaViolation {
+                    path: "/".to_string(),
+                    message: "the answer contained no JSON document".to_string(),
+                }],
+            };
+
+            if attempt >= budget {
+                result.error = Some(format!(
+                    "provider could not satisfy the requested schema after \
+                     {budget} repair attempt(s):\n{}",
+                    crate::output_schema::violations_text(&violations)
+                ));
+                result.value = None;
+                result.content = content;
+                break;
+            }
+            attempt += 1;
+
+            let mut repair = original.clone();
+            repair.prompt = crate::output_schema::structured_output_repair_instruction(
+                &original.prompt,
+                schema,
+                &content,
+                &violations,
+            );
+            // Re-ask THIS provider, by name. Keying the repair on content — the
+            // provider that failed — rather than on position keeps a fan-out's
+            // repairs independent of the order its answers arrived in.
+            repair.include = vec![result.provider.clone()];
+            repair.exclude = Vec::new();
+            repair.all = false;
+            repair.service = None;
+
+            match state.ask_service.ask(&repair).await {
+                Ok(retry) => {
+                    match retry.into_iter().find(|entry| entry.provider == result.provider) {
+                        Some(entry) if entry.error.is_none() => content = entry.content,
+                        Some(entry) => {
+                            result.error = Some(format!(
+                                "provider failed while repairing its answer to the requested \
+                             schema: {}",
+                                entry.error.unwrap_or_else(|| "unknown error".to_string())
+                            ));
+                            result.value = None;
+                            result.content = content;
+                            break;
+                        }
+                        None => {
+                            result.error = Some(
+                                "provider did not answer the schema-repair re-ask".to_string(),
+                            );
+                            result.value = None;
+                            result.content = content;
+                            break;
+                        }
+                    }
+                }
+                Err(err) => {
+                    result.error = Some(format!("schema repair could not be attempted: {err}"));
+                    result.value = None;
+                    result.content = content;
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// Register one ask as a nested session of its task.
@@ -1808,6 +2242,8 @@ mod tests {
             labels: HashMap::new(),
             metadata: Value::Null,
             timeout_minutes: None,
+            output_schema: None,
+            output_repair_attempts: None,
         };
 
         let error = spawn_sub_session(
@@ -1847,6 +2283,284 @@ mod tests {
                 .as_deref(),
             Some(task_id),
             "the team-owned SDK child must retain its task link"
+        );
+    }
+
+    /// Build a task with a database-backed session store, ready to spawn into.
+    async fn structured_result_fixture(task_id: &str) -> (AppState, TenantContext) {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        state.session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&state.db)));
+        let tenant = TenantContext::default();
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status) VALUES (?, 'SDK org', 'sdk-org', 'active') \
+             ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(tenant.org_id().as_str())
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+        TaskStore::for_database(state.db.as_ref(), &tenant)
+            .create(&CreateTaskParams {
+                id: Some(TaskId(task_id.to_string())),
+                prompt: "a task whose sub-sessions declare their output".to_string(),
+                workspace_path: None,
+                created_by_user_id: None,
+            })
+            .await
+            .unwrap();
+        (state, tenant)
+    }
+
+    fn verdict_schema() -> Value {
+        serde_json::json!({
+            "type": "object",
+            "required": ["findings"],
+            "properties": {
+                "findings": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                }
+            }
+        })
+    }
+
+    fn sdk_context(task_id: &str, tenant: &TenantContext, role: &str) -> SdkAuthContext {
+        SdkAuthContext {
+            task_id: task_id.to_string(),
+            org_id: Some(tenant.org_id().as_str().to_string()),
+            active_team_id: None,
+            subject: format!("session:{role}"),
+            role: role.to_string(),
+        }
+    }
+
+    fn spawn_request(output_schema: Option<Value>, prompt: &str) -> SpawnSubSessionRequest {
+        SpawnSubSessionRequest {
+            role: "reviewer".to_string(),
+            prompt: prompt.to_string(),
+            agent: None,
+            parent_session_ids: Vec::new(),
+            continues_from: None,
+            compaction_prompt: None,
+            labels: HashMap::new(),
+            metadata: Value::Null,
+            timeout_minutes: None,
+            output_schema,
+            output_repair_attempts: None,
+        }
+    }
+
+    /// `submitResult` is NOT role-gated, and this is ASSERTED rather than merely
+    /// omitted from the code.
+    ///
+    /// The spec's reasoning: the call writes only the CALLING session's own
+    /// record, so a role gate buys nothing — a prompt-injected implementer can
+    /// lie about its own result exactly as it could already lie in prose — while
+    /// costing plenty, because a reviewer that could not record its own verdict
+    /// would have to launder it through a manager session. What bounds the call
+    /// is the task check, exercised by
+    /// [`submit_result_refuses_a_session_from_another_task`].
+    ///
+    /// Every role a token can carry is tried, INCLUDING one no role vocabulary
+    /// defines, because a future author adding a gate would most plausibly write
+    /// an allowlist and this test must fail for that too.
+    #[tokio::test]
+    async fn submit_result_is_not_role_gated() {
+        let task_id = "sdk-structured-result-roles";
+        let (state, tenant) = structured_result_fixture(task_id).await;
+
+        for role in [
+            "manager",
+            "supervisor",
+            "reviewer",
+            "implementation",
+            "research",
+            "planning",
+            "coordinator",
+            "a-role-no-vocabulary-defines",
+        ] {
+            let sdk = sdk_context(task_id, &tenant, role);
+            let (_, Json(child)) = spawn_sub_session(
+                Extension(tenant.clone()),
+                Extension(sdk.clone()),
+                State(state.clone()),
+                Path(task_id.to_string()),
+                Json(spawn_request(
+                    Some(verdict_schema()),
+                    &format!("review, as a {role} would spawn it"),
+                )),
+            )
+            .await
+            .expect("spawn is not what is under test here");
+
+            let response = submit_result(
+                Extension(tenant.clone()),
+                Extension(sdk),
+                State(state.clone()),
+                Path(child.id.clone()),
+                Json(serde_json::json!({"findings": []})),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("role {role} was refused: {err}"));
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "role {role} must be able to record its own session's result"
+            );
+        }
+    }
+
+    /// What DOES bound `submitResult`: the session must belong to the token's
+    /// own task. This is the check a role gate would have been a poor proxy for.
+    #[tokio::test]
+    async fn submit_result_refuses_a_session_from_another_task() {
+        let task_id = "sdk-structured-result-own-task";
+        let (state, tenant) = structured_result_fixture(task_id).await;
+        TaskStore::for_database(state.db.as_ref(), &tenant)
+            .create(&CreateTaskParams {
+                id: Some(TaskId("sdk-structured-result-other-task".to_string())),
+                prompt: "a task belonging to someone else".to_string(),
+                workspace_path: None,
+                created_by_user_id: None,
+            })
+            .await
+            .unwrap();
+
+        let (_, Json(child)) = spawn_sub_session(
+            Extension(tenant.clone()),
+            Extension(sdk_context(task_id, &tenant, "manager")),
+            State(state.clone()),
+            Path(task_id.to_string()),
+            Json(spawn_request(
+                Some(verdict_schema()),
+                "a child of the FIRST task",
+            )),
+        )
+        .await
+        .expect("spawn under the first task");
+
+        // A token for the OTHER task, in the most privileged role there is.
+        let error = submit_result(
+            Extension(tenant.clone()),
+            Extension(sdk_context(
+                "sdk-structured-result-other-task",
+                &tenant,
+                "supervisor",
+            )),
+            State(state.clone()),
+            Path(child.id.clone()),
+            Json(serde_json::json!({"findings": []})),
+        )
+        .await
+        .expect_err("a token for another task must not write this session's result");
+        assert_eq!(
+            error.to_problem().status,
+            Some(StatusCode::FORBIDDEN.as_u16())
+        );
+    }
+
+    /// A spawner must not be able to pre-write its child's result.
+    ///
+    /// The declared shape exists so a Manager reads a verdict instead of parsing
+    /// one. A caller-writable `sdk.result` label would let the spawner
+    /// MANUFACTURE the verdict it is about to read — the same failure the
+    /// milestone exists to close, arriving by a shorter route.
+    #[tokio::test]
+    async fn a_spawner_cannot_pre_write_its_child_result() {
+        let task_id = "sdk-structured-result-no-preseed";
+        let (state, tenant) = structured_result_fixture(task_id).await;
+
+        let mut labels = HashMap::new();
+        labels.insert(
+            crate::output_schema::RESULT_LABEL.to_string(),
+            serde_json::json!({"findings": []}).to_string(),
+        );
+        labels.insert(
+            crate::output_schema::FAILURE_REASON_LABEL.to_string(),
+            "definitely-not".to_string(),
+        );
+        labels.insert("subsystem".to_string(), "kept".to_string());
+
+        let mut request = spawn_request(
+            Some(verdict_schema()),
+            "a child whose spawner tried to fill in its verdict",
+        );
+        request.labels = labels;
+
+        let (_, Json(child)) = spawn_sub_session(
+            Extension(tenant.clone()),
+            Extension(sdk_context(task_id, &tenant, "manager")),
+            State(state.clone()),
+            Path(task_id.to_string()),
+            Json(request),
+        )
+        .await
+        .expect("spawn");
+
+        assert!(
+            !child.labels.contains_key(crate::output_schema::RESULT_LABEL),
+            "a spawner wrote its child's result: {:?}",
+            child.labels
+        );
+        assert!(
+            !child.labels.contains_key(crate::output_schema::FAILURE_REASON_LABEL),
+            "a spawner wrote its child's failure reason: {:?}",
+            child.labels
+        );
+        assert_eq!(
+            child.labels.get("subsystem").map(String::as_str),
+            Some("kept"),
+            "stripping the server's own labels must not strip the caller's"
+        );
+        assert_eq!(
+            child.result, None,
+            "a session that has not run has produced nothing"
+        );
+    }
+
+    /// A schema nobody can evaluate is refused where the CALLER declared it.
+    #[tokio::test]
+    async fn a_sub_session_cannot_declare_an_uncompilable_schema() {
+        let task_id = "sdk-structured-result-bad-schema";
+        let (state, tenant) = structured_result_fixture(task_id).await;
+
+        let error = spawn_sub_session(
+            Extension(tenant.clone()),
+            Extension(sdk_context(task_id, &tenant, "manager")),
+            State(state.clone()),
+            Path(task_id.to_string()),
+            Json(spawn_request(
+                Some(serde_json::json!({"type": "not-a-type"})),
+                "review",
+            )),
+        )
+        .await
+        .expect_err("an uncompilable schema is a request error");
+        assert_eq!(
+            error.to_problem().status,
+            Some(StatusCode::BAD_REQUEST.as_u16())
+        );
+
+        // A repair budget without a shape to repair towards is a caller mistake
+        // worth naming rather than silently ignoring.
+        let mut orphan_budget = spawn_request(None, "review");
+        orphan_budget.output_repair_attempts = Some(5);
+        let error = spawn_sub_session(
+            Extension(tenant.clone()),
+            Extension(sdk_context(task_id, &tenant, "manager")),
+            State(state.clone()),
+            Path(task_id.to_string()),
+            Json(orphan_budget),
+        )
+        .await
+        .expect_err("a repair budget without a schema is meaningless");
+        assert_eq!(
+            error.to_problem().status,
+            Some(StatusCode::BAD_REQUEST.as_u16())
         );
     }
 }

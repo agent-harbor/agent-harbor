@@ -215,12 +215,18 @@ timeline:
       - assistant:
           - relativeTime: 10
             content: |
-              - STATUS: ACCEPT
-                SEVERITY: high
-                LOCATION: Architecture.md
-                SECTION: Reliability
-                SUMMARY: Define retry budgets.
-                INSTRUCTION: Specify bounded retries with exponential backoff.
+              {
+                "findings": [
+                  {
+                    "status": "ACCEPT",
+                    "severity": "high",
+                    "location": "Architecture.md",
+                    "section": "Reliability",
+                    "summary": "Define retry budgets.",
+                    "instruction": "Specify bounded retries with exponential backoff."
+                  }
+                ]
+              }
   - *triage_accept_in
   - *triage_accept_out
   - *triage_accept_in
@@ -254,12 +260,7 @@ timeline:
       - assistant:
           - relativeTime: 10
             content: |
-              - STATUS: ALREADY_PRESENT
-                SEVERITY: low
-                LOCATION: Architecture.md
-                SECTION: Reliability
-                SUMMARY: No new findings.
-                INSTRUCTION: None.
+              { "findings": [] }
   - *triage_clean_in
   - *triage_clean_out
   - *triage_clean_in

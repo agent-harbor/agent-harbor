@@ -1,0 +1,145 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# `POST /api/v1/ask` with a declared `schema` — M15, through the MITM seam.
+#
+# Only the LLM PROVIDER is mocked. The agent is the real CLI, pinned at
+# `llm-api-proxy test-server` loaded with this file, and the server-side schema
+# enforcement (`ah_rest_server::output_schema`) runs for real on top of it. So
+# the three outcomes the milestone names are produced by a real provider round
+# trip rather than by a stub:
+#
+#   OK      the answer is in shape on the first turn      -> `value`, no error
+#   REPAIR  the first answer is out of shape, and the      -> `value`, no error
+#           re-ask carrying the validator's own words
+#           comes back in shape
+#   NEVER   no answer is ever in shape                     -> `error`, no value
+#
+# Roles are keyed on a marker the DRIVER puts in each prompt, never on arrival
+# order: the three asks are independent round trips and a repair re-ask lands
+# between them (`E2E-Orchestration-SDK-Testing-Design.md` §"The determinism
+# rule").
+#
+# Every turn of a role is IDENTICAL, which is what makes the file robust against
+# the agent's own housekeeping requests. Claude Code asks the provider to title
+# its session from inside the live session, so one ask can consume more than one
+# turn of its role; with identical turns it does not matter which request gets
+# which one. A role that runs out answers empty, which fails legibly.
+
+name: ask-schema
+description: ask with a declared output shape — in-shape, repaired, and never in shape
+
+server:
+  mode: mock
+  roles:
+    # The repair re-ask carries the ORIGINAL prompt (so the caller's marker is
+    # still there) PLUS the validator's words, which is what separates it from
+    # the first attempt.
+    shape_ok:
+      promptContains: 'ASK-SCHEMA-CASE-OK'
+    shape_repair_first:
+      promptContains: 'ASK-SCHEMA-CASE-REPAIR'
+      promptExcludes: 'did not satisfy the required'
+    shape_repair_retry:
+      promptContains: ['ASK-SCHEMA-CASE-REPAIR', 'did not satisfy the required']
+    shape_never:
+      promptContains: 'ASK-SCHEMA-CASE-NEVER'
+
+timeline:
+  - &ok_in
+    role: shape_ok
+    userInputs:
+      - relativeTime: 0
+        input: 'ASK-SCHEMA-CASE-OK'
+  - &ok_out
+    role: shape_ok
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: '{ "category": "flake", "confidence": 0.5 }'
+  - *ok_in
+  - *ok_out
+  - *ok_in
+  - *ok_out
+  - *ok_in
+  - *ok_out
+  - *ok_in
+  - *ok_out
+  - *ok_in
+  - *ok_out
+
+  # Out of shape: `cosmic-ray` is not in the enum and 4 is above the maximum, so
+  # BOTH declared fields fail and the repair has two concrete paths to name.
+  - &repair_in
+    role: shape_repair_first
+    userInputs:
+      - relativeTime: 0
+        input: 'ASK-SCHEMA-CASE-REPAIR'
+  - &repair_out
+    role: shape_repair_first
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Sure — I would call that { "category": "cosmic-ray", "confidence": 4 }.'
+  - *repair_in
+  - *repair_out
+  - *repair_in
+  - *repair_out
+  - *repair_in
+  - *repair_out
+  - *repair_in
+  - *repair_out
+  - *repair_in
+  - *repair_out
+
+  - &retry_in
+    role: shape_repair_retry
+    userInputs:
+      - relativeTime: 0
+        input: 'did not satisfy the required'
+  - &retry_out
+    role: shape_repair_retry
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: "```json\n{ \"category\": \"regression\", \"confidence\": 0.25 }\n```"
+  - *retry_in
+  - *retry_out
+  - *retry_in
+  - *retry_out
+  - *retry_in
+  - *retry_out
+  - *retry_in
+  - *retry_out
+  - *retry_in
+  - *retry_out
+
+  - &never_in
+    role: shape_never
+    userInputs:
+      - relativeTime: 0
+        input: 'ASK-SCHEMA-CASE-NEVER'
+  - &never_out
+    role: shape_never
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'I only answer in prose, and I have no opinion on the category.'
+  - *never_in
+  - *never_out
+  - *never_in
+  - *never_out
+  - *never_in
+  - *never_out
+  - *never_in
+  - *never_out
+  - *never_in
+  - *never_out
+  - *never_in
+  - *never_out
+  - *never_in
+  - *never_out
+  - *never_in
+  - *never_out
+  - *never_in
+  - *never_out

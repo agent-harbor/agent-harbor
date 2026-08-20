@@ -2918,6 +2918,7 @@ dependencies = [
  "hex",
  "httpdate",
  "hyper 1.10.1",
+ "jsonschema 0.29.1",
  "jsonwebtoken 10.4.0",
  "lettre",
  "libc",

@@ -33,19 +33,6 @@ vi.mock('../loops/ask.js', () => ({
     return '["full-spec"]\n';
   },
   askOne: async (prompt: string) => {
-    if (prompt.includes('Un-primed Triage')) {
-      return {
-        provider: 'mock',
-        content: [
-          '- STATUS: ACCEPT',
-          '  SEVERITY: high',
-          '  LOCATION: Nowhere.md',
-          '  SECTION: Reliability',
-          '  SUMMARY: Define retry budgets.',
-          '  INSTRUCTION: Specify bounded retries.',
-        ].join('\n'),
-      };
-    }
     if (prompt.includes('Frame Challenge')) {
       return { provider: 'mock', content: '{ "openChallenges": [] }' };
     }
@@ -53,6 +40,30 @@ vi.mock('../loops/ask.js', () => ({
       provider: 'mock',
       content: 'The `retry_budget_policy` needs a bound on `attempt_ceiling`.\n',
     };
+  },
+  // The triage and frame-challenge lenses now declare a shape and read a
+  // VALIDATED value rather than parsing prose, so the double answers with the
+  // validated document the server would have returned.
+  askStructured: async (prompt: string) => {
+    if (prompt.includes('Un-primed Triage')) {
+      return {
+        kind: 'value',
+        provider: 'mock',
+        value: {
+          findings: [
+            {
+              status: 'ACCEPT',
+              severity: 'high',
+              location: 'Nowhere.md',
+              section: 'Reliability',
+              summary: 'Define retry budgets.',
+              instruction: 'Specify bounded retries.',
+            },
+          ],
+        },
+      };
+    }
+    return { kind: 'value', provider: 'mock', value: { openChallenges: [] } };
   },
 }));
 

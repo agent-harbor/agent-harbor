@@ -1457,5 +1457,162 @@ fn drive_design_fanout(agent: &str) {
     );
 }
 
+// ---------------------------------------------------------------------------
+// ask with a declared output shape (M15)
+// ---------------------------------------------------------------------------
+
+/// A workflow that puts three schema'd asks to the real fan-out and records what
+/// came back.
+///
+/// It talks to the SDK over plain HTTP rather than importing `@agent-harbor/sdk`
+/// because it is written into the run's temp workspace, where nothing resolves a
+/// workspace package. What is under test is the SERVER's behaviour, and the wire
+/// shape is the same either way.
+///
+/// The marker in each prompt is what routes the request to its scenario role —
+/// content, never arrival order. A repair re-ask lands between the three asks,
+/// so an ordinal fixture would answer the wrong one.
+const ASK_SCHEMA_DRIVER: &str = r#"import * as fs from 'node:fs';
+
+const base = process.env.AH_SDK_BASE_URL;
+const token = process.env.AH_SDK_TOKEN;
+const agent = process.argv[2];
+if (!base || !token) {
+  throw new Error(`the workflow was not handed SDK credentials: base=${base} token=${!!token}`);
+}
+
+const schema = {
+  type: 'object',
+  required: ['category', 'confidence'],
+  properties: {
+    category: { enum: ['flake', 'regression', 'infra'] },
+    confidence: { type: 'number', minimum: 0, maximum: 1 },
+  },
+};
+
+async function ask(marker) {
+  const response = await fetch(`${base}/ask`, {
+    method: 'POST',
+    headers: { Authorization: `AhSdkToken ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      prompt: `Classify this failure. Case marker: ${marker}`,
+      onlyAgents: true,
+      include: [agent],
+      incognito: true,
+      modality: 'instant',
+      schema,
+    }),
+  });
+  const text = await response.text();
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    body = { unparseable: text };
+  }
+  return { status: response.status, body };
+}
+
+const out = {
+  ok: await ask('ASK-SCHEMA-CASE-OK'),
+  repair: await ask('ASK-SCHEMA-CASE-REPAIR'),
+  never: await ask('ASK-SCHEMA-CASE-NEVER'),
+};
+fs.writeFileSync('ask-schema-result.json', JSON.stringify(out, null, 2));
+console.log('ASK SCHEMA DRIVER DONE');
+"#;
+
+/// `ask` with a declared schema, end to end, with only the PROVIDER mocked.
+///
+/// The three outcomes the milestone names, in one run against the real agent CLI
+/// and the real `llm-api-proxy` MITM seam:
+///
+/// - in shape on the first turn         -> a validated `value`, no error;
+/// - out of shape, then repaired        -> a validated `value`, no error, and
+///   the repair carried the validator's own words back to the provider;
+/// - never in shape                     -> a RESULT carrying `error`, and a
+///   `200` — not a thrown call, because a fan-out where the other providers
+///   answered is still a success.
+///
+/// The last case is the one worth stating twice: a schema that made an
+/// unsatisfiable answer throw would take a four-way fan-out down over one
+/// provider, and the caller would lose three answers it had already paid for.
+///
+/// Not expanded over the agent matrix: the property is the SERVER's, and the
+/// per-agent seam is covered by the modes above. It still names its agent and
+/// still asserts that only that agent spoke.
+#[test]
+fn ask_with_a_declared_schema_validates_repairs_and_reports_the_provider_that_cannot() {
+    require_agent!("claude", Seam::Ask);
+    let t = setup("claude", "ask-schema.yaml");
+    std::fs::write(t.workspace().join("ask-schema-driver.mjs"), ASK_SCHEMA_DRIVER)
+        .expect("write the ask driver");
+
+    t.run_ah_ok(&["exec", "ask-schema-driver.mjs", "claude"]);
+
+    let recorded: serde_json::Value =
+        serde_json::from_str(&t.read("ask-schema-result.json")).expect("driver wrote JSON");
+
+    let case = |name: &str| -> &serde_json::Value { &recorded[name] };
+    let sole_result = |name: &str| -> &serde_json::Value {
+        let results = case(name)["body"]["results"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no results for {name}: {}", case(name)));
+        assert_eq!(
+            results.len(),
+            1,
+            "the driver asked one provider for {name}: {}",
+            case(name)
+        );
+        &results[0]
+    };
+
+    // Every ask is a 200: none of the three is an endpoint failure.
+    for name in ["ok", "repair", "never"] {
+        assert_eq!(
+            case(name)["status"].as_u64(),
+            Some(200),
+            "{name} must be answered, not refused: {}",
+            case(name)
+        );
+    }
+
+    let ok = sole_result("ok");
+    assert!(ok["error"].is_null(), "in-shape answer carried an error: {ok}");
+    assert_eq!(ok["value"]["category"].as_str(), Some("flake"), "{ok}");
+
+    let repaired = sole_result("repair");
+    assert!(
+        repaired["error"].is_null(),
+        "a provider that repaired its answer is not an error: {repaired}"
+    );
+    assert_eq!(
+        repaired["value"]["category"].as_str(),
+        Some("regression"),
+        "the REPAIRED answer is the one returned: {repaired}"
+    );
+
+    let never = sole_result("never");
+    assert!(
+        never["error"].as_str().is_some_and(|error| !error.is_empty()),
+        "a provider that could not satisfy the schema must carry `error`: {never}"
+    );
+    assert!(never["value"].is_null(), "and no value: {never}");
+
+    // The repair fed the validator's own words back to the PROVIDER — asserted
+    // on what the agent actually sent upstream, not on the scenario's text.
+    let upstream = t.prompt_trace();
+    assert!(
+        upstream.contains("did not satisfy the required"),
+        "no repair re-ask reached the provider:\n{upstream}"
+    );
+    assert!(
+        upstream.contains("/category") && upstream.contains("/confidence"),
+        "the repair must name the failing paths:\n{upstream}"
+    );
+
+    t.assert_only_the_named_agent_spoke();
+}
+
 // The generated loop-mode × agent matrix.
 include!(concat!(env!("OUT_DIR"), "/loop_mode_matrix.rs"));

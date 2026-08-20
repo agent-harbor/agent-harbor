@@ -61,7 +61,6 @@ import {
   lintDesignAsPlannedVoice,
   newlyIntroducedContradictions,
   parseRefinementLedger,
-  parseTriagedFindings,
   reviewIsOnTopic,
   subsystemHasConverged,
   type BundleTopic,
@@ -81,7 +80,7 @@ import {
   type ParsedArgs,
   type SupervisorCompletionProbe,
 } from './utils.js';
-import { askOne, runAh, type AskOptions } from './ask.js';
+import { askOne, askStructured, runAh, type AskOptions } from './ask.js';
 
 export { runAh };
 
@@ -464,6 +463,66 @@ async function dispatchReview(
   );
 }
 
+/**
+ * The shape a triage answer must have.
+ *
+ * Declaring it is what turns "the reviewer found nothing" and "nobody could
+ * read the reviewer" into two different, distinguishable facts. Before the
+ * shape existed both arrived as an empty finding list, and the empty list
+ * ADVANCES the convergence gate — so an unreadable verdict was a vote for
+ * "done". A `findings: []` here is a positive statement by a model that
+ * answered in shape; anything the server could not validate never reaches the
+ * count at all.
+ *
+ * `status` is kept as a field rather than split into two lists because the
+ * distinction the un-primed triage draws — accepted vs already-present — is the
+ * judgement being asked for, and a shape that could not express
+ * `ALREADY_PRESENT` would quietly re-run the priming the pass exists to avoid.
+ */
+export const TRIAGE_SCHEMA = {
+  type: 'object',
+  required: ['findings'],
+  properties: {
+    findings: {
+      type: 'array',
+      items: {
+        type: 'object',
+        required: ['status', 'severity', 'location', 'section', 'summary', 'instruction'],
+        properties: {
+          status: { enum: ['ACCEPT', 'ALREADY_PRESENT'] },
+          severity: { enum: ['critical', 'high', 'medium', 'low'] },
+          location: { type: 'string', minLength: 1 },
+          section: { type: 'string', minLength: 1 },
+          summary: { type: 'string', minLength: 1 },
+          instruction: { type: 'string' },
+        },
+      },
+    },
+  },
+} as const;
+
+interface TriageDocument {
+  findings: Array<{
+    status: 'ACCEPT' | 'ALREADY_PRESENT';
+    severity: TriagedFinding['severity'];
+    location: string;
+    section: string;
+    summary: string;
+    instruction: string;
+  }>;
+}
+
+/**
+ * One reviewer's triage, as a fact the round can act on.
+ *
+ * `read` with an empty `accepted` is a CLEAN reviewer. `unreadable` is not — and
+ * the two must never collapse into one another, which is the whole reason this
+ * is a discriminated union rather than a `TriagedFinding[]`.
+ */
+export type TriageOutcome =
+  | { readonly kind: 'read'; readonly accepted: TriagedFinding[] }
+  | { readonly kind: 'unreadable'; readonly reason: string };
+
 /** Ask the un-primed triage to judge ONE reviewer's findings against the bundle. */
 async function dispatchTriage(
   ctx: CampaignContext,
@@ -471,19 +530,44 @@ async function dispatchTriage(
   bundlePath: string,
   review: string,
   roundDir: string,
-): Promise<TriagedFinding[]> {
+): Promise<TriageOutcome> {
   const prompt = renderWorkflowTemplate('spec-refinement/unprimed-triage.md', {
     BUNDLE_PATH: bundlePath,
     REVIEWS: review,
   });
-  const result = await askOne(prompt, `the triage of ${reviewer.key}'s findings`, {
-    ...ctx.ask,
-    include: [reviewer.provider],
-    incognito: true,
-  });
-  const content = result.content ?? '';
-  fs.writeFileSync(path.join(roundDir, `triage-${reviewerSlug(reviewer.key)}.md`), content);
-  return parseTriagedFindings(content);
+  const outcome = await askStructured<TriageDocument>(
+    prompt,
+    `the triage of ${reviewer.key}'s findings`,
+    TRIAGE_SCHEMA,
+    {
+      ...ctx.ask,
+      include: [reviewer.provider],
+      incognito: true,
+    },
+  );
+  if (outcome.kind === 'unreadable') {
+    fs.writeFileSync(
+      path.join(roundDir, `triage-${reviewerSlug(reviewer.key)}.unreadable.txt`),
+      outcome.reason,
+    );
+    return outcome;
+  }
+  fs.writeFileSync(
+    path.join(roundDir, `triage-${reviewerSlug(reviewer.key)}.json`),
+    JSON.stringify(outcome.value, null, 2),
+  );
+  return {
+    kind: 'read',
+    accepted: outcome.value.findings
+      .filter(finding => finding.status === 'ACCEPT')
+      .map(finding => ({
+        location: finding.location,
+        section: finding.section,
+        summary: finding.summary,
+        instruction: finding.instruction,
+        severity: finding.severity,
+      })),
+  };
 }
 
 /**
@@ -505,22 +589,44 @@ async function dispatchFrameChallenge(
   const prompt = renderWorkflowTemplate('spec-refinement/frame-challenge.md', {
     BUNDLE_PATH: bundlePath,
   });
-  const result = await askOne(prompt, 'the frame-challenge lens', {
-    ...ctx.ask,
-    include: Array.from(distinctProviders(reviewers)),
-    incognito: true,
-  });
-  const content = result.content ?? '';
-  fs.writeFileSync(path.join(roundDir, 'frame-challenge.json'), content);
-  const match = content.match(/\{[\s\S]*\}/);
-  if (!match) return 0;
-  try {
-    const parsed = JSON.parse(match[0]) as { openChallenges?: unknown[] };
-    return Array.isArray(parsed.openChallenges) ? parsed.openChallenges.length : 0;
-  } catch {
-    return 0;
+  const outcome = await askStructured<{ openChallenges: string[] }>(
+    prompt,
+    'the frame-challenge lens',
+    FRAME_CHALLENGE_SCHEMA,
+    {
+      ...ctx.ask,
+      include: Array.from(distinctProviders(reviewers)),
+      incognito: true,
+    },
+  );
+  if (outcome.kind === 'unreadable') {
+    // An unreadable frame challenge is an OPEN challenge, not an empty one.
+    //
+    // Returning zero here is the same silent, directional failure as an
+    // unreadable verdict counting as clean: `frameChallengeOpenCount === 0` is
+    // one of the four conditions the convergence gate requires, so a JSON parse
+    // error used to be a vote for "the frame survives scrutiny". The lens has to
+    // SAY the frame survives; failing to speak is not saying it.
+    fs.writeFileSync(path.join(roundDir, 'frame-challenge.unreadable.txt'), outcome.reason);
+    console.warn(`  !! the frame-challenge lens was unreadable (${outcome.reason});`);
+    console.warn('     counting it as an OPEN challenge rather than an empty one');
+    return 1;
   }
+  fs.writeFileSync(
+    path.join(roundDir, 'frame-challenge.json'),
+    JSON.stringify(outcome.value, null, 2),
+  );
+  return outcome.value.openChallenges.length;
 }
+
+/** The shape the frame-challenge lens answers in. */
+export const FRAME_CHALLENGE_SCHEMA = {
+  type: 'object',
+  required: ['openChallenges'],
+  properties: {
+    openChallenges: { type: 'array', items: { type: 'string' } },
+  },
+} as const;
 
 /**
  * Hold every document an editing step touched to the gutting floor and the
@@ -638,16 +744,62 @@ export async function runRefinementRound(
   //    CLEAN reviewer is a reviewer whose own findings were all already covered.
   const findings: TriagedFinding[] = [];
   const cleanReviewers = new Set<string>();
+  const readReviewers = new Set<string>();
+  const unreadableReviewers = new Map<string, string>();
   for (const { reviewer, content } of reviewResults) {
-    const accepted = await dispatchTriage(ctx, reviewer, bundlePath, content, roundDir);
-    if (accepted.length === 0) cleanReviewers.add(reviewer.key);
-    else findings.push(...accepted);
+    const outcome = await dispatchTriage(ctx, reviewer, bundlePath, content, roundDir);
+    if (outcome.kind === 'unreadable') {
+      // THE bug this milestone exists for. An unreadable verdict used to parse
+      // to an empty finding list, which is indistinguishable from a clean
+      // reviewer — and a clean reviewer advances the convergence gate. So the
+      // one parse failure that mattered was the one that made a campaign
+      // declare itself done. A reviewer nobody could read has certified
+      // NOTHING: it is neither clean nor dirty, and it does not appear in the
+      // reviewer set the gate counts.
+      unreadableReviewers.set(reviewer.key, outcome.reason);
+      console.warn(`  !! ${reviewer.key}: ${outcome.reason}`);
+      console.warn(`     this reviewer does NOT count as a clean round`);
+      continue;
+    }
+    readReviewers.add(reviewer.key);
+    if (outcome.accepted.length === 0) cleanReviewers.add(reviewer.key);
+    else findings.push(...outcome.accepted);
   }
 
-  if (findings.length === 0 && cleanReviewers.size < MIN_INDEPENDENT_REVIEWERS) {
+  // Nothing to record at all: no finding, and no verdict anyone could read.
+  // That is a broken round rather than a quiet one, and continuing would write
+  // a ledger entry asserting a re-review that never happened.
+  if (findings.length === 0 && readReviewers.size === 0) {
+    const reasons = Array.from(unreadableReviewers)
+      .map(([key, reason]) => `  - ${key}: ${reason}`)
+      .join('\n');
     throw new Error(
-      `refinement round for ${bundleName} is not convergence-eligible: need at least ` +
-        `${MIN_INDEPENDENT_REVIEWERS} distinct reviewers, got ${cleanReviewers.size}`,
+      `refinement round for ${bundleName} produced no readable verdict from any reviewer:\n` +
+        `${reasons}`,
+    );
+  }
+  if (findings.length === 0 && cleanReviewers.size < MIN_INDEPENDENT_REVIEWERS) {
+    if (unreadableReviewers.size === 0) {
+      // The ROSTER is too small — nothing went wrong in this round, there were
+      // simply never enough independent perspectives for a convergence claim.
+      // That is a configuration error and it fails loudly and immediately, as
+      // it always has: recording round after round of a campaign that can never
+      // converge would burn a reviewer budget to reach the same verdict slowly.
+      throw new Error(
+        `refinement round for ${bundleName} is not convergence-eligible: need at least ` +
+          `${MIN_INDEPENDENT_REVIEWERS} distinct reviewers, got ${cleanReviewers.size}`,
+      );
+    }
+    // A reviewer WAS dispatched and could not be read. The round happened and
+    // its signals are real; what it cannot do is certify convergence, and the
+    // durable gate is where that refusal belongs — `convergenceSignals` counts
+    // the read reviewers below and stalls the subsystem. Throwing here would
+    // leave the campaign with no evidence of the round that failed, and an
+    // operator with nothing to read but a stack trace.
+    console.warn(
+      `  !! ${bundleName} round ${roundNumber} is not convergence-eligible: ` +
+        `${cleanReviewers.size} clean reviewer(s), ${unreadableReviewers.size} unreadable, ` +
+        `need ${MIN_INDEPENDENT_REVIEWERS}`,
     );
   }
 
@@ -709,7 +861,12 @@ export async function runRefinementRound(
   return {
     bundleFile: bundlePath,
     roundNumber,
-    reviewers: reviewers.map(reviewer => reviewer.key),
+    // The reviewers whose verdicts were actually READ — not every reviewer that
+    // was dispatched. `convergenceSignals` counts this field as the round's
+    // independent reviewers, so a reviewer whose answer nobody could parse must
+    // not appear in it: it would be counted as having certified a bundle it
+    // never spoke about.
+    reviewers: reviewers.map(reviewer => reviewer.key).filter(key => readReviewers.has(key)),
     newMustFixCount: findings.length,
     contradictionsIntroduced: newlyIntroducedContradictions(
       contradictionsBefore,

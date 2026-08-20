@@ -78,6 +78,20 @@ pub struct AskRequest {
     /// cross-conversation memory — required for reviewer independence.
     #[serde(default)]
     pub incognito: bool,
+    /// The shape the answer must have
+    /// (`Task-Orchestration-SDK.md` §"Structured results", `ask` with a schema).
+    ///
+    /// The schema NEVER widens what an ask can reach: no provider selection, no
+    /// credential, no endpoint. It constrains the answer's shape and nothing
+    /// else — a parsing contract, not a capability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<serde_json::Value>,
+    /// How many times a provider whose answer did not validate is re-asked with
+    /// the errors fed back, before it is reported as unable to satisfy the
+    /// schema. Defaults to
+    /// [`crate::output_schema::DEFAULT_OUTPUT_REPAIR_ATTEMPTS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_repair_attempts: Option<u32>,
 }
 
 /// One provider's answer, mirroring an `ah ask --json` `results[]` entry.
@@ -94,6 +108,18 @@ pub struct AskProviderResult {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
+    /// The VALIDATED answer, when the ask declared a `schema`.
+    ///
+    /// Present only when this provider's answer satisfied the schema. A provider
+    /// that could not is reported through `error` with `value` absent, so a
+    /// four-way fan-out where three answered in shape is still a success and
+    /// names the one that could not — the existing fan-out contract, extended to
+    /// shape rather than replaced by it.
+    ///
+    /// Absent (not `null`) when the ask declared no schema: there is nothing to
+    /// have validated, and a `null` there would read as "validated to nothing".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<serde_json::Value>,
 }
 
 /// The provider fan-out, as a hook the daemon installs.
@@ -210,6 +236,12 @@ pub struct StubAskService {
     pub calls: tokio::sync::Mutex<Vec<AskRequest>>,
     answer: String,
     fail_with: Option<String>,
+    /// Per-provider answer scripts, consumed one entry per call to that
+    /// provider. The last entry repeats once the script runs out, so
+    /// "never in shape" is one entry rather than a guess at the repair budget.
+    scripted: Option<std::collections::HashMap<String, Vec<String>>>,
+    /// How many times each provider has been asked, so a script can advance.
+    turns: std::sync::Mutex<std::collections::HashMap<String, usize>>,
 }
 
 impl StubAskService {
@@ -218,6 +250,8 @@ impl StubAskService {
             calls: tokio::sync::Mutex::new(Vec::new()),
             answer: answer.into(),
             fail_with: None,
+            scripted: None,
+            turns: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -226,11 +260,50 @@ impl StubAskService {
             calls: tokio::sync::Mutex::new(Vec::new()),
             answer: String::new(),
             fail_with: Some(error.into()),
+            scripted: None,
+            turns: std::sync::Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+
+    /// A fan-out whose providers answer from their OWN scripts, turn by turn.
+    ///
+    /// Keyed by provider name, never by arrival order: a schema repair re-asks
+    /// one provider while its siblings are already done, so an ordinal script
+    /// would answer whichever request happened to land next. See
+    /// `E2E-Orchestration-SDK-Testing-Design.md` §"The determinism rule".
+    pub fn scripted(script: Vec<(&str, Vec<&str>)>) -> Arc<Self> {
+        Arc::new(Self {
+            calls: tokio::sync::Mutex::new(Vec::new()),
+            answer: String::new(),
+            fail_with: None,
+            scripted: Some(
+                script
+                    .into_iter()
+                    .map(|(provider, turns)| {
+                        (
+                            provider.to_string(),
+                            turns.into_iter().map(str::to_string).collect(),
+                        )
+                    })
+                    .collect(),
+            ),
+            turns: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
     pub async fn prompts(&self) -> Vec<String> {
         self.calls.lock().await.iter().map(|call| call.prompt.clone()).collect()
+    }
+
+    fn next_turn(&self, provider: &str) -> usize {
+        let mut turns = match self.turns.lock() {
+            Ok(turns) => turns,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let entry = turns.entry(provider.to_string()).or_insert(0);
+        let turn = *entry;
+        *entry += 1;
+        turn
     }
 }
 
@@ -241,14 +314,35 @@ impl AskService for StubAskService {
         if let Some(error) = &self.fail_with {
             return Err(error.clone());
         }
-        Ok(vec![AskProviderResult {
-            provider: request.service.clone().unwrap_or_else(|| "stub".to_string()),
-            content: self.answer.clone(),
+        let record = |provider: String, content: String| AskProviderResult {
+            provider,
+            content,
             model: Some("stub-model".to_string()),
             duration_ms: Some(0),
             error: None,
             conversation_id: None,
-        }])
+            value: None,
+        };
+        let Some(scripted) = self.scripted.as_ref() else {
+            return Ok(vec![record(
+                request.service.clone().unwrap_or_else(|| "stub".to_string()),
+                self.answer.clone(),
+            )]);
+        };
+
+        // `include` narrows a fan-out to named providers; a schema repair uses it
+        // to re-ask exactly the provider that failed.
+        let mut results = Vec::new();
+        for (provider, turns) in scripted {
+            if !request.include.is_empty() && !request.include.iter().any(|name| name == provider) {
+                continue;
+            }
+            let turn = self.next_turn(provider);
+            let content = turns.get(turn).or_else(|| turns.last()).cloned().unwrap_or_default();
+            results.push(record(provider.clone(), content));
+        }
+        results.sort_by(|left, right| left.provider.cmp(&right.provider));
+        Ok(results)
     }
 }
 

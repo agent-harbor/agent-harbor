@@ -191,6 +191,10 @@ endpoints:
     scenarios: [complete-rest-m19-planning-loop]
   - endpoint: POST /api/v1/tasks/{id}/sub-sessions
     scenarios: [complete-rest-m19-planning-loop]
+  # A sub-session declares what it produced, validated against the outputSchema
+  # its spawner declared (Task-Orchestration-SDK.md §Structured results, M15).
+  - endpoint: POST /api/v1/sessions/{id}/result
+    scenarios: [complete-rest-m19-planning-loop]
   - endpoint: GET /api/v1/tasks/{id}/loop-state
     scenarios: [complete-rest-m19-planning-loop]
   - endpoint: PUT /api/v1/tasks/{id}/loop-state

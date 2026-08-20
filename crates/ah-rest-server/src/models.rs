@@ -3884,6 +3884,7 @@ mod tests {
             head_snapshot: None,
             prompt: Some("verify task session selection metadata".to_string()),
             labels: HashMap::new(),
+            result: None,
         };
         log.record("serialized TaskSessionInfo with startingPointSelection")?;
 

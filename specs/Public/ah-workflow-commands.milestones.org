@@ -2801,7 +2801,7 @@ remain governed by M13's own outstanding section.
 
 ** M15: a sub-session's answer has a declared shape
 :PROPERTIES:
-:status: planned
+:status: partially_completed
 :depends_on: M8
 :END:
 
@@ -2818,23 +2818,24 @@ validates it, per [[file:Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]]
 §Structured results.
 
 *** Deliverables
-- [ ] =spawnSession= accepts =outputSchema= and =outputRepairAttempts= (default 2)
-- [ ] =POST /api/v1/sessions/{id}/result= validates synchronously and returns 422 with per-path errors while the session is STILL RUNNING, so the agent repairs in the context that produced the output rather than in a fresh session that has to reconstruct why it was wrong
-- [ ] Exhausted repair attempts terminate the session =failed= with reason =output_schema_unsatisfied= — never =succeeded= with an absent result
-- [ ] =SessionInfo.result= carries the validated value; =null= when unsubmitted or unsuccessful
-- [ ] =submitResult= is NOT role-gated (it writes only the caller's own record) and this is asserted, not merely omitted
-- [ ] =POST /api/v1/ask= accepts =schema=; the server requests structured output natively per provider and validates before returning
-- [ ] A provider that cannot satisfy the schema comes back as a result carrying =error=, so a 3-of-4 fan-out is still a success and names the one that could not
-- [ ] =sdk.ask= and =spawnSession= TypeScript types infer the result type from the schema, so a loop that reads a field the schema does not declare fails to compile
-- [ ] =refinement.ts= and the convergence gate consume =result=, not prose
+- [X] =spawnSession= accepts =outputSchema= and =outputRepairAttempts= (default 2). The schema is COMPILED at spawn, so an unusable one is a 400 against the caller that declared it rather than a failure charged to the session that obeyed it, and =outputRepairAttempts= without an =outputSchema= is refused instead of ignored
+- [X] =POST /api/v1/sessions/{id}/result= validates synchronously and returns 422 with per-path errors while the session is STILL RUNNING. The test asserts BOTH halves of that — the session's status is =running= when the 422 lands, and the task's session COUNT does not move across the exchange, so a repair implemented by spawning a fresh session fails the test rather than quietly becoming the design
+- [X] Exhausted repair attempts terminate the session =failed= with reason =output_schema_unsatisfied= — never =succeeded= with an absent result. The last rejected body is also discarded from the label, but that half is IMPLEMENTED, not asserted: =task_session_result= returns =None= for a =failed= session whatever the label holds, so a mutation leaving the rejected body in =sdk.result= still passes all eight tests (measured). Anything that later reads the label directly is unprotected by this suite
+- [X] =SessionInfo.result= carries the validated value; =null= when unsubmitted or unsuccessful. Asserted for the =failed= path. NOT asserted: the =cancelled= path, and the "recorded a conforming result and then did not succeed" path — both hold by construction in =task_session_result= and neither has a test. =Stopped= is a known inconsistency: =submitResult= treats it as terminal (409) but =task_session_result= does not filter it, so a stopped session's recorded result stays readable
+- [X] =submitResult= is NOT role-gated, asserted over EIGHT role values including one no vocabulary defines (a future author adding a gate would most plausibly write an allowlist, and the test has to fail for that too). What does bound it is asserted beside it: a token for another task is refused 403, and a spawner cannot pre-write its child's =sdk.result= label
+- [ ] =POST /api/v1/ask= accepts =schema= and validates before returning — but NOT "natively per provider". See *The one deliverable that is not met* below: the ask fan-out's two transports are browser chat sessions and agent CLIs, and neither exposes a response-format knob to request natively
+- [X] A provider that cannot satisfy the schema comes back as a result carrying =error= with no =value=, its siblings keep their validated values, and the call is a =200= — asserted in a MIXED fan-out, because only a mixed one shows that one provider's failure does not take the others down
+- [X] =sdk.ask= and =spawnSession= TypeScript types infer the result type from the schema (=InferSchema<S>= plus =const= type parameters, so no =as const= is required at the call site)
+- [X] =refinement.ts= and the TypeScript convergence gate consume =result=, not prose. The triage and frame-challenge lenses declare a shape and read a validated value; an unreadable verdict is a THIRD outcome beside clean and dirty, and =packages/workflow-sdk/src/ledger.ts= counts only reviewers whose verdicts were read
+- [ ] The NATIVE convergence gate over the same ledger is not tightened with it. =crates/ah-cli/src/spec.rs::convergence_signals= still counts the survived-re-review streak as =take_while(new_must_fix_count == 0)=, with no reviewer floor per round — see *Two gates over one ledger, and they now disagree* below. This is not a regression (both gates used that rule before this milestone; only the TypeScript one was tightened), but it leaves the DURABLE =:status:= / =:convergence_verdict:= stamp on the older rule
 
 *** Verification
-- [ ] Integration test: a session submitting a non-conforming result gets 422 with the failing paths, submits a corrected one, and succeeds — asserting the session was still running for the retry
-- [ ] Integration test: repair attempts exhausted ⇒ session status =failed=, reason =output_schema_unsatisfied=, =result= null
-- [ ] Regression test: an unparseable/absent reviewer verdict does NOT count as a clean round (this is the bug the milestone exists for; assert on the gate's count, not on the parse)
-- [ ] Scenario test: =ask= with a schema against the MITM proxy, scripted to return in-shape, out-of-shape-then-repaired, and never-in-shape — the last asserting an =error= result rather than a thrown call
-- [ ] Type test: reading an undeclared field from a schema'd result is a compile error
-- [ ] No test in this milestone reaches a real provider; all provider behaviour is scripted through =llm-api-proxy= scenarios (campaign test policy, M14)
+- [X] Integration test: =a_rejected_result_is_repaired_inside_the_still_running_session= (=crates/ah-rest-server/tests/sdk_structured_results.rs=)
+- [X] Integration test: =exhausted_repair_attempts_fail_the_session_rather_than_succeeding_empty= — asserts =failed=, the reason label, =result= null, AND separately that the status is not =completed=
+- [X] Regression test: =ah-lib/tests/refinement-unreadable-verdict.test.ts=. Runs a real =runRefinementRound=, renders its rounds into the ledger's own org drawer format, parses them back through the real =parseRefinementLedger=, and asserts =convergenceSignals().cleanIndependentReviewers == 1=, =survivedReReviews == 0= and =subsystemHasConverged() == false= — the gate's count, not the parse. It carries its own CONTROL: the same evidence with both verdicts readable converges, so the test cannot pass merely by never converging. The RENDER is the test's own, because there is no TypeScript renderer to reuse — the durable write is native (=ah spec record-round=), and =recordRound= passes it =round.reviewers=, so the filtered list does reach the file
+- [X] Scenario test: =ask_with_a_declared_schema_validates_repairs_and_reports_the_provider_that_cannot= (=tests/e2e-tests/loop-modes/tests/loop_modes.rs= + =scenarios/ask-schema.yaml=) — all three outcomes through the real =claude= CLI and the real =llm-api-proxy= MITM seam, with the never-in-shape case asserting a =200= carrying =error= rather than a thrown call, and the repair asserted on what the agent SENT upstream
+- [X] Type test: =js-libs/sdk/tests/schema-types.type-test.ts=, checked by =tsc -p tsconfig.tests.json= (=just test-sdk=). Every =@ts-expect-error= is an assertion that FAILS the build if the line compiles, which was verified by temporarily adding a directive over a line that does compile
+- [X] No test in this milestone reaches a real provider: the server-side suites script the fan-out with =StubAskService=, and the E2E ones script it with =llm-api-proxy= scenarios (campaign test policy, M14)
 
 *** Implementation Details
 The repair loop is the same shape as M9's voice-lint repair: bounded
@@ -2845,6 +2846,342 @@ Schema validation belongs in one place on the server, shared by =ask=
 and =submitResult=; two validators disagreeing about the same JSON
 Schema dialect is exactly the class of bug =shim_artifact= was created
 to remove elsewhere in the tree.
+
+*** Implementation Notes — as built
+
+**** One validator, and a test that would notice a second
+=crates/ah-rest-server/src/output_schema.rs= is the whole of it:
+=compile=, =validate= returning =[{path, message}]=, the repair-prompt
+renderer, and a =extract_json= that recovers a document from the prose
+and code fences providers actually return. Both =submitResult= and
+=ask= call it, on =jsonschema 0.29= — the version =ah-rest-api-contract=,
+=ah-domain-types= and =ah-plugin-protocol= already pin. (=ah-credentials=
+and =config-core= still sit on =0.17=; they validate configuration, not
+SDK payloads, so they are outside this seam — but the split is worth
+knowing about before anyone adds a third validation site.)
+
+The sharing is asserted rather than assumed:
+=ask_and_submit_result_reject_the_same_document_the_same_way= sends ONE
+non-conforming document through both surfaces and requires every path
+and message =submitResult= reports to appear in the error =ask= reports.
+A second validator would have to reproduce the first's error strings
+exactly to pass it.
+
+**** Where the declaration and the result actually live
+On the session's own =task.labels= map — =sdk.outputSchema=,
+=sdk.outputRepairAttempts=, =sdk.outputSchemaAttemptsUsed=,
+=sdk.result=, =sdk.failureReason= — which is the same side-channel
+=sdk.role= and =sdk.metadata= already use, and it persists through the
+existing session store with no schema migration.
+
+That makes one thing load-bearing that would otherwise be invisible:
+=spawnSession= STRIPS the server-owned keys from caller-supplied
+labels. Without that a Manager could spawn a reviewer whose
+=sdk.result= was already filled in and then read the verdict it wrote
+itself — the same failure this milestone exists to close, arriving by a
+shorter route. =a_spawner_cannot_pre_write_its_child_result= pins it,
+and also pins that the caller's OWN labels survive the strip.
+
+=TaskSessionInfo= gained a real =result= field (and lost its derived
+=Eq=, since =serde_json::Value= has none). The committed OpenAPI golden
+at =public-repo/api/openapi.json= is regenerated from it —
+=ah server --dump-openapi=, or =cargo run --example dump_openapi -p
+ah-rest-api-contract=; two tests in =ah-rest-api-contract= fail until it
+is.
+
+**** The one deliverable that is not met, and why
+"the server requests structured output NATIVELY per provider" is not
+implemented, and cannot be at this seam. =POST /api/v1/ask= fans out
+through =CliAskService=, whose transports are browser chat sessions
+(=ChatService=) and local agent CLIs. A chat window has no
+response-format field and an agent CLI takes a prompt, not a grammar —
+there is no native knob to reach for. What is implemented instead:
+
+1. the schema is rendered into the prompt as an explicit instruction;
+2. every answer is parsed and VALIDATED server-side before the caller
+   sees it, using the one validator;
+3. a non-conforming provider is re-asked, bounded by
+   =schemaRepairAttempts= (default 2), with the validator's own words
+   fed back verbatim — M9's voice-lint repair shape;
+4. a provider that still cannot comply is reported through that
+   result's =error=.
+
+So the GUARANTEE the deliverable exists for (a caller never parses
+prose, and a provider that cannot answer in shape is named) holds. The
+mechanism is not native. Closing the gap properly means reaching
+providers through their own APIs rather than through a browser or a CLI,
+which is a different capability than =ask= has today.
+
+*Verification pass judgement: this is a SPEC bug, and the wording should
+change rather than the code.* "Natively per provider" presupposes the
+server holds a provider API client — somewhere a =response_format= field
+or a forced tool call is a request parameter. =ask= deliberately holds
+no such client, and that is not an oversight either: the same spec says
+provider credentials are never visible to loop code and that discovery,
+browser profiles and login acquisition are resolved server-side,
+precisely so an ask can spend a browser subscription instead of a
+metered API key. A deliverable asking a browser chat window for a
+grammar is asking for something the seam structurally cannot have.
+
+What is genuinely lost by not being native is a HIGHER FAILURE RATE, not
+a weaker contract: prompt-based shaping misses more often than a
+grammar, so the repair budget does real work and spends real asks. That
+cost is bounded (=schemaRepairAttempts=) and reported (=error= names the
+provider), which is what the rest of M15 actually depends on.
+
+Note for whoever picks this up: [[file:Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]]
+§"Structured results" carries the SAME over-claim in its own prose ("the
+server asks the provider for structured output using whatever the
+provider supports natively — a forced tool call, a response-format
+constraint, a grammar"). This milestone's deliverable was derived from
+that sentence, so correcting only the milestone leaves the next reader
+to re-derive the impossible version. The public spec sentence was left
+untouched here deliberately — a verification pass corrects the
+milestone's claims about its own work, not a second public document.
+
+**** The repair prompt carries the original question
+Found by a failing E2E run, and it is not a detail. Each ask over REST
+starts a FRESH chat, so a repair prompt carrying only the errors asks a
+model to fix an answer to a question it can no longer see. It also made
+the repair request unrecognisable to the scenario harness, whose roles
+route on prompt content — the re-ask matched no role and was answered by
+whatever the fixture had left. =structured_output_repair_instruction=
+now takes the original prompt as its first argument.
+
+**** The refinement loop: a third outcome, not a second
+=dispatchTriage= returns =TriageOutcome= — =read= with its accepted
+findings, or =unreadable= with a reason — instead of a
+=TriagedFinding[]= that collapsed "found nothing" into "could not be
+read". =runRefinementRound= keeps three sets: clean reviewers,
+reviewers whose verdict was READ, and unreadable ones. Two consequences:
+
+- =LedgerRound.reviewers= now records only the reviewers whose verdicts
+  were read. =convergenceSignals= counts that field as the round's
+  independent reviewers, so a reviewer nobody could parse can no longer
+  be counted as having certified a bundle it never spoke about.
+- =ledger.ts= gained =countsAsSurvivedReReview=: a round joins the
+  survived-re-review streak only if it was clean AND had at least
+  =MIN_CLEAN_INDEPENDENT_REVIEWERS= of them. Without this, silence would
+  still accumulate into a convergence claim one round at a time — the
+  same bug, slowed down rather than fixed.
+
+An unreadable FRAME CHALLENGE now counts as one OPEN challenge rather
+than zero, for the same reason: =frameChallengeOpenCount == 0= is a gate
+condition, so a JSON parse error used to be a vote for "the frame
+survives scrutiny". The lens has to SAY the frame survives.
+
+The eligibility check that used to THROW when a clean round had fewer
+than two clean reviewers now SPLITS. A shortfall with no unreadable
+verdict is still a hard, immediate failure: the roster itself is too
+small, which is a configuration error, and recording rounds towards a
+verdict that can never be reached would only burn a reviewer budget to
+say so slowly. A shortfall CAUSED by an unreadable verdict is recorded
+and warned instead, so the round becomes visible evidence rather than a
+stack trace — and the durable gate is where its refusal belongs. Both
+halves are tested.
+
+**** =ah research refine= is still on the prose parser
+Discovered while fixing =spec_writing_from_scratch_e2e=, and worth
+knowing before M16. =ah spec refine --loop rigid= runs the ah-lib
+TypeScript loop; =ah research refine --loop rigid= runs the NATIVE Rust
+refinement runtime (=crates/ah-cli/src/spec.rs=,
+=RefinementDomain::Research=) with its own =UNPRIMED_TRIAGE_PROMPT= and
+its own =parse_triaged_findings=. The scenario file's own header
+comment says the two "share one implementation", and that is no longer
+true — it may never have been.
+
+M15's scope is =ah-lib/=, so the native triage was left as it is, and
+=tests/unified-e2e/scenarios/spec-writing-from-scratch.yaml= now carries
+BOTH shapes with roles named by a line only each template contains
+(=Judge each review finding= vs =Return one item per finding=).
+Answering one loop in the other's shape is a silent zero-finding round,
+which is exactly the failure this milestone is about — so the two must
+never share a role. **The native research triage still has the M15 bug.**
+
+*Confirmed by the verification pass, and it is worse than stated.* The
+routing is =matches!(self.domain, RefinementDomain::Spec)= (=spec.rs=
+~1108), so every Research and Plan refinement falls through to
+=run_rigid_round=. There, =parse_triaged_findings= returns =Ok(vec![])=
+for any prose containing no =STATUS: ACCEPT= block — an unreadable
+verdict is a zero-finding round, exactly as before. Two further
+instances of the same shape sit beside it, neither of which the ah-lib
+fix reaches:
+
+- the native round records =reviewers:= as EVERY dispatched reviewer
+  (=providers.iter().map(...)=), not the ones whose verdicts were read,
+  so an unreadable reviewer still certifies a bundle it never spoke
+  about;
+- =frame_challenge_open_count= is hard-coded =0= on the native round, so
+  the frame-challenge gate condition is satisfied by construction rather
+  than by a lens saying the frame survives.
+
+This is a real scope hole and it deserves its own milestone item rather
+than a note: it is the whole of M15 again, for the Research and Plan
+domains, and =ah plan='s admission gate reads those ledgers.
+
+**** Two gates over one ledger, and they now disagree
+Found by the verification pass; NOT recorded by the implementation.
+
+There are two implementations of the convergence gate over the same
+durable ledger — =packages/workflow-sdk/src/ledger.ts= (TypeScript) and
+=crates/ah-cli/src/spec.rs= (Rust) — and before this milestone they
+agreed. =countsAsSurvivedReReview= tightened the TypeScript one only, so
+they now differ on exactly the case the milestone exists for:
+
+| round | new_must_fix | reviewers read |
+| 1     | 0            | 1              |
+| 2     | 0            | 1              |
+| 3     | 0            | 2              |
+
+TypeScript: =survivedReReviews == 1= -> NOT converged. Rust, measured by
+a temporary probe against =subsystem_has_converged=:
+=native converged=true clean_reviewers=2 survived=3=.
+
+That matters because the RUST one is what writes the file.
+=recordRound= (=ah-lib/loops/refinement.ts=) shells out to =ah spec
+record-round=, which calls =record_round_in_ledger= ->
+=refresh_subsystem_progress= -> =subsystem_has_converged=, and that
+function stamps =:convergence_verdict: converged= and =:status:
+completed= into the git-tracked ledger. So the sequence above leaves a
+durable "completed" subsystem while the TypeScript loop, reading its own
+gate, correctly keeps going. Every native consumer then reads the
+stamp: =refinement_ledger_fully_converged=, =ah plan='s admission gate,
+=ah spec status=, and the subsystem status a human reviews.
+
+*This is not a regression.* Before this milestone an unreadable verdict
+counted as a clean reviewer, so the same campaign converged NATIVELY at
+round 2 rather than round 3; the change made it strictly harder, not
+easier. What it did not do is finish.
+
+*It is, however, the answer to whether recording a sub-floor round
+instead of throwing was sound.* Recording is right in principle — the
+round happened, its signals are real, and the durable gate is where a
+refusal belongs — but it is only safe once the durable gate enforces the
+reviewer floor. Until then, throw-to-record is precisely what makes a
+sub-floor round reachable by the native writer, and the native writer
+still applies the older rule. The one-line fix is the reviewer floor in
+=convergence_signals='s =take_while=; it was NOT applied here because
+that function has fifteen-plus call sites across the Research and Plan
+domains and changing a shared gate is not a verification pass's job.
+
+**** A session that has ENDED cannot still be producing
+=submitResult= refuses a terminal session with =409=. Without it, a
+session already failed =output_schema_unsatisfied= could submit a
+conforming body afterwards, clear its own failure reason, and turn
+"never satisfied its schema" back into a clean record after the fact —
+the exact distinction M16's failure semantics rest on. Asserted at the
+end of the exhausted-budget test.
+
+**** What was run
+- =crates/ah-rest-server=: the whole package. **1684 tests run: 1676
+  passed, 8 failed, 9 skipped**, twice. All 8 failures are
+  =hosted_boot_pg= / =hosted_rls_boot=, which assert =DATABASE_URL=
+  names the ephemeral PostgreSQL from
+  =just test-hosted-serving-split-pg= and refuse a vacuous pass; they
+  fail at that precondition, on their first line, before any handler
+  runs.
+- =loop-modes-e2e=: **16 tests run: 16 passed** in 299s — all 15
+  =spec_refine_*= cases (rigid and smart, across =amp=, =claude=,
+  =codex=, =copilot=, =gemini=) on the new structured triage, plus the
+  new =ask_with_a_declared_schema_...= case.
+- =loop-modes-e2e= whole matrix: **110 tests run: 106 passed, 4 failed**
+  in 1092s. The four are =spec_new_deep_{amp,codex,copilot,gemini}=,
+  failing =assert_only_the_named_agent_spoke= with "also sent traffic as
+  [claude]". They are PRE-EXISTING and were confirmed as such by
+  stashing this work, rebuilding =ah=, and reproducing
+  =spec_new_deep_codex= identically on the unmodified tree. They are an
+  M14 defect of the same class M14 fixed eight of — =ah spec new --deep='s
+  hand-off still reaches a phase that does not name the campaign's agent
+  — and they belong to whoever picks that up, not to M15.
+
+**** What the verification pass re-ran, and where the figures differ
+An independent pass reproduced every claim above that it could, on the
+same Windows host, and two figures did not hold.
+
+- =crates/ah-rest-server=, whole package: **1684 run, 1676 passed, 8
+  failed, 9 skipped** — reproduced EXACTLY. All 8 are
+  =hosted_boot_pg= / =hosted_rls_boot= panicking on their first line
+  with "DATABASE_URL must name the real ephemeral PostgreSQL from
+  =just test-hosted-serving-split-pg=; refusing a vacuous pass". The
+  failure mode is the stated one, not something wearing its name. None
+  of M15's own tests is =#[ignore]=d, skipped or feature-gated off: the
+  8 new integration tests and the 8 new unit tests all RUN and pass.
+- =loop-modes-e2e= whole matrix: **111 run, 104 passed, 4 failed, 3
+  timed out, 0 skipped** in 1202s — NOT the reported 110/106/4. The
+  count is 111 because this milestone adds a case; "110" was a
+  pre-M15 baseline. The seven red cases resolve as:
+  - =spec_new_deep_{copilot,gemini}= — genuine, and CONFIRMED
+    pre-existing: both reproduce at =28333a5a= with this work stashed
+    AND =ah-lib/dist= + =workflow-sdk/dist= rebuilt from HEAD sources
+    (the dists are gitignored, so a stash alone would not have been a
+    baseline), with the identical "also sent traffic as [\"claude\"]"
+    message.
+  - =spec_new_deep_{amp,claude,codex}= — TIMEOUT at 480s under six-way
+    concurrency, which the implementation did not report at all. Not
+    diagnosed further here; =spec_new_deep_claude= being red at all
+    contradicts the claim that exactly four of five fail.
+  - =design_fanout_gemini= and =spec_refine_rigid_amp= — CONCURRENCY
+    FLAKES, not regressions. Each fails only in the full matrix and
+    passes alone (220s and 86s), and =spec_refine_rigid_amp='s message
+    is "Every provider failed ... Unexpected error inside Amp CLI",
+    which is M14's documented contention signature rather than an
+    attribution failure.
+  - =ask_with_a_declared_schema_...= PASSES, both in the matrix and
+    alone (37s). All five agent CLIs are installed on this host, so no
+    case passed vacuously through =require_agent!=.
+- TypeScript reproduced exactly: =ah-lib= 95, =packages/workflow-sdk=
+  143, =js-libs/sdk= 7, and =tsc -p js-libs/sdk/tsconfig.tests.json=
+  clean.
+- =cargo clippy -p ah-rest-server -p ah-rest-api-contract --all-targets
+  -- -D warnings= could NOT be reproduced as "clean": it never reaches
+  those crates, because =ah-agents= — untouched by this milestone —
+  fails first with two lints (=needless_return=,
+  =collapsible_else_if=). Both reproduce at HEAD, so they are
+  pre-existing, but the claim as written is not runnable here.
+  =cargo fmt -p ah-rest-server -p ah-rest-api-contract -p ah-cli --
+  --check= is clean.
+- NOT run by the verification pass: =unified-e2e::spec_writing_from_scratch_e2e=,
+  the coverage-matrix gates, =just test-rust= at large, and the
+  =llm-api-proxy= / =acp-client-runs-scenario= suites. The
+  implementation's claims about those stand unverified.
+
+**** Which regression claims were mutation-tested
+Each was checked by reverting the behaviour in the production code and
+confirming the named test goes red, then restoring the file byte-exactly.
+A test that passes when its subject is absent is not a test.
+
+| behaviour reverted | test that caught it |
+| unreadable verdict counts as a clean reviewer | =refinement-unreadable-verdict= — =expected 2 to be 1= on =cleanIndependentReviewers= |
+| =countsAsSurvivedReReview= back to =newMustFixCount === 0= | =ledger.test.ts=, and =refinement-unreadable-verdict= once =dist= is current — =expected 2 to be +0= |
+| unreadable frame challenge returns 0 | =refinement-unreadable-verdict= — =expected 0 to be greater than 0= |
+| session terminated on the FIRST rejection | =a_rejected_result_is_repaired_inside_the_still_running_session= — "the 422 must reach a session that is STILL RUNNING" |
+| exhausted budget marks =completed= | =exhausted_repair_attempts_...= — "an unsatisfied schema is a FAILURE" |
+| a role allowlist added to =submitResult= | =submit_result_is_not_role_gated= — "role implementation was refused" |
+| server-owned label strip removed | =a_spawner_cannot_pre_write_its_child_result= |
+| no schema compile at spawn | =an_uncompilable_output_schema_is_refused_at_spawn= |
+| =ask= given its own error vocabulary | =ask_and_submit_result_reject_the_same_document_the_same_way= — printed both surfaces' disagreeing text |
+| terminal-session 409 removed | =exhausted_repair_attempts_...= — "a finished session must not still be writing results" |
+| =InferSchema= widened to =any= | =tsc -p tsconfig.tests.json= — six =Unused '@ts-expect-error' directive= |
+| an undeclared field read | =tsc= — =TS2339 Property 'thisFieldDoesNotExist' does not exist= |
+
+One claimed behaviour survived its mutation and is therefore NOT
+asserted: leaving the last rejected body in the =sdk.result= label
+instead of discarding it passes all eight integration tests. See the
+=SessionInfo.result= deliverable above.
+- =unified-e2e::spec_writing_from_scratch_e2e= passes, and so do the two
+  coverage-matrix gates (=POST /api/v1/sessions/{id}/result= is
+  registered in =complete-rest-coverage.yaml=). The spec-writing case
+  was confirmed GREEN at the unmodified tree first, so when this work
+  broke it, "it was already red" was ruled out rather than assumed —
+  which is how the native/ah-lib triage split above was found.
+- TypeScript: =ah-lib= 95, =packages/workflow-sdk= 143, =js-libs/sdk= 7,
+  plus =tsc -p js-libs/sdk/tsconfig.tests.json= for the type test.
+- =cargo clippy -p ah-rest-server -p ah-rest-api-contract --all-targets=
+  is clean for the touched crates.
+- The pre-existing failures NOT touched here: three =antigravity= tests
+  in =llm-api-proxy= (Windows path normalisation), and
+  =acp-client-runs-scenario= failing to compile against a stable
+  toolchain (=windows_by_handle=).
 
 ** M16: the plan is a durable graph, not a call stack
 :PROPERTIES:

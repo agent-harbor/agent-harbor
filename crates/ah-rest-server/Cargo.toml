@@ -233,6 +233,11 @@ ureq = { workspace = true }
 # Serialization
 serde = { workspace = true }
 serde_json = { workspace = true }
+# The ONE JSON Schema engine on the server: `submitResult` and `ask` share it
+# (see `crate::output_schema`). Pinned to the same 0.29 line as
+# `ah-rest-api-contract` / `ah-domain-types` / `ah-plugin-protocol` so a document
+# accepted by one surface cannot be rejected by another over dialect drift.
+jsonschema = "0.29"
 serde_yaml = { workspace = true }
 ssz = { package = "ethereum_ssz", version = "0.8" }
 tempfile = { workspace = true }

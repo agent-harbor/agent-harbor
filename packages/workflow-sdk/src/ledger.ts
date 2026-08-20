@@ -213,9 +213,9 @@ export function convergenceSignals(subsystem: LedgerSubsystem): ConvergenceSigna
 
   const clean = latest.newMustFixCount === 0;
   let survived = 0;
-  if (clean) {
+  if (countsAsSurvivedReReview(latest)) {
     for (const round of [...subsystem.rounds].reverse()) {
-      if (round.newMustFixCount !== 0) break;
+      if (!countsAsSurvivedReReview(round)) break;
       survived++;
     }
   }
@@ -229,6 +229,36 @@ export function convergenceSignals(subsystem: LedgerSubsystem): ConvergenceSigna
 }
 
 /**
+ * The reviewer floor a convergence claim needs, in ONE place.
+ *
+ * `Spec-Writing.md` §"Convergence gate" states it, `subsystemHasConverged`
+ * enforces it, and the survived-re-review streak below applies it to each round
+ * of the streak rather than only to the last — see
+ * {@link countsAsSurvivedReReview}.
+ */
+export const MIN_CLEAN_INDEPENDENT_REVIEWERS = 2;
+
+/**
+ * Whether a round counts towards the survived-re-review streak.
+ *
+ * "No new must-fix findings" is NOT sufficient, and the difference is
+ * load-bearing. A round whose reviewers could not be read records no findings,
+ * because there were no findings to record — and if that counted as a survived
+ * re-review, silence would accumulate into a convergence claim one round at a
+ * time. A round only survives re-review when enough independent reviewers
+ * actually came back clean, which is the same floor the final claim needs.
+ *
+ * The loops record only the reviewers whose verdicts they could READ
+ * (`ah-lib/loops/refinement.ts`), so an unreadable reviewer shrinks this count
+ * rather than inflating it.
+ */
+function countsAsSurvivedReReview(round: LedgerRound): boolean {
+  return (
+    round.newMustFixCount === 0 && new Set(round.reviewers).size >= MIN_CLEAN_INDEPENDENT_REVIEWERS
+  );
+}
+
+/**
  * The normative convergence gate (`Spec-Writing.md` §"Convergence gate"):
  * ≥2 independent reviewers found no new must-fix gap, the latest round
  * introduced no contradictions, the frame-challenge lens is empty, and the
@@ -238,7 +268,7 @@ export function subsystemHasConverged(subsystem: LedgerSubsystem): boolean {
   const signals = convergenceSignals(subsystem);
   if (!signals) return false;
   return (
-    signals.cleanIndependentReviewers >= 2 &&
+    signals.cleanIndependentReviewers >= MIN_CLEAN_INDEPENDENT_REVIEWERS &&
     signals.contradictionsIntroduced === 0 &&
     signals.frameChallengeOpenCount === 0 &&
     signals.survivedReReviews >= 2

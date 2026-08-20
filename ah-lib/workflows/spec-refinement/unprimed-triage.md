@@ -22,16 +22,32 @@ Reviews:
 
 ## Required output
 
-Answer with one entry per finding, in exactly this format and nothing else:
+Answer with a single JSON object and nothing else — one entry per finding:
 
+```json
+{
+  "findings": [
+    {
+      "status": "ACCEPT",
+      "severity": "high",
+      "location": "<document path>",
+      "section": "<section heading or NEW SECTION>",
+      "summary": "<one-line summary>",
+      "instruction": "<design-as-planned update instruction>"
+    }
+  ]
+}
 ```
-- STATUS: ACCEPT|ALREADY_PRESENT
-  SEVERITY: critical|high|medium|low
-  LOCATION: <document path>
-  SECTION: <section heading or NEW SECTION>
-  SUMMARY: <one-line summary>
-  INSTRUCTION: <design-as-planned update instruction>
-```
+
+`status` is `ACCEPT` or `ALREADY_PRESENT`; `severity` is `critical`, `high`, `medium` or
+`low`. An empty `findings` array is a real answer: it says every finding was already
+covered.
+
+Answer in this shape even when you have nothing to report. The campaign VALIDATES this
+document against a schema, and an answer it cannot read is recorded as an unreadable
+verdict — which counts as neither clean nor dirty and does not advance the convergence
+gate. Prose that says "no new findings" therefore certifies nothing; `{"findings": []}`
+does.
 
 Do not report a count of your own. The campaign counts the `ACCEPT` entries above, and that
 count is the round's new-must-fix signal driving the convergence gate — a self-reported
