@@ -318,6 +318,9 @@ ah-starting-point = { workspace = true, features = ["test-support"] }
 ah-test-paths = { workspace = true }
 # Email-Channel M1: anyhow for the fixture's Result type.
 anyhow = { workspace = true }
+# M16: the task-graph tests install a stub AdmissionFunding, whose trait is
+# declared with #[async_trait] and must be implemented with the same macro.
+async-trait = { workspace = true }
 # Email-Channel M1: DKIM signing in the integration test fixture
 # (the test builds a fresh signed `.eml` per scenario so the
 # Message-ID is deterministic per test).

@@ -825,6 +825,11 @@ impl Server {
                 "/tasks/:id/loop-state",
                 put(handlers::sdk::write_loop_state),
             )
+            // The plan as a durable document the server schedules, rather than
+            // a call stack in a Manager process a restart loses.
+            // `Task-Orchestration-SDK.md` §"Task graphs" (M16).
+            .route("/tasks/:id/graph", get(handlers::sdk::read_graph))
+            .route("/tasks/:id/graph", put(handlers::sdk::put_graph))
             // POST /tasks/{id}/pause - pause a task
             .route("/tasks/:id/pause", post(handlers::tasks::pause_task))
             // POST /tasks/{id}/resume - resume a paused task

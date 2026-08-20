@@ -3852,6 +3852,16 @@ async fn reconcile_task_session_status_from_events(state: &AppState, session: &m
     }
 }
 
+/// The status a session's own event log last reported.
+///
+/// Shared with the task-graph scheduler (M16): a session record's `status`
+/// column is not reconciled by `push_event`, so a scheduler reading only the
+/// row would see `queued` for a session that had already finished — and would
+/// then never advance the node bound to it.
+pub(crate) fn latest_session_status(events: &[SessionEvent]) -> Option<SessionStatus> {
+    latest_session_status_event(events).map(|(status, _)| status)
+}
+
 fn latest_session_status_event(events: &[SessionEvent]) -> Option<(SessionStatus, u64)> {
     events
         .iter()

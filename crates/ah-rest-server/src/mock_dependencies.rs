@@ -482,6 +482,7 @@ impl MockServerDependencies {
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
+            graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),
             active_vm_session_launches: std::sync::Arc::new(tokio::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
@@ -2044,6 +2045,7 @@ impl RealAgentDependencies {
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
+            graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),
             active_vm_session_launches: std::sync::Arc::new(tokio::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),

@@ -95,6 +95,10 @@ pub mod switch_os;
 /// Session-Leadership-Migration M2 — content-addressed working-tree
 /// materialization on the target executor and session continuation.
 pub mod switch_os_materialize;
+/// Task-Orchestration-SDK M16 — the plan as a durable graph the server
+/// schedules, rather than a call stack in a Manager process that a restart
+/// loses.
+pub mod task_graph;
 pub mod task_socket;
 pub mod tray_metrics;
 /// LR3 — pluggable hook for the `POST /api/v1/vm-sessions/launch`

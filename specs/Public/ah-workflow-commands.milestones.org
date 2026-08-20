@@ -3185,7 +3185,7 @@ instead of discarding it passes all eight integration tests. See the
 
 ** M16: the plan is a durable graph, not a call stack
 :PROPERTIES:
-:status: planned
+:status: partially_completed
 :depends_on: M15
 :END:
 
@@ -3200,27 +3200,41 @@ The plan becomes a document the server schedules, per
 [[file:Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]] §Task graphs.
 
 *** Deliverables
-- [ ] =GET/PUT /api/v1/tasks/{tid}/graph= with =If-Match= optimistic concurrency, matching loop-state's contract
-- [ ] Node fields: =id=, =role=, =prompt=, =dependsOn=, =outputSchema=, =onFailure=, =maxAttempts=, =onExhausted=
-- [ ] A cycle is rejected at submission with 400 =graph_cycle= NAMING the cycle — never a scheduler that spins
-- [ ] =dependsOn= binds data as well as order: =inputs.<depId>= in a prompt template resolves to that dependency's validated =result=
-- [ ] Per-node =onFailure=: =fail= (default, halts admission), =retry= (to =maxAttempts=, then =onExhausted=), =skip= (marks the node and every transitive dependent =skipped=)
-- [ ] A =skipped= node's result is ABSENT, not null-shaped, and a dependent template referencing it is an error rather than an empty string
-- [ ] The convergence gate counts =succeeded= reviewer nodes ONLY; =skipped=, =failed= and =deferred= are neither clean nor dirty and do not satisfy the >=2-distinct-reviewers requirement
-- [ ] Graph nodes inherit the task's infrastructure envelope; a node cannot name an agent, model, executor or sandbox
-- [ ] =putGraph= is role-gated to ={manager, supervisor}=; =readGraph= is not
-- [ ] =sdk.pipeline= and =sdk.parallel= as CLIENT-SIDE constructors emitting a =TaskGraph= — no server surface of their own
-- [ ] Limits enforced and reported by =GET /sdk=: =graphNodes= 512, =graphDepth= 32
+- [X] =GET/PUT /api/v1/tasks/{tid}/graph= with =If-Match= optimistic concurrency, matching loop-state's contract — routes in =server.rs=; the missing-header 400, the =*= escape and the 412 are the same shapes =write_loop_state= uses. ONE deliberate difference, documented at =graph_etag=: the ETag covers the PLAN, not the node states, because states advance whenever the scheduler observes a session and a whole-document ETag would 412 every =putGraph= after the first sub-session finished.
+- [X] Node fields: =id=, =role=, =prompt=, =dependsOn=, =outputSchema=, =onFailure=, =maxAttempts=, =onExhausted= — =task_graph::GraphNode=. =maxAttempts= without =onFailure: retry= is refused rather than ignored, mirroring M15's =outputRepairAttempts=.
+- [X] A cycle is rejected at submission with 400 =graph_cycle= NAMING the cycle — never a scheduler that spins. The named cycle closes back on itself and is stable across runs (declaration-order DFS); a self-edge is the same refusal.
+- [X] =dependsOn= binds data as well as order: =inputs.<depId>= in a prompt template resolves to that dependency's validated =result=. Asserted on the SPAWNED SESSION's prompt, not on the template: the dependency's result text is present and no unrendered mustache survives. A template naming a non-dependency is a 400 at submission, not an empty string at admission.
+- [X] Per-node =onFailure=: =fail= (default, halts admission), =retry= (to =maxAttempts=, then =onExhausted=), =skip= (marks the node and every transitive dependent =skipped=). =fail= and =skip= are covered at both unit and HTTP level. =retry= / =maxAttempts= / =onExhausted= are covered by =retry_re_admits_until_the_budget_is_spent= ONLY — a unit test over =reconcile=, with no end-to-end exercise. See the open item below: there is also a reachable path where =fail= does NOT halt.
+- [X] A =skipped= node's result is ABSENT, not null-shaped, and a dependent template referencing it is an error rather than an empty string. Asserted on the serialized JSON (=result= key absent, not =null=) and on the consequence: the dependent is never spawned at all, so no reviewer is asked to review nothing.
+- [X] The convergence gate counts =succeeded= reviewer nodes ONLY; =skipped=, =failed= and =deferred= are neither clean nor dirty and do not satisfy the >=2-distinct-reviewers requirement. A =succeeded= reviewer with no readable verdict is uncounted too — M15's three-way split applied to a node.
+- [X] Graph nodes inherit the task's infrastructure envelope; a node cannot name an agent, model, executor or sandbox. Enforced on the RAW JSON before typed deserialization, so a field =serde= would otherwise drop is a 400 naming the field rather than a node silently running the task's agent. Admission then goes through the SAME =create_sub_session= as =spawnSession=, with =agent: None=.
+- [X] =putGraph= is role-gated to ={manager, supervisor}=; =readGraph= is not. CAVEAT: no production path mints a non-=manager= SDK token yet — =mint_token_for_role= has test call sites only, and =POST /tasks/{id}/sdk-token= still mints =manager=. The gate is correct and asserted, but it is defence-in-depth until sub-sessions are issued role-scoped credentials.
+- [X] =sdk.pipeline= and =sdk.parallel= as CLIENT-SIDE constructors emitting a =TaskGraph= — no server surface of their own. Pinned three ways: the emitted EDGE SET (not just the node list), =parallel= inventing no barrier without =then=, and a =fetch= spy proving neither constructor touches the network. =GET /sdk= asserts they are NOT advertised as capabilities.
+- [X] Limits enforced and reported by =GET /sdk=: =graphNodes= 512, =graphDepth= 32. Both reported; =graphNodes= enforcement asserted end-to-end (513 nodes → 400 =graph_too_large=), =graphDepth= enforcement asserted at unit level only.
 
 *** Verification
-- [ ] Integration test: submit a graph, kill and restart the Manager, assert it resumes from =readGraph= without re-running any =succeeded= node
-- [ ] Integration test: a cycle is refused with the cycle's node ids in the response
-- [ ] SECURITY test: a graph whose reviewers all =skip= does NOT reach convergence — the gate stalls and reports why. This is the milestone's load-bearing assertion: =onFailure: skip= must not be a route to manufacturing a clean round
-- [ ] Integration test: =deferred= (budget) and =failed= reviewers are likewise excluded from the clean count — asserted separately from =skipped=, because they arrive by different paths
-- [ ] Integration test: a sub-session token can =readGraph= and is refused =putGraph=
-- [ ] Wall-clock test: =pipeline= over items of deliberately unequal duration finishes strictly before the equivalent staged =parallel=, proving the absent barrier is real and not merely documented
-- [ ] Integration test: a node naming an agent/model/executor is refused, mirroring the existing =spawnSession= envelope assertions
-- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+All of the below were RUN and observed to pass in the M16 verification
+pass: =sdk_task_graph= 15/15, =task_graph::tests= 16/16,
+=ah-domain-types= 178/178 (including =convergence::tests= 3/3),
+=js-libs/sdk= vitest 12/12. Full =ah-rest-server= regression: 1715 run,
+1707 passed, 8 failed — all 8 the pre-existing =hosted_boot_pg= /
+=hosted_rls_boot= "DATABASE_URL must name the real ephemeral
+PostgreSQL" refusals, unrelated to this work.
+- [X] Integration test: submit a graph, kill and restart the Manager, assert it resumes from =readGraph= without re-running any =succeeded= node — =a_restarted_manager_resumes_without_re_running_a_succeeded_node=. The whole SERVER is torn down and rebuilt over the same on-disk workspace, which is strictly stronger than restarting the client: the =succeeded= node keeps its status, its ORIGINAL session id, its attempt count and its validated result, and the plan's ETag is unchanged.
+- [X] Integration test: a cycle is refused with the cycle's node ids in the response — and nothing is persisted, so a refused plan cannot become the task's plan.
+- [X] SECURITY test: a graph whose reviewers all =skip= does NOT reach convergence — the gate stalls and reports why. =reviewers_that_all_skip_do_not_reach_convergence=: =cleanReviewers= 0, =converged= false, =stalled= true, both reviewers listed as uncounted with an actionable reason. It carries its own CONTROL (=two_reviewers_that_actually_report_do_converge=), so it cannot pass by the gate simply never converging.
+- [X] Integration test: =deferred= (budget) and =failed= reviewers are likewise excluded from the clean count — asserted separately from =skipped=, because they arrive by different paths. =failed= arrives via the default =onFailure: fail= and additionally halts admission; =deferred= arrives via a stub =AdmissionFunding= that refuses to fund the reviewers, which is the M17 seam.
+- [X] Integration test: a sub-session token can =readGraph= and is refused =putGraph= — five non-privileged roles get 403 and =supervisor= gets 200, so the allowlist cannot later be narrowed to =manager= alone without a test going red. Subject to the minting caveat above.
+- [X] Wall-clock test: =pipeline= over items of deliberately unequal duration finishes strictly before the equivalent staged =parallel=, proving the absent barrier is real and not merely documented. Measured through the real scheduler over the two graph SHAPES with inverted per-item costs (=max(a_i+b_i)= vs =max(a_i)+max(b_i)=), with a 300ms margin so it is an assertion about the barrier rather than about jitter. NOTE: the measurement drives hand-written graphs, not the TypeScript =pipeline=/=parallel= constructors; those constructors' edge sets are pinned separately in vitest. No single test both calls the constructor and measures wall clock.
+- [X] Integration test: a node naming an agent/model/executor is refused, mirroring the existing =spawnSession= envelope assertions — five fields, each refused with the field NAMED.
+- [X] Scenario-driven only — no real provider (campaign test policy, M14). No provider, no executor and no agent are reached at all: the harness builds =DefaultServerDependencies::new_read_only= and drives session outcomes by pushing status EVENTS through the store, the same path a real executor uses and the same pattern M15's =sdk_structured_results.rs= established. It is not literally a =.yaml= scenario.
+
+*** Open items found by the M16 verification pass
+Recorded rather than fixed, because altering the scheduler is not a
+verification pass's job and each of these wants its own review.
+- [ ] =onFailure: fail= does not halt on every path. In =advance_graph=, a node whose =create_sub_session= call ERRORS is routed to =mark_deferred=, not through =fail_node= — despite the comment beside it claiming "it goes through the same =onFailure= table". A node that acts on the world and declares the default =fail= therefore does not halt the graph when it cannot be started.
+- [ ] =deferred= does not propagate, and a wedged graph does not report itself wedged. =propagate_skips= walks =skipped= only, and =admit_ready_nodes= requires every dependency =succeeded=, so a dependent of a =deferred= node stays =pending= forever. Reproduced: with =impl= succeeded, =review-a= deferred and =decide= depending on =review-a=, =reconcile= admits nothing, =decide= stays =pending=, and the gate reports =converged=false stalled=false= — permanently. No convergence is manufactured (the reason string is still correct and names the deferral), but "the gate stalls and reports why" holds only while the excluded reviewers are leaves. M17 owns =deferred=; it must close this.
+- [ ] The reviewer floor now has THREE homes, not one. =crates/ah-domain-types/src/convergence.rs= is a correct shared definition and =crates/ah-cli/src/spec.rs::convergence_signals= was rightly left untouched — but the new module has exactly ONE consumer (the graph gate). =packages/workflow-sdk/src/ledger.ts= still declares its own =MIN_CLEAN_INDEPENDENT_REVIEWERS= and =subsystem_has_converged= still hard-codes the literal 2. M21 must make both consume this module rather than restate it; see that milestone's second deliverable.
 
 *** Implementation Details
 =.milestones.org= =:depends_on:= is ALREADY a durable task graph and
