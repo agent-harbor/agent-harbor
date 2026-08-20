@@ -71,6 +71,10 @@ mod zfs_stub;
 /// the module docs.
 #[cfg(feature = "zfs")]
 mod zfs_tokens;
+/// Write-ahead (R1/R2) allocation orchestration, deliberately outside the unix
+/// gate for the same reason as `zfs_tokens` — see the module docs.
+#[cfg(feature = "zfs")]
+mod zfs_write_ahead;
 
 #[cfg(all(feature = "btrfs", unix))]
 mod btrfs;
@@ -84,12 +88,13 @@ pub use agentfs::{AgentFsMode, AgentFsProvider};
 #[cfg(all(feature = "zfs", unix))]
 pub use zfs::{
     ZfsProvider, ZfsRetainedSnapshotPlan, ZfsStartingPointPlan, ZfsWorkspaceAllocationPlan,
-    allocate_zfs_after_intent,
 };
 #[cfg(all(feature = "zfs", not(unix)))]
-pub use zfs_stub::{ZfsProvider, ZfsWorkspaceAllocationPlan, allocate_zfs_after_intent};
+pub use zfs_stub::{ZfsProvider, ZfsWorkspaceAllocationPlan};
 #[cfg(feature = "zfs")]
 pub use zfs_tokens::{zfs_cleanup_targets, zfs_workspace_cleanup_token_from_intent};
+#[cfg(feature = "zfs")]
+pub use zfs_write_ahead::allocate_zfs_after_intent;
 
 #[cfg(all(feature = "btrfs", unix))]
 pub use btrfs::BtrfsProvider;

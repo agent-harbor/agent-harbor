@@ -1330,6 +1330,17 @@ impl RestTaskHarness {
         // arrivals room to land.
         let grace_period = Duration::from_secs(5);
         let mut terminal_seen = false;
+        // A long-lived interactive agent (a real ACP agent such as opencode)
+        // never reaches Completed/Failed/Cancelled on its own: when it finishes
+        // a turn it goes IDLE, which the executor reports as
+        // `TaskState::Paused` ("turn complete, awaiting user input"), and the
+        // process stays alive ready for a follow-up prompt. Only agents that
+        // EXIT — `mock-agent`, or a session the harness explicitly stops —
+        // produce a terminal status. Treating idle-then-silent as a collection
+        // boundary is therefore required to observe a real agent's turn at all;
+        // otherwise the collection always burns the full timeout and fails
+        // before the caller's assertions are ever evaluated.
+        let mut turn_idle_seen = false;
         // Maximum events to collect after terminal state to prevent infinite loop
         let max_post_terminal_events = 50;
         let mut post_terminal_count = 0;
@@ -1339,7 +1350,7 @@ impl RestTaskHarness {
         // Collect events until we hit a terminal state (plus grace period) or timeout
         loop {
             // Use shorter timeout after terminal state to drain remaining events quickly
-            let current_timeout = if terminal_seen {
+            let current_timeout = if terminal_seen || turn_idle_seen {
                 grace_period
             } else {
                 timeout_duration
@@ -1372,6 +1383,17 @@ impl RestTaskHarness {
                         }
                     }
 
+                    // Observed on the RAW event: the TestEvent mapping folds
+                    // `Paused` into `TestState::Running`, so the idle signal is
+                    // no longer visible after conversion.
+                    let turn_went_idle = matches!(
+                        task_event,
+                        ah_core::task_manager::SessionEvent::Status {
+                            status: ah_domain_types::TaskState::Paused,
+                            ..
+                        }
+                    );
+
                     // Convert SessionEvent to TestEvent
                     if let Some(test_event) = self.convert_session_event(task_event) {
                         events.push(test_event.clone());
@@ -1393,6 +1415,19 @@ impl RestTaskHarness {
                                 );
                                 terminal_seen = true;
                             }
+                        }
+
+                        // Latch the idle signal and fall back to the grace
+                        // period. Every subsequent event extends it, so
+                        // collection ends only after the agent has gone idle
+                        // AND stopped emitting — i.e. the turn is genuinely
+                        // over, not merely paused mid-stream.
+                        if turn_went_idle && !terminal_seen {
+                            info!(
+                                "Agent turn went idle (Paused); draining remaining events \
+                                 before finishing collection"
+                            );
+                            turn_idle_seen = true;
                         }
                     }
                 }
@@ -1426,7 +1461,7 @@ impl RestTaskHarness {
             warn!(%error, "Failed to preserve REST event history diagnostic");
         }
 
-        if !terminal_seen {
+        if !terminal_seen && !turn_idle_seen {
             anyhow::bail!(
                 "REST task event stream ended without a terminal status after {:?} ({} events collected)",
                 timeout_duration,

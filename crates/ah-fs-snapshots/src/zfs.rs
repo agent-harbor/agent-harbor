@@ -1635,28 +1635,7 @@ impl ZfsProvider {
 
 /// Persist a stable ZFS allocation plan before entering its uncertain external
 /// command boundary, then bind the exact returned cleanup identity at R2.
-pub async fn allocate_zfs_after_intent<T, F, Fut>(
-    store: &ResourceIntentStore,
-    plan: &ResourceIntentPlan,
-    allocate: F,
-) -> anyhow::Result<(T, ResourceIntent)>
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = anyhow::Result<(T, String)>>,
-{
-    store.ensure_branch(&plan.branch_id).await?;
-    if plan.provider != LedgerProvider::Zfs {
-        anyhow::bail!("production ZFS allocation requires a ZFS resource intent");
-    }
-    store
-        .provision_fenced(plan, |_intent| async move {
-            allocate()
-                .await
-                .map_err(|error| ah_local_db::Error::generic(format!("{error:#}")))
-        })
-        .await
-        .map_err(anyhow::Error::from)
-}
+pub use crate::zfs_write_ahead::allocate_zfs_after_intent;
 
 async fn resolve_zfs_workspace_cleanup_intent(
     store: &ResourceIntentStore,

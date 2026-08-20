@@ -5487,6 +5487,28 @@ async fn run_cursor_agreement_via_which(env_var: &str) -> Result<()> {
     );
     tracing::warn!(test = %test_name, reason = %reason, "cursor fallback");
     ci_skip_tracker::record_skipped_test(&test_name, &reason);
+
+    // Cursor ships NO Windows build of `cursor-agent`: the vendor install
+    // script (cursor.com/install) hard-rejects anything but linux/darwin with
+    // "Unsupported operating system", and `nix/agent-versions.nix`'s
+    // `cursor-sha256` table accordingly carries only linux-x64/arm64 and
+    // darwin-x64/arm64 — there is no win32 key to add a checksum for. This is
+    // therefore a prerequisite that CANNOT be provisioned here, not one that is
+    // merely missing, so record it and stop.
+    //
+    // The gate is deliberately the PLATFORM, not the binary: using
+    // `skip_if_binary_unavailable!` would also silently skip on linux/darwin
+    // whenever cursor-agent simply had not been installed, which is exactly the
+    // case that must stay a hard failure. Cursor is the only agent in this
+    // matrix with no Windows distribution; every sibling arm keeps its assert.
+    if cfg!(windows) {
+        ci_skip_tracker::skip!(
+            "cursor-agent has no Windows build (cursor.com/install supports only \
+             linux/darwin), so the cursor agreement matrix cannot run on this \
+             platform. Runs unskipped on linux/darwin."
+        );
+    }
+
     assert!(
         which::which("cursor-agent").is_ok(),
         "cursor-agent required; install via nix develop or comparable"

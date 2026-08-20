@@ -6585,6 +6585,29 @@ exit {}
     /// Tests agent start creates ZFS snapshots during execution.
     #[test]
     fn integration_test_agent_start_fs_snapshots() -> Result<()> {
+        // This exercises the real ZFS SUBSTRATE, not just the write-ahead
+        // ledger protocol: it shells out to the `zfs` userland, needs a mounted
+        // test dataset with the delegated permission set, and drives the
+        // privileged `ah-fs-snapshots-daemon`. None of that exists on Windows —
+        // the provider itself is `#[cfg(all(feature = "zfs", unix))]`, so the
+        // prerequisite cannot be provisioned here rather than merely being
+        // absent. Record it instead of reporting "program not found" as a
+        // product failure.
+        //
+        // Gated on the PLATFORM, not on whether `zfs` happens to be on PATH:
+        // on unix a missing dataset/delegation must stay a hard error, since
+        // that is the case where a stale environment could otherwise
+        // masquerade as a passing run. Contrast the ledger-only
+        // `production_zfs_intent_precedes_substrate_allocation`, which carries
+        // no substrate dependency and therefore runs on every platform.
+        if cfg!(windows) {
+            ci_skip_tracker::skip!(
+                "ZFS has no Windows implementation (the provider and its \
+                 privileged snapshot daemon are unix-gated), so the ZFS \
+                 substrate integration test cannot run on this platform. Runs \
+                 unskipped on unix hosts with the test dataset provisioned."
+            );
+        }
         let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
         let log_dir = unique_task_test_log_dir("integration_test_agent_start_fs_snapshots");
 
