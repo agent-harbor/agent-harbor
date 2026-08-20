@@ -7974,6 +7974,9 @@ impl NativeTuiHarnessBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Only the `cfg(unix)` Gemini discovery test hashes a workspace path, so
+    // the import is gated the same way its use is.
+    #[cfg(unix)]
     use sha2::{Digest as _, Sha256};
     use std::sync::atomic::AtomicUsize;
     use tempfile::TempDir;

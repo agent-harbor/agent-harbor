@@ -13,6 +13,11 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+// Only the Linux process-name probes below sleep, so the import is gated the
+// same way its uses are — otherwise it is dead on every other platform and
+// trips `-D unused-imports`.
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]

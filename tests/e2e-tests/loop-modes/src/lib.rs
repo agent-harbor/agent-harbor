@@ -709,6 +709,11 @@ fn install_private_rest_server_launcher(
 
     #[cfg(windows)]
     {
+        // Windows installs straight into `bin_dir`: CIM reports the executable
+        // path, so the ownership proof needs no separate private directory the
+        // way the Unix symlink-shim arm does. `root` is therefore unused here,
+        // matching the explicit discard in the fallback arm below.
+        let _ = root;
         let private_binary =
             bin_dir.join(format!("ah-rest-server{}", std::env::consts::EXE_SUFFIX));
         if std::fs::hard_link(&source, &private_binary).is_err() {
