@@ -356,6 +356,28 @@ export interface AskResponse<V = unknown> {
   askLimit: number;
 }
 
+/**
+ * `GET /tasks/{taskId}/budget` — the spend ceiling a loop can see BEFORE it
+ * hits it. `Task-Orchestration-SDK.md` §"Spend budget".
+ *
+ * `total: null` is uncapped, and so is `remaining: null` — JSON has no
+ * `Infinity` literal, so the uncapped case is spelled the same way in both
+ * fields rather than in two encodings.
+ *
+ * There is no writing counterpart. Spend is an infrastructure decision, like
+ * the fleet or the model: the ceiling is set at task creation, and a Manager
+ * that wants more asks the user through `feedback.ask`.
+ */
+export interface Budget {
+  unit: 'tokens' | 'usd';
+  total: number | null;
+  spent: number;
+  remaining: number | null;
+  /** Admitted-but-unfinished work. Admission consults `remaining - reserved`. */
+  reserved: number;
+  breakdown: { asks: number; sessions: number };
+}
+
 export interface TaskOrchestrationSdkOptions {
   baseUrl?: string;
   token?: string;
@@ -381,6 +403,38 @@ export class SdkScopeViolation extends SdkError {
 
 export class LoopStateConflict extends SdkError {
   override readonly name = 'LoopStateConflict';
+}
+
+/**
+ * The `429` from `spawnSession` or `ask`: this work does not fit under the
+ * task's spend ceiling.
+ *
+ * Thrown rather than returned because the work did NOT start. That is the
+ * whole shape of the contract: admission is checked before work starts, so the
+ * failure mode is "the next thing did not start" rather than "the thing that
+ * was running got killed halfway" — a half-finished implementation session is
+ * worse than none, because someone has to work out which half.
+ *
+ * `remaining` and `required` ride on the error so a Manager can decide between
+ * splitting the work and asking the user to raise the ceiling; `available` is
+ * `remaining - reserved`, which is the number admission actually consulted and
+ * the reason a refusal can look surprising against `remaining` alone.
+ */
+export class BudgetExhausted extends SdkError {
+  override readonly name = 'BudgetExhausted';
+
+  constructor(
+    message: string,
+    status: number,
+    detail: unknown,
+    readonly unit: 'tokens' | 'usd',
+    readonly remaining: number,
+    readonly reserved: number,
+    readonly available: number,
+    readonly required: number,
+  ) {
+    super(message, status, detail);
+  }
 }
 
 /**
@@ -529,6 +583,22 @@ export class TaskOrchestrationSDK {
   async readGraph(): Promise<GraphRead> {
     const taskId = await this.taskId();
     return this.request<GraphRead>(`/tasks/${encodeURIComponent(taskId)}/graph`);
+  }
+
+  /**
+   * The spend ceiling, what has gone, and what is left.
+   *
+   * Read it BEFORE composing a round rather than after taking a `429`: a
+   * Manager that can see the ceiling coming can plan a shorter round, while one
+   * that cannot has exactly two behaviours available to it — stop far too early,
+   * or take a refusal in the middle of a review round and lose the round.
+   *
+   * Read-only. There is no `setBudget`: a Manager that wants more asks the user
+   * through `feedback.ask`.
+   */
+  async budget(): Promise<Budget> {
+    const taskId = await this.taskId();
+    return this.request<Budget>(`/tasks/${encodeURIComponent(taskId)}/budget`);
   }
 
   /**
@@ -923,6 +993,18 @@ async function errorFromResponse(response: Response): Promise<SdkError> {
       typeof detail.node === 'string' ? detail.node : undefined,
     );
   }
+  if (response.status === 429 && isBudgetRefusal(detail)) {
+    return new BudgetExhausted(
+      message,
+      response.status,
+      detail,
+      detail.unit === 'usd' ? 'usd' : 'tokens',
+      numberOr(detail.remaining, 0),
+      numberOr(detail.reserved, 0),
+      numberOr(detail.available, 0),
+      numberOr(detail.required, 0),
+    );
+  }
   if (response.status === 403) {
     return new SdkScopeViolation(message, response.status, detail);
   }
@@ -958,6 +1040,33 @@ function isGraphRejection(
     typeof (detail as { error?: unknown }).error === 'string' &&
     (detail as { error: string }).error.startsWith('graph_')
   );
+}
+
+/**
+ * A `429` that is a BUDGET refusal rather than the ask-count ceiling.
+ *
+ * Discriminated on the machine-readable `error` code, never on the message:
+ * both refusals are `429`, and a Manager's response to them differs — one is
+ * "ask the user to raise the spend ceiling", the other is "this loop is
+ * looping".
+ */
+function isBudgetRefusal(detail: unknown): detail is {
+  error: string;
+  unit?: unknown;
+  remaining?: unknown;
+  reserved?: unknown;
+  available?: unknown;
+  required?: unknown;
+} {
+  return (
+    typeof detail === 'object' &&
+    detail !== null &&
+    (detail as { error?: unknown }).error === 'budget_exhausted'
+  );
+}
+
+function numberOr(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
 
 function problemDetail(detail: unknown): string | undefined {

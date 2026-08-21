@@ -85,6 +85,22 @@ pub enum ServerError {
     #[error("Too many requests: {0}")]
     TooManyRequests(String),
 
+    /// The task's spend ceiling would not cover this work
+    /// (`Task-Orchestration-SDK.md` §"Spend budget", M17).
+    ///
+    /// Its own variant rather than a [`ServerError::TooManyRequests`] string for
+    /// two reasons, and both are load-bearing:
+    ///
+    /// 1. The `429` body has to carry `{remaining, required}` as NUMBERS, and
+    ///    `ProblemDetails` can only carry strings.
+    /// 2. The task-graph scheduler has to tell "this node could not be FUNDED"
+    ///    from "this node could not be STARTED". The first is `deferred`; the
+    ///    second is a node failure that goes through `onFailure`. Discriminating
+    ///    on a message substring would make `deferred` mean whatever a future
+    ///    error string happened to say.
+    #[error("{0}")]
+    BudgetExhausted(crate::budget::BudgetRefusal),
+
     #[error("Not implemented: {0}")]
     NotImplemented(String),
 
@@ -255,6 +271,16 @@ impl ServerError {
                 detail: msg.clone(),
                 errors: Default::default(),
             },
+            // The real body is rendered by `IntoResponse` below, which carries
+            // the numbers. This keeps the status correct for any caller that
+            // renders a problem document instead.
+            ServerError::BudgetExhausted(refusal) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/budget-exhausted".to_string(),
+                title: "Budget Exhausted".to_string(),
+                status: Some(StatusCode::TOO_MANY_REQUESTS.as_u16()),
+                detail: refusal.detail.clone(),
+                errors: Default::default(),
+            },
             ServerError::NotImplemented(feature) => ProblemDetails {
                 problem_type: "https://docs.example.com/errors/not-implemented".to_string(),
                 title: "Not Implemented".to_string(),
@@ -300,6 +326,13 @@ impl IntoResponse for ServerError {
                 error = %detail,
                 "internal server error suppressed from client response"
             );
+        }
+        // A budget refusal answers with its OWN body, not a problem document:
+        // the spec's `429` carries `{remaining, required}` as numbers so a
+        // Manager can decide whether to split the work or ask the user, and
+        // `ProblemDetails.errors` is a map of strings.
+        if let ServerError::BudgetExhausted(refusal) = &self {
+            return (StatusCode::TOO_MANY_REQUESTS, Json(refusal.clone())).into_response();
         }
         let problem = self.to_problem();
         let status = StatusCode::from_u16(problem.status.unwrap_or(500))

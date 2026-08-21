@@ -30,10 +30,53 @@ class LoopStateConflict(SdkError):
     """Raised when a loop-state write loses an ETag race."""
 
 
+class BudgetExhausted(SdkError):
+    """Raised when work does not fit under the task's spend ceiling.
+
+    `Task-Orchestration-SDK.md` §"Spend budget" (M17). Raised rather than
+    returned because the work did NOT start: admission is checked before work
+    starts, so the failure mode is "the next thing did not start" rather than
+    "the thing that was running got killed halfway" — a half-finished
+    implementation session is worse than none, because someone then has to work
+    out which half.
+
+    `remaining` and `required` are the two numbers the refusal carries;
+    `available` is `remaining - reserved`, which is what admission actually
+    consulted and the reason a refusal can look surprising against `remaining`
+    alone.
+    """
+
+    def __init__(self, message: str, status: int, detail: Any | None = None):
+        super().__init__(message, status, detail)
+        fields = detail if isinstance(detail, dict) else {}
+        self.unit = fields.get("unit", "tokens")
+        self.remaining = fields.get("remaining", 0)
+        self.reserved = fields.get("reserved", 0)
+        self.available = fields.get("available", 0)
+        self.required = fields.get("required", 0)
+
+
 @dataclass(frozen=True)
 class LoopStateRead:
     state_json: Any
     etag: str
+
+
+@dataclass(frozen=True)
+class Budget:
+    """The spend ceiling a loop can see BEFORE it hits it.
+
+    `total is None` is uncapped, and so is `remaining is None` — JSON has no
+    `Infinity` literal, so the uncapped case is spelled the same way in both
+    fields rather than in two encodings.
+    """
+
+    unit: str
+    total: float | None
+    spent: float
+    remaining: float | None
+    reserved: float
+    breakdown: dict[str, float]
 
 
 class MemoryClient:
@@ -254,6 +297,30 @@ class TaskOrchestrationSDK:
         task_id = self.task_id()
         return self.request(f"/tasks/{quote(task_id, safe='')}/milestones")
 
+    def budget(self) -> Budget:
+        """The spend ceiling, what has gone, and what is left.
+
+        Read it BEFORE composing a round rather than after taking a 429: a
+        Manager that can see the ceiling coming can plan a shorter round, while
+        one that cannot has exactly two behaviours available to it — stop far
+        too early, or run into a refusal in the middle of a review round and
+        lose the round.
+
+        Read-only. There is no counterpart that writes it: the ceiling is set
+        at task creation, and a Manager that wants more asks the user through
+        `feedback.ask`.
+        """
+        task_id = self.task_id()
+        response = self.request(f"/tasks/{quote(task_id, safe='')}/budget")
+        return Budget(
+            unit=response.get("unit", "tokens"),
+            total=response.get("total"),
+            spent=response.get("spent", 0),
+            remaining=response.get("remaining"),
+            reserved=response.get("reserved", 0),
+            breakdown=response.get("breakdown", {}),
+        )
+
     def read_loop_state(self) -> LoopStateRead:
         task_id = self.task_id()
         response = self.request(f"/tasks/{quote(task_id, safe='')}/loop-state")
@@ -370,11 +437,21 @@ class TaskOrchestrationSDK:
                 raise SdkScopeViolation(message, error.code, detail) from error
             if error.code == 412:
                 raise LoopStateConflict(message, error.code, detail) from error
+            # Discriminated on the machine-readable code, never on the message:
+            # the ask-COUNT ceiling is also a 429 and calls for a different
+            # response — "this loop is looping" rather than "ask the user to
+            # raise the spend ceiling".
+            if error.code == 429 and _is_budget_refusal(detail):
+                raise BudgetExhausted(message, error.code, detail) from error
             raise SdkError(message, error.code, detail) from error
 
 
 def create_sdk(**options: Any) -> TaskOrchestrationSDK:
     return TaskOrchestrationSDK(**options)
+
+
+def _is_budget_refusal(detail: Any) -> bool:
+    return isinstance(detail, dict) and detail.get("error") == "budget_exhausted"
 
 
 def _decode_error_detail(error: HTTPError) -> Any:

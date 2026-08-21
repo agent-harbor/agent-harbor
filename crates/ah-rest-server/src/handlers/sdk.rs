@@ -56,6 +56,10 @@ const SDK_CAPABILITIES: &[&str] = &[
     // endpoint that does not exist.
     "readGraph",
     "putGraph",
+    // Read-only, and that is the whole point: there is no `writeBudget`. The
+    // ceiling is set at task creation and a Manager that wants more asks the
+    // user through `feedback.ask`. See `handlers::sdk::read_budget`.
+    "budget",
     "contextFiles",
     "feedback",
     "memory",
@@ -290,6 +294,128 @@ pub async fn discover_sdk(
     }))
 }
 
+// ---------------------------------------------------------------------------
+// The spend budget — `Task-Orchestration-SDK.md` §"Spend budget", M17
+// ---------------------------------------------------------------------------
+
+/// Read the ceiling this task was created with.
+///
+/// The ceiling rides in the create-task `labels` map, which every session
+/// created at task creation carries a copy of (see
+/// `handlers::tasks::create_task`). Reading it back off those sessions rather
+/// than out of a second in-memory registry is what makes it survive a daemon
+/// restart: a campaign that lost its ceiling on restart would become uncapped
+/// exactly when a long run is most expensive.
+///
+/// Sub-sessions cannot reintroduce it — [`create_sub_session`] refuses a spawn
+/// carrying a budget label — so the only writer is task creation.
+fn task_budget_ceiling(sessions: &[Session]) -> ServerResult<crate::budget::BudgetCeiling> {
+    for session in sessions {
+        match crate::budget::BudgetCeiling::from_labels(&session.task.labels) {
+            Ok(Some(ceiling)) => return Ok(ceiling),
+            Ok(None) => continue,
+            // Refused at task creation, so this is only reachable for a row
+            // written before that check existed. Uncapped is the wrong answer
+            // and zero is worse; report it.
+            Err(detail) => {
+                return Err(ServerError::Internal(format!(
+                    "this task's spend ceiling is unreadable: {detail}"
+                )));
+            }
+        }
+    }
+    Ok(crate::budget::BudgetCeiling::uncapped())
+}
+
+/// Fold the task's sessions and their event logs into the reported budget.
+///
+/// Derived on every read rather than booked incrementally — see
+/// [`crate::budget`] for why. The cost is one event-log read per session of the
+/// task, on the paths that spend money.
+pub(crate) async fn task_budget_snapshot(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+) -> ServerResult<crate::budget::BudgetSnapshot> {
+    let sessions = task_sessions(state, tenant_ctx, task_id).await?;
+    task_budget_snapshot_for(state, &sessions).await
+}
+
+/// [`task_budget_snapshot`] over an already-fetched session list.
+async fn task_budget_snapshot_for(
+    state: &AppState,
+    sessions: &[Session],
+) -> ServerResult<crate::budget::BudgetSnapshot> {
+    let ceiling = task_budget_ceiling(sessions)?;
+    let mut spends = Vec::with_capacity(sessions.len());
+    for session in sessions {
+        let events = state.session_store.get_session_events(&session.id).await.unwrap_or_default();
+        let status = crate::handlers::tasks::latest_session_status(&events)
+            .unwrap_or_else(|| session.status.clone());
+        let role = session
+            .task
+            .labels
+            .get("sdk.role")
+            .cloned()
+            .unwrap_or_else(|| String::from("unknown"));
+        // An ask reports no token counts — there is no provider `usage` block
+        // behind a browser fan-out — so it carries its charge as a label. Every
+        // other session is measured from its own event log.
+        //
+        // The role gate is a SECURITY boundary, not a tidiness one. A spawner
+        // chooses its child's labels, so without it a prompt-injected Manager
+        // could stamp `ask.budgetTokens` on an ordinary sub-session and rewrite
+        // its own spend — a negative value would inflate the headroom outright.
+        // Only `record_ask_session` writes this label, and `ask` is not a role
+        // `validate_sub_session_role` will mint, so a labelled sub-session
+        // cannot reach this branch. `max(0.0)` is the belt to that brace.
+        let actual = if role == crate::budget::ASK_ROLE {
+            session
+                .task
+                .labels
+                .get(crate::budget::ASK_CHARGE_LABEL)
+                .and_then(|raw| raw.parse::<f64>().ok())
+                .filter(|charge| charge.is_finite())
+                .map(|charge| charge.max(0.0))
+                .unwrap_or_else(|| crate::budget::session_tokens(&events) as f64)
+        } else {
+            crate::budget::session_tokens(&events) as f64
+        };
+        spends.push(crate::budget::SessionSpend {
+            role,
+            terminal: crate::budget::is_terminal(status),
+            actual,
+        });
+    }
+    Ok(crate::budget::snapshot(&ceiling, &spends))
+}
+
+/// `GET /api/v1/tasks/{id}/budget` — the ceiling, the spend, and the headroom.
+///
+/// **There is no writing counterpart, deliberately.** Spend is an infrastructure
+/// decision, like the fleet or the model: it is set at task creation, and a
+/// Manager that wants more asks the user through `feedback.ask`. The refusal is
+/// enforced in three places rather than by the mere absence of a route — the SDK
+/// allowlist admits `GET` only, [`create_sub_session`] refuses a spawn carrying
+/// a budget label, and `budget` is a forbidden graph-node field — because "no
+/// setter exists" is a property a later author can undo by accident, while three
+/// explicit refusals are three tests they have to delete.
+///
+/// **Not role-gated.** A reviewer that can see the ceiling coming can write a
+/// shorter review; one that cannot takes a `429` mid-round. Reading is the whole
+/// point of the endpoint.
+pub async fn read_budget(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(sdk): Extension<SdkAuthContext>,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+) -> ServerResult<Json<crate::budget::BudgetSnapshot>> {
+    ensure_sdk_task(&sdk, &task_id)?;
+    Ok(Json(
+        task_budget_snapshot(&state, &tenant_ctx, &task_id).await?,
+    ))
+}
+
 /// The credential `POST /api/v1/tasks/{id}/sdk-token` hands back.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -400,7 +526,39 @@ pub(crate) async fn create_sub_session(
     )
     .await?;
 
+    // The ceiling is an infrastructure knob, and a sub-session may not name one
+    // — the same rule and the same refusal shape as naming an agent, a model or
+    // an executor. It matters more here than elsewhere: the ceiling is READ back
+    // off the task's session labels, so a spawn that carried one would not merely
+    // be ignored, it would raise the task's budget.
+    for key in crate::budget::BUDGET_TOTAL_LABELS
+        .iter()
+        .chain(crate::budget::BUDGET_UNIT_LABELS.iter())
+    {
+        if request.labels.contains_key(*key) {
+            return Err(ServerError::BadRequest(format!(
+                "a sub-session may not name '{key}'. The spend ceiling is set at task creation \
+                 and no SDK route raises it; ask the user through feedback.ask"
+            )));
+        }
+    }
+
     let existing = task_sessions(&state, &tenant_ctx, &task_id).await?;
+
+    // ADMISSION IS CHECKED BEFORE WORK STARTS, not after. A session that gets
+    // past this line is admitted for its whole reservation and runs to
+    // completion — the failure mode is "the next thing did not start", never
+    // "the thing that was running got killed halfway", because a half-finished
+    // implementation session is worse than none: someone has to work out which
+    // half. `Task-Orchestration-SDK.md` §"Spend budget".
+    let budget = task_budget_snapshot_for(&state, &existing).await?;
+    let required = crate::budget::role_estimate_tokens(&request.role);
+    if !budget.admits(required) {
+        return Err(ServerError::BudgetExhausted(
+            budget.refuse(required, &format!("a '{}' sub-session", request.role)),
+        ));
+    }
+
     let template = existing.first();
     let session_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now();
@@ -1056,6 +1214,13 @@ async fn advance_graph(
             break;
         }
         for admission in admissions {
+            // A node that halted the graph earlier in THIS batch stops the rest
+            // of it. "Running nodes finish, nothing new is admitted" has to mean
+            // the whole batch, or whether a sibling started would depend on
+            // which order `admit_ready_nodes` happened to return them in.
+            if document.halted.is_some() {
+                break;
+            }
             if let Err(reason) = state.graph_admission.may_admit(task_id, &admission.node_id).await
             {
                 crate::task_graph::mark_deferred(document, &admission.node_id, &reason);
@@ -1080,21 +1245,40 @@ async fn advance_graph(
                 Ok(info) => {
                     crate::task_graph::mark_started(document, &admission.node_id, &info.id);
                 }
+                // A node the LEDGER refused is `deferred`: admitted, and then
+                // not paid for. The distinction from the arm below is the whole
+                // of "deferred means unfunded, and only unfunded".
+                Err(ServerError::BudgetExhausted(refusal)) => {
+                    tracing::info!(
+                        task_id = %task_id,
+                        node = %admission.node_id,
+                        required = refusal.required,
+                        available = refusal.available,
+                        "task-graph node deferred: the task's spend ceiling would not cover it"
+                    );
+                    crate::task_graph::mark_deferred(document, &admission.node_id, &refusal.detail);
+                }
                 Err(err) => {
-                    // A node that could not be STARTED is a node failure, and
-                    // it goes through the same `onFailure` table as one that
-                    // started and then failed. Silently leaving it pending
-                    // would stall the graph with no reason recorded.
+                    // A node that could not be STARTED is a node FAILURE, and it
+                    // goes through the same `onFailure` table as one that started
+                    // and then failed.
+                    //
+                    // M16 routed this to `mark_deferred` despite the comment
+                    // beside it claiming otherwise, which meant a node declaring
+                    // the default `onFailure: fail` did NOT halt the graph when
+                    // it could not be started — a halt silently became a
+                    // continue, and the reason was recorded as "unfunded" when
+                    // nothing about the budget was involved.
                     tracing::warn!(
                         task_id = %task_id,
                         node = %admission.node_id,
                         error = %err,
                         "task-graph node could not be started"
                     );
-                    crate::task_graph::mark_deferred(
+                    crate::task_graph::fail_node(
                         document,
                         &admission.node_id,
-                        &format!("node could not be started: {err}"),
+                        format!("node could not be started: {err}"),
                     );
                 }
             }
@@ -1500,6 +1684,21 @@ pub async fn ask(
         ));
     }
 
+    // Two ceilings, and they bound different things. `AskAccounting` bounds the
+    // NUMBER of asks, which is what catches a loop that is looping; the spend
+    // budget bounds what they COST, which is what catches a campaign that is
+    // working but cannot afford to. Both are checked before a provider is
+    // reached, because an ask that has been dispatched has already spent the
+    // money whatever the response says.
+    let tenant_ctx = tenant_ctx.map(|Extension(ctx)| ctx).unwrap_or_default();
+    let required = crate::budget::ask_estimate_tokens(ask_provider_count(&request));
+    let budget = task_budget_snapshot(&state, &tenant_ctx, &sdk.task_id).await?;
+    if !budget.admits(required) {
+        return Err(ServerError::BudgetExhausted(
+            budget.refuse(required, "an ask"),
+        ));
+    }
+
     let spent = state.ask_accounting.charge(&sdk.task_id).map_err(|limit| {
         ServerError::TooManyRequests(format!(
             "task {} has reached its ask ceiling of {limit}; \
@@ -1544,7 +1743,6 @@ pub async fn ask(
     // design: the providers have already answered and the money is already
     // spent, so failing the response over a bookkeeping write would throw away
     // a result the caller paid for. The failure is logged loudly instead.
-    let tenant_ctx = tenant_ctx.map(|Extension(ctx)| ctx).unwrap_or_default();
     if let Err(err) = record_ask_session(
         &state,
         &tenant_ctx,
@@ -1569,6 +1767,27 @@ pub async fn ask(
         ask_limit: state.ask_accounting.limit(),
     }))
 }
+
+/// How many providers this ask is about to reach.
+///
+/// Read off the request rather than off the answer, because admission has to be
+/// decided BEFORE the fan-out: by the time the results are back the money is
+/// spent. `include` is exact; `--all` is charged
+/// [`ASK_FANOUT_PROVIDER_ESTIMATE`], which is what a configured deployment
+/// typically has online. The settled charge, recorded on the ask's session, uses
+/// the provider count that actually answered.
+fn ask_provider_count(request: &crate::ask_service::AskRequest) -> usize {
+    if !request.include.is_empty() {
+        return request.include.len();
+    }
+    if request.all {
+        return ASK_FANOUT_PROVIDER_ESTIMATE;
+    }
+    1
+}
+
+/// Providers an `--all` fan-out is assumed to reach, for admission purposes.
+const ASK_FANOUT_PROVIDER_ESTIMATE: usize = 4;
 
 /// Hold every provider's answer to the declared schema, repairing in place.
 ///
@@ -1735,6 +1954,16 @@ async fn record_ask_session(
     );
     labels.insert("ask.durationMs".to_string(), elapsed_ms.to_string());
     labels.insert("ask.providerCount".to_string(), results.len().to_string());
+    // What this ask cost the task's spend budget. An ESTIMATE, and labelled as
+    // one: a browser-driven fan-out reports no token counts, so there is nothing
+    // to measure. Recording it here rather than in a counter keeps ask spend on
+    // the same derived path as session spend — `GET /budget` reads one rule, not
+    // two. Settled against the providers that actually answered, which is why
+    // this can differ from the figure admission was checked against.
+    labels.insert(
+        crate::budget::ASK_CHARGE_LABEL.to_string(),
+        crate::budget::ask_estimate_tokens(results.len()).to_string(),
+    );
     labels.insert(
         "ask.provider".to_string(),
         results

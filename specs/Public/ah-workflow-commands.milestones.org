@@ -3232,8 +3232,8 @@ PostgreSQL" refusals, unrelated to this work.
 *** Open items found by the M16 verification pass
 Recorded rather than fixed, because altering the scheduler is not a
 verification pass's job and each of these wants its own review.
-- [ ] =onFailure: fail= does not halt on every path. In =advance_graph=, a node whose =create_sub_session= call ERRORS is routed to =mark_deferred=, not through =fail_node= — despite the comment beside it claiming "it goes through the same =onFailure= table". A node that acts on the world and declares the default =fail= therefore does not halt the graph when it cannot be started.
-- [ ] =deferred= does not propagate, and a wedged graph does not report itself wedged. =propagate_skips= walks =skipped= only, and =admit_ready_nodes= requires every dependency =succeeded=, so a dependent of a =deferred= node stays =pending= forever. Reproduced: with =impl= succeeded, =review-a= deferred and =decide= depending on =review-a=, =reconcile= admits nothing, =decide= stays =pending=, and the gate reports =converged=false stalled=false= — permanently. No convergence is manufactured (the reason string is still correct and names the deferral), but "the gate stalls and reports why" holds only while the excluded reviewers are leaves. M17 owns =deferred=; it must close this.
+- [X] =onFailure: fail= does not halt on every path. In =advance_graph=, a node whose =create_sub_session= call ERRORS is routed to =mark_deferred=, not through =fail_node= — despite the comment beside it claiming "it goes through the same =onFailure= table". A node that acts on the world and declares the default =fail= therefore does not halt the graph when it cannot be started. CLOSED BY M17: =fail_node= is now =pub= and is the single entrance to the failure table; only a typed =ServerError::BudgetExhausted= reaches =mark_deferred=. Regression: =sdk_budget::a_spawn_failure_halts_the_graph_rather_than_being_called_unfunded=.
+- [X] =deferred= does not propagate, and a wedged graph does not report itself wedged. =propagate_skips= walks =skipped= only, and =admit_ready_nodes= requires every dependency =succeeded=, so a dependent of a =deferred= node stays =pending= forever. Reproduced: with =impl= succeeded, =review-a= deferred and =decide= depending on =review-a=, =reconcile= admits nothing, =decide= stays =pending=, and the gate reports =converged=false stalled=false= — permanently. No convergence is manufactured (the reason string is still correct and names the deferral), but "the gate stalls and reports why" holds only while the excluded reviewers are leaves. M17 owns =deferred=; it must close this. CLOSED BY M17, twice over and independently: =propagate_exclusions= walks =deferred= as well as =skipped=, and =convergence()= reports =blockedNodes= plus a =wedged= term in =stalled= for whatever propagation misses.
 - [ ] The reviewer floor now has THREE homes, not one. =crates/ah-domain-types/src/convergence.rs= is a correct shared definition and =crates/ah-cli/src/spec.rs::convergence_signals= was rightly left untouched — but the new module has exactly ONE consumer (the graph gate). =packages/workflow-sdk/src/ledger.ts= still declares its own =MIN_CLEAN_INDEPENDENT_REVIEWERS= and =subsystem_has_converged= still hard-codes the literal 2. M21 must make both consume this module rather than restate it; see that milestone's second deliverable.
 
 *** Implementation Details
@@ -3250,7 +3250,7 @@ inspectable and keeps the scheduler's termination argument trivial.
 
 ** M17: spend has a ceiling the loop can see before it hits it
 :PROPERTIES:
-:status: planned
+:status: partially_completed
 :depends_on: M16
 :END:
 
@@ -3259,22 +3259,189 @@ inspectable and keeps the scheduler's termination argument trivial.
 so a long campaign has exactly two available behaviors: stop far too
 early, or take a 429 in the middle of a review round and lose the round.
 
+*Status.* Every deliverable and every verification bullet of THIS
+milestone is met and run, with TWO knowingly incomplete edges recorded
+below. First, a =usd= ceiling is refused rather than enforced. Second,
+the end-to-end scenario test M20's own verification list carries (a
+scripted =usage:= reaching =GET /budget= through a real agent and the
+real proxy) is NOT written; the REST half of that chain is asserted here
+and M20's bullet is updated with what remains rather than being ticked.
+Two further follow-ups — the ceiling's untyped spelling and the
+unmeasured per-role estimates — are recorded under Open items; neither
+is a correctness gap in what shipped.
+
 *** Deliverables
-- [ ] =GET /api/v1/tasks/{tid}/budget= returning =unit=, =total= (null = uncapped), =spent=, =remaining=, =reserved=, =breakdown.{asks,sessions}=
-- [ ] The ceiling is set at task creation and there is NO SDK route that raises it — a Manager asks the user via =feedback.ask=, consistent with every other infrastructure knob
-- [ ] Admission is checked BEFORE work starts: =spawnSession= and =ask= consult =remaining - reserved= and 429 with ={remaining, required}=; an admitted session runs to completion rather than being killed mid-flight
-- [ ] =reserved= holds a per-role estimate on admission, settled against actual on completion
-- [ ] A graph node that cannot be funded becomes =deferred=, not =failed=, and the Manager is notified
-- [ ] =sdk.budget()= in both language wrappers; =BudgetExhausted= as a typed error
-- [ ] INHERITED FROM M16's verification — =onFailure: fail= does not halt on every path. In =advance_graph=, a node whose =create_sub_session= ERRORS is routed to =mark_deferred= rather than =fail_node=, contradicting the comment beside it claiming it "goes through the same =onFailure= table". A spawn failure is not a funding failure, and calling it one converts a halt into a silent continue
-- [ ] INHERITED FROM M16's verification — =deferred= does not propagate to dependents, so a graph can wedge without reporting itself wedged. Reproduced: =impl= succeeded, =review-a= deferred, =decide= depends on =review-a= ⇒ nothing is admitted, =decide= stays =pending= forever, and the gate reports =converged=false stalled=false=. No convergence is manufactured, but "the gate stalls and reports why" holds only while excluded nodes are LEAVES. M17 owns =deferred=, so it owns this
-- [ ] A wedged graph — no runnable node, not all nodes terminal — reports =stalled= with the blocking node named, rather than sitting =pending= indefinitely
+- [X] =GET /api/v1/tasks/{tid}/budget= returning =unit=, =total= (null = uncapped), =spent=, =remaining=, =reserved=, =breakdown.{asks,sessions}= — =handlers::sdk::read_budget=, shape in =crate::budget::BudgetSnapshot=. ONE deliberate deviation from the spec's prose, documented at the field: the spec writes "=remaining=: Infinity when total is null", and JSON has no =Infinity= literal (=serde_json= renders =f64::INFINITY= as =null= regardless), so the uncapped case is spelled =null= exactly as =total= is. A client tests one field, not two encodings.
+- [X] The ceiling is set at task creation and there is NO SDK route that raises it. Enforced in THREE places rather than by the absence of a setter, because "we did not add one" is a property a later author undoes by accident: the SDK allowlist admits =GET /budget= and refuses every write verb (=sdk_auth::the_spend_ceiling_is_readable_and_never_writable=), =create_sub_session= refuses a spawn carrying a budget label, and =budget= joins =agent=/=model=/=executor= in =FORBIDDEN_NODE_FIELDS=. The second is not decoration: the ceiling is READ BACK off task-session labels, so an unrefused spawn label would genuinely raise the budget.
+- [X] Admission is checked BEFORE work starts: =create_sub_session= (which BOTH =spawnSession= and the graph scheduler go through) and =ask= consult =remaining - reserved= and 429 with ={remaining, required}= — plus =reserved= and =available=, because a Manager told only "you have 60k remaining" cannot work out why 40k of work was refused. An admitted session runs to completion; nothing is ever killed to make room, and the test asserts that on the session's own status rather than inferring it.
+- [X] =reserved= holds a per-role estimate on admission, settled against actual on completion — =budget::role_estimate_tokens=, and =reserved= is =estimate - already-spent= floored at zero, so an in-flight session past its estimate reserves nothing further instead of double-counting itself.
+- [X] A graph node that cannot be funded becomes =deferred=, not =failed=. =advance_graph= now discriminates on the TYPED =ServerError::BudgetExhausted= rather than on a message substring, which is what makes "=deferred= means unfunded, and only unfunded" hold. The Manager is notified through the plan itself: the node's =reason= carries the refusal (required, available, remaining, reserved) and =GET /graph= is the wake-up a stateless Manager already performs. No separate notification channel was added — one that fired without the graph saying so would be a second source of truth. DECIDED by the M17 verification pass, which the implementer explicitly invited: the plan SATISFIES "the Manager is notified", and =channels.notify= would have been the worse answer. The Manager is stateless by M16's own premise and =readGraph= is its first act on waking, so the durable document is the only thing guaranteed to be read; a second channel could disagree with the document the scheduler actually runs on, which is the duplicated-rule defect four consecutive milestones have each closed one of. The substance of "notified" is asserted, not assumed — =a_deferred_reviewer_is_excluded_from_the_convergence_gate= pins that the node's =reason= carries the required figure, the word "available", and =feedback.ask= as the route to more. ONE residual worth knowing: plan-as-notification depends on something eventually CALLING =readGraph=. On a campaign with no scheduled wake-up the deferral sits unseen — a property of M16's read-drives-the-scheduler model rather than of M17, and the only case where a document and a notification genuinely differ.
+- [X] =sdk.budget()= in both language wrappers; =BudgetExhausted= as a typed error — =js-libs/sdk= (=budget()=, =Budget=, =BudgetExhausted=) and =python-libs/agent-harbor-sdk= (=budget()=, =Budget=, =BudgetExhausted=). Both discriminate the 429 on the machine-readable =error: "budget_exhausted"= and NEVER on the message, because the ask-COUNT ceiling is also a 429 and calls for a different response — "this loop is looping" rather than "ask the user to raise the ceiling". Both carry that control test.
+- [X] INHERITED FROM M16's verification — =onFailure: fail= does not halt on every path. Fixed: =advance_graph='s error arm calls =task_graph::fail_node= (now =pub=, so the failure table has exactly one entrance) for every failure that is not a budget refusal. A second, smaller defect on the same path was found and fixed with it: a node that halted the graph did not stop the REST of its own admission batch, so whether a sibling started depended on the order =admit_ready_nodes= happened to return them in.
+- [X] INHERITED FROM M16's verification — =deferred= does not propagate to dependents. Fixed: =propagate_skips= became =propagate_exclusions= and walks =skipped= AND =deferred=. The dependent inherits the BLOCKING status rather than a generic one, so a Manager can tell "we ran out of money" (retryable once the user raises the ceiling) from "that work is not happening". =failed= is deliberately still not in this table: it halts admission, which is a stronger statement than propagation.
+- [X] A wedged graph — no runnable node, not all nodes terminal — reports =stalled= with the blocking node named. =convergence()= gains =blockedNodes= (=id=, =blockedBy=, =blockerStatus=) and a =wedged= term in =stalled=. It is a SAFETY NET rather than the primary fix, and the two were shown to be independent: with propagation disabled, the wedge detector alone still reported =stalled=true= naming =decide -> review-a (deferred)=, while =decide= sat =pending=. A halted graph is NOT called wedged — that would replace a precise reason with a vaguer one.
 
 *** Verification
-- [ ] Integration test: a session admitted just under the ceiling runs to completion; the NEXT one is refused. The assertion is that nothing was killed mid-flight — a half-finished implementation session is worse than none, because someone has to work out which half
-- [ ] Integration test: =reserved= is released and settled to actual on completion, and a task whose estimates all overshot can still admit work afterwards
-- [ ] Integration test: a =deferred= reviewer node is excluded from the convergence gate's clean count (the M16 rule, re-asserted at the path budget exhaustion actually takes — late in a long campaign, which is exactly when a thinner review is most tempting)
-- [ ] Integration test: no SDK call raises the ceiling; the attempt is refused with the same shape as other envelope violations
+All RUN. =sdk_budget= 12/12, and the four SDK binaries plus the whole
+=--lib= together: **851 tests run, 851 passed**. =js-libs/sdk= vitest
+15/15 with =tsc -p tsconfig.tests.json= clean; python =unittest= 3/3.
+=cargo clippy -p ah-rest-server --all-targets -- -D warnings= is clean.
+
+FULL =ah-rest-server= REGRESSION: **1739 run, 1731 passed, 8 failed** —
+all 8 the pre-existing =hosted_boot_pg= / =hosted_rls_boot= "DATABASE_URL
+must name the real ephemeral PostgreSQL" refusals, the same eight M16's
+verification recorded. Zero regressions. (The M17 implementation pass
+recorded 1737/1729; the verification pass re-ran it and measured
+1739/1731 with the same 8 failures.)
+
+EVERY new test was shown to fail before its fix; the discriminating runs
+are listed under Implementation Notes.
+- [X] Integration test: a session admitted just under the ceiling runs to completion; the NEXT one is refused — =an_admitted_session_runs_to_completion_and_the_next_one_is_refused=. The nothing-killed-mid-flight assertion is made on the SESSION's own status log (never =failed=/=cancelled=/=stopped=), on the already-finished sibling still reading =completed=, and on the refused node having NO =sessionId= at all — it was not started and then stopped, it never started.
+- [X] Integration test: =reserved= is released and settled to actual on completion, and a task whose estimates all overshot can still admit work afterwards — =reserved_is_released_and_settled_to_actual_on_completion=. The overshoot is 40× (a 120k estimate settling to 3k), and the same reviewer that was refused mid-flight is admitted afterwards, so the freed headroom is proved by behaviour rather than by the number alone.
+- [X] Integration test: a =deferred= reviewer node is excluded from the convergence gate's clean count — =a_deferred_reviewer_is_excluded_from_the_convergence_gate=, driven through the REAL ledger rather than M16's stubbed =AdmissionFunding=. It carries its own CONTROL (=the_same_round_converges_when_the_ceiling_covers_both_reviewers=), so it cannot pass by the gate simply never converging.
+- [X] Integration test: no SDK call raises the ceiling — =no_sdk_route_raises_the_ceiling=, covering all three refusal sites and then re-reading the budget to confirm the ceiling is still exactly what creation set. =an_unusable_ceiling_is_refused_at_task_creation= is its companion: a malformed ceiling is a 400, never a silently ignored label, because a caller who asked for a bound and did not get one has been told the opposite of the truth.
+- [X] Integration test: the budget reports exactly the token usage the sessions reported — =the_budget_reports_the_token_usage_the_sessions_reported=. This is the server-side end of M20's =usage:= directive: the executor's =turn_complete= event is what the ledger counts, asserted in the numbers rather than through a behaviour that could pass for another reason. See the gap below for what is NOT asserted.
+- [X] Integration test: a spawn failure halts the graph rather than being called unfunded — =a_spawn_failure_halts_the_graph_rather_than_being_called_unfunded=, driven entirely through the public API on an UNCAPPED task, so no reading of the budget can explain the node's fate.
+- [X] Integration test: a =deferred= node reaches its dependents and the gate stalls — =a_deferred_node_reaches_its_dependents_and_the_gate_stalls=, M16's own reproduction driven through the real ledger.
+- [X] Integration test: =ask= consults the ceiling BEFORE a provider is reached — =an_ask_is_refused_before_a_provider_is_reached=. The discriminator needs no stub: this server has no ask engine, so an ask that gets PAST the check fails =503= on the fan-out. A =429= therefore proves the refusal preceded any provider contact, and the =503= control proves the check is not simply refusing everything. Checking after the answer would be checking nothing — the money is already spent.
+- [X] SECURITY test: a spawned session cannot rewrite its own spend — =a_spawned_session_cannot_rewrite_its_own_spend=. Found while reviewing rather than while writing: an ask carries its charge as a LABEL (a browser fan-out reports no token counts), and a spawner chooses its child's labels, so an unrestricted read of that label let a spawn carrying =ask.budgetTokens: "-1000000"= INFLATE the task's headroom — the observed pre-fix budget was =spent=-1000000, remaining=1200000= against a ceiling of 200000. That is worse than under-reporting: it manufactures budget that was never authorized. Closed structurally — the label is read only on the =ask= role, which =validate_sub_session_role= will not mint (asserted) — with a zero floor as the second line.
+- [X] Scenario-driven only — no real provider (campaign test policy, M14). No provider, no executor and no agent is reached: the harness builds =DefaultServerDependencies::new_read_only= and drives sessions by pushing status and =turn_complete= EVENTS through the store, the same path a real executor uses and the same seam M16 established. It is not literally a =.yaml= scenario.
+
+*** Open items found while implementing M17
+- [ ] A =usd= ceiling is REFUSED, not enforced. =BudgetUnit::Usd= exists because the wire contract names it, but declaring one is a 400 at task creation with the reason spelled out: there is no per-model price table in this deployment, and a blended rate invented in =budget.rs= would report a spend figure nobody could reconcile against an invoice. Enforcement in tokens is complete. Whoever adds pricing owns this.
+- [ ] The ceiling rides in the create-task =labels= map (=agentHarbor.budgetTotal=), not in a typed field on =CreateTaskRequest=. That is the established extension point in this exact handler — =agentHarbor.taskTitle= and =agentHarbor.executorId= are read the same way — and it is validated at creation rather than trusted. The reason it is not typed is mechanical and worth recording: =CreateTaskRequest= derives no =Default= and is built as a struct literal in 66 files, so one typed field is a 66-file diff against a 900-line change. Promoting it is a clean follow-up, not a correctness gap. ONE hole the M17 verification pass found in it, and the reason the follow-up is worth filing rather than merely noting: "a malformed ceiling is refused" does not cover a MISSPELLED one. =BudgetCeiling::from_labels= returns =Ok(None)= for a key it does not recognise, so a caller who typos =agentHarbor.budgetTotal= gets an UNCAPPED task and is told nothing — the exact "asked for a bound and did not get one" failure the refusal path exists to prevent, arriving through the one door the refusal path cannot see. A typed field closes it by construction; until then nothing does.
+- [ ] The per-role estimates in =budget::role_estimate_tokens= are declared, not measured. They are deliberately generous — an UNDER-estimate lets a task admit work it cannot pay for and discover the overrun after the money is gone, while an over-estimate merely defers work that settlement re-admits. Nobody has profiled a real campaign against them.
+- [ ] An ask is charged an ESTIMATE, and it is labelled as one (=ask.budgetTokens= on the ask's recorded session). A browser-driven fan-out reports no token counts, so there is nothing to measure; the figure admission checks and the figure recorded can differ, because the first is per REQUESTED provider and the second per provider that actually ANSWERED.
+
+*** Implementation Notes — what was built and what it was measured against
+
+**** The accounting is DERIVED, not incrementally booked
+=spent= and =reserved= are recomputed from the task's sessions and their
+event logs on every read, rather than kept as running totals. This is
+the one structural decision the rest of the milestone rests on.
+
+An incremental ledger has to be decremented exactly once per session by
+whichever code path happens to notice that session ended, and the
+failure mode of getting that wrong is not a wrong number — it is a
+reservation that is never released, which is a campaign that stops
+admitting work for no visible reason and no way for an operator to tell
+why. Deriving it makes "=reserved= is released and settled to actual on
+completion" true BY CONSTRUCTION rather than by bookkeeping discipline,
+makes it survive a daemon restart for free, and makes the SAME-BATCH
+case correct without a budget lock: within one =advance_graph= pass,
+admissions are taken serially and the second node's check re-lists
+sessions, so it SEES the first node's fresh reservation.
+
+Two limits on that, narrowed by the M17 verification pass so nobody
+reads more into it than it says.
+
+*Deriving does not make concurrent admission safe.* The graph path is
+serialised, but by =loop_state_lock= — an in-process per-file mutex
+=read_graph= / =put_graph= inherited from loop-state — not by the
+derivation. =spawn_sub_session= takes NO lock, so two concurrent
+=spawnSession= calls both read the same snapshot and can each admit
+against it, over-admitting by up to one reservation apiece; the same
+race reaches the graph path across processes, where an in-process mutex
+does not span. This is judged an acceptable trade rather than a defect:
+the over-admission is BOUNDED by one reservation per racing caller and
+never kills anything in flight, whereas the incremental ledger's failure
+mode — a reservation stranded forever, a campaign that stops admitting
+work with nothing to show an operator — is unbounded in time and
+invisible. Serialising admission per task would close it.
+
+*The cost is per ADMISSION, not per pass.* =task_budget_snapshot_for=
+reads one event log per session of the task, and it runs on every
+=GET /budget=, every =ask=, and every =create_sub_session=. So one
+=advance_graph= pass over N sessions admitting K nodes costs O(N + K·N)
+event-log loads — =advance_graph= already sweeps all N for its
+observation pass, and each admitted node then sweeps all N again. On a
+long campaign =GET /budget= degrades linearly in sessions × events per
+session, with no cap, cache or checkpoint behind it. The N+1 is
+avoidable with an API that already exists:
+=SessionStore::get_session_events_batch=, which the budget does not yet
+use. That is the honest trade and it is stated here so a future author
+who finds it hot knows exactly what to reach for.
+
+**** One entrance to the failure table, one meaning for =deferred=
+The M16 defect was not the routing line, it was that two different facts
+— "could not be funded" and "could not be started" — arrived at the same
+status. The fix is a TYPED discriminator: =ServerError::BudgetExhausted=
+carries the refusal, =advance_graph= matches on the variant, and
+everything else goes to =fail_node=. Discriminating on a message
+substring would have made =deferred= mean whatever a future error string
+happened to say.
+
+=ServerError::BudgetExhausted= is a variant rather than a
+=TooManyRequests(String)= for a second reason as well: the spec's 429
+body carries =remaining= and =required= as NUMBERS, and =ProblemDetails=
+can only carry strings. Its =IntoResponse= therefore renders its own
+body, the way =put_graph= already renders =GraphRejection=.
+
+**** Token counting has one definition, shared
+=tray_metrics::classify= already knew what a token was (=LlmRequest=
+usage, or =TurnComplete='s two halves). The budget consumes that same
+=event_tokens= rather than restating it — the tray's per-session counter
+and =GET /budget= must not be able to disagree, and the match stays
+exhaustive so a new =SessionEvent= variant is a compile error rather
+than silently worth zero in two places. This is the same "one shared
+rule, not a fifth statement of it" discipline M21 applied to the
+reviewer floor, which this milestone consumes unchanged
+(=count_clean_reviewers= / =meets_reviewer_floor=) and did not touch.
+
+**** Every new test was shown to FAIL before its fix
+Recorded because M21's verification found a security test that passed
+under the pre-fix rule too, and so proved nothing. Each run below is the
+suite with ONE change reverted:
+
+1. =propagate_exclusions= walking =skipped= only (the M16 behaviour):
+   =task_graph::tests::a_deferred_node_reaches_its_dependents= FAILED
+   ("a dependent of a deferred node must not sit pending forever") and
+   =sdk_budget::a_deferred_node_reaches_its_dependents_and_the_gate_stalls=
+   FAILED with =decide= observed =pending=. The wedge detector was still
+   armed in that run and DID fire (=stalled=true=, =blockedNodes=
+   naming =decide -> review-a (deferred)=), which is what establishes
+   that the two mechanisms are independent rather than one of them being
+   redundant.
+2. =wedged= forced false: =task_graph::tests::a_wedged_graph_reports_itself_wedged_and_names_the_blocker=
+   FAILED; its control =a_graph_with_work_left_to_do_is_not_wedged=
+   passed, so the assertion is about the wedge and not about the gate
+   being permanently stalled.
+3. =advance_graph= routing spawn errors to =mark_deferred= (the M16
+   behaviour): =a_spawn_failure_halts_the_graph_rather_than_being_called_unfunded=
+   FAILED, and the observed document is exactly the defect M16 described
+   — =review-a= =deferred= with reason "node could not be started:
+   Invalid request: sub-session prompt cannot be empty", =halted= absent,
+   and the sibling reviewer =running=.
+4. The admission check in =create_sub_session= disabled: 4 of the 12
+   =sdk_budget= tests FAILED (=an_admitted_session_runs_to_completion...=,
+   =reserved_is_released_and_settled...=,
+   =a_deferred_reviewer_is_excluded...=,
+   =a_deferred_node_reaches_its_dependents...=). The 8 that still passed
+   are the endpoint-shape and envelope tests, which is the correct split.
+5. The budget-label refusal in =create_sub_session= disabled:
+   =no_sdk_route_raises_the_ceiling= FAILED with the spawn returning
+   =201= and the response echoing =agentHarbor.budgetTotal: 999999999=
+   in the new session's labels — i.e. the ceiling really would have been
+   raised, not merely mis-reported.
+6. The TypeScript 429 branch disabled: =a spend refusal is a typed
+   BudgetExhausted carrying the numbers= FAILED while its control =the
+   ask-count ceiling stays a plain SdkError= passed. The Python
+   equivalent (=_is_budget_refusal= short-circuited) failed the same way.
+7. The ask-charge label read without its role gate:
+   =a_spawned_session_cannot_rewrite_its_own_spend= FAILED with
+   =spent=-1000000= and =remaining=1200000= against a ceiling of
+   =200000=. This one is worth reading twice — the test was written
+   because the hole was found by review, and the pre-fix run is what
+   establishes it was a hole rather than a hypothetical.
+
+**** A test-harness detail worth knowing
+Task creation anchors a startup session, and the read-only test server
+runs no executor — so that session sits =queued= forever holding its
+whole reservation, and every figure in a budget test would otherwise be
+measured against a session that never runs. The harness settles it
+immediately. In a real deployment that session is the Manager and its
+reservation is CORRECT, which is why the harness settles it rather than
+the ledger exempting it.
 
 ** M18: the program-mode Manager is given the SDK and the loops, not a URL
 :PROPERTIES:
@@ -3439,7 +3606,7 @@ rather than stubbed.
 - [ ] Placement is observable to the test and NOT to the client: a scenario can assert which executor and tier ran a node, through the same server-side record M19 keeps hidden from SDK responses — BLOCKED ON M19, which is =:status: planned=: there is no placement record, no =requires=, no =tier=, and no capability field on create-task, so there is nothing for a scenario to read
 
 *** Verification
-- [ ] Test: a scenario scripts per-turn token usage and the task's =GET /budget= reflects exactly it — the gap that blocks every M17 case, asserted directly rather than through a budget behaviour that could pass for another reason. BLOCKED ON M17: =GET /tasks/{id}/budget= does not exist. The DIRECTIVE half is done and tested (below); the endpoint half belongs to M17 and this line stays open until it can be written
+- [ ] Test: a scenario scripts per-turn token usage and the task's =GET /budget= reflects exactly it — the gap that blocks every M17 case, asserted directly rather than through a budget behaviour that could pass for another reason. NO LONGER BLOCKED, and still not written. M17 shipped =GET /tasks/{id}/budget= and asserted the SERVER-SIDE half of the chain in =sdk_budget::the_budget_reports_the_token_usage_the_sessions_reported=: the executor's =turn_complete= event is what the ledger counts, in the numbers. What remains unasserted is the middle of the chain — scripted =usage:= → mocked provider → real agent → executor's =turn_complete= → =GET /budget= — which needs a loop-mode scenario run rather than a REST test, and which M17 did not attempt
 - [X] Test: the scripted usage is what the mocked provider EMITS, in every backend style it speaks — Anthropic, OpenAI chat completions and OpenAI Responses, streaming and non-streaming — asserted over every =usage= block in the response rather than one canonical field name (=a_scripted_turn_reports_its_own_token_usage_in_every_backend_style=), with the pre-existing literals kept as the default so no existing scenario's reported COUNTS move (=an_unscripted_turn_keeps_the_usage_the_proxy_always_sent=). Two field NAMES did move, additively, and a reader checking wire compatibility needs to know: the NON-STREAMING OpenAI Responses =usage= block now also carries =input_tokens= / =output_tokens= beside the =prompt_tokens= / =completion_tokens= it already sent, matching what its own streamed form and the real API emit. Nothing was removed and no number changed
 - [X] Test: the same directive reaches the wire END TO END through a real agent binary against the real =llm-api-proxy= process — read back out of the mock's own response log, where the numbers appear in no prompt and so cannot have come from anywhere but the directive (=loop_mode_design_fanout_*=)
 - [X] Test: a four-level rollout (manager → program → node → reviewer) completes deterministically, and the SAME scenario fails when the multi-level barrier is disabled. Both halves are the deliverable; the passing half alone would not distinguish a real barrier from a lucky scheduler. Driven through the real =ScenarioPlayer= and its real gates at four scenario levels (=the_causal_barrier_composes_across_four_levels= / =without_the_barrier_no_level_of_the_rollout_waits_for_its_child=); four levels of real AGENT PROCESSES needs program mode, which is M18

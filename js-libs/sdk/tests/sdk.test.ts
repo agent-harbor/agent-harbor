@@ -5,6 +5,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import {
+  BudgetExhausted,
   LoopStateConflict,
   OutputSchemaRejected,
   SdkScopeViolation,
@@ -404,6 +405,102 @@ describe('TaskOrchestrationSDK', () => {
       error: 'graph_cycle',
       cycle: ['a', 'b', 'c', 'a'],
     });
+  });
+
+  it('budget() reads the ceiling and never offers a way to raise it', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      expect(init?.method ?? 'GET').toBe('GET');
+      expect(String(input)).toBe('http://localhost:3001/api/v1/tasks/task-1/budget');
+      return json({
+        unit: 'tokens',
+        total: 200000,
+        spent: 140000,
+        remaining: 60000,
+        reserved: 40000,
+        breakdown: { asks: 0, sessions: 140000 },
+      });
+    });
+    const sdk = new TaskOrchestrationSDK({
+      baseUrl: 'http://localhost:3001/api/v1',
+      token: 'token-1',
+      taskId: 'task-1',
+      fetch: fetchMock as typeof fetch,
+    });
+
+    await expect(sdk.budget()).resolves.toMatchObject({
+      unit: 'tokens',
+      total: 200000,
+      remaining: 60000,
+      reserved: 40000,
+    });
+
+    // There is no setter. Asserted rather than merely absent, because "we did
+    // not add one" is a property a later author undoes by accident: the ceiling
+    // is set at task creation and a Manager that wants more asks the user.
+    for (const forbidden of ['setBudget', 'writeBudget', 'putBudget', 'raiseBudget']) {
+      expect(forbidden in sdk).toBe(false);
+    }
+  });
+
+  it('a spend refusal is a typed BudgetExhausted carrying the numbers', async () => {
+    // The `429` a Manager has to act on. It must be distinguishable from the
+    // ask-COUNT ceiling, which is also a 429 and calls for a different
+    // response — "this loop is looping" rather than "ask the user for more
+    // budget" — so the discriminator is the machine-readable code, never prose.
+    const fetchMock = vi.fn(async () =>
+      json(
+        {
+          error: 'budget_exhausted',
+          unit: 'tokens',
+          remaining: 60000,
+          reserved: 40000,
+          available: 20000,
+          required: 40000,
+          detail: "a 'reviewer' sub-session needs 40000 tokens and this task has 20000 available",
+        },
+        429,
+      ),
+    );
+    const sdk = new TaskOrchestrationSDK({
+      baseUrl: 'http://localhost:3001/api/v1',
+      token: 'token-1',
+      taskId: 'task-1',
+      fetch: fetchMock as typeof fetch,
+    });
+
+    const error = await sdk
+      .spawnSession({ role: 'reviewer', prompt: 'Review it.' })
+      .catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(BudgetExhausted);
+    expect(error).toMatchObject({
+      name: 'BudgetExhausted',
+      status: 429,
+      unit: 'tokens',
+      remaining: 60000,
+      reserved: 40000,
+      available: 20000,
+      required: 40000,
+    });
+  });
+
+  it('the ask-count ceiling stays a plain SdkError, not a BudgetExhausted', async () => {
+    // The control for the test above. Both are 429; only one means "the spend
+    // ceiling would not cover this". Without this, `BudgetExhausted` could be
+    // "any 429" and a Manager would ask the user to raise a budget that was
+    // never the problem.
+    const fetchMock = vi.fn(async () =>
+      json({ detail: 'task t-1 has reached its ask ceiling of 2000' }, 429),
+    );
+    const sdk = new TaskOrchestrationSDK({
+      baseUrl: 'http://localhost:3001/api/v1',
+      token: 'token-1',
+      taskId: 'task-1',
+      fetch: fetchMock as typeof fetch,
+    });
+
+    const error = await sdk.ask({ prompt: 'Is this safe?' }).catch((err: unknown) => err);
+    expect(error).not.toBeInstanceOf(BudgetExhausted);
+    expect((error as Error).name).toBe('SdkError');
   });
 });
 

@@ -418,6 +418,18 @@ fn authorize_task_sdk_tail(method: &Method, tail: &str) -> Result<(), ServerErro
         // the plan is deliberately open to any session in the task — a reviewer
         // learns what it is reviewing that way.
         "/graph" => allow_method(method, &[Method::GET, Method::PUT]),
+        // READ ONLY, and this is the enforcement of "the ceiling is set at task
+        // creation and there is NO SDK route that raises it"
+        // (`Task-Orchestration-SDK.md` §"Spend budget", M17). Spend is an
+        // infrastructure decision like the fleet or the model: a Manager that
+        // wants more asks the user through `feedback.ask`, and the user issues
+        // the increase outside the SDK.
+        //
+        // Spelled out with `GET` alone rather than left to the absence of a
+        // write handler, because an absent route is a thing a later author adds
+        // without noticing what it means; a method allowlist is a thing they
+        // have to widen deliberately, and a test goes red when they do.
+        "/budget" => allow_method(method, &[Method::GET]),
         "/milestones" => allow_method(method, &[Method::GET]),
         "/milestones/append" => allow_method(method, &[Method::POST]),
         tail if tail == "/context-files" || tail.starts_with("/context-files/") => allow_method(
@@ -623,6 +635,27 @@ mod tests {
         }
         // Nor by any path shape that would skip the task-id comparison.
         assert!(authorize_unscoped_sdk_path(&Method::POST, "/tasks/t-1/close").is_none());
+    }
+
+    // M17: the budget is readable and NOT writable. A Manager that could raise
+    // its own ceiling has no ceiling — "ask the user for more" is the whole
+    // mechanism, and it only exists while every write verb is refused.
+    #[test]
+    fn the_spend_ceiling_is_readable_and_never_writable() {
+        assert!(authorize_task_sdk_tail(&Method::GET, "/budget").is_ok());
+        for denied in [
+            Method::PUT,
+            Method::POST,
+            Method::PATCH,
+            Method::DELETE,
+            Method::HEAD,
+        ] {
+            let err = authorize_task_sdk_tail(&denied, "/budget")
+                .expect_err("no SDK method may raise the spend ceiling");
+            assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
+        }
+        // Nor by a path shape that would skip the task-id comparison.
+        assert!(authorize_unscoped_sdk_path(&Method::PUT, "/tasks/t-1/budget").is_none());
     }
 
     #[test]
