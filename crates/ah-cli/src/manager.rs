@@ -608,6 +608,14 @@ fn load_harness_context(ah_lib: &AhLib) -> String {
         "milestone-planning.md",
         "spec-generation.md",
         "feature-discovery.md",
+        // The shipped loop-design guidance. It is here because the
+        // `program`-mode authoring prompt splices in the SAME file
+        // (`ah-lib/loops/program/workspace.ts::readLoopDesignGuidance`): a
+        // transparent-mode Manager choosing a strategy and a transparent-mode
+        // Manager authoring a loop are the same agent making the same judgement,
+        // and two separately-written copies of that guidance would agree today
+        // and disagree after the first edit to either.
+        "fragments/loop-design.md",
     ];
 
     let mut context = String::new();
@@ -1233,6 +1241,45 @@ mod tests {
                 || prompt.contains("## File: workflows/"),
             "prompt should contain workflow template content from harness context"
         );
+    }
+
+    /// The loop-design guidance has TWO readers, and this is the second one.
+    ///
+    /// `ah-lib/loops/program/workspace.ts` splices
+    /// `workflows/fragments/loop-design.md` into the `program`-mode authoring
+    /// prompt; `load_harness_context` hands the SAME file to the
+    /// transparent-mode Manager. That single source is the whole mechanism
+    /// behind M18's "the prompt is derived from the same material as the shipped
+    /// loop-design guidance rather than written separately": two documents
+    /// written independently would agree today and disagree after the first edit
+    /// to either.
+    ///
+    /// Asserted through `AhLib::embedded()`, so it covers the packaged binary
+    /// rather than only a development checkout — a fragment that failed to embed
+    /// would leave this Manager choosing a strategy without the guidance while
+    /// the authoring one had it.
+    #[test]
+    fn transparent_mode_gets_the_same_loop_design_guidance_the_authoring_prompt_does() {
+        let ah_lib = AhLib::embedded();
+        let prompt = build_transparent_prompt(&ah_lib, "build a chat app").unwrap();
+
+        assert!(
+            prompt.contains("## File: workflows/fragments/loop-design.md"),
+            "the shipped loop-design guidance must reach the transparent-mode Manager"
+        );
+        // A handful of load-bearing lines rather than the whole file: the point
+        // is that the SAME document arrived, not that this test restates it.
+        for marker in [
+            "Choose, then adapt, then author",
+            "Default to `sdk.pipeline`",
+            "A node is NOT a pure function of its inputs",
+            "A retry is NOT free",
+        ] {
+            assert!(
+                prompt.contains(marker),
+                "the guidance reached the Manager without `{marker}`"
+            );
+        }
     }
 
     #[test]

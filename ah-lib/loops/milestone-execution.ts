@@ -26,6 +26,28 @@
  *    (`specs/Public/Task-Orchestration-SDK.md` §appendMilestoneEntry), so the
  *    audit trail is written by the server against the task rather than by the
  *    loop editing org text.
+ *
+ * ## The two false imports, in the concrete
+ *
+ * This file is one of the worked examples the `program`-mode authoring Manager
+ * is handed (`ah-lib/workflows/fragments/loop-design.md`), and the two
+ * assumptions that guidance warns about are visible here rather than abstract.
+ * Both fail silently, so both are stated where the code that depends on them is.
+ *
+ * **A phase is not a pure function of its inputs.** `runSessionsConcurrently`
+ * fans the reviewers out into ONE shared working copy. They are safe to overlap
+ * only because each is told to write to its own `review-<n>.json` and none of
+ * them edits the tree — a reviewer that also applied its findings would corrupt
+ * its sibling's, and the graph-shaped version of this loop would need an edge
+ * between them even though neither reads the other's result. The absence of a
+ * data dependency is not the absence of interference.
+ *
+ * **A retry is not free.** `ah milestone complete` acts on the world: it flips
+ * `:status:` in a git-tracked plan and, under `--delivery`, checkpoints. So the
+ * refusal path here does NOT re-run it — it reports the refusal and goes back
+ * round the loop, which is a decision with context the retry would not have had.
+ * A `catch` that simply called it again would look like resilience and would be
+ * a loop that closed a milestone the gate had refused.
  */
 
 import * as fs from 'fs';

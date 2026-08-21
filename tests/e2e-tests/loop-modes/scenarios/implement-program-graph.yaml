@@ -1,0 +1,155 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# `--loop program`, with the authoring Manager writing a loop that expresses its
+# plan as a TASK GRAPH.
+#
+# What is under test is NOT that the Manager reasons well — the scenario supplies
+# its cognition, so asserting on the transcript would only prove this file
+# contains what this file contains
+# (`specs/Public/E2E-Orchestration-SDK-Testing-Design.md` §"The assertion
+# surface"). What is under test is that the SYSTEM carries the decision through:
+# the authored program imports the typed SDK from the workspace the loop prepared
+# for it, the graph it builds reaches the server, and the plan the server
+# persisted has the edges the program asked for. Every assertion in
+# `program_mode_authors_a_pipelined_graph_that_refutes` reads
+# `.ah/graph/graph.json` or the artifact on disk.
+#
+# The plan has TWO milestones of deliberately unequal cost, which is the input
+# the pipeline-versus-barrier property is about: under a barrier, M0's review
+# waits for M1's implementation for no reason anyone can name afterwards.
+#
+# The program contains NO backslash escapes, for the reason the sibling campaign
+# scenario records: Gemini CLI unescapes `write_file` content whenever the active
+# model is not a Gemini 3 one, so a source line reading `.split('\n')` reaches
+# disk with a real line break inside the string literal and the engine refuses
+# the program with `SyntaxError`.
+
+name: implement-program-graph
+description: the program-mode Manager authors a loop whose plan is a durable task graph
+
+server:
+  mode: mock
+  roles:
+    program_authoring:
+      promptContains: '# Author the loop program (Transparent Mode)'
+    # The graph's own nodes. One role definition per stage, instantiated once per
+    # captured milestone id, so the fan-out width comes from the PLAN rather than
+    # from this file — the M20 `${match:}` form, and the reason a two-milestone
+    # and a three-milestone plan need no scenario edit between them.
+    graph_implementation:
+      promptContains: 'GRAPH-IMPL ${match:milestone}'
+    graph_review:
+      promptContains: 'GRAPH-REVIEW ${match:milestone}'
+
+timeline:
+  # The authoring turn. It CHOOSES the shipped review-fan-out loop and adapts it
+  # — implementation then independent reviewers — rather than reimplementing a
+  # scheduler, which is the standing instruction the prompt opens with.
+  - role: program_authoring
+    userInputs:
+      - relativeTime: 0
+        input: '# Author the loop program (Transparent Mode)'
+  - role: program_authoring
+    agentEdits:
+      files:
+        - path: "${prompt_between:program to:\n\n```\n|\n```}"
+          content: |
+            // Adapted from the shipped review-fan-out loop in
+            // loops/milestone-execution.ts: implementation, then independent
+            // reviewers. What changed is where the plan LIVES — a durable task
+            // graph the server schedules, rather than the awaits and
+            // Promise.all that loop holds in its own process, because a
+            // long-horizon campaign gets restarted and a call stack does not
+            // survive that.
+            import { sdk } from '@agent-harbor/sdk';
+            import { spawnSync } from 'node:child_process';
+
+            const args = Object.fromEntries(
+              process.argv.slice(2).map(arg => {
+                const eq = arg.indexOf('=');
+                return eq < 0 ? [arg.replace(/^--/, ''), ''] : [arg.slice(2, eq), arg.slice(eq + 1)];
+              }),
+            );
+
+            console.log('AUTHORED PROGRAM RUNNING');
+            const milestones = args.milestones.split(',');
+
+            // pipeline, not parallel. Sub-session durations vary by an order of
+            // magnitude, so a barrier between the stages costs the difference
+            // between the fastest and the slowest milestone, per stage, per
+            // round. Nothing here needs every implementation at once.
+            const graph = sdk.pipeline(
+              milestones,
+              (previous, id) => ({
+                id: 'impl-' + id,
+                role: 'implementation',
+                prompt: 'GRAPH-IMPL ' + id + ': implement the milestone, commit and push the branch.',
+                // This node acts on the world: it pushes a commit. A retry would
+                // push it a second time, and the repeat is invisible until it
+                // has already happened, so the node keeps the default and lets
+                // the Manager decide.
+                onFailure: 'fail',
+              }),
+              (previous, id) => ({
+                id: 'review-' + id,
+                role: 'reviewer',
+                prompt:
+                  'GRAPH-REVIEW ' + id + ': Refute the claim that this milestone is complete. ' +
+                  'Do not confirm it and do not agree with the implementer: identically ' +
+                  'prompted verifiers agree with each other and tell you nothing. Report ' +
+                  'what is actually wrong.',
+                // A review produces only its result, so re-running it repeats
+                // nothing outside the graph.
+                onFailure: 'retry',
+                maxAttempts: 2,
+              }),
+            );
+
+            await sdk.putGraph(graph);
+            console.log('SUBMITTED GRAPH with ' + graph.nodes.length + ' nodes');
+
+            // Let the graph reach a terminal state before exiting, so the run
+            // does not leave sub-sessions behind it. Bounded, because a loop
+            // that waits forever is the failure this campaign is about.
+            const deadline = Date.now() + 90000;
+            const terminal = ['succeeded', 'failed', 'skipped', 'deferred'];
+            while (Date.now() < deadline) {
+              const state = await sdk.readGraph();
+              if (state.nodes.every(node => terminal.includes(node.status))) break;
+              await new Promise(resolve => setTimeout(resolve, 1000));
+            }
+
+            for (const id of milestones) {
+              const done = spawnSync(process.env.AH_BIN, ['milestone', 'complete', id, args.file], {
+                encoding: 'utf8',
+              });
+              if (done.status !== 0) {
+                console.error('the closure gate refused ' + id + ': ' + (done.stderr ?? ''));
+                process.exit(1);
+              }
+              console.log('closed ' + id + ' through the integrity gate');
+            }
+          mode: create
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+  - role: program_authoring
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'The loop program is written; its plan is a task graph.'
+
+  # The graph's nodes, once the server admits them. Deliberately unequal
+  # durations: M1's implementation is the slow one, which is what a barrier
+  # between the stages would make M0's review wait for.
+  - role: graph_implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Implemented ${match:milestone} and pushed the branch.'
+  - role: graph_review
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Tried to refute ${match:milestone} and could not fault it.'

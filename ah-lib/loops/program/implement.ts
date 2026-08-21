@@ -10,19 +10,27 @@
  *
  * Two steps, and the seam between them is the point:
  *
- * 1. **Author.** One agent session is given the campaign, the `ah` command
- *    surface, the SDK's HTTP shape and the `smart` loop as a worked example, and
- *    writes a self-contained Node program to `.ah/task-loop.mjs`. The artifact is
- *    persisted rather than piped, so a human can read what the Manager wrote
- *    before it runs — M5's "inspectable artifact" deliverable.
+ * 1. **Author.** One agent session is launched in a PREPARED WORKSPACE — the
+ *    typed SDK packages installed, the shipped `ah-lib/loops/` checked out beside
+ *    them (see `./workspace.ts`) — and writes a self-contained Node program to
+ *    `.ah/program-authoring/task-loop.mjs`. The artifact is persisted rather than
+ *    piped, so a human can read what the Manager wrote before it runs — M5's
+ *    "inspectable artifact" deliverable.
  * 2. **Run.** The authored program is handed back to the workflow engine with
  *    `@run-script`, which runs it under the SAME environment every other loop
  *    script gets: the task-scoped `AH_SDK_TOKEN`, `AH_SDK_BASE_URL`, `AH_TASK_ID`
- *    and `AH_BIN`. That is why the program needs no package resolution and no
- *    credential of its own, and why its output flows through the engine's
- *    directive stream like any other loop's.
+ *    and `AH_BIN`. That is why the program needs no credential of its own, and
+ *    why its output flows through the engine's directive stream like any other
+ *    loop's.
  *
- * An existing `.ah/task-loop.mjs` is REUSED rather than overwritten. Re-authoring
+ * The artifact lives INSIDE the prepared workspace rather than beside it, and
+ * that is the whole reason the workspace exists at run time as well as at
+ * authoring time: a program that `import`s `@agent-harbor/sdk` resolves it from
+ * the `node_modules` sitting in its own directory. Written one level up it would
+ * type-check while the Manager read it and fail at `ERR_MODULE_NOT_FOUND` the
+ * first time it ran.
+ *
+ * An existing artifact is REUSED rather than overwritten. Re-authoring
  * on every invocation would throw away an operator's edits to the very artifact
  * this mode exists to expose, and would make two runs of the same command
  * different programs. Delete the file to author a fresh one.
@@ -33,7 +41,7 @@
  * anything else with write access to `.ah/` will sit at exactly that path, and
  * running it hands it this run's live task-scoped credential. So the loop writes
  * a provenance record beside the artifact when it authors one
- * (`.ah/task-loop.provenance.json`: the campaign it was authored for and the
+ * (`task-loop.provenance.json` beside it: the campaign it was authored for and the
  * digest it was authored with), and on a later run it will only reuse an
  * artifact silently when that record exists and names THIS campaign. An artifact
  * with no record, or one authored for a different plan or a different milestone
@@ -52,43 +60,51 @@ import * as path from 'path';
 import { driverPromptFor, implementContextFromArgs, renderDryRun } from '../milestone-execution.js';
 import { guidanceSection } from '../refinement.js';
 import {
-  ahLibPath,
   emitDryRunPrompt,
   emitRunScript,
   flagBool,
   parseArgs,
-  renderWorkflowTemplate,
   runLoop,
   runSession,
 } from '../utils.js';
 import {
   campaignFingerprint,
+  credentialObjection,
   echoProgram,
   hasBeenEdited,
   readProvenance,
   reuseObjection,
+  trackedPathObjection,
   writeProvenance,
 } from './artifact.js';
+import {
+  AUTHORING_DIR,
+  planAuthoringWorkspace,
+  prepareAuthoringWorkspace,
+  renderAuthoringPrompt,
+} from './workspace.js';
 
 /** Where the authored program is persisted, relative to the workspace. */
-const ARTIFACT = path.join('.ah', 'task-loop.mjs');
+const ARTIFACT = path.join(AUTHORING_DIR, 'task-loop.mjs');
 
 /** Where the loop records what it authored, and for which campaign. */
-const PROVENANCE = path.join('.ah', 'task-loop.provenance.json');
+const PROVENANCE = path.join(AUTHORING_DIR, 'task-loop.provenance.json');
 
-/** The reference implementation handed to the authoring Manager. */
-const REFERENCE_LOOP = ['loops', 'smart', 'implement.ts'];
-
-/** Stands in for the reference source while the template is validated. */
-const REFERENCE_SENTINEL = '@@SMART_LOOP_REFERENCE@@';
-
-function readReferenceLoop(): string {
-  const candidate = ahLibPath(...REFERENCE_LOOP);
-  if (fs.existsSync(candidate)) return fs.readFileSync(candidate, 'utf8');
-  // A packaged ah-lib that ships only its assets still authors a program; it
-  // just does so without the worked example. Saying so beats a silent gap that
-  // the Manager reads as "there is no reference".
-  return '// (the smart loop source is not available in this ah-lib layout)';
+/**
+ * Refuse a program that carries a credential, whoever wrote it.
+ *
+ * Applied on BOTH paths — the freshly authored program and the reused one —
+ * because the reused path is the one where a credential would persist across
+ * runs, which is the version of this defect that outlives the token's own run.
+ */
+function assertNoCredential(source: string, artifact: string): void {
+  const leak = credentialObjection(source);
+  if (leak) {
+    throw new Error(
+      `refusing to run the loop program at ${artifact}: ${leak}. Delete the file and ` +
+        're-run so the Manager authors one that reads the environment.',
+    );
+  }
 }
 
 async function executeLoop(): Promise<void> {
@@ -101,28 +117,40 @@ async function executeLoop(): Promise<void> {
     return;
   }
 
+  const dryRun = flagBool(args, 'dry-run');
+  // The workspace the Manager authors IN, and the workspace the authored program
+  // RUNS in — the same directory, because the program resolves its imports from
+  // the `node_modules` prepared here. Materialized before the prompt is rendered,
+  // since the prompt's inventory reports what actually landed rather than what
+  // was meant to.
+  //
+  // …except under `--dry-run`, which renders the same prompt from the same
+  // inventory read off the shipping side, because a dry run that left an `.ah/`
+  // behind would have done work it promised not to.
+  const workspace = dryRun
+    ? planAuthoringWorkspace(process.cwd())
+    : prepareAuthoringWorkspace(process.cwd());
   const artifact = path.resolve(ARTIFACT);
   const provenancePath = path.resolve(PROVENANCE);
   const campaign = campaignFingerprint(
     ctx.file,
     ctx.selected.map(m => m.id),
   );
-  // The reference loop is TypeScript, so it is full of `${…}` template literals
-  // that the placeholder machinery would either substitute or — more likely —
-  // report as unresolved, failing the render over the example's own source. It
-  // is spliced in AFTER the template is rendered and checked, so the check still
-  // covers every placeholder the asset actually declares.
-  const authoringPrompt = renderWorkflowTemplate('milestone-execution/program-authoring.md', {
-    MILESTONE_FILE: ctx.file,
-    MILESTONE_IDS: ctx.selected.map(m => m.id).join(', '),
-    AGENT: ctx.agent,
-    MAX_ITERATIONS: String(ctx.maxIterations),
-    OUTPUT_PATH: artifact.split(path.sep).join('/'),
-    GUIDANCE: guidanceSection(ctx.guidance),
-    SMART_LOOP_REFERENCE: REFERENCE_SENTINEL,
-  }).replace(REFERENCE_SENTINEL, readReferenceLoop());
+  const authoringPrompt = renderAuthoringPrompt({
+    milestoneFile: ctx.file,
+    milestoneIds: ctx.selected.map(m => String(m.id)),
+    agent: ctx.agent,
+    maxIterations: ctx.maxIterations,
+    guidance: guidanceSection(ctx.guidance),
+    outputPath: artifact.split(path.sep).join('/'),
+    workspace,
+  });
 
-  if (flagBool(args, 'dry-run')) {
+  for (const gap of workspace.gaps) {
+    console.warn(`  !! authoring workspace is incomplete: ${gap}`);
+  }
+
+  if (dryRun) {
     // The driver prompt for this mode is the AUTHORING prompt — that is the one
     // an operator tuning `program` needs to see. The implementation prompt the
     // authored program will send is shown too, because a program that does not
@@ -149,6 +177,22 @@ async function executeLoop(): Promise<void> {
     console.log('Implementation prompt the authored program is expected to send:');
     emitDryRunPrompt(driverPromptFor(ctx), 'IMPLEMENTATION DRIVER PROMPT');
     return;
+  }
+
+  // The artifact is about to be filled with a generated program and handed this
+  // run's task-scoped credential, so its PATH is checked before anything is
+  // written to it. `prepareAuthoringWorkspace` already wrote the ignore rule
+  // that makes this hold by construction; this is what catches the case the rule
+  // cannot fix — a path somebody force-added to the index, where the ignore rule
+  // is present and inert.
+  const tracked = trackedPathObjection(process.cwd(), artifact);
+  if (tracked) {
+    throw new Error(
+      `refusing to author or run a loop program at ${artifact}: ${tracked}. The authored ` +
+        'program is a run artifact of the SESSION, not a file of this repository: it is ' +
+        'generated per campaign and it runs with a live task-scoped credential. Remove it ' +
+        'from the index (`git rm --cached`) and re-run.',
+    );
   }
 
   if (fs.existsSync(artifact)) {
@@ -182,6 +226,7 @@ async function executeLoop(): Promise<void> {
       console.log(`Reusing the authored loop program at ${artifact}`);
       console.log('(delete it to have the Manager author a fresh one)');
     }
+    assertNoCredential(source, artifact);
     echoProgram(source);
   } else {
     console.log(`Authoring a loop program for ${ctx.selected.length} milestone(s)`);
@@ -208,6 +253,7 @@ async function executeLoop(): Promise<void> {
     // the only thing that later distinguishes "the Manager wrote this for this
     // plan" from "a file of unknown origin is sitting at this path".
     const authored = fs.readFileSync(artifact, 'utf8');
+    assertNoCredential(authored, artifact);
     writeProvenance(provenancePath, campaign, authored);
     console.log(`Authored loop persisted to: ${artifact}`);
     echoProgram(authored);

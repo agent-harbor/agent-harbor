@@ -3708,7 +3708,8 @@ OPTIONS
                         the default agent-harbor engine.
   --allow-unverified-program  Run a `--loop program` artifact this campaign did
                         not author. `--loop program` persists the Manager-authored
-                        loop to `.ah/task-loop.mjs` and reuses it on a later run,
+                        loop to `.ah/program-authoring/task-loop.mjs` and reuses it on
+                        a later run,
                         which is what makes an operator's edits to it survive. But
                         that is an ordinary path in the workspace: a program
                         committed to the repository, or left by another campaign,
