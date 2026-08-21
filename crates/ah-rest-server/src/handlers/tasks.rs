@@ -1151,6 +1151,20 @@ pub async fn create_task(
         None
     };
 
+    // The spend ceiling is SET HERE and nowhere else
+    // (`Task-Orchestration-SDK.md` §"Spend budget", M17). It rides in `labels`,
+    // the same create-task extension point `agentHarbor.taskTitle` and
+    // `agentHarbor.executorId` use, and every session created below carries a
+    // copy — which is how `GET /tasks/{id}/budget` reads it back without a
+    // second store, and how it survives a daemon restart.
+    //
+    // Validated before any side effect: a caller who asked for a bound and got
+    // an unusable label would be told the opposite of the truth, and would
+    // discover it only when the run cost more than they authorized.
+    crate::budget::BudgetCeiling::from_labels(&request.labels).map_err(|detail| {
+        ServerError::BadRequest(format!("the task's spend ceiling is unusable: {detail}"))
+    })?;
+
     // Generate a unique task ID (used as a logical grouping for sessions)
     let task_id = uuid::Uuid::new_v4().to_string();
 

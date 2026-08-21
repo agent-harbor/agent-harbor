@@ -67,6 +67,11 @@ const FORBIDDEN_NODE_FIELDS: &[&str] = &[
     "output",
     "workspace",
     "fleet",
+    // M17: spend is an infrastructure decision like the fleet or the model. The
+    // ceiling is set at task creation and no SDK route raises it, so a node
+    // declaring its own is refused here rather than silently dropped by serde —
+    // the same reading as `agent`, for the same reason.
+    "budget",
 ];
 
 /// What a node's own failure means. `Task-Orchestration-SDK.md` §"Failure semantics".
@@ -806,7 +811,7 @@ pub fn reconcile(
     observed: &HashMap<String, ObservedSession>,
 ) -> Vec<Admission> {
     settle_running_nodes(document, observed);
-    propagate_skips(document);
+    propagate_exclusions(document);
     if document.halted.is_some() {
         return Vec::new();
     }
@@ -845,7 +850,15 @@ fn settle_running_nodes(document: &mut GraphDocument, observed: &HashMap<String,
 }
 
 /// Apply a node's own `onFailure` policy. The one place the failure table lives.
-fn fail_node(document: &mut GraphDocument, id: &str, reason: String) {
+///
+/// **Public because the failure table must have exactly one entrance.** M16's
+/// verification found the second one: a node whose `create_sub_session` ERRORED
+/// was routed to [`mark_deferred`], despite the comment beside it claiming it
+/// went through this table. A spawn failure is not a funding failure, and
+/// calling it one converts a `fail` halt into a silent continue. The scheduler
+/// in `handlers::sdk::advance_graph` now calls this for every failure that is
+/// not a budget refusal.
+pub fn fail_node(document: &mut GraphDocument, id: &str, reason: String) {
     let Some(spec) = document.spec(id).cloned() else {
         return;
     };
@@ -909,32 +922,54 @@ fn skip_node(document: &mut GraphDocument, id: &str, reason: String) {
     }
 }
 
-/// A skip reaches every transitive dependent.
+/// A skip — or a DEFERRAL — reaches every transitive dependent.
 ///
 /// "A dependent that could tolerate the absence would have had to say so; since
 /// it cannot, propagating the skip is the only safe reading."
-fn propagate_skips(document: &mut GraphDocument) {
+///
+/// **`deferred` propagates for exactly the same reason (M17).** M16 walked
+/// `skipped` only, so a dependent of an unfunded node stayed `pending` forever:
+/// `admit_ready_nodes` requires every dependency `succeeded`, and nothing ever
+/// moved it. The reproduction was `impl` succeeded, `review-a` deferred, and
+/// `decide` depending on `review-a` — nothing admitted, `decide` pending
+/// permanently, and the gate reporting `converged=false stalled=false`. No
+/// convergence was manufactured, but "the gate stalls and reports why" held only
+/// while the excluded nodes were LEAVES.
+///
+/// The dependent inherits the BLOCKING status rather than a generic one, so a
+/// Manager reading the plan can tell a graph that ran out of money (retry when
+/// the user raises the ceiling) from one whose work was skipped (that work is
+/// not coming back). `failed` is deliberately NOT in this table: it halts
+/// admission instead, which is a stronger statement than propagation.
+fn propagate_exclusions(document: &mut GraphDocument) {
     let mut queue: VecDeque<String> = document
         .nodes
         .iter()
-        .filter(|node| node.status == NodeStatus::Skipped)
+        .filter(|node| matches!(node.status, NodeStatus::Skipped | NodeStatus::Deferred))
         .map(|node| node.id.clone())
         .collect();
     let mut seen: HashSet<String> = queue.iter().cloned().collect();
 
-    while let Some(skipped) = queue.pop_front() {
+    while let Some(blocker) = queue.pop_front() {
+        let Some(status) = document.node(&blocker).map(|node| node.status) else {
+            continue;
+        };
+        let word = match status {
+            NodeStatus::Deferred => "deferred",
+            _ => "skipped",
+        };
         let dependents: Vec<String> = document
             .nodes
             .iter()
             .filter(|node| {
-                !node.status.is_terminal() && node.depends_on.iter().any(|dep| dep == &skipped)
+                !node.status.is_terminal() && node.depends_on.iter().any(|dep| dep == &blocker)
             })
             .map(|node| node.id.clone())
             .collect();
         for dependent in dependents {
             if let Some(node) = document.node_mut(&dependent) {
-                node.status = NodeStatus::Skipped;
-                node.reason = Some(format!("dependency '{skipped}' was skipped"));
+                node.status = status;
+                node.reason = Some(format!("dependency '{blocker}' was {word}"));
                 node.result = None;
                 node.session_id = None;
             }
@@ -1011,19 +1046,23 @@ pub fn mark_started(document: &mut GraphDocument, node_id: &str, session_id: &st
 
 /// May this task afford to start this node?
 ///
-/// **The M17 seam, present in M16 because the gate depends on it.** `deferred`
-/// is "admitted but unfunded", and the convergence gate has to exclude it —
-/// budget exhaustion arrives late in a long campaign, precisely when the
-/// temptation to accept a thinner review is highest. A status the gate names
-/// but the scheduler can never produce is a status nobody can test, so the
-/// transition exists now and M17 supplies the accounting behind it.
+/// **A per-node veto, above and beyond the ledger.** The real spend check lives
+/// in `handlers::sdk::create_sub_session`, because EVERY route that starts work
+/// goes through it — `spawnSession` as well as this scheduler — and a second
+/// copy of the admission rule would eventually decide differently. This hook
+/// stays because it is the injectable seam: a test (or a future placement
+/// policy) can refuse to fund one node without moving the whole ledger.
+///
+/// `deferred` is "admitted but unfunded", and the convergence gate has to
+/// exclude it — budget exhaustion arrives late in a long campaign, precisely
+/// when the temptation to accept a thinner review is highest.
 #[async_trait::async_trait]
 pub trait AdmissionFunding: Send + Sync + std::fmt::Debug {
     /// `Ok(())` to start the node, `Err(reason)` to defer it.
     async fn may_admit(&self, task_id: &str, node_id: &str) -> Result<(), String>;
 }
 
-/// The M16 behaviour: there is no budget yet, so everything is funded.
+/// No per-node veto. The ledger in `create_sub_session` still applies.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AlwaysFunded;
 
@@ -1034,11 +1073,17 @@ impl AdmissionFunding for AlwaysFunded {
     }
 }
 
-/// Record that an admitted node could not be funded.
+/// Record that an admitted node could not be FUNDED.
 ///
 /// `deferred` is terminal for this graph: the node was admitted and then not
 /// paid for, which is a different fact from failing, and the convergence gate
 /// has to be able to tell them apart.
+///
+/// **`deferred` means unfunded, and only unfunded (M17).** The one other caller
+/// this used to have — a node whose `create_sub_session` errored for any reason
+/// at all — now goes through [`fail_node`], which is the `onFailure` table it
+/// was documented to go through all along. A spawn failure routed here turned a
+/// `fail` halt into a silent continue.
 pub fn mark_deferred(document: &mut GraphDocument, node_id: &str, reason: &str) {
     if let Some(node) = document.node_mut(node_id) {
         node.status = NodeStatus::Deferred;
@@ -1062,6 +1107,22 @@ pub struct UncountedReviewer {
     pub reason: Option<String>,
 }
 
+/// A node that can never become runnable, and what is blocking it.
+///
+/// The wedge report (M17). "The gate stalls and reports why" used to hold only
+/// while the excluded nodes were LEAVES: a graph with no runnable node and
+/// nodes still `pending` reported `converged=false stalled=false` forever,
+/// which reads to a Manager as "still working".
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockedNode {
+    pub id: String,
+    /// The dependency that will never succeed.
+    pub blocked_by: String,
+    /// That dependency's status — the reason it will never succeed.
+    pub blocker_status: NodeStatus,
+}
+
 /// What `GET /graph` reports about the round the graph represents.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1076,9 +1137,61 @@ pub struct GraphConvergence {
     pub converged: bool,
     /// Nothing left to run, and not converged. The campaign is stuck and the
     /// Manager is being told so rather than being handed a clean round.
+    ///
+    /// Three ways to be stuck, and the third is M17's: every node is terminal;
+    /// admission has halted; or the graph is WEDGED — no node can run and not
+    /// every node is terminal.
     pub stalled: bool,
+    /// Non-terminal nodes that can never become runnable, each naming its
+    /// blocker. Empty on a healthy graph.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blocked_nodes: Vec<BlockedNode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// Nodes that will never run, each named with what blocks it.
+///
+/// A node is blocked when a dependency has reached a terminal status that is
+/// not `succeeded` — or, transitively, when a dependency is itself blocked.
+/// `admit_ready_nodes` requires every dependency `succeeded`, so those are
+/// exactly the nodes admission can never reach.
+fn blocked_nodes(document: &GraphDocument) -> Vec<BlockedNode> {
+    let mut blocked: Vec<BlockedNode> = Vec::new();
+    // Fixed point rather than one pass: a chain a -> b -> c is only fully
+    // reported once `b`'s own blockage is known.
+    loop {
+        let known: HashSet<&str> = blocked.iter().map(|entry| entry.id.as_str()).collect();
+        let mut found = None;
+        for node in &document.nodes {
+            if node.status.is_terminal() || known.contains(node.id.as_str()) {
+                continue;
+            }
+            for dependency in &node.depends_on {
+                let Some(dep) = document.node(dependency) else {
+                    continue;
+                };
+                let dep_blocked = known.contains(dep.id.as_str());
+                if (dep.status.is_terminal() && dep.status != NodeStatus::Succeeded) || dep_blocked
+                {
+                    found = Some(BlockedNode {
+                        id: node.id.clone(),
+                        blocked_by: dep.id.clone(),
+                        blocker_status: dep.status,
+                    });
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        match found {
+            Some(entry) => blocked.push(entry),
+            None => break,
+        }
+    }
+    blocked
 }
 
 /// Read one reviewer node's contribution.
@@ -1142,12 +1255,50 @@ pub fn convergence(document: &GraphDocument) -> GraphConvergence {
 
     let converged = meets_reviewer_floor(clean) && dirty == 0;
     let outstanding = document.nodes.iter().any(|node| !node.status.is_terminal());
-    let stalled = !converged && (!outstanding || document.halted.is_some());
+    // Runnable: something is in flight, or something `pending` has every
+    // dependency `succeeded` and could therefore be admitted on the next pass.
+    let runnable = document.nodes.iter().any(|node| {
+        node.status == NodeStatus::Running
+            || (node.status == NodeStatus::Pending
+                && node.depends_on.iter().all(|dependency| {
+                    document.node(dependency).is_some_and(|dep| dep.status == NodeStatus::Succeeded)
+                }))
+    });
+    let blocked = blocked_nodes(document);
+    // WEDGED: work outstanding, nothing able to run, and admission not halted.
+    // A halted graph is already reported as halted, and calling that a wedge
+    // would replace a precise reason with a vaguer one.
+    let wedged = outstanding && !runnable && document.halted.is_none();
+    let stalled = !converged && (!outstanding || document.halted.is_some() || wedged);
 
     let reason = if converged {
         None
     } else if let Some(halted) = document.halted.clone() {
         Some(format!("the graph is not admitting new work: {halted}"))
+    } else if wedged {
+        Some(format!(
+            "the graph is wedged: no node can run and not every node is terminal. {}",
+            if blocked.is_empty() {
+                "No node names a blocking dependency, so the plan itself is unreachable".to_string()
+            } else {
+                format!(
+                    "Blocked: {}",
+                    blocked
+                        .iter()
+                        .map(|entry| format!(
+                            "'{}' waits on '{}' ({})",
+                            entry.id,
+                            entry.blocked_by,
+                            serde_json::to_value(entry.blocker_status)
+                                .ok()
+                                .and_then(|value| value.as_str().map(str::to_string))
+                                .unwrap_or_default()
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+        ))
     } else if dirty > 0 {
         Some(format!(
             "{dirty} reviewer(s) reported findings; the round is not clean"
@@ -1185,6 +1336,7 @@ pub fn convergence(document: &GraphDocument) -> GraphConvergence {
         required_clean_reviewers: MIN_CLEAN_INDEPENDENT_REVIEWERS,
         converged,
         stalled,
+        blocked_nodes: blocked,
         reason,
     }
 }
@@ -1480,6 +1632,167 @@ mod tests {
         let gate = convergence(&document);
         assert_eq!(gate.clean_reviewers, 0);
         assert_eq!(gate.uncounted_reviewers.len(), 1);
+    }
+
+    /// M21: the floor this gate ENFORCES is the floor the shared module DEFINES.
+    ///
+    /// Probed behaviourally rather than compared against the constant it already
+    /// mentions: a gate holding its own literal `2` would pass a constant
+    /// comparison, because the constant is 2. This measures the smallest number
+    /// of clean reviewer nodes the gate actually accepts, so raising the shared
+    /// floor fails here until this gate moves with it.
+    ///
+    /// Its two siblings do the same on their own sides:
+    /// `ah-cli::spec::the_native_gate_enforces_the_shared_reviewer_floor` and
+    /// `packages/workflow-sdk/tests/ledger.test.ts`, which reads the floor from
+    /// the GENERATED view of this same module.
+    #[test]
+    fn the_graph_gate_enforces_the_shared_reviewer_floor() {
+        let accepts = |clean: usize| {
+            let nodes: Vec<GraphNode> = (0..clean)
+                .map(|index| node(&format!("review-{index}"), "reviewer", &[]))
+                .collect();
+            let mut document = GraphDocument::initial(graph(nodes));
+            for state in &mut document.nodes {
+                state.status = NodeStatus::Succeeded;
+                state.result = Some(json!({ "findings": [] }));
+            }
+            convergence(&document).converged
+        };
+        // A graph with no reviewers at all is a degenerate case the gate must
+        // never call converged — otherwise "delete the reviewers" is a route to
+        // convergence.
+        assert!(
+            !accepts(0),
+            "a graph with no reviewers has certified nothing"
+        );
+        let measured_floor = (1..8)
+            .find(|clean| accepts(*clean))
+            .expect("some reviewer count clears the gate; otherwise nothing ever converges");
+        assert_eq!(
+            measured_floor, MIN_CLEAN_INDEPENDENT_REVIEWERS,
+            "the graph gate's reviewer floor must BE the shared one, not a local \
+             literal that happens to match it today"
+        );
+    }
+
+    /// M17, inherited from M16's verification: `deferred` must reach dependents.
+    ///
+    /// The reproduction M16 recorded, verbatim: `impl` succeeded, `review-a`
+    /// deferred, `decide` depends on `review-a`. Before the fix nothing was
+    /// admitted, `decide` stayed `pending` forever, and the gate reported
+    /// `converged=false stalled=false` — permanently, which reads to a Manager
+    /// as "still working".
+    #[test]
+    fn a_deferred_node_reaches_its_dependents() {
+        let mut document = GraphDocument::initial(graph(vec![
+            node("impl", "implementation", &[]),
+            node("review-a", "reviewer", &["impl"]),
+            node("decide", "supervisor", &["review-a"]),
+        ]));
+        document.nodes[0].status = NodeStatus::Succeeded;
+        document.nodes[0].result = Some(json!({ "summary": "done" }));
+        mark_deferred(
+            &mut document,
+            "review-a",
+            "task budget exhausted: 0 remaining",
+        );
+
+        let admissions = reconcile(&mut document, &HashMap::new());
+        assert!(
+            admissions.is_empty(),
+            "nothing can be admitted behind an unfunded node: {admissions:?}"
+        );
+        assert_eq!(
+            document.node("decide").expect("decide").status,
+            NodeStatus::Deferred,
+            "a dependent of a deferred node must not sit pending forever"
+        );
+        assert!(
+            document
+                .node("decide")
+                .expect("decide")
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("review-a"),
+            "the dependent's reason must name what blocked it: {:?}",
+            document.node("decide").expect("decide").reason
+        );
+        // The dependent inherits DEFERRED, not `skipped`: "we ran out of money"
+        // is retryable when the user raises the ceiling; "that work is not
+        // happening" is not, and a Manager has to be able to tell them apart.
+        assert_ne!(
+            document.node("decide").expect("decide").status,
+            NodeStatus::Skipped
+        );
+        let gate = convergence(&document);
+        assert!(!gate.converged);
+        assert!(
+            gate.stalled,
+            "the gate must stall rather than report a live campaign: {gate:?}"
+        );
+    }
+
+    /// M17: a WEDGED graph reports itself wedged and names the blocker.
+    ///
+    /// Constructed directly rather than through `reconcile`, because
+    /// [`propagate_exclusions`] is what keeps a wedge from arising through the
+    /// scheduler today. This is the invariant behind that: whenever no node can
+    /// run and not every node is terminal, the gate says so and names the
+    /// blocking node — so a future terminal status that nobody remembers to
+    /// propagate degrades to a reported stall rather than to silence.
+    #[test]
+    fn a_wedged_graph_reports_itself_wedged_and_names_the_blocker() {
+        let mut document = GraphDocument::initial(graph(vec![
+            node("impl", "implementation", &[]),
+            node("review-a", "reviewer", &["impl"]),
+            node("decide", "supervisor", &["review-a"]),
+        ]));
+        document.nodes[0].status = NodeStatus::Succeeded;
+        document.nodes[1].status = NodeStatus::Deferred;
+        document.nodes[1].reason = Some("task budget exhausted".to_string());
+        // `decide` is left PENDING: the wedge this reports is exactly the state
+        // M16 could reach and could not describe.
+        assert_eq!(
+            document.node("decide").expect("decide").status,
+            NodeStatus::Pending
+        );
+
+        let gate = convergence(&document);
+        assert!(gate.stalled, "a wedged graph is stalled: {gate:?}");
+        assert!(!gate.converged);
+        let blocked = &gate.blocked_nodes;
+        assert_eq!(blocked.len(), 1, "{blocked:?}");
+        assert_eq!(blocked[0].id, "decide");
+        assert_eq!(blocked[0].blocked_by, "review-a");
+        assert_eq!(blocked[0].blocker_status, NodeStatus::Deferred);
+        let reason = gate.reason.clone().expect("a wedge must report why");
+        assert!(reason.contains("wedged"), "{reason}");
+        assert!(
+            reason.contains("decide") && reason.contains("review-a"),
+            "the reason must NAME the blocking node: {reason}"
+        );
+    }
+
+    /// The control for the wedge report: a graph that is merely still working
+    /// must not be called wedged.
+    #[test]
+    fn a_graph_with_work_left_to_do_is_not_wedged() {
+        let mut document = GraphDocument::initial(graph(vec![
+            node("impl", "implementation", &[]),
+            node("review-a", "reviewer", &["impl"]),
+        ]));
+        document.nodes[0].status = NodeStatus::Running;
+        let gate = convergence(&document);
+        assert!(!gate.stalled, "a running node is not a wedge: {gate:?}");
+        assert!(gate.blocked_nodes.is_empty(), "{:?}", gate.blocked_nodes);
+
+        // And a pending node whose dependency has succeeded is admissible, so
+        // still not a wedge.
+        document.nodes[0].status = NodeStatus::Succeeded;
+        let gate = convergence(&document);
+        assert!(!gate.stalled, "{gate:?}");
     }
 
     #[test]

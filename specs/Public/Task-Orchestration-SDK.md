@@ -549,11 +549,25 @@ GET /api/v1/tasks/{taskId}/budget
     "unit":       "usd" | "tokens",
     "total":      number | null,     // null = uncapped
     "spent":      number,
-    "remaining":  number,            // Infinity when total is null
+    "remaining":  number | null,     // null = uncapped (see below)
     "reserved":   number,            // admitted-but-unfinished work
     "breakdown":  { "asks": number, "sessions": number }
   }
 ```
+
+`remaining` is `null` when `total` is — the uncapped case is spelled the
+same way in both fields, so a client tests one encoding rather than two.
+(JSON has no `Infinity` literal; a serializer handed `+∞` emits `null`
+anyway, so writing it as `null` is describing what actually goes on the
+wire rather than choosing a different representation.)
+
+A refusal carries `reserved` and `available` (`remaining - reserved`)
+beside the `{ remaining, required }` the rule above names: a Manager
+told only "you have 60k remaining" cannot work out why 40k of work was
+refused. It also carries `"error": "budget_exhausted"`, which is the
+only safe way to tell a spend refusal from the ask-COUNT ceiling — both
+are `429`, and they call for different responses ("ask the user to raise
+the ceiling" versus "this loop is looping").
 
 Exposed as `sdk.budget()`. Two rules make it useful rather than
 decorative:
@@ -564,6 +578,15 @@ it.** This follows directly from
 an infrastructure decision, like the fleet or the model. A Manager
 that wants more asks the user for it through `feedback.ask`, and the
 user issues the increase. There is no SDK call that writes the budget.
+
+"There is no such call" is not enforcement on its own — an absent route
+is a thing a later author adds without noticing what it means — so the
+rule is stated three times where work is created: the SDK allowlist
+admits `GET /budget` and refuses every write verb; `spawnSession`
+refuses a sub-session that carries a budget label; and `budget` sits
+beside `agent`, `model` and `executor` in the graph's forbidden node
+fields. The second matters as much as the first, because the ceiling is
+read back off the task's own session labels.
 
 **Admission is checked before work starts, not after.** `spawnSession`
 and `ask` both consult `remaining - reserved` and return `429` with

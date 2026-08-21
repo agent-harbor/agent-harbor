@@ -10,7 +10,13 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from agent_harbor import LoopStateConflict, SdkScopeViolation, TaskOrchestrationSDK
+from agent_harbor import (
+    BudgetExhausted,
+    LoopStateConflict,
+    SdkError,
+    SdkScopeViolation,
+    TaskOrchestrationSDK,
+)
 
 
 class SdkTestCase(unittest.TestCase):
@@ -63,6 +69,18 @@ class FakeSdkHandler(BaseHTTPRequestHandler):
         if self.path == "/api/v1/tasks":
             self._json({"detail": "forbidden"}, status=403)
             return
+        if self.path == "/api/v1/tasks/task-1/budget":
+            self._json(
+                {
+                    "unit": "tokens",
+                    "total": 200000,
+                    "spent": 140000,
+                    "remaining": 60000,
+                    "reserved": 40000,
+                    "breakdown": {"asks": 0, "sessions": 140000},
+                }
+            )
+            return
         if self.path == "/api/v1/sessions/session-1/events":
             payload = b'data: {"type":"session.started"}\n\n'
             self.send_response(200)
@@ -113,6 +131,22 @@ class FakeSdkHandler(BaseHTTPRequestHandler):
         self._record()
         if self.path == "/api/v1/tasks/task-1/sub-sessions":
             body = self._read_json()
+            # A reviewer is the role this fake has no budget for, so the same
+            # endpoint answers both the admitted and the refused case.
+            if body["role"] == "reviewer":
+                self._json(
+                    {
+                        "error": "budget_exhausted",
+                        "unit": "tokens",
+                        "remaining": 60000,
+                        "reserved": 40000,
+                        "available": 20000,
+                        "required": 40000,
+                        "detail": "a 'reviewer' sub-session needs 40000 tokens",
+                    },
+                    status=429,
+                )
+                return
             self._json({"id": "session-1", "role": body["role"], "status": "running"})
             return
         if self.path == "/api/v1/tasks/task-1/milestones/append":
@@ -136,6 +170,11 @@ class FakeSdkHandler(BaseHTTPRequestHandler):
             return
         if self.path == "/api/v1/manager/notifications":
             self._json({"delivered": True, "messageId": "msg-1"})
+            return
+        if self.path == "/api/v1/ask":
+            # The ask-COUNT ceiling: also a 429, and deliberately NOT a
+            # budget refusal. It is the control for the discrimination below.
+            self._json({"detail": "task task-1 has reached its ask ceiling of 2000"}, status=429)
             return
         self._json({"detail": "not found"}, status=404)
 
@@ -225,6 +264,37 @@ class TaskOrchestrationSDKTests(SdkTestCase):
 
         with self.assertRaises(SdkScopeViolation):
             sdk.request("/tasks")
+
+    def test_budget_is_readable_and_refusals_are_typed(self) -> None:
+        sdk = TaskOrchestrationSDK(base_url=self.base_url, token="token", task_id="task-1")
+
+        budget = sdk.budget()
+        self.assertEqual(budget.unit, "tokens")
+        self.assertEqual(budget.total, 200000)
+        self.assertEqual(budget.remaining, 60000)
+        self.assertEqual(budget.reserved, 40000)
+        self.assertEqual(budget.breakdown["sessions"], 140000)
+
+        # There is no setter. Asserted rather than merely absent: the ceiling is
+        # set at task creation, and a Manager that wants more asks the user.
+        for forbidden in ("set_budget", "write_budget", "put_budget", "raise_budget"):
+            self.assertFalse(hasattr(sdk, forbidden), forbidden)
+
+        # A spend refusal carries the numbers a Manager has to act on.
+        with self.assertRaises(BudgetExhausted) as refused:
+            sdk.spawn_session(role="reviewer", prompt="review it")
+        self.assertEqual(refused.exception.required, 40000)
+        self.assertEqual(refused.exception.remaining, 60000)
+        self.assertEqual(refused.exception.available, 20000)
+        self.assertEqual(refused.exception.status, 429)
+
+        # The CONTROL: the ask-count ceiling is also a 429 and must NOT be
+        # mistaken for a spend refusal, because the two call for different
+        # responses — "ask the user for more budget" versus "this loop is
+        # looping".
+        with self.assertRaises(SdkError) as counted:
+            sdk.request("/ask", method="POST", body={"prompt": "hi"})
+        self.assertNotIsInstance(counted.exception, BudgetExhausted)
 
 
 if __name__ == "__main__":

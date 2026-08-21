@@ -830,6 +830,14 @@ impl Server {
             // `Task-Orchestration-SDK.md` §"Task graphs" (M16).
             .route("/tasks/:id/graph", get(handlers::sdk::read_graph))
             .route("/tasks/:id/graph", put(handlers::sdk::put_graph))
+            // The spend ceiling a loop can see before it hits it.
+            // `Task-Orchestration-SDK.md` §"Spend budget" (M17).
+            //
+            // GET only, and there is no writing counterpart anywhere in the
+            // tree: the ceiling is set at task creation, and a Manager that
+            // wants more asks the user via `feedback.ask`. See
+            // `handlers::sdk::read_budget`.
+            .route("/tasks/:id/budget", get(handlers::sdk::read_budget))
             // POST /tasks/{id}/pause - pause a task
             .route("/tasks/:id/pause", post(handlers::tasks::pause_task))
             // POST /tasks/{id}/resume - resume a paused task

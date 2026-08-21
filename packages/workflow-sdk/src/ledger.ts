@@ -11,7 +11,22 @@
  * TaskOrchestrationSDK's `appendMilestoneEntry`, which the server applies by
  * parsing and re-emitting the file (see `Task-Orchestration-SDK.md`); a second
  * writer here would be a second source of truth for the on-disk format.
+ *
+ * The convergence FLOORS are not defined here. They live in
+ * `crates/ah-domain-types/src/convergence.rs` and reach TypeScript through the
+ * generated `./generated/convergence.js`, so this gate, the native ledger gate
+ * (`crates/ah-cli/src/spec.rs`) and the task-graph gate
+ * (`crates/ah-rest-server/src/task_graph.rs`) all move together when the floor
+ * moves. Restating a floor here would re-open the M21 divergence.
  */
+
+import {
+  MIN_CLEAN_INDEPENDENT_REVIEWERS,
+  MIN_SURVIVED_RE_REVIEWS,
+  roundCountsAsSurvivedReReview,
+} from './generated/convergence.js';
+
+export { MIN_CLEAN_INDEPENDENT_REVIEWERS, MIN_SURVIVED_RE_REVIEWS };
 
 /** The three refinement domains that share this ledger machinery. */
 export type RefinementDomain = 'spec' | 'research' | 'plan';
@@ -229,16 +244,6 @@ export function convergenceSignals(subsystem: LedgerSubsystem): ConvergenceSigna
 }
 
 /**
- * The reviewer floor a convergence claim needs, in ONE place.
- *
- * `Spec-Writing.md` §"Convergence gate" states it, `subsystemHasConverged`
- * enforces it, and the survived-re-review streak below applies it to each round
- * of the streak rather than only to the last — see
- * {@link countsAsSurvivedReReview}.
- */
-export const MIN_CLEAN_INDEPENDENT_REVIEWERS = 2;
-
-/**
  * Whether a round counts towards the survived-re-review streak.
  *
  * "No new must-fix findings" is NOT sufficient, and the difference is
@@ -251,11 +256,13 @@ export const MIN_CLEAN_INDEPENDENT_REVIEWERS = 2;
  * The loops record only the reviewers whose verdicts they could READ
  * (`ah-lib/loops/refinement.ts`), so an unreadable reviewer shrinks this count
  * rather than inflating it.
+ *
+ * The rule itself is `roundCountsAsSurvivedReReview` in the generated view of
+ * `crates/ah-domain-types/src/convergence.rs`; this wrapper only projects a
+ * `LedgerRound` onto its two arguments.
  */
 function countsAsSurvivedReReview(round: LedgerRound): boolean {
-  return (
-    round.newMustFixCount === 0 && new Set(round.reviewers).size >= MIN_CLEAN_INDEPENDENT_REVIEWERS
-  );
+  return roundCountsAsSurvivedReReview(round.newMustFixCount, new Set(round.reviewers).size);
 }
 
 /**
@@ -271,7 +278,7 @@ export function subsystemHasConverged(subsystem: LedgerSubsystem): boolean {
     signals.cleanIndependentReviewers >= MIN_CLEAN_INDEPENDENT_REVIEWERS &&
     signals.contradictionsIntroduced === 0 &&
     signals.frameChallengeOpenCount === 0 &&
-    signals.survivedReReviews >= 2
+    signals.survivedReReviews >= MIN_SURVIVED_RE_REVIEWS
   );
 }
 

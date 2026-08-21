@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 from .sdk import (
+    Budget,
+    BudgetExhausted,
     LoopStateConflict,
     SdkError,
     SdkScopeViolation,
@@ -10,6 +12,8 @@ from .sdk import (
 )
 
 __all__ = [
+    "Budget",
+    "BudgetExhausted",
     "LoopStateConflict",
     "SdkError",
     "SdkScopeViolation",

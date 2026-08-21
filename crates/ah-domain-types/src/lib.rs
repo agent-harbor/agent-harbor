@@ -45,7 +45,9 @@ pub use agent::{
 };
 pub use command_diagnostics::redact_cli_args_for_diagnostics;
 pub use convergence::{
-    MIN_CLEAN_INDEPENDENT_REVIEWERS, ReviewerVerdict, count_clean_reviewers, meets_reviewer_floor,
+    MIN_CLEAN_INDEPENDENT_REVIEWERS, MIN_SURVIVED_RE_REVIEWS, ReviewerVerdict,
+    count_clean_reviewers, meets_reviewer_floor, meets_survived_re_review_floor,
+    round_counts_as_survived_re_review,
 };
 pub use executor_features::{
     AttributeConstraint, FeatureDescriptor, FeatureHealth, FeatureName, FeatureNameError,

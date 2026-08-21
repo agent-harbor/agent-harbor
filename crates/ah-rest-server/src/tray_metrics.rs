@@ -323,19 +323,31 @@ fn current_unix_ms() -> u64 {
 /// `ToolResult`, `Plan`, `UserInput`, `FileEdit`, `FileRead`, `Diff`,
 /// `Workspace`, `SubAgent`, `Delegation`, `Orchestration`, `Error`.
 fn classify(event: &SessionEvent) -> (u64, bool) {
+    // Every variant this function knows about is evidence of activity; only the
+    // token half differs, and it is shared with the M17 spend budget so the
+    // tray's counter and `GET /tasks/{id}/budget` cannot disagree about what a
+    // token is.
+    (event_tokens(event), true)
+}
+
+/// Tokens one session event accounts for.
+///
+/// Split out of [`classify`] for [`crate::budget`], which needs the same rule
+/// and must not restate it. The match stays exhaustive so a new `SessionEvent`
+/// variant is a compile error here rather than silently worth zero tokens in
+/// two places.
+pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
     match event {
-        SessionEvent::LlmRequest(e) => (
-            e.usage
-                .as_ref()
-                .and_then(|usage| {
-                    usage
-                        .total_tokens
-                        .or_else(|| Some(usage.input_tokens?.saturating_add(usage.output_tokens?)))
-                })
-                .unwrap_or(0),
-            true,
-        ),
-        SessionEvent::TurnComplete(e) => (e.input_tokens.saturating_add(e.output_tokens), true),
+        SessionEvent::LlmRequest(e) => e
+            .usage
+            .as_ref()
+            .and_then(|usage| {
+                usage
+                    .total_tokens
+                    .or_else(|| Some(usage.input_tokens?.saturating_add(usage.output_tokens?)))
+            })
+            .unwrap_or(0),
+        SessionEvent::TurnComplete(e) => e.input_tokens.saturating_add(e.output_tokens),
         // Treat any other variant as evidence the agent is doing
         // something. This keeps `idleSinceMs` tracking even when token
         // accounting is unavailable (mock providers, custom agents).
@@ -370,7 +382,7 @@ fn classify(event: &SessionEvent) -> (u64, bool) {
         | SessionEvent::Participant(_)
         | SessionEvent::ContextInjection(_)
         | SessionEvent::LoginRequired(_)
-        | SessionEvent::LinkSpans(_) => (0, true),
+        | SessionEvent::LinkSpans(_) => 0,
     }
 }
 

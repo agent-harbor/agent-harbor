@@ -3,12 +3,17 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import * as fs from 'fs';
+import * as path from 'path';
+import { fileURLToPath } from 'url';
 import { describe, expect, it } from 'vitest';
 import {
   bundleMatchesGlob,
   convergenceSignals,
   ledgerDirForDomain,
   ledgerFullyConverged,
+  MIN_CLEAN_INDEPENDENT_REVIEWERS,
+  MIN_SURVIVED_RE_REVIEWS,
   parseRefinementLedger,
   pendingSubsystems,
   renderLedgerStatus,
@@ -239,5 +244,132 @@ describe('bundleMatchesGlob', () => {
     expect(bundleMatchesGlob('*fs', 'agentfs')).toBe(true);
     expect(bundleMatchesGlob('agent*core', 'agentfs-core')).toBe(true);
     expect(bundleMatchesGlob('agent*core', 'storage')).toBe(false);
+  });
+});
+
+// =========================================================================
+// M21 — ONE convergence gate
+//
+// This gate and the NATIVE gate (`crates/ah-cli/src/spec.rs`) sit over ONE
+// ledger, and the native one is the one that WRITES `:status: completed`. A
+// campaign declared done by the looser of the two is the failure M15 existed
+// to prevent, so the two are pinned to a single fixture rather than to two
+// copies of the same expectations.
+// =========================================================================
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+
+interface ParityRound {
+  reviewers: string[];
+  newMustFixCount: number;
+  contradictionsIntroduced: number;
+  frameChallengeOpenCount: number;
+}
+
+interface ParityCase {
+  name: string;
+  rounds: ParityRound[];
+  expectConverged: boolean;
+}
+
+function parityCases(): ParityCase[] {
+  const fixture = path.join(repoRoot, 'tests/fixtures/convergence-gate-parity.json');
+  return (JSON.parse(fs.readFileSync(fixture, 'utf8')) as { cases: ParityCase[] }).cases;
+}
+
+/** Render a fixture case into the org shape `ah spec record-round` writes. */
+function ledgerForCase(testCase: ParityCase): string {
+  return ledgerWith(
+    testCase.rounds.map((entry, index) =>
+      round(index + 1, {
+        reviewers: entry.reviewers.length > 0 ? entry.reviewers.join(', ') : 'none',
+        mustFix: entry.newMustFixCount,
+        contradictions: entry.contradictionsIntroduced,
+        frame: entry.frameChallengeOpenCount,
+      }),
+    ),
+  );
+}
+
+describe('the convergence gate agrees with the native gate', () => {
+  it.each(parityCases())('$name', (testCase: ParityCase) => {
+    const ledger = parseRefinementLedger(ledgerForCase(testCase));
+    expect(subsystemHasConverged(ledger.subsystems[0])).toBe(testCase.expectConverged);
+  });
+
+  it('carries the PROBE case that opened M21', () => {
+    // Rounds of (1, 1, 2) readable reviewers. Named explicitly so the fixture
+    // cannot lose the case that motivated the milestone without this failing.
+    const probe = parityCases().find(
+      entry => entry.rounds.map(r => r.reviewers.length).join(',') === '1,1,2',
+    );
+    expect(probe, 'the parity fixture must keep the (1, 1, 2) PROBE case').toBeDefined();
+    expect(probe!.expectConverged).toBe(false);
+  });
+});
+
+describe('the reviewer floor has one home', () => {
+  /**
+   * The floor this gate ENFORCES is the floor the shared module DEFINES.
+   *
+   * `MIN_CLEAN_INDEPENDENT_REVIEWERS` is imported, not written here: it comes
+   * from `src/generated/convergence.ts`, which is rendered from
+   * `crates/ah-domain-types/src/convergence.rs` and pinned by the Rust test
+   * `generated_typescript_is_in_sync`. Probing the gate's BEHAVIOUR rather than
+   * comparing constants is what makes this move with the floor — a gate holding
+   * its own literal would pass a constant comparison.
+   */
+  const accepts = (rounds: number, reviewersPerRound: number): boolean => {
+    const reviewers = Array.from({ length: reviewersPerRound }, (_, i) => `mock:reviewer-${i}`);
+    const ledger = parseRefinementLedger(
+      ledgerWith(
+        Array.from({ length: rounds }, (_, index) =>
+          round(index + 1, {
+            reviewers: reviewers.length > 0 ? reviewers.join(', ') : 'none',
+            mustFix: 0,
+          }),
+        ),
+      ),
+    );
+    return subsystemHasConverged(ledger.subsystems[0]);
+  };
+
+  it('enforces the shared reviewer floor, not a local literal', () => {
+    let measured: number | undefined;
+    for (let clean = 0; clean < 8; clean++) {
+      if (accepts(MIN_SURVIVED_RE_REVIEWS, clean)) {
+        measured = clean;
+        break;
+      }
+    }
+    expect(measured).toBe(MIN_CLEAN_INDEPENDENT_REVIEWERS);
+  });
+
+  it('enforces the shared survived-re-review floor', () => {
+    let measured: number | undefined;
+    for (let rounds = 0; rounds < 8; rounds++) {
+      if (accepts(rounds, MIN_CLEAN_INDEPENDENT_REVIEWERS)) {
+        measured = rounds;
+        break;
+      }
+    }
+    expect(measured).toBe(MIN_SURVIVED_RE_REVIEWS);
+  });
+
+  it('reads the floor from the generated view of the Rust home', async () => {
+    // Not a constant comparison for its own sake: it asserts the IMPORT PATH.
+    // If someone re-declares the floor in `ledger.ts`, the generated module
+    // stops being consulted and the three gates can drift again.
+    const generated = await import('../src/generated/convergence.js');
+    expect(MIN_CLEAN_INDEPENDENT_REVIEWERS).toBe(generated.MIN_CLEAN_INDEPENDENT_REVIEWERS);
+    expect(MIN_SURVIVED_RE_REVIEWS).toBe(generated.MIN_SURVIVED_RE_REVIEWS);
+    const source = fs.readFileSync(
+      path.join(repoRoot, 'packages/workflow-sdk/src/ledger.ts'),
+      'utf8',
+    );
+    expect(
+      /export\s+const\s+MIN_CLEAN_INDEPENDENT_REVIEWERS\s*=\s*\d/.test(source),
+      'ledger.ts must consume the generated floor, never restate it',
+    ).toBe(false);
   });
 });
