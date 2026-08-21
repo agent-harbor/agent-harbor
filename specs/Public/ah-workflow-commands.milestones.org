@@ -4109,6 +4109,9 @@ could hide in the noise.
 - [ ] A flaky test is MARKED as such in the suite rather than known only in a milestone's prose, so a reader of a red run can tell a flake from a regression without asking
 - [ ] =cargo fmt --all= works on this host, or the repo documents =cargo fmt -p= as the supported form and CI does not depend on the broken one
 - [ ] A guard against LF→CRLF churn: three separate agents in this campaign rewrote whole files to CRLF via shell redirects, inflating one diff to 13933 insertions against a real change of 910. =.gitattributes= or a pre-commit check should make this impossible rather than something a reviewer has to notice
+- [ ] =ah-lib/dist= is gitignored but LOAD-BEARING — the M21 implementer had to rebuild it for the E2E to exercise a new alias, and any pipeline that does not rebuild it runs stale code while reporting on new sources. Either build it as part of the test entry point or stop depending on it at test time
+- [ ] =cargo metadata --locked= passes in CI, as a gate. The =detours-rs= → =cc= lock entry has now been removed THREE times in this campaign and keeps coming back; each time it returns, =cargo metadata --locked= exits 101 and the workspace will not build =--locked= at all. A lock file that is broken at HEAD more often than not needs a check that refuses the merge, not a person who notices
+- [ ] The root cause of the recurring =cc= re-resolution is found and fixed, not just the symptom removed a fourth time
 - [ ] =ah-lib/dist= is GITIGNORED but LOAD-BEARING, and nothing rebuilds it. =ah-lib= has no =package.json=; its tests and the =ah= binary both load the compiled =dist/= tree, which =.gitignore='s blanket =dist/= rule excludes — so a checkout without it, or with a stale one, runs code that does not match the source and reports a green suite for the OLD behaviour. M21 hit this: the alias from =MIN_INDEPENDENT_REVIEWERS= to the shared floor only took effect after a manual =tsc=. Either the build pipeline rebuilds both =dist/= trees before any suite runs, or a check fails loudly when =dist/= is older than its sources. The same applies to =packages/workflow-sdk/dist=
 - [ ] =ah-cli::daemon_discovery cold_spawns_daemon_and_returns_stream= is a contention flake: it fails under a full =-p ah-cli= run and passes alone and at HEAD. Same treatment as the fanout flakes above — fixed, or marked in the suite
 - [ ] =substitute_captures= in =amp-poc-backend= no longer duplicates the proxy's =resolve_match_captures= (~25 lines, same semantics). The MATCHER is already shared; the substituter is not, and two copies of one rule is the defect this campaign keeps finding
@@ -4120,11 +4123,13 @@ could hide in the noise.
 - [ ] Each named flake passes 10 consecutive runs under the default profile with the rest of its package in flight — the contention condition, not in isolation
 - [ ] Test: a commit introducing CRLF into an LF file is refused
 - [ ] CI builds =ah-mux-ah= on Linux, exercising the =has_pty= Unix arm
+- [ ] CI runs =cargo metadata --locked= and fails the build when it exits non-zero
+- [ ] The test entry point rebuilds =ah-lib/dist=, proven by editing a source file and observing the E2E see the change without a manual build
 
 ** M24: nothing is left open
 :PROPERTIES:
 :status: planned
-:depends_on: M17 M18 M19 M21 M22 M23
+:depends_on: M17 M18 M19 M21 M22 M23 M25 M26
 :END:
 
 The campaign's goal is that no follow-up task remains. Several
@@ -4150,3 +4155,83 @@ with nobody assigned is how an open item becomes permanent.
 - [ ] A grep for =- \[ \]= across the campaign file returns nothing
 - [ ] No milestone is =partially_completed=
 - [ ] The full workspace suite is green apart from failures documented as environmental, and each such failure names the environment it needs
+
+** M25: consolidation and review-only cannot manufacture convergence
+:PROPERTIES:
+:status: planned
+:depends_on: M21
+:END:
+
+M21 audited the READ side of the native gate and fixed it. The M21
+verification pass then found the WRITE side has two more sites that
+supply the gate's inputs by ASSERTION rather than by measurement, and
+one of them is live:
+
+=run_consolidation_pass= — the standalone =ah spec consolidate= round —
+records EVERY apply provider in =:reviewers:= with
+=new_must_fix_count: 0=. =round_counts_as_survived_re_review= accepts
+exactly that shape. So **two consolidation passes over two providers
+stamp =:status: completed= with no review having happened at all.**
+
+That is convergence manufactured from work that was never review, which
+is the same failure M15, M16 and M21 each closed one instance of. It
+reaches the durable ledger =ah plan='s admission gate reads.
+
+Beside it: =--review-only= writes =frame_challenge_open_count: 0=
+without dispatching the lens, so it asserts an absence it never checked.
+Only the rigid round actually measures it.
+
+Neither is a regression — both predate M21 — which is why the
+verification pass recorded them rather than blocking. Both are the same
+class: a gate input stated rather than observed.
+
+*** Deliverables
+- [ ] =run_consolidation_pass= does not record apply providers as =:reviewers:=. A consolidation pass is not a review round and must not be able to satisfy the re-review floor
+- [ ] =--review-only= dispatches the frame-challenge lens, or records =frame_challenge_open_count= as UNKNOWN rather than =0=. An unmeasured absence must never serialize as a measured zero
+- [ ] Every native write site that supplies a gate input is audited, and each one either MEASURES the value or records it as unknown — the M21 pass audited the read side only
+- [ ] =ah-lib/loops/subcommands/spec-status.ts= stops printing =N/2= from literals. It gates nothing, but it would tell an operator =2/2= while the gate demanded 3 — a status display that disagrees with the gate is worse than none
+- [ ] A malformed =STATUS: ACCEPT= block reports unreadable WITHOUT discarding the findings that reviewer had already parsed. M21 made it unreadable rather than fatal, which is right, but dropping the parsed findings is the gate-ADVANCING direction
+
+*** Verification
+- [ ] SECURITY test: two consolidation passes over two providers do NOT stamp =:status: completed=. This is the live defect; assert on the durable ledger
+- [ ] Test: =--review-only= either dispatches the lens or the recorded round is refused for having an unmeasured input — asserted by making the lens report an open challenge and observing it counted
+- [ ] Test: a discriminating case for each fixed site — one that FAILS under the pre-fix behaviour. The M21 pass found its own security test passed under the old rule too, so a test that merely passes proves nothing
+- [ ] Test: =spec-status='s displayed floor tracks the shared constant, proven by changing the constant
+- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+
+*** Implementation Details
+The discriminating-test requirement is the lesson of M21's own
+verification: =no_sequence_of_unreadable_verdicts_stamps_completed=
+passes under the PRE-M21 rule as well, because a zero-reviewer round
+already failed the floor. It is worth keeping and it is not evidence.
+Every test added here must be shown to fail before the fix.
+
+** M26: refine reaches the Research and Plan domains
+:PROPERTIES:
+:status: planned
+:depends_on: M21
+:END:
+
+M21 put the structured triage in the native runtime that all three
+domains share, so Research and Plan DO now reach it. What it could not
+do is remove the routing condition
+=matches!(self.domain, RefinementDomain::Spec)=, because that is a PORT
+rather than a routing flip: =ah-lib/workflows/research.ts= and
+=plan.ts= carry no =refine= action at all.
+
+The M21 implementer left the box unchecked and said so plainly, and the
+verification pass agreed the gap is genuine rather than an
+under-delivery. Burying a port inside a gate fix would have been the
+wrong call.
+
+*** Deliverables
+- [ ] =ah research refine= and =ah plan refine= exist as workflow actions, with entry scripts and domain-specific prompt templates
+- [ ] =matches!(self.domain, RefinementDomain::Spec)= stops being the routing condition, because all three domains now have somewhere to route TO
+- [ ] The three domains share one refinement engine rather than gaining a second and third copy — the campaign has closed one duplicated-rule defect per milestone for four milestones running
+- [ ] The native Rust triage path is retired where an =ah-lib= loop now covers it, rather than left beside it. Two implementations is how the M15 bug survived into M21
+
+*** Verification
+- [ ] E2E: =ah research refine= and =ah plan refine= each run a full round against the mocked provider and record a round the gate accepts
+- [ ] Test: an unreadable verdict in EACH domain fails to advance the streak, asserted on the durable ledger — the M15 rule, proven per domain rather than assumed to transfer
+- [ ] Test: the routing condition is gone and no domain falls through to a default
+- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
