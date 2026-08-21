@@ -988,7 +988,10 @@ childProcess.execFileSync = function patchedExecFileSync(file, args, options) {
     // turn never opened and cursor dropped into a "Connection lost." retry loop).
     // Since `ah agent start` runs cursor-agent with `HOME=agent_home`, `homedir()`
     // resolves to `agent_home` and `F()` is exactly `cursor_home_dir`.
-    let canonical = working_dir.canonicalize().unwrap_or_else(|_| working_dir.to_path_buf());
+    // `dunce::canonicalize`: on Windows `Path::canonicalize` yields the `\\?\`
+    // verbatim spelling, which would slugify into a project key cursor never
+    // looks up — reproducing exactly the stalled trust dialog described above.
+    let canonical = dunce::canonicalize(working_dir).unwrap_or_else(|_| working_dir.to_path_buf());
     let trust_dir = cursor_home_dir.join("projects").join(cursor_slugify_path(&canonical));
     if fs::create_dir_all(&trust_dir).is_ok() {
         let _ = fs::write(
@@ -5125,8 +5128,11 @@ impl NativeTuiHarness {
                 // directory: Codex uses local date components while rollout
                 // metadata timestamps are UTC, so UTC-derived discovery fails
                 // around local midnight.
-                self.working_dir
-                    .canonicalize()
+                // `dunce::canonicalize`, NOT `Path::canonicalize`, exactly as the
+                // Claude and Gemini arms above/below do: on Windows the std call
+                // returns the `\\?\C:\...` VERBATIM spelling, which no agent ever
+                // writes, so the discovery root never matched what Codex created.
+                dunce::canonicalize(&self.working_dir)
                     .with_context(|| {
                         format!(
                             "canonicalize Codex session workspace {}",
@@ -8291,8 +8297,17 @@ mod tests {
         ))?;
         let config: toml::Value = toml::from_str(&contents)
             .with_context(|| format!("parse Codex trust config; {}", log.failure_hint()))?;
-        let canonical_workspace =
-            workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
+        // Required, not `unwrap_or_else(|_| workspace)`: swallowing the error
+        // silently compared against a THIRD spelling, turning a canonicalize
+        // failure into a confusing key mismatch. `dunce` so the key matches the
+        // ordinary `C:\...` spelling Codex writes, not `\\?\C:\...`.
+        let canonical_workspace = dunce::canonicalize(&workspace).with_context(|| {
+            format!(
+                "canonicalize Codex trust workspace {}; {}",
+                workspace.display(),
+                log.failure_hint()
+            )
+        })?;
         let project_key = canonical_workspace.to_string_lossy();
         let projects = config
             .get("projects")
@@ -9211,6 +9226,31 @@ mod tests {
         Ok(())
     }
 
+    /// The most hostile workspace directory name this platform actually permits.
+    ///
+    /// The point of the name is to prove that a workspace path is SERIALIZED
+    /// into trust TOML and command lines, never interpolated as executable or
+    /// config syntax. Which bytes are hostile is platform-specific, and two of
+    /// the POSIX ones cannot appear in a Windows filename at all:
+    /// `"` is outright illegal (`< > : " / \ | ? *` are reserved), and `\` is
+    /// the path separator, so `..\back\slash` silently creates NESTED
+    /// directories rather than a literal name. Using the POSIX spelling on
+    /// Windows therefore failed at `create_dir_all` with os error 123 — the
+    /// test never reached the behaviour it exists to check.
+    ///
+    /// The Windows spelling keeps every metacharacter that IS legal (space,
+    /// `;`, `$(...)`, `'`) and adds the vectors that actually matter to
+    /// `cmd.exe` and PowerShell — `%VAR%` expansion, `^` escape, `&` command
+    /// separator, backtick escape, and `!` delayed expansion. That is a
+    /// strictly larger injection surface for this host, not a reduced one.
+    fn metacharacter_workspace_name() -> &'static str {
+        if cfg!(windows) {
+            "workspace with spaces;$(not-a-command)'quoted^caret&amp%PATH%!bang`tick"
+        } else {
+            "workspace with spaces;$(not-a-command)'quoted\"back\\slash"
+        }
+    }
+
     /// The direct PTY path must launch the packaged native executable with the
     /// same isolated Responses-provider contract as production Codex. The
     /// metacharacter-bearing workspace also proves trust TOML is serialized,
@@ -9221,7 +9261,7 @@ mod tests {
         let temp_dir = TempDir::new().context("create Codex direct launch root")?;
         let workspace = temp_dir
             .path()
-            .join("workspace with spaces;$(not-a-command)'quoted\"back\\slash");
+            .join(metacharacter_workspace_name());
         fs::create_dir_all(&workspace).context("create metacharacter Codex workspace")?;
         let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
         let harness = logged_test_result(
@@ -9297,7 +9337,11 @@ mod tests {
     async fn codex_native_launch_canonicalizes_relative_isolated_roots() -> Result<()> {
         let log =
             NativeTuiTestLog::new("codex_native_launch_canonicalizes_relative_isolated_roots")?;
-        let current_dir = std::env::current_dir()?.canonicalize()?;
+        // `dunce` on both sides of every comparison in this test: the harness
+        // exports the ordinary `C:\...` spelling, so building the EXPECTED value
+        // with `Path::canonicalize` (which yields `\\?\C:\...` on Windows) would
+        // fail the assertion on spelling alone rather than on behaviour.
+        let current_dir = dunce::canonicalize(std::env::current_dir()?)?;
         let temp_dir = tempfile::Builder::new()
             .prefix("native-codex-relative-")
             .tempdir_in(&current_dir)?;
@@ -9328,7 +9372,7 @@ mod tests {
             "discover_relative_codex_session_root",
             harness.get_session_directory(),
         )?;
-        let canonical_workspace = canonical_workspace.canonicalize()?;
+        let canonical_workspace = dunce::canonicalize(&canonical_workspace)?;
         let canonical_codex_home = canonical_workspace.join(".codex");
         log.append(format!(
             "relative_workspace={}\ncanonical_workspace={}\nHOME={:?}\nCODEX_HOME={:?}\ndiscovered_root={}",
@@ -9368,7 +9412,11 @@ mod tests {
     #[tokio::test]
     async fn codex_recorder_canonicalizes_relative_ahr_paths() -> Result<()> {
         let log = NativeTuiTestLog::new("codex_recorder_canonicalizes_relative_ahr_paths")?;
-        let current_dir = std::env::current_dir()?.canonicalize()?;
+        // `dunce` on both sides of every comparison in this test: the harness
+        // exports the ordinary `C:\...` spelling, so building the EXPECTED value
+        // with `Path::canonicalize` (which yields `\\?\C:\...` on Windows) would
+        // fail the assertion on spelling alone rather than on behaviour.
+        let current_dir = dunce::canonicalize(std::env::current_dir()?)?;
         let temp_dir = tempfile::Builder::new()
             .prefix("native-codex-relative-recorder-")
             .tempdir_in(&current_dir)?;
@@ -9417,7 +9465,7 @@ mod tests {
                 log.failure_hint()
             )
         })?;
-        let canonical_workspace = canonical_workspace.canonicalize()?;
+        let canonical_workspace = dunce::canonicalize(&canonical_workspace)?;
         log.append(format!(
             "relative_workspace={}\ncanonical_workspace={}\nexplicit_ahr={}\ngenerated_ahr={}",
             relative_workspace.display(),
