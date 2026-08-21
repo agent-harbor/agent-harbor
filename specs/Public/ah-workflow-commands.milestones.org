@@ -4270,7 +4270,7 @@ them cost it time, and each one is a place where a real regression
 could hide in the noise.
 
 *** Deliverables
-- [ ] The three =antigravity= tests in =llm-api-proxy= pass on Windows. They fail on path normalization (=/tmp/...= vs =D:\tmp\...=), reproduce at HEAD, and were last touched by upstream =9eda56135=
+- [ ] The three =antigravity= tests in =llm-api-proxy= are DIAGNOSED, not merely observed to pass. Two separate verification passes reported them failing on path normalization (=/tmp/...= vs =D:\tmp\...=) and confirmed it at HEAD; a third pass then ran them and got 8/8 PASSING with no fix in between. A test that fails for two observers and passes for a third is not a platform bug — it is an unidentified dependency on state one of them had. Find what differs before calling it fixed, because "it passes now" is how this one already escaped twice
 - [ ] =cargo clippy -p <crate> -- -D warnings= REACHES the named crate. Today untouched =ah-agents= fails first with two lints that reproduce at HEAD, so no crate in the workspace can be clippy-gated — a lint gate nothing can pass is a gate nobody runs
 - [ ] The contention flakes are fixed or quarantined with a stated reason: =design_fanout_amp= (green 3/3 alone, failed once under =single= and once in a full run), =design_fanout_gemini=, =spec_refine_rigid_amp= (M14's documented =Every provider failed= contention signature)
 - [ ] A flaky test is MARKED as such in the suite rather than known only in a milestone's prose, so a reader of a red run can tell a flake from a regression without asking
@@ -4296,7 +4296,7 @@ could hide in the noise.
 ** M24: nothing is left open
 :PROPERTIES:
 :status: planned
-:depends_on: M17 M18 M19 M21 M22 M23 M25 M26
+:depends_on: M17 M18 M19 M21 M22 M23 M25 M26 M27
 :END:
 
 The campaign's goal is that no follow-up task remains. Several
@@ -4401,4 +4401,62 @@ wrong call.
 - [ ] E2E: =ah research refine= and =ah plan refine= each run a full round against the mocked provider and record a round the gate accepts
 - [ ] Test: an unreadable verdict in EACH domain fails to advance the streak, asserted on the durable ledger — the M15 rule, proven per domain rather than assumed to transfer
 - [ ] Test: the routing condition is gone and no domain falls through to a default
+- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+
+** M27: the spend ceiling is a typed field, and an unreadable one is fatal
+:PROPERTIES:
+:status: planned
+:depends_on: M17
+:END:
+
+M17 built admission and it holds. The M17 verification pass then found
+the ceiling's ENTRY is unsound in a way admission cannot see.
+
+The ceiling rides in create-task =labels= as
+=agentHarbor.budgetTotal=, and =from_labels= returns =Ok(None)= for an
+unrecognized key. So **a typo'd label yields a silently UNCAPPED
+task** — no ceiling, no refusal, no warning. That is the exact failure
+the whole refusal path exists to prevent, reached through the one door
+it cannot see. Every other budget guard in M17 is sound and none of
+them fire, because from admission's point of view an uncapped task is
+simply a task with no ceiling.
+
+M17 chose labels for a mechanical reason and said so: =CreateTaskRequest=
+derives no =Default= and appears as a struct literal in 66 files, so
+one typed field is a 66-file diff against a 900-line change. That was
+the right call for M17 and it is the wrong end state.
+
+Two further items from the same pass, both cheap and both real:
+
+=GET /tasks/{tid}/budget= degrades linearly in sessions × events, with
+no cap. =advance_graph= sweeps all N sessions to observe, then each of
+K admitted nodes sweeps all N again — O(N + K·N) event-log loads.
+=SessionStore::get_session_events_batch= ALREADY EXISTS and collapses
+the N+1. This is not a flaw in deriving spend rather than booking it
+incrementally, which the pass judged sound; it is an unbatched read.
+
+=spawn_sub_session= takes no lock, so two concurrent =spawnSession=
+calls read one snapshot and each admit against it. The graph path is
+serialized, but by =loop_state_lock= — an in-process per-file mutex
+inherited from loop state — not by anything budget-related. The pass
+judged this acceptable rather than a defect: over-admission is bounded
+at one reservation per racing caller and never kills in-flight work,
+which is strictly better than the incremental ledger's unbounded and
+invisible stranded reservation. It should still be made deliberate
+rather than incidental, because the property currently holds by
+inheritance and nothing would notice if =loop_state_lock= moved.
+
+*** Deliverables
+- [ ] The spend ceiling is a TYPED field on =CreateTaskRequest=, not a label. The 66-file struct-literal churn is the cost of the milestone, not a reason to defer again
+- [ ] An unparseable or unrecognized budget key is FATAL at task creation, not =Ok(None)=. A ceiling that cannot be read must refuse the task rather than uncap it
+- [ ] Unknown =agentHarbor.*= label keys are refused generally, not just the budget one — the silent-ignore behaviour is the mechanism, and the budget key is one instance of it
+- [ ] =GET /budget= and admission use =SessionStore::get_session_events_batch= rather than an N+1 sweep
+- [ ] The serialization admission relies on is EXPLICIT and budget-owned, not inherited from =loop_state_lock=; or the bounded over-admission is documented as intended with the bound stated
+
+*** Verification
+- [ ] SECURITY test: a task created with a MISSPELLED budget key is refused. It must fail before the fix — under M17 it produces an uncapped task, so a test that merely passes proves nothing
+- [ ] Test: an unknown =agentHarbor.*= key is refused, so a future typed field cannot regress to silent-ignore
+- [ ] Test: the typed ceiling round-trips through create-task and =GET /budget= reports it
+- [ ] Performance test: =GET /budget= on a task with many sessions issues a bounded number of event-log reads, asserted on the read count rather than on wall-clock, which would be flaky under contention
+- [ ] Test: two concurrent =spawnSession= calls against a ceiling with room for one admit at most one, OR the bounded over-admission is asserted at its stated bound
 - [ ] Scenario-driven only — no real provider (campaign test policy, M14)
