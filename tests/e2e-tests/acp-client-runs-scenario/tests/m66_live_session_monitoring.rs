@@ -239,6 +239,7 @@ async fn create_live_review_task(
         settings: HashMap::new(),
         display_name: Some("M66 Review Monitor".to_string()),
         acp_stdio_launch_command: Some(launch_cmd),
+        tier: None,
     };
     let repo_url = Url::parse(&format!("file://{}", working_dir.display()))
         .context("parse fixture repo URL")?;
@@ -280,6 +281,7 @@ async fn create_live_review_task(
         with_desktop: None,
         allow_desktop_sharing: false,
         parent_session_id: None,
+        requires: Vec::new(),
     };
 
     let response = client.create_task(&request).await.context("create live review task")?;

@@ -135,6 +135,17 @@ export interface Agent {
   count?: number;
   /** Agent-specific settings */
   settings?: Record<string, unknown>;
+  /**
+   * The tier NAME this entry answers to (M19).
+   *
+   * `agents[]` IS the tier mapping: the user says here that `heavy` means this
+   * agent and this model, and a Manager afterwards names only the tier. A task
+   * that declares no tiers resolves every tier to its single agent, so nothing
+   * written before M19 changes behaviour; a task that declares some refuses a
+   * tier it does not declare rather than falling back to its most capable
+   * agent.
+   */
+  tier?: string;
   /** Optional display name for UI surfaces and persisted session metadata. */
   display_name?: string;
   /** Optional explicit ACP stdio launch command. When set, the server uses
@@ -195,6 +206,19 @@ export interface FleetConfig {
   requiredHosts?: string[];
   optionalHosts?: string[];
   leader?: LeaderPreference;
+  /**
+   * Capabilities every executor in this task's fleet must advertise (M19).
+   *
+   * `shape` says "give me a macOS host" and `requiredHosts` says "give me host
+   * X"; until this field existed, not even the USER could say "this task needs
+   * a CUDA executor". It is the OUTER bound: a sub-session or graph node may
+   * add its own `requires`, and the conjunction can only narrow the reachable
+   * set, never extend it.
+   *
+   * Entries take the short form (`{ feature: 'os.windows' }`) or the explicit
+   * `RequiredFeature` shape.
+   */
+  requires?: Array<Record<string, unknown>>;
 }
 
 // =============================================================================

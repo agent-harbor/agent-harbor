@@ -1498,6 +1498,7 @@ proptest! {
             settings: std::collections::HashMap::new(),
             display_name: Some("Claude Sonnet".to_string()),
             acp_stdio_launch_command: None,
+            tier: None,
         };
         let right_agent = AgentChoice {
             agent: AgentSoftwareBuild {
@@ -1509,6 +1510,7 @@ proptest! {
             settings: std::collections::HashMap::new(),
             display_name: Some("GPT-5".to_string()),
             acp_stdio_launch_command: None,
+            tier: None,
         };
         let agents = vec![left_agent, right_agent];
 

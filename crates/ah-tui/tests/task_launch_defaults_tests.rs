@@ -606,6 +606,7 @@ async fn default_launch_options_request_interactive_execution() {
         settings: HashMap::new(),
         display_name: None,
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let card = vm.draft_cards.get_mut(0).expect("draft card exists");
@@ -701,6 +702,7 @@ async fn in_place_launch_uses_selected_draft_branch_as_starting_point() {
         settings: HashMap::new(),
         display_name: None,
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let card = vm.draft_cards.get_mut(0).expect("draft card exists");
@@ -796,6 +798,7 @@ async fn task_marks_failed_when_event_stream_closes_without_terminal_status() {
         settings: HashMap::new(),
         display_name: None,
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let card = vm.draft_cards.get_mut(0).expect("draft card exists");
@@ -879,6 +882,7 @@ async fn task_transitions_to_completed_when_event_stream_reports_terminal_status
         settings: HashMap::new(),
         display_name: None,
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let card = vm.draft_cards.get_mut(0).expect("draft card exists");
@@ -972,6 +976,7 @@ async fn task_transitions_to_idle_when_event_stream_reports_prompt_answer_respon
         settings: HashMap::new(),
         display_name: None,
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let card = vm.draft_cards.get_mut(0).expect("draft card exists");
@@ -1067,6 +1072,7 @@ async fn prompt_answer_event_stream_renders_stop_to_clear_visual() {
         settings: HashMap::new(),
         display_name: None,
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let card = vm.draft_cards.get_mut(0).expect("draft card exists");
@@ -1208,6 +1214,7 @@ async fn codex_reprompt_cycle_event_stream_renders_kill_interrupt_kill_visual() 
         settings: HashMap::new(),
         display_name: None,
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let card = vm.draft_cards.get_mut(0).expect("draft card exists");
@@ -1380,6 +1387,7 @@ async fn session_complete_update_event_stream_renders_stop_to_clear_visual() {
         settings: HashMap::new(),
         display_name: None,
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let card = vm.draft_cards.get_mut(0).expect("draft card exists");
@@ -1526,6 +1534,7 @@ async fn non_interactive_arena_launch_sets_non_interactive_output_config() {
         settings: HashMap::new(),
         display_name: Some("Claude Opus".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
     let opponent = AgentChoice {
         agent: AgentSoftwareBuild {
@@ -1537,6 +1546,7 @@ async fn non_interactive_arena_launch_sets_non_interactive_output_config() {
         settings: HashMap::new(),
         display_name: Some("GPT-5".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let card = vm.draft_cards.get_mut(0).expect("draft card exists");

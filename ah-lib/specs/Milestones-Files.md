@@ -380,7 +380,8 @@ Document-level properties are placed in a `* Document` section at the top of the
 | `:status:`           | Yes      | One of: `planned`, `in_progress`, `partially_completed`, `completed`, `blocked` (the alias `done` ≡ `completed` is also accepted) |
 | `:depends_on:`       | Yes      | Space-separated milestone IDs that must already be completed (empty string if no dependencies)                                    |
 | `:external_prereqs:` | No       | Space-separated references to external specs or initiatives that must already be green                                            |
-| `:complexity:`       | No       | One of `small`, `medium`, `large`. Optional hint that drives `ah implement --milestone-strategy auto` (see below)                 |
+| `:complexity:`       | No       | One of `small`, `medium`, `large`. Optional hint that drives `ah implement --milestone-strategy auto` and, through an operator-configured mapping, the TIER the work is given (see below) |
+| `:requires:`         | No       | Space- or comma-separated executor capabilities the milestone's work needs (`os.windows`, `gpu.metal`, …). See [Platform requirements](#platform-requirements-requires) |
 
 The optional `:complexity:` property lets a plan author signal how much work a
 milestone represents so the executor can pick an inner implementation strategy
@@ -394,6 +395,76 @@ See [Long-Horizon Task Execution → Inner Per-Milestone Strategy](Long-Horizon-
 for the full framing. Note this is a coarse _complexity_ hint, not a time/effort
 estimate — the [no time/effort estimates policy](#no-timeeffort-estimates-policy)
 still applies.
+
+#### Platform requirements (`:requires:`)
+
+Some work cannot run just anywhere. An MSI must be built on Windows, a Metal
+shader test needs a GPU that has Metal, a desktop-automation check needs a
+display. `:requires:` lets a milestone say so, in the vocabulary the executor
+fleet already advertises
+([Executor-Enrollment.md §Capability advertisement](../../specs/Public/Executor-Enrollment.md)):
+
+```org
+** M7: ship the Windows installer
+:PROPERTIES:
+:status: planned
+:depends_on: M6
+:requires: os.windows desktop.automation
+:END:
+```
+
+`ah implement` forwards the list to the loop, which passes it to the
+orchestration SDK as `requires`. It is matched — using the fleet's own
+placement matcher, not a second one — against the executors the task was
+created with. Unsatisfiable requirements are a **placement failure naming the
+missing feature**, never a session that ran somewhere wrong. Names are not
+validated here: executors may legitimately advertise non-canonical features,
+and a file-format linter is the wrong place to own that vocabulary.
+
+##### Why this property set, which is deliberately minimal, admits this one
+
+The [no time/effort estimates policy](#no-timeeffort-estimates-policy) below
+exists because an estimate is a **claim about the future that ages into a
+misleading promise**. Someone tightened this property set on purpose, and a new
+property has to answer to that.
+
+`:requires:` is not an estimate of the work. It is a property **of** the work,
+and a falsifiable one: a milestone that says `os.windows` either does or does
+not need Windows, the answer does not drift as the campaign runs, and nothing
+about it becomes stale. The distinction is the same one `:complexity:` already
+turns on — a coarse structural fact about the work, not a prediction about how
+long it will take.
+
+The concrete cost of NOT having it is the failure this property exists to
+remove: without it a Windows build is dispatched to a Linux executor and the
+resulting failure is reported as a code defect, sending an agent to debug a
+program that was never wrong. That is a worse outcome than any tidiness gained
+by keeping the property set one entry shorter.
+
+#### Tier selection from `:complexity:`
+
+`:complexity:` has a second consequence beside `--milestone-strategy auto`: it
+also picks which **tier** the milestone's sessions run at, through a mapping the
+operator configures:
+
+```toml
+[milestones.complexity-tiers]
+small = "cheap"
+medium = "standard"
+large = "heavy"
+```
+
+The mapping is operator-configured rather than built in because which agent
+`heavy` means is already the user's decision — that is the whole point of the
+tier indirection ([Task-Orchestration-SDK.md §Requirements, not
+resources](../../specs/Public/Task-Orchestration-SDK.md)). A built-in table
+would leave the operator choosing what `heavy` costs but not whether their own
+`large` milestones are worth it.
+
+An **absent or unmapped** complexity picks no tier at all, not a default one.
+Defaulting would silently promote every `large` milestone in every existing plan
+to whatever the operator happens to call their expensive tier — a spend increase
+arriving with an upgrade rather than with a decision.
 
 #### No time/effort estimates (policy)
 

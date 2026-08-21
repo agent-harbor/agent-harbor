@@ -419,6 +419,7 @@ mod viewmodel_tests {
             settings: std::collections::HashMap::new(),
             display_name: Some("GPT-5".to_string()),
             acp_stdio_launch_command: None,
+            tier: None,
         };
 
         let claude = AgentChoice {
@@ -431,6 +432,7 @@ mod viewmodel_tests {
             settings: std::collections::HashMap::new(),
             display_name: Some("Claude Opus".to_string()),
             acp_stdio_launch_command: None,
+            tier: None,
         };
 
         vm.available_models = vec![codex.clone(), claude.clone()];
@@ -1275,6 +1277,7 @@ mod viewmodel_tests {
                 settings: std::collections::HashMap::new(),
                 display_name: Some("Claude Opus 4.6".to_string()),
                 acp_stdio_launch_command: None,
+                tier: None,
             }];
         }
 
@@ -1421,6 +1424,7 @@ mod viewmodel_tests {
             settings: Default::default(),
             display_name: Some(name.to_string()),
             acp_stdio_launch_command: None,
+            tier: None,
         }
     }
 
@@ -1626,6 +1630,7 @@ mod viewmodel_tests {
             settings: Default::default(),
             display_name: Some("GPT-5.3 Codex".to_string()),
             acp_stdio_launch_command: None,
+            tier: None,
         };
 
         // Catalog returns only Codex.
@@ -1779,6 +1784,7 @@ mod viewmodel_tests {
             settings: Default::default(),
             display_name: Some("Claude Opus Test".to_string()),
             acp_stdio_launch_command: None,
+            tier: None,
         };
         let settings = ah_tui::settings::Settings {
             default_agents: Some(vec![configured_agent.clone()]),
@@ -1954,6 +1960,7 @@ mod viewmodel_tests {
             settings: std::collections::HashMap::new(),
             display_name: Some("Codex GPT-5.2".to_string()),
             acp_stdio_launch_command: None,
+            tier: None,
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
         vm.agents_receiver = Some(rx);
@@ -2001,6 +2008,7 @@ mod viewmodel_tests {
             settings: std::collections::HashMap::new(),
             display_name: Some("Amp Code".to_string()),
             acp_stdio_launch_command: None,
+            tier: None,
         };
         let grok_agent = AgentChoice {
             agent: AgentSoftwareBuild {
@@ -2012,6 +2020,7 @@ mod viewmodel_tests {
             settings: std::collections::HashMap::new(),
             display_name: Some("Grok Build".to_string()),
             acp_stdio_launch_command: None,
+            tier: None,
         };
 
         let (tx, rx) = tokio::sync::oneshot::channel();

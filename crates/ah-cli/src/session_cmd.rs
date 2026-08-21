@@ -2769,6 +2769,7 @@ mod tests {
                 settings: Default::default(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             },
             runtime: RuntimeConfig {
                 runtime_type: RuntimeType::Devcontainer,

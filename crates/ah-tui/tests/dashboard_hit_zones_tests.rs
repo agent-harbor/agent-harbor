@@ -32,6 +32,7 @@ fn make_agent_choice() -> AgentChoice {
         settings: std::collections::HashMap::new(),
         display_name: Some("GPT-5".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     }
 }
 
@@ -113,6 +114,7 @@ fn make_arena_task_vm(id: &str) -> TaskExecutionViewModel {
         settings: std::collections::HashMap::new(),
         display_name: Some("Claude Opus".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
     let right = make_agent_choice();
 

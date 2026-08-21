@@ -1818,6 +1818,7 @@ impl DatabaseSessionStore {
                         settings: HashMap::new(),
                         display_name: None,
                         acp_stdio_launch_command: None,
+                        tier: None,
                     }),
                 runtime,
                 workspace,
@@ -3434,6 +3435,7 @@ mod tests {
                 settings: HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             }],
             llm_provider: None,
             statistics: None,
@@ -3451,6 +3453,7 @@ mod tests {
             with_desktop: None,
             allow_desktop_sharing: false,
             parent_session_id,
+            requires: Vec::new(),
         }
     }
 
@@ -4555,6 +4558,7 @@ mod tests {
                     settings: HashMap::new(),
                     display_name: None,
                     acp_stdio_launch_command: None,
+                    tier: None,
                 },
                 runtime: RuntimeConfig {
                     runtime_type: RuntimeType::Devcontainer,

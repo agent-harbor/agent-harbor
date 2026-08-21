@@ -243,6 +243,7 @@ fn create_owned_session_at(
             settings: HashMap::new(),
             display_name: None,
             acp_stdio_launch_command: None,
+            tier: None,
         },
         runtime: RuntimeConfig {
             runtime_type: RuntimeType::Local,

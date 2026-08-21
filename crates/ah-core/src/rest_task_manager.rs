@@ -835,6 +835,7 @@ where
             with_desktop: None,
             allow_desktop_sharing: false,
             parent_session_id: None,
+            requires: Vec::new(),
         };
 
         // Make the API call
@@ -1238,6 +1239,7 @@ mod tests {
             settings: std::collections::HashMap::new(),
             display_name: None,
             acp_stdio_launch_command: None,
+            tier: None,
         }
     }
 
@@ -1397,6 +1399,7 @@ mod tests {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             }])
             .agent_type(AgentSoftware::Claude)
             .task_id("test-task-id".to_string())
@@ -1431,6 +1434,7 @@ mod tests {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             }])
             .agent_type(AgentSoftware::Claude)
             .task_id("test-task-id".to_string())
@@ -1453,6 +1457,7 @@ mod tests {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             }])
             .agent_type(AgentSoftware::Claude)
             .task_id("test-task-id".to_string())
@@ -1478,6 +1483,7 @@ mod tests {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             }])
             .agent_type(AgentSoftware::Claude)
             .task_id("test-task-id".to_string())

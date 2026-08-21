@@ -1179,6 +1179,7 @@ impl DefaultServerDependencies {
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),
+            placements: std::sync::Arc::new(crate::placement::PlacementRegistry::new()),
             active_vm_session_launches: std::sync::Arc::new(tokio::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),

@@ -1349,6 +1349,7 @@ mod tests {
                 settings: HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             },
             runtime: ah_rest_api_contract::RuntimeConfig {
                 runtime_type: ah_rest_api_contract::RuntimeType::Local,

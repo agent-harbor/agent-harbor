@@ -894,13 +894,71 @@ already advertises
 
 `requires` entries are `RequiredFeature` values — the same shape
 `SessionSpec.required_features` already takes, with `version_req` and
-`attribute_constraints`. The server runs the existing placement match
+`attribute_constraints`. The short spelling above (`feature` plus an
+optional `attributes` map) normalizes into that one type; there is no
+second requirement type, because a second type acquires a second
+matcher, and a second matcher that disagreed with the first about
+`version_req` or `attribute_constraints` would disagree in the
+direction that PLACES work rather than refusing it.
+
+The server runs the existing placement match
 against the fleet **the user provisioned for this task**. A node whose
 requirements no fleet member satisfies fails placement with
 `NoMatchingExecutor { unmet }` and the Manager is told which feature
 was missing — which is a far better outcome than silently landing on
 the wrong host, and is exactly why the requirement has to be
-expressible.
+expressible. The Manager reads it as data, on the node's own state:
+
+```jsonc
+{
+  "id": "build-installer",
+  "status": "failed",
+  "reason": "no executor in this task's fleet satisfies its requirements: os.windows (...)",
+  "unmet": [{ "name": "os.windows", "reason": "no advertised feature with this name" }],
+}
+```
+
+`unmet` names the FEATURE and never the executor. Knowing that no host
+advertises `os.windows` is actionable; knowing which hosts were
+considered is the fleet enumeration the SDK does not grant.
+
+#### Where the user declares the envelope
+
+The outer bound is set at task creation, beside `fleet` rather than
+inside it:
+
+```jsonc
+POST /api/v1/tasks
+{
+  "prompt": "...",
+  "agents": [
+    { "type": "claude-code", "settings": { "model": "haiku" }, "tier": "cheap" },
+    { "type": "codex", "settings": { "model": "gpt-5" }, "tier": "heavy" },
+  ],
+  "requires": [{ "feature": "os.linux" }],
+}
+```
+
+Until this field existed the only placement vocabulary a USER had was
+`fleet`: `shape` says "give me a macOS host" and `requiredHosts` says
+"give me host X". Neither can say "this task needs a CUDA executor" —
+`SessionSpec.required_features` existed only internally, populated by
+the provisioning host. It sits **alongside** `fleet` rather than inside
+it because setting `fleet` selects multi-host fleet execution and runs
+host assignment: a task that merely needs a GPU must not become a fleet
+task because it said so.
+
+A node's `requires` is matched **together with** the task's, as a
+conjunction. That is what makes the envelope hold by construction: adding
+a requirement can only narrow a candidate set, never widen one.
+
+`agents[]` carries the tier mapping. A task that declares no tiers
+resolves every tier to its own agent, so nothing written before this
+existed changes behaviour; a task that declares some **refuses** a tier
+it does not declare rather than falling back to its most capable agent,
+which would be a privilege escalation with a friendly name. Nothing the
+SDK returns says which agent or model a tier resolved to — `requires`
+and `tier` are write-only inputs to placement.
 
 `tier` is the same idea for agent and model selection. The task's
 `agents[]` maps tiers to concrete agents and models; the Manager names
@@ -1264,6 +1322,14 @@ caller whose role ∉ `{manager, supervisor}`, `spawnSession`,
 server still enforces the gate on the wire (the discovery list is a
 convenience, not the boundary).
 
+`placement.requirements` is the one entry that is not a route. `requires`
+and `tier` are FIELDS on `spawnSession` and on graph nodes, and a server
+that predates them ignores unknown request fields rather than refusing
+them — so a Manager that sent `requires` to one would have its
+requirement silently dropped and its Windows build would land on Linux.
+Checking for this string is the only way a client can tell the
+difference.
+
 ```json
 {
   "version": "1.0",
@@ -1289,7 +1355,8 @@ convenience, not the boundary).
     "submitResult",
     "readGraph",
     "putGraph",
-    "budget"
+    "budget",
+    "placement.requirements"
   ],
   "limits": {
     "memoryPerFileBytes": 1048576,

@@ -114,6 +114,7 @@ fn build_launch_params(task_id: &str, repo: &str, branch: &str) -> TaskLaunchPar
             settings: std::collections::HashMap::new(),
             display_name: None,
             acp_stdio_launch_command: None,
+            tier: None,
         }])
         .agent_type(AgentSoftware::Codex)
         .split_mode(SplitMode::None)
@@ -314,6 +315,7 @@ async fn register_external_session_round_trip_through_rpc() {
         settings: std::collections::HashMap::new(),
         display_name: None,
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let session_id = "rpc-external-session".to_string();
@@ -411,6 +413,7 @@ async fn prepare_session_round_trip_through_rpc() {
             settings: std::collections::HashMap::new(),
             display_name: None,
             acp_stdio_launch_command: None,
+            tier: None,
         }])
         .agent_type(AgentSoftware::Codex)
         .split_mode(SplitMode::None)

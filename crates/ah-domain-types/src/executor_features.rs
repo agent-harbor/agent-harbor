@@ -401,7 +401,32 @@ fn canonical_json_bytes(value: &serde_json::Value) -> Vec<u8> {
 // ---------------------------------------------------------------------
 
 /// A constraint that a session places on candidate executors.
+///
+/// # Two accepted wire forms, one type
+///
+/// M19 lets a task, a `spawnSession` call and a graph node declare what the
+/// work NEEDS (`Task-Orchestration-SDK.md` §"Requirements, not resources"), and
+/// the shape a plan author writes there is the short one the SDK spec shows:
+///
+/// ```jsonc
+/// { "feature": "os.windows" }
+/// { "feature": "desktop.automation", "attributes": { "os": "windows" } }
+/// ```
+///
+/// That is deserialized into THIS type rather than into a parallel one, and it
+/// is normalization, not matching: `attributes` becomes
+/// [`AttributeConstraint::Equals`] entries and an absent `versionReq` becomes
+/// [`semver::VersionReq::STAR`]. A second requirement type would eventually
+/// grow a second matcher, and a second matcher that disagreed about
+/// `version_req` or `attribute_constraints` would disagree in the direction
+/// that PLACES work rather than refusing it.
+///
+/// The long, explicit form (`name` / `version_req` / `attribute_constraints` /
+/// `scope_required`) is unchanged and still parses — it is what the AMPA
+/// adapter manifests and `placement-dryrun` already send, and what
+/// [`Serialize`] still emits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RequiredFeatureWire")]
 pub struct RequiredFeature {
     /// Required feature name.
     pub name: FeatureName,
@@ -413,6 +438,47 @@ pub struct RequiredFeature {
     /// must match (with `PerSessionAccount` capacity respected by the
     /// scheduler — not checked here).
     pub scope_required: Option<FeatureScope>,
+}
+
+/// The permissive input shape [`RequiredFeature`] deserializes through.
+///
+/// Every field but the name is optional, and the name is spelled `name` or
+/// `feature` (the SDK spec's word). `attributes` is sugar for a list of
+/// `Equals` constraints, which is the only kind a short form can express — a
+/// plan wanting `OneOf` or `Contains` writes `attributeConstraints` explicitly.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequiredFeatureWire {
+    #[serde(alias = "feature")]
+    name: FeatureName,
+    #[serde(default, alias = "versionReq")]
+    version_req: Option<semver::VersionReq>,
+    #[serde(default, alias = "attributeConstraints")]
+    attribute_constraints: Vec<AttributeConstraint>,
+    /// `{"os": "windows"}` ⇒ one `Equals` constraint per key.
+    #[serde(default)]
+    attributes: BTreeMap<String, serde_json::Value>,
+    #[serde(default, alias = "scopeRequired")]
+    scope_required: Option<FeatureScope>,
+}
+
+impl From<RequiredFeatureWire> for RequiredFeature {
+    fn from(wire: RequiredFeatureWire) -> Self {
+        // The sugar is APPENDED to any explicit list rather than replacing it:
+        // both were written by the same author about the same feature, and
+        // dropping one silently would loosen the requirement — which is the
+        // direction that places work rather than refusing it.
+        let mut attribute_constraints = wire.attribute_constraints;
+        for (key, value) in wire.attributes {
+            attribute_constraints.push(AttributeConstraint::Equals { key, value });
+        }
+        Self {
+            name: wire.name,
+            version_req: wire.version_req.unwrap_or(semver::VersionReq::STAR),
+            attribute_constraints,
+            scope_required: wire.scope_required,
+        }
+    }
 }
 
 /// A single attribute constraint, applied to one key in the
@@ -908,5 +974,112 @@ mod tests {
             scope_required: None,
         };
         assert!(!req.matches(&descriptor));
+    }
+
+    // -----------------------------------------------------------------
+    // M19: the short wire form a plan writes
+    // -----------------------------------------------------------------
+
+    /// `{ "feature": "os.windows" }` deserializes into the SAME type the
+    /// matcher already takes, with no requirement lost.
+    ///
+    /// The alternative would have been a second requirement type for the SDK,
+    /// which would eventually grow a second matcher — and a second matcher that
+    /// disagreed about `version_req` or `attribute_constraints` would disagree
+    /// in the direction that PLACES work rather than refusing it.
+    #[test]
+    fn the_short_sdk_form_normalizes_into_the_one_required_feature_type() {
+        let required: RequiredFeature =
+            serde_json::from_value(serde_json::json!({ "feature": "os.windows" }))
+                .expect("the short form parses");
+        assert_eq!(required.name.as_str(), "os.windows");
+        assert_eq!(required.version_req, semver::VersionReq::STAR);
+        assert!(required.attribute_constraints.is_empty());
+
+        let windows = FeatureDescriptor {
+            name: FeatureName::new("os.windows").unwrap(),
+            version: "1.0.0".to_string(),
+            attributes: BTreeMap::new(),
+            scope: FeatureScope::SystemWide,
+            health: FeatureHealth::Available,
+        };
+        assert!(required.matches(&windows));
+    }
+
+    /// `attributes` is sugar for equality constraints, and the constraint is
+    /// REALLY enforced — a descriptor that does not carry it is rejected.
+    ///
+    /// This is the half that matters: sugar that parsed but did not constrain
+    /// would place a desktop-automation node on a headless host while the plan
+    /// said it could not.
+    #[test]
+    fn the_attributes_shorthand_produces_a_constraint_that_actually_refuses() {
+        let required: RequiredFeature = serde_json::from_value(serde_json::json!({
+            "feature": "desktop.automation",
+            "attributes": { "os": "windows" },
+        }))
+        .expect("the short form parses");
+        assert_eq!(
+            required.attribute_constraints,
+            vec![AttributeConstraint::Equals {
+                key: "os".to_string(),
+                value: serde_json::json!("windows"),
+            }]
+        );
+
+        let mut on_windows = BTreeMap::new();
+        on_windows.insert("os".to_string(), serde_json::json!("windows"));
+        let mut on_linux = BTreeMap::new();
+        on_linux.insert("os".to_string(), serde_json::json!("linux-wayland"));
+        let descriptor = |attributes: BTreeMap<String, serde_json::Value>| FeatureDescriptor {
+            name: FeatureName::new("desktop.automation").unwrap(),
+            version: "1.0.0".to_string(),
+            attributes,
+            scope: FeatureScope::SystemWide,
+            health: FeatureHealth::Available,
+        };
+        assert!(required.matches(&descriptor(on_windows)));
+        assert!(
+            !required.matches(&descriptor(on_linux)),
+            "the attributes shorthand must CONSTRAIN, not merely parse"
+        );
+    }
+
+    /// The explicit form the AMPA manifests and `placement-dryrun` already send
+    /// is unchanged, and `Serialize` still emits it.
+    #[test]
+    fn the_explicit_wire_form_still_round_trips() {
+        let wire = serde_json::json!({
+            "name": "gpu.cuda",
+            "version_req": ">=12.0",
+            "attribute_constraints": [{ "equals": { "key": "vendor", "value": "nvidia" } }],
+            "scope_required": null,
+        });
+        let required: RequiredFeature =
+            serde_json::from_value(wire.clone()).expect("the explicit form parses");
+        assert_eq!(required.name.as_str(), "gpu.cuda");
+        assert_eq!(required.version_req.to_string(), ">=12.0");
+        assert_eq!(required.attribute_constraints.len(), 1);
+        let round_tripped: RequiredFeature =
+            serde_json::from_value(serde_json::to_value(&required).unwrap()).unwrap();
+        assert_eq!(round_tripped, required);
+    }
+
+    /// A misspelled key is REFUSED, not silently dropped.
+    ///
+    /// `{"feature": "os.windows", "attribute": {...}}` (singular) that parsed as
+    /// an unconstrained `os.windows` would place the work on a host the plan
+    /// meant to exclude — the exact failure `requires` exists to prevent, in
+    /// the exact direction that places work.
+    #[test]
+    fn a_misspelled_requirement_key_is_refused_rather_than_silently_dropped() {
+        let result: Result<RequiredFeature, _> = serde_json::from_value(serde_json::json!({
+            "feature": "desktop.automation",
+            "attribute": { "os": "windows" },
+        }));
+        assert!(
+            result.is_err(),
+            "an unknown key must not parse into a weaker requirement"
+        );
     }
 }

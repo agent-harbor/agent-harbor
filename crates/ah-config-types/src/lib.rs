@@ -17,6 +17,7 @@ pub mod experimental;
 pub mod extras;
 pub mod fleetctl;
 pub mod llm_provider;
+pub mod milestones;
 pub mod network;
 pub mod org;
 pub mod rendezvous;

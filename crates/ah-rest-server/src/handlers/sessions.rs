@@ -1002,6 +1002,7 @@ fn default_session_agent() -> AgentChoice {
         settings: HashMap::new(),
         display_name: None,
         acp_stdio_launch_command: None,
+        tier: None,
     }
 }
 
@@ -7129,6 +7130,7 @@ mod session_logs_tests {
             settings: HashMap::new(),
             display_name: Some("sleep-acp".to_string()),
             acp_stdio_launch_command,
+            tier: None,
         }
     }
 
@@ -7534,6 +7536,7 @@ mod session_logs_tests {
             settings: HashMap::new(),
             display_name: None,
             acp_stdio_launch_command: None,
+            tier: None,
         };
         let payload = serde_json::json!({ "agent": agent });
 
@@ -7586,6 +7589,7 @@ mod session_logs_tests {
                     "/fixtures/complete.yaml".to_string(),
                 ],
             }),
+            tier: None,
         };
         let recorder_agent = AgentChoice {
             agent: AgentSoftwareBuild {
@@ -7597,6 +7601,7 @@ mod session_logs_tests {
             settings: HashMap::new(),
             display_name: None,
             acp_stdio_launch_command: None,
+            tier: None,
         };
         let payload = serde_json::json!({ "agent": recorder_agent.clone() });
         let events = vec![
@@ -7718,6 +7723,7 @@ mod session_logs_tests {
             settings: HashMap::new(),
             display_name: None,
             acp_stdio_launch_command: None,
+            tier: None,
         };
         let payload = serde_json::json!({
             "agent": agent,
@@ -7846,6 +7852,7 @@ mod session_logs_tests {
                 settings: HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             },
             "workspace_path": "/tmp/live-review-workspace",
         });
@@ -9606,6 +9613,7 @@ mod tests {
             settings: HashMap::new(),
             display_name: None,
             acp_stdio_launch_command: None,
+            tier: None,
         };
 
         assert_eq!(native_fork_agent_type(&choice), Some(CoreAgentType::Grok));
@@ -9632,6 +9640,7 @@ mod tests {
             settings: HashMap::new(),
             display_name: None,
             acp_stdio_launch_command: None,
+            tier: None,
         };
         parent_session.workspace.mount_path = workspace_path.to_string_lossy().to_string();
 
@@ -9765,6 +9774,7 @@ mod tests {
                 settings: HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             },
             runtime: RuntimeConfig {
                 runtime_type: RuntimeType::Local,

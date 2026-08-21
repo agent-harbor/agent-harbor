@@ -93,6 +93,7 @@ fn agent_choice() -> AgentChoice {
         settings: HashMap::new(),
         display_name: Some("Claude 3.5 Sonnet".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     }
 }
 
@@ -139,6 +140,7 @@ fn task_request_with_context(
         with_desktop: None,
         allow_desktop_sharing: false,
         parent_session_id: None,
+        requires: Vec::new(),
     }
 }
 

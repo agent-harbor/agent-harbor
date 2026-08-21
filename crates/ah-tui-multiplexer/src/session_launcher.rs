@@ -269,6 +269,7 @@ where
                     settings: model.settings.clone(),
                     display_name: model.display_name.clone(),
                     acp_stdio_launch_command: model.acp_stdio_launch_command.clone(),
+                    tier: None,
                 }]);
 
                 match task_manager.prepare_session(per_session_params).await {

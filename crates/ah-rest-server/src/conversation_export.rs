@@ -401,6 +401,7 @@ mod tests {
                 settings: HashMap::new(),
                 display_name: Some("Claude Sonnet".to_string()),
                 acp_stdio_launch_command: None,
+                tier: None,
             },
             runtime: RuntimeConfig {
                 runtime_type: RuntimeType::Local,

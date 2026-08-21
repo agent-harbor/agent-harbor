@@ -3086,6 +3086,18 @@ pub struct AppState {
     /// test. M17 replaces this implementation with the real accounting.
     pub graph_admission: std::sync::Arc<dyn crate::task_graph::AdmissionFunding>,
 
+    /// What each task was created with, and where each of its sessions was
+    /// placed (M19, `Task-Orchestration-SDK.md` §"Requirements, not resources").
+    ///
+    /// Two things live here rather than on the session record, and for the same
+    /// reason: neither may reach an SDK response. The tier→agent mapping would
+    /// let a Manager enumerate the agent set by naming tiers; the chosen
+    /// executor would tell it which host ran its work. Both are readable
+    /// through `GET /api/v1/tasks/{id}/placements`, which the SDK allowlist
+    /// refuses — that asymmetry is the whole of M20's "placement is observable
+    /// to the test and NOT to the client".
+    pub placements: crate::placement::SharedPlacementRegistry,
+
     /// Active `/vm-sessions/launch` specs keyed by REST session id.
     ///
     /// A launch handler can be cancelled by a client disconnect before it

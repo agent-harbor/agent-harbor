@@ -126,6 +126,22 @@ program
     'Milestone ID to use as the backlog source when --milestone-strategy backlog (or auto→backlog). ' +
       'When omitted the first incomplete milestone in the status file is used.',
   )
+  // M19 — requirements, not resources.
+  .option(
+    '--milestone-tier <tier>',
+    'Tier name for sub-sessions of this campaign, resolved through the agents[] of the task. ' +
+      'Emitted by `ah implement` from the :complexity: of the milestone through the ' +
+      '[milestones] complexity-tiers mapping the operator wrote. Sub-session spawns send this ' +
+      'INSTEAD of an agent; a tier the task did not declare is refused by the server rather ' +
+      'than resolved to its most capable agent.',
+  )
+  .option(
+    '--milestone-requires <features>',
+    'Comma-separated capabilities the work of the milestone needs (e.g. os.windows,gpu.metal), ' +
+      'from its :requires: property. Matched as a conjunction with the fleet requirements of the ' +
+      'task, so they can only narrow the reachable set; a requirement nothing advertises is a ' +
+      'placement failure naming the feature.',
+  )
   // Disable on/off knobs
   .option('--no-learned-context', 'Disable the learned-context supplement (Synthesizer phase)')
   .option('--no-process-meta-review', 'Disable per-iteration meta-review metrics')
@@ -262,6 +278,10 @@ interface RunOptions {
   milestoneStrategy?: string;
   /** Milestone ID for milestone-backlog strategy. */
   milestoneId?: string;
+  /** Tier name for sub-session spawns (M19); replaces the agent when set. */
+  milestoneTier?: string;
+  /** Comma-separated capabilities the milestone needs (M19). */
+  milestoneRequires?: string;
   verbose?: boolean;
 }
 
@@ -392,6 +412,15 @@ async function runCommand(options: RunOptions): Promise<void> {
     codexBinary: options.codexBinary ?? 'codex',
     milestoneStrategy,
     milestoneBacklogSource,
+    // M19. Absent stays absent: an unmapped `:complexity:` emits no tier at
+    // all, so an existing plan's spend does not move because someone upgraded.
+    milestoneTier: options.milestoneTier,
+    milestoneRequires: options.milestoneRequires
+      ? String(options.milestoneRequires)
+          .split(',')
+          .map((s: string) => s.trim())
+          .filter((s: string) => s.length > 0)
+      : [],
     // SMART strategy: enable Manager heartbeats
     managerHeartbeatEnabled: forceStrategy === 'SMART',
     managerAutonomyBias: 0.5,

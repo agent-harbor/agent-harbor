@@ -133,6 +133,7 @@ async fn remote_task_manager_launches_task_against_mock_server() {
         settings: std::collections::HashMap::new(),
         display_name: Some("Claude 3.5 Sonnet".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let params = TaskLaunchParams::builder()
@@ -293,6 +294,7 @@ fn sample_agent_choice() -> AgentChoice {
         settings: HashMap::new(),
         display_name: Some("Claude 3.5 Sonnet".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     }
 }
 
@@ -335,6 +337,7 @@ fn sample_task_request(prompt: &str) -> CreateTaskRequest {
         with_desktop: None,
         allow_desktop_sharing: false,
         parent_session_id: None,
+        requires: Vec::new(),
     }
 }
 

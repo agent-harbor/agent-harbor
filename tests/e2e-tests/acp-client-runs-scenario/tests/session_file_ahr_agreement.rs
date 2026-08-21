@@ -2389,6 +2389,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         settings: agent_settings,
         display_name: Some(format!("Agreement Test {}", config.name)),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let llm_provider = LlmProviderConfig {
@@ -2441,6 +2442,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         with_desktop: None,
         allow_desktop_sharing: false,
         parent_session_id: None,
+        requires: Vec::new(),
     };
 
     let response = client.create_task(&request).await.context("Failed to create task")?;

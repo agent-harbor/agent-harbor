@@ -422,6 +422,7 @@ pub fn make_minimal_task_cards(count: usize) -> Vec<Arc<Mutex<TaskExecutionViewM
                 settings: HashMap::new(),
                 display_name: Some("GPT-5".to_string()),
                 acp_stdio_launch_command: None,
+                tier: None,
             };
 
             let task = TaskExecution {
@@ -504,6 +505,7 @@ pub fn make_task_cards_with_activity(
                 settings: HashMap::new(),
                 display_name: Some("GPT-5".to_string()),
                 acp_stdio_launch_command: None,
+                tier: None,
             };
 
             // Build a repeating cycle of activity types.
@@ -702,6 +704,7 @@ pub fn make_task_cards_with_diverse_agents(
                 settings: HashMap::new(),
                 display_name: Some(format!("{:?}-{}", software, i)),
                 acp_stdio_launch_command: None,
+                tier: None,
             };
 
             let task = TaskExecution {
@@ -780,6 +783,7 @@ pub fn make_task_cards_with_extreme_activity(
                 settings: HashMap::new(),
                 display_name: Some("Claude Opus".to_string()),
                 acp_stdio_launch_command: None,
+                tier: None,
             };
 
             let mut activity_entries = Vec::with_capacity(activity_per_card);
@@ -903,6 +907,7 @@ pub fn make_task_cards_with_token_boundaries(
                 settings: HashMap::new(),
                 display_name: Some("GPT-5".to_string()),
                 acp_stdio_launch_command: None,
+                tier: None,
             };
 
             let task = TaskExecution {
@@ -983,6 +988,7 @@ pub fn make_task_cards_with_state(
                 settings: HashMap::new(),
                 display_name: Some("GPT-5".to_string()),
                 acp_stdio_launch_command: None,
+                tier: None,
             };
 
             let task = TaskExecution {
@@ -1072,6 +1078,7 @@ pub fn make_task_card_running_with_time(
         settings: HashMap::new(),
         display_name: Some("Claude Opus".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let task = TaskExecution {
@@ -1144,6 +1151,7 @@ pub fn make_task_card_with_tokens(
         settings: HashMap::new(),
         display_name: Some("GPT-5".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let task = TaskExecution {
@@ -1245,6 +1253,7 @@ pub fn make_task_card_with_title(
         settings: HashMap::new(),
         display_name: Some("GPT-5".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let task = TaskExecution {
@@ -1333,6 +1342,7 @@ pub fn make_arena_task_card_with_agents(
         settings: HashMap::new(),
         display_name: Some(format!("{:?}", left_software)),
         acp_stdio_launch_command: None,
+        tier: None,
     };
     let right = AgentChoice {
         agent: AgentSoftwareBuild {
@@ -1344,6 +1354,7 @@ pub fn make_arena_task_card_with_agents(
         settings: HashMap::new(),
         display_name: Some(format!("{:?}", right_software)),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let task = TaskExecution {

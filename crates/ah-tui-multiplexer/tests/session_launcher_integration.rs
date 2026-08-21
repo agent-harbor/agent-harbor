@@ -272,6 +272,7 @@ async fn tmux_multi_session_launch_uses_dedicated_task_window() {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             },
             AgentChoice {
                 agent: AgentSoftwareBuild {
@@ -283,6 +284,7 @@ async fn tmux_multi_session_launch_uses_dedicated_task_window() {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             },
         ])
         .agent_type(AgentSoftware::Claude)
@@ -438,6 +440,7 @@ async fn tmux_per_task_windows_avoid_stale_split_targets() {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             }])
             .agent_type(AgentSoftware::Codex)
             .split_mode(SplitMode::None)
@@ -582,6 +585,7 @@ async fn tmux_per_task_windows_no_shared_rotation_needed() {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             }])
             .agent_type(AgentSoftware::Codex)
             .split_mode(SplitMode::None)
@@ -773,6 +777,7 @@ async fn tmux_single_launch_succeeds_after_arena_launch() {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             },
             AgentChoice {
                 agent: AgentSoftwareBuild {
@@ -784,6 +789,7 @@ async fn tmux_single_launch_succeeds_after_arena_launch() {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             },
         ])
         .agent_type(AgentSoftware::Codex)
@@ -823,6 +829,7 @@ async fn tmux_single_launch_succeeds_after_arena_launch() {
             settings: std::collections::HashMap::new(),
             display_name: None,
             acp_stdio_launch_command: None,
+            tier: None,
         }])
         .agent_type(AgentSoftware::Codex)
         .split_mode(SplitMode::None)
@@ -1033,6 +1040,7 @@ async fn tmux_repeated_single_launches_succeed_without_arena() {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             }])
             .agent_type(AgentSoftware::Codex)
             .split_mode(SplitMode::None)
@@ -1168,6 +1176,7 @@ async fn arena_like_launch_fails_when_second_session_does_not_start() {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             },
             AgentChoice {
                 agent: AgentSoftwareBuild {
@@ -1179,6 +1188,7 @@ async fn arena_like_launch_fails_when_second_session_does_not_start() {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             },
         ])
         .agent_type(AgentSoftware::Claude)
@@ -1321,6 +1331,7 @@ async fn tmux_launch_injects_selected_env_vars_into_panes() {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             },
             AgentChoice {
                 agent: AgentSoftwareBuild {
@@ -1332,6 +1343,7 @@ async fn tmux_launch_injects_selected_env_vars_into_panes() {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             },
         ])
         .agent_type(AgentSoftware::Claude)

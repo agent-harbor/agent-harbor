@@ -306,6 +306,7 @@ async fn insert_vm_session(
             settings: HashMap::new(),
             display_name: None,
             acp_stdio_launch_command: None,
+            tier: None,
         },
         runtime: RuntimeConfig {
             runtime_type: RuntimeType::Local,

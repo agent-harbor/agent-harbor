@@ -562,6 +562,7 @@ fn test_apply_changes_updates_default_agents_from_active_agents_tab() {
         settings: std::collections::HashMap::new(),
         display_name: Some("Claude Sonnet".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     state.active_tab = SettingsTab::ActiveAgents;
@@ -607,6 +608,7 @@ fn test_space_toggles_active_agent_but_enter_does_not() {
         settings: std::collections::HashMap::new(),
         display_name: Some("Claude Sonnet".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     state.active_tab = SettingsTab::ActiveAgents;
@@ -748,6 +750,7 @@ fn test_active_agents_navigation_wraps_between_first_and_last_rows() {
         settings: std::collections::HashMap::new(),
         display_name: Some("Claude Sonnet".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let agent_choice_2 = AgentChoice {
@@ -760,6 +763,7 @@ fn test_active_agents_navigation_wraps_between_first_and_last_rows() {
         settings: std::collections::HashMap::new(),
         display_name: Some("Claude Haiku".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     state.active_tab = SettingsTab::ActiveAgents;
@@ -1093,6 +1097,7 @@ fn test_active_agents_all_toggle_row_toggles_all_agents() {
         settings: std::collections::HashMap::new(),
         display_name: Some("Claude Sonnet".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let agent_choice_2 = AgentChoice {
@@ -1105,6 +1110,7 @@ fn test_active_agents_all_toggle_row_toggles_all_agents() {
         settings: std::collections::HashMap::new(),
         display_name: Some("Copilot GPT-5".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     state.active_tab = SettingsTab::ActiveAgents;
@@ -1187,6 +1193,7 @@ fn test_active_agents_group_row_toggles_only_that_group() {
         settings: std::collections::HashMap::new(),
         display_name: Some("Claude Sonnet".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let claude_model_2 = AgentChoice {
@@ -1199,6 +1206,7 @@ fn test_active_agents_group_row_toggles_only_that_group() {
         settings: std::collections::HashMap::new(),
         display_name: Some("Claude Haiku".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let copilot_model = AgentChoice {
@@ -1211,6 +1219,7 @@ fn test_active_agents_group_row_toggles_only_that_group() {
         settings: std::collections::HashMap::new(),
         display_name: Some("Copilot GPT-5".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     state.active_tab = SettingsTab::ActiveAgents;

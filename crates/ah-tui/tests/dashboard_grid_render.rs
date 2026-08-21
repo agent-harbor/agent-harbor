@@ -43,6 +43,7 @@ fn make_agent_choice() -> AgentChoice {
         settings: std::collections::HashMap::new(),
         display_name: Some("GPT-5".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     }
 }
 
@@ -1309,6 +1310,7 @@ fn paused_arena_card_paints_background_across_entire_card_area() {
         settings: std::collections::HashMap::new(),
         display_name: Some("Claude Sonnet".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
     let right = AgentChoice {
         agent: AgentSoftwareBuild {
@@ -1320,6 +1322,7 @@ fn paused_arena_card_paints_background_across_entire_card_area() {
         settings: std::collections::HashMap::new(),
         display_name: Some("GPT-5.2 Codex".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
     let arena_agents = vec![left.clone(), right.clone()];
     let arena_task = TaskExecution {
@@ -1469,6 +1472,7 @@ fn test_arena_gap_cleared_after_render() {
         settings: std::collections::HashMap::new(),
         display_name: Some("Claude Sonnet".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
     let right_agent = AgentChoice {
         agent: AgentSoftwareBuild {
@@ -1480,6 +1484,7 @@ fn test_arena_gap_cleared_after_render() {
         settings: std::collections::HashMap::new(),
         display_name: Some("GPT-5".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
     let agents = vec![left_agent.clone(), right_agent.clone()];
 

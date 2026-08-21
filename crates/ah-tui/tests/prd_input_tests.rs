@@ -295,6 +295,7 @@ mod keyboard {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             }],
             state: TaskState::Completed,
             timestamp: "2025-01-01".to_string(),
@@ -383,6 +384,7 @@ mod keyboard {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             }],
             state: TaskState::Running,
             timestamp: "2025-01-02".to_string(),
@@ -465,6 +467,7 @@ mod keyboard {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             }],
             state: TaskState::Running,
             timestamp: "2026-02-13".to_string(),
@@ -1320,6 +1323,7 @@ mod keyboard {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             }],
             state: TaskState::Running,
             timestamp: "2025-01-02".to_string(),
@@ -1765,6 +1769,7 @@ mod mouse {
                 settings: Default::default(),
                 display_name: Some("Claude Opus 4.6".to_string()),
                 acp_stdio_launch_command: None,
+                tier: None,
             }];
         }
 
@@ -1907,6 +1912,7 @@ mod mouse {
                     settings: std::collections::HashMap::new(),
                     display_name: Some("Claude Sonnet".to_string()),
                     acp_stdio_launch_command: None,
+                    tier: None,
                 });
             }
         }
@@ -1967,6 +1973,7 @@ mod mouse {
                     settings: std::collections::HashMap::new(),
                     display_name: Some("Claude Sonnet".to_string()),
                     acp_stdio_launch_command: None,
+                    tier: None,
                 });
             }
         }
@@ -2024,6 +2031,7 @@ mod mouse {
                     settings: std::collections::HashMap::new(),
                     display_name: Some("Claude Sonnet".to_string()),
                     acp_stdio_launch_command: None,
+                    tier: None,
                 });
             }
         }
@@ -2081,6 +2089,7 @@ mod mouse {
                     settings: std::collections::HashMap::new(),
                     display_name: Some("Claude Sonnet".to_string()),
                     acp_stdio_launch_command: None,
+                    tier: None,
                 });
             }
         }
@@ -2239,6 +2248,7 @@ mod mouse {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             }],
             state: TaskState::Completed,
             timestamp: "2025-01-01".to_string(),
@@ -2731,6 +2741,7 @@ mod mouse {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             }],
             state: TaskState::Completed,
             timestamp: "2025-01-01".to_string(),
@@ -2811,6 +2822,7 @@ mod mouse {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             },
             AgentChoice {
                 agent: AgentSoftwareBuild {
@@ -2822,6 +2834,7 @@ mod mouse {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             },
         ];
         let arena_task = TaskExecution {
@@ -3038,6 +3051,7 @@ esac
                 settings: std::collections::HashMap::new(),
                 display_name: Some("GPT-5.2 Codex".to_string()),
                 acp_stdio_launch_command: None,
+                tier: None,
             }],
             state: TaskState::Running,
             timestamp: "2026-02-06".to_string(),
@@ -3218,6 +3232,7 @@ esac
                 settings: std::collections::HashMap::new(),
                 display_name: Some("GPT-5.2 Codex".to_string()),
                 acp_stdio_launch_command: None,
+                tier: None,
             }],
             state: TaskState::Running,
             timestamp: "2026-02-06".to_string(),
@@ -4422,6 +4437,7 @@ esac
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             }],
             state: TaskState::Completed,
             timestamp: "2025-01-01".to_string(),

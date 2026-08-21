@@ -128,6 +128,7 @@ fn one_claude_agent() -> Vec<AgentChoice> {
         settings: HashMap::new(),
         display_name: Some("Claude Sonnet".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     }]
 }
 
@@ -184,6 +185,7 @@ async fn create_task_with_agents_and_auth(
         with_desktop: None,
         allow_desktop_sharing: false,
         parent_session_id: None,
+        requires: Vec::new(),
     };
     let client = RestClient::from_url(&server.base_url, auth)?;
     let created: CreateTaskResponse = client.create_task(&request).await?;

@@ -106,6 +106,40 @@ pub enum ServerError {
 
     #[error("Fleet requirements cannot be satisfied")]
     FleetRequirementsUnmet(ah_rest_api_contract::FleetRequirementsError),
+
+    /// No executor in the task's fleet satisfies the work's declared
+    /// `requires` (M19, `Task-Orchestration-SDK.md` §"Requirements, not
+    /// resources").
+    ///
+    /// Its own variant rather than a `Conflict(String)` for the same reason
+    /// [`ServerError::BudgetExhausted`] has one: the body has to carry the
+    /// UNMET FEATURES as data. A Manager told only "placement failed" learns
+    /// nothing it can act on, and the whole point of letting a node say
+    /// `os.windows` is that being told `os.windows` is missing beats silently
+    /// landing on Linux and reporting the failure as a code defect.
+    ///
+    /// The task-graph scheduler also has to tell this apart from a generic
+    /// start failure, and discriminating on a message substring would make
+    /// the distinction mean whatever a future error string happened to say.
+    #[error("no executor satisfies the required features ({} reason(s))", unmet.len())]
+    NoMatchingExecutor {
+        /// Deduplicated union of failure reasons across every considered
+        /// executor, sorted by feature name then reason.
+        unmet: Vec<ah_local_db::placement::UnmetFeatureReason>,
+    },
+}
+
+/// The `409` body for [`ServerError::NoMatchingExecutor`].
+///
+/// Mirrors `POST /executor-features/placement-dryrun`'s error shape so a
+/// caller that already parses one parses the other — the two are answers to
+/// the same question asked before and during a spawn.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct NoMatchingExecutorBody {
+    /// Stable machine-readable code.
+    pub error: &'static str,
+    /// Why each considered executor was rejected.
+    pub unmet: Vec<ah_local_db::placement::UnmetFeatureReason>,
 }
 
 impl ServerError {
@@ -315,6 +349,22 @@ impl ServerError {
                     errors: Default::default(),
                 }
             }
+            // The real body is rendered by `IntoResponse` below, which carries
+            // the unmet list as data rather than as prose.
+            ServerError::NoMatchingExecutor { unmet } => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/no-matching-executor".to_string(),
+                title: "No Matching Executor".to_string(),
+                status: Some(StatusCode::CONFLICT.as_u16()),
+                detail: format!(
+                    "no executor in this task's fleet satisfies the required features: {}",
+                    unmet
+                        .iter()
+                        .map(|reason| format!("{} ({})", reason.name.as_str(), reason.reason))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
+                errors: Default::default(),
+            },
         }
     }
 }
@@ -333,6 +383,21 @@ impl IntoResponse for ServerError {
         // `ProblemDetails.errors` is a map of strings.
         if let ServerError::BudgetExhausted(refusal) = &self {
             return (StatusCode::TOO_MANY_REQUESTS, Json(refusal.clone())).into_response();
+        }
+        // Likewise a placement refusal: `unmet` is a LIST OF FEATURES, and a
+        // problem document could only carry it as flattened strings. A Manager
+        // has to be able to read the feature name back out to decide whether to
+        // drop the node, ask the user to enrol a host, or route the work
+        // elsewhere.
+        if let ServerError::NoMatchingExecutor { unmet } = &self {
+            return (
+                StatusCode::CONFLICT,
+                Json(NoMatchingExecutorBody {
+                    error: "no_matching_executor",
+                    unmet: unmet.clone(),
+                }),
+            )
+                .into_response();
         }
         let problem = self.to_problem();
         let status = StatusCode::from_u16(problem.status.unwrap_or(500))

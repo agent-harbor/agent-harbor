@@ -640,10 +640,21 @@ Request (current `CreateTaskRequest` contract):
       "host": "linux-build-01"
     }
   },
+  "requires": [{ "feature": "gpu.cuda", "versionReq": ">=12.0" }],
   "labels": { "priority": "p2" },
   "webhooks": []
 }
 ```
+
+**Declaring what the work needs** is done through the top-level `requires` array, which is separate from `fleet`. `fleet` picks how many hosts of which OS and which hosts by name; `requires` constrains what any host running this task must be able to **do**, in the capability vocabulary executors already advertise ([Executor-Enrollment.md §Capability advertisement](../Executor-Enrollment.md)). Without it a caller could say "give me a macOS host" or "give me host X" but not "this task needs a CUDA executor".
+
+It is deliberately not a key inside `fleet`, because setting `fleet` selects multi-host fleet execution and runs host assignment — a task that merely needs a GPU must not become a fleet task by saying so. The two compose.
+
+Entries accept a short form (`{ "feature": "os.windows" }`, with an optional `attributes` map for equality constraints) or the explicit `RequiredFeature` shape (`name`, `versionReq`, `attributeConstraints`, `scopeRequired`). Both deserialize into the one type the placement matcher takes.
+
+`requires` here is the **outer bound** of the task's envelope. A sub-session (`POST /tasks/{id}/sub-sessions`) or a task-graph node may declare its own `requires`, and the two lists are matched together as a conjunction — which can only ever narrow the reachable set, never extend it. Work whose requirements no member of the task's fleet satisfies is refused with `409 { "error": "no_matching_executor", "unmet": [{ "name": "os.windows", "reason": "..." }] }`, naming the feature that was missing rather than landing somewhere wrong.
+
+Each entry of `agents` may also carry a `tier` name. That mapping is what a sub-session's `tier` field resolves against: the caller names `heavy`, the server resolves it, and no response says which agent or model backed it. A task that declares no tiers resolves every tier to its own agent; a task that declares some **refuses** a tier it does not declare rather than falling back to its most capable agent. See [Task-Orchestration-SDK.md §Requirements, not resources](../Task-Orchestration-SDK.md).
 
 **Pinning a task to a specific executor** is done through the `fleet` block by declaring a single-host fleet:
 

@@ -11,6 +11,7 @@ use ah_config_types::ask::AskConfig;
 use ah_config_types::branch::BranchConfig;
 use ah_config_types::bundles::BundlesConfig;
 use ah_config_types::extras::ExtrasConfig;
+use ah_config_types::milestones::MilestonesConfig;
 use ah_config_types::network::NetworkAccessConfig;
 use ah_config_types::rendezvous::RendezvousConfig;
 use ah_config_types::repositories::RepositoriesConfig;
@@ -131,6 +132,13 @@ pub struct Config {
     /// because the flattened REST `network` field already owns the identifier.
     #[serde(rename = "network", default, skip_serializing_if = "Option::is_none")]
     pub network_access: Option<NetworkAccessConfig>,
+
+    /// Milestone-driven execution policy (`[milestones]`).
+    ///
+    /// Carries the operator's `:complexity:` ⇒ tier mapping (M19). Absent means
+    /// no tier is chosen from complexity, which is deliberately NOT the same as
+    /// a built-in default — see [`MilestonesConfig`].
+    pub milestones: Option<MilestonesConfig>,
 
     /// Research/ask-expert configuration.
     /// See `ah agent ask-expert --help` for usage details.
@@ -517,6 +525,11 @@ impl Config {
         self.network_access.as_ref()
     }
 
+    /// Get milestone execution policy (`[milestones]` section).
+    pub fn milestones(&self) -> Option<&MilestonesConfig> {
+        self.milestones.as_ref()
+    }
+
     /// Get research/ask-expert configuration
     pub fn research(&self) -> Option<&ResearchConfig> {
         self.research.as_ref()
@@ -702,6 +715,7 @@ mod tests {
             llm_provider: Vec::new(),
             sudo: None,
             network_access: None,
+            milestones: None,
             research: Some(ResearchConfig {
                 service: Some(ah_config_types::research::ResearchService::Claude),
                 browser_profile: Some("research-profile".to_string()),

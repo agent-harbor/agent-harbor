@@ -47,6 +47,7 @@ fn create_completed_task_with_indicators(delivery_indicators: &str) -> TaskExecu
         settings: std::collections::HashMap::new(),
         display_name: Some("Claude Sonnet".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let task = TaskExecution {

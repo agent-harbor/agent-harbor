@@ -354,6 +354,33 @@ export const LoopConfigSchema = z.object({
     .optional(),
 
   /**
+   * The tier this campaign's sub-sessions are spawned at (M19).
+   *
+   * Resolved by `ah implement` from the milestone's `:complexity:` through the
+   * OPERATOR's `[milestones] complexity-tiers` mapping, and passed here as a
+   * NAME. The driver never learns which agent or model backs it — that is the
+   * whole point of the indirection, and the server refuses a tier the task did
+   * not declare rather than falling back to its most capable agent.
+   *
+   * When set, sub-session spawns send `tier` INSTEAD of `agent`: the two are
+   * two answers to one question and the server refuses both together.
+   *
+   * @see specs/Public/Task-Orchestration-SDK.md §"Requirements, not resources"
+   */
+  milestoneTier: z.string().optional(),
+
+  /**
+   * Capabilities the milestone's work NEEDS, from its `:requires:` property.
+   *
+   * Feature names in the vocabulary the executor fleet already advertises
+   * (`os.windows`, `gpu.metal`, …). Matched as a conjunction with the task's
+   * own fleet requirements, so they can only narrow the reachable set — a
+   * requirement nothing advertises is a placement failure naming the feature,
+   * never a session that ran somewhere wrong.
+   */
+  milestoneRequires: z.array(z.string()).default([]),
+
+  /**
    * Enable Manager heartbeat decisions after each implementation phase
    * (required for the SMART strategy; ignored for PLANNING/CUSTOM/ONE_OFF).
    *
@@ -980,6 +1007,19 @@ export interface SpawnSubSessionRequest {
   labels?: Record<string, string>;
   metadata?: unknown;
   timeoutMinutes?: number;
+  /**
+   * What this work NEEDS — never which machine to use (M19).
+   *
+   * Short form (`{ feature: 'os.windows' }`) or the explicit
+   * `RequiredFeature` shape; the server normalizes both into the one type its
+   * existing placement matcher takes.
+   */
+  requires?: Array<Record<string, unknown>>;
+  /**
+   * Which class of agent this work deserves, resolved through the task's
+   * `agents[]`. Mutually exclusive with `agent`.
+   */
+  tier?: string;
 }
 
 export interface SpawnSubSessionResponse {

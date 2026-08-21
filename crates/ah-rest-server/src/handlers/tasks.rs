@@ -479,6 +479,7 @@ async fn create_executor_startup_anchor_session(
         settings: HashMap::new(),
         display_name: None,
         acp_stdio_launch_command: None,
+        tier: None,
     });
     agent.count = 1;
 
@@ -1167,6 +1168,21 @@ pub async fn create_task(
 
     // Generate a unique task ID (used as a logical grouping for sessions)
     let task_id = uuid::Uuid::new_v4().to_string();
+
+    // M19: fix this task's resource envelope HERE, at creation, and nowhere
+    // else. `requires` is the capability bound every session of this task is
+    // matched against, and `agents[]`'s `tier` fields are the whole of the
+    // tier→agent mapping. Everything a Manager may later ask for is selected
+    // from what is registered on this line — which is what makes per-node
+    // selection safe without prohibiting it.
+    //
+    // Deliberately NOT stored in the task's `labels`: labels are echoed back on
+    // every `TaskSessionInfo`, so a tier map kept there would let the Manager
+    // read off which model backs `heavy` — the one thing the indirection
+    // exists to withhold.
+    state
+        .placements
+        .register_task(&task_id, request.requires.clone(), &request.agents);
 
     // Create the task record in the database first (required due to foreign key constraint
     // on sessions.task_id -> tasks.id).
@@ -3642,6 +3658,41 @@ pub async fn close_task(
     ))
 }
 
+/// `GET /api/v1/tasks/{id}/placements` — where this task's work actually ran.
+///
+/// **Operator-facing, and deliberately NOT in the SDK allowlist.** The SDK's
+/// own session views report neither the executor nor the model behind a tier
+/// (`crate::placement::redact_tier_backed_agent`), because a Manager that could
+/// read them back could enumerate the fleet and the agent set by spawning one
+/// session per tier. This route reports both, to a caller holding REAL REST
+/// authentication — the user who provisioned the fleet, or a test asserting
+/// that the node requiring `os.windows` landed on the Windows executor.
+///
+/// The asymmetry is the point, and it is enforced by `sdk_auth.rs`'s
+/// default-deny tail rather than by this handler: an SDK token reaching
+/// `/tasks/:id/placements` is refused before the handler runs.
+pub async fn get_task_placements(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+) -> ServerResult<Json<serde_json::Value>> {
+    // The tenant check is the same one every other task route makes: a
+    // placement record names a host, and a host is not cross-tenant knowledge.
+    let task_store = TaskStore::for_database(state.db.as_ref(), &tenant_ctx);
+    let task = task_store
+        .get(&ah_local_db::TaskId(task_id.clone()))
+        .await
+        .map_err(|err| ServerError::Internal(format!("Failed to look up task: {err}")))?;
+    if task.is_none() {
+        return Err(ServerError::TaskNotFound(task_id));
+    }
+    let placements = state.placements.records_for_task(&task_id);
+    Ok(Json(serde_json::json!({
+        "taskId": task_id,
+        "placements": placements,
+    })))
+}
+
 /// Get sessions for a task - STUB
 ///
 /// GET /api/v1/tasks/{task_id}/sessions
@@ -3723,7 +3774,15 @@ pub async fn get_task_sessions(
             TaskSessionInfo {
                 id: s.id.clone(),
                 task_id: Some(task_id.clone()),
-                agent: Some(s.agent.agent.software.to_string()),
+                // M19: a session whose agent came from a TIER does not report
+                // which agent that was. Withholding it only on the spawn
+                // response would be no protection at all — the Manager reads
+                // this list on every wake-up, so a leak here is the same leak
+                // one request later.
+                agent: crate::placement::redact_tier_backed_agent(
+                    &s.task.labels,
+                    Some(s.agent.agent.software.to_string()),
+                ),
                 role,
                 iteration,
                 status: s.status.to_string(),
@@ -4628,6 +4687,7 @@ mod tests {
             settings: Default::default(),
             display_name: None,
             acp_stdio_launch_command: None,
+            tier: None,
         }
     }
 

@@ -60,6 +60,7 @@ fn test_dashboard_default_draft_sanitizes_cross_provider_defaults_and_effort_suf
             settings: std::collections::HashMap::new(),
             display_name: Some("GPT-5.2 Codex (xhigh thinking)".to_string()),
             acp_stdio_launch_command: None,
+            tier: None,
         },
         AgentChoice {
             agent: AgentSoftwareBuild {
@@ -71,6 +72,7 @@ fn test_dashboard_default_draft_sanitizes_cross_provider_defaults_and_effort_suf
             settings: std::collections::HashMap::new(),
             display_name: Some("Claude Opus 4.6".to_string()),
             acp_stdio_launch_command: None,
+            tier: None,
         },
     ]);
 

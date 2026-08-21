@@ -325,7 +325,7 @@ impl ImplementArgs {
             return self.run_via_engine(&path, repo_root, config, ah_lib).await;
         }
 
-        self.run_native_loop_driver(&path, repo_root, &all_milestones)
+        self.run_native_loop_driver(&path, repo_root, &all_milestones, config)
     }
 
     /// Whether this invocation keeps the native `packages/loop-driver` path
@@ -473,6 +473,7 @@ impl ImplementArgs {
         path: &Path,
         repo_root: &Path,
         all_milestones: &[Milestone],
+        config: &crate::config::Config,
     ) -> anyhow::Result<()> {
         // 2. Determine which milestones to run (validates the selector)
         let selected = select_milestones(all_milestones, self.milestones.as_deref())?;
@@ -514,6 +515,17 @@ impl ImplementArgs {
                 Some(m.complexity.as_str())
             }
         });
+        // M19: `:complexity:` now has a SECOND consequence beside
+        // `--milestone-strategy auto`. It also picks the tier, through the
+        // mapping the OPERATOR wrote in `[milestones] complexity-tiers` — never
+        // a table in this binary, because which agent `heavy` means is already
+        // the user's decision and half a decision in each place is worse than
+        // either.
+        let milestone_tier = first_milestone_complexity
+            .and_then(|complexity| resolve_milestone_tier(complexity, config));
+        // And `:requires:` carries the milestone's own platform needs through to
+        // the loop, which passes them to the SDK as `requires`.
+        let milestone_requires: Vec<String> = first.map(|m| m.requires.clone()).unwrap_or_default();
 
         // Ensure a REST API server is available (auto-start one if needed)
         let (api_url, server_process) = self.ensure_server()?;
@@ -525,6 +537,8 @@ impl ImplementArgs {
                 &api_url,
                 first_milestone_id,
                 first_milestone_complexity,
+                milestone_tier.as_deref(),
+                &milestone_requires,
             ),
             "transparent" => {
                 let workspace_dir = self.setup_transparent_workspace(repo_root)?;
@@ -539,6 +553,8 @@ impl ImplementArgs {
                     &api_url,
                     first_milestone_id,
                     first_milestone_complexity,
+                    milestone_tier.as_deref(),
+                    &milestone_requires,
                 )
             }
             other => {
@@ -565,6 +581,7 @@ impl ImplementArgs {
     // called and the same two `ah spec refine --loop agentic` shares.
 
     /// Invoke the loop driver from its installed / repo-relative location (opaque mode).
+    #[allow(clippy::too_many_arguments)]
     fn invoke_loop_driver(
         &self,
         milestones_path: &Path,
@@ -572,6 +589,8 @@ impl ImplementArgs {
         api_url: &str,
         milestone_id: Option<&str>,
         milestone_complexity: Option<&str>,
+        milestone_tier: Option<&str>,
+        milestone_requires: &[String],
     ) -> anyhow::Result<()> {
         let driver_path = Self::resolve_driver_path()?;
         self.invoke_loop_driver_from(
@@ -581,10 +600,13 @@ impl ImplementArgs {
             api_url,
             milestone_id,
             milestone_complexity,
+            milestone_tier,
+            milestone_requires,
         )
     }
 
     /// Invoke the loop driver from a specific directory.
+    #[allow(clippy::too_many_arguments)]
     fn invoke_loop_driver_from(
         &self,
         driver_dir: &Path,
@@ -593,6 +615,8 @@ impl ImplementArgs {
         api_url: &str,
         milestone_id: Option<&str>,
         milestone_complexity: Option<&str>,
+        milestone_tier: Option<&str>,
+        milestone_requires: &[String],
     ) -> anyhow::Result<()> {
         let cli_js = driver_dir.join("dist/cli.js");
         if !cli_js.exists() {
@@ -626,6 +650,8 @@ impl ImplementArgs {
             self.milestone_strategy,
             milestone_id,
             milestone_complexity,
+            milestone_tier,
+            milestone_requires,
             self.loop_mode,
         );
 
@@ -1802,6 +1828,8 @@ fn build_loop_driver_args(
     milestone_strategy: MilestoneStrategy,
     milestone_id: Option<&str>,
     milestone_complexity: Option<&str>,
+    milestone_tier: Option<&str>,
+    milestone_requires: &[String],
     loop_mode: LoopMode,
 ) -> Vec<String> {
     // Resolve the effective inner strategy so the TypeScript driver sees a
@@ -1920,7 +1948,31 @@ fn build_loop_driver_args(
         }
     }
 
+    // M19. The tier is emitted only when the OPERATOR mapped this milestone's
+    // `:complexity:` to one; an unmapped complexity emits nothing at all rather
+    // than a default, so an existing plan's spend does not move because someone
+    // upgraded. The requirements are emitted verbatim — they are a property of
+    // the WORK, not a preference of this invocation.
+    if let Some(tier) = milestone_tier {
+        args.push("--milestone-tier".to_string());
+        args.push(tier.to_string());
+    }
+    if !milestone_requires.is_empty() {
+        args.push("--milestone-requires".to_string());
+        args.push(milestone_requires.join(","));
+    }
+
     args
+}
+
+/// The tier an operator assigned to a `:complexity:` value, if any.
+///
+/// A thin wrapper over [`ah_config_types::milestones::MilestonesConfig`] so the
+/// "no mapping ⇒ no tier" rule has one implementation. Naming the tier is the
+/// operator's decision twice over: which tiers exist (`agents[]` at task
+/// creation) and which complexity earns which (this mapping). Neither is here.
+pub fn resolve_milestone_tier(complexity: &str, config: &crate::config::Config) -> Option<String> {
+    config.milestones()?.tier_for_complexity(complexity).map(str::to_string)
 }
 
 // ---------------------------------------------------------------------------
@@ -2165,6 +2217,8 @@ mod tests {
             MilestoneStrategy::Single,
             None,
             None,
+            None,
+            &[],
             LoopMode::Rigid,
         );
         // No selector: strategy + a spec-pointer prompt are always emitted; no
@@ -2212,6 +2266,8 @@ mod tests {
             MilestoneStrategy::Single,
             None,
             None,
+            None,
+            &[],
             LoopMode::Rigid,
         );
         assert_eq!(
@@ -2263,6 +2319,8 @@ mod tests {
             MilestoneStrategy::Single,
             None,
             None,
+            None,
+            &[],
             LoopMode::Rigid,
         );
         assert_eq!(
@@ -2314,6 +2372,8 @@ mod tests {
             MilestoneStrategy::Single,
             None,
             None,
+            None,
+            &[],
             LoopMode::Rigid,
         );
         let pos = args.iter().position(|a| a == "--timeout").expect("must emit --timeout");
@@ -2342,6 +2402,8 @@ mod tests {
             MilestoneStrategy::Single,
             None,
             None,
+            None,
+            &[],
             LoopMode::Rigid,
         );
         assert_eq!(
@@ -2389,6 +2451,8 @@ mod tests {
             MilestoneStrategy::Single,
             None,
             None,
+            None,
+            &[],
             LoopMode::Rigid,
         );
         assert!(
@@ -2421,6 +2485,8 @@ mod tests {
             MilestoneStrategy::Single,
             None,
             None,
+            None,
+            &[],
             LoopMode::Rigid,
         );
 
@@ -2516,6 +2582,8 @@ mod tests {
             MilestoneStrategy::Single,
             None,
             None,
+            None,
+            &[],
             LoopMode::Rigid,
         );
 
@@ -3051,6 +3119,8 @@ mod tests {
             MilestoneStrategy::Single,
             None,
             None,
+            None,
+            &[],
             LoopMode::Rigid,
         );
 
@@ -3097,6 +3167,8 @@ mod tests {
             MilestoneStrategy::Single,
             None,
             None,
+            None,
+            &[],
             LoopMode::Rigid,
         );
         let pos = args.iter().position(|a| a == "--model").expect("must emit --model");
@@ -3344,6 +3416,8 @@ mod tests {
             MilestoneStrategy::Single,
             None,
             None,
+            None,
+            &[],
             LoopMode::Rigid,
         );
         assert!(rigid.iter().any(|a| a == "PLANNING"));
@@ -3365,6 +3439,8 @@ mod tests {
             MilestoneStrategy::Single,
             None,
             None,
+            None,
+            &[],
             LoopMode::Rigid,
         );
         assert!(guided.iter().any(|a| a.contains("focus on the gate")));
@@ -3407,6 +3483,8 @@ mod tests {
             MilestoneStrategy::Backlog,
             Some("M3"),
             None, // complexity unused for explicit Backlog
+            None,
+            &[],
             LoopMode::Rigid,
         );
 
@@ -3424,6 +3502,192 @@ mod tests {
         assert!(
             args.windows(2).any(|p| p == ["--milestone-id", "M3"]),
             "must emit --milestone-id M3"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // M19: `:complexity:` also picks the tier, through the OPERATOR's mapping
+    // -----------------------------------------------------------------
+
+    /// A `Config` carrying only a `[milestones] complexity-tiers` mapping.
+    fn config_with_tiers(toml_body: &str) -> crate::config::Config {
+        let value: toml::Value = toml::from_str(toml_body).expect("operator config parses");
+        let json = serde_json::to_value(value).expect("as json");
+        serde_json::from_value(json).expect("as Config")
+    }
+
+    /// A `large` milestone resolves to the heavy tier and a `small` one to the
+    /// cheap tier — through the mapping the OPERATOR wrote, not a table here.
+    ///
+    /// The second half is what makes the claim mean anything: a SECOND operator
+    /// maps the same two annotations to different tier names and gets their own
+    /// answer. A hardcoded table would force the two to agree, and this test
+    /// would be unable to tell the difference.
+    #[test]
+    fn a_large_milestone_takes_the_heavy_tier_and_a_small_one_the_cheap_tier() {
+        let operator = config_with_tiers(
+            "[milestones.complexity-tiers]
+large = \"heavy\"
+small = \"cheap\"
+",
+        );
+        assert_eq!(
+            resolve_milestone_tier("large", &operator).as_deref(),
+            Some("heavy")
+        );
+        assert_eq!(
+            resolve_milestone_tier("small", &operator).as_deref(),
+            Some("cheap")
+        );
+
+        let other_operator = config_with_tiers(
+            "[milestones.complexity-tiers]
+large = \"premium\"
+small = \"budget\"
+",
+        );
+        assert_eq!(
+            resolve_milestone_tier("large", &other_operator).as_deref(),
+            Some("premium"),
+            "the tier comes from the operator's file, not from a table in this binary"
+        );
+        assert_eq!(
+            resolve_milestone_tier("small", &other_operator).as_deref(),
+            Some("budget")
+        );
+    }
+
+    /// A complexity nobody mapped chooses NO tier.
+    ///
+    /// Not a default one: defaulting would silently promote every `large`
+    /// milestone in every existing plan to whatever the operator happens to
+    /// call their expensive tier, which is a spend increase arriving with an
+    /// upgrade rather than with a decision.
+    #[test]
+    fn an_unmapped_complexity_emits_no_tier_rather_than_a_default_one() {
+        let operator = config_with_tiers(
+            "[milestones.complexity-tiers]
+large = \"heavy\"
+",
+        );
+        assert_eq!(resolve_milestone_tier("medium", &operator), None);
+        assert_eq!(resolve_milestone_tier("", &operator), None);
+        assert_eq!(
+            resolve_milestone_tier("large", &config_with_tiers("")),
+            None,
+            "no configured mapping must not promote anything"
+        );
+
+        let driver_dir = Path::new("/opt/loop-driver");
+        let milestones_path = Path::new("/repo/plan.milestones.org");
+        let args = build_loop_driver_args(
+            driver_dir,
+            milestones_path,
+            Some("M3"),
+            "claude",
+            None,
+            "http://127.0.0.1:3001",
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            false,
+            None,
+            600_000,
+            None,
+            MilestoneStrategy::Single,
+            Some("M3"),
+            Some("medium"),
+            None,
+            &[],
+            LoopMode::Rigid,
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "--milestone-tier"),
+            "an unmapped complexity must emit no tier flag at all: {args:?}"
+        );
+    }
+
+    /// The resolved tier and the milestone's `:requires:` reach the loop driver.
+    ///
+    /// The tier is emitted as a NAME. Nothing in this argument vector says
+    /// which agent or model backs it — the loop driver forwards the name and
+    /// the server resolves it against the `agents[]` the USER wrote.
+    #[test]
+    fn the_resolved_tier_and_the_milestone_requirements_reach_the_loop_driver() {
+        let driver_dir = Path::new("/opt/loop-driver");
+        let milestones_path = Path::new("/repo/plan.milestones.org");
+        let args = build_loop_driver_args(
+            driver_dir,
+            milestones_path,
+            Some("M3"),
+            "claude",
+            None,
+            "http://127.0.0.1:3001",
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            false,
+            None,
+            600_000,
+            None,
+            MilestoneStrategy::Single,
+            Some("M3"),
+            Some("large"),
+            Some("heavy"),
+            &["os.windows".to_string(), "desktop.automation".to_string()],
+            LoopMode::Rigid,
+        );
+        assert!(
+            args.windows(2).any(|pair| pair == ["--milestone-tier", "heavy"]),
+            "the tier must reach the driver: {args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--milestone-requires", "os.windows,desktop.automation"]),
+            "the milestone's requirements must reach the driver: {args:?}"
+        );
+        // The tier travels as the operator's WORD, unexpanded. If this side
+        // resolved it to an agent the indirection would be pointless: the
+        // resolution has to happen where the task's `agents[]` lives, which is
+        // the server, so that a Manager naming a tier can never learn — or
+        // choose — what backs it.
+        let tier_pos =
+            args.iter().position(|arg| arg == "--milestone-tier").expect("--milestone-tier");
+        assert_eq!(args[tier_pos + 1], "heavy");
+        assert!(
+            args.iter().all(|arg| arg != "--milestone-agent" && arg != "--milestone-model"),
+            "the tier must not have been expanded into an agent or model here: {args:?}"
+        );
+    }
+
+    /// `:requires:` is parsed off the milestone, in the same separators
+    /// `:depends_on:` accepts.
+    #[test]
+    fn a_milestone_declares_the_platform_its_work_needs() {
+        let file = r#"* Milestones
+** M1: build the installer
+:PROPERTIES:
+:status: planned
+:depends_on:
+:complexity: large
+:requires: os.windows, desktop.automation
+:END:
+** M2: write the docs
+:PROPERTIES:
+:status: planned
+:depends_on: M1
+:complexity: small
+:END:
+"#;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("plan.milestones.org");
+        std::fs::write(&path, file).expect("write plan");
+        let milestones =
+            milestone::parse_milestones_from_file(&path).expect("parse the milestone file");
+        assert_eq!(
+            milestones[0].requires,
+            vec!["os.windows".to_string(), "desktop.automation".to_string()],
+            "a milestone that must be built on Windows can say so"
+        );
+        assert!(
+            milestones[1].requires.is_empty(),
+            "an absent :requires: is empty, not a guess"
         );
     }
 
@@ -3447,6 +3711,8 @@ mod tests {
             MilestoneStrategy::Auto,
             Some("M3"),
             Some("large"),
+            None,
+            &[],
             LoopMode::Rigid,
         );
 
@@ -3480,6 +3746,8 @@ mod tests {
                 MilestoneStrategy::Auto,
                 Some("M3"),
                 complexity,
+                None,
+                &[],
                 LoopMode::Rigid,
             );
 
@@ -3519,6 +3787,8 @@ mod tests {
             MilestoneStrategy::Single,
             None,
             None,
+            None,
+            &[],
             LoopMode::Rigid,
         );
 
@@ -3555,6 +3825,8 @@ mod tests {
             MilestoneStrategy::Single,
             None,
             None,
+            None,
+            &[],
             LoopMode::Smart,
         );
         let strat_pos = args.iter().position(|a| a == "--strategy").expect("--strategy");
@@ -3580,6 +3852,8 @@ mod tests {
             MilestoneStrategy::Backlog,
             Some("M3"),
             None,
+            None,
+            &[],
             LoopMode::Smart,
         );
         let strat_pos2 = args_backlog.iter().position(|a| a == "--strategy").expect("--strategy");
@@ -3611,6 +3885,8 @@ mod tests {
             MilestoneStrategy::Single,
             None,
             None,
+            None,
+            &[],
             LoopMode::Program,
         );
         let strat_pos = args.iter().position(|a| a == "--strategy").expect("--strategy");

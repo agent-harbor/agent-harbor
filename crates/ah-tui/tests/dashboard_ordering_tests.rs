@@ -26,6 +26,7 @@ fn newest_task_cards_render_first() {
         settings: std::collections::HashMap::new(),
         display_name: Some("GPT-5".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let older = TaskExecution {

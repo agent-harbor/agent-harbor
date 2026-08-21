@@ -466,6 +466,7 @@ fn session_metadata_event(args: &RecordArgs) -> Option<SessionEvent> {
         settings: HashMap::new(),
         display_name: None,
         acp_stdio_launch_command: None,
+        tier: None,
     };
     // Include the launcher's working directory (set via `--cwd`) so the REST
     // session view can show where the session is actually operating, instead

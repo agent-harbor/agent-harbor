@@ -842,6 +842,14 @@ pub struct Milestone {
     pub depends_on: String,
     /// Optional `:complexity: small|medium|large` property (empty when absent).
     pub complexity: String,
+    /// Optional `:requires:` property — the capabilities this milestone's work
+    /// NEEDS, in the vocabulary the executor fleet already advertises
+    /// (`os.windows`, `gpu.metal`, …). Empty when absent.
+    ///
+    /// M19. See [`milestone_required_features`] for the parse, and
+    /// `specs/Public/ah-lib/specs/Milestones-Files.md` for why a property set
+    /// that deliberately forbids effort/time estimates admits this one.
+    pub requires: Vec<String>,
     pub deliverables: Vec<Deliverable>,
     pub verifications: Vec<Verification>,
 }
@@ -1278,9 +1286,30 @@ fn parse_milestone_headline(headline: Headline) -> Option<Milestone> {
         status: headline_property(&headline, "status").unwrap_or_default(),
         depends_on: headline_property(&headline, "depends_on").unwrap_or_default(),
         complexity: headline_property(&headline, "complexity").unwrap_or_default(),
+        requires: milestone_required_features(
+            &headline_property(&headline, "requires").unwrap_or_default(),
+        ),
         deliverables: parse_deliverables(&headline),
         verifications: parse_verification(&headline),
     })
+}
+
+/// Split a `:requires:` property into canonical feature names.
+///
+/// Space- or comma-separated, the same shape `:depends_on:` uses, because a
+/// plan author writing both should not have to remember two separators. The
+/// names are NOT validated here: the canonical catalog lives in
+/// `ah_domain_types::executor_features::canonical`, executors may legitimately
+/// advertise non-canonical names, and a linter that rejected those would make
+/// this file the gate on a vocabulary it does not own. An unsatisfiable
+/// requirement is caught where it matters — at placement, naming the feature.
+pub fn milestone_required_features(value: &str) -> Vec<String> {
+    value
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty() && !entry.eq_ignore_ascii_case("none"))
+        .map(|entry| entry.trim_end_matches('.').to_string())
+        .collect()
 }
 
 fn normalized_dependency_list(value: &str) -> Vec<String> {

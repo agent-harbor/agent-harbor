@@ -453,6 +453,7 @@ impl LocalTaskHarness {
             settings: std::collections::HashMap::new(),
             display_name: Some("Test Agent".to_string()),
             acp_stdio_launch_command: Some(acp_launch_cmd),
+            tier: None,
         };
 
         // Build TaskLaunchParams
