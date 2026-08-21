@@ -53,6 +53,12 @@ anyhow = { workspace = true }
 async-trait = "0.1"
 chrono = "0.4"
 dirs = "5.0"
+# `dunce::canonicalize` keeps a canonicalized Windows path in the ordinary
+# `C:\...` form instead of the `\\?\C:\...` verbatim form. Agent config files
+# are keyed by the path spelling the agent itself writes, and no agent ever
+# writes the verbatim form, so `std::fs::canonicalize` silently produces keys
+# that never match (see `claude::claude_project_key`).
+dunce = "1.0"
 flate2 = "1.0"
 fs2 = { workspace = true }
 futures = { workspace = true }

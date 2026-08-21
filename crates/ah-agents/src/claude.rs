@@ -41,6 +41,37 @@ pub fn credential_paths() -> Vec<PathBuf> {
     ]
 }
 
+/// Spell `repo_dir` the way Claude Code keys the `projects` map of
+/// `.claude.json`.
+///
+/// Claude Code resolves the workspace through Node's `path` helpers and stores
+/// the result with POSIX separators on **every** platform. Accepting the trust
+/// dialog for `C:\Users\u\ws` under Claude Code 2.1.220 persists the entry as
+/// `"C:/Users/u/ws"`, and the startup lookup is an exact string match against
+/// that same spelling. A key written with Windows separators is therefore
+/// invisible to it: the "Accessing workspace" trust dialog appears even though
+/// the entry carries `hasTrustDialogAccepted: true`, and
+/// `--dangerously-skip-permissions` does not suppress it (that flag governs
+/// tool permissions, not workspace trust). Under a PTY that dialog blocks
+/// forever, because nothing ever answers it.
+///
+/// The path is canonicalized for the same "must be byte-exact" reason: on macOS
+/// a `/var/folders/...` workspace resolves to `/private/var/folders/...`.
+/// Canonicalization goes through `dunce` so Windows keeps the ordinary `C:\...`
+/// form; `std::fs::canonicalize` would yield the `\\?\C:\...` verbatim form,
+/// which is a third spelling Claude never writes.
+pub fn claude_project_key(repo_dir: &Path) -> String {
+    let canonical = dunce::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
+    let key = canonical.to_string_lossy().into_owned();
+    // Only Windows uses `\` as a separator. On Unix a backslash is an ordinary
+    // filename character and rewriting it would corrupt a legitimate key.
+    if cfg!(windows) {
+        key.replace('\\', "/")
+    } else {
+        key
+    }
+}
+
 /// Returns true when the payload matches Claude OAuth credentials shape.
 ///
 /// Checks that the JSON contains a `claudeAiOauth.accessToken` string field with
@@ -1091,10 +1122,9 @@ impl ClaudeAgent {
             .map(|v| v.version)
             .unwrap_or_else(|_| "1.0.0".to_string());
 
-        // Canonicalize repo_dir so the project key matches what Claude Code
-        // resolves internally. On macOS, /var/folders → /private/var/folders
-        // and a non-canonical key means the trust dialog still appears.
-        let canonical_repo_dir = repo_dir.canonicalize().unwrap_or_else(|_| repo_dir.to_path_buf());
+        // Spell the project key exactly as Claude Code does, or the trust
+        // dialog still appears. See `claude_project_key`.
+        let project_key = claude_project_key(repo_dir);
 
         // Include the actual API key in the approved list so Claude Code
         // doesn't show the "Do you want to use this API key?" dialog.
@@ -1121,7 +1151,7 @@ impl ClaudeAgent {
             "firstStartTime": timestamp_iso,
             "userID": "",
             "projects": {
-                canonical_repo_dir.to_string_lossy().to_string(): {
+                project_key: {
                     "allowedTools": [],
                     "history": [{
                         "display": "print the current time",
@@ -1989,6 +2019,37 @@ mod tests {
     #[cfg(unix)]
     fn mode_bits(path: &Path) -> u32 {
         std::fs::metadata(path).expect("metadata").permissions().mode() & 0o777
+    }
+
+    /// The `projects` key we seed must be spelled the way Claude Code spells
+    /// it, or the workspace trust dialog blocks every non-interactive launch.
+    ///
+    /// Ground truth for the expectation: launching Claude Code 2.1.220 in
+    /// `<dir>` and accepting "Yes, I trust this folder" persists the entry
+    /// under the POSIX-separator spelling of `<dir>` — on Windows that is
+    /// `C:/Users/...`, never `C:\Users\...` and never the `\\?\C:\...`
+    /// verbatim form that `std::fs::canonicalize` returns there.
+    #[test]
+    fn claude_project_key_uses_the_spelling_claude_code_persists() {
+        let temp = tempfile::TempDir::new().expect("workspace");
+        let key = claude_project_key(temp.path());
+
+        let canonical = dunce::canonicalize(temp.path()).expect("canonicalize workspace");
+        assert!(
+            !key.contains('\\'),
+            "Claude Code keys projects with POSIX separators; got {key}"
+        );
+        assert!(
+            !key.starts_with("//?/") && !key.starts_with(r"\\?\"),
+            "verbatim Windows prefix leaked into the project key: {key}"
+        );
+        assert_eq!(key, canonical.to_string_lossy().replace('\\', "/"));
+        // The key must address the same directory it was derived from.
+        assert_eq!(
+            std::fs::canonicalize(key.replace('/', std::path::MAIN_SEPARATOR_STR))
+                .expect("project key resolves back to the workspace"),
+            std::fs::canonicalize(temp.path()).expect("canonicalize workspace")
+        );
     }
 
     /// Verifies version parsing from "claude version X.Y.Z" format.

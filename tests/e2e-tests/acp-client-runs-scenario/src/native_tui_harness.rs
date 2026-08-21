@@ -383,8 +383,11 @@ impl NativeAgentLaunch {
 ///
 /// Mirrors the production `ah-agents::claude::setup_onboarding_skip` helper.
 /// The set of flags is what the production launcher writes; we keep it in sync
-/// here rather than depending on the agent type's internal API. The same
-/// `.claude.json` shape is also used by the project's
+/// here rather than depending on the agent type's internal API. The one
+/// exception is the `projects` key spelling, which is shared through
+/// `ah-agents::claude::claude_project_key`: two independent spellings of the
+/// same path is exactly the drift that silently disables the whole seed. The
+/// same `.claude.json` shape is also used by the project's
 /// `scripts/manual-test-agent-start.py`.
 ///
 /// `home_dir` may be either a conventional HOME (where Claude reads
@@ -435,9 +438,14 @@ pub fn write_claude_onboarding_skip(
     .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string())
     .unwrap_or_else(|| "2026-01-01T00:00:00.000000Z".to_string());
 
-    let canonical_repo_dir =
-        dunce::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
-    let project_key = canonical_repo_dir.to_string_lossy().to_string();
+    // Claude Code keys its `projects` map with the POSIX-separator spelling of
+    // the workspace on every platform, and looks the entry up by exact string
+    // match. Delegating to the production helper keeps the two seeders from
+    // drifting into two different spellings — a Windows key written as
+    // `C:\...` misses, and the workspace trust dialog then blocks the PTY
+    // forever despite `hasTrustDialogAccepted` and
+    // `--dangerously-skip-permissions`.
+    let project_key = ah_agents::claude::claude_project_key(repo_dir);
 
     let api_key_approved = if api_key.is_empty() {
         vec![]
@@ -3832,6 +3840,18 @@ impl NativeTuiHarness {
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_string(),
                 "1".to_string(),
             ),
+            // Claude Code marks every process it spawns with
+            // `CLAUDE_CODE_CHILD_SESSION`, and a launch that inherits the
+            // marker turns transcript persistence OFF ("Transcript saving is
+            // off — inherited CLAUDE_CODE_CHILD_SESSION marker"). Running this
+            // suite from inside a Claude Code session would then leave
+            // `$CLAUDE_CONFIG_DIR/projects` empty and every session-file
+            // assertion would fail for an ambient reason. Neutralize it the
+            // same way the Gemini launch neutralizes `NO_COLOR`: an empty
+            // value, which survives both PTY transports (the recorder forwards
+            // `NAME=` structurally through `--env`) and which Claude Code
+            // treats as unset.
+            ("CLAUDE_CODE_CHILD_SESSION".to_string(), String::new()),
             ("CLAUDE_CONFIG_DIR".to_string(), config_dir),
             ("HOME".to_string(), home.clone()),
             ("USERPROFILE".to_string(), home),
@@ -8966,6 +8986,7 @@ mod tests {
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_string(),
                 "1".to_string(),
             ),
+            ("CLAUDE_CODE_CHILD_SESSION".to_string(), String::new()),
             (
                 "CLAUDE_CONFIG_DIR".to_string(),
                 config_dir.to_string_lossy().into_owned(),
@@ -8987,11 +9008,25 @@ mod tests {
                 ));
             }
         }
+        // The seeded onboarding state is only worth anything if Claude Code can
+        // find it. It keys `projects` by the POSIX-separator spelling of the
+        // workspace on every platform and looks the entry up by exact string
+        // match, so a Windows key spelled `C:\...` (or the `\\?\C:\...`
+        // verbatim form) silently misses and the workspace trust dialog blocks
+        // the PTY forever. Assert the seeded key is the one Claude reads.
+        let expected_project_key = ah_agents::claude::claude_project_key(&canonical_workspace);
+        let seeded_config: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(config_dir.join(".claude.json"))?)
+                .context("parse seeded Claude onboarding config")?;
+        let seeded_project = seeded_config.get("projects").and_then(|projects| {
+            projects.as_object().and_then(|projects| projects.get(&expected_project_key))
+        });
         log.append(format!(
             "workspace={}\ndirect_argv={direct_argv:?}\nrecorder={recorder:?}\n\
              recorder_environment={recorder_environment:?}\nrecorder_argv={recorder_argv:?}\n\
              launch_environment={:?}\nexpected_environment={expected_environment:?}\n\
-             direct_HOME={:?}\ndirect_CLAUDE_CONFIG_DIR={:?}\nsession_root={}",
+             direct_HOME={:?}\ndirect_CLAUDE_CONFIG_DIR={:?}\nsession_root={}\n\
+             expected_project_key={expected_project_key}\nseeded_project={seeded_project:#?}",
             workspace.display(),
             launch.environment,
             direct.get_env("HOME"),
@@ -9017,7 +9052,10 @@ mod tests {
                 && !direct_argv.iter().any(|argument| argument == "--continue")
                 && !recorder_argv.iter().any(|argument| argument == "--continue")
                 && session_root == config_dir.join("projects")
-                && config_dir.join(".claude.json").is_file(),
+                && config_dir.join(".claude.json").is_file()
+                && !expected_project_key.contains('\\')
+                && seeded_project.and_then(|project| project.get("hasTrustDialogAccepted"))
+                    == Some(&serde_json::Value::Bool(true)),
             "Claude direct/recorder launch contract drifted or resumed implicit history; {}",
             log.failure_hint()
         );
