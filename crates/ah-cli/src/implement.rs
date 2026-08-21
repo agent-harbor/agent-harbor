@@ -213,7 +213,8 @@ pub struct ImplementArgs {
     /// Run a `--loop program` artifact this campaign did not author.
     ///
     /// `--loop program` persists the Manager-authored loop to
-    /// `.ah/task-loop.mjs` and reuses it on a later run, which is what makes an
+    /// `.ah/program-authoring/task-loop.mjs` and reuses it on a later run, which is
+    /// what makes an
     /// operator's edits to it survive. But that path is an ordinary file in the
     /// workspace: a program committed to the repository, or left by another
     /// campaign, sits there too — and running it hands it this run's task-scoped
@@ -4104,7 +4105,8 @@ mod tests {
 
     /// Accepting an unvouched-for loop program travels, and only when stated.
     ///
-    /// `--loop program` runs `.ah/task-loop.mjs` with this run's task-scoped SDK
+    /// `--loop program` runs `.ah/program-authoring/task-loop.mjs` with this run's
+    /// task-scoped SDK
     /// credential, and that path holds whatever the workspace holds — a program
     /// committed to the repository, or left by another campaign. The loop refuses
     /// an artifact it cannot show it authored for this campaign, so the operator's

@@ -68,6 +68,27 @@ that drops one of those output contracts will stall the campaign at "no readable
 | `milestone-execution/review.md`         | `MILESTONE_ID`, `MILESTONE_FILE`, `REVIEW_LENS`, `OUTPUT_PATH` |
 | `milestone-execution/supervision.md`    | `MILESTONE_ID`, `REVIEW_PATHS`, `OUTPUT_PATH`                  |
 
+### Program mode (`ah implement --loop=program`)
+
+| Template                                   | Variables                                                                                                                                                                             |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `milestone-execution/program-authoring.md` | `MILESTONE_FILE`, `MILESTONE_IDS`, `AGENT`, `MAX_ITERATIONS`, `GUIDANCE`, `OUTPUT_PATH`, `AUTHORING_WORKSPACE`, `WORKSPACE_INVENTORY`, `LOOP_DESIGN_GUIDANCE`, `SMART_LOOP_REFERENCE` |
+| `fragments/loop-design.md`                 | none — it is spliced in whole                                                                                                                                                         |
+
+`fragments/loop-design.md` is the shipped loop-design guidance and it has TWO
+readers: this prompt splices it in, and `ah manager --mode transparent` loads it
+as harness context (`crates/ah-cli/src/manager.rs`). Editing it moves both. That
+is the point — an authoring Manager and a strategy-selecting Manager are the same
+agent making the same judgement, and two separately-written copies of the
+guidance would agree today and disagree after the first edit to either.
+
+The last two variables above are substituted AFTER the placeholder check rather
+than through it, because both carry `${…}` of their own. Keep the
+`{{SMART_LOOP_REFERENCE}}` placeholder OUTSIDE a fenced code block: `prettier`
+formats fenced blocks, and it once rewrote that placeholder into a statement with
+a trailing semicolon, which matched nothing, substituted nothing, and shipped a
+prompt whose worked example was a stub.
+
 ## Design (`ah design`)
 
 The four step templates are shared across every design target; what differs per target lives

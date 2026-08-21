@@ -23,13 +23,53 @@ as you finish.
 
 {{GUIDANCE}}
 
-## What the program may use
+## Your workspace
 
-The engine runs your program as `node {{OUTPUT_PATH}}`, inheriting the campaign environment.
-Two capabilities are available, and **both are already authenticated** — the program must
-never read, print, or ask for a credential of its own.
+You are in a prepared authoring workspace:
 
-### 1. The `ah` command line
+```
+{{AUTHORING_WORKSPACE}}
+```
+
+It contains, already installed and already resolvable from the program you are about to
+write:
+
+{{WORKSPACE_INVENTORY}}
+
+`loops/` is the shipped loop directory, checked out beside the packages that the loops
+themselves import. Read it. It is the first place to look and usually the last place you
+need to look.
+
+## The SDK you have — typed packages, not a URL
+
+Import the SDK. Do not hand-roll HTTP against a base URL; there are typed packages here for
+exactly this, their `.d.ts` files are the authoritative request and response shapes, and a
+program written against them cannot call an endpoint that does not exist.
+
+```js
+import { sdk } from '@agent-harbor/sdk';
+import { selectMilestones } from '@agent-harbor/workflow-sdk';
+```
+
+`sdk` is a ready-made singleton; it reads `AH_SDK_BASE_URL`, `AH_SDK_TOKEN` and `AH_TASK_ID`
+from the environment the engine exports, so **you never handle a credential**. The surface
+worth knowing, all on `sdk`:
+
+| Call                                                       | What it does                                                                                 |
+| ---------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `spawnSession({ role, prompt, outputSchema?, metadata })`  | Start a sub-agent session; returns `TaskSessionInfo`.                                        |
+| `subscribeEvents(sessionId)`                               | Async-iterate a session's events (`turn_complete` with `final`).                             |
+| `putGraph(graph, etag?)` / `readGraph()`                   | Submit and re-read the durable plan.                                                         |
+| `pipeline(items, ...stages)` / `parallel(nodes, { then })` | Client-side `TaskGraph` constructors — no network of their own.                              |
+| `readTask()` / `readTaskSessions()` / `readMilestones()`   | Rebuild your situation after a restart.                                                      |
+| `readLoopState()` / `writeLoopState(state, etag)`          | Durable, optimistically-concurrent loop state.                                               |
+| `appendMilestoneEntry({ type, milestoneId, payload })`     | Append `milestone_started` / `milestone_completed` / `supervisor_decision` / `manager_note`. |
+| `feedback.ask({ type, question, attachments })`            | Ask the user; blocks until they answer.                                                      |
+| `ask({ prompt, providers, schema? })`                      | Fan a question out across providers.                                                         |
+| `budget()`                                                 | What this task may still spend.                                                              |
+| `memory.append(file, text)`                                | Leave a note for the next Manager session.                                                   |
+
+Anything not on that list, check the `.d.ts` before you use it. Do not guess a route.
 
 `process.env.AH_BIN` is the exact `ah` executable that launched this campaign; use it rather
 than a bare `ah` on `PATH`, or a stale install answers instead. The commands that matter:
@@ -45,45 +85,20 @@ ah session list|show|logs|prompt|stop    Observe and steer running sessions.
 ah feedback list|respond                 Answer a session that parked on a question.
 ```
 
-### 2. The Task Orchestration SDK, over HTTP
+{{LOOP_DESIGN_GUIDANCE}}
 
-`process.env.AH_SDK_BASE_URL` is the SDK base URL and `process.env.AH_SDK_TOKEN` is a
-task-scoped credential for this run. Call it with `fetch` — there is no package to import,
-which is deliberate: your program has to run in a workspace that has no `node_modules`.
+## A worked example: the shipped `smart` loop
 
-```js
-const res = await fetch(`${process.env.AH_SDK_BASE_URL}/tasks/${process.env.AH_TASK_ID}/sessions`, {
-  headers: { Authorization: `AhSdkToken ${process.env.AH_SDK_TOKEN}` },
-});
-```
-
-The routes worth knowing: `POST /tasks/{id}/sessions` spawns a sub-agent session,
-`GET /tasks/{id}/sessions` lists them, `POST /tasks/{id}/milestones/append` appends a typed
-entry (`milestone_started`, `milestone_completed`, `supervisor_decision`, `manager_note`) to
-the plan, and `GET|PUT /tasks/{id}/loop-state` is durable state for a resumable loop.
-
-## The rules the program does not get to break
-
-1. **It never writes `:status:` itself.** A milestone is closed by `ah milestone complete`
-   and by nothing else, because that is what runs the lint and completion gates. If the gate
-   refuses, that is the signal to keep working — never to edit the file into agreement.
-2. **It terminates.** Every loop it writes has an explicit bound, and it exits non-zero when
-   a milestone did not close, so the campaign reports the truth.
-3. **It is deterministic in shape.** Judgement belongs in the agent turns the program
-   dispatches, not in the control flow; a reader must be able to predict what it will do.
-4. **It is honest about failure.** A step that failed is reported, not swallowed.
-
-## What a good program looks like
-
-The `smart` loop below is the reference implementation of the fixed strategy —
+This is the reference implementation of the fixed review-fan-out strategy —
 implementation → coordination → review → supervision, with a Manager heartbeat between
-iterations. Reproduce what it does well and improve on it where this specific plan warrants
-something the fixed loop cannot express.
+iterations. It is the same file that sits at `loops/smart/implement.ts` in your workspace.
+Reproduce what it does well and improve on it where this specific plan warrants something
+the fixed loop cannot express.
 
-```typescript
-{
-  {
-    SMART_LOOP_REFERENCE;
-  }
-}
-```
+<!-- The reference source is spliced in below, already fenced. The placeholder is
+     deliberately NOT inside a fence in this template: `prettier` formats fenced blocks, and
+     an earlier version of it placed inside one was rewritten into a statement with a
+     trailing semicolon, which matched no placeholder, substituted nothing, and silently
+     shipped a prompt whose worked example was a fenced block of empty braces. -->
+
+{{SMART_LOOP_REFERENCE}}

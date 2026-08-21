@@ -7616,9 +7616,11 @@ impl<'a> BranchCatalogStore<'a> {
 /// read paths should verify the backing snapshot still exists and set a tombstone if not
 /// (self-healing). The tombstone/purge lifecycle enables graceful cleanup.
 ///
-/// The `storage_json` column stores a JSON-serialized `StorageBackend` value (from
-/// `ah-domain-types`). Conversion between domain types and DB records happens at a higher
-/// layer; the store itself treats it as an opaque JSON string.
+/// The `storage_json` column stores either a JSON-serialized filesystem
+/// `StorageBackend` value or image-artifact ownership metadata. Use
+/// [`StartingPointRecord::parse_persisted_backing`] instead of deserializing
+/// this field directly so both catalog formats receive the same integrity
+/// checks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StartingPointRecord {
     /// Unique starting point identifier (UUID format).
@@ -7631,7 +7633,7 @@ pub struct StartingPointRecord {
     pub base_commit: String,
     /// Optional binary patch representing working-copy changes on top of `base_commit`.
     pub working_copy_patch: Option<Vec<u8>>,
-    /// JSON-serialized `StorageBackend` describing where the snapshot lives.
+    /// JSON-serialized filesystem or image-artifact backing metadata.
     pub storage_json: String,
     /// ISO 8601 timestamp when this starting point was created.
     pub created_at: String,
@@ -7683,6 +7685,259 @@ pub struct StartingPointRecord {
     pub retention_class: Option<String>,
 }
 
+/// Validated image-specific ownership fields persisted in `storage_json`.
+///
+/// These fields identify the provider object while [`StartingPointArtifact`]
+/// remains the canonical provider-neutral artifact model. Keeping this as a
+/// catalog type, separate from the filesystem-only `StorageBackend`, prevents
+/// filesystem providers from treating an image reference as a branchable
+/// snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PersistedImageArtifactStorage {
+    layer: u8,
+    mode: Option<String>,
+    artifact_identity: String,
+    parent_artifact_identity: Option<String>,
+    provider: String,
+    reference: String,
+}
+
+/// Validated backing metadata for a row in the unified starting-point catalog.
+#[derive(Debug, Clone)]
+pub enum PersistedStartingPointBacking {
+    /// A branchable filesystem snapshot owned by a filesystem provider.
+    Filesystem(ah_domain_types::starting_point::StorageBackend),
+    /// A reusable container or VM image and its canonical artifact metadata.
+    ImageArtifact {
+        artifact: Box<ah_domain_types::starting_point::StartingPointArtifact>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+enum PersistedStartingPointStorageWire {
+    FsSnapshot,
+    ImageArtifact {
+        layer: u8,
+        #[serde(default)]
+        mode: Option<String>,
+        artifact_identity: String,
+        #[serde(default)]
+        parent_artifact_identity: Option<String>,
+        provider: String,
+        reference: String,
+    },
+}
+
+impl StartingPointRecord {
+    /// Parse and validate the backing metadata represented by this catalog row.
+    ///
+    /// Image-backed rows deliberately require both the compact ownership fields
+    /// in `storage_json` and the provider-neutral artifact record to agree. A
+    /// status or GC reader must fail closed on disagreement instead of omitting
+    /// the row from accounting.
+    pub fn parse_persisted_backing(&self) -> crate::Result<PersistedStartingPointBacking> {
+        let wire: PersistedStartingPointStorageWire = serde_json::from_str(&self.storage_json)
+            .map_err(|error| {
+                crate::Error::generic(format!(
+                    "parse storage for starting point {}: {error}",
+                    self.id
+                ))
+            })?;
+
+        match wire {
+            PersistedStartingPointStorageWire::FsSnapshot => {
+                let storage = serde_json::from_str(&self.storage_json).map_err(|error| {
+                    crate::Error::generic(format!(
+                        "parse filesystem storage for starting point {}: {error}",
+                        self.id
+                    ))
+                })?;
+                Ok(PersistedStartingPointBacking::Filesystem(storage))
+            }
+            PersistedStartingPointStorageWire::ImageArtifact {
+                layer,
+                mode,
+                artifact_identity,
+                parent_artifact_identity,
+                provider,
+                reference,
+            } => self.parse_image_artifact_backing(PersistedImageArtifactStorage {
+                layer,
+                mode,
+                artifact_identity,
+                parent_artifact_identity,
+                provider,
+                reference,
+            }),
+        }
+    }
+
+    fn parse_image_artifact_backing(
+        &self,
+        storage: PersistedImageArtifactStorage,
+    ) -> crate::Result<PersistedStartingPointBacking> {
+        for (field, value) in [
+            ("artifact_identity", storage.artifact_identity.as_str()),
+            ("provider", storage.provider.as_str()),
+            ("reference", storage.reference.as_str()),
+        ] {
+            if is_blank_or_padded(value) {
+                return Err(crate::Error::generic(format!(
+                    "starting point {} has invalid image-artifact storage: {field} must be non-empty and unpadded",
+                    self.id
+                )));
+            }
+        }
+
+        match storage.layer {
+            3 => {
+                if storage.mode.is_some() {
+                    return Err(crate::Error::generic(format!(
+                        "starting point {} has invalid Layer-3 image-artifact storage: mode belongs to Layer 4",
+                        self.id
+                    )));
+                }
+                if self.kind != "clean-build" {
+                    return Err(crate::Error::generic(format!(
+                        "starting point {} has invalid Layer-3 image-artifact kind {:?}",
+                        self.id, self.kind
+                    )));
+                }
+            }
+            4 => {
+                if let Some(mode) = storage.mode.as_deref() {
+                    let expected_kind = match mode {
+                        "clean" => "clean-build",
+                        "dirty" => "dirty",
+                        other => {
+                            return Err(crate::Error::generic(format!(
+                                "starting point {} has invalid Layer-4 image-artifact mode {other:?}",
+                                self.id
+                            )));
+                        }
+                    };
+                    if self.kind != expected_kind {
+                        return Err(crate::Error::generic(format!(
+                            "starting point {} image-artifact mode {mode:?} conflicts with kind {:?}",
+                            self.id, self.kind
+                        )));
+                    }
+                } else if !matches!(self.kind.as_str(), "clean-build" | "dirty") {
+                    return Err(crate::Error::generic(format!(
+                        "starting point {} has invalid legacy Layer-4 image-artifact kind {:?}",
+                        self.id, self.kind
+                    )));
+                }
+            }
+            layer => {
+                return Err(crate::Error::generic(format!(
+                    "starting point {} has unsupported image-artifact layer {layer}",
+                    self.id
+                )));
+            }
+        }
+
+        let artifact_json = self.artifact_json.as_deref().ok_or_else(|| {
+            crate::Error::generic(format!(
+                "starting point {} is image-backed but has no artifact metadata",
+                self.id
+            ))
+        })?;
+        let artifact: ah_domain_types::starting_point::StartingPointArtifact =
+            serde_json::from_str(artifact_json).map_err(|error| {
+                crate::Error::generic(format!(
+                    "parse artifact for image-backed starting point {}: {error}",
+                    self.id
+                ))
+            })?;
+
+        if artifact.kind
+            == ah_domain_types::starting_point::StartingPointArtifactKind::FilesystemSnapshot
+        {
+            return Err(crate::Error::generic(format!(
+                "starting point {} declares image storage with a filesystem-snapshot artifact",
+                self.id
+            )));
+        }
+        let expected_identity = artifact.expected_identity();
+        if artifact.id != expected_identity {
+            return Err(crate::Error::generic(format!(
+                "starting point {} has image artifact identity {} that does not match its canonical identity {}",
+                self.id, artifact.id, expected_identity
+            )));
+        }
+        if artifact.id.as_str() != storage.artifact_identity
+            || self.artifact_identity.as_deref() != Some(storage.artifact_identity.as_str())
+        {
+            return Err(crate::Error::generic(format!(
+                "starting point {} has inconsistent image artifact identity {:?}",
+                self.id, storage.artifact_identity
+            )));
+        }
+        if self.artifact_kind.as_deref() != Some(artifact.kind.as_str()) {
+            return Err(crate::Error::generic(format!(
+                "starting point {} has inconsistent image artifact kind",
+                self.id
+            )));
+        }
+        if artifact.provider_native_artifact_ref.provider != storage.provider
+            || artifact.provider_native_artifact_ref.reference != storage.reference
+        {
+            return Err(crate::Error::generic(format!(
+                "starting point {} has inconsistent image provider reference",
+                self.id
+            )));
+        }
+
+        let provider_ref_json = self.provider_artifact_ref_json.as_deref().ok_or_else(|| {
+            crate::Error::generic(format!(
+                "starting point {} is image-backed but has no indexed provider artifact reference",
+                self.id
+            ))
+        })?;
+        let indexed_provider_ref: ah_domain_types::starting_point::ProviderNativeArtifactRef =
+            serde_json::from_str(provider_ref_json).map_err(|error| {
+                crate::Error::generic(format!(
+                    "parse indexed provider artifact reference for starting point {}: {error}",
+                    self.id
+                ))
+            })?;
+        if indexed_provider_ref != artifact.provider_native_artifact_ref {
+            return Err(crate::Error::generic(format!(
+                "starting point {} has inconsistent indexed provider artifact reference",
+                self.id
+            )));
+        }
+
+        let artifact_parent = artifact.parent_layer.as_ref().map(|id| id.as_str());
+        if self.parent_artifact_identity.as_deref() != artifact_parent {
+            return Err(crate::Error::generic(format!(
+                "starting point {} has inconsistent indexed parent artifact identity",
+                self.id
+            )));
+        }
+        if let Some(storage_parent) = storage.parent_artifact_identity.as_deref() {
+            if is_blank_or_padded(storage_parent) {
+                return Err(crate::Error::generic(format!(
+                    "starting point {} has invalid image-artifact storage: parent_artifact_identity must be non-empty and unpadded",
+                    self.id
+                )));
+            }
+            if artifact_parent != Some(storage_parent) {
+                return Err(crate::Error::generic(format!(
+                    "starting point {} has inconsistent storage parent artifact identity",
+                    self.id
+                )));
+            }
+        }
+
+        Ok(PersistedStartingPointBacking::ImageArtifact {
+            artifact: Box::new(artifact),
+        })
+    }
+}
+
 /// Parameters for creating a new starting point record.
 #[derive(Debug, Clone)]
 pub struct CreateStartingPointParams {
@@ -7696,7 +7951,7 @@ pub struct CreateStartingPointParams {
     pub base_commit: String,
     /// Optional binary working-copy patch.
     pub working_copy_patch: Option<Vec<u8>>,
-    /// JSON-serialized `StorageBackend`.
+    /// JSON-serialized filesystem or image-artifact backing metadata.
     pub storage_json: String,
     /// Approximate disk usage in bytes.
     pub disk_usage_bytes: i64,

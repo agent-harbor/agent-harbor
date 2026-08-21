@@ -3445,7 +3445,7 @@ the ledger exempting it.
 
 ** M18: the program-mode Manager is given the SDK and the loops, not a URL
 :PROPERTIES:
-:status: planned
+:status: partially_completed
 :depends_on: M16
 :END:
 
@@ -3457,30 +3457,76 @@ gives it the =ah= CLI and raw HTTP, and no loop-driver workspace. M5
 deliverable 136 is therefore unmet, and the observable consequence is
 authored loops that call endpoints which do not exist.
 
+*Status.* Every deliverable and every verification item is done and its
+test was run. What is NOT closed is recorded under *Open items* below:
+the graph E2E is driven by =claude= alone rather than by the five-agent
+matrix, and the authored program's bounded wait for its graph to finish
+is not itself asserted. The premise above is left as written because it
+describes the state this milestone was opened against; M5 deliverable
+136 in
+[[file:Adaptive-Execution-Loops.milestones.org][Adaptive-Execution-Loops.milestones.org]]
+carries the correction on its own line, together with a second defect
+found while fixing it — the =smart= loop reference the prompt claimed to
+carry had never reached a single Manager, because =prettier= had
+reformatted its placeholder inside a code fence into something that
+matched nothing and substituted nothing.
+
 *** Deliverables
-- [ ] The authoring Manager is launched in a workspace with =@agent-harbor/sdk= and =@agent-harbor/workflow-sdk= INSTALLED and =ah-lib/loops/= checked out
-- [ ] The authoring prompt's standing instruction is choose then adapt then author, in that order, and names the shipped loops as the first place to look
-- [ ] The example set spans the intended space — single-shot, curated-backlog, review-fan-out, research-first — because a shape absent from =ah-lib/loops/= is a shape the authored loop will almost never have
-- [ ] Authored loops express their plan as a task graph (M16) rather than in-process control flow
-- [ ] The prompt and at least one example make the TWO false imports explicit, because a Manager that recognizes this domain will import them from the nearest engine it knows and be confidently wrong: (a) a node is NOT a pure function of its inputs — agents mutate a shared workspace, so two nodes that a scheduler is free to run concurrently may not be; (b) a retry is NOT free — re-running a node that already pushed a commit, opened a PR or sent a notification repeats the side effect. Both hold in Airflow/Temporal-shaped engines and neither holds here
-- [ ] The authored program is written to the SESSION workspace, never to a repo-committed path, and runs under the same credential policy as any other loop (no live credential in a committed file — the =program= mode defect found in M11)
-- [ ] The prompt is derived from the same material as the shipped loop-design guidance rather than written separately, so the two cannot drift
-- [ ] The prompt is written as DESIGN GUIDANCE, not as an API reference, and carries the four things that distinguish the two — an author who has only a capability list will produce a plausible loop, because a capability list cannot say which of two legal designs is wrong:
-  - [ ] A stated DEFAULT with its reason. =pipeline= unless a stage genuinely needs every prior result at once, because sub-session durations vary by an order of magnitude and a barrier costs fastest-to-slowest per stage per item. A default with no reason gets overridden on taste
-  - [ ] The BAD REASONING spelled out verbatim, not just the good. "I need to flatten the results first", "the stages are conceptually separate", and "it is cleaner code" are the three arguments that actually produce a wrong barrier, and an author recognizes its own reasoning in a way it does not recognize an abstract rule
-  - [ ] A SMELL TEST — a concrete code shape the author can match its own draft against (a =parallel=, a pure transform, another =parallel=) with the rewrite named
-  - [ ] Named QUALITY PATTERNS with the failure each one answers: adversarial verify with a refute-by-default prior (identically-prompted verifiers produce correlated errors, so agreement is nearly uninformative), perspective-diverse verifiers where a finding can fail in more than one way, loop-until-dry for unknown-size discovery (fixed counts miss the tail), and no silent caps (a bounded pass must log what it dropped, or "top 10" reads as "all of them")
-- [ ] The prompt says explicitly that the example set is not exhaustive and a novel shape is permitted, since the same worked examples that make an author effective also make it converge on them
+- [X] The authoring Manager is launched in a workspace with =@agent-harbor/sdk= and =@agent-harbor/workflow-sdk= INSTALLED and =ah-lib/loops/= checked out — =ah-lib/loops/program/workspace.ts=. The workspace is =.ah/program-authoring/=: the two packages are junctioned (falling back to a copy) into its =node_modules/@agent-harbor/=, the whole shipped loop directory is copied to =loops/=, and a =package.json= declares both. Resolution is asserted the way the authored program will experience it — Node's own resolver, from a file in the workspace — not by a directory check, which a broken link would also satisfy.
+- [X] The authoring prompt's standing instruction is choose then adapt then author, in that order, and names the shipped loops as the first place to look — the ordering is asserted on the rendered document's byte offsets, not on the presence of three words.
+- [X] The example set spans the intended space — single-shot, curated-backlog, review-fan-out, research-first. Each shape names REAL shipped files and the test checks both directions: the file exists in the checkout AND the guidance names it, so a loop that moves takes the guidance with it rather than leaving a pointer to nothing.
+- [X] Authored loops express their plan as a task graph (M16) rather than in-process control flow — stated in the guidance with the reason (a plan in a call stack does not survive the Manager restart that a long-horizon loop will get), and asserted end to end on the graph the server persisted from an authored program.
+- [X] The prompt and at least one example make the TWO false imports explicit. In the guidance: "A node is NOT a pure function of its inputs" (agents mutate a shared workspace; nodes that must not overlap need an edge even when neither reads the other's result) and "A retry is NOT free" (naming pushed a commit, opened a pull request, sent a notification, and the rule that a node acting outward keeps the default =fail=). In a worked example: =ah-lib/loops/milestone-execution.ts= now states both where they actually bite — its reviewers overlap in ONE working copy and are safe only because none of them edits the tree, and its =ah milestone complete= refusal path deliberately does not re-run.
+- [X] The authored program is written to the SESSION workspace, never to a repo-committed path, and runs under the same credential policy as any other loop. Three mechanisms, because refusing a repository whose ignore rules do not cover =.ah/= would be correct and useless: the authoring workspace writes its own =.gitignore= holding =*= BEFORE anything lands in it, so the property holds by construction; =trackedPathObjection= still refuses a path git already TRACKS, which no ignore rule can undo; and =credentialObjection= refuses a program whose source contains the VALUE of =AH_SDK_TOKEN= or =AH_API_KEY= (the names are expected — reading them from the environment is what the prompt asks for).
+- [X] The prompt is derived from the same material as the shipped loop-design guidance rather than written separately — =ah-lib/workflows/fragments/loop-design.md= is one file with two readers: the authoring prompt splices it in whole, and =crates/ah-cli/src/manager.rs='s =load_harness_context= hands the same file to the transparent-mode Manager. The test asserts the rendered prompt CONTAINS the fragment verbatim, so an edit to either reader cannot silently fork it.
+- [X] The prompt is written as DESIGN GUIDANCE, not as an API reference, and carries the four things that distinguish the two:
+  - [X] A stated DEFAULT with its reason — "Default to =sdk.pipeline=", with the wall-clock argument (durations vary by an order of magnitude; a barrier costs fastest-to-slowest per stage, per round) rather than a bare rule
+  - [X] The BAD REASONING spelled out verbatim — "I need to flatten the results first", "The stages are conceptually separate", "It is cleaner code", each with why it is wrong. Asserted as exact strings, so paraphrasing them away fails the test
+  - [X] A SMELL TEST — the concrete =parallel= / pure transform / =parallel= code shape, with the rewrite named (=sdk.pipeline(items, implStage, reviewStage)=) and the counter-case that should stay a barrier
+  - [X] Named QUALITY PATTERNS with the failure each answers — adversarial verify with a refute-by-default prior (correlated errors), perspective-diverse verifiers (shared blind spot), loop-until-dry (a fixed count misses the tail), no silent caps ("top 10" is indistinguishable from "all of them"). Each is paired with a shipped realisation, so none of them is advice with no implementation
+- [X] The prompt says explicitly that the example set is not exhaustive and a novel shape is permitted
 
 *** Verification
-- [ ] E2E test: =--loop program= on a task whose shape matches a shipped loop results in that loop being CHOSEN or adapted, not reimplemented — asserted on the authored program's content, not on the run's success
-- [ ] E2E test: the authored program calls only endpoints that exist; a call to a non-existent one fails the test rather than being retried
-- [ ] Test: every SDK package the prompt references resolves in the authoring workspace (the regression: the prompt names a package the workspace does not install)
-- [ ] E2E test: given a task whose implementation node has an outward-facing side effect, the authored program does NOT put =onFailure: retry= on it. This is the concrete form of the false-import hazard and the reason it is a test rather than a prompt line — the mistake is invisible until the second push
-- [ ] SECURITY test: the authored program is not written to a git-tracked path and carries no credential
-- [ ] E2E test: on a task with items of deliberately unequal duration, the authored program pipelines rather than putting a barrier between stages — the default from the prompt reaching the output, asserted on the emitted graph's edges rather than on the prose
-- [ ] E2E test: on a task calling for verification, the authored program's verifiers are prompted to REFUTE rather than to confirm or to agree. The failure this catches is the plausible one — N confirming verifiers look like rigor and are nearly uninformative
-- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+All of the below were RUN and observed. =loop-modes-e2e= filtered to
+=test(/program/)=: **9 tests run: 9 passed, 104 skipped** in 47.9s (no
+tracked skips were recorded, so all nine executed rather than being
+skipped for a missing agent). =ah-lib= vitest: **118 passed** over 10
+files, of which =tests/program-authoring.test.ts= is **23 passed**.
+=ah-cli= =test(/transparent/)=: **6 tests run: 6 passed**.
+
+An INDEPENDENT pass re-ran all three against a freshly rebuilt =ah= and
+=llm-api-proxy= — the first run had been made against a =target/debug/ah.exe=
+that predated the =manager.rs= change, which proves nothing about it — and
+reproduced every count (=test(/program/)= 9/9 in 48.9s with no skip record
+written by the run, =ah-lib= 118/118, =test(/transparent/)= 6/6). It also
+checked the hand-over the milestone rests on the way a reader would doubt it:
+a workspace prepared by =prepareAuthoringWorkspace= into a scratch directory,
+then a real ESM =import '@agent-harbor/sdk'= run by =node= from a file in it,
+which resolved through the junction rather than merely finding a directory.
+Three of the four discriminating failures below were reproduced verbatim; the
+fourth is corrected in place. A full =ah-cli= regression is 2502 run, 7 failed
+— all 7 fail identically with =manager.rs= and =implement.rs= reverted to HEAD
+(AgentFS/WinFsp sandbox and =get_session_diff= cases), so none is this work's.
+- [X] E2E test: =--loop program= on a task whose shape matches a shipped loop results in that loop being CHOSEN or adapted, not reimplemented — asserted on the authored program's content, not on the run's success. =program_mode_authors_a_pipelined_graph_that_refutes= reads =.ah/program-authoring/task-loop.mjs= off disk and requires it to name =loops/milestone-execution.ts=, the shipped review-fan-out loop it adapted, and to import =@agent-harbor/sdk= while NOT mentioning =AH_SDK_BASE_URL= — a program hand-rolling HTTP against the base URL is the shape M18 exists to remove
+- [X] E2E test: the authored program calls only endpoints that exist; a call to a non-existent one fails the test rather than being retried. Asserted by the call SUCCEEDING and being observable server-side: the program's =sdk.putGraph= prints =SUBMITTED GRAPH with 4 nodes= and the server persists =.ah/graph/graph.json=. There is no =catch= and no retry in the program, so a route that is not there is a thrown =SdkError=, a non-zero exit and a failed run
+- [X] Test: every SDK package the prompt references resolves in the authoring workspace (the regression: the prompt names a package the workspace does not install) — =ah-lib/tests/program-authoring.test.ts=, both directions: the names are SCRAPED OUT OF THE RENDERED PROMPT and each must resolve through Node's own resolver from a file in the workspace, and the declared set must appear in the prompt. A prompt that grew a new import and a workspace that stopped installing one each fail it. A second case pins the resolution point to the ARTIFACT'S OWN DIRECTORY, because =import= walks up from the importing file and a =node_modules= one level away would satisfy a directory check and fail at =ERR_MODULE_NOT_FOUND= on the first run
+- [X] E2E test: given a task whose implementation node has an outward-facing side effect, the authored program does NOT put =onFailure: retry= on it. Read off the PERSISTED graph, per node, together with its counterpart — the reviewer nodes MUST be =retry=, because "never retry" would be the wrong lesson and a test that only forbade it would pass a program that had learned it
+- [X] SECURITY test: the authored program is not written to a git-tracked path and carries no credential — =the_authored_program_is_not_a_repository_file_and_carries_no_credential=. Three assertions on the run's own workspace: =git check-ignore= claims the artifact, =git ls-files= lists nothing under the authoring directory, and =git status --porcelain= shows nothing there; then the artifact's bytes carry no JWT (=eyJ=) or =ahk_= string while still READING =process.env.AH_SDK_TOKEN=
+- [X] E2E test: on a task with items of deliberately unequal duration, the authored program pipelines rather than putting a barrier between stages — the default from the prompt reaching the output, asserted on the emitted graph's edges rather than on the prose. Two milestones in, four nodes out, and =review-M0.dependsOn == ["impl-M0"]= exactly; separately, NO node joins on more than one =impl-*=, which is the barrier stated as a shape rather than as a specific wrong edge set
+- [X] E2E test: on a task calling for verification, the authored program's verifiers are prompted to REFUTE rather than to confirm or to agree — asserted on the reviewer nodes' prompts AS THE SERVER STORED THEM
+- [X] Scenario-driven only — no real provider (campaign test policy, M14). =implement-program-graph.yaml= runs against the real =llm-api-proxy= mock with the real =claude= binary; the graph's own nodes are answered by ONE role definition each, instantiated per milestone by =${match:milestone}= (M20), so the fan-out width comes from the plan rather than from the fixture. The unit-level cases reach no provider at all
+
+*** Discriminating failures — each new test was seen to FAIL before the change
+Recorded because M21's security test passed under the pre-fix rule and
+therefore proved nothing.
+- =ah-lib/tests/program-authoring.test.ts= (23 cases): against the stashed tree the suite does not even load — =Cannot find module '../loops/program/workspace.js'=, because the module under test is new. With the new plumbing present but the OLD prompt and no guidance fragment: **15 failed of 23**. That is every case that reads the rendered prompt or the guidance file; the 8 that still pass are the ones that read neither — package resolution from the artifact's own directory, the dry-run preview, the worked example in =milestone-execution.ts=, and the five security cases. An earlier revision of this line claimed **21 failed of 21**; an independent pass could not reproduce that against the committed test file and it is corrected here
+- =program_mode_authors_a_pipelined_graph_that_refutes=: with =ARTIFACT= reverted to =HEAD='s =.ah/task-loop.mjs= and nothing else changed — **1 test run: 0 passed, 1 failed**, on =refusing to author or run a loop program … `.ah/task-loop.mjs` is not ignored by git=. That is the pre-change path failing the property the milestone names, from inside the campaign
+- =the_authored_program_is_not_a_repository_file_and_carries_no_credential=: with the =excludeFromGit(root)= call removed and nothing else changed — **1 test run: 0 passed, 1 failed**, on the same refusal at =.ah/program-authoring/task-loop.mjs=. A bare =git init= is what the harness makes because it is what a repository looks like before it has heard of this tool, and it ignores nothing
+- =transparent_mode_gets_the_same_loop_design_guidance_the_authoring_prompt_does=: with the one =workflow_files= entry removed — **1 test run: 0 passed, 1 failed**: "the shipped loop-design guidance must reach the transparent-mode Manager"
+
+*** Open items
+- [ ] The E2E is driven by =claude= only. The five-agent matrix covers =loop_mode_implement_program_*= (all five passed), but the graph case is a single =#[test]=. Widening it to the matrix is a cost decision rather than a coverage gap in the property, and it is left unmade rather than made silently
+- [ ] The authored program in =implement-program-graph.yaml= waits for the graph to reach a terminal state on a 90-second bound and then proceeds regardless. Every assertion reads the submitted PLAN under =graph.nodes=, which is persisted at =putGraph= time, so none of them depends on the nodes finishing — but a run in which they did not finish would still pass, and that is not asserted either way. What the nodes actually do is not in question: an independent pass read the sibling =nodes= array (the node STATES, which the same file carries and which =readGraph= advances) out of a finished run and found all four =succeeded=, each with its own =sessionId=. Asserting it is a two-line change; it is left unmade because the wait is time-bounded and the suite already has a contention-flake population, so the assertion would convert a slow scheduler into a red test
 
 *** Implementation Details
 The pairing of the two directories is the mechanism, not decoration:

@@ -883,15 +883,16 @@ fn drive_implement_program(agent: &str) {
     // what the Manager wrote — and its provenance is recorded before it runs, so
     // a later run can tell it apart from a file of unknown origin.
     assert!(
-        t.exists(".ah/task-loop.mjs"),
+        t.exists(".ah/program-authoring/task-loop.mjs"),
         "the authored program must be persisted where a human can read it"
     );
     assert!(
-        t.exists(".ah/task-loop.provenance.json"),
+        t.exists(".ah/program-authoring/task-loop.provenance.json"),
         "the loop must record what it authored, and for which campaign"
     );
     assert!(
-        t.read(".ah/task-loop.provenance.json").contains("plan.milestones.org"),
+        t.read(".ah/program-authoring/task-loop.provenance.json")
+            .contains("plan.milestones.org"),
         "the provenance record must name the campaign the program was authored for"
     );
     // Authored, therefore trusted: no `--allow-unverified-program` was passed and
@@ -977,8 +978,8 @@ console.log('args:', process.argv.slice(2).join(' '));
 
 /// A program of unknown provenance is REFUSED rather than run.
 ///
-/// `.ah/task-loop.mjs` is an ordinary path in the workspace: a program committed
-/// to the repository, or left behind by a different campaign, sits exactly
+/// `.ah/program-authoring/task-loop.mjs` is an ordinary path in the workspace: a
+/// program committed to the repository, or left behind by a different campaign, sits exactly
 /// there — and `--loop program` runs whatever it finds with this run's live
 /// task-scoped SDK credential. So an artifact the loop cannot show it authored
 /// for THIS campaign does not run until the operator says so.
@@ -993,9 +994,13 @@ fn program_mode_refuses_an_artifact_it_did_not_author() {
 
     std::fs::write(t.workspace().join("plan.milestones.org"), IMPLEMENT_PLAN)
         .expect("write the plan");
-    std::fs::create_dir_all(t.workspace().join(".ah")).expect("create .ah");
-    std::fs::write(t.workspace().join(".ah/task-loop.mjs"), AUTHORED_PROGRAM)
-        .expect("plant a foreign loop program");
+    std::fs::create_dir_all(t.workspace().join(".ah/program-authoring"))
+        .expect("create the authoring workspace");
+    std::fs::write(
+        t.workspace().join(".ah/program-authoring/task-loop.mjs"),
+        AUTHORED_PROGRAM,
+    )
+    .expect("plant a foreign loop program");
 
     let (stdout, stderr, ok) = t.run_ah(&[
         "implement",
@@ -1042,9 +1047,13 @@ fn program_mode_runs_the_authored_loop_with_the_campaign_environment() {
 
     std::fs::write(t.workspace().join("plan.milestones.org"), IMPLEMENT_PLAN)
         .expect("write the plan");
-    std::fs::create_dir_all(t.workspace().join(".ah")).expect("create .ah");
-    std::fs::write(t.workspace().join(".ah/task-loop.mjs"), AUTHORED_PROGRAM)
-        .expect("pre-author the loop program");
+    std::fs::create_dir_all(t.workspace().join(".ah/program-authoring"))
+        .expect("create the authoring workspace");
+    std::fs::write(
+        t.workspace().join(".ah/program-authoring/task-loop.mjs"),
+        AUTHORED_PROGRAM,
+    )
+    .expect("pre-author the loop program");
 
     let (stdout, stderr, ok) = t.run_ah(&[
         "implement",
@@ -1088,6 +1097,316 @@ fn program_mode_runs_the_authored_loop_with_the_campaign_environment() {
     // Still no prompt at the agent-CLI seam: the authoring turn was skipped, and
     // nothing else in this mode reaches an agent binary.
     assert!(t.prompt_trace().is_empty(), "{}", t.prompt_trace());
+}
+
+/// Run `git` in a workspace and hand back its status and stdout.
+fn git_in(workspace: &std::path::Path, args: &[&str]) -> (bool, String) {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(workspace)
+        .output()
+        .expect("run git in the workspace");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+    )
+}
+
+/// SECURITY: the authored program is a run artifact, not a repository file.
+///
+/// Two failures, and the second is the one M11 found in this mode. A generated
+/// program that git would carry becomes a program every later checkout of that
+/// repository runs — with THAT run's task-scoped credential, because the loop
+/// hands whatever is at the path the live environment. And a program holding a
+/// credential of its own leaves it on disk long after the run that minted it.
+///
+/// The discriminating half is the ignore rule. A bare `git init` — which is what
+/// this harness makes, because it is what a real repository looks like before it
+/// has heard of this tool — ignores nothing, so before the authoring workspace
+/// wrote its own `.gitignore` the artifact was an untracked file one `git add -A`
+/// away from the repository. Refusing such a repository would have been correct
+/// and useless; writing the rule is the fix, and this is what asserts it.
+#[test]
+fn the_authored_program_is_not_a_repository_file_and_carries_no_credential() {
+    require_agent!("claude", Seam::Ask);
+    let t = setup("claude", "implement-milestone-status.yaml");
+
+    std::fs::write(t.workspace().join("plan.milestones.org"), IMPLEMENT_PLAN)
+        .expect("write the plan");
+    std::fs::create_dir_all(t.workspace().join(".ah/program-authoring"))
+        .expect("create the authoring workspace");
+    std::fs::write(
+        t.workspace().join(".ah/program-authoring/task-loop.mjs"),
+        AUTHORED_PROGRAM,
+    )
+    .expect("pre-author the loop program");
+
+    let (stdout, stderr, ok) = t.run_ah(&[
+        "implement",
+        "--file",
+        "plan.milestones.org",
+        "--loop",
+        "program",
+        "--allow-unverified-program",
+    ]);
+    assert!(ok, "the authored program run failed:\n{stdout}\n{stderr}");
+
+    let artifact_rel = ".ah/program-authoring/task-loop.mjs";
+    let (ignored, _) = git_in(
+        t.workspace(),
+        &["check-ignore", "--quiet", "--", artifact_rel],
+    );
+    assert!(
+        ignored,
+        "the authored program must be unrepresentable in a commit; \
+         `git check-ignore` did not claim {artifact_rel}"
+    );
+    let (_, tracked) = git_in(t.workspace(), &["ls-files", "--", ".ah/program-authoring"]);
+    assert!(
+        tracked.trim().is_empty(),
+        "nothing under the authoring workspace may be tracked; git listed:\n{tracked}"
+    );
+    let (_, dirty) = git_in(
+        t.workspace(),
+        &["status", "--porcelain", "--", ".ah/program-authoring"],
+    );
+    assert!(
+        dirty.trim().is_empty(),
+        "the authoring workspace must not show up as a repository change; git said:\n{dirty}"
+    );
+
+    // …and no credential in the file itself. The names are expected — a program
+    // is supposed to read them from the environment — so this looks for the
+    // VALUES' shapes: the SDK token is a JWT, and the API key an `ahk_` string.
+    let program = t.read(artifact_rel);
+    assert!(
+        !program.contains("eyJ") && !program.contains("ahk_"),
+        "the authored program carries what looks like a credential:\n{program}"
+    );
+    assert!(
+        program.contains("process.env.AH_SDK_TOKEN"),
+        "…and it must still READ the credential from the environment:\n{program}"
+    );
+}
+
+/// A two-milestone plan of deliberately unequal cost.
+///
+/// Unequal is the point: it is the input under which a barrier between the
+/// stages costs something, and therefore the input under which "the authored
+/// program pipelines" is a claim rather than a coincidence.
+const IMPLEMENT_PLAN_TWO: &str = r#"#+TITLE: Probe
+
+* Document
+  :PROPERTIES:
+  :next_steps: Begin M0
+  :last_updated: 2026-08-15
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Observe the milestone status transition
+  :related_specs:
+  :END:
+
+  Context.
+
+* Milestones
+
+** M0: Bootstrap
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [x] Nothing to do
+
+*** Verification
+    - test_name: test_nothing
+      description: nothing to run
+      status: passed
+
+** M1: Follow-up
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [x] Nothing to do either
+
+*** Verification
+    - test_name: test_nothing_again
+      description: nothing to run
+      status: passed
+"#;
+
+/// The graph the authored program submitted, as the SERVER persisted it.
+///
+/// Read off `.ah/graph/graph.json` rather than off the program's own output.
+/// The scenario supplies the program's source, so anything the program PRINTS is
+/// this repository's text read back to itself; what the server wrote after
+/// validating and accepting the plan is not
+/// (`E2E-Orchestration-SDK-Testing-Design.md` §"The assertion surface").
+fn submitted_graph(t: &LoopModeTest) -> serde_json::Value {
+    let raw = t.read(".ah/graph/graph.json");
+    serde_json::from_str::<serde_json::Value>(&raw).expect("the persisted graph must be JSON")
+}
+
+/// `--loop program` on a task that matches a shipped loop: the loop is CHOSEN
+/// and adapted, its plan is a graph, and the graph pipelines.
+///
+/// Four properties of M18, each asserted on an artifact rather than on prose:
+///
+/// 1. **A shipped loop was chosen or adapted, not reimplemented.** Asserted on
+///    the authored program's content — it names the loop it came from.
+/// 2. **It calls only endpoints that exist.** Asserted by the call SUCCEEDING:
+///    `sdk.putGraph` against a route that is not there throws, the program exits
+///    non-zero, and the run fails. There is no retry to hide it behind, which is
+///    the shape the raw-HTTP prompt used to produce.
+/// 3. **It pipelines rather than barriering.** Asserted on the persisted graph's
+///    EDGES: each review depends on its own implementation and on nothing else.
+///    A barrier is the same node set with a different edge set, so the node list
+///    alone would not tell the two apart.
+/// 4. **Verifiers are prompted to REFUTE.** Asserted on the reviewer nodes'
+///    prompts as the server stored them. N confirming verifiers look like rigor
+///    and are nearly uninformative, which is why this is a test and not a
+///    prompt line.
+///
+/// …and the false-import rule in its concrete form: the implementation node
+/// pushes a commit, so it must NOT carry `onFailure: retry`. The mistake is
+/// invisible until the second push.
+#[test]
+fn program_mode_authors_a_pipelined_graph_that_refutes() {
+    require_agent!("claude", Seam::SessionEdit);
+    let t = setup("claude", "implement-program-graph.yaml");
+    std::fs::write(
+        t.workspace().join("plan.milestones.org"),
+        IMPLEMENT_PLAN_TWO,
+    )
+    .expect("write the plan");
+
+    let (stdout, stderr, ok) = t.run_ah(&[
+        "implement",
+        "--file",
+        "plan.milestones.org",
+        "--loop",
+        "program",
+        "--agent",
+        "claude",
+    ]);
+    let trace = t.prompt_trace();
+    assert!(ok, "{stdout}\n{stderr}\n--- prompts seen ---\n{trace}");
+
+    // 1. The Manager was handed the shipped loops and used one.
+    let program = t.read(".ah/program-authoring/task-loop.mjs");
+    assert!(
+        program.contains("loops/milestone-execution.ts"),
+        "the authored program must name the shipped loop it adapted:\n{program}"
+    );
+    // The typed package, not a URL and a bearer token. A program written against
+    // raw HTTP is the one that invents routes.
+    assert!(
+        program.contains("from '@agent-harbor/sdk'"),
+        "the authored program must import the typed SDK:\n{program}"
+    );
+    assert!(
+        !program.contains("AH_SDK_BASE_URL"),
+        "an authored program hand-rolling HTTP against the base URL is the defect \
+         M18 exists to fix:\n{program}"
+    );
+
+    // 2. Every SDK call it made reached a route that exists. `putGraph` is the
+    //    one that would 404; the program does not catch, so a missing route is a
+    //    failed run rather than a retry.
+    assert!(
+        stdout.contains("SUBMITTED GRAPH with 4 nodes"),
+        "the authored program's graph must have reached the server:\n{stdout}"
+    );
+    assert!(
+        t.exists(".ah/graph/graph.json"),
+        "the server must have persisted the submitted plan"
+    );
+
+    let document = submitted_graph(&t);
+    let nodes = document["graph"]["nodes"].as_array().expect("the plan's node list");
+    let by_id = |id: &str| -> serde_json::Value {
+        nodes
+            .iter()
+            .find(|n| n["id"] == id)
+            .unwrap_or_else(|| panic!("no node {id} in {document:#}"))
+            .clone()
+    };
+    // The width came from the PLAN, not from the scenario: two milestones, two
+    // stages, four nodes.
+    assert_eq!(nodes.len(), 4, "graph was {document:#}");
+
+    // 3. The edges. Each review depends on its own implementation and nothing
+    //    else — under a barrier every review would depend on every
+    //    implementation, and M0's review would wait for M1's.
+    for milestone in ["M0", "M1"] {
+        let review = by_id(&format!("review-{milestone}"));
+        let depends: Vec<&str> = review["dependsOn"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            depends,
+            vec![format!("impl-{milestone}")],
+            "review-{milestone} must depend on its own implementation and nothing else; \
+             graph was {document:#}"
+        );
+    }
+    for node in nodes {
+        let depends = node["dependsOn"].as_array().unwrap();
+        let implementation_deps =
+            depends.iter().filter(|d| d.as_str().unwrap().starts_with("impl-")).count();
+        assert!(
+            implementation_deps <= 1,
+            "node {} joins on {implementation_deps} implementations — that is the barrier: \
+             {document:#}",
+            node["id"]
+        );
+    }
+
+    // 4. The verifiers were told to refute, not to confirm.
+    for milestone in ["M0", "M1"] {
+        let prompt = by_id(&format!("review-{milestone}"))["prompt"].as_str().unwrap().to_string();
+        assert!(
+            prompt.contains("Refute"),
+            "review-{milestone} must be prompted to refute; its prompt was:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("Do not confirm"),
+            "…and told explicitly not to confirm; its prompt was:\n{prompt}"
+        );
+    }
+
+    // The false import, in the form that is invisible until the second push.
+    for milestone in ["M0", "M1"] {
+        let implementation = by_id(&format!("impl-{milestone}"));
+        assert_ne!(
+            implementation["onFailure"], "retry",
+            "impl-{milestone} pushes a commit, so a retry pushes it twice: {document:#}"
+        );
+        // And its counterpart: a node whose only output is its result MAY retry,
+        // so the rule read as "never retry" would be the wrong lesson.
+        assert_eq!(
+            by_id(&format!("review-{milestone}"))["onFailure"],
+            "retry",
+            "a review produces only its result and is the case retry is FOR: {document:#}"
+        );
+    }
+
+    let plan = t.read("plan.milestones.org");
+    assert_eq!(
+        plan.matches(":status: completed").count(),
+        2,
+        "both milestones must go through the closure gate; plan was:\n{plan}"
+    );
+
+    t.assert_only_the_named_agent_spoke();
 }
 
 // ---------------------------------------------------------------------------
@@ -1545,8 +1864,11 @@ console.log('ASK SCHEMA DRIVER DONE');
 fn ask_with_a_declared_schema_validates_repairs_and_reports_the_provider_that_cannot() {
     require_agent!("claude", Seam::Ask);
     let t = setup("claude", "ask-schema.yaml");
-    std::fs::write(t.workspace().join("ask-schema-driver.mjs"), ASK_SCHEMA_DRIVER)
-        .expect("write the ask driver");
+    std::fs::write(
+        t.workspace().join("ask-schema-driver.mjs"),
+        ASK_SCHEMA_DRIVER,
+    )
+    .expect("write the ask driver");
 
     t.run_ah_ok(&["exec", "ask-schema-driver.mjs", "claude"]);
 
@@ -1578,7 +1900,10 @@ fn ask_with_a_declared_schema_validates_repairs_and_reports_the_provider_that_ca
     }
 
     let ok = sole_result("ok");
-    assert!(ok["error"].is_null(), "in-shape answer carried an error: {ok}");
+    assert!(
+        ok["error"].is_null(),
+        "in-shape answer carried an error: {ok}"
+    );
     assert_eq!(ok["value"]["category"].as_str(), Some("flake"), "{ok}");
 
     let repaired = sole_result("repair");

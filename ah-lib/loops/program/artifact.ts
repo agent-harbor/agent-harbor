@@ -2,7 +2,8 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: Apache-2.0
  *
- * When `--loop program` may run the artifact it finds at `.ah/task-loop.mjs`.
+ * When `--loop program` may run the artifact it finds at
+ * `.ah/program-authoring/task-loop.mjs`.
  *
  * The mode's shape is "the Manager authors a deterministic loop program, and
  * that program then runs" (`specs/Public/Adaptive-Execution-Loops.milestones.org`
@@ -23,6 +24,7 @@
  * to run the whole campaign — the same split `smart/implement-decision.ts` makes.
  */
 
+import { spawnSync } from 'child_process';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -114,6 +116,96 @@ export function reuseObjection(provenance: Provenance | null, campaign: string):
 /** Whether an artifact has been edited since the loop authored it. */
 export function hasBeenEdited(provenance: Provenance | null, source: string): boolean {
   return provenance !== null && provenance.sha256 !== digestOf(source);
+}
+
+/**
+ * The environment variables whose VALUES are live credentials for this run.
+ *
+ * Only the values are secret; the names are in the prompt on purpose, because a
+ * program is supposed to read them from the environment rather than hold them.
+ */
+const CREDENTIAL_ENV = ['AH_SDK_TOKEN', 'AH_API_KEY'];
+
+/**
+ * Why an authored program may not be persisted or run, or `null` when it may.
+ *
+ * The `program` mode defect M11 found is a live credential ending up in a file:
+ * the artifact is written into the workspace and read by whoever can read the
+ * workspace, so a Manager that helpfully inlined `AH_SDK_TOKEN` rather than
+ * reading it at run time would leave the task's credential on disk — and, in a
+ * repository whose ignore rules do not cover it, in a commit.
+ *
+ * The check is on the VALUE, not on the name. A program that says
+ * `process.env.AH_SDK_TOKEN` is doing exactly what it was told to do; a program
+ * whose source contains what that variable currently holds is not.
+ *
+ * Short values are ignored rather than matched, because a credential of two or
+ * three characters is a test fixture and matching it would reject any program
+ * containing that substring anywhere.
+ */
+export function credentialObjection(
+  source: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  for (const name of CREDENTIAL_ENV) {
+    const value = env[name];
+    if (value && value.length >= 8 && source.includes(value)) {
+      return (
+        `it embeds the literal value of ${name}. Read it from the environment the engine ` +
+        `exports (\`process.env.${name}\`) instead — the value in a file outlives the run ` +
+        'that minted it'
+      );
+    }
+  }
+  return null;
+}
+
+/**
+ * Whether git in `workspace` would carry `target` into a commit.
+ *
+ * Two questions, because they fail differently. A path git already TRACKS is in
+ * the repository now; a path git merely does not ignore is one `git add -A`
+ * away from being in it. Both are refusals for a file this loop is about to
+ * fill with a generated program and hand a task-scoped credential to.
+ *
+ * A workspace that is not a repository at all has nothing to commit to, and
+ * `null` is the honest answer there rather than a refusal.
+ */
+export function trackedPathObjection(workspace: string, target: string): string | null {
+  const relative = path.relative(workspace, target).split(path.sep).join('/');
+  const git = (args: string[]): { status: number | null } =>
+    spawnSync('git', args, { cwd: workspace, encoding: 'utf8' });
+
+  const inRepo = git(['rev-parse', '--is-inside-work-tree']);
+  if (inRepo.status !== 0) return null;
+
+  if (git(['ls-files', '--error-unmatch', '--', relative]).status === 0) {
+    return `\`${relative}\` is tracked by git, so the authored program would be committed`;
+  }
+  if (git(['check-ignore', '--quiet', '--', relative]).status !== 0) {
+    return (
+      `\`${relative}\` is not ignored by git, so the authored program would be swept into ` +
+      "the campaign's own commits"
+    );
+  }
+  return null;
+}
+
+/**
+ * Make the authoring directory unrepresentable in a commit, by construction.
+ *
+ * Refusing a workspace whose ignore rules do not cover `.ah/` would be correct
+ * and useless: it would break every repository that has not heard of this tool,
+ * over a file this tool creates. Writing the rule is the fix — a `.gitignore`
+ * holding `*` ignores the whole directory including itself, and git honours a
+ * `.gitignore` that its own rules ignore.
+ */
+export function excludeFromGit(dir: string): void {
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, '.gitignore'),
+    '# The authored loop program is a run artifact, never a repository file.\n*\n',
+  );
 }
 
 /**
