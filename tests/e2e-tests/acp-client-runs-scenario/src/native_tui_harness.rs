@@ -7178,7 +7178,22 @@ impl NativeTuiHarness {
     async fn kill_agent(&self) -> Result<()> {
         // If using recorder, kill the recorder instead of the PTY child
         if self.use_recorder {
-            return self.kill_recorder().await;
+            let recorder_result = self.kill_recorder().await;
+            // ...but the recorder is ITSELF spawned in a PTY: the spawn path
+            // sets `pty_child` and `pty_output_thread` together, and
+            // `kill_recorder` only owns `self.recorder`. Returning early here
+            // stranded all four PTY handles — the reader thread was never
+            // stopped, joined, or cleared, leaking it for the harness's
+            // lifetime. On Windows that was EVERY run: the ConPTY workaround
+            // forces recorder mode for every agent except OpenCode/Grok.
+            let pty_result = self.release_pty_handles();
+            return match (recorder_result, pty_result) {
+                (Ok(()), Ok(())) => Ok(()),
+                (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+                (Err(recorder), Err(pty)) => {
+                    Err(anyhow::anyhow!("recorder: {recorder:#}; pty: {pty:#}"))
+                }
+            };
         }
 
         // Take every owned handle up front so teardown continues even when one
@@ -7278,6 +7293,41 @@ impl NativeTuiHarness {
         self.drain_pty_output();
         if !failures.is_empty() {
             anyhow::bail!("direct PTY agent cleanup failed: {}", failures.join("; "));
+        }
+        Ok(())
+    }
+
+    /// Release the PTY handles this harness owns and join the output reader.
+    ///
+    /// Used by the recorder path, where process termination is `kill_recorder`'s
+    /// job and only the PTY plumbing is left. The ORDER mirrors the direct-PTY
+    /// path and is load-bearing: signal the reader, then drop the master (which
+    /// is what releases a ConPTY read blocked in the reader thread), and only
+    /// then join. Joining first would deadlock on Windows. Draining last keeps
+    /// the child's final paint in the diagnostics.
+    fn release_pty_handles(&self) -> Result<()> {
+        let child = self.pty_child.lock().unwrap().take();
+        let master = self.pty_master.lock().unwrap().take();
+        let writer = self.pty_writer.lock().unwrap().take();
+        let reader_thread = self.pty_output_thread.lock().unwrap().take();
+
+        if let Some(reader_thread) = reader_thread.as_ref() {
+            reader_thread.request_stop();
+        }
+        drop(child);
+        drop(master);
+        drop(writer);
+
+        let mut failures = Vec::new();
+        if let Some(reader_thread) = reader_thread {
+            // Never drop a live JoinHandle: that detaches the thread.
+            if let Err(error) = reader_thread.join() {
+                failures.push(format!("join PTY output reader: {error:#}"));
+            }
+        }
+        self.drain_pty_output();
+        if !failures.is_empty() {
+            anyhow::bail!("recorder PTY cleanup failed: {}", failures.join("; "));
         }
         Ok(())
     }
@@ -8301,7 +8351,7 @@ mod tests {
         // silently compared against a THIRD spelling, turning a canonicalize
         // failure into a confusing key mismatch. `dunce` so the key matches the
         // ordinary `C:\...` spelling Codex writes, not `\\?\C:\...`.
-        let canonical_workspace = dunce::canonicalize(&workspace).with_context(|| {
+        let canonical_workspace = dunce::canonicalize(workspace).with_context(|| {
             format!(
                 "canonicalize Codex trust workspace {}; {}",
                 workspace.display(),
@@ -9259,9 +9309,7 @@ mod tests {
     async fn codex_direct_pty_uses_isolated_native_responses_launch() -> Result<()> {
         let log = NativeTuiTestLog::new("codex_direct_pty_uses_isolated_native_responses_launch")?;
         let temp_dir = TempDir::new().context("create Codex direct launch root")?;
-        let workspace = temp_dir
-            .path()
-            .join(metacharacter_workspace_name());
+        let workspace = temp_dir.path().join(metacharacter_workspace_name());
         fs::create_dir_all(&workspace).context("create metacharacter Codex workspace")?;
         let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
         let harness = logged_test_result(
@@ -9909,11 +9957,22 @@ mod tests {
             NativeTuiTestLog::new("direct_pty_cleanup_joins_reader_when_child_cleanup_fails")?;
         let temp_dir = TempDir::new()?;
         let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
-        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+        let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
             .agent_type(AgentType::Codex)
             .working_dir(temp_dir.path().to_path_buf())
             .build()
             .await?;
+        // Pin the DIRECT path: this case injects a synthetic child and asserts
+        // the direct-PTY teardown branch, which exists on every platform.
+        // `build()` computes `windows_needs_recorder || self.use_recorder || …`,
+        // so the builder setter cannot turn recorder mode OFF on Windows — the
+        // field has to be cleared here. Without it, `kill_agent` took the
+        // recorder branch, never called the injected child's failing
+        // `kill`/`wait`, and the case silently stopped exercising its subject.
+        //
+        // The forcing exists for the ConPTY EOF problem when launching a REAL
+        // agent; this harness launches nothing, so that rationale does not apply.
+        harness.use_recorder = false;
 
         let dropped = Arc::new(AtomicBool::new(false));
         let reads = Arc::new(AtomicUsize::new(0));
@@ -11798,10 +11857,42 @@ mod tests {
             return Ok(());
         }
 
-        // A path with a backslash and a space: proves the launch survives the
-        // POSIX re-split intact (an unescaped Windows path would lose its
+        // A path with native separators and a space: proves the launch survives
+        // the POSIX re-split intact (an unescaped Windows path would lose its
         // separators, an unquoted space would split into two argv entries).
-        let js_entry = PathBuf::from(r"D:\install dir\node_modules\pkg\cli.js");
+        //
+        // This must be a REAL file. The pinned-launch branches deliberately
+        // canonicalize the program and require a regular file before creating
+        // any launch state, so that a bad pin leaves the workspace untouched —
+        // a synthetic path fails that validation and the case never reaches the
+        // argv construction it exists to check. `install dir` supplies the
+        // space; the temp root supplies the separators (backslashes on Windows,
+        // where a literal `\` cannot appear in a name at all).
+        let entry_root = TempDir::new().context("create pinned node-wrap fixture root")?;
+        let js_entry = entry_root
+            .path()
+            .join("install dir")
+            .join("node_modules")
+            .join("pkg")
+            .join("cli.js");
+        fs::create_dir_all(js_entry.parent().expect("cli.js has a parent"))
+            .context("create pinned node-wrap fixture tree")?;
+        fs::write(&js_entry, "#!/usr/bin/env node\n")
+            .context("write pinned node-wrap fixture entry")?;
+        // Compare against the canonical spelling the launch reports: a Windows
+        // temp root can carry an 8.3 short component that canonicalization
+        // expands.
+        let js_entry = dunce::canonicalize(&js_entry).with_context(|| {
+            format!(
+                "canonicalize pinned node-wrap fixture {}",
+                js_entry.display()
+            )
+        })?;
+        assert!(
+            js_entry.to_string_lossy().contains("install dir"),
+            "fixture must retain the space-bearing component; js_entry={}",
+            js_entry.display()
+        );
         let launch = ResolvedAgentLaunch::node_wrapped(js_entry.clone());
 
         for (agent_type, auto_answer) in [
@@ -11845,20 +11936,44 @@ mod tests {
             return Ok(());
         }
 
+        // Qwen is deliberately NOT bare-named, on any platform: `pinned_qwen_launch`
+        // resolves it from PATH exactly once and retains the canonicalized
+        // absolute path so every launch surface runs the identical build. The
+        // invariant this case protects is that an ABSENT pin changes nothing —
+        // not that the argv is a bare word — so Qwen's expectation is that same
+        // ambient PATH resolution, which is what "unpinned" means for it.
+        let unpinned_qwen =
+            dunce::canonicalize(which::which("qwen").context("resolve ambient Qwen from PATH")?)
+                .context("canonicalize ambient Qwen")?
+                .to_string_lossy()
+                .into_owned();
+
         for (agent_type, auto_answer, expected) in [
-            (AgentType::Gemini, true, "gemini"),
-            (AgentType::Qwen, true, "qwen"),
-            (AgentType::Copilot, true, "copilot"),
-            (AgentType::Goose, true, AgentType::Goose.binary_name()),
-            (AgentType::Goose, false, AgentType::Goose.binary_name()),
-            (AgentType::OpenCode, true, AgentType::OpenCode.binary_name()),
+            (AgentType::Gemini, true, "gemini".to_string()),
+            (AgentType::Qwen, true, unpinned_qwen.clone()),
+            (AgentType::Copilot, true, "copilot".to_string()),
+            (
+                AgentType::Goose,
+                true,
+                AgentType::Goose.binary_name().to_string(),
+            ),
+            (
+                AgentType::Goose,
+                false,
+                AgentType::Goose.binary_name().to_string(),
+            ),
+            (
+                AgentType::OpenCode,
+                true,
+                AgentType::OpenCode.binary_name().to_string(),
+            ),
         ] {
             let argv = pinned_command_argv(agent_type, auto_answer, None).await?;
             assert_eq!(
                 argv.first().map(String::as_str),
-                Some(expected),
-                "unpinned {agent_type:?} (auto_answer={auto_answer}) must keep its bare name; \
-                 argv={argv:?}"
+                Some(expected.as_str()),
+                "unpinned {agent_type:?} (auto_answer={auto_answer}) must name the ambient build \
+                 exactly as it does without the pinning mechanism; argv={argv:?}"
             );
         }
 
