@@ -410,6 +410,7 @@ pub use models::{
     LoginRequestRecord,
     LoginRequestStore,
     LoginStatus,
+    PersistedStartingPointBacking,
     PublishZfsStartingPointClosure,
     RecordLayer3ProjectImageArtifactParams,
     RecordLayer4BranchStartingPointArtifactParams,

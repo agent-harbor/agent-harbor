@@ -14,23 +14,109 @@
 //!    and JSON output formats are valid.
 //! 2. `test_cli_starting_points_status_warnings` — Tests warning generation
 //!    for stale entries, oversized cache, and healthy cache.
+//! 3. `status_handles_persisted_image_artifact_storage_and_rejects_malformed_rows`
+//!    — Runs the real CLI against valid, malformed, and inconsistent image metadata.
 
 #![allow(clippy::disallowed_methods)] // tests print diagnostics
 
-use std::path::Path;
-use std::process::Command;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 use ah_cli::starting_points::{
     StatusArgs, format_bytes, format_status_json, format_status_text, generate_warnings,
 };
-use ah_domain_types::starting_point::{RepoStorageStats, StorageStats};
+use ah_domain_types::starting_point::{
+    RepoStorageStats, StartingPointArchitecture, StartingPointArtifact, StartingPointArtifactKind,
+    StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind, StorageStats,
+};
 use ah_fs_snapshots::GitProvider;
+use ah_local_db::{
+    Database, PoolConfig, RecordLayer4BranchStartingPointArtifactParams, StartingPointStore,
+    TenantContext,
+};
 use ah_starting_point::{HostFsStartingPointProvider, StartingPointProvider};
 use tempfile::TempDir;
 
 // ---------------------------------------------------------------------------
 // Test helpers
 // ---------------------------------------------------------------------------
+
+struct TestLog {
+    path: PathBuf,
+    file: File,
+}
+
+impl TestLog {
+    fn create(test_name: &str) -> Self {
+        let directory = Path::new("target")
+            .join("test-logs")
+            .join("ah-cli")
+            .join("starting-points-status");
+        std::fs::create_dir_all(&directory).expect("create starting-point status log directory");
+        let path = directory.join(format!(
+            "{test_name}-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .unwrap_or_else(|error| panic!("create unique test log {}: {error}", path.display()));
+        Self { path, file }
+    }
+
+    fn record(&mut self, value: impl AsRef<str>) {
+        writeln!(self.file, "{}", value.as_ref()).expect("write starting-point status test log");
+    }
+
+    fn record_output(&mut self, label: &str, output: &Output) {
+        writeln!(self.file, "\n=== {label} ===").expect("write command output header");
+        writeln!(self.file, "status={}", output.status).expect("write command status");
+        self.file.write_all(b"--- stdout ---\n").expect("write stdout header");
+        self.file.write_all(&output.stdout).expect("write complete command stdout");
+        self.file.write_all(b"\n--- stderr ---\n").expect("write stderr header");
+        self.file.write_all(&output.stderr).expect("write complete command stderr");
+        self.file.write_all(b"\n--- end output ---\n").expect("write output footer");
+    }
+
+    fn context(&mut self) -> String {
+        self.file.flush().expect("flush starting-point status test log");
+        let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        format!("log={} size={} bytes", self.path.display(), size)
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        let _ = self.file.flush();
+        if std::thread::panicking() {
+            let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            eprintln!("test log: {} ({} bytes)", self.path.display(), size);
+        }
+    }
+}
+
+async fn open_status_catalog(path: &Path) -> Database {
+    Database::open(
+        &format!("sqlite:{}", path.display()),
+        &PoolConfig::default(),
+    )
+    .await
+    .expect("open migrated starting-point status catalog")
+}
+
+fn run_status_binary(home: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ah"))
+        .args(["starting-points", "status", "--json"])
+        .env("AH_HOME", home)
+        .env_remove("AH_DEV_MODE")
+        .env_remove("AH_DAEMON_DB_PATH")
+        .output()
+        .expect("run ah starting-points status")
+}
 
 /// Create a temp git repo with an initial commit containing tracked files.
 /// Returns the (`TempDir`, commit_hash) pair.
@@ -63,6 +149,191 @@ fn create_test_repo() -> (TempDir, String) {
     let commit = get_head_commit(repo);
 
     (dir, commit)
+}
+
+/// A production Layer-4 image record must be reported by the real status
+/// command, while missing ownership fields and non-canonical artifact identity
+/// metadata must still fail closed.
+///
+/// @tag starting-points
+/// @tag cli
+/// @spec specs/Public/Session-Starting-Points.plan.org#M65
+#[tokio::test]
+async fn status_handles_persisted_image_artifact_storage_and_rejects_malformed_rows() {
+    let mut log = TestLog::create(
+        "status_handles_persisted_image_artifact_storage_and_rejects_malformed_rows",
+    );
+    let home = TempDir::new().expect("create isolated AH home");
+    let database_path = home.path().join("state.db");
+    let db = open_status_catalog(&database_path).await;
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::for_database(&db, &tenant);
+    let created_at = chrono::DateTime::parse_from_rfc3339("2026-08-19T16:32:44Z")
+        .expect("parse fixed artifact timestamp")
+        .with_timezone(&chrono::Utc);
+    let record = store
+        .record_layer4_branch_starting_point_artifact(
+            &RecordLayer4BranchStartingPointArtifactParams {
+                repo_url: "/workspace/agent-harbor".to_string(),
+                resolved_source_commit: "0e0390650a8e0085cd3cf1835e84821111b70459".to_string(),
+                source_ref: Some("refs/heads/dev".to_string()),
+                recipe_cache_key: "9ebd0ec228f2".to_string(),
+                recipe_name: "agent-harbor".to_string(),
+                mode: "clean".to_string(),
+                parent_artifact_identity:
+                    "sp-artifact-sha256-71fc65d5019edc6550269f8caa2253cb692c1e9fd86bc00097b2bf7b921909a1"
+                        .to_string(),
+                artifact_kind: StartingPointArtifactKind::LocalVmImage,
+                provider: "qemu".to_string(),
+                provider_reference:
+                    "ah-linux-nixos-24.11-agent-harbor-startingpoint-0e0390650a-9ebd0ec228f2"
+                        .to_string(),
+                provider_metadata: std::collections::BTreeMap::from([(
+                    "targetSshUser".to_string(),
+                    "agent".to_string(),
+                )]),
+                execution_environment: StartingPointExecutionEnvironment {
+                    kind: StartingPointExecutionEnvironmentKind::LocalVm,
+                    name: "qemu".to_string(),
+                },
+                architecture: StartingPointArchitecture {
+                    os: "linux".to_string(),
+                    arch: "x86_64".to_string(),
+                    variant: None,
+                },
+                size_bytes: 139_351_490_560,
+                actual_size_bytes: Some(18_000),
+                logical_size_bytes: Some(30_000),
+                build_duration: std::time::Duration::from_millis(644_175),
+                created_at,
+            },
+        )
+        .await
+        .expect("persist realistic Layer-4 image artifact");
+    log.record(format!("database={}", database_path.display()));
+    log.record(format!("record_id={}", record.id));
+    log.record(format!("storage_json={}", record.storage_json));
+    log.record(format!(
+        "artifact_json={}",
+        record.artifact_json.as_deref().expect("artifact JSON persisted")
+    ));
+    drop(store);
+    drop(db);
+
+    let valid_output = run_status_binary(home.path());
+    log.record_output("valid image-backed catalog", &valid_output);
+    let valid_context = log.context();
+    assert!(
+        valid_output.status.success(),
+        "status must accept production image-artifact storage; {valid_context}"
+    );
+    let status: serde_json::Value = serde_json::from_slice(&valid_output.stdout)
+        .unwrap_or_else(|error| panic!("parse status JSON: {error}; {valid_context}"));
+    assert_eq!(
+        status["starting_point_count"], 0,
+        "filesystem totals must not claim image artifacts are branchable snapshots; {valid_context}"
+    );
+    assert_eq!(
+        status["total_size_bytes"], 0,
+        "filesystem size must not include image artifacts; {valid_context}"
+    );
+    assert_eq!(
+        status["image_artifacts"]["artifact_count"], 1,
+        "status must count the persisted image artifact; {valid_context}"
+    );
+    assert_eq!(
+        status["image_artifacts"]["actual_size_bytes"], 18_000,
+        "status must report provider actual storage; {valid_context}"
+    );
+    assert_eq!(
+        status["image_artifacts"]["logical_size_bytes"], 30_000,
+        "status must report logical image size independently; {valid_context}"
+    );
+
+    let db = open_status_catalog(&database_path).await;
+    let mut malformed_storage: serde_json::Value =
+        serde_json::from_str(&record.storage_json).expect("parse fixture storage JSON");
+    malformed_storage
+        .as_object_mut()
+        .expect("storage metadata is an object")
+        .remove("reference");
+    let update = sqlx::query("UPDATE starting_points SET storage_json = ? WHERE id = ?")
+        .bind(malformed_storage.to_string())
+        .bind(&record.id)
+        .execute(db.pool())
+        .await
+        .expect("persist malformed storage fixture");
+    assert_eq!(update.rows_affected(), 1, "{valid_context}");
+    drop(db);
+
+    let malformed_output = run_status_binary(home.path());
+    log.record(format!("malformed_storage_json={malformed_storage}"));
+    log.record_output("malformed image-backed catalog", &malformed_output);
+    let malformed_context = log.context();
+    assert!(
+        !malformed_output.status.success(),
+        "status must reject malformed image ownership metadata; {malformed_context}"
+    );
+    let stderr = String::from_utf8_lossy(&malformed_output.stderr);
+    assert!(
+        stderr.contains("Failed to retrieve storage statistics")
+            && stderr.contains("missing field `reference`"),
+        "status must identify the malformed required field; {malformed_context}"
+    );
+
+    // Keep every duplicated ownership field mutually consistent while
+    // changing one immutable selector. Only recomputing the deterministic
+    // identity can detect this coordinated catalog corruption.
+    let mut inconsistent_artifact: StartingPointArtifact =
+        serde_json::from_str(record.artifact_json.as_deref().expect("artifact JSON persisted"))
+            .expect("parse persisted artifact");
+    inconsistent_artifact
+        .provider_native_artifact_ref
+        .metadata
+        .insert("tamperedSelector".to_string(), "true".to_string());
+    let canonical_identity = inconsistent_artifact.expected_identity();
+    let inconsistent_artifact_json =
+        serde_json::to_string(&inconsistent_artifact).expect("serialize inconsistent artifact");
+    let inconsistent_provider_ref_json =
+        serde_json::to_string(&inconsistent_artifact.provider_native_artifact_ref)
+            .expect("serialize inconsistent provider reference");
+    log.record(format!(
+        "inconsistent_artifact_json={inconsistent_artifact_json}"
+    ));
+    log.record(format!("canonical_identity={canonical_identity}"));
+
+    let db = open_status_catalog(&database_path).await;
+    let update = sqlx::query(
+        "UPDATE starting_points \
+         SET storage_json = ?, artifact_json = ?, provider_artifact_ref_json = ? \
+         WHERE id = ?",
+    )
+    .bind(&record.storage_json)
+    .bind(&inconsistent_artifact_json)
+    .bind(&inconsistent_provider_ref_json)
+    .bind(&record.id)
+    .execute(db.pool())
+    .await
+    .expect("persist internally inconsistent artifact fixture");
+    assert_eq!(update.rows_affected(), 1, "{malformed_context}");
+    drop(db);
+
+    let inconsistent_output = run_status_binary(home.path());
+    log.record_output(
+        "internally inconsistent image-backed catalog",
+        &inconsistent_output,
+    );
+    let inconsistent_context = log.context();
+    assert!(
+        !inconsistent_output.status.success(),
+        "status must reject a non-canonical image artifact identity; {inconsistent_context}"
+    );
+    let stderr = String::from_utf8_lossy(&inconsistent_output.stderr);
+    assert!(
+        stderr.contains("Failed to retrieve storage statistics")
+            && stderr.contains("does not match its canonical identity"),
+        "status must identify the non-canonical artifact identity; {inconsistent_context}"
+    );
 }
 
 /// Run a git command in the given directory, panicking on failure.

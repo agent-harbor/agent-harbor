@@ -31,7 +31,9 @@ use ah_domain_types::starting_point::{
     BuildConfig, StartingPoint, StartingPointKind, StorageStats,
 };
 use ah_fs_snapshots_traits::PreparedWorkspace;
-use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantContext};
+use ah_local_db::{
+    Database, PersistedStartingPointBacking, StartingPointRecord, StartingPointStore, TenantContext,
+};
 use ah_starting_point::{
     StartingPointProvider,
     branch_maintenance::{BranchMaintenanceRefresh, BranchMaintenanceStatus, RefreshTrigger},
@@ -700,7 +702,8 @@ impl StatusArgs {
             .list_all()
             .await
             .context("Failed to retrieve starting-point artifact records")?;
-        let image_sizes = ImageArtifactSizeSummary::from_records(&records);
+        let image_sizes = ImageArtifactSizeSummary::from_records(&records)
+            .context("Failed to aggregate image-backed starting-point statistics")?;
         let warnings = generate_warnings(&stats);
 
         if self.json {
@@ -1406,40 +1409,77 @@ pub struct ImageArtifactSizeSummary {
 }
 
 impl ImageArtifactSizeSummary {
-    pub fn from_records(records: &[StartingPointRecord]) -> Self {
+    pub fn from_records(records: &[StartingPointRecord]) -> Result<Self> {
         let mut summary = Self::default();
+        // The outer option tracks whether any priced artifact was observed;
+        // the inner option preserves an explicitly unknown currency. This
+        // prevents an unknown-unit amount from later being mislabeled USD (or
+        // another known currency) when totals are combined.
+        let mut observed_cost_currency: Option<Option<String>> = None;
         for record in records {
-            let Some(artifact) = starting_point_record_artifact(record) else {
-                continue;
+            let artifact = match record.parse_persisted_backing().with_context(|| {
+                format!("validate backing metadata for starting point {}", record.id)
+            })? {
+                PersistedStartingPointBacking::Filesystem(_) => continue,
+                PersistedStartingPointBacking::ImageArtifact { artifact, .. } => artifact,
             };
-            if artifact.kind
-                == ah_domain_types::starting_point::StartingPointArtifactKind::FilesystemSnapshot
-            {
-                continue;
-            }
 
-            summary.artifact_count += 1;
-            summary.logical_size_bytes +=
-                artifact.logical_size_bytes.unwrap_or(artifact.size_bytes);
-            summary.actual_size_bytes += artifact.actual_size_bytes.unwrap_or(artifact.size_bytes);
+            summary.artifact_count = summary.artifact_count.checked_add(1).with_context(|| {
+                format!(
+                    "image artifact count overflow while accounting starting point {}",
+                    record.id
+                )
+            })?;
+            summary.logical_size_bytes = summary
+                .logical_size_bytes
+                .checked_add(artifact.logical_size_bytes.unwrap_or(artifact.size_bytes))
+                .with_context(|| {
+                    format!(
+                        "logical image size overflow while accounting starting point {}",
+                        record.id
+                    )
+                })?;
+            summary.actual_size_bytes = summary
+                .actual_size_bytes
+                .checked_add(artifact.actual_size_bytes.unwrap_or(artifact.size_bytes))
+                .with_context(|| {
+                    format!(
+                        "actual image size overflow while accounting starting point {}",
+                        record.id
+                    )
+                })?;
             if let Some(cost) = artifact.cloud_storage_cost {
                 if let Some(value) = cost.estimated_monthly_storage_cost_micros {
-                    summary.cloud_storage_cost_micros =
-                        Some(summary.cloud_storage_cost_micros.unwrap_or(0) + value);
-                }
-                if summary.cloud_storage_cost_currency.is_none() {
-                    summary.cloud_storage_cost_currency = cost.currency;
+                    if observed_cost_currency
+                        .as_ref()
+                        .is_some_and(|existing| existing != &cost.currency)
+                    {
+                        anyhow::bail!(
+                            "cannot aggregate image storage costs with mixed currencies (including a missing currency) while accounting starting point {}",
+                            record.id
+                        );
+                    }
+                    if observed_cost_currency.is_none() {
+                        observed_cost_currency = Some(cost.currency.clone());
+                    }
+                    summary.cloud_storage_cost_micros = Some(
+                        summary
+                            .cloud_storage_cost_micros
+                            .unwrap_or(0)
+                            .checked_add(value)
+                            .with_context(|| {
+                                format!(
+                                    "cloud image storage cost overflow while accounting starting point {}",
+                                    record.id
+                                )
+                            })?,
+                    );
                 }
             }
         }
-        summary
+        summary.cloud_storage_cost_currency = observed_cost_currency.flatten();
+        Ok(summary)
     }
-}
-
-fn starting_point_record_artifact(
-    record: &StartingPointRecord,
-) -> Option<ah_domain_types::starting_point::StartingPointArtifact> {
-    record.artifact_json.as_deref().and_then(|json| serde_json::from_str(json).ok())
 }
 
 /// Format a byte count as a human-readable size string using binary prefixes

@@ -35,8 +35,8 @@ use ah_domain_types::starting_point::{
 };
 use ah_fs_snapshots_traits::{FsSnapshotProvider, PreparedWorkspace, SnapshotOptions, SnapshotRef};
 use ah_local_db::{
-    CreateStartingPointArtifactParams, CreateStartingPointParams, Database, StartingPointRecord,
-    StartingPointStore, TenantContext,
+    CreateStartingPointArtifactParams, CreateStartingPointParams, Database,
+    PersistedStartingPointBacking, StartingPointRecord, StartingPointStore, TenantContext,
 };
 // Consumed only by the `#[cfg(all(feature = "zfs", unix))]` ZFS starting-point
 // path below, so importing them unconditionally trips `-D unused-imports`
@@ -855,13 +855,16 @@ impl HostFsStartingPointProvider {
                 .map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?
                 .starting_points
                 .clone()),
-            HostFsMetadata::Persistent(store) => store
-                .list_all()
-                .await
-                .context("list persistent starting points")?
-                .into_iter()
-                .map(starting_point_from_record)
-                .collect(),
+            HostFsMetadata::Persistent(store) => {
+                let records = store.list_all().await.context("list persistent starting points")?;
+                let mut starting_points = Vec::with_capacity(records.len());
+                for record in records {
+                    if let Some(starting_point) = filesystem_starting_point_from_record(record)? {
+                        starting_points.push(starting_point);
+                    }
+                }
+                Ok(starting_points)
+            }
         }
     }
 
@@ -1341,6 +1344,20 @@ fn nonnegative_u64(value: i64, field: &str, id: &str) -> Result<u64> {
         .with_context(|| format!("starting point {id} has negative {field}: {value}"))
 }
 
+fn filesystem_starting_point_from_record(
+    record: StartingPointRecord,
+) -> Result<Option<StartingPoint>> {
+    match record
+        .parse_persisted_backing()
+        .with_context(|| format!("validate backing for starting point {}", record.id))?
+    {
+        PersistedStartingPointBacking::Filesystem(_) => {
+            starting_point_from_record(record).map(Some)
+        }
+        PersistedStartingPointBacking::ImageArtifact { .. } => Ok(None),
+    }
+}
+
 fn starting_point_from_record(record: StartingPointRecord) -> Result<StartingPoint> {
     let created_at = chrono::DateTime::parse_from_rfc3339(&record.created_at)
         .with_context(|| format!("parse created_at for starting point {}", record.id))?
@@ -1431,13 +1448,18 @@ impl StartingPointProvider for HostFsStartingPointProvider {
                 .find(|sp| sp.id == *id)
                 .cloned()
                 .context(format!("starting point not found: {id}")),
-            HostFsMetadata::Persistent(store) => store
-                .get(id.as_str())
-                .await
-                .with_context(|| format!("load persistent starting point {id}"))?
-                .map(starting_point_from_record)
-                .transpose()?
-                .context(format!("starting point not found: {id}")),
+            HostFsMetadata::Persistent(store) => {
+                let record = store
+                    .get(id.as_str())
+                    .await
+                    .with_context(|| format!("load persistent starting point {id}"))?
+                    .context(format!("starting point not found: {id}"))?;
+                filesystem_starting_point_from_record(record)?.with_context(|| {
+                    format!(
+                        "starting point {id} is image-backed and cannot be opened by the host filesystem provider"
+                    )
+                })
+            }
         }
     }
 

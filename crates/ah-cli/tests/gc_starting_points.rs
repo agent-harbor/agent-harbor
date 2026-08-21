@@ -192,6 +192,19 @@ fn image_fixture_params(params: ImageFixtureParams<'_>) -> CreateStartingPointPa
     }
 }
 
+fn mutate_record_artifact(
+    record: &mut StartingPointRecord,
+    mutate: impl FnOnce(&mut StartingPointArtifact),
+) {
+    let mut artifact: StartingPointArtifact = serde_json::from_str(
+        record.artifact_json.as_deref().expect("image fixture has artifact JSON"),
+    )
+    .expect("parse image fixture artifact");
+    mutate(&mut artifact);
+    record.artifact_json =
+        Some(serde_json::to_string(&artifact).expect("serialize mutated image fixture artifact"));
+}
+
 fn add_cloud_replica_metadata(
     params: &mut CreateStartingPointParams,
     replicas: &[CloudImageReplicaStatus],
@@ -211,13 +224,23 @@ fn add_cloud_replica_metadata(
 fn write_m65_log(name: &str, body: impl AsRef<str>) -> std::path::PathBuf {
     let dir = std::path::PathBuf::from("target/test-logs/ah-cli-gc-starting-points");
     std::fs::create_dir_all(&dir).expect("create M65 test log dir");
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("system time before epoch")
-        .as_nanos();
-    let path = dir.join(format!("{name}-{}-{nanos}.log", std::process::id()));
-    std::fs::write(&path, body.as_ref()).expect("write M65 test log");
+    let path = dir.join(format!(
+        "{name}-{}-{}.log",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut log = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .expect("create unique M65 test log");
+    std::io::Write::write_all(&mut log, body.as_ref().as_bytes()).expect("write M65 test log");
     path
+}
+
+fn test_log_context(path: &std::path::Path) -> String {
+    let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+    format!("log={} size={size} bytes", path.display())
 }
 
 struct EnvVarGuard {
@@ -4119,7 +4142,7 @@ async fn test_image_status_reports_actual_and_logical_sizes() {
         .unwrap();
 
     let records = store.list_all().await.unwrap();
-    let summary = ImageArtifactSizeSummary::from_records(&records);
+    let summary = ImageArtifactSizeSummary::from_records(&records).unwrap();
     let stats = ah_domain_types::starting_point::StorageStats {
         total_size_bytes: records.iter().map(|record| record.disk_usage_bytes as u64).sum(),
         starting_point_count: records.len() as u64,
@@ -4128,48 +4151,124 @@ async fn test_image_status_reports_actual_and_logical_sizes() {
     };
     let json = format_status_json_with_image_sizes(&stats, &[], Some(&summary)).unwrap();
     let text = format_status_text_with_image_sizes(&stats, &[], Some(&summary));
+
+    let mut actual_overflow_records = records.clone();
+    for (index, record) in actual_overflow_records.iter_mut().enumerate() {
+        mutate_record_artifact(record, |artifact| {
+            artifact.actual_size_bytes = Some(if index == 0 { u64::MAX } else { 1 });
+            artifact.logical_size_bytes = Some(0);
+            artifact.cloud_storage_cost = None;
+        });
+    }
+    let actual_overflow = ImageArtifactSizeSummary::from_records(&actual_overflow_records)
+        .expect_err("actual image storage totals must reject u64 overflow");
+
+    let mut logical_overflow_records = records.clone();
+    for (index, record) in logical_overflow_records.iter_mut().enumerate() {
+        mutate_record_artifact(record, |artifact| {
+            artifact.actual_size_bytes = Some(0);
+            artifact.logical_size_bytes = Some(if index == 0 { u64::MAX } else { 1 });
+            artifact.cloud_storage_cost = None;
+        });
+    }
+    let logical_overflow = ImageArtifactSizeSummary::from_records(&logical_overflow_records)
+        .expect_err("logical image storage totals must reject u64 overflow");
+
+    let mut cost_overflow_records = records.clone();
+    for (index, record) in cost_overflow_records.iter_mut().enumerate() {
+        mutate_record_artifact(record, |artifact| {
+            artifact.actual_size_bytes = Some(0);
+            artifact.logical_size_bytes = Some(0);
+            artifact.cloud_storage_cost = Some(StartingPointCloudStorageCost {
+                currency: Some("USD".to_string()),
+                estimated_monthly_storage_cost_micros: Some(if index == 0 { u64::MAX } else { 1 }),
+                storage_gib_month: None,
+                source: Some("overflow-regression".to_string()),
+            });
+        });
+    }
+    let cost_overflow = ImageArtifactSizeSummary::from_records(&cost_overflow_records)
+        .expect_err("cloud image storage cost totals must reject u64 overflow");
+
+    let mut mixed_currency_records = records.clone();
+    for (index, record) in mixed_currency_records.iter_mut().enumerate() {
+        mutate_record_artifact(record, |artifact| {
+            artifact.actual_size_bytes = Some(0);
+            artifact.logical_size_bytes = Some(0);
+            artifact.cloud_storage_cost = Some(StartingPointCloudStorageCost {
+                currency: (index != 0).then(|| "USD".to_string()),
+                estimated_monthly_storage_cost_micros: Some(1),
+                storage_gib_month: None,
+                source: Some("currency-regression".to_string()),
+            });
+        });
+    }
+    let mixed_currency = ImageArtifactSizeSummary::from_records(&mixed_currency_records)
+        .expect_err("known and unknown cloud cost currencies must not be combined");
+
     let log_path = write_m65_log(
         "test_image_status_reports_actual_and_logical_sizes",
-        format!("summary={summary:#?}\njson={json}\ntext=\n{text}\n"),
+        format!(
+            "summary={summary:#?}\njson={json}\ntext=\n{text}\n\
+             actual_overflow={actual_overflow:#}\n\
+             logical_overflow={logical_overflow:#}\n\
+             cost_overflow={cost_overflow:#}\n\
+             mixed_currency={mixed_currency:#}\n"
+        ),
     );
+    let log_context = test_log_context(&log_path);
     let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
 
     assert_eq!(
-        summary.actual_size_bytes,
-        3_000,
-        "actual sizes must be summed independently from logical sizes; log={}",
-        log_path.display()
+        summary.artifact_count, 2,
+        "all persisted image artifacts must be counted; {log_context}",
     );
     assert_eq!(
-        summary.logical_size_bytes,
-        30_000,
-        "logical sizes must not be confused with sparse disk usage; log={}",
-        log_path.display()
+        summary.actual_size_bytes, 3_000,
+        "actual sizes must be summed independently from logical sizes; {log_context}",
     );
     assert_eq!(
-        parsed["image_artifacts"]["actual_size_bytes"],
-        3_000,
-        "JSON status should expose actual size; log={}",
-        log_path.display()
+        summary.logical_size_bytes, 30_000,
+        "logical sizes must not be confused with sparse disk usage; {log_context}",
     );
     assert_eq!(
-        parsed["image_artifacts"]["logical_size_bytes"],
-        30_000,
-        "JSON status should expose logical size; log={}",
-        log_path.display()
+        parsed["image_artifacts"]["artifact_count"], 2,
+        "JSON status should expose the image artifact count; {log_context}",
     );
     assert_eq!(
-        parsed["image_artifacts"]["cloud_storage_cost_micros"],
-        3_000_000,
-        "JSON status should expose cloud storage cost; log={}",
-        log_path.display()
+        parsed["image_artifacts"]["actual_size_bytes"], 3_000,
+        "JSON status should expose actual size; {log_context}",
+    );
+    assert_eq!(
+        parsed["image_artifacts"]["logical_size_bytes"], 30_000,
+        "JSON status should expose logical size; {log_context}",
+    );
+    assert_eq!(
+        parsed["image_artifacts"]["cloud_storage_cost_micros"], 3_000_000,
+        "JSON status should expose cloud storage cost; {log_context}",
     );
     assert!(
-        text.contains("Actual size:")
-            && text.contains("Logical size:")
-            && text.contains("Cloud storage:"),
-        "text status should label actual/logical sizes and cloud cost separately; log={}",
-        log_path.display()
+        text.contains("  Artifacts:      2\n")
+            && text.contains("  Logical size:   29.3 KiB\n")
+            && text.contains("  Actual size:    2.9 KiB\n")
+            && text.contains("  Cloud storage:  3000000 micros/month (USD)\n"),
+        "text status should report exact image telemetry values; {log_context}",
+    );
+    assert!(
+        actual_overflow.to_string().contains("actual image size overflow"),
+        "actual image size overflow must fail with context; {log_context}",
+    );
+    assert!(
+        logical_overflow.to_string().contains("logical image size overflow"),
+        "logical image size overflow must fail with context; {log_context}",
+    );
+    assert!(
+        cost_overflow.to_string().contains("cloud image storage cost overflow"),
+        "cloud image cost overflow must fail with context; {log_context}",
+    );
+    assert!(
+        mixed_currency.to_string().contains("mixed currencies"),
+        "known and missing cloud cost currencies must fail closed; {log_context}",
     );
 }
 
@@ -4194,25 +4293,21 @@ fn test_image_status_text_reports_image_only_cache() {
         "test_image_status_text_reports_image_only_cache",
         format!("summary={summary:#?}\ntext=\n{text}\n"),
     );
+    let log_context = test_log_context(&log_path);
 
-    assert!(
-        text.contains("Image Artifacts:"),
-        "text status should show image telemetry without filesystem entries; log={}",
-        log_path.display()
-    );
-    assert!(
-        text.contains("Actual size:"),
-        "text status should show actual image size; log={}",
-        log_path.display()
-    );
-    assert!(
-        text.contains("Logical size:"),
-        "text status should show logical image size; log={}",
-        log_path.display()
-    );
-    assert!(
-        text.contains("Cloud storage:"),
-        "text status should show cloud storage cost; log={}",
-        log_path.display()
+    assert_eq!(
+        text,
+        concat!(
+            "Starting Points Cache Status\n",
+            "=============================\n\n",
+            "  Total entries:  0\n",
+            "  Total size:     0 B\n\n",
+            "Image Artifacts:\n",
+            "  Artifacts:      2\n",
+            "  Logical size:   29.3 KiB\n",
+            "  Actual size:    2.9 KiB\n",
+            "  Cloud storage:  3000000 micros/month (USD)\n",
+        ),
+        "text status must report image telemetry without filesystem entries; {log_context}",
     );
 }
