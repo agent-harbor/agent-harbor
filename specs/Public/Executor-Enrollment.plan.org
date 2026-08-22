@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M14 complete (server-side presence state machine in =crates/ah-rest-server/src/executor_presence.rs= with pure transition fn + RestartPolicy-applying registry; SQLite =issued_svids= table with revoke-on-Reap; executor-side reconnect uses the §6.7.1 1/2/5/10/30/60-second schedule and gracefully exits on revoked SVID; =ProductionConnector= replaces the M10 stub using =ah-identity-provider= Files backend). Next up: QC1 (AHR push frame-forwarding), M12 (NixOS dormant-package module), and M15 (pull-RPC dispatch + REST-side wiring of the presence registry to a heartbeat ingest endpoint + on-wire =Goodbye= frame). M3 Vault integration tests remain gated by AH_VAULT_TESTS=1. The M8.g manager-agent tool surface and reannounce RPC dispatch are still documented gaps. SPIFFE Workload-API support inside the production connector is deferred to M15 alongside its shared transport.
-  :last_updated: 2026-06-11
+  :next_steps: Merge the M14 production-readiness correction into product =dev=, then complete the downstream compatibility deployment and capture live executor-enrollment plus WebUI task/result evidence. That deployment evidence remains pending; this product change does not claim the hosted system is corrected yet. M3 Vault integration tests remain gated by AH_VAULT_TESTS=1. The M8.g manager-agent tool surface and reannounce RPC dispatch are still documented gaps.
+  :last_updated: 2026-08-22
   :current_milestone: M14
   :note: M11 wires the §2.3.1 Unix-group model. The daemon resolves =ah-enroll= / =ah-enroll-admin= / =ah-enroll-client= GIDs at startup and refuses to boot if any are missing (with a clear pointer to =packaging/linux/postinstall.sh=). Control socket = =srw-rw---- ah-enroll:ah-enroll-admin=; router socket = =srw-rw---- ah-enroll:ah-enroll-client=; =enrollments.toml= = =0640 ah-enroll:ah-enroll-admin=; per-enrollment subdirs = =0700 ah-enroll:ah-enroll= with =identity.{crt,key}= = =0600 ah-enroll:ah-enroll= daemon-only. A hidden =--dev-mode-allow-missing-groups= flag keeps the legacy M9 0600 daemon-UID-only fallback alive for tests that run as the test runner's UID. The four integration tests in =crates/ah-cli/tests/enrollment_daemon_perms.rs= are per-test =#[cfg(target_os = "linux")]= gated; CI needs root (or =CAP_SETUID + CAP_CHOWN + CAP_DAC_OVERRIDE=) to actually drop UIDs and create the test groups. The unit-style test (recording backend) runs on every Unix host so macOS dev boxes get local confidence. macOS launchd plist + Windows SAM equivalents are deferred (see M11 Outstanding Tasks).
   :END:
@@ -2161,6 +2161,15 @@ References (specs + key source files):
       reconnect cycle completes in well under a second. Implemented
       in =crates/ah-cli/src/server/enrollment_pool.rs= (the M10 pool
       already owned the loop; M14 replaced the geometric backoff).
+    - [X] Production-readiness correction: keep the local enrollment
+      profile name independent from the token-bound executor identity.
+      =ah enroll install= stages the JWT's exact =vm_id= for redemption and
+      QUIC Hello, while =ProductionConnector= accepts the response only when
+      its executor id, organization, optional project, and executor SPIFFE path
+      match the same token scope.
+      The server still authenticates the JWT and consumes its =jti= exactly
+      once; the client never treats unverified local claim extraction as
+      authorization.
     - [X] Graceful-shutdown handler: detect revoked SVID, emit a
       structured log line ("svid revoked") and stop retrying. Wired
       through the new =Connector::last_error_is_revoked= trait
@@ -2227,6 +2236,35 @@ References (specs + key source files):
         policy can take over.
       status: passing
 
+    - test_name: redemption_uses_token_identity_not_local_enrollment_profile
+      file: crates/ah-cli/src/server/enrollment_pool.rs
+      description: |
+        HTTP-LEVEL REGRESSION TEST. Redeem a JWT whose tenant-qualified
+        executor ID differs from the local =production-smoke= profile key.
+        Assert that the request, persisted bootstrap identity (the subsequent
+        Hello source), SVID files, and optional project scope all retain the
+        token-bound identity while the consumed token is removed.
+      status: passing
+
+    - test_name: hostile_enrollment_response_keeps_token_and_publishes_no_svid
+      file: crates/ah-cli/src/server/enrollment_pool.rs
+      description: |
+        HTTP-LEVEL NEGATIVE TEST. Return a different but syntactically valid
+        tenant-qualified executor ID and matching hostile SPIFFE ID. Assert
+        redemption fails, no SVID files become visible, and the staged
+        single-use token remains intact for diagnosis rather than accepting an
+        unrelated identity.
+      status: passing
+
+    - test_name: staged_vm_id_mismatch_does_not_consume_token
+      file: crates/ah-cli/src/server/enrollment_pool.rs
+      description: |
+        HTTP-LEVEL NEGATIVE TEST. Stage a local profile name where the compact
+        JWT requires its tenant-qualified executor ID. Assert the mismatch
+        fails before any request reaches the enrollment endpoint, leaving the
+        single-use token and bootstrap bytes intact and publishing no SVID path.
+      status: passing
+
 *** Key Source Files
     - crates/ah-rest-server/src/executor_presence.rs (NEW, M14)
     - crates/ah-rest-server/src/handlers/executor_enrollment.rs
@@ -2237,7 +2275,11 @@ References (specs + key source files):
       database handle)
     - crates/ah-cli/src/server/enrollment_pool.rs (real
       =ProductionConnector= with =ah_identity_provider=; explicit
-      §6.7.1 backoff schedule; revoked-SVID graceful exit)
+      §6.7.1 backoff schedule; revoked-SVID graceful exit; strict
+      token-to-response identity binding)
+    - crates/ah-cli/src/enroll/bootstrap_token.rs (local extraction of the
+      submitted JWT's executor/organization scope for exact response binding;
+      authentication remains server-side)
     - crates/ah-cli/src/server/enrollment_agent.rs (wire the real
       connector; emit the Goodbye log line on SIGTERM)
     - crates/ah-local-db/migrations/20260611000002_add_issued_svids.up.sql (NEW, M14)
