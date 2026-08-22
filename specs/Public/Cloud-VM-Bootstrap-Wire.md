@@ -5,7 +5,7 @@
 
 title: Cloud VM Bootstrap Wire — per-platform credential injection
 status: Draft, Needs-Implementation
-last_updated: 2026-06-10
+last_updated: 2026-08-22
 
 ---
 
@@ -570,7 +570,14 @@ without restart)_
   - For `jwt_token`: posts the JWT to
     `POST {server_url}/api/v1/executors/enroll`, receives an
     X.509 SVID + trust bundle, hands them to the local SPIRE
-    agent (or writes them to the file-IDP path).
+    agent (or writes them to the file-IDP path). Before sending the
+    single-use token, the client extracts its executor and tenant scope for
+    response binding; the server remains the only component that authenticates
+    the JWT signature. A successful response is accepted only when its
+    `vm_id`, tenant, optional project, and executor SPIFFE path exactly match
+    that submitted token scope. An enrollment registry `<name>` is only a local
+    profile/routing key and MUST NOT be treated as the server-authoritative
+    executor ID.
   - For `iid_*`: fetches the cloud-native attestation document,
     posts it to the same endpoint, receives the SVID.
 - Once the SVID is materialized for that enrollment, the daemon durably and
