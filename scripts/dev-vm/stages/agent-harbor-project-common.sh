@@ -118,6 +118,24 @@ ah_project_nix_effective_config() {
   printf '%s\n' "$config"
 }
 
+ah_project_nix_privileged_config() {
+  local config="experimental-features = nix-command flakes"
+
+  if [[ -n "${AH_PROJECT_NIX_MAX_JOBS:-}" ]]; then
+    ah_project_nix_validate_positive_int AH_PROJECT_NIX_MAX_JOBS "$AH_PROJECT_NIX_MAX_JOBS" ||
+      return "$?"
+    config+=$'\n'"max-jobs = $AH_PROJECT_NIX_MAX_JOBS"
+  fi
+
+  if [[ -n "${AH_PROJECT_NIX_CORES:-}" ]]; then
+    ah_project_nix_validate_positive_int AH_PROJECT_NIX_CORES "$AH_PROJECT_NIX_CORES" ||
+      return "$?"
+    config+=$'\n'"cores = $AH_PROJECT_NIX_CORES"
+  fi
+
+  printf '%s\n' "$config"
+}
+
 ah_project_should_sudo_nix() {
   local mode="${AH_PROJECT_NIX_USE_SUDO:-auto}"
 
@@ -140,8 +158,8 @@ ah_project_should_sudo_nix() {
   # Running `nix develop` as an unprivileged user in that shape either
   # falls back to a per-user chroot store or fails on /nix/var/nix/db
   # locks. Use root-owned Nix store operations only when there is no
-  # daemon socket to mediate access, then chown workspace outputs at
-  # the call sites.
+  # daemon socket to mediate access. Project shell hooks and commands
+  # must remain in the original stage user's security context.
   local state_dir daemon_socket db_dir store_dir
   state_dir="$(ah_project_nix_global_state_dir)"
   daemon_socket="$(ah_project_nix_daemon_socket)"
@@ -153,21 +171,191 @@ ah_project_should_sudo_nix() {
   fi
 
   if [[ ! -e "$state_dir" ]]; then
-    ah_project_can_sudo
-    return
+    return 0
   fi
 
   if [[ -e "$db_dir" && ! -w "$db_dir" ]]; then
-    ah_project_can_sudo
-    return
+    return 0
   fi
 
   if [[ -e "$store_dir" && ! -w "$store_dir" ]]; then
-    ah_project_can_sudo
-    return
+    return 0
   fi
 
   return 1
+}
+
+ah_project_trusted_system_tool() {
+  local name="$1"
+  local candidate
+
+  for candidate in \
+    "/usr/bin/$name" \
+    "/bin/$name" \
+    "/run/current-system/sw/bin/$name" \
+    "/nix/var/nix/profiles/default/bin/$name"; do
+    if [[ -x "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+
+  ah_project_fail "required trusted system tool '$name' is unavailable"
+  return 127
+}
+
+ah_project_path_owner_uid() {
+  local path="$1"
+  local stat_bin
+
+  stat_bin="$(ah_project_trusted_system_tool stat)" || return
+  "$stat_bin" -c '%u' -- "$path" 2>/dev/null || "$stat_bin" -f '%u' "$path" 2>/dev/null
+}
+
+ah_project_realpath() {
+  local path="$1"
+  local realpath_bin
+
+  realpath_bin="$(ah_project_trusted_system_tool realpath)" || return
+  "$realpath_bin" "$path" 2>/dev/null
+}
+
+ah_project_path_is_root_controlled() {
+  local path="$1"
+  local current owner_uid is_target=1
+
+  if [[ "$path" != /* || (! -e "$path" && ! -L "$path") ]]; then
+    return 1
+  fi
+
+  current="$path"
+  while true; do
+    owner_uid="$(ah_project_path_owner_uid "$current")" || return
+    if [[ "$owner_uid" != "0" ]]; then
+      return 1
+    fi
+    if [[ -w "$current" ]]; then
+      # A root-owned sticky parent such as /nix/store or /tmp protects entries
+      # owned by other users. The selected path itself must never be writable.
+      if [[ "$is_target" == "1" || ! -d "$current" || ! -k "$current" ]]; then
+        return 1
+      fi
+    fi
+    if [[ "$current" == "/" ]]; then
+      break
+    fi
+    current="${current%/*}"
+    if [[ -z "$current" ]]; then
+      current="/"
+    fi
+    is_target=0
+  done
+}
+
+ah_project_privileged_nix_executable() {
+  local nix_path resolved_nix store_dir resolved_store relative_nix store_item
+
+  nix_path="$(command -v nix 2>/dev/null)" || {
+    ah_project_fail "nix is not available on PATH"
+    return 127
+  }
+  if [[ "$nix_path" != /* ]]; then
+    ah_project_fail "refusing non-absolute Nix executable '$nix_path' for privileged realization"
+    return 126
+  fi
+
+  resolved_nix="$(ah_project_realpath "$nix_path")" || resolved_nix=""
+  if [[ -z "${resolved_nix:-}" || ! -f "$resolved_nix" || ! -x "$resolved_nix" ]]; then
+    ah_project_fail "could not resolve executable Nix binary '$nix_path'"
+    return 126
+  fi
+
+  store_dir="$(ah_project_nix_store_dir)"
+  resolved_store="$(cd "$store_dir" 2>/dev/null && pwd -P)" || {
+    ah_project_fail "could not resolve Nix store '$store_dir' for privileged realization"
+    return 126
+  }
+  case "$resolved_nix" in
+  "$resolved_store"/*) ;;
+  *)
+    ah_project_fail "refusing Nix executable outside '$resolved_store': '$resolved_nix'"
+    return 126
+    ;;
+  esac
+  relative_nix="${resolved_nix#"$resolved_store"/}"
+  store_item="${relative_nix%%/*}"
+  if [[ -z "$store_item" || "$relative_nix" != "$store_item/bin/nix" ]]; then
+    ah_project_fail "refusing non-canonical Nix store executable '$resolved_nix'"
+    return 126
+  fi
+  if ! ah_project_path_is_root_controlled "$resolved_nix"; then
+    ah_project_fail "privileged Nix executable and its path must be root-owned and not replaceable by the stage user: '$resolved_nix'"
+    return 126
+  fi
+
+  printf '%s\n' "$resolved_nix"
+}
+
+ah_project_privileged_nix_path() {
+  local nix_bin="$1"
+  local safe_path nix_bin_dir path_entry canonical_entry
+  local -a path_entries=()
+
+  nix_bin_dir="${nix_bin%/*}"
+  nix_bin_dir="$(cd "$nix_bin_dir" && pwd -P)" || return
+  safe_path=""
+  path_entries=(
+    "$nix_bin_dir"
+    /nix/var/nix/profiles/default/bin
+    /run/current-system/sw/bin
+    /usr/local/sbin
+    /usr/local/bin
+    /usr/sbin
+    /usr/bin
+    /sbin
+    /bin
+  )
+  for path_entry in "${path_entries[@]}"; do
+    if [[ ! -d "$path_entry" ]]; then
+      continue
+    fi
+    canonical_entry="$(cd "$path_entry" 2>/dev/null && pwd -P)" || continue
+    if ! ah_project_path_is_root_controlled "$canonical_entry"; then
+      continue
+    fi
+    if [[ -z "$safe_path" ]]; then
+      safe_path="$canonical_entry"
+    else
+      case ":$safe_path:" in
+      *":$canonical_entry:"*) ;;
+      *) safe_path+=":$canonical_entry" ;;
+      esac
+    fi
+  done
+
+  if [[ -z "$safe_path" ]]; then
+    ah_project_fail "could not construct a root-controlled PATH for privileged Nix"
+    return 126
+  fi
+
+  printf '%s\n' "$safe_path"
+}
+
+ah_project_privileged_nix_home() {
+  local home="${AH_PROJECT_NIX_SUDO_HOME:-/root}"
+  local resolved_home
+
+  if [[ "$home" != /* || ! -d "$home" ]]; then
+    ah_project_fail "privileged Nix HOME must be an absolute existing directory: '$home'"
+    return 126
+  fi
+  resolved_home="$(ah_project_realpath "$home")" || resolved_home=""
+  if [[ -z "${resolved_home:-}" ]] || ! ah_project_path_is_root_controlled "$resolved_home"; then
+    ah_project_fail "privileged Nix HOME must be root-owned and not replaceable by the stage user: '$home'"
+    return 126
+  fi
+
+  printf '%s\n' "$resolved_home"
 }
 
 ah_project_run_nix_once() {
@@ -176,17 +364,46 @@ ah_project_run_nix_once() {
 
   if [[ "$(ah_project_effective_uid)" == "0" ]]; then
     env "NIX_CONFIG=$nix_config" nix "$@"
-  elif ah_project_should_sudo_nix; then
-    if ! ah_project_can_sudo; then
-      ah_project_fail "Nix needs privileged store access but passwordless sudo is unavailable"
-      return 1
-    fi
-    sudo -n env \
-      "PATH=$PATH" \
-      "HOME=${AH_PROJECT_NIX_SUDO_HOME:-/root}" \
-      "NIX_CONFIG=$nix_config" \
-      nix "$@"
   else
+    local sudo_status
+    if ah_project_should_sudo_nix; then
+      # `nix develop --command` evaluates the project's shellHook before
+      # running the command. Never move either operation across the privilege
+      # boundary: root may only realize and print the environment description.
+      if [[ "${1:-}" != "print-dev-env" ]]; then
+        ah_project_fail "refusing privileged 'nix ${1:-<missing>}': only 'nix print-dev-env' may run through sudo"
+        return 126
+      fi
+      if [[ "$#" -ne 3 || "${2:-}" == -* || "${3:-}" != "--accept-flake-config" ]]; then
+        ah_project_fail "refusing unsafe privileged nix print-dev-env arguments"
+        return 126
+      fi
+      if ! command -v sudo >/dev/null 2>&1; then
+        ah_project_fail "Nix needs privileged store access but passwordless sudo is unavailable"
+        return 1
+      fi
+      local nix_bin privileged_path privileged_home privileged_nix_config
+      nix_bin="$(ah_project_privileged_nix_executable)" || return
+      privileged_path="$(ah_project_privileged_nix_path "$nix_bin")" || return
+      privileged_home="$(ah_project_privileged_nix_home)" || return
+      privileged_nix_config="$(ah_project_nix_privileged_config)" || return
+      # Start from an empty environment. The stage sudoers policy preserves
+      # variables such as NIX_CONFIG and LD_PRELOAD, so assignment-only env
+      # invocation would still permit user config, remote-store, or plugin
+      # injection into the root Nix process.
+      sudo -n /usr/bin/env -i \
+        "PATH=$privileged_path" \
+        "HOME=$privileged_home" \
+        "NIX_CONFIG=$privileged_nix_config" \
+        "$nix_bin" "$@"
+      return
+    else
+      sudo_status=$?
+      if [[ "$sudo_status" -gt 1 ]]; then
+        return "$sudo_status"
+      fi
+    fi
+
     env "NIX_CONFIG=$nix_config" nix "$@"
   fi
 }
@@ -283,9 +500,135 @@ ah_project_develop_ref() {
   fi
 }
 
+ah_project_private_temp_file() {
+  local label="${1:-tmp}"
+  local temp_dir="${TMPDIR:-/tmp}"
+  local temp_path
+
+  case "$label" in
+  "" | *[!A-Za-z0-9_.-]*)
+    ah_project_fail "invalid private temporary-file label '$label'"
+    return 2
+    ;;
+  esac
+  if [[ ! -d "$temp_dir" || ! -w "$temp_dir" ]]; then
+    ah_project_fail "temporary directory '$temp_dir' is not writable"
+    return 1
+  fi
+
+  temp_path="$(umask 077 && mktemp "$temp_dir/ah-project-$label.XXXXXXXXXX")" || return
+  if [[ ! -f "$temp_path" || -L "$temp_path" || ! -O "$temp_path" ]]; then
+    rm -f -- "$temp_path" 2>/dev/null || true
+    ah_project_fail "private temporary file '$temp_path' is not a regular file owned by the stage user"
+    return 1
+  fi
+  chmod 0600 -- "$temp_path" || {
+    local status=$?
+    rm -f -- "$temp_path" 2>/dev/null || true
+    return "$status"
+  }
+  printf '%s\n' "$temp_path"
+}
+
+ah_project_capture_nix_devshell_environment() {
+  local env_file="$1"
+  local ref="$2"
+  local status=0
+
+  if [[ ! -f "$env_file" || -L "$env_file" || ! -O "$env_file" ]]; then
+    ah_project_fail "Nix devshell environment target '$env_file' is not a regular file owned by the stage user"
+    return 1
+  fi
+
+  ah_project_run_nix print-dev-env "$ref" --accept-flake-config >"$env_file" || status=$?
+  if [[ "$status" -ne 0 ]]; then
+    return "$status"
+  fi
+  if [[ ! -s "$env_file" || ! -f "$env_file" || -L "$env_file" || ! -O "$env_file" ]]; then
+    ah_project_fail "Nix produced an empty or unsafe devshell environment file '$env_file'"
+    return 1
+  fi
+}
+
+ah_project_run_with_nix_devshell_environment() {
+  local env_file="$1"
+  shift
+
+  (
+    local restore_nounset=0
+    local source_status=0
+
+    # The generated script contains shell functions and the shellHook itself;
+    # it must be sourced by bash. Keep that code and the requested argv in this
+    # unprivileged subshell so neither can mutate the bootstrap shell.
+    case "$-" in
+    *u*)
+      restore_nounset=1
+      set +u
+      ;;
+    esac
+    # shellcheck disable=SC1090
+    source "$env_file" || source_status=$?
+    if [[ "$restore_nounset" == "1" ]]; then
+      set -u
+    fi
+    if [[ "$source_status" -ne 0 ]]; then
+      return "$source_status"
+    fi
+
+    "$@"
+  )
+}
+
+ah_project_run_nix_develop_from_environment() (
+  local ref="$1"
+  shift
+  local env_tmp realization_status=0 command_status=0 cleanup_status=0
+
+  env_tmp="$(ah_project_private_temp_file nix-dev-env)" || return
+  trap 'rm -f -- "$env_tmp" 2>/dev/null || true' EXIT
+  ah_project_capture_nix_devshell_environment "$env_tmp" "$ref" || realization_status=$?
+  if [[ "$realization_status" -eq 0 ]]; then
+    ah_project_run_with_nix_devshell_environment "$env_tmp" "$@" || command_status=$?
+  fi
+  rm -f -- "$env_tmp" || cleanup_status=$?
+  if [[ "$cleanup_status" -eq 0 ]]; then
+    env_tmp=""
+    trap - EXIT
+  fi
+
+  if [[ "$realization_status" -ne 0 ]]; then
+    return "$realization_status"
+  fi
+  if [[ "$command_status" -ne 0 ]]; then
+    return "$command_status"
+  fi
+  if [[ "$cleanup_status" -ne 0 ]]; then
+    ah_project_fail "could not remove private Nix devshell environment '$env_tmp'"
+    return "$cleanup_status"
+  fi
+)
+
 ah_project_run_nix_develop() {
-  local ref
+  local ref sudo_status
+  if [[ "$#" -eq 0 ]]; then
+    ah_project_fail "nix develop helper requires a command"
+    return 64
+  fi
   ref="$(ah_project_develop_ref)"
+
+  if [[ "$(ah_project_effective_uid)" != "0" ]]; then
+    if ah_project_should_sudo_nix; then
+      ah_project_run_nix_develop_from_environment "$ref" "$@"
+      return
+    else
+      sudo_status=$?
+      if [[ "$sudo_status" -gt 1 ]]; then
+        return "$sudo_status"
+      fi
+    fi
+  fi
+
   ah_project_run_nix develop "$ref" --accept-flake-config --command "$@"
 }
 
@@ -419,7 +762,7 @@ EOF
   done < <(ah_project_cached_devshell_required_commands)
 }
 
-ah_project_install_cached_devshell() {
+ah_project_install_cached_devshell() (
   local build_root="$1"
   local shell_name="${AH_AGENT_NIX_DEVSHELL:-${AH_NIX_DEVSHELL:-default}}"
   local safe_name out_dir env_tmp wrapper_tmp wrapper_path
@@ -430,13 +773,21 @@ ah_project_install_cached_devshell() {
 
   safe_name="$(printf '%s' "$shell_name" | tr -c 'A-Za-z0-9_.-' '_')"
   out_dir="${AH_AGENT_DEVSHELL_DIR:-/opt/agent-harbor/devshells}"
-  env_tmp="$(mktemp)"
-  wrapper_tmp="$(mktemp)"
+  env_tmp="$(ah_project_private_temp_file nix-dev-env)" || return
+  wrapper_tmp="$(ah_project_private_temp_file cached-devshell-wrapper)" || {
+    local status=$?
+    rm -f -- "$env_tmp" 2>/dev/null || true
+    return "$status"
+  }
+  trap 'rm -f -- "$env_tmp" "$wrapper_tmp" 2>/dev/null || true' EXIT
 
   ah_project_log "caching nix develop environment $(ah_project_develop_ref)"
-  (cd "$build_root" && ah_project_run_nix print-dev-env "$(ah_project_develop_ref)" --accept-flake-config) >"$env_tmp"
-  chmod 0644 "$env_tmp"
-
+  local capture_status=0
+  (cd "$build_root" && ah_project_capture_nix_devshell_environment "$env_tmp" "$(ah_project_develop_ref)") || capture_status=$?
+  if [[ "$capture_status" -ne 0 ]]; then
+    rm -f -- "$env_tmp" "$wrapper_tmp"
+    return "$capture_status"
+  fi
   ah_project_bash_shebang >"$wrapper_tmp"
   cat >>"$wrapper_tmp" <<'EOF'
 set -euo pipefail
@@ -464,8 +815,6 @@ export AH_DEV_MODE="${AH_DEV_MODE:-1}"
 
 exec "$@"
 EOF
-  chmod 0755 "$wrapper_tmp"
-
   if ah_project_can_sudo; then
     sudo -n install -d -m 0755 "$out_dir"
     sudo -n install -m 0644 "$env_tmp" "$out_dir/$safe_name.sh"
@@ -481,8 +830,11 @@ EOF
   fi
 
   rm -f "$env_tmp" "$wrapper_tmp"
+  env_tmp=""
+  wrapper_tmp=""
+  trap - EXIT
   ah_project_install_cached_devshell_tool_shims "$wrapper_path" "$shell_name"
-}
+)
 
 ah_project_verify_devshell_agent_clis() {
   local cached_devshell=0
@@ -901,7 +1253,7 @@ ah_project_yarn_install() {
 
   ah_project_log "running yarn install in $build_root"
   if [[ "$nix_required" == "1" ]]; then
-    (cd "$build_root" && ah_project_run_nix_develop yarn install --immutable)
+    (cd "$build_root" && ah_project_run_devshell_command yarn install --immutable)
   elif command -v yarn >/dev/null 2>&1; then
     (cd "$build_root" && yarn install --immutable)
   else

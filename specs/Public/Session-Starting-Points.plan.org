@@ -5006,6 +5006,45 @@
          completion, and observes monitor-driven retained-container cleanup.
          Full WebUI/TUI inspection and daemon restart/fault reconciliation
          remain outstanding.
+       - Confirmed production failure and deterministic fix, 2026-08-22: the
+         live =target/debug/ah vm starting-point --from-recipe
+         .ah/devcontainer-recipe.toml --orchestrator docker --clean --ref HEAD
+         --json= run failed after 1097s. The root-owned single-user Nix store
+         fallback had sudo-escalated the complete =nix develop= process, so the
+         project devshell hook ran =just setup-git-spell= as root and rewrote
+         =.git/config=; later agent-user cached-shell verification failed with
+         =EACCES= while creating =.git/config.ah-spell-driver.lock=. The shared
+         project helper now permits only the exact =nix print-dev-env <ref>
+         --accept-flake-config= realization through sudo. It resolves Nix to a
+         canonical root-controlled =/nix/store/<item>/bin/nix=, gives privileged
+         Nix a root-controlled executable path and home, and launches it through
+         =/usr/bin/env -i= with only =PATH=, =HOME=, and a generated safe
+         =NIX_CONFIG=. Caller-controlled =NIX_CONFIG=, =NIX_USER_CONF_FILES=,
+         =NIX_REMOTE=, =NIX_PATH=, state/store/config paths, loader variables,
+         and temporary-directory settings cannot reach root. The generated
+         environment is captured in a 0600 stage-user-owned file with exit-path
+         cleanup, then sourced in an unprivileged subshell before invoking the
+         requested argv without reparsing. Normal daemon-mediated and root-stage
+         paths retain their existing direct =nix develop= behavior. Yarn uses
+         the same cached/direct unprivileged devshell command path. The
+         =agent_harbor_project_common_limits_privilege_to_devshell_realization=
+         regression poisons every relevant inherited variable and proves only
+         the allowlist reaches root, the privileged side receives only
+         =print-dev-env=, its =PATH= has no empty/project entry, hooks and
+         commands are unprivileged, direct and cached Yarn can each reopen the
+         Git config lock twice, temporary files are cleaned, argv remains
+         literal, and realization, hook, and command failures propagate. A full
+         production recipe rerun remains outstanding; the separate Docker
+         build-context/layering issue is intentionally not addressed by this
+         fix. Verification on the corrected tree: the focused regression passed
+         with 1 passed, 0 failed, and 0 ignored; =just test-rust-package
+         ah-vm-recipe= passed all 171 tests with 0 skipped; Rust formatting and
+         targeted Clippy passed; and Bash syntax, shfmt, and shellcheck passed.
+         Shellcheck retained three pre-existing informational findings outside
+         the changed blocks. Linux Cargo commands still normalize away the
+         unrelated checked-in =detours-rs= dependency on =cc=; the cross-platform
+         lock entry is restored after verification and remains outside this
+         change.
      - [-] E2E test: local QEMU Layer-3 and Layer-4 image build, launch, and cleanup
        - Partial: the package test exercises the QEMU-style CLI path through the
          deterministic mock orchestrator and verifies artifact recording/cache

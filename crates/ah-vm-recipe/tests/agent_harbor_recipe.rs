@@ -2576,7 +2576,7 @@ exit 42
             r#"
 set -euo pipefail
 source "$1"
-ah_project_run_nix develop path:. --command true
+ah_project_run_nix_develop true
 "#,
         )
         .arg("--")
@@ -2619,7 +2619,7 @@ ah_project_run_nix develop path:. --command true
         "helper must not switch to sudo when multi-user Nix state is present; log={log:?}"
     );
     assert!(
-        log.contains("args=develop path:. --command true"),
+        log.contains("args=develop path:. --accept-flake-config --command true"),
         "helper should preserve nix arguments; log={log:?}"
     );
 }
@@ -2845,12 +2845,9 @@ fn agent_harbor_project_common_uses_sudo_for_root_owned_nix_state_without_daemon
         &sudo_script,
         r#"#!/usr/bin/env bash
 printf 'sudo args=%s\n' "$*" >> "$AH_TEST_NIX_LOG"
-if [[ "$1" == "-n" && "$2" == "true" ]]; then
-  exit 0
-fi
-if [[ "$1" == "-n" && "$2" == "env" ]]; then
-  shift 2
-  exec env "$@"
+if [[ "$1" == "-n" && "$2" == "/usr/bin/env" && "$3" == "-i" ]]; then
+  shift 3
+  exec /usr/bin/env -i "AH_TEST_NIX_LOG=$AH_TEST_NIX_LOG" "$@"
 fi
 exit 42
 "#,
@@ -2864,6 +2861,9 @@ exit 42
             r#"
 set -euo pipefail
 source "$1"
+ah_project_privileged_nix_executable() {
+  printf '%s\n' "$AH_TEST_NIX_BIN"
+}
 ah_project_run_nix print-dev-env path:.#lean --accept-flake-config
 "#,
         )
@@ -2878,6 +2878,7 @@ ah_project_run_nix print-dev-env path:.#lean --accept-flake-config
             ),
         )
         .env("AH_TEST_NIX_LOG", &log_path)
+        .env("AH_TEST_NIX_BIN", &nix_script)
         .env("AH_PROJECT_EFFECTIVE_UID_FOR_TEST", "605")
         .env("AH_PROJECT_NIX_GLOBAL_STATE_DIR", &nix_state_dir)
         .env(
@@ -2907,7 +2908,7 @@ ah_project_run_nix print-dev-env path:.#lean --accept-flake-config
 
     let log = fs::read_to_string(&log_path).expect("read fake nix log");
     assert!(
-        log.contains("sudo args=-n true") && log.contains("sudo args=-n env"),
+        log.contains("sudo args=-n /usr/bin/env -i") && !log.contains("sudo args=-n true"),
         "helper should use sudo when Nix state is root-owned and no daemon socket exists; log={log:?}"
     );
     assert!(
@@ -2917,6 +2918,470 @@ ah_project_run_nix print-dev-env path:.#lean --accept-flake-config
     assert!(
         log.contains("args=print-dev-env path:.#lean --accept-flake-config"),
         "helper should preserve print-dev-env arguments through sudo env; log={log:?}"
+    );
+}
+
+#[test]
+fn agent_harbor_project_common_limits_privilege_to_devshell_realization() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let bin_dir = temp.path().join("bin");
+    let cached_bin_dir = temp.path().join("cached-bin");
+    let home = temp.path().join("home");
+    let project = temp.path().join("project");
+    let git_dir = project.join(".git");
+    let private_tmp = temp.path().join("private-tmp");
+    let nix_state_dir = temp.path().join("nix-var-nix");
+    let nix_db_dir = nix_state_dir.join("db");
+    let store_dir = temp.path().join("nix-store");
+    for dir in [
+        &bin_dir,
+        &cached_bin_dir,
+        &home,
+        &git_dir,
+        &private_tmp,
+        &nix_db_dir,
+        &store_dir,
+    ] {
+        fs::create_dir_all(dir)
+            .unwrap_or_else(|error| panic!("create fixture directory {}: {error}", dir.display()));
+    }
+    fs::write(project.join("flake.nix"), "{ outputs = _: {}; }\n").expect("write fake flake");
+    fs::write(project.join("package.json"), "{}\n").expect("write fake package.json");
+    fs::write(project.join("yarn.lock"), "# fake\n").expect("write fake yarn.lock");
+    fs::write(git_dir.join("config"), "[core]\n\tbare = false\n").expect("write fake git config");
+    fs::set_permissions(&nix_db_dir, fs::Permissions::from_mode(0o555))
+        .expect("make fake Nix DB read-only");
+    fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o555))
+        .expect("make fake Nix store read-only");
+
+    let invocation_log = temp.path().join("invocations.log");
+    let realization_status_file = temp.path().join("realization-status");
+    fs::write(&invocation_log, "").expect("create invocation log");
+    fs::write(&realization_status_file, "").expect("create realization status control");
+
+    let nix_script = bin_dir.join("nix");
+    fs::write(
+        &nix_script,
+r#"#!/usr/bin/env bash
+{
+  printf 'nix|privileged=%s|home=%s|subcommand=%s|args=' "${AH_TEST_PRIVILEGED_CONTEXT:-0}" "${HOME:-}" "${1:-}"
+  for arg in "$@"; do
+    printf '<%q>' "$arg"
+  done
+  printf '\n'
+  printf 'privileged-env|user_conf=%q|remote=%q|nix_path=%q|conf_dir=%q|config_home=%q|xdg_config=%q|state_dir=%q|store_dir=%q|ld_preload=%q|ld_library=%q|dyld_insert=%q|tmpdir=%q|privileged_path=%q|nix_config=%q\n' \
+    "${NIX_USER_CONF_FILES-<unset>}" "${NIX_REMOTE-<unset>}" "${NIX_PATH-<unset>}" \
+    "${NIX_CONF_DIR-<unset>}" "${NIX_CONFIG_HOME-<unset>}" "${XDG_CONFIG_HOME-<unset>}" \
+    "${NIX_STATE_DIR-<unset>}" "${NIX_STORE_DIR-<unset>}" "${LD_PRELOAD-<unset>}" "${LD_LIBRARY_PATH-<unset>}" \
+    "${DYLD_INSERT_LIBRARIES-<unset>}" "${TMPDIR-<unset>}" "${PATH-<unset>}" "${NIX_CONFIG-<unset>}"
+} >> "$AH_TEST_NIX_LOG"
+
+if [[ -s "$AH_TEST_REALIZATION_STATUS_FILE" ]]; then
+  exit "$(cat "$AH_TEST_REALIZATION_STATUS_FILE")"
+fi
+if [[ "${1:-}" != "print-dev-env" ]]; then
+  echo "fake privileged nix rejected ${1:-<missing>}" >&2
+  exit 90
+fi
+
+cat <<'ENV'
+env_files=("$TMPDIR"/ah-project-nix-dev-env.*)
+if [[ "${#env_files[@]}" -ne 1 || ! -f "${env_files[0]}" || -L "${env_files[0]}" ]]; then
+  printf 'hook|unsafe-env-file-count=%s\n' "${#env_files[@]}" >> "$AH_TEST_NIX_LOG"
+  return 91
+fi
+env_file="${env_files[0]}"
+env_owner="$(stat -c '%u' -- "$env_file" 2>/dev/null || stat -f '%u' "$env_file")"
+env_mode="$(stat -c '%a' -- "$env_file" 2>/dev/null || stat -f '%Lp' "$env_file")"
+printf 'hook|privileged=%s|uid=%s|home=%s|env_owner=%s|env_mode=%s\n' \
+  "${AH_TEST_PRIVILEGED_CONTEXT:-0}" "$(id -u)" "${HOME:-}" "$env_owner" "$env_mode" >> "$AH_TEST_NIX_LOG"
+if [[ "${AH_TEST_PRIVILEGED_CONTEXT:-0}" != "0" || "$HOME" != "$AH_TEST_STAGE_HOME" || "$env_owner" != "$(id -u)" || "$env_mode" != "600" ]]; then
+  return 92
+fi
+printf '[diff "ah-spell-driver"]\n\tcommand = cspell\n' > "$AH_TEST_PROJECT/.git/config"
+if [[ "${AH_TEST_HOOK_STATUS:-0}" != "0" ]]; then
+  return "$AH_TEST_HOOK_STATUS"
+fi
+export PATH="$AH_TEST_DEVSHELL_BIN:$PATH"
+export IN_NIX_SHELL=ah-test-unprivileged
+ENV
+"#,
+    )
+    .expect("write fake nix");
+    fs::set_permissions(&nix_script, fs::Permissions::from_mode(0o755)).expect("chmod fake nix");
+
+    let sudo_script = bin_dir.join("sudo");
+    fs::write(
+        &sudo_script,
+r#"#!/usr/bin/env bash
+if [[ "${1:-}" == "-n" && "${2:-}" == "/usr/bin/env" && "${3:-}" == "-i" ]]; then
+  shift 3
+  executable=""
+  subcommand=""
+  for arg in "$@"; do
+    if [[ -z "$executable" && "$arg" != *=* ]]; then
+      executable="$arg"
+    elif [[ -n "$executable" ]]; then
+      subcommand="$arg"
+      break
+    fi
+  done
+  printf 'sudo|mode=env-i|executable=%s|subcommand=%s\n' "$executable" "$subcommand" >> "$AH_TEST_NIX_LOG"
+  exec /usr/bin/env -i \
+    "AH_TEST_NIX_LOG=$AH_TEST_NIX_LOG" \
+    "AH_TEST_REALIZATION_STATUS_FILE=$AH_TEST_REALIZATION_STATUS_FILE" \
+    AH_TEST_PRIVILEGED_CONTEXT=1 \
+    "$@"
+fi
+printf 'sudo|mode=unexpected\n' >> "$AH_TEST_NIX_LOG"
+exit 93
+"#,
+    )
+    .expect("write fake sudo");
+    fs::set_permissions(&sudo_script, fs::Permissions::from_mode(0o755)).expect("chmod fake sudo");
+
+    let yarn_script = bin_dir.join("yarn");
+    fs::write(
+        &yarn_script,
+        r#"#!/usr/bin/env bash
+printf 'yarn|privileged=%s|uid=%s|args=%s\n' "${AH_TEST_PRIVILEGED_CONTEXT:-0}" "$(id -u)" "$*" >> "$AH_TEST_NIX_LOG"
+if [[ "${AH_TEST_PRIVILEGED_CONTEXT:-0}" != "0" || "$*" != "install --immutable" ]]; then
+  exit 94
+fi
+lock="$AH_TEST_PROJECT/.git/config.ah-spell-driver.lock"
+for cycle in 1 2; do
+  if ! (set -o noclobber; printf '[cycle "%s"]\n' "$cycle" > "$lock") 2>/dev/null; then
+    exit 95
+  fi
+  mv "$lock" "$AH_TEST_PROJECT/.git/config"
+  printf 'git-lock-cycle=%s\n' "$cycle" >> "$AH_TEST_NIX_LOG"
+done
+mkdir -p "$AH_TEST_PROJECT/node_modules"
+printf 'ready\n' > "$AH_TEST_PROJECT/node_modules/.yarn-state.yml"
+"#,
+    )
+    .expect("write fake yarn");
+    fs::set_permissions(&yarn_script, fs::Permissions::from_mode(0o755)).expect("chmod fake yarn");
+
+    let cached_devshell_script = cached_bin_dir.join("ah-agent-devshell-exec");
+    fs::write(
+        &cached_devshell_script,
+        r#"#!/usr/bin/env bash
+printf 'cached|privileged=%s|uid=%s|args=%s\n' "${AH_TEST_PRIVILEGED_CONTEXT:-0}" "$(id -u)" "$*" >> "$AH_TEST_NIX_LOG"
+if [[ "${AH_TEST_PRIVILEGED_CONTEXT:-0}" != "0" ]]; then
+  exit 97
+fi
+exec "$@"
+"#,
+    )
+    .expect("write fake cached devshell wrapper");
+    fs::set_permissions(&cached_devshell_script, fs::Permissions::from_mode(0o755))
+        .expect("chmod fake cached devshell wrapper");
+
+    let command_script = bin_dir.join("ah-test-command");
+    fs::write(
+        &command_script,
+        r#"#!/usr/bin/env bash
+printf 'command|privileged=%s|uid=%s\n' "${AH_TEST_PRIVILEGED_CONTEXT:-0}" "$(id -u)" >> "$AH_TEST_NIX_LOG"
+for arg in "$@"; do
+  printf 'command-arg=%s\n' "$arg" >> "$AH_TEST_NIX_LOG"
+done
+exit "${AH_TEST_COMMAND_STATUS:-0}"
+"#,
+    )
+    .expect("write fake project command");
+    fs::set_permissions(&command_script, fs::Permissions::from_mode(0o755))
+        .expect("chmod fake project command");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+project="$2"
+
+set +e
+(cd "$project" && ah_project_run_nix print-dev-env path:.#ci --accept-flake-config)
+untrusted_nix_status=$?
+set -e
+
+ah_project_privileged_nix_executable() {
+  printf '%s\n' "$AH_TEST_NIX_BIN"
+}
+
+set +e
+ah_project_run_nix develop path:.#ci --accept-flake-config --command ah-test-command
+unsafe_status=$?
+set -e
+
+ah_project_warm_nix_develop "$project"
+ah_project_yarn_install "$project" 1
+PATH="$AH_TEST_CACHED_BIN:$PATH" ah_project_yarn_install "$project" 1
+
+export AH_TEST_COMMAND_STATUS=37
+set +e
+(cd "$project" && ah_project_run_nix_develop ah-test-command 'argument with spaces' 'literal $(touch should-not-exist)')
+command_status=$?
+set -e
+unset AH_TEST_COMMAND_STATUS
+
+export AH_TEST_HOOK_STATUS=43
+set +e
+(cd "$project" && ah_project_run_nix_develop ah-test-command hook-must-block-command)
+hook_status=$?
+set -e
+unset AH_TEST_HOOK_STATUS
+
+printf '41\n' > "$AH_TEST_REALIZATION_STATUS_FILE"
+set +e
+(cd "$project" && ah_project_run_nix_develop ah-test-command realization-must-block-command)
+realization_status=$?
+set -e
+
+printf 'untrusted_nix_status=%s unsafe_status=%s command_status=%s hook_status=%s realization_status=%s\n' \
+  "$untrusted_nix_status" "$unsafe_status" "$command_status" "$hook_status" "$realization_status"
+[[ "$untrusted_nix_status" == "126" ]]
+[[ "$unsafe_status" == "126" ]]
+[[ "$command_status" == "37" ]]
+[[ "$hook_status" == "43" ]]
+[[ "$realization_status" == "41" ]]
+[[ ! -e "$project/.git/config.ah-spell-driver.lock" ]]
+[[ ! -e "$project/should-not-exist" ]]
+shopt -s nullglob
+leaked_env_files=("$TMPDIR"/ah-project-nix-dev-env.*)
+if [[ "${#leaked_env_files[@]}" -ne 0 ]]; then
+  echo "private devshell environment file leaked" >&2
+  exit 96
+fi
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .arg(&project)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("HOME", &home)
+        .env("TMPDIR", &private_tmp)
+        .env("AH_NIX_DEVSHELL", "ci")
+        .env("AH_TEST_DEVSHELL_BIN", &bin_dir)
+        .env("AH_TEST_CACHED_BIN", &cached_bin_dir)
+        .env("AH_TEST_NIX_BIN", &nix_script)
+        .env("AH_TEST_NIX_LOG", &invocation_log)
+        .env("AH_TEST_PROJECT", &project)
+        .env("AH_TEST_REALIZATION_STATUS_FILE", &realization_status_file)
+        .env("AH_TEST_STAGE_HOME", &home)
+        .env("AH_PROJECT_EFFECTIVE_UID_FOR_TEST", "605")
+        .env("AH_PROJECT_NIX_GLOBAL_STATE_DIR", &nix_state_dir)
+        .env(
+            "AH_PROJECT_NIX_DAEMON_SOCKET",
+            temp.path().join("missing-daemon-socket"),
+        )
+        .env("AH_PROJECT_NIX_STORE_DIR", &store_dir)
+        .env("AH_PROJECT_NIX_RETRY_ATTEMPTS", "1")
+        .env(
+            "NIX_CONFIG",
+            "plugin-files = /tmp/project-plugin.so\nexperimental-features = nix-command flakes",
+        )
+        .env("NIX_USER_CONF_FILES", "/tmp/project-nix.conf")
+        .env("NIX_REMOTE", "unix:///tmp/project-nix-daemon.sock")
+        .env("NIX_PATH", "project=/tmp/project-nix-path")
+        .env("NIX_CONF_DIR", "/tmp/project-nix-conf")
+        .env("NIX_CONFIG_HOME", "/tmp/project-config-home")
+        .env("XDG_CONFIG_HOME", "/tmp/project-xdg-config")
+        .env("NIX_STATE_DIR", "/tmp/project-state")
+        .env("NIX_STORE_DIR", "/tmp/project-store")
+        .env("LD_PRELOAD", "/tmp/project-preload.so")
+        .env("LD_LIBRARY_PATH", "/tmp/project-library-path")
+        .env("DYLD_INSERT_LIBRARIES", "/tmp/project-insert.dylib")
+        .env_remove("AH_PROJECT_NIX_USE_SUDO")
+        .env_remove("AH_TEST_COMMAND_STATUS")
+        .env_remove("AH_TEST_HOOK_STATUS")
+        .env_remove("AH_TEST_PRIVILEGED_CONTEXT")
+        .output()
+        .expect("run privileged Nix boundary regression fixture");
+
+    fs::set_permissions(&nix_db_dir, fs::Permissions::from_mode(0o755))
+        .expect("restore fake Nix DB permissions");
+    fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o755))
+        .expect("restore fake Nix store permissions");
+
+    let (evidence_log, evidence_size) = write_test_log_with_artifacts(
+        "agent_harbor_project_common_limits_privilege_to_devshell_realization",
+        &output,
+        &[
+            ("invocations", invocation_log.as_path()),
+            ("git-config", git_dir.join("config").as_path()),
+            ("realization-status", realization_status_file.as_path()),
+        ],
+    );
+    let evidence = format!(
+        "full evidence: {} ({} bytes)",
+        evidence_log.display(),
+        evidence_size
+    );
+    assert!(
+        output.status.success(),
+        "privilege-boundary fixture failed; {evidence}"
+    );
+
+    let invocations = fs::read_to_string(&invocation_log)
+        .unwrap_or_else(|error| panic!("read invocation log: {error}; {evidence}"));
+    let privileged_nix: Vec<_> =
+        invocations.lines().filter(|line| line.starts_with("nix|")).collect();
+    assert_eq!(
+        privileged_nix.len(),
+        5,
+        "each safe develop attempt should realize one environment; {evidence}"
+    );
+    assert!(
+        privileged_nix.iter().all(|line| {
+            line.contains("privileged=1")
+                && line.contains("home=/root")
+                && line.contains("subcommand=print-dev-env")
+                && line.contains("<path:.#ci><--accept-flake-config>")
+        }),
+        "sudo must receive only print-dev-env realizations; invocations={invocations:?}; {evidence}"
+    );
+    assert!(
+        !invocations.contains("subcommand=develop"),
+        "nix develop must never cross the sudo boundary; invocations={invocations:?}; {evidence}"
+    );
+    let sudo_realizations: Vec<_> = invocations
+        .lines()
+        .filter(|line| line.starts_with("sudo|mode=env-i|"))
+        .collect();
+    assert_eq!(
+        sudo_realizations.len(),
+        5,
+        "each environment realization should cross sudo exactly once; {evidence}"
+    );
+    assert!(
+        sudo_realizations.iter().all(|line| {
+            line.contains("|executable=/") && line.ends_with("|subcommand=print-dev-env")
+        }),
+        "sudo must receive an absolute Nix executable and only print-dev-env; sudo={sudo_realizations:?}; {evidence}"
+    );
+    assert!(
+        !invocations.contains("sudo|mode=probe") && !invocations.contains("sudo|mode=unexpected"),
+        "sudo must execute only the isolated print-dev-env realization; invocations={invocations:?}; {evidence}"
+    );
+    let privileged_environments: Vec<_> =
+        invocations.lines().filter(|line| line.starts_with("privileged-env|")).collect();
+    assert_eq!(
+        privileged_environments.len(),
+        5,
+        "each privileged realization should record one isolated environment; {evidence}"
+    );
+    let fixture_root = temp.path().display().to_string();
+    assert!(
+        privileged_environments.iter().all(|line| {
+            line.contains("user_conf=\\<unset\\>")
+                && line.contains("remote=\\<unset\\>")
+                && line.contains("nix_path=\\<unset\\>")
+                && line.contains("conf_dir=\\<unset\\>")
+                && line.contains("config_home=\\<unset\\>")
+                && line.contains("xdg_config=\\<unset\\>")
+                && line.contains("state_dir=\\<unset\\>")
+                && line.contains("store_dir=\\<unset\\>")
+                && line.contains("ld_preload=\\<unset\\>")
+                && line.contains("ld_library=\\<unset\\>")
+                && line.contains("dyld_insert=\\<unset\\>")
+                && line.contains("tmpdir=\\<unset\\>")
+                && line.contains("privileged_path=/")
+                && !line.contains("privileged_path=:")
+                && !line.contains("::")
+                && !line.contains(&fixture_root)
+                && line.contains("experimental-features\\ =\\ nix-command\\ flakes")
+                && !line.contains("plugin-files")
+        }),
+        "privileged Nix must receive only the explicit minimal environment; environments={privileged_environments:?}; {evidence}"
+    );
+
+    let hooks: Vec<_> = invocations
+        .lines()
+        .filter(|line| line.starts_with("hook|privileged="))
+        .collect();
+    assert_eq!(
+        hooks.len(),
+        4,
+        "only successfully realized environments should run their hook; {evidence}"
+    );
+    assert!(
+        hooks.iter().all(|line| {
+            line.contains("privileged=0")
+                && line.contains(&format!("home={}", home.display()))
+                && line.contains("env_mode=600")
+        }),
+        "hooks must run as the stage user from a private environment file; hooks={hooks:?}; {evidence}"
+    );
+    assert!(
+        invocations.contains("yarn|privileged=0")
+            && invocations.contains("args=install --immutable"),
+        "Yarn must run through the unprivileged devshell helper; invocations={invocations:?}; {evidence}"
+    );
+    assert_eq!(
+        invocations.lines().filter(|line| line.starts_with("yarn|")).count(),
+        2,
+        "direct and cached devshell paths must each run Yarn once; {evidence}"
+    );
+    assert!(
+        invocations.contains("cached|privileged=0")
+            && invocations.contains("args=yarn install --immutable"),
+        "Yarn must prefer the cached unprivileged devshell when installed; invocations={invocations:?}; {evidence}"
+    );
+    assert_eq!(
+        invocations.lines().filter(|line| line.starts_with("git-lock-cycle=")).count(),
+        4,
+        "the stage user must create and reopen the Git config lock twice through each Yarn path; {evidence}"
+    );
+    assert_eq!(
+        invocations.lines().filter(|line| line.starts_with("command|")).count(),
+        1,
+        "hook and realization failures must prevent their requested commands; {evidence}"
+    );
+    assert!(
+        invocations.contains("command|privileged=0")
+            && invocations.contains("command-arg=argument with spaces")
+            && invocations.contains("command-arg=literal $(touch should-not-exist)"),
+        "requested argv must reach the unprivileged command without re-parsing; invocations={invocations:?}; {evidence}"
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains(
+            "untrusted_nix_status=126 unsafe_status=126 command_status=37 hook_status=43 realization_status=41"
+        ),
+        "realization, hook, command, and unsafe-sudo failures must propagate exactly; stdout={stdout:?}; {evidence}"
+    );
+    assert!(
+        stderr.contains("only 'nix print-dev-env' may run through sudo"),
+        "unsafe generic Nix calls should fail with the privilege rule; stderr={stderr:?}; {evidence}"
+    );
+    assert!(
+        !git_dir.join("config.ah-spell-driver.lock").exists()
+            && !project.join("should-not-exist").exists(),
+        "Git locking must finish cleanly and quoted command data must stay inert; {evidence}"
+    );
+    let leaked_temp_files = fs::read_dir(&private_tmp)
+        .unwrap_or_else(|error| panic!("read private temp directory: {error}; {evidence}"))
+        .count();
+    assert_eq!(
+        leaked_temp_files, 0,
+        "private devshell environment files must be removed on every exit path; {evidence}"
     );
 }
 
@@ -2952,6 +3417,9 @@ fn agent_harbor_project_common_applies_nix_resource_caps_through_sudo() {
   printf 'nix_config<<EOF\n%s\nEOF\n' "${NIX_CONFIG:-}"
   printf 'args=%s\n' "$*"
 } >> "$AH_TEST_NIX_LOG"
+if [[ "${1:-}" == "print-dev-env" ]]; then
+  printf 'export IN_NIX_SHELL=ah-test-privileged-realization\n'
+fi
 "#,
     )
     .expect("write fake nix");
@@ -2962,12 +3430,9 @@ fn agent_harbor_project_common_applies_nix_resource_caps_through_sudo() {
         &sudo_script,
         r#"#!/usr/bin/env bash
 printf 'sudo args=%s\n' "$*" >> "$AH_TEST_NIX_LOG"
-if [[ "$1" == "-n" && "$2" == "true" ]]; then
-  exit 0
-fi
-if [[ "$1" == "-n" && "$2" == "env" ]]; then
-  shift 2
-  exec env "$@"
+if [[ "$1" == "-n" && "$2" == "/usr/bin/env" && "$3" == "-i" ]]; then
+  shift 3
+  exec /usr/bin/env -i "AH_TEST_NIX_LOG=$AH_TEST_NIX_LOG" "$@"
 fi
 exit 42
 "#,
@@ -2981,7 +3446,10 @@ exit 42
             r#"
 set -euo pipefail
 source "$1"
-ah_project_run_nix develop path:.#ci --accept-flake-config --command true
+ah_project_privileged_nix_executable() {
+  printf '%s\n' "$AH_TEST_NIX_BIN"
+}
+AH_NIX_DEVSHELL=ci ah_project_run_nix_develop true
 "#,
         )
         .arg("--")
@@ -2995,6 +3463,7 @@ ah_project_run_nix develop path:.#ci --accept-flake-config --command true
             ),
         )
         .env("AH_TEST_NIX_LOG", &log_path)
+        .env("AH_TEST_NIX_BIN", &nix_script)
         .env("AH_PROJECT_EFFECTIVE_UID_FOR_TEST", "605")
         .env("AH_PROJECT_NIX_GLOBAL_STATE_DIR", &nix_state_dir)
         .env(
@@ -3027,7 +3496,7 @@ ah_project_run_nix develop path:.#ci --accept-flake-config --command true
 
     let log = fs::read_to_string(&log_path).expect("read fake nix log");
     assert!(
-        log.contains("sudo args=-n true") && log.contains("sudo args=-n env"),
+        log.contains("sudo args=-n /usr/bin/env -i") && !log.contains("sudo args=-n true"),
         "helper should still use sudo when resource caps are set; log={log:?}"
     );
     assert!(
@@ -3037,8 +3506,9 @@ ah_project_run_nix develop path:.#ci --accept-flake-config --command true
         "helper must append Nix resource caps to NIX_CONFIG before invoking nix; log={log:?}"
     );
     assert!(
-        log.contains("args=develop path:.#ci --accept-flake-config --command true"),
-        "helper should preserve nix arguments while applying resource caps; log={log:?}"
+        log.contains("args=print-dev-env path:.#ci --accept-flake-config")
+            && !log.contains("args=develop"),
+        "resource-capped privileged execution must realize only the devshell environment; log={log:?}"
     );
 }
 
@@ -3065,6 +3535,9 @@ fn agent_harbor_project_common_uses_sudo_for_docker_chroot_nix_fallback() {
   printf 'home=%s\n' "${HOME:-}"
   printf 'args=%s\n' "$*"
 } >> "$AH_TEST_NIX_LOG"
+if [[ "${1:-}" == "print-dev-env" ]]; then
+  printf 'export IN_NIX_SHELL=ah-test-docker-fallback\n'
+fi
 "#,
     )
     .expect("write fake nix");
@@ -3075,12 +3548,9 @@ fn agent_harbor_project_common_uses_sudo_for_docker_chroot_nix_fallback() {
         &sudo_script,
         r#"#!/usr/bin/env bash
 printf 'sudo args=%s\n' "$*" >> "$AH_TEST_NIX_LOG"
-if [[ "$1" == "-n" && "$2" == "true" ]]; then
-  exit 0
-fi
-if [[ "$1" == "-n" && "$2" == "env" ]]; then
-  shift 2
-  exec env "$@"
+if [[ "$1" == "-n" && "$2" == "/usr/bin/env" && "$3" == "-i" ]]; then
+  shift 3
+  exec /usr/bin/env -i "AH_TEST_NIX_LOG=$AH_TEST_NIX_LOG" "$@"
 fi
 exit 42
 "#,
@@ -3094,7 +3564,10 @@ exit 42
             r#"
 set -euo pipefail
 source "$1"
-ah_project_run_nix develop path:. --command true
+ah_project_privileged_nix_executable() {
+  printf '%s\n' "$AH_TEST_NIX_BIN"
+}
+ah_project_run_nix_develop true
 "#,
         )
         .arg("--")
@@ -3108,6 +3581,7 @@ ah_project_run_nix develop path:. --command true
             ),
         )
         .env("AH_TEST_NIX_LOG", &log_path)
+        .env("AH_TEST_NIX_BIN", &nix_script)
         .env("AH_PROJECT_EFFECTIVE_UID_FOR_TEST", "605")
         .env("AH_PROJECT_NIX_GLOBAL_STATE_DIR", &missing_nix_state_dir)
         .env_remove("AH_PROJECT_NIX_USE_SUDO")
@@ -3127,7 +3601,7 @@ ah_project_run_nix develop path:. --command true
 
     let log = fs::read_to_string(&log_path).expect("read fake nix log");
     assert!(
-        log.contains("sudo args=-n true") && log.contains("sudo args=-n env"),
+        log.contains("sudo args=-n /usr/bin/env -i") && !log.contains("sudo args=-n true"),
         "helper should use sudo in Docker-style images without /nix/var/nix; log={log:?}"
     );
     assert!(
@@ -3135,8 +3609,9 @@ ah_project_run_nix develop path:. --command true
         "privileged Nix store access must keep root caches out of the agent home; log={log:?}"
     );
     assert!(
-        log.contains("args=develop path:. --command true"),
-        "helper should preserve nix arguments through sudo env; log={log:?}"
+        log.contains("args=print-dev-env path:. --accept-flake-config")
+            && !log.contains("args=develop"),
+        "Docker fallback must privilege only devshell environment realization; log={log:?}"
     );
 }
 
@@ -5564,6 +6039,39 @@ fn write_test_log(label: &str, output: &std::process::Output) -> PathBuf {
     body.extend_from_slice(b"\n\nstderr:\n");
     body.extend_from_slice(&output.stderr);
     write_test_evidence_log(label, &body)
+}
+
+fn write_test_log_with_artifacts(
+    label: &str,
+    output: &std::process::Output,
+    artifacts: &[(&str, &Path)],
+) -> (PathBuf, u64) {
+    let mut body = Vec::new();
+    body.extend_from_slice(format!("status: {}\n\nstdout:\n", output.status).as_bytes());
+    body.extend_from_slice(&output.stdout);
+    body.extend_from_slice(b"\n\nstderr:\n");
+    body.extend_from_slice(&output.stderr);
+    for (artifact_label, artifact_path) in artifacts {
+        body.extend_from_slice(
+            format!(
+                "\n\nartifact {artifact_label} ({}):\n",
+                artifact_path.display()
+            )
+            .as_bytes(),
+        );
+        match fs::read(artifact_path) {
+            Ok(contents) => body.extend_from_slice(&contents),
+            Err(error) => body.extend_from_slice(format!("<unavailable: {error}>\n").as_bytes()),
+        }
+    }
+
+    let log_path = write_test_evidence_log(label, &body);
+    let log_size = fs::metadata(&log_path)
+        .unwrap_or_else(|error| {
+            panic!("read test log metadata for {}: {error}", log_path.display())
+        })
+        .len();
+    (log_path, log_size)
 }
 
 fn write_test_evidence_log(label: &str, body: &[u8]) -> PathBuf {
