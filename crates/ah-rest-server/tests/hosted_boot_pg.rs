@@ -619,7 +619,8 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
     let serving_url = test_support::prepare_request_login(&admin, &url, &names).await;
 
     let seed = schema_pool(&url, &names).await;
-    let web_user = create_user(&seed, &format!("webui-{}@example.test", uniq())).await;
+    let web_email = format!("webui-{}@example.test", uniq());
+    let web_user = create_user(&seed, &web_email).await;
     let web_org = create_org(&seed, &format!("webui-org-{}", uniq()), &web_user).await;
     let raw_session = format!("hosted-cookie-{}", uniq());
     let csrf_token = format!("csrf-{}", uniq());
@@ -714,6 +715,78 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
         "the agent-execution `/api/v1/version` route must stay reachable on the unified hosted server",
     );
 
+    // The hosted WebUI bootstraps its identity through this platform route. Drive
+    // it through the canonical production host and the full Server socket so a
+    // missing mount is observed as 404 rather than hidden by an in-memory test
+    // router. The unauthenticated response is an API-shaped 401, never the
+    // browser-navigation redirect used by the front door.
+    let unauthenticated_user = client
+        .get(format!("{base}/api/v1/user/me"))
+        .header("host", "agent-harbor.com")
+        .send()
+        .await
+        .expect("unauthenticated current-user request reaches unified platform API");
+    assert_eq!(
+        unauthenticated_user.status(),
+        StatusCode::UNAUTHORIZED,
+        "the mounted current-user route must reject a missing session with 401 (not 404)",
+    );
+    assert!(
+        unauthenticated_user.headers().get("location").is_none(),
+        "an unauthenticated current-user API request must not redirect",
+    );
+    assert_eq!(
+        unauthenticated_user
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json"),
+        "the unauthenticated current-user failure must be JSON",
+    );
+    let unauthenticated_body: serde_json::Value = unauthenticated_user
+        .json()
+        .await
+        .expect("the unauthenticated current-user response is valid JSON");
+    assert!(
+        unauthenticated_body.is_object(),
+        "the unauthenticated current-user response must be a JSON error object",
+    );
+
+    // The cookie is backed by the production PostgreSQL auth_sessions table.
+    // Identity and org authority must be authored by the platform router from
+    // users + active membership under the forced-RLS request pool; neither is
+    // accepted from a browser claim or an in-memory readiness fixture.
+    let authenticated_user = client
+        .get(format!("{base}/api/v1/user/me"))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .send()
+        .await
+        .expect("authenticated current-user request reaches unified platform API");
+    assert_eq!(
+        authenticated_user.status(),
+        StatusCode::OK,
+        "a real production cookie session must resolve the DB-backed current-user route (not 404)",
+    );
+    let authenticated_body: serde_json::Value = authenticated_user
+        .json()
+        .await
+        .expect("the authenticated current-user response is valid JSON");
+    assert_eq!(authenticated_body["id"], web_user);
+    assert_eq!(authenticated_body["email"], web_email);
+    assert_eq!(authenticated_body["orgId"], web_org);
+    assert_eq!(authenticated_body["orgRole"], "owner");
+    assert_eq!(authenticated_body["isPlatformAdmin"], false);
+    assert_eq!(authenticated_body["platformRole"], "member");
+    assert_eq!(authenticated_body["role"], "member");
+    assert_eq!(authenticated_body["roles"], serde_json::json!(["member"]));
+
+    // Keep the existing task assertion after the current-user bootstrap. This
+    // proves adding the platform route did not shadow the agent-execution API
+    // the WebUI uses immediately after authentication.
     let tasks = client
         .get(format!("{base}/api/v1/tasks"))
         .header("host", "agent-harbor.com")
