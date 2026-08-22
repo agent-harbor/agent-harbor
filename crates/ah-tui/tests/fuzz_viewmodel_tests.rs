@@ -51,6 +51,7 @@ fn push_running_task_card(vm: &mut ViewModel, task_id: &str) {
             settings: std::collections::HashMap::new(),
             display_name: None,
             acp_stdio_launch_command: None,
+            tier: None,
         }],
         state: TaskState::Running,
         timestamp: "2026-02-13".to_string(),

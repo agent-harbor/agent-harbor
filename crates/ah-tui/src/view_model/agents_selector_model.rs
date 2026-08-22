@@ -3826,6 +3826,7 @@ impl ViewModel {
                                     acp_stdio_launch_command: model
                                         .acp_stdio_launch_command
                                         .clone(),
+                                    tier: None,
                                 };
                                 if card.arena_mode_enabled
                                     && card.focus_element
@@ -3889,6 +3890,7 @@ impl ViewModel {
                                         acp_stdio_launch_command: model
                                             .acp_stdio_launch_command
                                             .clone(),
+                                        tier: None,
                                     }
                                 })
                             })
@@ -11487,6 +11489,7 @@ impl ViewModel {
                                 settings: model.settings.clone(),
                                 display_name: model.display_name.clone(),
                                 acp_stdio_launch_command: model.acp_stdio_launch_command.clone(),
+                                tier: None,
                             })
                     })
                     .collect();
@@ -11667,6 +11670,7 @@ impl ViewModel {
                             settings: std::collections::HashMap::new(),
                             display_name: Some("Claude Sonnet".to_string()),
                             acp_stdio_launch_command: None,
+                            tier: None,
                         }] // Default model if none saved
                     } else {
                         draft_info.models.clone()
@@ -11880,6 +11884,7 @@ impl ViewModel {
                             settings: model.settings.clone(),
                             display_name: model.display_name.clone(),
                             acp_stdio_launch_command: model.acp_stdio_launch_command.clone(),
+                            tier: None,
                         })
                 })
                 .collect();
@@ -12004,6 +12009,7 @@ impl ViewModel {
                     settings: std::collections::HashMap::new(),
                     display_name: Some(display_name),
                     acp_stdio_launch_command: None,
+                    tier: None,
                 }
             })
             .collect();

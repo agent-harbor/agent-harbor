@@ -6702,6 +6702,7 @@ mod tests {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             }])
             .agent_type(AgentSoftware::Codex)
             .split_mode(ah_domain_types::SplitMode::None)
@@ -6767,6 +6768,7 @@ mod tests {
             settings: std::collections::HashMap::new(),
             display_name: None,
             acp_stdio_launch_command: None,
+            tier: None,
         };
         let params = crate::task_manager::TaskLaunchParams::builder()
             .starting_point(starting_point)
@@ -6813,6 +6815,7 @@ mod tests {
             settings: std::collections::HashMap::new(),
             display_name: None,
             acp_stdio_launch_command: None,
+            tier: None,
         };
 
         let session_id = "ext-session-1".to_string();

@@ -9,6 +9,7 @@ use crate::models::InternalSession;
 use crate::sdk_auth::SdkAuthContext;
 use crate::state::AppState;
 use ah_core::communication::{ChannelMessage, MessageId, Urgency};
+use ah_domain_types::executor_features::RequiredFeature;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::{TaskId, TaskLaunchParamsRecord, TaskStore, TeamId, TenantContext};
 use ah_rest_api_contract::{
@@ -65,6 +66,13 @@ const SDK_CAPABILITIES: &[&str] = &[
     "memory",
     "channels.notify",
     "ask",
+    // M19. Not a route — `requires` and `tier` are FIELDS on `spawnSession` and
+    // on graph nodes. It is advertised anyway because an older server ignores
+    // unknown request fields rather than refusing them, so a Manager that sent
+    // `requires` to one would have its requirement silently dropped and its
+    // Windows build would land on Linux. A client that checks for this string
+    // learns the difference; there is no other way to.
+    "placement.requirements",
 ];
 
 #[derive(Debug, Serialize)]
@@ -162,6 +170,24 @@ pub struct SpawnSubSessionRequest {
     /// Defaults to [`crate::output_schema::DEFAULT_OUTPUT_REPAIR_ATTEMPTS`].
     #[serde(default)]
     output_repair_attempts: Option<u32>,
+    /// What this work NEEDS — never what to use
+    /// (M19, `Task-Orchestration-SDK.md` §"Requirements, not resources").
+    ///
+    /// Matched as a conjunction with the `requires` the TASK was created with,
+    /// through the EXISTING placement loop, so it can only narrow the
+    /// reachable set.
+    /// A requirement no fleet member advertises is a
+    /// [`ServerError::NoMatchingExecutor`] naming the missing feature, not a
+    /// provisioned executor.
+    #[serde(default)]
+    pub(crate) requires: Vec<RequiredFeature>,
+    /// Which class of agent this work deserves, resolved through the task's
+    /// `agents[]`.
+    ///
+    /// The indirection is the point: `heavy` is a judgment about the work,
+    /// `o3` would be an escalation. An unknown tier is refused.
+    #[serde(default)]
+    pub(crate) tier: Option<String>,
 }
 
 /// `POST /api/v1/sessions/{id}/result` body — any JSON the session produced.
@@ -621,6 +647,45 @@ pub(crate) async fn create_sub_session(
         .map(|compaction| format!("{compaction}\n\n{}", request.prompt))
         .unwrap_or_else(|| request.prompt.clone());
     let fallback_agent = configured_default_agent(&state.config.execution);
+    // A caller may name a tier OR an agent, never both: they are two answers to
+    // one question, and picking a winner would mean one of the two callers
+    // silently got something else. The tier is the safe form and the direct
+    // name is the legacy one, so the collision is refused rather than ranked.
+    if request.tier.is_some() && request.agent.is_some() {
+        return Err(ServerError::BadRequest(
+            "a sub-session names either a tier or an agent, not both: a tier is resolved \
+             through the task's agents[] and naming an agent beside it would decide which \
+             of the two the server ignored"
+                .to_string(),
+        ));
+    }
+    let tier = request
+        .tier
+        .as_ref()
+        .map(|tier| tier.trim().to_string())
+        .filter(|tier| !tier.is_empty());
+    let tier_agent = match tier.as_deref() {
+        None => None,
+        Some(tier) => match state.placements.resolve_tier(&task_id, tier) {
+            crate::placement::TierResolution::Resolved(choice) => Some(*choice),
+            // The task declared no tiers, so every tier resolves to its own
+            // agent — which is what keeps a task written before M19 working
+            // unchanged, and why the API shape does not change the day a
+            // second agent is added.
+            crate::placement::TierResolution::NoTiersDeclared => None,
+            // NOT a fallback to the most capable agent. That would be a
+            // privilege escalation with a friendly name: a prompt-injected
+            // Manager would only have to misspell a tier to be handed the best
+            // model the task can reach.
+            crate::placement::TierResolution::Unknown { declared } => {
+                return Err(ServerError::BadRequest(format!(
+                    "this task declares no tier '{tier}'. Declared tiers: [{}]. An unknown \
+                     tier is refused rather than resolved to the most capable agent",
+                    declared.join(", ")
+                )));
+            }
+        },
+    };
     let agent = match request.agent.as_ref() {
         Some(named) => named.resolve(&fallback_agent).ok_or_else(|| {
             ServerError::BadRequest(format!(
@@ -631,6 +696,7 @@ pub(crate) async fn create_sub_session(
                 }
             ))
         })?,
+        None if tier_agent.is_some() => tier_agent.clone().expect("checked above"),
         None => match template {
             Some(session) => session.agent.clone(),
             // Nothing named an agent — not the loop, not the task. This is the
@@ -648,6 +714,27 @@ pub(crate) async fn create_sub_session(
             }
         },
     };
+    if let Some(tier) = tier.as_ref() {
+        // Recorded because the TIER is the caller's own word and is safe to
+        // read back; the agent behind it is not, and this label is what makes
+        // the SDK's session views withhold it
+        // (`crate::placement::redact_tier_backed_agent`).
+        labels.insert(crate::placement::TIER_LABEL.to_string(), tier.clone());
+    }
+
+    // PLACEMENT. The task's envelope and this work's own requirements are
+    // matched TOGETHER, through the one matcher that already exists
+    // (Executor-Enrollment.md §6.8). A requirement nothing advertises fails
+    // here, before a session row is written, naming the feature that is
+    // missing — the alternative, which is what the tree did until M19, is a
+    // Windows build that lands on Linux and reports the failure as a code
+    // defect.
+    let required_features = crate::placement::effective_requirements(
+        &state.placements.task_requires(&task_id),
+        &request.requires,
+    );
+    let executor_id =
+        crate::placement::choose_executor(state.db.pool(), &required_features).await?;
 
     let session = Session {
         id: session_id.clone(),
@@ -752,10 +839,29 @@ pub(crate) async fn create_sub_session(
             })?;
     }
 
+    // The record the SDK cannot read. It names the executor and the model,
+    // which is exactly what no SDK response may disclose — and exactly what a
+    // test asserting "the Windows node landed on the Windows executor" has to
+    // be able to read.
+    state.placements.record(crate::placement::PlacementRecord {
+        session_id: session_id.clone(),
+        task_id: task_id.clone(),
+        node_id: labels.get("sdk.graphNode").cloned(),
+        role: request.role.clone(),
+        tier: tier.clone(),
+        agent: session.agent.agent.software.to_string(),
+        model: session.agent.model.clone(),
+        executor_id,
+        required_features,
+    });
+
     Ok(TaskSessionInfo {
         id: session_id,
         task_id: Some(task_id),
-        agent: Some(session.agent.agent.software.to_string()),
+        agent: crate::placement::redact_tier_backed_agent(
+            &labels,
+            Some(session.agent.agent.software.to_string()),
+        ),
         role: Some(request.role),
         iteration: None,
         status: session.status.to_string(),
@@ -1240,6 +1346,14 @@ async fn advance_graph(
                 timeout_minutes: None,
                 output_schema: admission.output_schema.clone(),
                 output_repair_attempts: None,
+                // A node still names no agent, model, executor or sandbox. It
+                // names what the WORK needs and which class of agent it
+                // deserves, which the same `create_sub_session` path resolves
+                // against the same envelope a direct `spawnSession` is
+                // resolved against — a second resolution here would eventually
+                // disagree with that one, in the direction that places work.
+                requires: admission.requires.clone(),
+                tier: admission.tier.clone(),
             };
             match create_sub_session(state, tenant_ctx, task_id, request).await {
                 Ok(info) => {
@@ -1257,6 +1371,20 @@ async fn advance_graph(
                         "task-graph node deferred: the task's spend ceiling would not cover it"
                     );
                     crate::task_graph::mark_deferred(document, &admission.node_id, &refusal.detail);
+                }
+                // A node the FLEET cannot satisfy fails naming the feature that
+                // is missing, and the Manager reads it out of `unmet` rather
+                // than out of prose. This is the whole of "unsatisfiable
+                // placement reaches the Manager as a typed error, not as a
+                // session that ran somewhere wrong".
+                Err(ServerError::NoMatchingExecutor { unmet }) => {
+                    tracing::info!(
+                        task_id = %task_id,
+                        node = %admission.node_id,
+                        unmet = unmet.len(),
+                        "task-graph node could not be placed: no executor satisfies its requirements"
+                    );
+                    crate::task_graph::fail_unplaceable(document, &admission.node_id, unmet);
                 }
                 Err(err) => {
                     // A node that could not be STARTED is a node FAILURE, and it
@@ -2281,6 +2409,7 @@ fn default_agent() -> AgentChoice {
         settings: HashMap::new(),
         display_name: Some("Claude Sonnet".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     }
 }
 
@@ -2839,6 +2968,8 @@ mod tests {
             timeout_minutes: None,
             output_schema: None,
             output_repair_attempts: None,
+            requires: Vec::new(),
+            tier: None,
         };
 
         let error = spawn_sub_session(
@@ -2946,6 +3077,8 @@ mod tests {
             timeout_minutes: None,
             output_schema,
             output_repair_attempts: None,
+            requires: Vec::new(),
+            tier: None,
         }
     }
 

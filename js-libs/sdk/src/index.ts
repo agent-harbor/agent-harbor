@@ -89,6 +89,28 @@ export interface SchemaViolation {
   message: string;
 }
 
+
+/**
+ * A capability the work NEEDS, in the vocabulary the executor fleet already
+ * advertises (Executor-Enrollment.md §"Capability advertisement").
+ *
+ * Two spellings, one server-side type. The short form is what a plan usually
+ * writes; the explicit one is available when a version range, a non-equality
+ * attribute constraint or a scope is genuinely needed.
+ */
+export interface RequiredFeature {
+  /** Canonical `<group>.<name>`, e.g. `os.windows`. Alias: `name`. */
+  feature?: string;
+  /** Same field, the explicit spelling. */
+  name?: string;
+  /** Semver range the advertised feature version must satisfy. Default `*`. */
+  versionReq?: string;
+  /** Sugar for equality constraints: `{ os: 'windows' }`. */
+  attributes?: Record<string, unknown>;
+  /** The explicit constraint list, for `oneOf` / `contains`. */
+  attributeConstraints?: Array<Record<string, unknown>>;
+}
+
 export interface SpawnSessionRequest<S extends JsonSchema = JsonSchema> {
   role: SubSessionRole;
   prompt: string;
@@ -122,6 +144,25 @@ export interface SpawnSessionRequest<S extends JsonSchema = JsonSchema> {
    * with reason `output_schema_unsatisfied`. Defaults to 2.
    */
   outputRepairAttempts?: number;
+  /**
+   * What this work NEEDS — never which machine to use.
+   *
+   * Matched as a conjunction with the fleet the task was created with, so it
+   * can only narrow the reachable set. A requirement no fleet member
+   * advertises is a `409 no_matching_executor` naming the missing feature, not
+   * a provisioned executor.
+   */
+  requires?: RequiredFeature[];
+  /**
+   * Which CLASS of agent this work deserves, resolved through the agents[] the
+   * task was created with.
+   *
+   * Naming `heavy` is a judgment about the work; naming a model would be an
+   * escalation. Mutually exclusive with `agent`, and an unknown tier is
+   * refused rather than resolved to the most capable agent. Nothing the server
+   * returns says which agent or model a tier resolved to.
+   */
+  tier?: string;
 }
 
 export interface TaskSessionInfo<R = unknown> {
@@ -183,6 +224,15 @@ export interface TaskGraphNode {
   /** Only meaningful with `onFailure: 'retry'`; refused otherwise. */
   maxAttempts?: number;
   onExhausted?: 'fail' | 'skip';
+  /**
+   * What this node NEEDS. Not a hole in the envelope above — the reason the
+   * envelope can be stated at all. An MSI must be built on Windows, and a node
+   * that cannot say so is one whose Windows build lands on Linux and whose
+   * failure is read as a code defect.
+   */
+  requires?: RequiredFeature[];
+  /** Which class of agent this node deserves — `heavy`, not a model name. */
+  tier?: string;
 }
 
 export interface TaskGraph {
@@ -212,6 +262,19 @@ export interface NodeState {
    */
   result?: unknown;
   reason?: string;
+  /**
+   * Why this node could not be PLACED, when that is why it failed.
+   *
+   * Typed rather than folded into `reason`, because "unsatisfiable placement
+   * reaches the Manager as a typed error" is the point: a Manager that has to
+   * regex a sentence to learn `os.windows` was missing behaves differently the
+   * day someone rewords the sentence. Absent for every other outcome.
+   *
+   * It names the FEATURE, never the executor — knowing that no host advertises
+   * `os.windows` is actionable; knowing which hosts were considered is the
+   * fleet enumeration the SDK does not grant.
+   */
+  unmet?: Array<{ name: string; reason: string }>;
 }
 
 /**

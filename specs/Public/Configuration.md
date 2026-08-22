@@ -538,6 +538,37 @@ browser-profile = "default"  # Browser profile for auth
   fails closed until M9 lands (default: false).
 - `ask.browser-profile`: Browser profile name for authentication.
 
+### `[milestones]` Section
+
+Milestone-driven execution policy (M19). Today it carries one table: the
+mapping from a milestone's `:complexity:` annotation to the **tier** its
+sessions run at.
+
+```toml
+[milestones.complexity-tiers]
+small = "cheap"
+medium = "standard"
+large = "heavy"
+```
+
+- `milestones.complexity-tiers`: `:complexity:` value ⇒ tier name. Keys are
+  matched case-insensitively; values are passed through verbatim, because the
+  tier vocabulary belongs to whoever wrote the task's `agents[]`.
+
+The mapping is **operator-configured rather than built in** because which agent
+`heavy` means is already the user's decision — that is the point of the tier
+indirection ([Task-Orchestration-SDK.md §Requirements, not
+resources](Task-Orchestration-SDK.md)). A built-in table would leave the
+operator choosing what `heavy` costs but not whether their own `large`
+milestones are worth it.
+
+An **absent or unmapped** complexity selects **no tier at all**, not a default
+one. Defaulting would silently promote every `large` milestone in every existing
+plan to whatever the operator happens to call their expensive tier — a spend
+increase arriving with an upgrade rather than with a decision. A tier the task's
+`agents[]` does not declare is refused at spawn; it never falls back to the most
+capable agent.
+
 ### `[research]` Section (Extended)
 
 The existing `[research]` section now supports additional keys for `ah research`:

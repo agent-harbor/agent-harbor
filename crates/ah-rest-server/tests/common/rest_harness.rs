@@ -230,6 +230,7 @@ impl RestHarness {
                 ah_rest_server::ask_service::AskAccounting::default(),
             ),
             graph_admission: std::sync::Arc::new(ah_rest_server::task_graph::AlwaysFunded),
+            placements: std::sync::Arc::new(ah_rest_server::placement::PlacementRegistry::new()),
             active_vm_session_launches: std::sync::Arc::new(tokio::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
@@ -281,6 +282,7 @@ impl RestHarness {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             }],
             runtime: RuntimeConfig {
                 runtime_type: RuntimeType::Local,
@@ -314,6 +316,7 @@ impl RestHarness {
             allow_desktop_sharing: false,
             parent_session_id: None,
             extras: None,
+            requires: Vec::new(),
         };
         self.session_store
             .create_session(&request)

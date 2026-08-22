@@ -1156,6 +1156,7 @@ impl RestTaskHarness {
             acp_stdio_launch_command: (self.jwt_secret.is_none())
                 .then_some(acp_launch_cmd)
                 .flatten(),
+            tier: None,
         })
     }
 
@@ -1228,6 +1229,7 @@ impl RestTaskHarness {
             with_desktop: None,
             allow_desktop_sharing: false,
             parent_session_id: None,
+            requires: Vec::new(),
         };
 
         // Create task via REST API

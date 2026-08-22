@@ -59,7 +59,14 @@ pub const OUTPUT_SCHEMA_UNSATISFIED: &str = "output_schema_unsatisfied";
 pub fn is_server_owned_label(key: &str) -> bool {
     matches!(
         key,
-        RESULT_LABEL | OUTPUT_ATTEMPTS_USED_LABEL | FAILURE_REASON_LABEL
+        RESULT_LABEL
+            | OUTPUT_ATTEMPTS_USED_LABEL
+            | FAILURE_REASON_LABEL
+            // M19: the tier label is what makes the reported agent be
+            // withheld. A spawner that could write it could ALSO write it onto
+            // a session whose agent it named directly — hiding the substitution
+            // rather than revealing it — so the server is its only author.
+            | crate::placement::TIER_LABEL
     )
 }
 

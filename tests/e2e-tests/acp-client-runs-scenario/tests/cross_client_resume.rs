@@ -701,6 +701,7 @@ async fn cross_client_resume_claude_to_codex() -> Result<()> {
         settings: Default::default(),
         display_name: Some("Cross-Client Capture Agent".to_string()),
         acp_stdio_launch_command: Some(launch_cmd),
+        tier: None,
     };
 
     let request = CreateTaskRequest {
@@ -741,6 +742,7 @@ async fn cross_client_resume_claude_to_codex() -> Result<()> {
         with_desktop: None,
         allow_desktop_sharing: false,
         parent_session_id: None,
+        requires: Vec::new(),
     };
 
     let response = client.create_task(&request).await?;
@@ -1076,6 +1078,7 @@ async fn cross_client_resume_claude_to_grok() -> Result<()> {
         settings: Default::default(),
         display_name: Some("Cross-Client Grok Capture Agent".to_string()),
         acp_stdio_launch_command: Some(launch_cmd),
+        tier: None,
     };
 
     let request = CreateTaskRequest {
@@ -1116,6 +1119,7 @@ async fn cross_client_resume_claude_to_grok() -> Result<()> {
         with_desktop: None,
         allow_desktop_sharing: false,
         parent_session_id: None,
+        requires: Vec::new(),
     };
 
     let response = client.create_task(&request).await?;

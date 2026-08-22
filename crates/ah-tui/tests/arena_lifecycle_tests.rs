@@ -39,6 +39,7 @@ fn make_agent(software: AgentSoftware, model: &str, display: &str) -> AgentChoic
         settings: HashMap::new(),
         display_name: Some(display.to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     }
 }
 

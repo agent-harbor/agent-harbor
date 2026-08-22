@@ -376,6 +376,7 @@ async fn launch_via_session_launcher_surfaces_in_tray_feed() {
             binary: PathBuf::from("/bin/sh"),
             args: vec!["-c".to_string(), ":".to_string()],
         }),
+        tier: None,
     };
     let params = TaskLaunchParams::builder()
         .starting_point(StartingPoint::RepositoryBranch {

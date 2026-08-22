@@ -88,6 +88,7 @@ fn enter_on_existing_task_focuses_task_window_like_open_button() {
             settings: std::collections::HashMap::new(),
             display_name: Some("GPT-5.2 Codex".to_string()),
             acp_stdio_launch_command: None,
+            tier: None,
         }],
         state: TaskState::Running,
         timestamp: "2026-02-09".to_string(),

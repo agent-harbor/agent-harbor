@@ -301,6 +301,7 @@ async fn create_task_with_scenario(
         settings: Default::default(),
         display_name: Some("Recording Test Agent".to_string()),
         acp_stdio_launch_command: Some(launch_cmd),
+        tier: None,
     };
 
     let repo_url = Url::parse(&format!("file://{}", working_dir.display()))
@@ -344,6 +345,7 @@ async fn create_task_with_scenario(
         with_desktop: None,
         allow_desktop_sharing: false,
         parent_session_id: None,
+        requires: Vec::new(),
     };
 
     let response = client.create_task(&request).await.context("Failed to create task")?;

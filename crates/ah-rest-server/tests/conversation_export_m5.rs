@@ -230,6 +230,7 @@ async fn spawn_export_server(
         ask_service: ah_rest_server::ask_service::unconfigured_ask_service(),
         ask_accounting: std::sync::Arc::new(ah_rest_server::ask_service::AskAccounting::default()),
         graph_admission: std::sync::Arc::new(ah_rest_server::task_graph::AlwaysFunded),
+        placements: std::sync::Arc::new(ah_rest_server::placement::PlacementRegistry::new()),
         active_vm_session_launches: std::sync::Arc::new(tokio::sync::Mutex::new(
             std::collections::HashMap::new(),
         )),
@@ -305,6 +306,7 @@ fn sample_task_request() -> CreateTaskRequest {
             settings: HashMap::new(),
             display_name: Some("Claude Sonnet".to_string()),
             acp_stdio_launch_command: None,
+            tier: None,
         }],
         llm_provider: None,
         statistics: None,
@@ -322,6 +324,7 @@ fn sample_task_request() -> CreateTaskRequest {
         with_desktop: None,
         allow_desktop_sharing: false,
         parent_session_id: None,
+        requires: Vec::new(),
     }
 }
 

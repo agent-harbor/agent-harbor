@@ -64,6 +64,7 @@ fn create_test_draft_card() -> TaskEntryViewModel {
             settings: std::collections::HashMap::new(),
             display_name: Some("Claude Sonnet".to_string()),
             acp_stdio_launch_command: None,
+            tier: None,
         }],
         arena_mode_enabled: false,
         arena_mode_available: false,
@@ -129,6 +130,7 @@ fn create_test_active_card() -> TaskExecutionViewModel {
         settings: std::collections::HashMap::new(),
         display_name: Some("Claude Sonnet".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let task = TaskExecution {
@@ -219,6 +221,7 @@ fn create_test_completed_card() -> TaskExecutionViewModel {
         settings: std::collections::HashMap::new(),
         display_name: Some("Claude Opus".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let task = TaskExecution {
@@ -556,6 +559,7 @@ fn create_test_arena_card(
         settings: std::collections::HashMap::new(),
         display_name: Some("Claude Sonnet".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let right_agent = AgentChoice {
@@ -568,6 +572,7 @@ fn create_test_arena_card(
         settings: std::collections::HashMap::new(),
         display_name: Some("GPT-5.2 Codex".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let arena = ArenaTaskViewModel {

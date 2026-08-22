@@ -1260,6 +1260,23 @@ pub struct AgentChoice {
     /// Optional typed ACP stdio launch command when this entry represents an ACP server
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_stdio_launch_command: Option<AcpLaunchCommand>,
+    /// The tier NAME this entry answers to (M19,
+    /// `Task-Orchestration-SDK.md` §"Requirements, not resources").
+    ///
+    /// This is the user's half of the tier indirection: `agents[]` maps tier
+    /// names to concrete agents and models at TASK CREATION, and a Manager
+    /// afterwards names only the tier. A Manager naming `o3` would be an
+    /// escalation; a Manager naming `heavy` is a judgment about the work,
+    /// resolved against a mapping the user wrote.
+    ///
+    /// `None` means "this entry answers to no tier by name". A task where NO
+    /// entry declares a tier resolves every tier to its default agent, so an
+    /// existing task keeps working unchanged; a task where SOME entry declares
+    /// one refuses an unknown tier rather than falling back to the most
+    /// capable agent, which would be a privilege escalation with a friendly
+    /// name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
 }
 
 /// Helper enum for deserializing AgentChoice from multiple JSON formats.
@@ -1279,6 +1296,8 @@ enum AgentChoiceHelper {
         display_name: Option<String>,
         #[serde(default)]
         acp_stdio_launch_command: Option<AcpLaunchCommand>,
+        #[serde(default)]
+        tier: Option<String>,
     },
     /// TypeScript client format: `{ "type": "opencode", "version": "latest", "settings": { "model": "sonnet" } }`
     TypeScript {
@@ -1293,6 +1312,8 @@ enum AgentChoiceHelper {
         display_name: Option<String>,
         #[serde(default, rename = "acpStdioLaunchCommand")]
         acp_stdio_launch_command: Option<AcpLaunchCommand>,
+        #[serde(default)]
+        tier: Option<String>,
     },
 }
 
@@ -1310,6 +1331,7 @@ impl<'de> Deserialize<'de> for AgentChoice {
                 settings,
                 display_name,
                 acp_stdio_launch_command,
+                tier,
             } => Ok(AgentChoice {
                 agent,
                 model,
@@ -1317,6 +1339,7 @@ impl<'de> Deserialize<'de> for AgentChoice {
                 settings,
                 display_name,
                 acp_stdio_launch_command,
+                tier,
             }),
             AgentChoiceHelper::TypeScript {
                 agent_type,
@@ -1325,6 +1348,7 @@ impl<'de> Deserialize<'de> for AgentChoice {
                 count,
                 display_name,
                 acp_stdio_launch_command,
+                tier,
             } => {
                 let software = AgentSoftware::from_str_flexible(&agent_type).ok_or_else(|| {
                     serde::de::Error::custom(format!("unknown agent type: '{agent_type}'"))
@@ -1345,6 +1369,7 @@ impl<'de> Deserialize<'de> for AgentChoice {
                     settings: remaining_settings,
                     display_name,
                     acp_stdio_launch_command,
+                    tier,
                 })
             }
         }
@@ -1544,6 +1569,11 @@ impl AgentMetadata {
             settings: std::collections::HashMap::new(),
             display_name: Some(self.display_name.clone()),
             acp_stdio_launch_command: self.acp_stdio_launch_command.clone(),
+            // A catalog entry describes what an agent IS; a tier is what a
+            // USER decided it answers to on one task. There is nothing here to
+            // derive it from, and inventing one would make the catalog a second
+            // place tiers are defined.
+            tier: None,
         }
     }
 
@@ -2301,6 +2331,7 @@ mod tests {
             settings: std::collections::HashMap::new(),
             display_name: None,
             acp_stdio_launch_command: None,
+            tier: None,
         };
 
         let json = serde_json::to_value(&choice).unwrap();
@@ -2367,6 +2398,7 @@ mod tests {
             settings: std::collections::HashMap::new(),
             display_name: Some("My Goose".to_string()),
             acp_stdio_launch_command: None,
+            tier: None,
         };
 
         let json = serde_json::to_string(&original).unwrap();

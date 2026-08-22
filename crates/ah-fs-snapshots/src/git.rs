@@ -10,7 +10,7 @@
 
 use ah_fs_snapshots_traits::{
     FsSnapshotProvider, PreparedWorkspace, ProviderCapabilities, Result, SnapshotFileScope,
-    SnapshotOptions, SnapshotProviderKind, SnapshotRef, WorkingCopyMode,
+    SnapshotOptions, SnapshotPresence, SnapshotProviderKind, SnapshotRef, WorkingCopyMode,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -410,6 +410,177 @@ impl GitProvider {
             )));
         }
         Ok(resolved)
+    }
+
+    fn snapshot_shadow_repo(&self, snap: &SnapshotRef) -> Result<Option<PathBuf>> {
+        if snap.provider != SnapshotProviderKind::Git {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Git presence check received a {:?} snapshot",
+                snap.provider
+            )));
+        }
+        Self::validate_commit_hash("Git snapshot presence metadata", &snap.id)?;
+
+        let shadow_repo = snap.meta.get("shadow_repo").ok_or_else(|| {
+            ah_fs_snapshots_traits::Error::provider(
+                "Git snapshot presence metadata is missing shadow_repo",
+            )
+        })?;
+        if shadow_repo.trim() != shadow_repo || shadow_repo.is_empty() {
+            return Err(ah_fs_snapshots_traits::Error::provider(
+                "Git snapshot presence metadata has an invalid shadow_repo path",
+            ));
+        }
+        let shadow_repo = PathBuf::from(shadow_repo);
+        if !shadow_repo.is_absolute() {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Git snapshot shadow repository '{}' is outside the configured shadow root '{}'",
+                shadow_repo.display(),
+                self.shadow_repo_dir.display()
+            )));
+        }
+        let shadow_key =
+            shadow_repo.file_name().and_then(|name| name.to_str()).ok_or_else(|| {
+                ah_fs_snapshots_traits::Error::provider(
+                    "Git snapshot shadow repository has no valid repository key",
+                )
+            })?;
+        Self::validate_snapshot_cleanup_component(
+            "Git snapshot presence metadata",
+            "shadow_key",
+            shadow_key,
+        )?;
+
+        let canonical_root = self.shadow_repo_dir.canonicalize().map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Cannot resolve configured Git shadow root '{}': {error}",
+                self.shadow_repo_dir.display()
+            ))
+        })?;
+        let shadow_parent = shadow_repo.parent().ok_or_else(|| {
+            ah_fs_snapshots_traits::Error::provider(
+                "Git snapshot shadow repository has no parent directory",
+            )
+        })?;
+        let canonical_parent = shadow_parent.canonicalize().map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Cannot resolve Git shadow repository parent for '{}': {error}",
+                shadow_repo.display()
+            ))
+        })?;
+        if canonical_parent != canonical_root {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Git snapshot shadow repository '{}' is outside the configured shadow root '{}'",
+                shadow_repo.display(),
+                self.shadow_repo_dir.display()
+            )));
+        }
+
+        let metadata = match std::fs::symlink_metadata(&shadow_repo) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                    "Cannot inspect Git shadow repository '{}': {error}",
+                    shadow_repo.display()
+                )));
+            }
+        };
+        if metadata.file_type().is_symlink() {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Git snapshot shadow repository '{}' is a symlink",
+                shadow_repo.display()
+            )));
+        }
+        if !metadata.is_dir() {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Git snapshot shadow repository '{}' is not a directory",
+                shadow_repo.display()
+            )));
+        }
+
+        let canonical_repo = shadow_repo.canonicalize().map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Cannot resolve Git shadow repository '{}': {error}",
+                shadow_repo.display()
+            ))
+        })?;
+        if canonical_repo.parent() != Some(canonical_root.as_path()) {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Git snapshot shadow repository '{}' does not resolve to its exact persisted path",
+                shadow_repo.display()
+            )));
+        }
+
+        let snapshot_ref = snap.meta.get("snapshot_ref");
+        let cleanup_token = snap.meta.get(ah_fs_snapshots_traits::SNAPSHOT_CLEANUP_TOKEN_META_KEY);
+        match (snapshot_ref, cleanup_token) {
+            (Some(snapshot_ref), Some(cleanup_token)) => {
+                let (token_shadow_key, snapshot_ref_id, token_commit) =
+                    Self::parse_snapshot_cleanup_token(cleanup_token)?;
+                let expected_ref = format!("refs/agent-harbor/snapshots/{snapshot_ref_id}");
+                if token_shadow_key != shadow_key
+                    || token_commit != snap.id
+                    || snapshot_ref != &expected_ref
+                {
+                    return Err(ah_fs_snapshots_traits::Error::provider(
+                        "Git snapshot ref, cleanup token, commit, and shadow repository do not identify the same snapshot",
+                    ));
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(ah_fs_snapshots_traits::Error::provider(
+                    "Git retained snapshot metadata must contain both snapshot_ref and cleanup_token",
+                ));
+            }
+        }
+
+        Ok(Some(shadow_repo))
+    }
+
+    fn exact_revision_presence(
+        &self,
+        snap: &SnapshotRef,
+        shadow_repo: &Path,
+    ) -> Result<SnapshotPresence> {
+        let revision = snap.meta.get("snapshot_ref").map_or_else(|| snap.id.clone(), Clone::clone);
+        let commit_revision = format!("{revision}^{{commit}}");
+        let output = Self::git_command()
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &commit_revision,
+            ])
+            .current_dir(shadow_repo)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|error| {
+                ah_fs_snapshots_traits::Error::provider(format!(
+                    "Failed to inspect Git snapshot revision {revision}: {error}"
+                ))
+            })?;
+        if !output.status.success() {
+            if output.status.code() == Some(1) && output.stdout.is_empty() {
+                return Ok(SnapshotPresence::Missing);
+            }
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to inspect Git snapshot revision {revision}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+
+        let actual_commit = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if actual_commit != snap.id {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Git snapshot revision {revision} resolves to {actual_commit}, expected {}",
+                snap.id
+            )));
+        }
+        Ok(SnapshotPresence::Present)
     }
 
     fn delete_snapshot_ref_exact(&self, token: &str) -> Result<()> {
@@ -1340,6 +1511,34 @@ impl FsSnapshotProvider for GitProvider {
         })
     }
 
+    fn snapshot_presence(&self, snap: &SnapshotRef) -> Result<SnapshotPresence> {
+        let Some(shadow_repo) = self.snapshot_shadow_repo(snap)? else {
+            return Ok(SnapshotPresence::Missing);
+        };
+
+        let bare = Self::git_command()
+            .args(["rev-parse", "--is-bare-repository"])
+            .current_dir(&shadow_repo)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|error| {
+                ah_fs_snapshots_traits::Error::provider(format!(
+                    "Failed to validate Git shadow repository '{}': {error}",
+                    shadow_repo.display()
+                ))
+            })?;
+        if !bare.status.success() || String::from_utf8_lossy(&bare.stdout).trim() != "true" {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Git shadow repository '{}' is inaccessible or malformed: {}",
+                shadow_repo.display(),
+                String::from_utf8_lossy(&bare.stderr).trim()
+            )));
+        }
+
+        self.exact_revision_presence(snap, &shadow_repo)
+    }
+
     fn mount_readonly(&self, snap: &SnapshotRef) -> Result<PathBuf> {
         // For Git, create a temporary worktree at the snapshot commit
         let shadow_repo =
@@ -2133,6 +2332,154 @@ mod tests {
             })
             .flatten();
         assert_eq!(terminal_prompt.as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn test_git_snapshot_presence_requires_exact_retained_ref() {
+        let mut log = GitTestLog::new("git-snapshot-presence-requires-exact-retained-ref");
+        let temp = tempfile::tempdir().expect("create Git presence tempdir");
+        let repo = initialize_test_repo(temp.path(), &mut log);
+        write_test_file(&mut log, &repo.join("tracked.txt"), "tracked\n");
+        log.git_success(&repo, ["add", "--", "tracked.txt"]);
+        log.git_success(&repo, ["commit", "--quiet", "-m", "initial"]);
+        let provider = GitProvider::with_config(
+            temp.path().join("shadows"),
+            temp.path().join("worktrees"),
+            false,
+        );
+        let snapshot = create_published_test_snapshot(&mut log, &provider, &repo);
+
+        let present = provider.snapshot_presence(&snapshot);
+        log.record(format!("present_result={present:?}"));
+        assert_eq!(
+            present.unwrap_or_else(|error| {
+                panic!(
+                    "presence probe failed: {error}; full log: {}",
+                    log.path().display()
+                )
+            }),
+            SnapshotPresence::Present,
+            "full log: {}",
+            log.path().display()
+        );
+
+        let shadow_repo = Path::new(snapshot.meta.get("shadow_repo").expect("shadow repo"));
+        let snapshot_ref = snapshot.meta.get("snapshot_ref").expect("snapshot ref");
+        log.git_success(
+            shadow_repo,
+            [
+                "update-ref",
+                "-d",
+                snapshot_ref.as_str(),
+                snapshot.id.as_str(),
+            ],
+        );
+        let missing = provider.snapshot_presence(&snapshot);
+        log.record(format!("missing_result={missing:?}"));
+        assert_eq!(
+            missing.unwrap_or_else(|error| {
+                panic!(
+                    "missing probe failed: {error}; full log: {}",
+                    log.path().display()
+                )
+            }),
+            SnapshotPresence::Missing,
+            "full log: {}",
+            log.path().display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_git_snapshot_presence_rejects_option_selector_and_symlink_repo() {
+        let mut log =
+            GitTestLog::new("git-snapshot-presence-rejects-option-selector-and-symlink-repo");
+        let temp = tempfile::tempdir().expect("create Git presence hardening tempdir");
+        let repo = initialize_test_repo(temp.path(), &mut log);
+        write_test_file(&mut log, &repo.join("tracked.txt"), "tracked\n");
+        log.git_success(&repo, ["add", "--", "tracked.txt"]);
+        log.git_success(&repo, ["commit", "--quiet", "-m", "initial"]);
+        let provider = GitProvider::with_config(
+            temp.path().join("shadows"),
+            temp.path().join("worktrees"),
+            false,
+        );
+        let snapshot = create_published_test_snapshot(&mut log, &provider, &repo);
+
+        let mut option_snapshot = snapshot.clone();
+        option_snapshot.id = "--help".to_string();
+        let option_error = provider
+            .snapshot_presence(&option_snapshot)
+            .expect_err("option-shaped commit selector must be rejected before Git invocation");
+        log.record(format!("option_error={option_error}"));
+        assert!(
+            option_error.to_string().contains("invalid commit hash"),
+            "unexpected option rejection; full log: {}",
+            log.path().display()
+        );
+
+        // Legacy persisted paths may name a parent directory through a
+        // symlink. Accept that alias only when it resolves to the configured
+        // shadow root; the final repository component remains non-followable.
+        let shadow_repo = PathBuf::from(snapshot.meta.get("shadow_repo").expect("shadow repo"));
+        let shadow_root_alias = temp.path().join("shadow-root-alias");
+        std::os::unix::fs::symlink(temp.path().join("shadows"), &shadow_root_alias)
+            .expect("create legacy shadow-root alias");
+        let mut legacy_snapshot = snapshot.clone();
+        legacy_snapshot.meta.insert(
+            "shadow_repo".to_string(),
+            shadow_root_alias
+                .join(shadow_repo.file_name().expect("shadow repo key"))
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let legacy_present = provider.snapshot_presence(&legacy_snapshot);
+        log.record(format!("legacy_parent_alias_result={legacy_present:?}"));
+        assert_eq!(
+            legacy_present.expect("legacy parent alias must remain compatible"),
+            SnapshotPresence::Present,
+            "full log: {}",
+            log.path().display()
+        );
+
+        let shadow_repo = PathBuf::from(snapshot.meta.get("shadow_repo").expect("shadow repo"));
+        let relocated_repo = shadow_repo.with_extension("relocated");
+        std::fs::rename(&shadow_repo, &relocated_repo).expect("relocate real shadow repository");
+        std::os::unix::fs::symlink(&relocated_repo, &shadow_repo)
+            .expect("replace persisted shadow path with symlink");
+        let symlink_error = provider
+            .snapshot_presence(&snapshot)
+            .expect_err("symlink shadow repository must not prove presence or absence");
+        log.record(format!("symlink_error={symlink_error}"));
+        assert!(
+            symlink_error.to_string().contains("is a symlink"),
+            "unexpected symlink rejection; full log: {}",
+            log.path().display()
+        );
+
+        let dangling_target = temp.path().join("missing-shadow-parent");
+        let dangling_alias = temp.path().join("dangling-shadow-parent");
+        std::os::unix::fs::symlink(&dangling_target, &dangling_alias)
+            .expect("create dangling shadow parent alias");
+        let mut dangling_snapshot = snapshot.clone();
+        dangling_snapshot.meta.insert(
+            "shadow_repo".to_string(),
+            dangling_alias
+                .join(shadow_repo.file_name().expect("shadow repo key"))
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let dangling_error = provider
+            .snapshot_presence(&dangling_snapshot)
+            .expect_err("dangling shadow parent must be operational uncertainty");
+        log.record(format!("dangling_parent_error={dangling_error}"));
+        assert!(
+            dangling_error
+                .to_string()
+                .contains("Cannot resolve Git shadow repository parent"),
+            "dangling parent must fail before final-component absence is classified; full log: {}",
+            log.path().display()
+        );
     }
 
     /// Verifies that non-git paths report zero capability score.

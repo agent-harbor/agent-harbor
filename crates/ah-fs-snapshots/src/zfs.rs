@@ -9,8 +9,8 @@ use ah_fs_snapshots_daemon::types::{
     ZfsResourceIdentity, ZfsResourcePolicy,
 };
 use ah_fs_snapshots_traits::{
-    FsSnapshotProvider, PreparedWorkspace, ProviderCapabilities, Result, SnapshotProviderKind,
-    SnapshotRef, WorkingCopyMode,
+    FsSnapshotProvider, PreparedWorkspace, ProviderCapabilities, Result, SnapshotPresence,
+    SnapshotProviderKind, SnapshotRef, WorkingCopyMode,
 };
 use ah_local_db::{
     ResourceIntent, ResourceIntentPlan, ResourceIntentState, ResourceIntentStore,
@@ -1631,6 +1631,114 @@ impl ZfsProvider {
             None
         }
     }
+
+    fn validate_presence_identity(snap: &SnapshotRef) -> Result<String> {
+        if snap.provider != SnapshotProviderKind::Zfs {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "ZFS presence check received a {:?} snapshot",
+                snap.provider
+            )));
+        }
+        let (dataset, snapshot_name) = snap.id.split_once('@').ok_or_else(|| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "ZFS snapshot id '{}' is not a fully-qualified dataset@snapshot identity",
+                snap.id
+            ))
+        })?;
+        if snapshot_name.contains('@')
+            || !Self::valid_zfs_dataset_name(dataset)
+            || !Self::valid_zfs_component(snapshot_name)
+        {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "ZFS snapshot id '{}' contains an unsafe or malformed selector",
+                snap.id
+            )));
+        }
+        let persisted_dataset = snap.meta.get("dataset").ok_or_else(|| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "ZFS snapshot {} lacks exact dataset metadata",
+                snap.id
+            ))
+        })?;
+        if persisted_dataset != dataset {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "ZFS snapshot {} conflicts with persisted dataset {}",
+                snap.id, persisted_dataset
+            )));
+        }
+
+        if let Some(marker) = snap.meta.get("zfs_starting_point_closure") {
+            if marker != "v1" {
+                return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                    "ZFS snapshot {} has unsupported starting-point closure metadata {marker}",
+                    snap.id
+                )));
+            }
+        }
+        if let Some(lifecycle) = snap.meta.get("zfs_lifecycle") {
+            if lifecycle != ZFS_LIFECYCLE_RETAINED_SNAPSHOT {
+                return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                    "ZFS snapshot {} has conflicting lifecycle metadata {lifecycle}",
+                    snap.id
+                )));
+            }
+        }
+
+        let branch_id = snap.meta.get("resource_branch_id");
+        let intent_token = snap.meta.get("resource_intent_token");
+        match (branch_id, intent_token) {
+            (Some(branch_id), Some(intent_token)) => {
+                crate::resource_provider::validate_embeddable_branch_id(branch_id)?;
+                if intent_token.is_empty()
+                    || intent_token.trim() != intent_token
+                    || !intent_token.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+                    })
+                {
+                    return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                        "ZFS snapshot {} has malformed resource intent metadata",
+                        snap.id
+                    )));
+                }
+                let expected =
+                    crate::resource_provider::zfs_identity::plan_snapshot_name(dataset, branch_id);
+                if snap.id != expected {
+                    return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                        "ZFS snapshot identity {} does not match persisted branch identity {branch_id}",
+                        snap.id
+                    )));
+                }
+            }
+            // Older retained rows may have recorded the exact dataset and
+            // fully-qualified snapshot name before durable branch/intent
+            // identity was added. The exact native identity is still enough
+            // for presence reconciliation; do not reject those legacy rows.
+            (None, None) => {}
+            _ => {
+                return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                    "ZFS snapshot {} has incomplete provider identity metadata",
+                    snap.id
+                )));
+            }
+        }
+
+        Ok(dataset.to_string())
+    }
+
+    fn valid_zfs_dataset_name(dataset: &str) -> bool {
+        !dataset.starts_with('-')
+            && dataset.split('/').all(|component| {
+                component != "." && component != ".." && Self::valid_zfs_component(component)
+            })
+    }
+
+    fn valid_zfs_component(component: &str) -> bool {
+        !component.is_empty()
+            && !component.starts_with('-')
+            && component.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':' | b'%')
+            })
+    }
 }
 
 /// Persist a stable ZFS allocation plan before entering its uncertain external
@@ -2057,6 +2165,20 @@ impl FsSnapshotProvider for ZfsProvider {
         ))
     }
 
+    fn snapshot_presence(&self, snap: &SnapshotRef) -> Result<SnapshotPresence> {
+        let dataset = Self::validate_presence_identity(snap)?;
+        let snapshots = self.daemon_client.list_zfs_snapshots(&dataset).map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to query authoritative ZFS snapshot list for dataset {dataset}: {error}"
+            ))
+        })?;
+        if snapshots.iter().any(|snapshot| snapshot == &snap.id) {
+            Ok(SnapshotPresence::Present)
+        } else {
+            Ok(SnapshotPresence::Missing)
+        }
+    }
+
     fn mount_readonly(&self, snap: &SnapshotRef) -> Result<PathBuf> {
         // ZFS exposes readonly snapshot views via `<dataset mountpoint>/.zfs/snapshot/<snapname>`.
         // The `SnapshotRef` metadata includes both the dataset name and the workspace path
@@ -2310,6 +2432,7 @@ impl FsSnapshotProvider for ZfsProvider {
 mod tests {
     use super::*;
     use ah_local_db::ResourceIntentState;
+    use std::io::Write;
     use std::path::Path;
     use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -2405,6 +2528,108 @@ mod tests {
                 let _ = writeln!(stderr, "test log: {} ({size} bytes)", self.0.display());
             }
         }
+    }
+
+    #[test]
+    fn test_zfs_snapshot_presence_identity_and_daemon_errors_fail_closed() {
+        let dataset = format!("ah_presence_pool_{}/dataset", std::process::id());
+        let branch_id = "starting-point-presence-test";
+        let snapshot_id =
+            crate::resource_provider::zfs_identity::plan_snapshot_name(&dataset, branch_id);
+        let mut snapshot = SnapshotRef {
+            id: snapshot_id,
+            label: None,
+            provider: SnapshotProviderKind::Zfs,
+            meta: HashMap::from([
+                ("dataset".to_string(), dataset.clone()),
+                ("zfs_starting_point_closure".to_string(), "v1".to_string()),
+                ("resource_branch_id".to_string(), branch_id.to_string()),
+                (
+                    "resource_intent_token".to_string(),
+                    "zfs-starting-point-presence-test".to_string(),
+                ),
+            ]),
+        };
+        let identity = ZfsProvider::validate_presence_identity(&snapshot);
+        let log = write_test_log(
+            "snapshot-presence-identity-and-daemon-errors",
+            &format!("snapshot={snapshot:?}\nidentity_result={identity:?}\n"),
+        );
+        let _failure_log = FailureLog(&log);
+        assert_eq!(
+            identity.unwrap_or_else(|error| {
+                panic!(
+                    "valid exact identity was rejected: {error}; log={}",
+                    log.display()
+                )
+            }),
+            dataset,
+            "log={}",
+            log.display()
+        );
+
+        let legacy_snapshot = SnapshotRef {
+            id: snapshot.id.clone(),
+            label: None,
+            provider: SnapshotProviderKind::Zfs,
+            meta: HashMap::from([
+                ("dataset".to_string(), dataset.clone()),
+                ("zfs_starting_point_closure".to_string(), "v1".to_string()),
+            ]),
+        };
+        let legacy_identity = ZfsProvider::validate_presence_identity(&legacy_snapshot);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .and_then(|mut file| writeln!(file, "legacy_identity_result={legacy_identity:?}"))
+            .expect("append legacy ZFS identity result");
+        assert_eq!(
+            legacy_identity.expect("legacy ZFS identity must remain compatible"),
+            dataset,
+            "log={}",
+            log.display()
+        );
+
+        snapshot.id = "-pool/dataset@ah_snapshot_injected".to_string();
+        assert!(
+            ZfsProvider::validate_presence_identity(&snapshot).is_err(),
+            "option-shaped ZFS selector must fail before daemon invocation; log={}",
+            log.display()
+        );
+
+        snapshot.id = crate::resource_provider::zfs_identity::plan_snapshot_name(
+            snapshot.meta.get("dataset").expect("dataset metadata"),
+            branch_id,
+        );
+        snapshot
+            .meta
+            .insert("dataset".to_string(), "different-pool/dataset".to_string());
+        assert!(
+            ZfsProvider::validate_presence_identity(&snapshot).is_err(),
+            "conflicting provider identity must fail closed; log={}",
+            log.display()
+        );
+
+        snapshot.meta = HashMap::from([("dataset".to_string(), dataset.clone())]);
+        snapshot.id = format!("{dataset}@presence_probe");
+        let unavailable_socket = tempfile::tempdir()
+            .expect("create isolated ZFS daemon socket directory")
+            .path()
+            .join("missing-daemon.sock");
+        let provider = ZfsProvider {
+            daemon_client: DaemonClient::with_socket_path(unavailable_socket),
+        };
+        let presence = provider.snapshot_presence(&snapshot);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .and_then(|mut file| writeln!(file, "daemon_presence_result={presence:?}"))
+            .expect("append daemon result to ZFS presence log");
+        assert!(
+            presence.is_err(),
+            "an unavailable or failed authoritative ZFS query must not become Missing; log={}",
+            log.display()
+        );
     }
 
     /// Verifies that ZfsProvider is created with correct kind.

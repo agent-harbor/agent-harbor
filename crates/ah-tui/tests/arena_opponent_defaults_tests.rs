@@ -25,6 +25,7 @@ fn make_choice(software: AgentSoftware, model: &str, display: &str) -> AgentChoi
         settings: HashMap::new(),
         display_name: Some(display.to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     }
 }
 

@@ -196,6 +196,13 @@
             "propertyNames": {
               "type": "string"
             }
+          },
+          "tier": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The tier NAME this entry answers to (M19,\n`Task-Orchestration-SDK.md` §\"Requirements, not resources\").\n\nThis is the user's half of the tier indirection: `agents[]` maps tier\nnames to concrete agents and models at TASK CREATION, and a Manager\nafterwards names only the tier. A Manager naming `o3` would be an\nescalation; a Manager naming `heavy` is a judgment about the work,\nresolved against a mapping the user wrote.\n\n`None` means \"this entry answers to no tier by name\". A task where NO\nentry declares a tier resolves every tier to its default agent, so an\nexisting task keeps working unchanged; a task where SOME entry declares\none refuses an unknown tier rather than falling back to the most\ncapable agent, which would be a privilege escalation with a friendly\nname."
           }
         }
       },
@@ -2419,6 +2426,13 @@
           },
           "repo": {
             "$ref": "#/components/schemas/RepoConfig"
+          },
+          "requires": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Capabilities every executor running this task's work must advertise\n(M19, `Task-Orchestration-SDK.md` §\"Requirements, not resources\").\n\nUntil M19 the only placement vocabulary a USER had was `fleet`: `shape`\nsays \"give me a macOS host\" and `requiredHosts` says \"give me host X\".\nNeither can say \"this task needs a CUDA executor\" —\n`SessionSpec.required_features` existed only internally, populated by\nthe provisioning host. This is the field that closes that gap.\n\nIt sits ALONGSIDE `fleet` rather than inside it deliberately. Setting\n`fleet` selects multi-host fleet execution and runs host assignment; a\ntask that merely needs a GPU must not become a fleet task because it\nsaid so. The two are different mechanisms — one picks how many hosts of\nwhich OS, the other constrains what any host running this work must be\nable to do — and they compose.\n\nThis is the OUTER bound of the task's envelope. A `spawnSession` call or\na graph node may add its own `requires`, and the two lists are matched\nTOGETHER as a conjunction, which can only ever NARROW the reachable set.\nThat is what makes per-node selection safe: a node asking for\n`gpu.cuda` on a task whose fleet has no CUDA executor gets a placement\nfailure naming `gpu.cuda`, not a GPU.\n\nEntries accept the short SDK form (`{\"feature\": \"os.windows\"}`) as well\nas the explicit `RequiredFeature` one.\n\n```json\n{ \"requires\": [{ \"feature\": \"gpu.cuda\", \"versionReq\": \">=12.0\" }] }\n```"
           },
           "runtime": {
             "$ref": "#/components/schemas/RuntimeConfig"

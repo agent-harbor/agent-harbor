@@ -2870,6 +2870,7 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
         settings: std::collections::HashMap::new(),
         display_name: Some(agent_model),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let runtime = RuntimeConfig {
@@ -2918,6 +2919,7 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
         with_desktop: None,
         allow_desktop_sharing: false,
         parent_session_id: None,
+        requires: Vec::new(),
     })
 }
 

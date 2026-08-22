@@ -59,6 +59,7 @@ fn test_task_execution_stores_working_dir() {
             settings: Default::default(),
             display_name: None,
             acp_stdio_launch_command: None,
+            tier: None,
         }],
         state: TaskState::Running,
         timestamp: "2026-01-19T12:00:00Z".to_string(),

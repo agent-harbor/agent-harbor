@@ -787,6 +787,7 @@ mod tests {
                 settings: HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             },
             runtime: RuntimeConfig {
                 runtime_type: RuntimeType::Local,
@@ -1793,6 +1794,7 @@ fn build_create_task(params: Value) -> Result<CreateTaskRequest, String> {
             settings: Default::default(),
             display_name: None,
             acp_stdio_launch_command: None,
+            tier: None,
         }],
         llm_provider: None,
         statistics: None,
@@ -1810,6 +1812,7 @@ fn build_create_task(params: Value) -> Result<CreateTaskRequest, String> {
         with_desktop: None,
         allow_desktop_sharing: false,
         parent_session_id: None,
+        requires: Vec::new(),
     })
 }
 

@@ -312,6 +312,7 @@ async fn create_task_with_scenario(
         settings: Default::default(),
         display_name: Some("Session Capture Matrix Agent".to_string()),
         acp_stdio_launch_command: Some(launch_cmd),
+        tier: None,
     };
 
     let request = CreateTaskRequest {
@@ -352,6 +353,7 @@ async fn create_task_with_scenario(
         with_desktop: None,
         allow_desktop_sharing: false,
         parent_session_id: None,
+        requires: Vec::new(),
     };
 
     let response = client.create_task(&request).await.context("Failed to create task")?;
@@ -1222,6 +1224,7 @@ async fn run_real_agent_session_capture(config: RealAgentTestConfig) -> Result<(
         settings: Default::default(),
         display_name: Some(format!("Real {} Agent", config.name)),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let llm_provider = LlmProviderConfig {
@@ -1274,6 +1277,7 @@ async fn run_real_agent_session_capture(config: RealAgentTestConfig) -> Result<(
         with_desktop: None,
         allow_desktop_sharing: false,
         parent_session_id: None,
+        requires: Vec::new(),
     };
 
     let response = client.create_task(&request).await.context("Failed to create task")?;

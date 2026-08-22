@@ -46,6 +46,7 @@ fn create_agent_choice(display_name: &str, count: usize) -> AgentChoice {
         settings: std::collections::HashMap::new(),
         display_name: Some(display_name.to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     }
 }
 
@@ -1046,6 +1047,7 @@ impl ah_core::RestApiClient for MockRestClient {
                         settings: std::collections::HashMap::new(),
                         display_name: Some("Claude Code".to_string()),
                         acp_stdio_launch_command: None,
+                        tier: None,
                     }),
                     runtime: ah_rest_api_contract::RuntimeConfig {
                         runtime_type: ah_rest_api_contract::RuntimeType::Local,
@@ -1736,6 +1738,7 @@ mod tests {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             }])
             .split_mode(SplitMode::None)
             .focus(false)
@@ -1771,6 +1774,7 @@ mod tests {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             }])
             .split_mode(SplitMode::None)
             .focus(false)
@@ -1806,6 +1810,7 @@ mod tests {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             }])
             .split_mode(SplitMode::None)
             .focus(false)
@@ -1855,6 +1860,7 @@ mod tests {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             }])
             .split_mode(SplitMode::None)
             .focus(false)

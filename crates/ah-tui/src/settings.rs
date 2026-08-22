@@ -2949,6 +2949,7 @@ mod tests {
             settings: std::collections::HashMap::new(),
             display_name: None,
             acp_stdio_launch_command: None,
+            tier: None,
         }
     }
 

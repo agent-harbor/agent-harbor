@@ -68,7 +68,7 @@ pub use local_image_adapter::{
     SystemImageCommandRunner, TartImageAdapter,
 };
 pub use provider::StartingPointProvider;
-pub use stub_provider::StubFsSnapshotProvider;
+pub use stub_provider::{StubFsSnapshotProvider, StubSnapshotPresence};
 pub use vm_provider::{
     BuildOutcome, BuildRunner, GuestVmId, StubBuildRunner, VmSnapshotRef, VmStartingPointProvider,
 };

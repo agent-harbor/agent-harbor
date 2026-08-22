@@ -133,6 +133,7 @@ fn create_mock_session(mock_control: &MockControlState, prompt: &str) -> (String
             settings: HashMap::new(),
             display_name: None,
             acp_stdio_launch_command: None,
+            tier: None,
         },
         runtime: RuntimeConfig {
             runtime_type: RuntimeType::Local,

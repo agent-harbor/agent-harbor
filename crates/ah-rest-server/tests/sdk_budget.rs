@@ -207,6 +207,7 @@ async fn create_task_with_budget(
             settings: HashMap::new(),
             display_name: Some("Claude Sonnet".to_string()),
             acp_stdio_launch_command: None,
+            tier: None,
         }],
         llm_provider: None,
         statistics: None,
@@ -224,6 +225,7 @@ async fn create_task_with_budget(
         with_desktop: None,
         allow_desktop_sharing: false,
         parent_session_id: None,
+        requires: Vec::new(),
     };
     let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
     let created: CreateTaskResponse = client.create_task(&request).await?;

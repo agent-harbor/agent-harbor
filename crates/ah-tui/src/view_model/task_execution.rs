@@ -2835,6 +2835,7 @@ mod tests {
             settings: HashMap::new(),
             display_name: Some("Claude Opus".to_string()),
             acp_stdio_launch_command: None,
+            tier: None,
         };
         let right = AgentChoice {
             agent: AgentSoftwareBuild {
@@ -2846,6 +2847,7 @@ mod tests {
             settings: HashMap::new(),
             display_name: Some("GPT-5".to_string()),
             acp_stdio_launch_command: None,
+            tier: None,
         };
 
         let task = TaskExecution {
@@ -2970,6 +2972,7 @@ mod tests {
             settings: HashMap::new(),
             display_name: Some("Claude Opus".to_string()),
             acp_stdio_launch_command: None,
+            tier: None,
         };
         let task = TaskExecution {
             id: "sess-inbox".to_string(),
@@ -3450,6 +3453,7 @@ mod tests {
                 settings: HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             },
             session_id: None,
             state: TaskState::Queued,
@@ -3480,6 +3484,7 @@ mod tests {
                 settings: HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             },
             session_id: None,
             state: TaskState::Running,
@@ -3513,6 +3518,7 @@ mod tests {
                 settings: HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             },
             session_id: None,
             state: TaskState::Completed,
@@ -3738,6 +3744,7 @@ mod tests {
             settings: HashMap::new(),
             display_name: None,
             acp_stdio_launch_command: None,
+            tier: None,
         };
         let result =
             ArenaTaskViewModel::maybe_from_agents(&[agent.clone(), agent], TaskState::Running);
@@ -3756,6 +3763,7 @@ mod tests {
             settings: HashMap::new(),
             display_name: None,
             acp_stdio_launch_command: None,
+            tier: None,
         };
         assert!(ArenaTaskViewModel::maybe_from_agents(&[agent], TaskState::Running).is_none());
     }
@@ -3806,6 +3814,7 @@ mod tests {
                 count: 1,
                 settings: Default::default(),
                 acp_stdio_launch_command: None,
+                tier: None,
             }],
             state: TaskState::Queued,
             timestamp: "00:00".to_string(),
@@ -7627,6 +7636,7 @@ mod tests {
                 settings: HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             },
             session_id: None,
             state: TaskState::Running,

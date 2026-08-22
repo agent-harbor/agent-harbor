@@ -208,6 +208,7 @@ members = [
   "crates/ah-scheduled-tasks-tools",
   "crates/ah-semantic-index",
   "crates/ah-snapshot-service",
+  "crates/ah-source-snapshot",
   "crates/ah-ssh-bridge",
   # Agent stall detector for anti-halting system (thinking progress watchdog)
   "crates/ah-stall-detector",
@@ -452,6 +453,7 @@ ah-scheduled-tasks-runtime = { path = "./crates/ah-scheduled-tasks-runtime" }
 ah-scheduled-tasks-tools = { path = "./crates/ah-scheduled-tasks-tools" }
 ah-semantic-index = { path = "./crates/ah-semantic-index" }
 ah-snapshot-service = { path = "./crates/ah-snapshot-service" }
+ah-source-snapshot = { path = "./crates/ah-source-snapshot" }
 ah-ssh-bridge = { path = "./crates/ah-ssh-bridge" }
 ah-stall-detector = { path = "./crates/ah-stall-detector" }
 ah-starting-point = { path = "./crates/ah-starting-point" }

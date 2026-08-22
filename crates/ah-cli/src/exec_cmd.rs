@@ -549,6 +549,7 @@ fn workflow_task_request(
         with_desktop: None,
         allow_desktop_sharing: false,
         parent_session_id: None,
+        requires: Vec::new(),
     }
 }
 

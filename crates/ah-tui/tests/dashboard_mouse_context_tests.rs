@@ -25,6 +25,7 @@ fn make_running_task_vm(task_id: &str) -> TaskExecutionViewModel {
         settings: std::collections::HashMap::new(),
         display_name: Some("GPT-5.2 Codex".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let task = TaskExecution {

@@ -2248,6 +2248,7 @@ impl LauncherViewModel {
                     settings: BTreeMap::new().into_iter().collect(),
                     display_name: Some(agent.name.clone()),
                     acp_stdio_launch_command: None,
+                    tier: None,
                 })
             })
             .collect()

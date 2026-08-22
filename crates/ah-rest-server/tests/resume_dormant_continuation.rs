@@ -301,6 +301,7 @@ fn task_request() -> CreateTaskRequest {
             settings: std::collections::HashMap::new(),
             display_name: None,
             acp_stdio_launch_command: None,
+            tier: None,
         }],
         llm_provider: None,
         statistics: None,
@@ -318,6 +319,7 @@ fn task_request() -> CreateTaskRequest {
         with_desktop: None,
         allow_desktop_sharing: false,
         parent_session_id: None,
+        requires: Vec::new(),
     }
 }
 

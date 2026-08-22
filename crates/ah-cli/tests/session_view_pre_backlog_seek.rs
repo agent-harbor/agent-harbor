@@ -143,6 +143,7 @@ fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
             settings: HashMap::new(),
             display_name: Some("Claude Sonnet".to_string()),
             acp_stdio_launch_command: None,
+            tier: None,
         }],
         llm_provider: None,
         statistics: None,
@@ -160,6 +161,7 @@ fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
         with_desktop: None,
         allow_desktop_sharing: false,
         parent_session_id: None,
+        requires: Vec::new(),
     }
 }
 

@@ -162,6 +162,7 @@ fn make_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewModel {
         settings: HashMap::new(),
         display_name: Some("GPT-5".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
     let task = TaskExecution {
         id: task_id.to_string(),
@@ -232,6 +233,7 @@ fn make_arena_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewMod
         settings: HashMap::new(),
         display_name: Some("Claude Opus".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
     let right = AgentChoice {
         agent: AgentSoftwareBuild {
@@ -243,6 +245,7 @@ fn make_arena_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewMod
         settings: HashMap::new(),
         display_name: Some("GPT-5.1".to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let task = TaskExecution {

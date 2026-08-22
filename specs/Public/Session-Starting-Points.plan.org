@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Finish M64 cloud image builders/launchers, legacy cross-environment dirty handoff, and live multi-agent provider validation
-  :last_updated: 2026-08-10
+  :next_steps: Finish M64 cloud image builders/launchers, legacy cross-environment dirty handoff, and live multi-agent provider validation; complete M7 non-GC backing verification/self-healing and persist durable AgentFS presence control identity for M48
+  :last_updated: 2026-08-22
   :current_milestone: M64
   :milestone_count: 68
   :END:
@@ -206,7 +206,11 @@
    - M7 partial: `ah-local-db` migrations and `StartingPointStore` implement DB
      persistence, tombstones, retention purge, and usage fields with tests, but
      `HostFsStartingPointProvider` still owns an in-memory metadata index and read
-     paths are not fully DB-backed/self-healing.
+     paths are not fully DB-backed/self-healing. Production `ah gc starting-points`
+     now performs provider-native presence reconciliation and tombstones confirmed
+     missing filesystem snapshots, but this does not complete non-GC read-path
+     self-healing. AgentFS FSKit snapshots also lack a durable control endpoint for
+     presence rediscovery after process restart and therefore fail closed.
    - M8 partial: `TaskExecutor` owns an `ah_starting_point::StartingPointProvider`,
      but `provision_workspace()` still shells through workspace preparation rather
      than fully delegating to the provider.
@@ -266,8 +270,13 @@
      packaging/application helpers, but live long-lived VM/devcontainer REST
      application remains unproven.
    - M48 partial: `crates/ah-cli/src/gc.rs` implements `ah gc starting-points` with
-     tombstone, orphan, stale, corrupted, LRU, quota, and in-use tests, but production
-     backing-snapshot verification is not yet unified with `FsSnapshotProvider`.
+     tombstone, orphan, stale, corrupted, LRU, quota, and in-use tests. Production
+     reconciliation now reconstructs persisted `SnapshotRef` values and uses typed
+     `FsSnapshotProvider` presence checks for Git, Btrfs, ZFS, and recoverable
+     AgentFS control planes; image artifacts bypass filesystem verification, and
+     operational uncertainty fails without tombstoning. M48 remains partial because
+     AgentFS FSKit has no durable presence rediscovery endpoint and lifecycle cleanup
+     is not yet unified across every non-GC M7 read path.
      The local `ah gc zfs-snapshots` operator/debugging surface is also
      hardened by default, but remains provider-name inventory cleanup rather
      than DB/session metadata reconciliation.
@@ -761,6 +770,14 @@
      tombstone the record if it doesn't. This self-healing approach avoids
      the need for a separate reconciliation process, though ah gc also
      performs a full reconciliation sweep.
+
+     Increment delivered 2026-08-21: `FsSnapshotProvider::snapshot_presence`
+     provides a typed Present/Missing contract with a fail-closed unsupported
+     default. The production GC sweep uses this contract and tombstones only
+     confirmed Missing results. This advances M7 through the GC reconciliation
+     path only; list/find/get/prepare_workspace and other non-GC reads still need
+     consistent DB-backed verification, and AgentFS FSKit cannot be authoritatively
+     rediscovered after restart until its durable control identity is persisted.
 
 *** Key Source Files
      - crates/ah-state/src/starting_points.rs
@@ -2776,8 +2793,10 @@
            purge_tombstoned_records with configured tombstone-retention)
      - [ ] Remove orphaned starting points (no associated repository)
      - [ ] Remove starting points older than configured max-age
-     - [ ] Detect and remove corrupted or incomplete starting points
-           (e.g. partial snapshots from interrupted create operations)
+     - [ ] Detect and remove parseable non-identity corruption; report and
+           retain records whose backing identity is untrustworthy (for example
+           malformed or incomplete snapshot metadata) rather than discarding
+           provider ownership
      - [ ] Report space reclaimed (broken down by category)
      - [ ] Update specs/Public/CLI.md
 
@@ -2819,10 +2838,81 @@
        status: pending
 
      - test_name: test_gc_full_sweep_tombstones_missing_snapshots
-       description: GC performs a full reconciliation sweep — checks all active records against backing snapshots via FsSnapshotProvider and tombstones any whose backing snapshot is missing
+       description: GC performs a full reconciliation sweep — checks all active records against backing snapshots via a SnapshotVerifier and tombstones any whose backing snapshot is missing
        test_type: integration (CLI + provider with records pointing to deleted snapshots)
-       mocks: FsSnapshotProvider stub returning "not found" for specific snapshot IDs — needed to simulate missing backing snapshots without real filesystem deletions
-       status: pending
+       mocks: SnapshotVerifier stub returning "not found" for specific snapshot IDs — this full-sweep test does not directly exercise FsSnapshotProvider
+       status: passed
+       evidence: `just test-rust-package-focused ah-cli test_gc_full_sweep_tombstones_missing_snapshots` passed (1 test)
+
+     - test_name: test_gc_run_with_db_tombstones_deleted_git_snapshot
+       description: Production run_with_db wiring tombstones a persisted Git starting point after its exact retained shadow repository is deleted
+       test_type: integration (CLI + SQLite + real Git provider backing)
+       mocks: none
+       status: passed
+       evidence: `just test-rust-package-focused ah-cli test_gc_run_with_db_tombstones_deleted_git_snapshot` passed (1 test)
+
+     - test_name: test_gc_does_not_filesystem_verify_valid_image_artifact
+       description: A valid image-artifact row bypasses filesystem verification and remains active
+       test_type: integration (CLI + SQLite + call-counting verifier)
+       mocks: SnapshotVerifier call counter that would report Missing if invoked
+       status: passed
+       evidence: `just test-rust-package-focused ah-cli test_gc_does_not_filesystem_verify_valid_image_artifact` passed (1 test)
+
+     - test_name: test_gc_snapshot_presence_error_leaves_record_active
+       description: Provider operational failure propagates record/provider context and leaves metadata active
+       test_type: integration (CLI + SQLite + erroring verifier)
+       mocks: SnapshotVerifier returning an operational error
+       status: passed
+       evidence: `just test-rust-package-focused ah-cli test_gc_snapshot_presence_error_leaves_record_active` passed (1 test)
+
+     - test_name: test_gc_rejects_inconsistent_image_backing_without_mutation
+       description: Inconsistent artifact metadata cannot bypass typed backing classification; GC reports the row and leaves it active
+       test_type: integration (CLI + SQLite + persisted-record corruption)
+       mocks: none
+       status: passed
+       evidence: `just test-rust-package-focused ah-cli test_gc_` passed (19 tests, 0 skipped/failures/errors)
+
+     - test_name: test_gc_rejects_filesystem_storage_with_image_artifact_without_mutation
+       description: Filesystem storage paired with a canonical image artifact fails typed backing classification and retains its active ownership row
+       test_type: integration (CLI + SQLite + cross-kind persisted-record corruption)
+       mocks: none
+       status: passed
+       evidence: `just test-rust-package-focused ah-cli test_gc_` passed (19 tests, 0 skipped/failures/errors)
+
+     - test_name: test_gc_image_reconcile_fails_closed_before_backend_for_malformed_active_row
+       description: Phase-0 image reconciliation validates every active backing before invoking the provider backend, so malformed ownership cannot trigger provider mutation
+       test_type: integration (CLI + SQLite + recording image backend)
+       mocks: Recording image backend used to assert reconcile was never called
+       status: passed
+       evidence: `just test-rust-package-focused ah-cli test_gc_` passed (19 tests, 0 skipped/failures/errors)
+
+     - test_name: test_gc_rejects_malformed_filesystem_backing_without_mutation
+       description: Empty storage, invalid JSON, and incomplete filesystem metadata each fail closed in an isolated run and retain the active ownership row
+       test_type: integration (CLI + SQLite + malformed persisted-record cases)
+       mocks: none
+       status: passed
+       evidence: `just test-rust-package-focused ah-cli test_gc_` passed (19 tests, 0 skipped/failures/errors)
+
+     - test_name: test_gc_does_not_tombstone_snapshot_recreated_after_missing_probe
+       description: A snapshot recreated after the initial Missing probe is rechecked after claim and is not tombstoned
+       test_type: integration (CLI + SQLite + post-claim provider race)
+       mocks: SnapshotVerifier changes Missing to Present between probes
+       status: passed
+       evidence: `just test-rust-package-focused ah-cli test_gc_` passed (19 tests, 0 skipped/failures/errors)
+
+     - test_name: test_gc_restores_claim_when_missing_snapshot_confirmation_errors
+       description: A Missing first probe followed by an operational confirmation error returns the error and restores the exact GC claim to active with no tombstone timestamp
+       test_type: integration (CLI + SQLite + deterministic two-result verifier)
+       mocks: SnapshotVerifier changes Missing to Err between probes
+       status: passed
+       evidence: `just test-rust-package-focused ah-cli test_gc_` passed (19 tests, 0 skipped/failures/errors)
+
+     - test_name: snapshot_presence_socket_exchange_times_out_when_daemon_is_unresponsive
+       description: AgentFS presence uses bounded client reads and writes, so a live but unresponsive persisted Unix socket returns an operational error promptly rather than hanging or reporting Missing
+       test_type: package regression (real UnixListener + direct short client timeout)
+       mocks: Unresponsive local UnixListener; no process environment mutation
+       status: passed
+       evidence: `just test-rust-package-focused ah-fs-snapshots snapshot_presence_socket_exchange_times_out_when_daemon_is_unresponsive` passed (1 test); the full `ah-fs-snapshots` package gate passed 219 tests with 0 nextest skips
 
      - test_name: test_gc_removes_orphaned_starting_points
        description: GC removes starting points whose associated repository no longer exists in the configuration
@@ -2831,10 +2921,11 @@
        status: pending
 
      - test_name: test_gc_removes_corrupted_starting_points
-       description: GC detects and removes corrupted or incomplete starting points (e.g. partial snapshots from interrupted create operations)
-       test_type: integration (CLI + provider with incomplete snapshot metadata)
+       description: GC removes parseable non-identity corruption such as negative size metadata; backing-identity corruption is reported and retained during reconciliation
+       test_type: integration (CLI + SQLite record with parseable negative disk-usage metadata)
        mocks: none
-       status: pending
+       status: passed
+       evidence: Root full-workspace JUnit records test_gc_removes_corrupted_starting_points passing; the focused test_gc_ gate also passed all 19 selected regressions with 0 skipped/failures/errors
 
      - test_name: system_zfs_gc_runner_falls_back_to_sudo_for_list
        description: Local ZFS GC lists resources with `zfs list -H -p -t <type> -o name,used,creation`, trying direct execution before noninteractive sudo
@@ -2901,14 +2992,72 @@
 
 *** Implementation Details
 
+     Increment delivered 2026-08-22:
+     - Added typed `SnapshotPresence::{Present, Missing}` to
+       `FsSnapshotProvider`; unsupported providers return Err by default.
+     - Git verifies the exact persisted shadow repository and retained ref/commit
+       with option-safe Git arguments. Btrfs verifies the exact persisted path
+       and subvolume identity. ZFS validates persisted provider identity and uses
+       the daemon's authoritative snapshot list. AgentFS uses persisted socket or
+       mount control metadata and `snapshot_list` where recoverable, otherwise Err.
+     - `GcStartingPointsArgs::run_with_db` now uses the production provider
+       verifier. Image-backed records remain outside filesystem reconciliation,
+       only confirmed Missing results tombstone, and Err retains active metadata.
+
+     Exact focused verification:
+     - The full `just test-rust-package ah-fs-snapshots` gate passed all 219
+       tests with 0 nextest skips. This includes Git exact-ref and
+       option/symlink/legacy-parent/dangling-parent cases, Btrfs
+       missing/symlink/malformed/legacy-parent/dangling-parent cases, ZFS
+       identity/daemon-error cases, the AgentFS durable-control recovery gap,
+       and `snapshot_presence_socket_exchange_times_out_when_daemon_is_unresponsive`.
+     - `just test-rust-package-focused ah-starting-point stub_snapshot_presence_is_configurable`:
+       1 passed (configurable Present/Missing/Error stub behavior).
+     - `just test-rust-package-focused ah-cli test_gc_`: 19 selected tests
+       passed with 0 JUnit skips, failures, or errors. The 3,045 nonmatching
+       ah-cli tests were selector exclusions, not skips. The selected cases
+       include image bypass, cross-kind and malformed ownership, phase-0
+       reconcile preflight, both post-claim race recovery branches, and the
+       mocked full-sweep regressions.
+     - Earlier owning package gates completed without failures:
+       ah-fs-snapshots-traits ran 4 tests, ah-local-db ran 358 tests,
+       ah-fs-snapshots-daemon ran 167 tests, ah-starting-point ran 66 tests,
+       and the final ah-fs-snapshots gate ran 219 tests under package-only
+       feature resolution.
+     - Before the final focused regressions were added, the corrected
+       `just test-rust-package ah-cli` gate completed successfully with 3,047
+       executed tests; the final 19-test focused gate above covers the added
+       lifecycle branches. Nextest's ignored-only inventory lists 16
+       pre-existing ah-cli tests marked `#[ignore]`; those tests were not used
+       as acceptance evidence and are distinct from selector exclusions.
+     - The retained broad `just test-rust` gate remains non-green. The root
+       JUnit report
+       records 22,344 executed tests: 22,312 passed, 32 failed, 0 skipped, and
+       0 errors. The platform JUnit report records 506 executed tests: 492
+       passed, 14 failed, 0 skipped, and 0 errors. The separate CI runtime-skip
+       tracker reported 220 pre-existing skip records; these are not JUnit
+       skips and do not make the broad gate pass. A clean-base run at
+       `598ee0c534` reproduced independent ZFS/REST/environment failure
+       clusters and recorded the prior terminal-timing failure as passing
+       before that diagnostic run was stopped; no broad-suite green result is
+       claimed.
+     - `just lint-rust` returned success for both Rust workspaces with no
+       Clippy diagnostics. The final staged `prek run` passed after the
+       panic-only stderr paths were replaced with locked `writeln!` reporting
+       and the required current in-tree `target/debug/ah` binary was prepared.
+
 *** Key Source Files
      - crates/ah-cli/src/gc.rs
 
 *** Outstanding Tasks
-     - [ ] Replace the production default snapshot verifier with a verifier
+     - [X] Replace the production default snapshot verifier with a verifier
            that checks backing snapshots through FsSnapshotProvider.
      - [ ] Keep DB tombstone/purge behavior and filesystem snapshot cleanup
            in sync when records or backing snapshots disappear.
+     - [ ] Persist a durable AgentFS FSKit control identity so a fresh process
+           can distinguish Present from Missing instead of returning Err.
+     - [ ] Complete M7's provider verification and self-healing on non-GC
+           list/find/get/prepare_workspace read paths.
        - Partial safety hardening: commit `8a6a56e30` made
          `ah gc zfs-snapshots` safer for local operator/debugging cleanup by
          excluding `ah_session_*` snapshots and `-ah_branch_` branch clones by
@@ -4857,6 +5006,45 @@
          completion, and observes monitor-driven retained-container cleanup.
          Full WebUI/TUI inspection and daemon restart/fault reconciliation
          remain outstanding.
+       - Confirmed production failure and deterministic fix, 2026-08-22: the
+         live =target/debug/ah vm starting-point --from-recipe
+         .ah/devcontainer-recipe.toml --orchestrator docker --clean --ref HEAD
+         --json= run failed after 1097s. The root-owned single-user Nix store
+         fallback had sudo-escalated the complete =nix develop= process, so the
+         project devshell hook ran =just setup-git-spell= as root and rewrote
+         =.git/config=; later agent-user cached-shell verification failed with
+         =EACCES= while creating =.git/config.ah-spell-driver.lock=. The shared
+         project helper now permits only the exact =nix print-dev-env <ref>
+         --accept-flake-config= realization through sudo. It resolves Nix to a
+         canonical root-controlled =/nix/store/<item>/bin/nix=, gives privileged
+         Nix a root-controlled executable path and home, and launches it through
+         =/usr/bin/env -i= with only =PATH=, =HOME=, and a generated safe
+         =NIX_CONFIG=. Caller-controlled =NIX_CONFIG=, =NIX_USER_CONF_FILES=,
+         =NIX_REMOTE=, =NIX_PATH=, state/store/config paths, loader variables,
+         and temporary-directory settings cannot reach root. The generated
+         environment is captured in a 0600 stage-user-owned file with exit-path
+         cleanup, then sourced in an unprivileged subshell before invoking the
+         requested argv without reparsing. Normal daemon-mediated and root-stage
+         paths retain their existing direct =nix develop= behavior. Yarn uses
+         the same cached/direct unprivileged devshell command path. The
+         =agent_harbor_project_common_limits_privilege_to_devshell_realization=
+         regression poisons every relevant inherited variable and proves only
+         the allowlist reaches root, the privileged side receives only
+         =print-dev-env=, its =PATH= has no empty/project entry, hooks and
+         commands are unprivileged, direct and cached Yarn can each reopen the
+         Git config lock twice, temporary files are cleaned, argv remains
+         literal, and realization, hook, and command failures propagate. A full
+         production recipe rerun remains outstanding; the separate Docker
+         build-context/layering issue is intentionally not addressed by this
+         fix. Verification on the corrected tree: the focused regression passed
+         with 1 passed, 0 failed, and 0 ignored; =just test-rust-package
+         ah-vm-recipe= passed all 171 tests with 0 skipped; Rust formatting and
+         targeted Clippy passed; and Bash syntax, shfmt, and shellcheck passed.
+         Shellcheck retained three pre-existing informational findings outside
+         the changed blocks. Linux Cargo commands still normalize away the
+         unrelated checked-in =detours-rs= dependency on =cc=; the cross-platform
+         lock entry is restored after verification and remains outside this
+         change.
      - [-] E2E test: local QEMU Layer-3 and Layer-4 image build, launch, and cleanup
        - Partial: the package test exercises the QEMU-style CLI path through the
          deterministic mock orchestrator and verifies artifact recording/cache

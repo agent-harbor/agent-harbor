@@ -350,6 +350,7 @@ fn build_launch_params(repo: &str) -> TaskLaunchParams {
             settings: std::collections::HashMap::new(),
             display_name: Some("Codex Test".to_string()),
             acp_stdio_launch_command: None,
+            tier: None,
         }])
         .agent_type(AgentSoftware::Codex)
         .split_mode(SplitMode::None)

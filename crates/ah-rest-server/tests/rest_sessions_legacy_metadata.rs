@@ -173,6 +173,7 @@ fn reviewer_agent_choice() -> AgentChoice {
         settings: Default::default(),
         display_name: None,
         acp_stdio_launch_command: None,
+        tier: None,
     }
 }
 
@@ -380,6 +381,7 @@ fn persisted_default_agent_choice() -> AgentChoice {
         settings: Default::default(),
         display_name: None,
         acp_stdio_launch_command: None,
+        tier: None,
     }
 }
 

@@ -994,6 +994,7 @@ impl TaskCreateArgs {
             with_desktop: None,
             allow_desktop_sharing: false,
             parent_session_id: None,
+            requires: Vec::new(),
         }
     }
 
@@ -1295,6 +1296,7 @@ impl TaskCreateArgs {
                     settings: HashMap::new(),
                     display_name: None,
                     acp_stdio_launch_command: None,
+                    tier: None,
                 });
             let agent_id = db_manager
                 .get_or_create_agent(&primary_agent.agent.software.to_string(), &primary_agent.agent.version)
@@ -2313,6 +2315,7 @@ impl TaskCreateArgs {
                     settings: HashMap::new(),
                     display_name: None,
                     acp_stdio_launch_command: sel.acp_stdio_launch_command.clone(),
+                    tier: None,
                 })
             })
             .collect()
@@ -3953,6 +3956,7 @@ kind = "fixture"
                 settings: HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             }])
             .agent_type(AgentSoftware::Codex)
             .task_id("voice-prompt-registry-launch-test".to_string())
@@ -4238,6 +4242,7 @@ kind = "fixture"
             settings: HashMap::new(),
             display_name: None,
             acp_stdio_launch_command: None,
+            tier: None,
         }];
         let labels = vec![("campaign".to_string(), "issue-fixing".to_string())];
 

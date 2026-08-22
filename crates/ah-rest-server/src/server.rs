@@ -838,6 +838,15 @@ impl Server {
             // wants more asks the user via `feedback.ask`. See
             // `handlers::sdk::read_budget`.
             .route("/tasks/:id/budget", get(handlers::sdk::read_budget))
+            // Where this task's work actually ran (M19). Guarded by NORMAL
+            // REST auth and deliberately ABSENT from the SDK allowlist in
+            // `sdk_auth.rs`: `requires` and `tier` are write-only inputs to
+            // placement, and this is the read side the Manager may not have.
+            // See `handlers::tasks::get_task_placements`.
+            .route(
+                "/tasks/:id/placements",
+                get(handlers::tasks::get_task_placements),
+            )
             // POST /tasks/{id}/pause - pause a task
             .route("/tasks/:id/pause", post(handlers::tasks::pause_task))
             // POST /tasks/{id}/resume - resume a paused task

@@ -1949,6 +1949,7 @@ impl ViewModel {
                                     acp_stdio_launch_command: model
                                         .acp_stdio_launch_command
                                         .clone(),
+                                    tier: None,
                                 };
                                 card.selected_agents = vec![selected_agent];
                                 card.focus_element = CardFocusElement::TaskDescription;
@@ -1979,6 +1980,7 @@ impl ViewModel {
                                         acp_stdio_launch_command: model
                                             .acp_stdio_launch_command
                                             .clone(),
+                                        tier: None,
                                     }
                                 })
                             })
@@ -2663,6 +2665,7 @@ impl ViewModel {
                 settings: std::collections::HashMap::new(),
                 display_name: Some("Claude Opus 4.6".to_string()),
                 acp_stdio_launch_command: None,
+                tier: None,
             },
             AgentChoice {
                 agent: AgentSoftwareBuild {
@@ -2674,6 +2677,7 @@ impl ViewModel {
                 settings: std::collections::HashMap::new(),
                 display_name: Some("Claude Sonnet 4.5".to_string()),
                 acp_stdio_launch_command: None,
+                tier: None,
             },
             AgentChoice {
                 agent: AgentSoftwareBuild {
@@ -2685,6 +2689,7 @@ impl ViewModel {
                 settings: std::collections::HashMap::new(),
                 display_name: Some("Claude Haiku 4.5".to_string()),
                 acp_stdio_launch_command: None,
+                tier: None,
             },
             AgentChoice {
                 agent: AgentSoftwareBuild {
@@ -2696,6 +2701,7 @@ impl ViewModel {
                 settings: std::collections::HashMap::new(),
                 display_name: Some("GPT-5.3 Codex".to_string()),
                 acp_stdio_launch_command: None,
+                tier: None,
             },
             AgentChoice {
                 agent: AgentSoftwareBuild {
@@ -2707,6 +2713,7 @@ impl ViewModel {
                 settings: std::collections::HashMap::new(),
                 display_name: Some("GPT-5.2 Codex".to_string()),
                 acp_stdio_launch_command: None,
+                tier: None,
             },
             AgentChoice {
                 agent: AgentSoftwareBuild {
@@ -2718,6 +2725,7 @@ impl ViewModel {
                 settings: std::collections::HashMap::new(),
                 display_name: Some("GPT-5.1 Codex".to_string()),
                 acp_stdio_launch_command: None,
+                tier: None,
             },
             AgentChoice {
                 agent: AgentSoftwareBuild {
@@ -2729,6 +2737,7 @@ impl ViewModel {
                 settings: std::collections::HashMap::new(),
                 display_name: Some("GPT-5.1 Codex Mini".to_string()),
                 acp_stdio_launch_command: None,
+                tier: None,
             },
             AgentChoice {
                 agent: AgentSoftwareBuild {
@@ -2740,6 +2749,7 @@ impl ViewModel {
                 settings: std::collections::HashMap::new(),
                 display_name: Some("GPT-5.1".to_string()),
                 acp_stdio_launch_command: None,
+                tier: None,
             },
         ];
 
@@ -2802,6 +2812,7 @@ impl ViewModel {
                     settings: std::collections::HashMap::new(),
                     display_name: Some("GPT-5.2 Codex".to_string()),
                     acp_stdio_launch_command: None,
+                    tier: None,
                 }]
             }),
         );
@@ -5482,6 +5493,7 @@ impl ViewModel {
                                     settings: std::collections::HashMap::new(),
                                     display_name: Some(meta.display_name),
                                     acp_stdio_launch_command: meta.acp_stdio_launch_command,
+                                    tier: None,
                                 })
                                 .collect()
                         }
@@ -6564,6 +6576,7 @@ impl ViewModel {
                                 settings: model.settings.clone(),
                                 display_name: model.display_name.clone(),
                                 acp_stdio_launch_command: model.acp_stdio_launch_command.clone(),
+                                tier: None,
                             })
                     })
                     .collect();
@@ -6732,6 +6745,7 @@ impl ViewModel {
                             settings: std::collections::HashMap::new(),
                             display_name: Some("Claude Sonnet".to_string()),
                             acp_stdio_launch_command: None,
+                            tier: None,
                         }] // Default model if none saved
                     } else {
                         draft_info.models.clone()
@@ -6931,6 +6945,7 @@ impl ViewModel {
                             settings: model.settings.clone(),
                             display_name: model.display_name.clone(),
                             acp_stdio_launch_command: model.acp_stdio_launch_command.clone(),
+                            tier: None,
                         })
                 })
                 .collect();
@@ -7012,6 +7027,7 @@ impl ViewModel {
                     settings: std::collections::HashMap::new(),
                     display_name: Some(display_name),
                     acp_stdio_launch_command: None,
+                    tier: None,
                 }
             })
             .collect();

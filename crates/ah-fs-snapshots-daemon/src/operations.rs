@@ -1658,6 +1658,12 @@ pub async fn handle_zfs_list_snapshots(dataset: String) -> Response {
                 Err(e) => Response::error(format!("Failed to serialize snapshot list: {}", e)),
             }
         }
+        Err(error) if is_absent_zfs_error(&error) => {
+            // Listing a missing dataset is an authoritative empty inventory,
+            // not an operational failure. Callers use this distinction to
+            // tombstone metadata only after ZFS itself confirms absence.
+            Response::success_with_list("[]".to_string())
+        }
         Err(e) => Response::error(format!("Failed to execute zfs list: {}", e)),
     }
 }
@@ -1761,6 +1767,81 @@ mod security_regression_tests {
                 let _ = writeln!(stderr, "test log: {} ({size} bytes)", self.0.display());
             }
         }
+    }
+
+    #[test]
+    fn zfs_snapshot_list_distinguishes_missing_dataset_from_operational_failure() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
+        let temp = tempfile::tempdir().expect("create fake ZFS command directory");
+        let fake_bin = temp.path().join("bin");
+        std::fs::create_dir(&fake_bin).expect("create fake ZFS bin directory");
+        let fake_zfs = fake_bin.join("zfs");
+        let fake_sudo = fake_bin.join("sudo");
+        let argv_log = write_zfs_operation_test_log(
+            "snapshot-list-presence-semantics",
+            "verifies missing datasets become empty inventories while operational errors remain errors\n",
+        );
+        std::fs::write(
+            &fake_zfs,
+            "#!/bin/sh\nprintf 'zfs %s\\n' \"$*\" >> \"$AH_FAKE_ZFS_ARGV_LOG\"\nprintf '%s\\n' \"$AH_FAKE_ZFS_ERROR\" >&2\nexit 1\n",
+        )
+        .expect("write fake zfs");
+        std::fs::write(
+            &fake_sudo,
+            "#!/bin/sh\n[ \"$1\" = \"-n\" ] && shift\nexec \"$@\"\n",
+        )
+        .expect("write fake sudo");
+        for executable in [&fake_zfs, &fake_sudo] {
+            let mut permissions =
+                std::fs::metadata(executable).expect("fake executable metadata").permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(executable, permissions).expect("chmod fake executable");
+        }
+
+        let mut path = std::ffi::OsString::from(fake_bin.as_os_str());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let _path_guard = EnvVarGuard::set_os("PATH", path);
+        let _argv_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_ARGV_LOG", &argv_log);
+        let _error_guard = EnvVarGuard::set_os(
+            "AH_FAKE_ZFS_ERROR",
+            "cannot open 'pool/missing': dataset does not exist".into(),
+        );
+
+        let absent = tokio_test::block_on(handle_zfs_list_snapshots("pool/missing".to_string()));
+        std::env::set_var("AH_FAKE_ZFS_ERROR", "permission denied");
+        let denied = tokio_test::block_on(handle_zfs_list_snapshots(
+            "pool/permission-denied".to_string(),
+        ));
+        let mut log = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&argv_log)
+            .expect("open ZFS presence log");
+        writeln!(log, "absent={absent:?}\ndenied={denied:?}")
+            .expect("append ZFS presence outcomes");
+        let _failure_log = FailureLog(&argv_log);
+
+        let Response::SuccessWithList(absent_json) = absent else {
+            panic!(
+                "missing ZFS dataset must produce an authoritative empty inventory; log={}",
+                argv_log.display()
+            );
+        };
+        let absent_list: Vec<String> = serde_json::from_slice(&absent_json)
+            .expect("decode missing-dataset snapshot inventory");
+        assert!(
+            absent_list.is_empty(),
+            "missing dataset inventory was not empty; log={}",
+            argv_log.display()
+        );
+        assert!(
+            matches!(denied, Response::Error(_)),
+            "operational ZFS list failure became absence; log={}",
+            argv_log.display()
+        );
     }
 
     #[test]

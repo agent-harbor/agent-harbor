@@ -23,17 +23,21 @@
 //! 9. `test_gc_removes_corrupted_starting_points` — removes entries with corrupt metadata
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsStr;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ah_cli::gc::{
-    CloudImageGcBackend, CloudOrchestratorImageOperations, DefaultInUseChecker,
-    DefaultSnapshotVerifier, GcConfig, GcStartingPointsArgs, ImageGcBackend, ImageGcDeleteOutcome,
-    ImageGcReconcileOutcome, InUseChecker, LocalImageGcBackend, ProductionImageGcBackend,
-    ProviderCloudImageOperations, SessionStoreInUseChecker, SnapshotVerifier,
-    SqliteCloudImageIntentStore, default_provider_cloud_image_operations, format_gc_json,
-    reconcile_image_artifacts, run_gc, run_gc_with_image_backend,
+    CloudImageGcBackend, CloudOrchestratorImageOperations, DefaultImageGcBackend,
+    DefaultInUseChecker, DefaultSnapshotVerifier, GcConfig, GcStartingPointsArgs, ImageGcBackend,
+    ImageGcDeleteOutcome, ImageGcReconcileOutcome, InUseChecker, LocalImageGcBackend,
+    ProductionImageGcBackend, ProviderCloudImageOperations, SessionStoreInUseChecker,
+    SnapshotVerifier, SqliteCloudImageIntentStore, default_provider_cloud_image_operations,
+    format_gc_json, reconcile_image_artifacts, run_gc, run_gc_with_image_backend,
 };
 use ah_cli::starting_points::{
     ImageArtifactSizeSummary, format_status_json_with_image_sizes,
@@ -44,7 +48,11 @@ use ah_domain_types::starting_point::{
     ProviderNativeArtifactRef, StartingPointArchitecture, StartingPointArtifact,
     StartingPointArtifactInit, StartingPointArtifactKind, StartingPointCloudStorageCost,
     StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
-    StartingPointRetentionClass, StorageStats,
+    StartingPointRetentionClass, StorageBackend, StorageStats,
+};
+use ah_fs_snapshots::{
+    FsSnapshotProvider, GitProvider, PreparedWorkspace, SnapshotOptions, SnapshotPresence,
+    SnapshotProviderKind, SnapshotRef, WorkingCopyMode,
 };
 use ah_local_db::{
     CreateStartingPointArtifactParams, CreateStartingPointParams, Database, SessionStore,
@@ -84,11 +92,10 @@ fn fixture_params(
         base_commit: commit.to_string(),
         working_copy_patch: None,
         storage_json: serde_json::json!({
-            "FsSnapshot": {
-                "snapshot_id": format!("snap-{id}"),
-                "provider_kind": "Btrfs",
-                "snapshot_meta": {}
-            }
+            "type": "fs-snapshot",
+            "snapshot_id": format!("snap-{id}"),
+            "provider_kind": "btrfs",
+            "snapshot_meta": {}
         })
         .to_string(),
         disk_usage_bytes,
@@ -216,9 +223,14 @@ fn add_cloud_replica_metadata(
         ah_starting_point::CLOUD_IMAGE_REPLICAS_METADATA_KEY.to_string(),
         encode_cloud_image_replicas_metadata(replicas).unwrap(),
     );
+    artifact.id = artifact.expected_identity();
     artifact_params.artifact_json = serde_json::to_string(&artifact).unwrap();
+    artifact_params.artifact_identity = artifact.id.as_str().to_string();
     artifact_params.provider_artifact_ref_json =
         serde_json::to_string(&artifact.provider_native_artifact_ref).unwrap();
+    let mut storage: serde_json::Value = serde_json::from_str(&params.storage_json).unwrap();
+    storage["artifact_identity"] = serde_json::Value::String(artifact.id.as_str().to_string());
+    params.storage_json = serde_json::to_string(&storage).unwrap();
 }
 
 fn write_m65_log(name: &str, body: impl AsRef<str>) -> std::path::PathBuf {
@@ -241,6 +253,80 @@ fn write_m65_log(name: &str, body: impl AsRef<str>) -> std::path::PathBuf {
 fn test_log_context(path: &std::path::Path) -> String {
     let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
     format!("log={} size={size} bytes", path.display())
+}
+
+struct GcTestLog {
+    path: PathBuf,
+    file: File,
+}
+
+impl GcTestLog {
+    fn new(test_name: &str) -> Self {
+        let directory = PathBuf::from("target/test-logs/ah-cli-gc-starting-points");
+        std::fs::create_dir_all(&directory).expect("create GC test log directory");
+        let path = directory.join(format!(
+            "{test_name}-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .expect("create unique GC test log");
+        writeln!(file, "test={test_name}").expect("write GC test log header");
+        Self { path, file }
+    }
+
+    fn record(&mut self, message: impl std::fmt::Display) {
+        writeln!(self.file, "{message}").expect("append GC test log");
+        self.file.flush().expect("flush GC test log");
+    }
+
+    fn run_git<I, S>(&mut self, cwd: &Path, args: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let args: Vec<_> = args.into_iter().map(|arg| arg.as_ref().to_os_string()).collect();
+        let output = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(cwd)
+            .output()
+            .unwrap_or_else(|error| {
+                panic!(
+                    "failed to run git in {}: {error}; {}",
+                    cwd.display(),
+                    self.context()
+                )
+            });
+        self.record(format!(
+            "git cwd={} args={args:?} status={}\nstdout:\n{}\nstderr:\n{}",
+            cwd.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+        assert!(
+            output.status.success(),
+            "git command failed; {}",
+            self.context()
+        );
+    }
+
+    fn context(&self) -> String {
+        test_log_context(&self.path)
+    }
+}
+
+impl Drop for GcTestLog {
+    fn drop(&mut self) {
+        let _ = self.file.flush();
+        if std::thread::panicking() {
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "GC test failure: {}", self.context());
+        }
+    }
 }
 
 struct EnvVarGuard {
@@ -271,17 +357,70 @@ impl Drop for EnvVarGuard {
     }
 }
 
-/// Snapshot verifier that reports specific starting-point IDs as having
+/// Snapshot verifier that reports specific provider snapshot IDs as having
 /// missing snapshots.
 struct MissingSnapshotVerifier {
-    /// Set of starting-point IDs whose snapshots are "missing".
-    missing_ids: HashSet<String>,
+    /// Set of provider snapshot IDs whose snapshots are "missing".
+    missing_snapshot_ids: HashSet<String>,
 }
 
 #[async_trait::async_trait]
 impl SnapshotVerifier for MissingSnapshotVerifier {
-    async fn snapshot_exists(&self, record: &StartingPointRecord) -> bool {
-        !self.missing_ids.contains(&record.id)
+    async fn snapshot_presence(&self, snapshot: &SnapshotRef) -> anyhow::Result<SnapshotPresence> {
+        Ok(if self.missing_snapshot_ids.contains(&snapshot.id) {
+            SnapshotPresence::Missing
+        } else {
+            SnapshotPresence::Present
+        })
+    }
+}
+
+struct CountingMissingSnapshotVerifier {
+    calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl SnapshotVerifier for CountingMissingSnapshotVerifier {
+    async fn snapshot_presence(&self, _snapshot: &SnapshotRef) -> anyhow::Result<SnapshotPresence> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Ok(SnapshotPresence::Missing)
+    }
+}
+
+struct MissingThenPresentSnapshotVerifier {
+    calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl SnapshotVerifier for MissingThenPresentSnapshotVerifier {
+    async fn snapshot_presence(&self, _snapshot: &SnapshotRef) -> anyhow::Result<SnapshotPresence> {
+        Ok(match self.calls.fetch_add(1, Ordering::Relaxed) {
+            0 => SnapshotPresence::Missing,
+            _ => SnapshotPresence::Present,
+        })
+    }
+}
+
+struct MissingThenErrorSnapshotVerifier {
+    calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl SnapshotVerifier for MissingThenErrorSnapshotVerifier {
+    async fn snapshot_presence(&self, _snapshot: &SnapshotRef) -> anyhow::Result<SnapshotPresence> {
+        match self.calls.fetch_add(1, Ordering::Relaxed) {
+            0 => Ok(SnapshotPresence::Missing),
+            _ => anyhow::bail!("simulated confirmation control-plane failure"),
+        }
+    }
+}
+
+struct OperationalErrorSnapshotVerifier;
+
+#[async_trait::async_trait]
+impl SnapshotVerifier for OperationalErrorSnapshotVerifier {
+    async fn snapshot_presence(&self, _snapshot: &SnapshotRef) -> anyhow::Result<SnapshotPresence> {
+        anyhow::bail!("simulated provider control-plane failure")
     }
 }
 
@@ -953,6 +1092,7 @@ async fn backdate_tombstoned_at(store: &StartingPointStore, id: &str, days_ago: 
 /// short max-age, and verifies that only the expired ones are removed.
 #[tokio::test]
 async fn test_cli_gc_starting_points() {
+    let mut log = GcTestLog::new("test-cli-gc-starting-points");
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
     let store = StartingPointStore::new(db.pool(), &tenant);
@@ -988,7 +1128,16 @@ async fn test_cli_gc_starting_points() {
         json: false,
         known_repos: None,
     };
-    args.run_with_db(&db).await.unwrap();
+    let run_result = args
+        .run_with_db_and_deps(
+            &db,
+            &DefaultSnapshotVerifier,
+            &DefaultInUseChecker,
+            &DefaultImageGcBackend,
+        )
+        .await;
+    log.record(format!("run_result={run_result:?}"));
+    run_result.unwrap_or_else(|error| panic!("GC failed: {error:#}; {}", log.context()));
 
     // The old entry should have been removed.
     let remaining = store.list_all().await.unwrap();
@@ -1238,7 +1387,7 @@ async fn test_gc_dry_run_image_removal_phases_do_not_call_provider_delete() {
         logical_size_bytes: Some(400),
         cloud_cost_micros: None,
     });
-    corrupt_params.storage_json = "not-valid-json{{{".to_string();
+    corrupt_params.disk_usage_bytes = -400;
     store.insert(&corrupt_params).await.unwrap();
 
     for id in ["sp-dry-quota-image-0", "sp-dry-quota-image-1"] {
@@ -1361,11 +1510,11 @@ async fn test_gc_dry_run_simulates_removals_between_phases() {
     let corrupt_repo = "https://github.com/test/dry-run-overlap-corrupt.git";
     let lru_repo = "https://github.com/test/dry-run-overlap-lru.git";
 
-    for (id, repo_url, corrupt) in [
-        ("sp-dry-overlap-orphan", orphan_repo, true),
-        ("sp-dry-overlap-stale", stale_repo, true),
-        ("sp-dry-overlap-corrupt", corrupt_repo, true),
-        ("sp-dry-overlap-lru", lru_repo, false),
+    for (id, repo_url) in [
+        ("sp-dry-overlap-orphan", orphan_repo),
+        ("sp-dry-overlap-stale", stale_repo),
+        ("sp-dry-overlap-corrupt", corrupt_repo),
+        ("sp-dry-overlap-lru", lru_repo),
     ] {
         let mut params = image_fixture_params(ImageFixtureParams {
             id,
@@ -1378,8 +1527,8 @@ async fn test_gc_dry_run_simulates_removals_between_phases() {
             logical_size_bytes: Some(400),
             cloud_cost_micros: None,
         });
-        if corrupt {
-            params.storage_json = "not-valid-json{{{".to_string();
+        if id == "sp-dry-overlap-corrupt" {
+            params.disk_usage_bytes = -400;
         }
         store.insert(&params).await.unwrap();
     }
@@ -1455,7 +1604,7 @@ async fn test_gc_dry_run_simulates_removals_between_phases() {
     );
     assert_eq!(
         result.total_space_reclaimed_bytes,
-        1600,
+        800,
         "reclaimed storage must count every record exactly once; log={}",
         log_path.display()
     );
@@ -1827,6 +1976,7 @@ async fn test_gc_purges_expired_tombstones() {
 /// backing snapshots and tombstones any whose backing snapshot is missing.
 #[tokio::test]
 async fn test_gc_full_sweep_tombstones_missing_snapshots() {
+    let mut log = GcTestLog::new("test-gc-full-sweep-tombstones-missing-snapshots");
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
     let store = StartingPointStore::new(db.pool(), &tenant);
@@ -1855,7 +2005,10 @@ async fn test_gc_full_sweep_tombstones_missing_snapshots() {
 
     // Create a verifier that reports sp-missing-1 and sp-missing-2 as missing.
     let verifier = MissingSnapshotVerifier {
-        missing_ids: HashSet::from(["sp-missing-1".to_string(), "sp-missing-2".to_string()]),
+        missing_snapshot_ids: HashSet::from([
+            "snap-sp-missing-1".to_string(),
+            "snap-sp-missing-2".to_string(),
+        ]),
     };
     let checker = DefaultInUseChecker;
 
@@ -1868,7 +2021,10 @@ async fn test_gc_full_sweep_tombstones_missing_snapshots() {
         dry_run: false,
     };
 
-    let result = run_gc(&store, &config, &verifier, &checker).await.unwrap();
+    let gc_result = run_gc(&store, &config, &verifier, &checker).await;
+    log.record(format!("gc_result={gc_result:?}"));
+    let result = gc_result
+        .unwrap_or_else(|error| panic!("reconciliation failed: {error:#}; {}", log.context()));
 
     // Two entries should have been tombstoned.
     assert_eq!(
@@ -1900,6 +2056,536 @@ async fn test_gc_full_sweep_tombstones_missing_snapshots() {
         2048 + 4096,
         "space reclaimed should include tombstoned entries"
     );
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn test_gc_run_with_db_tombstones_deleted_git_snapshot() {
+    let mut log = GcTestLog::new("test-gc-run-with-db-tombstones-deleted-git-snapshot");
+    let temp = tempfile::tempdir().expect("create Git GC tempdir");
+    let cache_home = temp.path().join("cache");
+    let cache_home_text = cache_home.to_string_lossy().into_owned();
+    let _cache_guard = EnvVarGuard::set("AH_CACHE_HOME", &cache_home_text);
+    let repo = temp.path().join("repo");
+    std::fs::create_dir(&repo).expect("create Git GC repository");
+    log.run_git(&repo, ["init", "--quiet"]);
+    log.run_git(&repo, ["config", "user.name", "GC Snapshot Test"]);
+    log.run_git(&repo, ["config", "user.email", "gc-snapshot@example.com"]);
+    std::fs::write(repo.join("tracked.txt"), "persisted snapshot\n").expect("write Git GC fixture");
+    log.run_git(&repo, ["add", "--", "tracked.txt"]);
+    log.run_git(&repo, ["commit", "--quiet", "-m", "initial"]);
+
+    let provider = GitProvider::new();
+    let workspace = PreparedWorkspace {
+        exec_path: repo,
+        working_copy: WorkingCopyMode::InPlace,
+        provider: SnapshotProviderKind::Git,
+        cleanup_token: "git:inplace:gc-production-wiring".to_string(),
+    };
+    let snapshot = provider
+        .snapshot_now_with_options(
+            &workspace,
+            Some("gc-production-wiring"),
+            SnapshotOptions::default().retained(),
+        )
+        .unwrap_or_else(|error| panic!("create retained Git snapshot: {error}; {}", log.context()));
+    log.record(format!("snapshot={snapshot:?}"));
+
+    let db = Database::open_in_memory().await.expect("open GC database");
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let storage = StorageBackend::FsSnapshot {
+        snapshot_id: snapshot.id.clone(),
+        provider_kind: snapshot.provider.clone(),
+        snapshot_meta: snapshot.meta.clone(),
+    };
+    store
+        .insert(&CreateStartingPointParams {
+            id: Some("sp-production-git-missing".to_string()),
+            kind: "clean-clone".to_string(),
+            repo_url: "https://github.com/test/production-git-missing.git".to_string(),
+            base_commit: "persisted-base-commit".to_string(),
+            working_copy_patch: None,
+            storage_json: serde_json::to_string(&storage).expect("serialize Git storage"),
+            disk_usage_bytes: 4096,
+            creation_duration_ms: 500,
+            artifact: None,
+        })
+        .await
+        .expect("insert persisted Git starting point");
+
+    let shadow_repo =
+        PathBuf::from(snapshot.meta.get("shadow_repo").expect("Git snapshot includes shadow_repo"));
+    std::fs::remove_dir_all(&shadow_repo).expect("delete Git snapshot shadow repository");
+    log.record(format!("deleted_shadow_repo={}", shadow_repo.display()));
+
+    let args = GcStartingPointsArgs {
+        tombstone_retention: 30,
+        max_age: 365,
+        eviction_threshold: u64::MAX,
+        per_repo_quota: u64::MAX,
+        dry_run: false,
+        json: false,
+        known_repos: None,
+    };
+    let run_result = args.run_with_db(&db).await;
+    log.record(format!("run_with_db={run_result:?}"));
+    run_result.unwrap_or_else(|error| {
+        panic!("production GC wiring failed: {error:#}; {}", log.context())
+    });
+
+    let record = store
+        .get_including_tombstoned("sp-production-git-missing")
+        .await
+        .expect("read reconciled Git row")
+        .expect("Git row remains during tombstone retention");
+    log.record(format!(
+        "record_status={} tombstoned_at={:?}",
+        record.status, record.tombstoned_at
+    ));
+    assert_eq!(record.status, "tombstone", "{}", log.context());
+    assert!(record.tombstoned_at.is_some(), "{}", log.context());
+}
+
+#[tokio::test]
+async fn test_gc_does_not_filesystem_verify_valid_image_artifact() {
+    let mut log = GcTestLog::new("test-gc-does-not-filesystem-verify-valid-image-artifact");
+    let db = Database::open_in_memory().await.expect("open image GC database");
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    store
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: "sp-image-outside-filesystem-verification",
+            repo_url: "https://github.com/test/image-only.git",
+            commit: "image-commit",
+            provider: "mock-local-vm",
+            reference: "mock-image:presence-regression",
+            kind: StartingPointArtifactKind::LocalVmImage,
+            actual_size_bytes: Some(8192),
+            logical_size_bytes: Some(16384),
+            cloud_cost_micros: None,
+        }))
+        .await
+        .expect("insert valid image starting point");
+    let verifier = CountingMissingSnapshotVerifier {
+        calls: AtomicUsize::new(0),
+    };
+    let config = GcConfig {
+        tombstone_retention_days: 30,
+        max_age_days: 365,
+        eviction_threshold_bytes: u64::MAX,
+        per_repo_quota_bytes: u64::MAX,
+        known_repos: vec![],
+        dry_run: false,
+    };
+
+    let gc_result = run_gc(&store, &config, &verifier, &DefaultInUseChecker).await;
+    log.record(format!("gc_result={gc_result:?}"));
+    gc_result.unwrap_or_else(|error| panic!("image GC failed: {error:#}; {}", log.context()));
+    let calls = verifier.calls.load(Ordering::Relaxed);
+    let record = store
+        .get("sp-image-outside-filesystem-verification")
+        .await
+        .expect("read image row");
+    log.record(format!(
+        "filesystem_verifier_calls={calls} active={}",
+        record.is_some()
+    ));
+    assert_eq!(calls, 0, "{}", log.context());
+    assert!(record.is_some(), "{}", log.context());
+}
+
+#[tokio::test]
+async fn test_gc_rejects_inconsistent_image_backing_without_mutation() {
+    let mut log = GcTestLog::new("test-gc-rejects-inconsistent-image-backing");
+    let db = Database::open_in_memory().await.expect("open inconsistent GC database");
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    store
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: "sp-inconsistent-image-backing",
+            repo_url: "https://github.com/test/inconsistent-image.git",
+            commit: "inconsistent-image-commit",
+            provider: "mock-local-vm",
+            reference: "mock-image:inconsistent-presence",
+            kind: StartingPointArtifactKind::LocalVmImage,
+            actual_size_bytes: Some(4096),
+            logical_size_bytes: Some(4096),
+            cloud_cost_micros: None,
+        }))
+        .await
+        .expect("insert inconsistent image starting point");
+
+    // Keep storage_json and artifact_json as a valid image pair, but corrupt
+    // the indexed kind. GC must parse the complete persisted contract instead
+    // of trusting this indexed discriminator to skip reconciliation.
+    sqlx::query(
+        "UPDATE starting_points SET artifact_kind = ? WHERE id = ? AND CAST(org_id AS TEXT) = ?",
+    )
+    .bind(StartingPointArtifactKind::FilesystemSnapshot.as_str())
+    .bind("sp-inconsistent-image-backing")
+    .bind(tenant.org_id().as_str())
+    .execute(db.pool())
+    .await
+    .expect("corrupt indexed artifact kind");
+    log.record("corrupted artifact_kind=filesystem-snapshot for image storage");
+
+    let config = GcConfig {
+        tombstone_retention_days: 30,
+        max_age_days: 365,
+        eviction_threshold_bytes: u64::MAX,
+        per_repo_quota_bytes: u64::MAX,
+        known_repos: vec![],
+        dry_run: false,
+    };
+    let error = run_gc(
+        &store,
+        &config,
+        &DefaultSnapshotVerifier,
+        &DefaultInUseChecker,
+    )
+    .await
+    .expect_err("inconsistent persisted backing must fail GC closed");
+    log.record(format!("gc_error={error:#}"));
+
+    let record = store
+        .get_including_tombstoned("sp-inconsistent-image-backing")
+        .await
+        .expect("read inconsistent image row")
+        .expect("inconsistent image row remains");
+    log.record(format!(
+        "record_status={} tombstoned_at={:?}",
+        record.status, record.tombstoned_at
+    ));
+    let error_text = format!("{error:#}");
+    assert!(
+        error_text.contains("sp-inconsistent-image-backing"),
+        "error must identify the inconsistent row; {}",
+        log.context()
+    );
+    assert!(
+        error_text.contains("inconsistent image artifact kind"),
+        "error must identify the conflicting artifact kind; {}",
+        log.context()
+    );
+    assert_eq!(record.status, "active", "{}", log.context());
+    assert!(record.tombstoned_at.is_none(), "{}", log.context());
+}
+
+#[tokio::test]
+async fn test_gc_rejects_filesystem_storage_with_image_artifact_without_mutation() {
+    let mut log = GcTestLog::new("test-gc-rejects-filesystem-storage-with-image-artifact");
+    let db = Database::open_in_memory().await.expect("open inconsistent GC database");
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    store
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: "sp-filesystem-storage-image-artifact",
+            repo_url: "https://github.com/test/filesystem-image-disagreement.git",
+            commit: "filesystem-image-disagreement-commit",
+            provider: "mock-local-vm",
+            reference: "mock-image:filesystem-storage-disagreement",
+            kind: StartingPointArtifactKind::LocalVmImage,
+            actual_size_bytes: Some(4096),
+            logical_size_bytes: Some(8192),
+            cloud_cost_micros: None,
+        }))
+        .await
+        .expect("insert image starting point");
+
+    let filesystem_storage = StorageBackend::FsSnapshot {
+        snapshot_id: "snap-filesystem-storage-image-artifact".to_string(),
+        provider_kind: SnapshotProviderKind::Btrfs,
+        snapshot_meta: HashMap::new(),
+    };
+    sqlx::query(
+        "UPDATE starting_points SET storage_json = ? WHERE id = ? AND CAST(org_id AS TEXT) = ?",
+    )
+    .bind(serde_json::to_string(&filesystem_storage).expect("serialize conflicting storage"))
+    .bind("sp-filesystem-storage-image-artifact")
+    .bind(tenant.org_id().as_str())
+    .execute(db.pool())
+    .await
+    .expect("persist conflicting filesystem storage");
+    log.record("replaced image storage_json with filesystem storage");
+
+    let error = run_gc(
+        &store,
+        &GcConfig {
+            tombstone_retention_days: 30,
+            max_age_days: 365,
+            eviction_threshold_bytes: u64::MAX,
+            per_repo_quota_bytes: u64::MAX,
+            known_repos: vec![],
+            dry_run: false,
+        },
+        &DefaultSnapshotVerifier,
+        &DefaultInUseChecker,
+    )
+    .await
+    .expect_err("filesystem storage must not hide image artifact ownership");
+    let record = store
+        .get_including_tombstoned("sp-filesystem-storage-image-artifact")
+        .await
+        .expect("read inconsistent row")
+        .expect("inconsistent row remains owned");
+    log.record(format!("error={error:#}\nrecord={record:#?}"));
+
+    let error_text = format!("{error:#}");
+    assert!(
+        error_text.contains("sp-filesystem-storage-image-artifact")
+            && error_text.contains("non-filesystem artifact"),
+        "error must identify the cross-kind ownership disagreement; {}",
+        log.context()
+    );
+    assert_eq!(record.status, "active", "{}", log.context());
+    assert!(record.tombstoned_at.is_none(), "{}", log.context());
+}
+
+#[tokio::test]
+async fn test_gc_rejects_malformed_filesystem_backing_without_mutation() {
+    let mut log = GcTestLog::new("test-gc-rejects-malformed-filesystem-backing");
+    let malformed_rows = [
+        (
+            "sp-empty-filesystem-storage",
+            String::new(),
+            "empty storage_json",
+        ),
+        (
+            "sp-invalid-filesystem-json",
+            "not-valid-json{{{".to_string(),
+            "invalid JSON storage_json",
+        ),
+        (
+            "sp-incomplete-filesystem-storage",
+            serde_json::json!({
+                "type": "fs-snapshot",
+                "provider_kind": "btrfs"
+            })
+            .to_string(),
+            "missing snapshot_id",
+        ),
+    ];
+    for (id, storage_json, description) in &malformed_rows {
+        let db = Database::open_in_memory().await.expect("open malformed GC database");
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let mut params = fixture_params(
+            id,
+            "clean-clone",
+            "https://github.com/test/malformed-filesystem.git",
+            id,
+            4096,
+        );
+        params.storage_json = storage_json.clone();
+        store.insert(&params).await.expect("insert malformed filesystem fixture");
+        log.record(format!("inserted {id}: {description}"));
+        let err = run_gc(
+            &store,
+            &GcConfig {
+                tombstone_retention_days: 30,
+                max_age_days: 30,
+                eviction_threshold_bytes: u64::MAX,
+                per_repo_quota_bytes: u64::MAX,
+                known_repos: vec![],
+                dry_run: false,
+            },
+            &DefaultSnapshotVerifier,
+            &DefaultInUseChecker,
+        )
+        .await
+        .expect_err("malformed filesystem backing must fail closed");
+        let record = store
+            .get_including_tombstoned(id)
+            .await
+            .expect("load malformed filesystem record")
+            .expect("malformed filesystem record remains owned");
+        log.record(format!("error={err:#}\nrecord={record:#?}\n"));
+
+        assert!(
+            format!("{err:#}").contains("Failed to classify persisted backing")
+                && format!("{err:#}").contains(id),
+            "error must identify the malformed backing and row; {}",
+            log.context()
+        );
+        assert_eq!(record.status, "active", "{id}: {}", log.context());
+        assert!(record.tombstoned_at.is_none(), "{id}: {}", log.context());
+    }
+}
+
+#[tokio::test]
+async fn test_gc_snapshot_presence_error_leaves_record_active() {
+    let mut log = GcTestLog::new("test-gc-snapshot-presence-error-leaves-record-active");
+    let db = Database::open_in_memory().await.expect("open presence-error GC database");
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    store
+        .insert(&fixture_params(
+            "sp-presence-error",
+            "clean-clone",
+            "https://github.com/test/presence-error.git",
+            "presence-error-commit",
+            2048,
+        ))
+        .await
+        .expect("insert presence-error starting point");
+    let config = GcConfig {
+        tombstone_retention_days: 30,
+        max_age_days: 365,
+        eviction_threshold_bytes: u64::MAX,
+        per_repo_quota_bytes: u64::MAX,
+        known_repos: vec![],
+        dry_run: false,
+    };
+
+    let error = run_gc(
+        &store,
+        &config,
+        &OperationalErrorSnapshotVerifier,
+        &DefaultInUseChecker,
+    )
+    .await
+    .expect_err("operational presence failure must fail GC");
+    log.record(format!("gc_error={error:#}"));
+    let record = store
+        .get_including_tombstoned("sp-presence-error")
+        .await
+        .expect("read presence-error row")
+        .expect("presence-error row remains");
+    log.record(format!(
+        "record_status={} tombstoned_at={:?}",
+        record.status, record.tombstoned_at
+    ));
+    let error_text = format!("{error:#}");
+    assert!(
+        error_text.contains("sp-presence-error"),
+        "{}",
+        log.context()
+    );
+    assert!(error_text.contains("Btrfs"), "{}", log.context());
+    assert!(
+        error_text.contains("simulated provider control-plane failure"),
+        "{}",
+        log.context()
+    );
+    assert_eq!(record.status, "active", "{}", log.context());
+    assert!(record.tombstoned_at.is_none(), "{}", log.context());
+}
+
+#[tokio::test]
+async fn test_gc_does_not_tombstone_snapshot_recreated_after_missing_probe() {
+    let mut log = GcTestLog::new("test-gc-does-not-tombstone-recreated-snapshot");
+    let db = Database::open_in_memory().await.expect("open race GC database");
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    store
+        .insert(&fixture_params(
+            "sp-recreated-after-missing",
+            "clean-clone",
+            "https://github.com/test/recreated.git",
+            "recreated-commit",
+            2048,
+        ))
+        .await
+        .expect("insert race starting point");
+    let verifier = MissingThenPresentSnapshotVerifier {
+        calls: AtomicUsize::new(0),
+    };
+    let config = GcConfig {
+        tombstone_retention_days: 30,
+        max_age_days: 365,
+        eviction_threshold_bytes: u64::MAX,
+        per_repo_quota_bytes: u64::MAX,
+        known_repos: vec![],
+        dry_run: false,
+    };
+
+    let gc_result = run_gc(&store, &config, &verifier, &DefaultInUseChecker).await;
+    log.record(format!("gc_result={gc_result:?}"));
+    let result = gc_result
+        .unwrap_or_else(|error| panic!("race-aware GC failed: {error:#}; {}", log.context()));
+    let record = store
+        .get_including_tombstoned("sp-recreated-after-missing")
+        .await
+        .expect("read recreated race row")
+        .expect("recreated race row remains");
+    let calls = verifier.calls.load(Ordering::Relaxed);
+    log.record(format!(
+        "presence_calls={calls} status={} tombstoned_at={:?} result={result:?}",
+        record.status, record.tombstoned_at
+    ));
+    assert_eq!(
+        calls,
+        2,
+        "GC must confirm a Missing observation after claim; {}",
+        log.context()
+    );
+    assert!(
+        result.tombstoned_missing_snapshots.is_empty(),
+        "{}",
+        log.context()
+    );
+    assert_eq!(record.status, "active", "{}", log.context());
+    assert!(record.tombstoned_at.is_none(), "{}", log.context());
+}
+
+#[tokio::test]
+async fn test_gc_restores_claim_when_missing_snapshot_confirmation_errors() {
+    let mut log = GcTestLog::new("test-gc-restores-claim-after-confirmation-error");
+    let db = Database::open_in_memory().await.expect("open confirmation-error GC database");
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    store
+        .insert(&fixture_params(
+            "sp-confirmation-error",
+            "clean-clone",
+            "https://github.com/test/confirmation-error.git",
+            "confirmation-error-commit",
+            2048,
+        ))
+        .await
+        .expect("insert confirmation-error starting point");
+    let verifier = MissingThenErrorSnapshotVerifier {
+        calls: AtomicUsize::new(0),
+    };
+    let config = GcConfig {
+        tombstone_retention_days: 30,
+        max_age_days: 365,
+        eviction_threshold_bytes: u64::MAX,
+        per_repo_quota_bytes: u64::MAX,
+        known_repos: vec![],
+        dry_run: false,
+    };
+
+    let error = run_gc(&store, &config, &verifier, &DefaultInUseChecker)
+        .await
+        .expect_err("confirmation failure must fail GC after restoring its claim");
+    let record = store
+        .get_including_tombstoned("sp-confirmation-error")
+        .await
+        .expect("read confirmation-error row")
+        .expect("confirmation-error row remains");
+    let calls = verifier.calls.load(Ordering::Relaxed);
+    log.record(format!(
+        "presence_calls={calls} error={error:#} status={} tombstoned_at={:?}",
+        record.status, record.tombstoned_at
+    ));
+    let error_text = format!("{error:#}");
+    assert_eq!(calls, 2, "{}", log.context());
+    assert!(
+        error_text.contains(
+            "Failed to confirm missing filesystem backing for starting point sp-confirmation-error"
+        ),
+        "{}",
+        log.context()
+    );
+    assert!(
+        error_text.contains("simulated confirmation control-plane failure"),
+        "{}",
+        log.context()
+    );
+    assert_eq!(record.status, "active", "{}", log.context());
+    assert!(record.tombstoned_at.is_none(), "{}", log.context());
 }
 
 // ---------------------------------------------------------------------------
@@ -1994,14 +2680,12 @@ async fn test_gc_removes_orphaned_starting_points() {
 
 /// GC detects and removes corrupted or incomplete starting points.
 ///
-/// Tests various corruption scenarios:
-/// - Empty storage_json
-/// - Invalid JSON in storage_json
-/// - Missing snapshot_id in storage_json
-/// - Negative disk_usage_bytes
-/// - Unrecognized kind
+/// Tests corruption that remains parseable by the typed backing contract:
+/// negative disk usage. Malformed backing metadata is rejected during
+/// reconciliation and covered by the fail-closed regression above.
 #[tokio::test]
 async fn test_gc_removes_corrupted_starting_points() {
+    let mut log = GcTestLog::new("test-gc-removes-corrupted-starting-points");
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
     let store = StartingPointStore::new(db.pool(), &tenant);
@@ -2013,22 +2697,6 @@ async fn test_gc_removes_corrupted_starting_points() {
         .insert(&fixture_params("sp-valid", "clean-clone", repo, "a1", 1024))
         .await
         .unwrap();
-
-    // Insert an entry with empty storage_json.
-    let mut params_empty_storage =
-        fixture_params("sp-empty-storage", "clean-clone", repo, "a2", 2048);
-    params_empty_storage.storage_json = String::new();
-    store.insert(&params_empty_storage).await.unwrap();
-
-    // Insert an entry with invalid JSON in storage_json.
-    let mut params_bad_json = fixture_params("sp-bad-json", "dirty", repo, "a3", 4096);
-    params_bad_json.storage_json = "not-valid-json{{{".to_string();
-    store.insert(&params_bad_json).await.unwrap();
-
-    // Insert an entry with valid JSON but missing snapshot_id.
-    let mut params_no_snap = fixture_params("sp-no-snapshot-id", "clean-build", repo, "a4", 8192);
-    params_no_snap.storage_json = r#"{"FsSnapshot": {"provider_kind": "Btrfs"}}"#.to_string();
-    store.insert(&params_no_snap).await.unwrap();
 
     // Insert an entry with negative disk_usage_bytes.
     let params_neg_size = fixture_params("sp-neg-size", "clean-clone", repo, "a5", -100);
@@ -2048,32 +2716,37 @@ async fn test_gc_removes_corrupted_starting_points() {
     let verifier = DefaultSnapshotVerifier;
     let checker = DefaultInUseChecker;
     let result = run_gc(&store, &config, &verifier, &checker).await.unwrap();
+    let remaining = store.list_all().await.unwrap();
+    log.record(format!("result={result:#?}\nremaining={remaining:#?}\n"));
 
-    // Four corrupted entries should be detected.
+    // The parseable corrupted entry should be detected.
     assert_eq!(
         result.removed_corrupted.len(),
-        4,
-        "four corrupted entries should be removed, got: {:?}",
-        result.removed_corrupted.iter().map(|e| e.id.as_str()).collect::<Vec<_>>()
+        1,
+        "one corrupted entry should be removed, got: {:?}; {}",
+        result.removed_corrupted.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        log.context()
     );
 
     let corrupted_ids: Vec<&str> = result.removed_corrupted.iter().map(|e| e.id.as_str()).collect();
-    assert!(corrupted_ids.contains(&"sp-empty-storage"));
-    assert!(corrupted_ids.contains(&"sp-bad-json"));
-    assert!(corrupted_ids.contains(&"sp-no-snapshot-id"));
     assert!(corrupted_ids.contains(&"sp-neg-size"));
 
     // The valid entry should remain.
-    let remaining = store.list_all().await.unwrap();
-    assert_eq!(remaining.len(), 1, "only the valid entry should remain");
-    assert_eq!(remaining[0].id, "sp-valid");
+    assert_eq!(
+        remaining.len(),
+        1,
+        "only the valid entry should remain; {}",
+        log.context()
+    );
+    assert_eq!(remaining[0].id, "sp-valid", "{}", log.context());
 
     // Verify reasons contain corruption details.
     for entry in &result.removed_corrupted {
         assert!(
             entry.reason.starts_with("corrupted:"),
-            "reason should start with 'corrupted:': {}",
-            entry.reason
+            "reason should start with 'corrupted:': {}; {}",
+            entry.reason,
+            log.context()
         );
     }
 }
@@ -3979,7 +4652,7 @@ async fn test_image_gc_default_backend_fails_closed_without_deleting_record() {
 }
 
 #[tokio::test]
-async fn test_image_gc_fails_closed_for_image_record_without_artifact_metadata() {
+async fn test_gc_image_reconcile_fails_closed_before_backend_for_malformed_active_row() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
     let store = StartingPointStore::new(db.pool(), &tenant);
@@ -4016,30 +4689,47 @@ async fn test_image_gc_fails_closed_for_image_record_without_artifact_metadata()
         known_repos: vec![],
         dry_run: false,
     };
+    let backend = MockImageGcBackend::default();
 
-    let err = run_gc(
+    let err = run_gc_with_image_backend(
         &store,
         &config,
         &DefaultSnapshotVerifier,
         &DefaultInUseChecker,
+        &backend,
     )
     .await
     .expect_err("image-backed records without artifact metadata must fail closed");
-    let record_after = store.get("sp-image-missing-artifact-json").await.unwrap();
+    let record_after = store
+        .get_including_tombstoned("sp-image-missing-artifact-json")
+        .await
+        .unwrap()
+        .expect("malformed ownership row remains");
+    let reconcile_calls = backend.reconciled_refs();
     let log_path = write_m65_log(
-        "test_image_gc_fails_closed_for_image_record_without_artifact_metadata",
-        format!("error={err:#}\nrecord_after={record_after:#?}\n"),
+        "test_gc_image_reconcile_fails_closed_before_backend_for_malformed_active_row",
+        format!(
+            "error={err:#}\nrecord_after={record_after:#?}\nreconcile_calls={reconcile_calls:#?}\n"
+        ),
     );
+    let log_context = test_log_context(&log_path);
 
     assert!(
-        format!("{err:#}").contains("no parseable artifact metadata"),
-        "error should explain that image ownership metadata is incomplete; log={}",
-        log_path.display()
+        format!("{err:#}").contains("Failed to classify persisted backing")
+            && format!("{err:#}").contains("no artifact metadata"),
+        "error should explain that image ownership metadata is incomplete before reconciliation; {log_context}"
+    );
+    assert_eq!(
+        record_after.status, "active",
+        "DB ownership row must remain active when backing classification fails; {log_context}"
     );
     assert!(
-        record_after.is_some(),
-        "DB ownership row must remain when provider deletion cannot be constructed; log={}",
-        log_path.display()
+        record_after.tombstoned_at.is_none(),
+        "classification failure must not tombstone DB ownership; {log_context}"
+    );
+    assert!(
+        reconcile_calls.is_empty(),
+        "provider reconciliation must not run before every active ownership row validates; {log_context}"
     );
 }
 

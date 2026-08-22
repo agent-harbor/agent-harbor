@@ -285,6 +285,7 @@ async fn record_ahr_session(
         settings: Default::default(),
         display_name: Some("AHR Capture Agent".to_string()),
         acp_stdio_launch_command: Some(launch_cmd),
+        tier: None,
     };
 
     let request = CreateTaskRequest {
@@ -325,6 +326,7 @@ async fn record_ahr_session(
         with_desktop: None,
         allow_desktop_sharing: false,
         parent_session_id: None,
+        requires: Vec::new(),
     };
 
     let response = client.create_task(&request).await?;

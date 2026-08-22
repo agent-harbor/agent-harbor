@@ -1468,10 +1468,19 @@ export class PlanningStrategy implements ExecutionStrategy {
       }
 
       const parentSessionIds = config.parentSessionId ? [config.parentSessionId] : [];
+      // M19. A configured tier REPLACES the agent rather than accompanying it:
+      // they are two answers to one question, and the server refuses both
+      // together rather than deciding which of the two callers it ignored.
+      // Naming the tier is also the safer of the two — the driver never learns
+      // which agent backs it, and a tier the task did not declare is refused
+      // instead of resolving to its most capable agent.
+      const tier = config.milestoneTier;
+      const requires = (config.milestoneRequires ?? []).map(feature => ({ feature }));
       const subSessionRequest: SpawnSubSessionRequest = {
         role,
         prompt,
-        agent,
+        ...(tier ? { tier } : { agent }),
+        ...(requires.length > 0 ? { requires } : {}),
         ...(parentSessionIds.length > 0 ? { parentSessionIds } : {}),
         ...(taskRequest.labels ? { labels: taskRequest.labels } : {}),
         metadata: {

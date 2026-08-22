@@ -36,6 +36,8 @@
 use ah_domain_types::convergence::{
     MIN_CLEAN_INDEPENDENT_REVIEWERS, ReviewerVerdict, count_clean_reviewers, meets_reviewer_floor,
 };
+use ah_domain_types::executor_features::RequiredFeature;
+use ah_local_db::placement::UnmetFeatureReason;
 use ah_rest_api_contract::SessionStatus;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -121,6 +123,23 @@ pub struct GraphNode {
     pub max_attempts: Option<u32>,
     #[serde(default)]
     pub on_exhausted: OnExhausted,
+    /// What this node NEEDS — never which machine to use (M19,
+    /// `Task-Orchestration-SDK.md` §"Requirements, not resources").
+    ///
+    /// This is not a hole in the envelope above; it is the reason the envelope
+    /// can be stated at all. An MSI must be built on Windows. A node that
+    /// cannot say so does not become safe — it becomes one whose Windows build
+    /// lands on Linux and whose failure is read as a code defect.
+    ///
+    /// Matched as a conjunction with the `requires` the TASK was created with,
+    /// so it can only ever narrow the reachable set. Unsatisfiable ⇒ the node fails
+    /// naming the missing feature, never a provisioned executor.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<RequiredFeature>,
+    /// Which class of agent this node deserves, resolved through the task's
+    /// `agents[]` — `heavy`, not `o3`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
 }
 
 impl GraphNode {
@@ -192,6 +211,15 @@ pub struct NodeState {
     pub result: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Why this node could not be PLACED (M19).
+    ///
+    /// Typed rather than folded into `reason` because "unsatisfiable placement
+    /// reaches the Manager as a TYPED error" is the deliverable: a Manager that
+    /// has to regex a sentence to learn `os.windows` was missing is a Manager
+    /// whose behaviour changes the day someone rewords the sentence. `reason`
+    /// still names the features too, for a human reading the document.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmet: Vec<UnmetFeatureReason>,
 }
 
 /// The durable document: the plan, where every node has got to, and whether
@@ -223,6 +251,7 @@ impl GraphDocument {
                 session_id: None,
                 result: None,
                 reason: None,
+                unmet: Vec::new(),
             })
             .collect();
         Self {
@@ -798,6 +827,11 @@ pub struct Admission {
     pub role: String,
     pub prompt: String,
     pub output_schema: Option<Value>,
+    /// The node's own placement requirements, carried through to the spawn
+    /// path so a node is placed by the SAME code a `spawnSession` call is.
+    pub requires: Vec<RequiredFeature>,
+    /// The node's tier, resolved against the task's `agents[]` at spawn.
+    pub tier: Option<String>,
 }
 
 /// Fold observed session outcomes into node states and return what may start.
@@ -911,6 +945,30 @@ pub fn fail_node(document: &mut GraphDocument, id: &str, reason: String) {
     }
 }
 
+/// A node that could not be PLACED, with the features nobody advertises.
+///
+/// A separate entrance to the same table rather than a separate outcome: an
+/// unplaceable node is a node failure and obeys its own `onFailure`, exactly
+/// like a node whose session crashed. What is different is that the Manager is
+/// told WHICH feature was missing, in a field it can read rather than a
+/// sentence it has to parse — which is the difference between "ask the user to
+/// enrol a Windows host" and "retry and hope".
+pub fn fail_unplaceable(document: &mut GraphDocument, id: &str, unmet: Vec<UnmetFeatureReason>) {
+    let named = unmet
+        .iter()
+        .map(|reason| format!("{} ({})", reason.name.as_str(), reason.reason))
+        .collect::<Vec<_>>()
+        .join("; ");
+    fail_node(
+        document,
+        id,
+        format!("no executor in this task's fleet satisfies its requirements: {named}"),
+    );
+    if let Some(node) = document.node_mut(id) {
+        node.unmet = unmet;
+    }
+}
+
 fn skip_node(document: &mut GraphDocument, id: &str, reason: String) {
     if let Some(node) = document.node_mut(id) {
         node.status = NodeStatus::Skipped;
@@ -1017,6 +1075,8 @@ fn admit_ready_nodes(document: &mut GraphDocument) -> Vec<Admission> {
                     role: spec.role.clone(),
                     prompt,
                     output_schema: schema,
+                    requires: spec.requires.clone(),
+                    tier: spec.tier.clone(),
                 });
             }
             Err(err) => {
@@ -1041,6 +1101,11 @@ pub fn mark_started(document: &mut GraphDocument, node_id: &str, session_id: &st
         node.session_id = Some(session_id.to_string());
         node.attempts += 1;
         node.reason = None;
+        // A node that started HAS been placed, so any earlier `unmet` is
+        // history. Leaving it would let a retried node that succeeded still
+        // report `os.windows` as unmet, which a Manager reading the typed
+        // field rather than the prose would act on.
+        node.unmet.clear();
     }
 }
 
@@ -1356,6 +1421,8 @@ mod tests {
             on_failure: OnFailure::Fail,
             max_attempts: None,
             on_exhausted: OnExhausted::Fail,
+            requires: Vec::new(),
+            tier: None,
         }
     }
 
@@ -1520,6 +1587,7 @@ mod tests {
             session_id: None,
             result: None,
             reason: Some("skipped".to_string()),
+            unmet: Vec::new(),
         };
         let value = serde_json::to_value(&state).expect("serializes");
         assert!(

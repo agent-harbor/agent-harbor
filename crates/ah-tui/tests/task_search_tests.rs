@@ -33,6 +33,7 @@ fn make_task_card(
         settings: HashMap::new(),
         display_name: Some(model.to_string()),
         acp_stdio_launch_command: None,
+        tier: None,
     };
 
     let task = TaskExecution {

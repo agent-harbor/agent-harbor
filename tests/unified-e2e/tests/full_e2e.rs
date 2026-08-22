@@ -168,6 +168,7 @@ async fn create_task(
         settings: std::collections::HashMap::new(),
         display_name: Some("Mock Agent".to_string()),
         acp_stdio_launch_command: Some(acp_launch_cmd),
+        tier: None,
     };
 
     let repo_url = Url::parse(&format!("file://{}", workspace_path.display()))
@@ -214,6 +215,7 @@ async fn create_task(
         from_snapshot: None,
         context_files: None,
         task_context_files: None,
+        requires: Vec::new(),
     };
 
     let response = rest_client
@@ -375,6 +377,7 @@ async fn create_task_with_parent(
         settings: std::collections::HashMap::new(),
         display_name: Some("Mock Agent".to_string()),
         acp_stdio_launch_command: Some(acp_launch_cmd),
+        tier: None,
     };
 
     let repo_url = Url::parse(&format!("file://{}", workspace_path.display()))
@@ -418,6 +421,7 @@ async fn create_task_with_parent(
         from_snapshot: None,
         context_files: None,
         task_context_files: None,
+        requires: Vec::new(),
     };
 
     let response = rest_client
@@ -1043,6 +1047,7 @@ async fn create_agent_harbor_task(
             settings: std::collections::HashMap::new(),
             display_name: Some("Implementation Agent".to_string()),
             acp_stdio_launch_command: None,
+            tier: None,
         }],
         llm_provider: Some(llm_provider),
         statistics: None,
@@ -1060,6 +1065,7 @@ async fn create_agent_harbor_task(
         from_snapshot: None,
         context_files: None,
         task_context_files: None,
+        requires: Vec::new(),
     };
 
     let response = rest_client

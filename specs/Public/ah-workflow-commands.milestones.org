@@ -3538,7 +3538,7 @@ exactly the way the raw-HTTP prompt did.
 
 ** M19: work declares what it needs; the server places it
 :PROPERTIES:
-:status: planned
+:status: partially_completed
 :depends_on: M16
 :END:
 
@@ -3581,23 +3581,135 @@ until now, which was that a node may not name a model or an executor
 at all.
 
 *** Deliverables
-- [ ] =RequiredFeature= reaches the public API: create-task gains a capability constraint alongside =fleet=, so a USER can express "needs CUDA" and not only "needs macOS" or "needs host X"
-- [ ] =spawnSession= and graph nodes accept =requires: RequiredFeature[]=, matched against the fleet the task was created with, using the EXISTING placement loop rather than a second one
-- [ ] Unsatisfiable placement fails with =NoMatchingExecutor= naming the unmet feature and reaches the Manager as a typed error, not as a session that ran somewhere wrong
-- [ ] =spawnSession= and graph nodes accept =tier=, resolved through the task's =agents[]=; the Manager never learns which agent or model backs a tier and cannot name one directly
-- [ ] =agents[]= gains the tier mapping at task creation; a task that declares no tiers resolves every tier to its single agent, so existing tasks keep working unchanged
-- [ ] Milestone files gain =:requires:= (capability list) — the property set is deliberately minimal and Milestones-Files.md forbids effort/time properties, so this addition is justified in that file on the ground that a platform requirement is a property of the WORK rather than an estimate of it
-- [ ] =:complexity:= drives tier selection in addition to =--milestone-strategy=, via an operator-configured mapping rather than a hardcoded one — a =large= milestone gets the heavy tier, a =small= one the cheap tier
-- [ ] The Manager still cannot enumerate the fleet or the agent set: =requires= and =tier= are write-only inputs to placement, and no SDK response discloses which executor or model was chosen
+- [X] =RequiredFeature= reaches the public API: create-task gains =requires=, a top-level =RequiredFeature[]= BESIDE =fleet=, so a USER can express "needs CUDA" and not only "needs macOS" or "needs host X". It is NOT inside the =fleet= block, and the reason is behavioural rather than aesthetic: setting =fleet= selects multi-host fleet execution and runs host assignment, so a task that merely needs a GPU would have become a fleet task by saying so — a =409 Fleet Requirements Unmet= on a single-host deployment. The two compose; one picks how many hosts of which OS, the other constrains what any host running this work must be able to do
+- [X] =spawnSession= and graph nodes accept =requires: RequiredFeature[]=, matched against the fleet the task was created with, using the EXISTING placement loop rather than a second one. =crates/ah-rest-server/src/placement.rs= delegates to M8.f's =ExecutorPlacementMatcher::find_candidates= and contains no comparison of a =RequiredFeature= to a =FeatureDescriptor= anywhere. The node's list is CONCATENATED with the task's and the conjunction is matched once, which is why a node can only ever narrow the reachable set
+- [X] Unsatisfiable placement fails with =NoMatchingExecutor= naming the unmet feature and reaches the Manager as a typed error, not as a session that ran somewhere wrong. =ServerError::NoMatchingExecutor { unmet }= renders a =409 { error: "no_matching_executor", unmet: [...] }= for a =spawnSession=; a graph node goes through =fail_unplaceable=, which routes it through the SAME =onFailure= table as any other node failure and additionally records =NodeState.unmet=. Typed rather than folded into =reason= because a Manager that has to regex a sentence to learn =os.windows= was missing behaves differently the day someone rewords the sentence
+- [X] =spawnSession= and graph nodes accept =tier=, resolved through the task's =agents[]=; the Manager never learns which agent or model backs a tier and cannot name one directly. Naming =tier= and =agent= together is REFUSED rather than ranked — they are two answers to one question, and picking a winner would mean one of the two callers silently got something else
+- [X] =agents[]= gains the tier mapping at task creation (=AgentChoice.tier=); a task that declares no tiers resolves every tier to its single agent, so existing tasks keep working unchanged. The indirection survives the single-agent case: the request still names a tier and the response still withholds the agent, so the API shape does not change the day a second agent is added
+- [X] Milestone files gain =:requires:= (capability list), justified IN =Milestones-Files.md= §"Why this property set, which is deliberately minimal, admits this one": the no-estimates policy exists because an estimate is a claim about the FUTURE that ages into a misleading promise, while =:requires:= is a falsifiable property OF the work that does not drift. The concrete cost of not having it is named there too — a Windows build dispatched to Linux and an agent sent to debug a program that was never wrong
+- [X] =:complexity:= drives tier selection in addition to =--milestone-strategy=, via =[milestones] complexity-tiers= — an operator-configured mapping, asserted by giving TWO operators the same annotations and different tier names and checking each gets their own answer. An unmapped complexity emits NO tier rather than a default one: defaulting would promote every =large= milestone in every existing plan to whatever the operator calls their expensive tier, a spend increase arriving with an upgrade
+- [X] The Manager still cannot enumerate the fleet or the agent set: =requires= and =tier= are write-only inputs to placement. No SDK response carries an executor id or a model, and a session whose agent came from a TIER reports no agent at all — on the spawn response AND on =readTaskSessions=, because a leak in the list is the same leak one request later. See the honest limit recorded under "What is NOT claimed" below
 
 *** Verification
-- [ ] Integration test: a node requiring =os.windows= on a fleet with a Windows executor lands there; on a fleet without one it fails placement with =os.windows= named in =unmet=. Both halves are the milestone — the second is what today's silent mis-placement looks like when fixed
-- [ ] Integration test: a =large= milestone resolves to the heavy tier and a =small= one to the cheap tier, through the operator's mapping and not a hardcoded table
-- [ ] Integration test: a task declaring a single agent resolves EVERY tier to it, so no existing task changes behavior
-- [ ] SECURITY test: =requires= cannot extend the envelope — a node requiring a feature no fleet member advertises gets a placement failure, never a provisioned executor. This is the property that makes per-node selection safe, so it is asserted rather than argued
-- [ ] SECURITY test: =tier= cannot name a model outside =agents[]=; an unknown tier is refused rather than falling back to the most capable agent (a fallback to "best" would be a privilege escalation with a friendly name)
-- [ ] Integration test: no SDK response discloses the executor host or the model that ran a node
-- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+All of the below were RUN. Each was also shown to FAIL under a targeted
+mutation of the behaviour it asserts — the mutations and their observed
+output are recorded in "Discriminating failures" below.
+- [X] Integration test: a node requiring =os.windows= on a fleet with a Windows executor lands there (=a_node_requiring_os_windows_lands_on_the_windows_executor=); on a fleet without one it fails placement with =os.windows= named in =unmet= (=a_node_requiring_os_windows_fails_placement_naming_it_when_the_fleet_has_none=). The landing half is built so it cannot pass by accident: the fleet has TWO executors and the Linux one sorts FIRST, so a tree that ignored =requires= would return =linux-executor=
+- [X] Integration test: a =large= milestone resolves to the heavy tier and a =small= one to the cheap tier, through the operator's mapping and not a hardcoded table (=a_large_milestone_takes_the_heavy_tier_and_a_small_one_the_cheap_tier=, plus =an_unmapped_complexity_emits_no_tier_rather_than_a_default_one= and =the_resolved_tier_and_the_milestone_requirements_reach_the_loop_driver=). The second operator in that test is what distinguishes a mapping from a table
+- [X] Integration test: a task declaring a single agent resolves EVERY tier to it, so no existing task changes behavior (=a_task_declaring_a_single_agent_resolves_every_tier_to_it=, three different tier names including one nobody declared)
+- [X] SECURITY test: =requires= cannot extend the envelope (=a_node_cannot_reach_a_capability_outside_the_fleet_the_task_was_created_with=). The fleet DOES advertise =desktop.automation= — on the Windows host — and the task was created requiring =os.linux=, so the refusal is the CONJUNCTION refusing rather than the feature being absent. It carries its own control: the same spawn without the extra requirement succeeds and lands on the Linux executor, so the test cannot pass by placement being broken outright
+- [X] SECURITY test: =tier= cannot name a model outside =agents[]=; an unknown tier is refused rather than falling back to the most capable agent (=an_unknown_tier_is_refused_rather_than_falling_back_to_the_most_capable_agent=), with a control spawn at a DECLARED tier in the same test so the refusal cannot pass by tiers never working
+- [X] Integration test: no SDK response discloses the executor host or the model that ran a node (=no_sdk_response_discloses_the_executor_or_the_model_that_ran_a_node=). Three doors: the spawn response, =readTaskSessions=, and the placement record itself — which an SDK token is refused (=403=) and a REST-authenticated caller reads in full, so "hidden from the client" is distinguishable from "never recorded"
+- [X] Scenario-driven only — no real provider (campaign test policy, M14). No provider, executor or agent is reached at all: the server is =DefaultServerDependencies::new_read_only=, the =executor_features= table is seeded with the same =replace_features= call an enrolled executor's =Hello= makes, and nothing spawns a process. It is not literally a =.yaml= scenario
+
+*** Implementation Notes — what was found and what was built
+
+**** One matcher, and it was already there and unreachable
+M8.f's =ExecutorPlacementMatcher= (=crates/ah-local-db/src/placement.rs=)
+was complete: =version_req=, =attribute_constraints=, scope shape,
+health, =PerSessionAccount= capacity, and a deduplicated =unmet= union.
+What was missing was every layer above it. =SessionSpec= — the type that
+was supposed to carry =required_features= into a launch — has NO
+non-test consumers anywhere in the tree, and the only automatic producer
+of a =RequiredFeature= was the AMPA adapter manifest. M19 adds no
+matching logic; it adds the three layers that could not express a
+requirement.
+
+**** The short wire form, and why it is not a second type
+The SDK spec writes ={ "feature": "os.windows" }=, while the matcher's
+=RequiredFeature= requires =name=, =version_req=, =attribute_constraints=
+and =scope_required= to all be present. Rather than introduce an
+SDK-side requirement type, =RequiredFeature= gained a permissive
+=#[serde(from = "RequiredFeatureWire")]=: =feature= aliases =name=, an
+absent =version_req= is =*=, and =attributes= is sugar for =Equals=
+constraints. Normalization, not matching — nothing new compares a
+requirement to a descriptor.
+
+The wire struct is =deny_unknown_fields=, and that is load-bearing
+rather than tidy: a misspelled =attribute= (singular) that parsed as an
+unconstrained =os.windows= would place the work on a host the plan meant
+to exclude — the exact failure, in the exact direction, this milestone
+exists to remove. Asserted by
+=a_misspelled_requirement_key_is_refused_rather_than_silently_dropped=.
+
+**** Where the tier map and the placement record live, and why not in labels
+Both are in a process-local =PlacementRegistry= on =AppState=, not on
+the session record. The obvious home — the task's =labels=, which is
+where M17 put the spend ceiling — is wrong here for a specific reason:
+labels are echoed back on every =TaskSessionInfo=, so a tier map kept
+there would let the Manager read off which model backs =heavy=, which is
+the one thing the indirection exists to withhold.
+
+The record is read through =GET /api/v1/tasks/{id}/placements=, guarded
+by normal REST auth. It needed no new refusal in =sdk_auth.rs=: that
+allowlist is default-deny, so an SDK token reaching the route is refused
+by the existing tail. The test asserts the =403= anyway, because "the
+allowlist happens not to mention it" is a property a later author can
+undo by mentioning it.
+
+**** What is NOT claimed
+1. The registry is PROCESS-LOCAL. A task created before a daemon restart
+   loses its tier map, and a =tier= named after that resolves to the
+   task's DEFAULT agent rather than to the tier's agent. The direction is
+   deliberate — the degradation is toward the least privileged answer,
+   never toward the most capable one — but it is a real gap. Making it
+   durable needs either a table or a non-disclosed session field, and
+   neither is in this milestone.
+2. The agent SET is not secret, and the test says so rather than
+   pretending otherwise. A task's own creation sessions have always
+   reported their agent, one row per =agents[]= entry, and that predates
+   M19. What IS withheld is the MAPPING: no response says which of them a
+   tier resolved to, so spawning one session per tier reveals nothing.
+   The model and the executor appear in no SDK response at all.
+3. =choose_executor= is a no-op when nothing is required, returning
+   =Ok(None)= rather than running the matcher's identity filter. Running
+   it would make every session in a deployment with no enrolled executors
+   fail — a behaviour change charged to a feature nobody used. The
+   consequence is that a task declaring no =requires= is placed exactly
+   as it was before M19, and its placement record carries no executor id.
+4. The tier does NOT yet reach a spawn through the ah-lib / Generalized
+   Workflow Engine path. It is threaded =ah implement= →
+   =packages/loop-driver= CLI → driver config → =planning.ts='s
+   =spawnSubSession=, which is the native loop-driver path
+   (=--mode transparent= and the curated-backlog strategy). The ah-lib
+   loops do not pass it, so a campaign routed through =ah exec implement=
+   still spawns at the task's default agent.
+5. =:requires:= is parsed by the RUST milestone parser
+   (=crates/ah-cli/src/milestone.rs=) and forwarded as
+   =--milestone-requires=. The TypeScript status-file parser in
+   =packages/loop-driver= still reads only =:complexity:=, so a milestone
+   the driver resolves on its OWN rather than one =ah implement= named
+   contributes no requirements.
+6. The end-to-end chain =ah implement= → loop driver → =spawnSession= →
+   placement is wired and type-checked at every hop, but is asserted in
+   two halves (the argument vector, and the REST behaviour) rather than
+   by one loop-mode scenario run.
+
+**** Discriminating failures
+Every new test was shown to FAIL before the behaviour it asserts existed,
+by mutating that behaviour and re-running:
+1. =choose_executor= returning =Ok(None)= unconditionally — placement
+   ignored, which is the pre-M19 tree. **4 of the 6 placement tests
+   FAILED**: the Windows node landed on =linux-executor=; the unplaceable
+   node was reported =running=; the out-of-envelope spawn came back
+   =201 CREATED= on the Linux executor; and the disclosure test's
+   executor assertion failed.
+2. An unknown tier resolving to a declared agent instead of being refused
+   — =an_unknown_tier_is_refused_...= FAILED with a =201= and a session
+   labelled =sdk.tier: ultra=.
+3. =NoTiersDeclared= refusing instead of resolving to the task's agent —
+   =a_task_declaring_a_single_agent_resolves_every_tier_to_it= FAILED
+   with the =400= "this task declares no tier 'heavy'".
+4. =redact_tier_backed_agent= returning the agent — its unit case FAILED;
+   removing the redaction at both CALL SITES made
+   =no_sdk_response_discloses_...= FAIL on "the spawn response must not
+   name the agent a tier resolved to".
+5. The =attributes= shorthand parsing but not constraining, plus dropping
+   =deny_unknown_fields= — both new =executor_features= wire tests FAILED.
+6. A hardcoded =large ⇒ heavy= table replacing the operator's mapping,
+   plus dropping the tier/requires argument emission, plus not parsing
+   =:requires:= — all 4 ah-cli cases FAILED, the first on "the tier comes
+   from the operator's file, not from a table in this binary".
 
 *** Implementation Details
 Reuse =Executor-Enrollment.md='s placement loop. A second matcher that
@@ -3637,11 +3749,10 @@ children.
 
 *Status.* Five of the six deliverables are done and their tests are
 green. The sixth — placement observable to the test and not to the
-client — is BLOCKED ON M19: nothing in the tree keeps a placement
-record, =requires= / =tier= do not exist on any API, and the scenario
-side of an assertion whose data source has not been designed would be a
-guess at M19's shape rather than a hook into it. It is left unchecked
-rather than stubbed.
+client — was BLOCKED ON M19 and is now UNBLOCKED and PARTLY done: M19
+ships the record and both halves of the asymmetry, asserted by a REST
+test. What is still missing is the SCENARIO-format half, and it is left
+unchecked rather than ticked; see the bullet for exactly what remains.
 
 *** Deliverables
 - [X] Token usage becomes a DIRECTIVE, not only an assertion. =TokenUsage= today appears only in =AcpSessionAssertion= and =ExpectedPromptResponse= — what the agent is expected to REPORT — while the =usage= blocks =llm-api-proxy= emits are hardcoded literals. A scenario must be able to script "this turn burned N tokens", or no M17 budget test can be written at all. Done as a =usage:= element beside =think= / =assistant= inside =llmResponse=; the proxy emits exactly it in all three dialects, streaming and not
@@ -3649,7 +3760,7 @@ rather than stubbed.
 - [X] Whether it already composes is established BY A TEST THAT FAILS WITHOUT IT, not by reading the implementation and concluding it probably works
 - [X] A role can match a dynamic sibling SET — =pipeline= over N milestones produces N structurally identical nodes differing only by an interpolated id — via generated roles or a pattern-matching role holding per-match state. Done as =${match:name}= in =promptContains=, which instantiates the role once per captured value, each instance holding its own playback cursor
 - [X] The harness REFUSES a role that declares no content predicate rather than falling back to arrival order, so an ordinal match cannot be reintroduced by omission
-- [ ] Placement is observable to the test and NOT to the client: a scenario can assert which executor and tier ran a node, through the same server-side record M19 keeps hidden from SDK responses — BLOCKED ON M19, which is =:status: planned=: there is no placement record, no =requires=, no =tier=, and no capability field on create-task, so there is nothing for a scenario to read
+- [ ] Placement is observable to the test and NOT to the client: a scenario can assert which executor and tier ran a node, through the same server-side record M19 keeps hidden from SDK responses. NO LONGER BLOCKED, and PARTLY done. M19 built the data source and both halves of the asymmetry, and they are asserted end to end at the REST layer by =sdk_placement::no_sdk_response_discloses_the_executor_or_the_model_that_ran_a_node=: =GET /api/v1/tasks/{id}/placements= returns the executor id, the tier, the agent and the model to a REST-authenticated caller and =403=s an SDK token, while the spawn response and =readTaskSessions= carry neither the executor nor the model and withhold the agent behind a tier. =sdk_placement::a_node_requiring_os_windows_lands_on_the_windows_executor= is the "which executor ran this node" assertion, read off that record for a graph node, on a two-executor fleet where the wrong answer sorts first. What is NOT done is the =ah-scenario-format= surface: a =.yaml= scenario still has no =placement:= assertion element, so a loop-mode campaign cannot state its expected placement inline. That needs a format addition plus a player hook reading the same endpoint, which is scenario-format work rather than M19 work, and inventing it inside M19 would have been the same guess this bullet refused to make before
 
 *** Verification
 - [ ] Test: a scenario scripts per-turn token usage and the task's =GET /budget= reflects exactly it — the gap that blocks every M17 case, asserted directly rather than through a budget behaviour that could pass for another reason. NO LONGER BLOCKED, and still not written. M17 shipped =GET /tasks/{id}/budget= and asserted the SERVER-SIDE half of the chain in =sdk_budget::the_budget_reports_the_token_usage_the_sessions_reported=: the executor's =turn_complete= event is what the ledger counts, in the numbers. What remains unasserted is the middle of the chain — scripted =usage:= → mocked provider → real agent → executor's =turn_complete= → =GET /budget= — which needs a loop-mode scenario run rather than a REST test, and which M17 did not attempt

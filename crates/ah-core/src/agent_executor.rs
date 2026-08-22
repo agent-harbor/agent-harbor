@@ -1634,6 +1634,7 @@ mod tests {
                     binary: "mock-agent".into(),
                     args: vec!["--scenario".to_string(), "scenario.yaml".to_string()],
                 }),
+                tier: None,
             }])
             .agent_type(AgentSoftware::Codex)
             .task_id("test-task-id".to_string())
@@ -1892,6 +1893,7 @@ mod tests {
                 settings: std::collections::HashMap::new(),
                 display_name: None,
                 acp_stdio_launch_command: None,
+                tier: None,
             }])
             .agent_type(AgentSoftware::Codex)
             .task_id("test-task-id".to_string())
@@ -2093,6 +2095,7 @@ mod tests {
             settings: Default::default(),
             display_name: None,
             acp_stdio_launch_command: None,
+            tier: None,
         };
         let remote_starting_point =
             r#"{"mode":"agentfs","starting_point":{"kind":"mode","mode":"clean"}}"#;

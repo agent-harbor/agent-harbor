@@ -270,7 +270,7 @@ impl StartingPointProvider for InMemoryStartingPointProvider {
 
 // Re-export StubFsSnapshotProvider from the always-available stub_provider module
 // for backward compatibility with code that imports it from test_support.
-pub use crate::stub_provider::StubFsSnapshotProvider;
+pub use crate::stub_provider::{StubFsSnapshotProvider, StubSnapshotPresence};
 
 // ---------------------------------------------------------------------------
 // InMemoryAgentFsProvider — real FsCore in InMemory mode (M2)

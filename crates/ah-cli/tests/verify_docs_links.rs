@@ -4,19 +4,25 @@
 // Test files print diagnostics to stdout/stderr.
 #![allow(clippy::disallowed_methods)]
 
-//! Documentation link validation test.
+//! Documentation contract validation tests.
 //!
 //! Reads `docs/starting-points.md` and verifies that every relative markdown
 //! link (i.e. `[text](relative/path)`) points to a file that exists on disk.
+//! It also keeps the contributor security-review workflow aligned with the
+//! production `ah session` auto-daemonization contract.
 //!
 //! This is a pure filesystem test — no network access required.  HTTP/HTTPS
 //! URLs and anchor-only links (`#section`) are skipped.
 //!
-//! ## Test inventory (1 test)
+//! ## Test inventory (2 contract tests)
 //!
 //! 1. `verify_docs_links_valid` — all relative links in `docs/starting-points.md`
 //!    resolve to existing files.
+//! 2. `security_issue_guide_documents_session_daemon_autostart` — local
+//!    `ah session` inspection is documented as starting the daemon on demand.
 
+use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Return the workspace root directory (two levels up from `CARGO_MANIFEST_DIR`
@@ -28,6 +34,162 @@ fn workspace_root() -> PathBuf {
         .parent() // repo root
         .expect("crates/ should have a parent (workspace root)")
         .to_path_buf()
+}
+
+struct TestLog {
+    file: File,
+    path: PathBuf,
+}
+
+impl TestLog {
+    fn create(test_name: &str) -> Self {
+        let log_dir = workspace_root()
+            .join("target")
+            .join("test-logs")
+            .join("ah-cli")
+            .join("documentation-contracts");
+        std::fs::create_dir_all(&log_dir)
+            .expect("create documentation contract test log directory");
+        let path = log_dir.join(format!(
+            "{test_name}-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let file =
+            OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "create unique documentation contract test log {}: {error}",
+                        path.display()
+                    )
+                });
+        Self { file, path }
+    }
+
+    fn fail(&mut self, message: &str) -> ! {
+        writeln!(self.file, "\nFAILURE: {message}").expect("write documentation contract failure");
+        self.file.flush().expect("flush documentation contract test log");
+        let size = std::fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+        panic!("{message}; log={} size={} bytes", self.path.display(), size);
+    }
+
+    fn require(&mut self, condition: bool, message: &str) {
+        writeln!(
+            self.file,
+            "assertion={} result={}",
+            message,
+            if condition { "passed" } else { "failed" }
+        )
+        .expect("write documentation contract assertion");
+        if !condition {
+            self.fail(message);
+        }
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.file.flush();
+            let size = std::fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(
+                stderr,
+                "documentation contract test log: {} ({} bytes)",
+                self.path.display(),
+                size
+            );
+        }
+    }
+}
+
+fn markdown_h2_section<'a>(content: &'a str, heading: &str) -> Option<&'a str> {
+    let (_, remainder) = content.split_once(heading)?;
+    let end = remainder.find("\n## ").unwrap_or(remainder.len());
+    Some(&remainder[..end])
+}
+
+fn contains_terms_in_order(mut content: &str, terms: &[&str]) -> bool {
+    for term in terms {
+        let Some(index) = content.find(term) else {
+            return false;
+        };
+        content = &content[index + term.len()..];
+    }
+    true
+}
+
+/// Keep the contributor workflow aligned with the observer-command production
+/// contract covered by `session_list_without_daemon_autostarts_local_daemon`.
+#[test]
+fn security_issue_guide_documents_session_daemon_autostart() {
+    let mut log = TestLog::create("security_issue_guide_documents_session_daemon_autostart");
+    let doc_path = workspace_root()
+        .join("docs")
+        .join("contributors")
+        .join("how-to-confirm-and-fix-security-issues.md");
+    let content = std::fs::read_to_string(&doc_path).unwrap_or_else(|error| {
+        log.fail(&format!("failed to read {}: {error}", doc_path.display()))
+    });
+    writeln!(
+        log.file,
+        "document={}\n\n--- full document ---\n{content}\n--- end document ---",
+        doc_path.display()
+    )
+    .expect("write complete documentation contract input");
+
+    let section = markdown_h2_section(&content, "## Monitor Review Sessions")
+        .unwrap_or_else(|| log.fail("security issue guide must retain Monitor Review Sessions"));
+    let session_paragraph = section
+        .split("\n\n")
+        .find(|paragraph| paragraph.contains("`ah session`"))
+        .unwrap_or_else(|| {
+            log.fail("Monitor Review Sessions must describe how `ah session` resolves its target")
+        });
+    let normalized = session_paragraph
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    writeln!(
+        log.file,
+        "\n--- normalized ah session paragraph ---\n{normalized}"
+    )
+    .expect("write normalized documentation contract paragraph");
+
+    log.require(
+        contains_terms_in_order(
+            &normalized,
+            &[
+                "`ah session`",
+                "explicitly configured",
+                "remote rest target",
+                "when present",
+            ],
+        ),
+        "security issue guide must document that `ah session` prefers an explicitly configured remote REST target",
+    );
+    log.require(
+        contains_terms_in_order(
+            &normalized,
+            &[
+                "without one",
+                "discover",
+                "auto-start",
+                "local daemon",
+                "before",
+                "inspecting sessions",
+            ],
+        ),
+        "security issue guide must document local daemon discovery and auto-start when no remote target is configured",
+    );
+    log.require(
+        !normalized.contains("do not start a daemon just to inspect sessions"),
+        "security issue guide must not claim that `ah session` avoids daemon auto-start",
+    );
 }
 
 /// Extract all markdown links from `content` and return `(link_text, link_target)` pairs.

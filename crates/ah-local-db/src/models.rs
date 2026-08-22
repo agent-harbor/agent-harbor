@@ -7753,7 +7753,7 @@ impl StartingPointRecord {
                         self.id
                     ))
                 })?;
-                Ok(PersistedStartingPointBacking::Filesystem(storage))
+                self.parse_filesystem_backing(storage)
             }
             PersistedStartingPointStorageWire::ImageArtifact {
                 layer,
@@ -7771,6 +7771,124 @@ impl StartingPointRecord {
                 reference,
             }),
         }
+    }
+
+    fn parse_filesystem_backing(
+        &self,
+        storage: ah_domain_types::starting_point::StorageBackend,
+    ) -> crate::Result<PersistedStartingPointBacking> {
+        use ah_domain_types::starting_point::{StartingPointArtifact, StartingPointArtifactKind};
+
+        let has_indexed_artifact_metadata = self.artifact_kind.is_some()
+            || self.artifact_identity.is_some()
+            || self.parent_artifact_identity.is_some()
+            || self.recipe_cache_key.is_some()
+            || self.resolved_source_commit.is_some()
+            || self.source_ref.is_some()
+            || self.execution_environment_json.is_some()
+            || self.architecture_json.is_some()
+            || self.provider_artifact_ref_json.is_some()
+            || self.artifact_size_bytes.is_some()
+            || self.artifact_build_duration_ms.is_some()
+            || self.artifact_created_at.is_some()
+            || self.artifact_last_used_at.is_some()
+            || self.artifact_use_count.is_some()
+            || self.retention_class.is_some();
+
+        let Some(artifact_json) = self.artifact_json.as_deref() else {
+            if has_indexed_artifact_metadata {
+                return Err(crate::Error::generic(format!(
+                    "starting point {} has incomplete filesystem artifact metadata",
+                    self.id
+                )));
+            }
+            return Ok(PersistedStartingPointBacking::Filesystem(storage));
+        };
+
+        let artifact: StartingPointArtifact =
+            serde_json::from_str(artifact_json).map_err(|error| {
+                crate::Error::generic(format!(
+                    "parse artifact for filesystem-backed starting point {}: {error}",
+                    self.id
+                ))
+            })?;
+        if artifact.kind != StartingPointArtifactKind::FilesystemSnapshot {
+            return Err(crate::Error::generic(format!(
+                "starting point {} declares filesystem storage with a non-filesystem artifact",
+                self.id
+            )));
+        }
+        let expected_identity = artifact.expected_identity();
+        if artifact.id != expected_identity {
+            return Err(crate::Error::generic(format!(
+                "starting point {} has filesystem artifact identity {} that does not match its canonical identity {}",
+                self.id, artifact.id, expected_identity
+            )));
+        }
+        if self.artifact_kind.as_deref() != Some(artifact.kind.as_str())
+            || self.artifact_identity.as_deref() != Some(artifact.id.as_str())
+        {
+            return Err(crate::Error::generic(format!(
+                "starting point {} has inconsistent filesystem artifact identity or kind",
+                self.id
+            )));
+        }
+
+        let indexed_provider_ref_json = self.provider_artifact_ref_json.as_deref().ok_or_else(|| {
+            crate::Error::generic(format!(
+                "starting point {} is filesystem-backed but has no indexed provider artifact reference",
+                self.id
+            ))
+        })?;
+        let indexed_provider_ref: ah_domain_types::starting_point::ProviderNativeArtifactRef =
+            serde_json::from_str(indexed_provider_ref_json).map_err(|error| {
+                crate::Error::generic(format!(
+                    "parse indexed provider artifact reference for starting point {}: {error}",
+                    self.id
+                ))
+            })?;
+        if indexed_provider_ref != artifact.provider_native_artifact_ref {
+            return Err(crate::Error::generic(format!(
+                "starting point {} has inconsistent indexed provider artifact reference",
+                self.id
+            )));
+        }
+        if self.parent_artifact_identity.as_deref()
+            != artifact.parent_layer.as_ref().map(|identity| identity.as_str())
+        {
+            return Err(crate::Error::generic(format!(
+                "starting point {} has inconsistent indexed parent artifact identity",
+                self.id
+            )));
+        }
+
+        let ah_domain_types::starting_point::StorageBackend::FsSnapshot {
+            snapshot_id,
+            provider_kind,
+            snapshot_meta,
+        } = &storage;
+        let expected_provider = serde_json::to_value(provider_kind)
+            .ok()
+            .and_then(|value| value.as_str().map(ToOwned::to_owned))
+            .ok_or_else(|| {
+                crate::Error::generic(format!(
+                    "starting point {} has an unserializable filesystem provider kind",
+                    self.id
+                ))
+            })?;
+        let expected_metadata: BTreeMap<String, String> =
+            snapshot_meta.iter().map(|(key, value)| (key.clone(), value.clone())).collect();
+        if artifact.provider_native_artifact_ref.provider != expected_provider
+            || artifact.provider_native_artifact_ref.reference != *snapshot_id
+            || artifact.provider_native_artifact_ref.metadata != expected_metadata
+        {
+            return Err(crate::Error::generic(format!(
+                "starting point {} has filesystem storage that disagrees with its artifact reference",
+                self.id
+            )));
+        }
+
+        Ok(PersistedStartingPointBacking::Filesystem(storage))
     }
 
     fn parse_image_artifact_backing(

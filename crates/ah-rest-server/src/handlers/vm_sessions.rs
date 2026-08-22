@@ -1762,6 +1762,7 @@ fn agent_choice_for_request(req: &VmSessionLaunchRequest) -> AgentChoice {
             .is_none()
             .then(|| req.agent.clone()),
         acp_stdio_launch_command: None,
+        tier: None,
     }
 }
 

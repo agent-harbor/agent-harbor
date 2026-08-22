@@ -447,6 +447,7 @@ async fn session_resume_claude_code_from_ahr() -> Result<()> {
         settings: Default::default(),
         display_name: Some("AHR Capture Agent".to_string()),
         acp_stdio_launch_command: Some(launch_cmd),
+        tier: None,
     };
 
     let request = CreateTaskRequest {
@@ -487,6 +488,7 @@ async fn session_resume_claude_code_from_ahr() -> Result<()> {
         with_desktop: None,
         allow_desktop_sharing: false,
         parent_session_id: None,
+        requires: Vec::new(),
     };
 
     let response = client.create_task(&request).await?;
@@ -856,6 +858,7 @@ async fn ahr_to_claude_session_file_structure() -> Result<()> {
         settings: Default::default(),
         display_name: Some("AHR Structure Test Agent".to_string()),
         acp_stdio_launch_command: Some(launch_cmd),
+        tier: None,
     };
 
     let request = CreateTaskRequest {
@@ -896,6 +899,7 @@ async fn ahr_to_claude_session_file_structure() -> Result<()> {
         with_desktop: None,
         allow_desktop_sharing: false,
         parent_session_id: None,
+        requires: Vec::new(),
     };
 
     let response = client.create_task(&request).await?;

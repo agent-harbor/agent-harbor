@@ -2053,6 +2053,39 @@ pub struct CreateTaskRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[validate(nested)]
     pub fleet: Option<crate::fleet::FleetConfig>,
+
+    /// Capabilities every executor running this task's work must advertise
+    /// (M19, `Task-Orchestration-SDK.md` §"Requirements, not resources").
+    ///
+    /// Until M19 the only placement vocabulary a USER had was `fleet`: `shape`
+    /// says "give me a macOS host" and `requiredHosts` says "give me host X".
+    /// Neither can say "this task needs a CUDA executor" —
+    /// `SessionSpec.required_features` existed only internally, populated by
+    /// the provisioning host. This is the field that closes that gap.
+    ///
+    /// It sits ALONGSIDE `fleet` rather than inside it deliberately. Setting
+    /// `fleet` selects multi-host fleet execution and runs host assignment; a
+    /// task that merely needs a GPU must not become a fleet task because it
+    /// said so. The two are different mechanisms — one picks how many hosts of
+    /// which OS, the other constrains what any host running this work must be
+    /// able to do — and they compose.
+    ///
+    /// This is the OUTER bound of the task's envelope. A `spawnSession` call or
+    /// a graph node may add its own `requires`, and the two lists are matched
+    /// TOGETHER as a conjunction, which can only ever NARROW the reachable set.
+    /// That is what makes per-node selection safe: a node asking for
+    /// `gpu.cuda` on a task whose fleet has no CUDA executor gets a placement
+    /// failure naming `gpu.cuda`, not a GPU.
+    ///
+    /// Entries accept the short SDK form (`{"feature": "os.windows"}`) as well
+    /// as the explicit `RequiredFeature` one.
+    ///
+    /// ```json
+    /// { "requires": [{ "feature": "gpu.cuda", "versionReq": ">=12.0" }] }
+    /// ```
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<Object>))]
+    pub requires: Vec<ah_domain_types::executor_features::RequiredFeature>,
     /// Starting point mode or ID for workspace provisioning.
     ///
     /// When set, the task will be launched from a specific starting point

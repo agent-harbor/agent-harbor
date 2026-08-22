@@ -99,6 +99,7 @@ async fn create_task_via_rest(rest_client: &RestClient, workspace_path: &Path) -
             settings: std::collections::HashMap::new(),
             display_name: Some("Test Agent".to_string()),
             acp_stdio_launch_command: None,
+            tier: None,
         }],
         llm_provider: None,
         statistics: None,
@@ -116,6 +117,7 @@ async fn create_task_via_rest(rest_client: &RestClient, workspace_path: &Path) -
         from_snapshot: None,
         context_files: None,
         task_context_files: None,
+        requires: Vec::new(),
     };
 
     let response = rest_client.create_task(&request).await.expect("Task creation should succeed");
@@ -329,6 +331,7 @@ async fn test_create_task_response_has_phase_fields() {
             settings: std::collections::HashMap::new(),
             display_name: Some("Test Agent".to_string()),
             acp_stdio_launch_command: None,
+            tier: None,
         }],
         llm_provider: None,
         statistics: None,
@@ -346,6 +349,7 @@ async fn test_create_task_response_has_phase_fields() {
         from_snapshot: None,
         context_files: None,
         task_context_files: None,
+        requires: Vec::new(),
     };
 
     let response = rest_client.create_task(&request).await.expect("Task creation should succeed");
