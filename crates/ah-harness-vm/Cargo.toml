@@ -12,6 +12,7 @@ publish = false
 
 # Fleet domain types
 ah-followerd.workspace = true
+ah-source-snapshot.workspace = true
 # Error handling
 anyhow.workspace = true
 fs2.workspace = true

@@ -2096,6 +2096,7 @@ dependencies = [
  "ah-recorder",
  "ah-remote-exec",
  "ah-remote-session",
+ "ah-source-snapshot",
  "anyhow",
  "assert_cmd",
  "dunce",
@@ -3191,6 +3192,15 @@ dependencies = [
  "anyhow",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "ah-source-snapshot"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "tempfile",
 ]
 
 [[package]]

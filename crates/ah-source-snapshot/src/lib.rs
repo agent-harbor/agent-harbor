@@ -1,11 +1,11 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Bounded, isolated Git source-state snapshots for VM test runs.
+//! Bounded, isolated Git source-state snapshots for untrusted worktrees.
 //!
-//! The production `test-in-vm` path must not expose a host checkout to a guest
-//! and must not copy the host's Git administration directory. This module
-//! creates a fresh checkout containing only:
+//! Consumers such as `test-in-vm` and dependency-first image builders must not
+//! expose a host checkout to a guest or copy the host's Git administration
+//! directory. This crate creates a fresh checkout containing only:
 //!
 //! - the current `HEAD` commit and the trees/blobs needed to inspect it;
 //! - objects referenced by the current index;
@@ -17,6 +17,8 @@
 //! checkout is self-contained and can be archived into an isolated VM without
 //! retaining any dependency on the host object store.
 
+#![deny(missing_docs)]
+#![deny(unsafe_code)]
 // `build_isolated_git_snapshot` — this module's only public entry — bails on
 // non-unix, so on Windows the entire LIB half of the module is unreachable and
 // every helper below trips `dead_code`. The module still has to COMPILE here,
@@ -380,7 +382,10 @@ fn materialize_repository(
 
     assert_source_repository_unchanged(&source)?;
     assert_materialized_worktree_matches(&source, &generated_path)?;
-    assert_tracked_status_matches(&source.host_path, &generated_path, relative_path)?;
+    // Never validate against host `git status`/`git diff`: those worktree
+    // conversion paths execute repository-local clean/process filters. The
+    // descriptor-relative raw comparison above plus exact HEAD/index
+    // revalidation is the security boundary future checks must preserve.
     validate_generated_repository(&source, &generated_path)?;
 
     let git_dir = generated_path.join(".git");
@@ -1138,38 +1143,6 @@ fn assert_source_repository_unchanged(source: &RepositorySource) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn assert_tracked_status_matches(
-    host: &Path,
-    generated: &Path,
-    relative_path: &Path,
-) -> Result<()> {
-    let args = [
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=no",
-        // Each initialized submodule is verified recursively. Ignoring its
-        // worktree here prevents deliberately excluded untracked-only child
-        // content from changing the parent comparison.
-        "--ignore-submodules=dirty",
-    ];
-    let host_status = git_output(host, &args)?.stdout;
-    let generated_status = git_output(generated, &args)?.stdout;
-    ensure!(
-        host_status == generated_status,
-        "tracked Git status mismatch for {}\nhost: {}\ngenerated: {}",
-        if relative_path.as_os_str().is_empty() {
-            "<superproject>".to_string()
-        } else {
-            relative_path.display().to_string()
-        },
-        display_nul_records(&host_status),
-        display_nul_records(&generated_status)
-    );
-    Ok(())
-}
-
-#[cfg(unix)]
 fn validate_recursive_submodules(workspace: &Path) -> Result<()> {
     let output = git_output(
         workspace,
@@ -1579,13 +1552,6 @@ fn unique_pack_name(relative_path: &Path) -> String {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("{hash:016x}")
-}
-
-fn display_nul_records(bytes: &[u8]) -> String {
-    split_nul(bytes)
-        .map(|record| format!("{:?}", String::from_utf8_lossy(record)))
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 fn validate_nul_stream(bytes: &[u8], operation: &str) -> Result<()> {
@@ -2166,6 +2132,165 @@ mod tests {
             "unexpected FIFO error: {fifo_error:#}; full log: {}",
             log.path().display()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hostile_git_filters_fsmonitor_and_hooks_never_execute_on_host() {
+        let mut log = TestLog::create("rejects-host-git-helper-execution");
+        let fixture = tempfile::Builder::new()
+            .prefix("ah-source-snapshot-hostile-git-helpers-")
+            .tempdir()
+            .expect("create hostile Git helper fixture");
+        let workspace = fixture.path().join("workspace");
+        init_test_repository(&mut log, &workspace, "sha1");
+        fs::write(
+            workspace.join(".gitattributes"),
+            b"clean.bin filter=evil-clean\nprocess.bin filter=evil-process\n",
+        )
+        .expect("write hostile attributes fixture");
+        fs::write(workspace.join("clean.bin"), b"clean baseline\n")
+            .expect("write clean-filter baseline");
+        fs::write(workspace.join("process.bin"), b"process baseline\n")
+            .expect("write process-filter baseline");
+        commit_all(&mut log, &workspace, "hostile helper baseline");
+
+        let clean_bytes = b"raw clean-filter bytes\0\r\n\xff";
+        let process_bytes = b"raw process-filter bytes\0\n\xfe";
+        fs::write(workspace.join("clean.bin"), clean_bytes)
+            .expect("write dirty clean-filter bytes");
+        fs::write(workspace.join("process.bin"), process_bytes)
+            .expect("write dirty process-filter bytes");
+
+        let clean_marker = fixture.path().join("clean-filter-executed");
+        let process_marker = fixture.path().join("process-filter-executed");
+        let fsmonitor_marker = fixture.path().join("fsmonitor-executed");
+        let hook_marker = fixture.path().join("hook-executed");
+        let clean_helper = fixture.path().join("evil-clean-filter");
+        let process_helper = fixture.path().join("evil-process-filter");
+        let fsmonitor_helper = fixture.path().join("evil-fsmonitor");
+        let hooks = fixture.path().join("evil-hooks");
+        fs::create_dir(&hooks).expect("create hostile hooks directory");
+
+        for (path, body) in [
+            (
+                &clean_helper,
+                format!(
+                    "#!/bin/sh\nset -eu\ntouch '{}'\ncat\n",
+                    clean_marker.display()
+                ),
+            ),
+            (
+                &process_helper,
+                format!(
+                    "#!/bin/sh\nset -eu\ntouch '{}'\nexit 97\n",
+                    process_marker.display()
+                ),
+            ),
+            (
+                &fsmonitor_helper,
+                format!(
+                    "#!/bin/sh\nset -eu\ntouch '{}'\nprintf '%s\\0' \"${{2:-}}\"\n",
+                    fsmonitor_marker.display()
+                ),
+            ),
+        ] {
+            fs::write(path, body).expect("write hostile Git helper");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+                .expect("make hostile Git helper executable");
+        }
+        let post_checkout = hooks.join("post-checkout");
+        fs::write(
+            &post_checkout,
+            format!("#!/bin/sh\ntouch '{}'\n", hook_marker.display()),
+        )
+        .expect("write hostile checkout hook");
+        fs::set_permissions(&post_checkout, fs::Permissions::from_mode(0o755))
+            .expect("make hostile checkout hook executable");
+
+        run_git(
+            &mut log,
+            &workspace,
+            &[
+                "config",
+                "filter.evil-clean.clean",
+                clean_helper.to_str().expect("UTF-8 clean helper path"),
+            ],
+        );
+        run_git(
+            &mut log,
+            &workspace,
+            &["config", "filter.evil-clean.required", "true"],
+        );
+        run_git(
+            &mut log,
+            &workspace,
+            &[
+                "config",
+                "filter.evil-process.process",
+                process_helper.to_str().expect("UTF-8 process helper path"),
+            ],
+        );
+        run_git(
+            &mut log,
+            &workspace,
+            &["config", "filter.evil-process.required", "true"],
+        );
+        run_git(
+            &mut log,
+            &workspace,
+            &[
+                "config",
+                "core.hooksPath",
+                hooks.to_str().expect("UTF-8 hooks path"),
+            ],
+        );
+        // Configure fsmonitor last. No unsanitized host Git command may run
+        // after this point; the snapshot call exercises every production host
+        // Git invocation under the hardened command environment.
+        run_git(
+            &mut log,
+            &workspace,
+            &[
+                "config",
+                "core.fsmonitor",
+                fsmonitor_helper.to_str().expect("UTF-8 fsmonitor path"),
+            ],
+        );
+
+        let snapshot = build_isolated_git_snapshot(&workspace).unwrap_or_else(|error| {
+            panic!(
+                "build snapshot from hostile repository: {error:#}; full log: {}",
+                log.path().display()
+            )
+        });
+        let generated = snapshot.workspace_path();
+        assert_eq!(
+            fs::read(generated.join("clean.bin")).expect("read generated clean-filter path"),
+            clean_bytes,
+            "clean-filter path was not copied byte-for-byte; full log: {}",
+            log.path().display()
+        );
+        assert_eq!(
+            fs::read(generated.join("process.bin")).expect("read generated process-filter path"),
+            process_bytes,
+            "process-filter path was not copied byte-for-byte; full log: {}",
+            log.path().display()
+        );
+        for marker in [
+            &clean_marker,
+            &process_marker,
+            &fsmonitor_marker,
+            &hook_marker,
+        ] {
+            assert!(
+                !marker.exists(),
+                "repository-controlled Git helper executed: {}; full log: {}",
+                marker.display(),
+                log.path().display()
+            );
+        }
+        log.record(format!("snapshot stats: {:?}", snapshot.stats()));
     }
 
     #[cfg(unix)]

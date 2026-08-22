@@ -129,14 +129,13 @@
 
 #[cfg(not(windows))]
 pub mod darwin;
-pub mod source_snapshot;
 pub mod test_isolation;
 pub mod windows;
 
 // Re-export EnrollmentRecord for convenience in tests
 pub use ah_followerd::EnrollmentRecord;
 
-pub use source_snapshot::{
+pub use ah_source_snapshot::{
     IsolatedGitSnapshot, IsolatedGitSnapshotStats, SnapshotRepositoryStats,
     build_isolated_git_snapshot,
 };
