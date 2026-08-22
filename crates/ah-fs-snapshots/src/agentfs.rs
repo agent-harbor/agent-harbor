@@ -43,7 +43,7 @@
 
 use ah_fs_snapshots_traits::{
     Error, FsSnapshotProvider, PreparedWorkspace, ProviderCapabilities, Result, SnapshotInfo,
-    SnapshotProviderKind, SnapshotRef, WorkingCopyMode,
+    SnapshotPresence, SnapshotProviderKind, SnapshotRef, WorkingCopyMode,
 };
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -104,6 +104,86 @@ const ENV_INTERPOSE_PRELOADED: &str = "AGENTFS_INTERPOSE_PRELOADED";
 const AGENTFS_INTERPOSE_CLEANUP_PREFIX: &str = "agentfs:interpose:";
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const AGENTFS_FUSE_CLEANUP_PREFIX: &str = "agentfs:fuse:";
+
+/// Resolve a persisted AgentFS endpoint without following its final component.
+///
+/// Parent aliases are supported because macOS exposes standard locations such
+/// as `/tmp` and `/var` through stable system symlinks. The final endpoint must
+/// remain a real directory, socket, or control file rather than a redirect.
+/// Missing or dangling paths are operational uncertainty: endpoint absence
+/// does not prove that the durable snapshot itself is absent.
+fn inspect_exact_persisted_path(path: &Path, label: &str) -> Result<std::fs::Metadata> {
+    if !path.is_absolute() {
+        return Err(Error::provider(format!(
+            "AgentFS {label} path must be absolute: {}",
+            path.display()
+        )));
+    }
+    if path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::CurDir | std::path::Component::ParentDir
+        )
+    }) {
+        return Err(Error::provider(format!(
+            "AgentFS {label} path contains a relative traversal component: {}",
+            path.display()
+        )));
+    }
+
+    let parent = path.parent().ok_or_else(|| {
+        Error::provider(format!(
+            "AgentFS {label} path has no parent directory: {}",
+            path.display()
+        ))
+    })?;
+    let canonical_parent = parent.canonicalize().map_err(|error| {
+        Error::provider(format!(
+            "Cannot resolve AgentFS {label} parent '{}': {error}",
+            parent.display()
+        ))
+    })?;
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+        Error::provider(format!(
+            "AgentFS {label} path '{}' is unavailable; durable snapshot absence cannot be established: {error}",
+            path.display()
+        ))
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(Error::provider(format!(
+            "AgentFS {label} path '{}' is a symlink",
+            path.display()
+        )));
+    }
+    let canonical_path = path.canonicalize().map_err(|error| {
+        Error::provider(format!(
+            "Cannot resolve AgentFS {label} path '{}': {error}",
+            path.display()
+        ))
+    })?;
+    if canonical_path.parent() != Some(canonical_parent.as_path()) {
+        return Err(Error::provider(format!(
+            "AgentFS {label} path '{}' does not resolve to its exact final component",
+            path.display()
+        )));
+    }
+    Ok(metadata)
+}
+
+/// Bound all path operations that may enter a wedged user-mode mount.
+fn inspect_exact_persisted_path_bounded(
+    path: &Path,
+    label: &'static str,
+) -> Result<std::fs::Metadata> {
+    let owned_path = path.to_path_buf();
+    crate::mount_probe::run_bounded(
+        "inspect persisted AgentFS endpoint",
+        path,
+        crate::mount_probe::path_probe_timeout(),
+        move || inspect_exact_persisted_path(&owned_path, label),
+    )
+    .map_err(|error| Error::provider(error.to_string()))?
+}
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn interpose_cleanup_token_for_daemon_token(daemon_token: &str) -> String {
@@ -1510,6 +1590,116 @@ impl FsSnapshotProvider for AgentFsProvider {
                 "AgentFS provider is not compiled for this platform",
             ))
         }
+    }
+
+    fn snapshot_presence(&self, snap: &SnapshotRef) -> Result<SnapshotPresence> {
+        if snap.provider != SnapshotProviderKind::AgentFs {
+            return Err(Error::provider(format!(
+                "AgentFS presence check received a {:?} snapshot",
+                snap.provider
+            )));
+        }
+        if snap.id.is_empty() || snap.id.trim() != snap.id {
+            return Err(Error::provider(
+                "AgentFS snapshot has an invalid snapshot id",
+            ));
+        }
+        let persisted_snapshot_id = snap.meta.get(META_SNAPSHOT_ID).ok_or_else(|| {
+            Error::provider(format!(
+                "AgentFS snapshot {} lacks exact snapshot metadata",
+                snap.id
+            ))
+        })?;
+        if persisted_snapshot_id != &snap.id {
+            return Err(Error::provider(format!(
+                "AgentFS snapshot id {} conflicts with persisted snapshot id {}",
+                snap.id, persisted_snapshot_id
+            )));
+        }
+        for key in [META_SESSION_TOKEN, META_BRANCH_ID] {
+            if snap
+                .meta
+                .get(key)
+                .is_some_and(|value| value.is_empty() || value.trim() != value)
+            {
+                return Err(Error::provider(format!(
+                    "AgentFS snapshot {} has malformed {key} metadata",
+                    snap.id
+                )));
+            }
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(socket_path) = snap.meta.get(META_SOCKET_PATH) {
+            use std::os::unix::fs::FileTypeExt;
+
+            if snap.meta.contains_key(META_MOUNT_ROOT) {
+                return Err(Error::provider(format!(
+                    "AgentFS snapshot {} has conflicting interpose and mount control metadata",
+                    snap.id
+                )));
+            }
+            if socket_path.is_empty() || socket_path.trim() != socket_path {
+                return Err(Error::provider(format!(
+                    "AgentFS snapshot {} has a malformed control socket path",
+                    snap.id
+                )));
+            }
+            let socket_path = PathBuf::from(socket_path);
+            let metadata = inspect_exact_persisted_path_bounded(&socket_path, "control socket")?;
+            if !metadata.file_type().is_socket() {
+                return Err(Error::provider(format!(
+                    "AgentFS control socket '{}' is not the exact persisted socket",
+                    socket_path.display()
+                )));
+            }
+            let snapshot_ids = runtime::snapshot_ids_at_socket(&socket_path).map_err(|error| {
+                Error::provider(format!(
+                    "AgentFS snapshot_list failed via persisted socket '{}': {error}",
+                    socket_path.display()
+                ))
+            })?;
+            return Ok(if snapshot_ids.iter().any(|id| id == &snap.id) {
+                SnapshotPresence::Present
+            } else {
+                SnapshotPresence::Missing
+            });
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        if let Some(mount_root) = snap.meta.get(META_MOUNT_ROOT) {
+            if mount_root.is_empty() || mount_root.trim() != mount_root {
+                return Err(Error::provider(format!(
+                    "AgentFS snapshot {} has a malformed mount root",
+                    snap.id
+                )));
+            }
+            let mount_root = PathBuf::from(mount_root);
+            let metadata = inspect_exact_persisted_path_bounded(&mount_root, "mount root")?;
+            if !metadata.is_dir() {
+                return Err(Error::provider(format!(
+                    "AgentFS mount root '{}' is not the exact persisted directory",
+                    mount_root.display()
+                )));
+            }
+            let control_path = mount_root.join(".agentfs").join("control");
+            inspect_exact_persisted_path_bounded(&control_path, "control")?;
+            let control = fuse::ControlClient::new(control_path)?;
+            let snapshots = control.snapshot_list()?;
+            return Ok(if snapshots.iter().any(|record| record.id == snap.id) {
+                SnapshotPresence::Present
+            } else {
+                SnapshotPresence::Missing
+            });
+        }
+
+        // FSKit snapshots currently persist session and snapshot identity but
+        // not a durable control endpoint. A fresh GC process therefore cannot
+        // distinguish a missing snapshot from an unavailable former session.
+        Err(Error::provider(format!(
+            "AgentFS snapshot {} has no recoverable durable control endpoint; refusing to infer absence",
+            snap.id
+        )))
     }
 
     #[allow(clippy::needless_return)]
@@ -5211,6 +5401,27 @@ mod runtime {
         }
     }
 
+    pub fn snapshot_ids_at_socket(socket_path: &Path) -> Result<Vec<String>> {
+        snapshot_ids_at_socket_with_timeout(socket_path, crate::mount_probe::control_rpc_timeout())
+    }
+
+    pub(super) fn snapshot_ids_at_socket_with_timeout(
+        socket_path: &Path,
+        timeout: Duration,
+    ) -> Result<Vec<String>> {
+        let client_config =
+            ClientConfig::builder("ah-fs-snapshots-presence", env!("CARGO_PKG_VERSION"))
+                .feature("control-plane-only")
+                .read_timeout(timeout)
+                .write_timeout(timeout)
+                .build()
+                .context("failed to construct AgentFS presence client configuration")?;
+        let mut client = AgentFsClient::connect(socket_path, &client_config)
+            .context("failed to connect to persisted AgentFS control socket")?;
+        let snapshots = client.snapshot_list().context("AgentFS snapshot_list failed")?;
+        Ok(snapshots.into_iter().map(|snapshot| snapshot.id).collect())
+    }
+
     pub fn close_interpose_session_at_socket(
         socket_path: &Path,
         cleanup_token: &str,
@@ -5412,6 +5623,142 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn snapshot_presence_without_durable_control_endpoint_fails_closed() {
+        let mut log = TestLog::new("agentfs-snapshot-presence-durable-control-gap");
+        let snapshot = SnapshotRef {
+            id: "agentfs-presence-snapshot".to_string(),
+            label: None,
+            provider: SnapshotProviderKind::AgentFs,
+            meta: HashMap::from([
+                (
+                    META_SNAPSHOT_ID.to_string(),
+                    "agentfs-presence-snapshot".to_string(),
+                ),
+                (
+                    META_SESSION_TOKEN.to_string(),
+                    "agentfs-session:persisted".to_string(),
+                ),
+                (META_BRANCH_ID.to_string(), "persisted-branch".to_string()),
+            ]),
+        };
+
+        let result = AgentFsProvider::new().snapshot_presence(&snapshot);
+        log.record(format!("snapshot={snapshot:?}\npresence_result={result:?}"));
+        let error = result
+            .expect_err("session-only AgentFS metadata cannot prove absence after process restart");
+        assert!(
+            error.to_string().contains("no recoverable durable control endpoint"),
+            "unexpected AgentFS recovery error; log={}",
+            log.path.display()
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn snapshot_presence_accepts_parent_alias_and_rejects_final_symlink() {
+        use std::os::unix::fs::FileTypeExt;
+
+        let mut log = TestLog::new("agentfs-snapshot-presence-exact-control-path");
+        let temp = tempfile::tempdir().expect("create AgentFS control-path tempdir");
+        let real_parent = temp.path().join("real-control");
+        std::fs::create_dir(&real_parent).expect("create real AgentFS control parent");
+        let aliased_parent = temp.path().join("control-alias");
+        std::os::unix::fs::symlink(&real_parent, &aliased_parent)
+            .expect("create AgentFS control parent symlink");
+        let socket = real_parent.join("agentfs.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket)
+            .expect("bind exact AgentFS control socket");
+        let aliased_socket = aliased_parent.join("agentfs.sock");
+        let alias_result =
+            inspect_exact_persisted_path_bounded(&aliased_socket, "test control socket");
+        log.record(format!("parent_alias_result={alias_result:?}"));
+        assert!(
+            alias_result.expect("stable parent alias must resolve").file_type().is_socket(),
+            "resolved parent alias must retain the socket endpoint; log={}",
+            log.path.display()
+        );
+
+        let final_symlink = temp.path().join("agentfs-final-symlink.sock");
+        std::os::unix::fs::symlink(&socket, &final_symlink)
+            .expect("create final AgentFS socket symlink");
+        let final_error =
+            inspect_exact_persisted_path_bounded(&final_symlink, "test final control socket")
+                .expect_err("the final persisted endpoint must never be followed");
+        log.record(format!("final_symlink_error={final_error}"));
+        assert!(
+            final_error.to_string().contains("is a symlink"),
+            "unexpected final-component error; log={}",
+            log.path.display()
+        );
+
+        let dangling_parent = temp.path().join("dangling-control-parent");
+        std::os::unix::fs::symlink(temp.path().join("missing-control-parent"), &dangling_parent)
+            .expect("create dangling AgentFS control parent");
+        let dangling_error = inspect_exact_persisted_path_bounded(
+            &dangling_parent.join("agentfs.sock"),
+            "test dangling control socket",
+        )
+        .expect_err("a dangling parent cannot prove endpoint or snapshot absence");
+        log.record(format!("dangling_parent_error={dangling_error}"));
+        assert!(
+            dangling_error.to_string().contains("Cannot resolve AgentFS"),
+            "unexpected dangling-parent error; log={}",
+            log.path.display()
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn snapshot_presence_socket_exchange_times_out_when_daemon_is_unresponsive() {
+        let mut log = TestLog::new("agentfs-snapshot-presence-unresponsive-socket");
+        let temp = tempfile::tempdir().expect("create unresponsive AgentFS socket tempdir");
+        let socket = temp.path().join("agentfs.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket)
+            .expect("bind unresponsive AgentFS control socket");
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept AgentFS presence client");
+            let _stream = stream;
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(2));
+        });
+        let timeout = std::time::Duration::from_millis(100);
+        let started = std::time::Instant::now();
+        let result = runtime::snapshot_ids_at_socket_with_timeout(&socket, timeout);
+        let elapsed = started.elapsed();
+        let _ = release_tx.send(());
+        server.join().expect("join unresponsive AgentFS listener");
+        log.record(format!(
+            "timeout={timeout:?} elapsed={elapsed:?} result={result:?}"
+        ));
+
+        let error = result.expect_err("an unresponsive control socket must remain an error");
+        let socket_error = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .expect("timeout error chain must retain the socket I/O error");
+        assert!(
+            matches!(
+                socket_error.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ),
+            "unexpected socket error kind {:?}; log={}",
+            socket_error.kind(),
+            log.path.display()
+        );
+        assert!(
+            elapsed >= timeout / 2,
+            "listener must remain live long enough to exercise the read timeout; log={}",
+            log.path.display()
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "presence exchange exceeded its prompt timeout bound; log={}",
+            log.path.display()
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

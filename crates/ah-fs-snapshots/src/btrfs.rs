@@ -5,8 +5,8 @@
 
 use ah_fs_snapshots_daemon::client::DaemonClient;
 use ah_fs_snapshots_traits::{
-    FsSnapshotProvider, PreparedWorkspace, ProviderCapabilities, Result, SnapshotProviderKind,
-    SnapshotRef, WorkingCopyMode,
+    FsSnapshotProvider, PreparedWorkspace, ProviderCapabilities, Result, SnapshotPresence,
+    SnapshotProviderKind, SnapshotRef, WorkingCopyMode,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -100,6 +100,143 @@ impl BtrfsProvider {
         use std::time::{SystemTime, UNIX_EPOCH};
         let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         format!("ah_{}_{}", std::process::id(), timestamp)
+    }
+
+    fn validate_snapshot_path_identity(snap: &SnapshotRef, path: &Path) -> Result<()> {
+        let suffix = snap.id.strip_prefix("btrfs_snapshot_").filter(|value| {
+            !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        });
+        let Some(suffix) = suffix else {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Btrfs snapshot {} has a malformed provider-native id",
+                snap.id
+            )));
+        };
+        let expected_name = format!("ah_session_snapshot_{suffix}");
+        if path.file_name() != Some(std::ffi::OsStr::new(&expected_name)) {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Btrfs snapshot {} conflicts with persisted snapshot path '{}'",
+                snap.id,
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn snapshot_presence_with_fs_type<F>(
+        &self,
+        snap: &SnapshotRef,
+        parent_fs_type: F,
+    ) -> Result<SnapshotPresence>
+    where
+        F: FnOnce(&Path) -> Result<String>,
+    {
+        if snap.provider != SnapshotProviderKind::Btrfs {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Btrfs presence check received a {:?} snapshot",
+                snap.provider
+            )));
+        }
+        let persisted_path = snap.meta.get("snapshot_path").ok_or_else(|| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Btrfs snapshot {} lacks snapshot_path metadata",
+                snap.id
+            ))
+        })?;
+        if persisted_path.is_empty() || persisted_path.trim() != persisted_path {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Btrfs snapshot {} has malformed snapshot_path metadata",
+                snap.id
+            )));
+        }
+        let persisted_path = PathBuf::from(persisted_path);
+        if !persisted_path.is_absolute()
+            || persisted_path.components().any(|component| {
+                matches!(
+                    component,
+                    std::path::Component::CurDir | std::path::Component::ParentDir
+                )
+            })
+        {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Btrfs snapshot {} must use an absolute normalized snapshot_path",
+                snap.id
+            )));
+        }
+        Self::validate_snapshot_path_identity(snap, &persisted_path)?;
+
+        let snapshot_parent = persisted_path.parent().ok_or_else(|| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Btrfs snapshot path '{}' has no parent directory",
+                persisted_path.display()
+            ))
+        })?;
+        let canonical_parent = snapshot_parent.canonicalize().map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Cannot resolve Btrfs snapshot parent '{}': {error}",
+                snapshot_parent.display()
+            ))
+        })?;
+
+        let metadata = match std::fs::symlink_metadata(&persisted_path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let fs_type = parent_fs_type(&canonical_parent).map_err(|error| {
+                    ah_fs_snapshots_traits::Error::provider(format!(
+                        "Cannot establish the backing filesystem for missing Btrfs snapshot '{}': {error}",
+                        persisted_path.display()
+                    ))
+                })?;
+                if fs_type != "btrfs" {
+                    return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                        "Btrfs snapshot parent '{}' is currently mounted as {fs_type}, so absence is not authoritative",
+                        canonical_parent.display()
+                    )));
+                }
+                return Ok(SnapshotPresence::Missing);
+            }
+            Err(error) => {
+                return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                    "Cannot inspect Btrfs snapshot path '{}': {error}",
+                    persisted_path.display()
+                )));
+            }
+        };
+        if metadata.file_type().is_symlink() {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Btrfs snapshot path '{}' is a symlink",
+                persisted_path.display()
+            )));
+        }
+        if !metadata.is_dir() {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Btrfs snapshot path '{}' is not a directory",
+                persisted_path.display()
+            )));
+        }
+        let canonical_path = persisted_path.canonicalize().map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Cannot resolve Btrfs snapshot path '{}': {error}",
+                persisted_path.display()
+            ))
+        })?;
+        if canonical_path.parent() != Some(canonical_parent.as_path()) {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Btrfs snapshot path '{}' does not resolve to its exact persisted final component",
+                persisted_path.display()
+            )));
+        }
+
+        self.get_subvolume_for_path(&canonical_path).map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Btrfs snapshot path '{}' exists but is not a readable subvolume: {error}",
+                persisted_path.display()
+            ))
+        })?;
+        Ok(SnapshotPresence::Present)
     }
 
     /// Run `btrfs qgroup show -e --raw -f <path>` directly (no privilege
@@ -402,6 +539,10 @@ impl FsSnapshotProvider for BtrfsProvider {
             provider: self.kind(),
             meta,
         })
+    }
+
+    fn snapshot_presence(&self, snap: &SnapshotRef) -> Result<SnapshotPresence> {
+        self.snapshot_presence_with_fs_type(snap, Self::fs_type)
     }
 
     fn mount_readonly(&self, snap: &SnapshotRef) -> Result<PathBuf> {
@@ -734,6 +875,181 @@ qgroupid         rfer         excl     max_excl\n\
                 || lower.contains("quota is disabled")
                 || lower.contains("quotas not enabled"),
             "captured stderr must match one of the recognized quota-disabled fragments"
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod presence_tests {
+    use super::*;
+    use std::io::Write;
+
+    struct PresenceTestLog {
+        path: PathBuf,
+        file: std::fs::File,
+    }
+
+    impl PresenceTestLog {
+        fn new() -> Self {
+            let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/test-logs/ah-fs-snapshots");
+            std::fs::create_dir_all(&directory).expect("create Btrfs presence log directory");
+            let path = directory.join(format!(
+                "btrfs-snapshot-presence-{}.log",
+                ah_fs_snapshots_traits::generate_unique_id()
+            ));
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+                .expect("create unique Btrfs presence log");
+            writeln!(
+                file,
+                "test=btrfs-snapshot-presence-missing-symlink-and-malformed"
+            )
+            .expect("write Btrfs presence log header");
+            Self { path, file }
+        }
+
+        fn record(&mut self, message: impl std::fmt::Display) {
+            writeln!(self.file, "{message}").expect("append Btrfs presence log");
+            self.file.flush().expect("flush Btrfs presence log");
+        }
+    }
+
+    impl Drop for PresenceTestLog {
+        fn drop(&mut self) {
+            let _ = self.file.flush();
+            if std::thread::panicking() {
+                let size =
+                    std::fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(
+                    stderr,
+                    "Btrfs presence failure log: {} ({size} bytes)",
+                    self.path.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_btrfs_snapshot_presence_missing_symlink_and_malformed_fail_closed() {
+        let mut log = PresenceTestLog::new();
+        let temp = tempfile::tempdir().expect("create Btrfs presence tempdir");
+        let provider = BtrfsProvider::new();
+        let missing_path = temp.path().join("ah_session_snapshot_presence");
+        let mut snapshot = SnapshotRef {
+            id: "btrfs_snapshot_presence".to_string(),
+            label: None,
+            provider: SnapshotProviderKind::Btrfs,
+            meta: HashMap::from([(
+                "snapshot_path".to_string(),
+                missing_path.to_string_lossy().into_owned(),
+            )]),
+        };
+
+        let missing = provider.snapshot_presence_with_fs_type(&snapshot, |_| Ok("btrfs".into()));
+        log.record(format!("missing_result={missing:?}"));
+        assert_eq!(
+            missing.expect("missing path probe"),
+            SnapshotPresence::Missing
+        );
+
+        let unmounted =
+            provider.snapshot_presence_with_fs_type(&snapshot, |_| Ok("ext2/ext4".into()));
+        log.record(format!("non_btrfs_parent_result={unmounted:?}"));
+        let unmounted_error =
+            unmounted.expect_err("an unmounted Btrfs backing must not prove snapshot absence");
+        assert!(
+            unmounted_error.to_string().contains("absence is not authoritative"),
+            "unexpected non-Btrfs parent error; log={}",
+            log.path.display()
+        );
+
+        let mut mismatched = snapshot.clone();
+        mismatched.meta.insert(
+            "snapshot_path".to_string(),
+            temp.path().join("different-snapshot").to_string_lossy().into_owned(),
+        );
+        let mismatch = provider
+            .snapshot_presence_with_fs_type(&mismatched, |_| Ok("btrfs".into()))
+            .expect_err("Btrfs id and path must identify the same snapshot");
+        log.record(format!("identity_mismatch={mismatch}"));
+        assert!(
+            mismatch.to_string().contains("conflicts with persisted snapshot path"),
+            "unexpected Btrfs identity mismatch; log={}",
+            log.path.display()
+        );
+
+        std::fs::create_dir(&missing_path).expect("create ordinary directory at snapshot path");
+        let malformed = provider.snapshot_presence(&snapshot);
+        log.record(format!("ordinary_directory_result={malformed:?}"));
+        assert!(
+            malformed.is_err(),
+            "an ordinary directory must not be accepted as a Btrfs snapshot; log={} ",
+            log.path.display()
+        );
+
+        let legacy_parent = temp.path().join("legacy-parent");
+        std::fs::create_dir(&legacy_parent).expect("create legacy Btrfs parent");
+        let legacy_snapshot_path = legacy_parent.join("ah_session_snapshot_legacy");
+        std::fs::create_dir(&legacy_snapshot_path).expect("create legacy Btrfs directory");
+        let legacy_alias = temp.path().join("legacy-parent-alias");
+        std::os::unix::fs::symlink(&legacy_parent, &legacy_alias)
+            .expect("create legacy Btrfs parent alias");
+        let legacy_path = legacy_alias.join("ah_session_snapshot_legacy");
+        snapshot.id = "btrfs_snapshot_legacy".to_string();
+        snapshot.meta.insert(
+            "snapshot_path".to_string(),
+            legacy_path.to_string_lossy().into_owned(),
+        );
+        let legacy = provider.snapshot_presence(&snapshot);
+        log.record(format!("legacy_parent_alias_result={legacy:?}"));
+        let legacy_error = legacy.expect_err("ordinary legacy alias is not a Btrfs subvolume");
+        assert!(
+            legacy_error.to_string().contains("not a readable subvolume"),
+            "parent symlink compatibility must reach provider identity validation; log={}",
+            log.path.display()
+        );
+
+        let symlink_path = temp.path().join("ah_session_snapshot_symlink");
+        std::os::unix::fs::symlink(&missing_path, &symlink_path)
+            .expect("create Btrfs snapshot symlink");
+        snapshot.id = "btrfs_snapshot_symlink".to_string();
+        snapshot.meta.insert(
+            "snapshot_path".to_string(),
+            symlink_path.to_string_lossy().into_owned(),
+        );
+        let symlink = provider.snapshot_presence(&snapshot);
+        log.record(format!("symlink_result={symlink:?}"));
+        let error = symlink.expect_err("symlink snapshot path must fail closed");
+        assert!(
+            error.to_string().contains("is a symlink"),
+            "unexpected symlink error; log={}",
+            log.path.display()
+        );
+
+        let dangling_target = temp.path().join("missing-btrfs-parent");
+        let dangling_alias = temp.path().join("dangling-btrfs-parent");
+        std::os::unix::fs::symlink(&dangling_target, &dangling_alias)
+            .expect("create dangling Btrfs parent alias");
+        snapshot.id = "btrfs_snapshot_dangling".to_string();
+        snapshot.meta.insert(
+            "snapshot_path".to_string(),
+            dangling_alias
+                .join("ah_session_snapshot_dangling")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let dangling = provider.snapshot_presence(&snapshot);
+        log.record(format!("dangling_parent_result={dangling:?}"));
+        let dangling_error =
+            dangling.expect_err("dangling Btrfs parent must not classify final absence as Missing");
+        assert!(
+            dangling_error.to_string().contains("Cannot resolve Btrfs snapshot parent"),
+            "dangling parent must fail before final-component absence is classified; log={}",
+            log.path.display()
         );
     }
 }

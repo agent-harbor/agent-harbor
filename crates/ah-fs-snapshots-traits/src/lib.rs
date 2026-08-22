@@ -73,6 +73,20 @@ pub struct SnapshotRef {
     pub meta: HashMap<String, String>,
 }
 
+/// Authoritative presence of a provider-owned filesystem snapshot.
+///
+/// Absence is distinct from an operational failure: callers may tombstone
+/// metadata only for [`SnapshotPresence::Missing`]. An error means the
+/// provider could not establish the snapshot's state and must be handled
+/// fail-closed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotPresence {
+    /// The exact provider-native snapshot is present.
+    Present,
+    /// The provider authoritatively confirmed that the exact snapshot is absent.
+    Missing,
+}
+
 /// Which workspace files a snapshot operation must capture.
 ///
 /// Most snapshot providers capture the complete filesystem state and therefore
@@ -438,6 +452,23 @@ pub trait FsSnapshotProvider: Send + Sync {
 
     /// Snapshot current workspace state; label is optional UI hint.
     fn snapshot_now(&self, ws: &PreparedWorkspace, label: Option<&str>) -> Result<SnapshotRef>;
+
+    /// Authoritatively determine whether an exact persisted snapshot exists.
+    ///
+    /// Implementations must use provider-native identity and control APIs and
+    /// return [`SnapshotPresence::Missing`] only when absence is conclusive.
+    /// Permission failures, malformed metadata, corruption, unavailable
+    /// control planes, and unsupported rediscovery remain [`Result::Err`].
+    /// The default is deliberately fail-closed so generic test doubles and
+    /// providers without durable discovery do not accidentally tombstone live
+    /// metadata.
+    fn snapshot_presence(&self, snap: &SnapshotRef) -> Result<SnapshotPresence> {
+        let _ = snap;
+        Err(Error::provider(format!(
+            "{:?} provider does not support authoritative snapshot presence checks",
+            self.kind()
+        )))
+    }
 
     /// Snapshot current workspace state with per-operation file selection.
     ///

@@ -57,12 +57,16 @@ use ah_cloud_vm::{
 };
 use ah_domain_types::starting_point::{
     ProviderNativeArtifactRef, StartingPointArtifact, StartingPointArtifactKind,
-    StartingPointRetentionClass,
+    StartingPointRetentionClass, StorageBackend,
 };
 use ah_fs_snapshots::cleanup::{GcDisposition, gc_providers};
 use ah_fs_snapshots::resource_provider::local_resource_providers;
 use ah_fs_snapshots::resource_provider::zfs_identity::{ZFS_BRANCH_MARKER, ZFS_CLONE_MARKER};
-use ah_local_db::{Database, SessionStore, StartingPointRecord, StartingPointStore, TenantContext};
+use ah_fs_snapshots::{FsSnapshotProvider, SnapshotPresence, SnapshotProviderKind, SnapshotRef};
+use ah_local_db::{
+    Database, PersistedStartingPointBacking, SessionStore, StartingPointRecord, StartingPointStore,
+    TenantContext,
+};
 use ah_starting_point::{
     CloudImageArtifact, CloudImageCreateRequest, CloudImageCreateResult, CloudImageDeleteOutcome,
     CloudImageIntent, CloudImageIntentStatus, CloudImageIntentStore, CloudImageNativeKind,
@@ -102,29 +106,66 @@ const DEFAULT_PER_REPO_QUOTA_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 // Traits for testability
 // ---------------------------------------------------------------------------
 
-/// Trait for verifying whether a starting point's backing snapshot exists.
-///
-/// The production implementation calls `StartingPointProvider::get()` which
-/// performs self-healing (tombstones on missing snapshot). For testing, a stub
-/// can return `false` for specific snapshot IDs.
+/// Trait for authoritatively checking a filesystem starting point's backing snapshot.
 #[async_trait::async_trait]
 pub trait SnapshotVerifier: Send + Sync {
-    /// Returns `true` if the backing snapshot for the given starting point
-    /// record still exists and is intact.
-    async fn snapshot_exists(&self, record: &StartingPointRecord) -> bool;
+    /// Return `Missing` only when provider-native observation conclusively
+    /// establishes absence. Operational uncertainty remains an error.
+    async fn snapshot_presence(&self, snapshot: &SnapshotRef) -> Result<SnapshotPresence>;
 }
 
-/// Default snapshot verifier that assumes all snapshots exist.
-///
-/// In production, the reconciliation sweep is driven by
-/// `StartingPointProvider::get()` which tombstones missing snapshots
-/// automatically. This default is used when no verifier is provided.
+/// Test verifier that treats every filesystem snapshot as present.
 pub struct DefaultSnapshotVerifier;
 
 #[async_trait::async_trait]
 impl SnapshotVerifier for DefaultSnapshotVerifier {
-    async fn snapshot_exists(&self, _record: &StartingPointRecord) -> bool {
-        true
+    async fn snapshot_presence(&self, _snapshot: &SnapshotRef) -> Result<SnapshotPresence> {
+        Ok(SnapshotPresence::Present)
+    }
+}
+
+/// Production verifier backed by each concrete [`FsSnapshotProvider`].
+pub struct ProviderSnapshotVerifier;
+
+#[async_trait::async_trait]
+impl SnapshotVerifier for ProviderSnapshotVerifier {
+    async fn snapshot_presence(&self, snapshot: &SnapshotRef) -> Result<SnapshotPresence> {
+        let snapshot = snapshot.clone();
+        tokio::task::spawn_blocking(move || {
+            let provider: Box<dyn FsSnapshotProvider> = match snapshot.provider {
+                SnapshotProviderKind::Git => Box::new(ah_fs_snapshots::GitProvider::new()),
+                SnapshotProviderKind::AgentFs => Box::new(ah_fs_snapshots::AgentFsProvider::new()),
+                SnapshotProviderKind::Zfs => {
+                    #[cfg(feature = "zfs")]
+                    {
+                        Box::new(ah_fs_snapshots::ZfsProvider::new())
+                    }
+                    #[cfg(not(feature = "zfs"))]
+                    {
+                        bail!("ZFS snapshot presence verification is not enabled in this build");
+                    }
+                }
+                SnapshotProviderKind::Btrfs => {
+                    #[cfg(feature = "btrfs")]
+                    {
+                        Box::new(ah_fs_snapshots::BtrfsProvider::new())
+                    }
+                    #[cfg(not(feature = "btrfs"))]
+                    {
+                        bail!("Btrfs snapshot presence verification is not enabled in this build");
+                    }
+                }
+                SnapshotProviderKind::Auto => {
+                    bail!("persisted snapshots cannot use the Auto provider kind");
+                }
+                SnapshotProviderKind::Disable => {
+                    bail!("persisted snapshots cannot use the Disable provider kind");
+                }
+            };
+            provider.snapshot_presence(&snapshot).map_err(anyhow::Error::from)
+        })
+        .await
+        .context("Filesystem snapshot presence worker failed")?
     }
 }
 
@@ -1564,7 +1605,7 @@ impl GcStartingPointsArgs {
     /// database populated with fixture data and custom verifier/checker
     /// implementations.
     pub async fn run_with_db(&self, db: &Database) -> Result<()> {
-        let verifier = DefaultSnapshotVerifier;
+        let verifier = ProviderSnapshotVerifier;
         let tenant = TenantContext::default();
         let checker = SessionStoreInUseChecker::new(db, &tenant);
         let image_backend =
@@ -2690,8 +2731,8 @@ pub async fn run_gc_with_image_backend(
 // Phase 1: Reconciliation sweep
 // ---------------------------------------------------------------------------
 
-/// Verify all active records against their backing snapshots via the
-/// `SnapshotVerifier`. Tombstone any whose backing snapshot is missing.
+/// Verify all active filesystem records against their backing snapshots via
+/// the `SnapshotVerifier`. Image-backed records are outside this phase.
 async fn reconciliation_sweep(
     store: &StartingPointStore,
     config: &GcConfig,
@@ -2707,19 +2748,51 @@ async fn reconciliation_sweep(
     state.retain_available(&mut active_records);
 
     for record in &active_records {
+        let backing = match record.parse_persisted_backing() {
+            Ok(backing) => backing,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "Failed to classify persisted backing for starting point {}",
+                        record.id
+                    )
+                });
+            }
+        };
+        let (snapshot_id, provider_kind, snapshot_meta) = match backing {
+            PersistedStartingPointBacking::Filesystem(StorageBackend::FsSnapshot {
+                snapshot_id,
+                provider_kind,
+                snapshot_meta,
+            }) => (snapshot_id, provider_kind, snapshot_meta),
+            PersistedStartingPointBacking::ImageArtifact { .. } => continue,
+        };
+        let snapshot = SnapshotRef {
+            id: snapshot_id,
+            label: None,
+            provider: provider_kind,
+            meta: snapshot_meta,
+        };
+        let presence = verifier.snapshot_presence(&snapshot).await.with_context(|| {
+            format!(
+                "Failed to verify filesystem backing for starting point {} with provider {:?}",
+                record.id, snapshot.provider
+            )
+        })?;
+
         if should_skip_for_in_use(record, checker).await {
             debug!(
                 "Skipping in-use starting point {} during reconciliation",
                 record.id
             );
             // Only add to skipped_in_use if it would have been affected
-            if !verifier.snapshot_exists(record).await {
+            if presence == SnapshotPresence::Missing {
                 result.skipped_in_use.push(record.id.clone());
             }
             continue;
         }
 
-        if !verifier.snapshot_exists(record).await {
+        if presence == SnapshotPresence::Missing {
             info!(
                 "Snapshot missing for starting point {}, tombstoning",
                 record.id
@@ -2731,10 +2804,57 @@ async fn reconciliation_sweep(
                 reason: "backing snapshot missing".to_string(),
             };
 
-            if !config.dry_run
-                && claim_starting_point_for_gc(store, record, result).await?.is_none()
-            {
-                continue;
+            if !config.dry_run {
+                let Some(claim) = claim_starting_point_for_gc(store, record, result).await? else {
+                    continue;
+                };
+
+                // A provider-native Missing observation can race with a
+                // restore/recreate. Confirm the exact identity after the
+                // atomic DB claim and restore that claim before returning an
+                // operational error or observing the snapshot as Present.
+                match verifier.snapshot_presence(&snapshot).await {
+                    Ok(SnapshotPresence::Missing) => {}
+                    Ok(SnapshotPresence::Present) => {
+                        let restored = store
+                            .restore_gc_claim(&record.id, &claim)
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "Failed to restore GC claim for recreated starting point {}",
+                                    record.id
+                                )
+                            })?;
+                        if !restored {
+                            bail!(
+                                "GC claim for starting point {} changed before recreated snapshot could be restored",
+                                record.id
+                            );
+                        }
+                        continue;
+                    }
+                    Err(error) => {
+                        match store.restore_gc_claim(&record.id, &claim).await {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                return Err(error.context(format!(
+                                    "Failed to restore GC claim for starting point {} after presence verification failed: exact claim could not be restored",
+                                    record.id
+                                )));
+                            }
+                            Err(restore_error) => {
+                                return Err(error.context(format!(
+                                    "Failed to restore GC claim for starting point {} after presence verification failed: {restore_error:#}",
+                                    record.id
+                                )));
+                            }
+                        }
+                        return Err(error.context(format!(
+                            "Failed to confirm missing filesystem backing for starting point {}",
+                            record.id
+                        )));
+                    }
+                }
             }
 
             state.mark_unavailable(record);
@@ -2937,11 +3057,12 @@ async fn remove_stale(
 // Phase 5: Detect and remove corrupted starting points
 // ---------------------------------------------------------------------------
 
-/// Detect and remove starting points with corrupted or incomplete metadata.
+/// Detect and remove starting points with parseable non-identity corruption.
 ///
-/// A starting point is considered corrupted if:
-/// - Its `storage_json` is empty or not valid JSON
-/// - Its `storage_json` does not contain a `snapshot_id` field
+/// Backing-identity corruption is rejected during reconciliation and the
+/// ownership row is retained. This phase may remove a record only after the
+/// typed backing contract has established which backing kind it represents.
+/// A parseable starting point is considered corrupted here if:
 /// - Its `disk_usage_bytes` is negative
 /// - Its `kind` is not one of the recognized values
 async fn remove_corrupted(
@@ -3003,10 +3124,18 @@ async fn remove_corrupted(
 ///
 /// Returns `Some(reason)` if the record is corrupted, `None` if it is valid.
 ///
+/// Reconciliation applies the typed backing parser before invoking this
+/// helper, so GC reaches this function only for parseable records. The
+/// storage-identity checks remain here for health diagnostics and direct
+/// callers; GC retains rows that fail those checks instead of deleting an
+/// ownership record whose backing cannot be identified safely.
+///
 /// This function is used by:
 /// - The GC corruption-removal phase (`ah gc starting-points`).
 /// - The health check starting-point diagnostics (`ah health --starting-points`).
 pub fn detect_corruption(record: &StartingPointRecord) -> Option<String> {
+    // Health diagnostics still report malformed storage explicitly. GC never
+    // reaches this branch because reconciliation fails closed first.
     // Check 1: storage_json must be non-empty valid JSON.
     if record.storage_json.is_empty() {
         return Some("empty storage_json".to_string());
@@ -3017,16 +3146,9 @@ pub fn detect_corruption(record: &StartingPointRecord) -> Option<String> {
         Err(_) => return Some("storage_json is not valid JSON".to_string()),
     };
 
-    // Check 2: storage_json must contain either filesystem snapshot metadata
-    // or the image-artifact ownership fields used by image-backed records.
-    if !json_contains_key(&storage, "snapshot_id") {
-        if is_valid_image_artifact_storage(&storage) {
-            return None;
-        }
-        return Some("storage_json missing snapshot_id".to_string());
-    }
-
-    // Check 3: disk_usage_bytes should not be negative.
+    // Check 2: common record fields must remain valid for either backing kind.
+    // Keep these checks before the valid-image fast path below so parseable
+    // image records cannot hide negative accounting or an unknown kind.
     if record.disk_usage_bytes < 0 {
         return Some(format!(
             "negative disk_usage_bytes ({})",
@@ -3034,10 +3156,18 @@ pub fn detect_corruption(record: &StartingPointRecord) -> Option<String> {
         ));
     }
 
-    // Check 4: kind must be a recognized value.
     let valid_kinds = ["clean-clone", "clean-build", "dirty"];
     if !valid_kinds.contains(&record.kind.as_str()) {
         return Some(format!("unrecognized kind '{}'", record.kind));
+    }
+
+    // Check 3: storage_json must contain either filesystem snapshot metadata
+    // or the image-artifact ownership fields used by image-backed records.
+    if !json_contains_key(&storage, "snapshot_id") {
+        if is_valid_image_artifact_storage(&storage) {
+            return None;
+        }
+        return Some("storage_json missing snapshot_id".to_string());
     }
 
     None
@@ -3074,10 +3204,14 @@ async fn active_image_refs(store: &StartingPointStore) -> Result<Vec<ProviderNat
         .context("Failed to list active starting points for image reconciliation")?;
     let mut refs = Vec::new();
     for record in &records {
-        if let Some(artifact) = starting_point_record_artifact(record) {
-            if artifact.kind != StartingPointArtifactKind::FilesystemSnapshot {
-                refs.push(artifact.provider_native_artifact_ref);
-            }
+        let backing = record.parse_persisted_backing().with_context(|| {
+            format!(
+                "Failed to classify persisted backing for starting point {} before image reconciliation",
+                record.id
+            )
+        })?;
+        if let PersistedStartingPointBacking::ImageArtifact { artifact } = backing {
+            refs.push(artifact.provider_native_artifact_ref);
         }
     }
     Ok(refs)
