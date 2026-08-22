@@ -41,6 +41,9 @@ use tokio::sync::{Mutex, Notify, RwLock, mpsc};
 use tokio::task::{AbortHandle, JoinSet};
 use tracing::{info, warn};
 
+use crate::enroll::bootstrap_token::{
+    BootstrapTokenIdentity, compatible_org_id, decode_bootstrap_token_identity,
+};
 use ah_enroll_config::{EnrollmentEntry, EnrollmentRegistry, EnrollmentState};
 
 /// Per-enrollment runtime telemetry surfaced via `ah enroll status`
@@ -1735,12 +1738,17 @@ pub mod production_connector {
     async fn persist_authoritative_bootstrap_identity(
         bootstrap_path: &std::path::Path,
         original: &serde_json::Value,
+        vm_id: &str,
         org_id: &str,
         project_id: Option<&str>,
         retain_token: bool,
     ) -> Result<()> {
         let mut updated = original.clone();
         let root = updated.as_object_mut().context("bootstrap.json root must be an object")?;
+        root.insert(
+            "vm_id".to_string(),
+            serde_json::Value::String(vm_id.to_string()),
+        );
         // `BootstrapPayload` serializes the stable v1 wire spelling as
         // `tenant_id`. Do not retain the short-lived `org_id` alias beside it:
         // serde correctly rejects both aliases as a duplicate field on the
@@ -1832,9 +1840,96 @@ pub mod production_connector {
         }
         let org_id = persisted_org_id(&parsed)
             .context("cannot remove bootstrap token before authoritative tenant is persisted")?;
+        let vm_id = parsed
+            .get("vm_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .context("cannot remove bootstrap token before authoritative vm_id is persisted")?;
         let project_id = parsed.get("project_id").and_then(serde_json::Value::as_str);
-        persist_authoritative_bootstrap_identity(bootstrap_path, &parsed, org_id, project_id, false)
-            .await
+        persist_authoritative_bootstrap_identity(
+            bootstrap_path,
+            &parsed,
+            vm_id,
+            org_id,
+            project_id,
+            false,
+        )
+        .await
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct ValidatedEnrollmentIdentity {
+        vm_id: String,
+        org_id: String,
+        project_id: Option<String>,
+    }
+
+    /// Bind a successful response to the exact identity scope of the submitted
+    /// single-use token. The local enrollment name never participates in this
+    /// decision: it is only a profile/routing key on the executor host.
+    fn validate_enrollment_response_identity(
+        body: &serde_json::Value,
+        token_identity: &BootstrapTokenIdentity,
+    ) -> Result<ValidatedEnrollmentIdentity> {
+        let response_vm_id = body
+            .get("vm_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .context("enrollment response missing vm_id")?;
+        anyhow::ensure!(
+            response_vm_id == token_identity.vm_id,
+            "enrollment response vm_id mismatch: token bound `{}`, got `{response_vm_id}`",
+            token_identity.vm_id
+        );
+
+        let response_org_id = compatible_org_id(body, "enrollment response")?;
+        anyhow::ensure!(
+            response_org_id == token_identity.org_id,
+            "enrollment response organization mismatch: token bound `{}`, got `{response_org_id}`",
+            token_identity.org_id
+        );
+
+        let response_project_id = match body.get("project_id") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(project_id)) if !project_id.is_empty() => {
+                Some(project_id.as_str())
+            }
+            Some(serde_json::Value::String(_)) => {
+                anyhow::bail!("enrollment response `project_id` must be non-empty when present")
+            }
+            Some(_) => anyhow::bail!("enrollment response `project_id` must be a string or null"),
+        };
+        anyhow::ensure!(
+            response_project_id == token_identity.project_id.as_deref(),
+            "enrollment response project mismatch: token bound {:?}, got {:?}",
+            token_identity.project_id,
+            response_project_id
+        );
+
+        let spiffe_id = body
+            .get("spiffe_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .context("enrollment response missing spiffe_id")?;
+        let spiffe = url::Url::parse(spiffe_id).context("parse enrollment response spiffe_id")?;
+        let expected_path = format!("/ah/executor/{}", token_identity.vm_id);
+        anyhow::ensure!(
+            spiffe.scheme() == "spiffe"
+                && spiffe.host_str().is_some_and(|host| !host.is_empty())
+                && spiffe.username().is_empty()
+                && spiffe.password().is_none()
+                && spiffe.query().is_none()
+                && spiffe.fragment().is_none()
+                && spiffe.path() == expected_path,
+            "enrollment response spiffe_id `{spiffe_id}` is not bound to token executor `{}`",
+            token_identity.vm_id
+        );
+
+        Ok(ValidatedEnrollmentIdentity {
+            vm_id: response_vm_id.to_string(),
+            org_id: response_org_id.to_string(),
+            project_id: response_project_id.map(str::to_string),
+        })
     }
 
     /// LR4 JWT redemption: read the BI2-staged bootstrap payload,
@@ -1866,11 +1961,20 @@ pub mod production_connector {
             .and_then(|v| v.as_str())
             .context("bootstrap.json has no enrollment.token (JWT)")?
             .to_string();
-        let vm_id = parsed
+        let token_identity = decode_bootstrap_token_identity(&token)
+            .context("decode executor identity from enrollment token")?;
+        let staged_vm_id = parsed
             .pointer("/vm_id")
             .and_then(|v| v.as_str())
             .context("bootstrap.json has no vm_id")?
             .to_string();
+        // Check before POSTing: a mismatched staged payload must not consume the
+        // single-use token and strand the executor without identity material.
+        anyhow::ensure!(
+            staged_vm_id == token_identity.vm_id,
+            "bootstrap vm_id mismatch: token bound `{}`, staged `{staged_vm_id}`",
+            token_identity.vm_id
+        );
 
         // Server URL is `http(s)://host:port`; tolerate trailing /.
         let base = remote_server.trim_end_matches('/');
@@ -1892,7 +1996,7 @@ pub mod production_connector {
             .json(&serde_json::json!({
                 "method": "jwt_token",
                 "proof": { "token": token },
-                "vm_id": vm_id,
+                "vm_id": token_identity.vm_id,
             }))
             .send()
             .await
@@ -1918,24 +2022,7 @@ pub mod production_connector {
             .get("ca_cert_pem")
             .and_then(|v| v.as_str())
             .context("enrollment response missing ca_cert_pem")?;
-        let org_id = body
-            .get("org_id")
-            .and_then(|v| v.as_str())
-            .filter(|value| !value.is_empty())
-            .context("enrollment response missing org_id")?
-            .to_string();
-        let response_vm_id = body
-            .get("vm_id")
-            .and_then(|v| v.as_str())
-            .context("enrollment response missing vm_id")?;
-        if response_vm_id != vm_id {
-            anyhow::bail!(
-                "enrollment response vm_id mismatch: requested `{vm_id}`, got `{response_vm_id}`"
-            );
-        }
-        let project_id =
-            body.get("project_id").and_then(|value| value.as_str()).map(str::to_string);
-
+        let authoritative_identity = validate_enrollment_response_identity(&body, &token_identity)?;
         // Persist the server-authoritative tenant before making the SVID live.
         // The gateway validates this Hello claim against the exact certificate
         // serial, so a cleartext or operator-supplied tenant can never authorize
@@ -1943,8 +2030,9 @@ pub mod production_connector {
         persist_authoritative_bootstrap_identity(
             bootstrap_path,
             &parsed,
-            &org_id,
-            project_id.as_deref(),
+            &authoritative_identity.vm_id,
+            &authoritative_identity.org_id,
+            authoritative_identity.project_id.as_deref(),
             true,
         )
         .await
@@ -1986,8 +2074,9 @@ pub mod production_connector {
         persist_authoritative_bootstrap_identity(
             bootstrap_path,
             &parsed,
-            &org_id,
-            project_id.as_deref(),
+            &authoritative_identity.vm_id,
+            &authoritative_identity.org_id,
+            authoritative_identity.project_id.as_deref(),
             false,
         )
         .await
@@ -2001,12 +2090,100 @@ pub mod production_connector {
 
     #[cfg(test)]
     mod tests {
-        use std::path::Path;
+        use std::path::{Path, PathBuf};
 
         use super::{
             identity_dir_for_bootstrap_source, persist_authoritative_bootstrap_identity,
-            remove_consumed_bootstrap_token_if_present,
+            redeem_bootstrap_jwt, remove_consumed_bootstrap_token_if_present,
+            validate_enrollment_response_identity,
         };
+        use crate::enroll::bootstrap_token::BootstrapTokenIdentity;
+
+        struct TestLog {
+            path: PathBuf,
+            file: std::fs::File,
+        }
+
+        impl TestLog {
+            fn new(name: &str) -> Self {
+                use std::io::Write as _;
+
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("system time")
+                    .as_nanos();
+                let dir = PathBuf::from("target/test-logs/ah-cli/enrollment-pool");
+                std::fs::create_dir_all(&dir).expect("create enrollment test log dir");
+                let path = dir.join(format!("{name}-{}-{stamp}.log", std::process::id()));
+                let mut file = std::fs::File::create(&path).expect("create enrollment test log");
+                writeln!(file, "test={name}").expect("write enrollment test log header");
+                Self { path, file }
+            }
+
+            fn record(&mut self, message: impl AsRef<str>) {
+                use std::io::Write as _;
+
+                writeln!(self.file, "{}", message.as_ref()).expect("write enrollment test log");
+            }
+        }
+
+        impl Drop for TestLog {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    use std::io::Write as _;
+
+                    let _ = self.file.flush();
+                    let size = std::fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "test log available at {} ({} bytes)",
+                        self.path.display(),
+                        size
+                    );
+                }
+            }
+        }
+
+        fn bootstrap_token(identity: &BootstrapTokenIdentity) -> String {
+            use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+            let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+            let payload = URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&serde_json::json!({
+                    "iss": "ah-enrollment",
+                    "aud": "ah-executors-enroll",
+                    "exp": 2_000_000_000_i64,
+                    "iat": 1_999_999_000_i64,
+                    "jti": identity.jti,
+                    "vm_id": identity.vm_id,
+                    "org_id": identity.org_id,
+                    "project_id": identity.project_id,
+                }))
+                .expect("serialize bootstrap claims"),
+            );
+            format!("{header}.{payload}.test-signature")
+        }
+
+        fn token_identity() -> BootstrapTokenIdentity {
+            BootstrapTokenIdentity {
+                vm_id: "byo-9f80f2fc51521691-gha-32583074998-1".to_string(),
+                org_id: "org-production".to_string(),
+                project_id: Some("project-from-server".to_string()),
+                jti: "single-use-http-test".to_string(),
+            }
+        }
+
+        fn valid_enrollment_response(identity: &BootstrapTokenIdentity) -> serde_json::Value {
+            serde_json::json!({
+                "cert_pem": "test-cert",
+                "key_pem": "test-key",
+                "ca_cert_pem": "test-ca",
+                "spiffe_id": format!("spiffe://exec.agent-harbor.test/ah/executor/{}", identity.vm_id),
+                "org_id": identity.org_id,
+                "project_id": "project-from-server",
+                "vm_id": identity.vm_id,
+            })
+        }
 
         #[test]
         fn bootstrap_redeemed_identity_dir_uses_enrollment_state_tree() {
@@ -2061,6 +2238,7 @@ pub mod production_connector {
             persist_authoritative_bootstrap_identity(
                 &path,
                 &original,
+                "byo-authoritative-id",
                 "tenant-from-server",
                 Some("project-from-server"),
                 true,
@@ -2076,6 +2254,7 @@ pub mod production_connector {
                 &tokio::fs::read(&path).await.expect("read persisted bootstrap"),
             )
             .expect("parse persisted bootstrap");
+            assert_eq!(persisted["vm_id"], "byo-authoritative-id");
             assert_eq!(persisted["tenant_id"], "tenant-from-server");
             assert!(
                 persisted.get("org_id").is_none(),
@@ -2148,6 +2327,346 @@ pub mod production_connector {
                 "the server-authoritative legacy alias must win migration"
             );
             assert!(persisted.get("org_id").is_none());
+        }
+
+        #[test]
+        fn enrollment_response_identity_rejects_unrelated_tenant_qualified_ids() {
+            let mut log =
+                TestLog::new("enrollment_response_identity_rejects_unrelated_tenant_qualified_ids");
+            let identity = token_identity();
+            let valid = valid_enrollment_response(&identity);
+            assert_eq!(
+                validate_enrollment_response_identity(&valid, &identity).unwrap().vm_id,
+                identity.vm_id
+            );
+
+            let mut unrelated_executor = valid.clone();
+            unrelated_executor["vm_id"] =
+                serde_json::json!("byo-aaaaaaaaaaaaaaaa-gha-32583074998-1");
+            unrelated_executor["spiffe_id"] = serde_json::json!(
+                "spiffe://exec.agent-harbor.test/ah/executor/byo-aaaaaaaaaaaaaaaa-gha-32583074998-1"
+            );
+            let error =
+                validate_enrollment_response_identity(&unrelated_executor, &identity).unwrap_err();
+            log.record(format!("unrelated_executor_error={error:#}"));
+            assert!(error.to_string().contains("token bound"), "{error:#}");
+
+            let mut unrelated_org = valid.clone();
+            unrelated_org["org_id"] = serde_json::json!("org-hostile");
+            let error =
+                validate_enrollment_response_identity(&unrelated_org, &identity).unwrap_err();
+            log.record(format!("unrelated_org_error={error:#}"));
+            assert!(
+                error.to_string().contains("organization mismatch"),
+                "{error:#}"
+            );
+
+            let mut unrelated_spiffe = valid.clone();
+            unrelated_spiffe["spiffe_id"] = serde_json::json!(
+                "spiffe://exec.agent-harbor.test/ah/executor/byo-bbbbbbbbbbbbbbbb-gha-32583074998-1"
+            );
+            let error =
+                validate_enrollment_response_identity(&unrelated_spiffe, &identity).unwrap_err();
+            log.record(format!("unrelated_spiffe_error={error:#}"));
+            assert!(error.to_string().contains("not bound"), "{error:#}");
+
+            let mut unrelated_project = valid.clone();
+            unrelated_project["project_id"] = serde_json::json!("project-hostile");
+            let error =
+                validate_enrollment_response_identity(&unrelated_project, &identity).unwrap_err();
+            log.record(format!("unrelated_project_error={error:#}"));
+            assert!(error.to_string().contains("project mismatch"), "{error:#}");
+
+            let mut org_scoped_identity = identity.clone();
+            org_scoped_identity.project_id = None;
+            let mut org_scoped_response = valid.clone();
+            org_scoped_response["project_id"] = serde_json::Value::Null;
+            assert!(
+                validate_enrollment_response_identity(&org_scoped_response, &org_scoped_identity)
+                    .is_ok(),
+                "an explicitly null response project must match a token with no project scope"
+            );
+
+            let mut legacy_response = valid.clone();
+            legacy_response.as_object_mut().expect("response object").remove("org_id");
+            legacy_response["tenant_id"] = serde_json::json!("org-production");
+            assert!(
+                validate_enrollment_response_identity(&legacy_response, &identity).is_ok(),
+                "the deployed tenant_id response spelling remains compatible"
+            );
+
+            let mut matching_aliases = valid.clone();
+            matching_aliases["tenant_id"] = serde_json::json!("org-production");
+            assert!(
+                validate_enrollment_response_identity(&matching_aliases, &identity).is_ok(),
+                "matching current and compatibility organization spellings are unambiguous"
+            );
+
+            let mut conflicting_alias = valid.clone();
+            conflicting_alias["tenant_id"] = serde_json::json!("org-hostile");
+            let error =
+                validate_enrollment_response_identity(&conflicting_alias, &identity).unwrap_err();
+            log.record(format!("conflicting_alias_error={error:#}"));
+            assert!(
+                error.to_string().contains("conflicting `org_id`"),
+                "{error:#}"
+            );
+
+            let mut empty_current_alias = valid;
+            empty_current_alias["org_id"] = serde_json::json!("");
+            empty_current_alias["tenant_id"] = serde_json::json!("org-production");
+            let error =
+                validate_enrollment_response_identity(&empty_current_alias, &identity).unwrap_err();
+            log.record(format!("empty_current_alias_error={error:#}"));
+            assert!(error.to_string().contains("must be non-empty"), "{error:#}");
+        }
+
+        #[tokio::test]
+        async fn staged_vm_id_mismatch_does_not_consume_token() {
+            use std::sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            };
+
+            let mut log = TestLog::new("staged_vm_id_mismatch_does_not_consume_token");
+            let identity = token_identity();
+            let request_count = Arc::new(AtomicUsize::new(0));
+            let captured_count = Arc::clone(&request_count);
+            let app = axum::Router::new().route(
+                "/api/v1/executors/enroll",
+                axum::routing::post(move || {
+                    let captured_count = Arc::clone(&captured_count);
+                    async move {
+                        captured_count.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(serde_json::json!({}))
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind non-consumption test server");
+            let base_url = format!("http://{}", listener.local_addr().expect("server address"));
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.expect("serve non-consumption test response");
+            });
+
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let bootstrap_path = tmp.path().join("bootstrap.json");
+            let token = bootstrap_token(&identity);
+            let original = serde_json::json!({
+                "vm_id": "production-smoke",
+                "enrollment": { "token": token }
+            });
+            tokio::fs::write(
+                &bootstrap_path,
+                serde_json::to_vec(&original).expect("serialize bootstrap"),
+            )
+            .await
+            .expect("write bootstrap");
+            let identity_dir = tmp.path().join("identity");
+            let cert_path = identity_dir.join("cert.pem");
+            let key_path = identity_dir.join("key.pem");
+            let ca_path = identity_dir.join("ca.pem");
+
+            let error = redeem_bootstrap_jwt(
+                &bootstrap_path,
+                &base_url,
+                &identity_dir,
+                &cert_path,
+                &key_path,
+                &ca_path,
+            )
+            .await
+            .unwrap_err();
+            log.record(format!("error={error:#}"));
+            assert!(
+                error.to_string().contains("bootstrap vm_id mismatch"),
+                "{error:#}"
+            );
+            assert_eq!(
+                request_count.load(Ordering::SeqCst),
+                0,
+                "identity mismatch must fail before the single-use POST"
+            );
+            let persisted: serde_json::Value = serde_json::from_slice(
+                &tokio::fs::read(&bootstrap_path).await.expect("read bootstrap"),
+            )
+            .expect("parse bootstrap");
+            log.record(format!("persisted={persisted}"));
+            assert_eq!(persisted, original);
+            assert!(persisted["enrollment"].get("token").is_some());
+            assert!(!identity_dir.exists(), "no SVID path may be published");
+
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn redemption_uses_token_identity_not_local_enrollment_profile() {
+            use std::sync::{Arc, Mutex};
+
+            let mut log =
+                TestLog::new("redemption_uses_token_identity_not_local_enrollment_profile");
+            let identity = token_identity();
+            let response_identity = identity.clone();
+            let request = Arc::new(Mutex::new(None));
+            let captured_request = Arc::clone(&request);
+            let app = axum::Router::new().route(
+                "/api/v1/executors/enroll",
+                axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let captured_request = Arc::clone(&captured_request);
+                    let response_identity = response_identity.clone();
+                    async move {
+                        *captured_request.lock().expect("request capture lock") = Some(body);
+                        axum::Json(valid_enrollment_response(&response_identity))
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind enrollment test server");
+            let base_url = format!("http://{}", listener.local_addr().expect("server address"));
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.expect("serve enrollment response");
+            });
+
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let local_profile_dir = tmp.path().join("production-smoke");
+            tokio::fs::create_dir_all(&local_profile_dir)
+                .await
+                .expect("create local profile dir");
+            let bootstrap_path = local_profile_dir.join("bootstrap.json");
+            let token = bootstrap_token(&identity);
+            tokio::fs::write(
+                &bootstrap_path,
+                serde_json::to_vec(&serde_json::json!({
+                    "vm_id": identity.vm_id,
+                    "enrollment": { "token": token }
+                }))
+                .expect("serialize bootstrap"),
+            )
+            .await
+            .expect("write bootstrap");
+            let identity_dir = local_profile_dir.join("identity");
+            let cert_path = identity_dir.join("cert.pem");
+            let key_path = identity_dir.join("key.pem");
+            let ca_path = identity_dir.join("ca.pem");
+
+            redeem_bootstrap_jwt(
+                &bootstrap_path,
+                &base_url,
+                &identity_dir,
+                &cert_path,
+                &key_path,
+                &ca_path,
+            )
+            .await
+            .expect("token-bound tenant-qualified identity should complete redemption");
+
+            let sent = request
+                .lock()
+                .expect("request capture lock")
+                .clone()
+                .expect("captured enrollment request");
+            log.record(format!("request={sent}"));
+            assert_eq!(sent["vm_id"], identity.vm_id);
+            let persisted: serde_json::Value = serde_json::from_slice(
+                &tokio::fs::read(&bootstrap_path).await.expect("read bootstrap"),
+            )
+            .expect("parse bootstrap");
+            log.record(format!("persisted={persisted}"));
+            assert_eq!(persisted["vm_id"], identity.vm_id);
+            assert_eq!(persisted["tenant_id"], identity.org_id);
+            assert_eq!(persisted["project_id"], "project-from-server");
+            assert!(persisted["enrollment"].get("token").is_none());
+            assert_eq!(
+                tokio::fs::read_to_string(cert_path).await.unwrap(),
+                "test-cert"
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(key_path).await.unwrap(),
+                "test-key"
+            );
+            assert_eq!(tokio::fs::read_to_string(ca_path).await.unwrap(), "test-ca");
+
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn hostile_enrollment_response_keeps_token_and_publishes_no_svid() {
+            let mut log =
+                TestLog::new("hostile_enrollment_response_keeps_token_and_publishes_no_svid");
+            let identity = token_identity();
+            let response_identity = identity.clone();
+            let app = axum::Router::new().route(
+                "/api/v1/executors/enroll",
+                axum::routing::post(move || {
+                    let response_identity = response_identity.clone();
+                    async move {
+                        let mut response = valid_enrollment_response(&response_identity);
+                        response["vm_id"] =
+                            serde_json::json!("byo-aaaaaaaaaaaaaaaa-gha-32583074998-1");
+                        response["spiffe_id"] = serde_json::json!(
+                            "spiffe://exec.agent-harbor.test/ah/executor/byo-aaaaaaaaaaaaaaaa-gha-32583074998-1"
+                        );
+                        axum::Json(response)
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind hostile enrollment test server");
+            let base_url = format!("http://{}", listener.local_addr().expect("server address"));
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.expect("serve hostile enrollment response");
+            });
+
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let bootstrap_path = tmp.path().join("bootstrap.json");
+            let token = bootstrap_token(&identity);
+            let original = serde_json::json!({
+                "vm_id": identity.vm_id,
+                "enrollment": { "token": token }
+            });
+            tokio::fs::write(
+                &bootstrap_path,
+                serde_json::to_vec(&original).expect("serialize bootstrap"),
+            )
+            .await
+            .expect("write bootstrap");
+            let identity_dir = tmp.path().join("identity");
+            let cert_path = identity_dir.join("cert.pem");
+            let key_path = identity_dir.join("key.pem");
+            let ca_path = identity_dir.join("ca.pem");
+
+            let error = redeem_bootstrap_jwt(
+                &bootstrap_path,
+                &base_url,
+                &identity_dir,
+                &cert_path,
+                &key_path,
+                &ca_path,
+            )
+            .await
+            .unwrap_err();
+            log.record(format!("error={error:#}"));
+            assert!(error.to_string().contains("token bound"), "{error:#}");
+
+            let persisted: serde_json::Value = serde_json::from_slice(
+                &tokio::fs::read(&bootstrap_path).await.expect("read bootstrap"),
+            )
+            .expect("parse bootstrap");
+            log.record(format!("persisted={persisted}"));
+            assert_eq!(
+                persisted, original,
+                "a rejected response must not rewrite bootstrap state"
+            );
+            assert!(persisted["enrollment"].get("token").is_some());
+            assert!(
+                !identity_dir.exists(),
+                "a rejected response must publish no SVID files"
+            );
+
+            server.abort();
         }
     }
 }
