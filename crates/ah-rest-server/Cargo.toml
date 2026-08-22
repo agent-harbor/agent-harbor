@@ -231,13 +231,18 @@ rust-embed = { workspace = true }
 ureq = { workspace = true }
 
 # Serialization
-serde = { workspace = true }
-serde_json = { workspace = true }
 # The ONE JSON Schema engine on the server: `submitResult` and `ask` share it
 # (see `crate::output_schema`). Pinned to the same 0.29 line as
 # `ah-rest-api-contract` / `ah-domain-types` / `ah-plugin-protocol` so a document
 # accepted by one surface cannot be rejected by another over dialect drift.
+#
+# Kept at the group's sorted position (ahead of `serde`) ON PURPOSE: `cargo-sort`
+# moves the entry here regardless, and when it does it leaves this comment block
+# behind and drops it. Sitting where the sorter already wants it is what lets the
+# rationale survive `prek run`.
 jsonschema = "0.29"
+serde = { workspace = true }
+serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 ssz = { package = "ethereum_ssz", version = "0.8" }
 tempfile = { workspace = true }
