@@ -11,6 +11,7 @@
 //! [`control_protocol`]; the daemon side is in
 //! `crate::server::enrollment_agent`.
 
+pub(crate) mod bootstrap_token;
 pub mod control_protocol;
 pub mod daemon_config;
 pub mod paths;
@@ -281,10 +282,12 @@ async fn run_install(paths: &paths::EnrollmentPaths, args: InstallArgs) -> Resul
 
 fn write_bootstrap_source(
     paths: &paths::EnrollmentPaths,
-    executor_id: &str,
+    enrollment_name: &str,
     token: &str,
 ) -> Result<PathBuf> {
-    let dir = paths.per_enrollment_dir(executor_id);
+    let token_identity = bootstrap_token::decode_bootstrap_token_identity(token)
+        .context("validate executor bootstrap token identity")?;
+    let dir = paths.per_enrollment_dir(enrollment_name);
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     #[cfg(unix)]
     {
@@ -295,7 +298,10 @@ fn write_bootstrap_source(
     let path = dir.join("bootstrap.json");
     let tmp = dir.join(format!(".bootstrap.json.{}.tmp", uuid::Uuid::new_v4()));
     let payload = serde_json::json!({
-        "vm_id": executor_id,
+        // `enrollment_name` is a local profile key. The token's `vm_id` is
+        // the server-authoritative executor identity and is what the QUIC
+        // Hello must later present alongside the issued SVID.
+        "vm_id": token_identity.vm_id,
         "enrollment": { "token": token },
     });
     let mut options = fs::OpenOptions::new();
@@ -584,11 +590,75 @@ fn println_line(line: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
     use super::control_protocol::{EnrollmentStatus, EnrollmentStatusState};
     use super::{
         format_enrollment_list_line, format_enrollment_status_line, write_bootstrap_source,
     };
     use crate::enroll::paths::EnrollmentPaths;
+
+    struct TestLog {
+        path: PathBuf,
+        file: std::fs::File,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            use std::io::Write as _;
+
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time")
+                .as_nanos();
+            let dir = PathBuf::from("target/test-logs/ah-cli/enroll");
+            std::fs::create_dir_all(&dir).expect("create enrollment CLI test log dir");
+            let path = dir.join(format!("{name}-{}-{stamp}.log", std::process::id()));
+            let mut file = std::fs::File::create(&path).expect("create enrollment CLI test log");
+            writeln!(file, "test={name}").expect("write enrollment CLI test log header");
+            Self { path, file }
+        }
+
+        fn record(&mut self, message: impl AsRef<str>) {
+            use std::io::Write as _;
+
+            writeln!(self.file, "{}", message.as_ref()).expect("write enrollment CLI test log");
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write as _;
+
+                let _ = self.file.flush();
+                let size = std::fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "test log available at {} ({} bytes)",
+                    self.path.display(),
+                    size
+                );
+            }
+        }
+    }
+
+    fn bootstrap_token(vm_id: &str, org_claim: (&str, &str)) -> String {
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+        let mut claims = serde_json::json!({
+            "iss": "ah-enrollment",
+            "aud": "ah-executors-enroll",
+            "exp": 2_000_000_000_i64,
+            "iat": 1_999_999_000_i64,
+            "jti": "single-use-test-jti",
+            "vm_id": vm_id,
+        });
+        claims[org_claim.0] = serde_json::json!(org_claim.1);
+        let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
+        format!("{header}.{payload}.test-signature")
+    }
 
     #[test]
     fn enrollment_status_output_includes_last_error() {
@@ -618,16 +688,31 @@ mod tests {
 
     #[test]
     fn bootstrap_token_is_staged_outside_registry_with_private_permissions() {
+        let mut log =
+            TestLog::new("bootstrap_token_is_staged_outside_registry_with_private_permissions");
         let tmp = tempfile::tempdir().unwrap();
         let paths = EnrollmentPaths {
             state_dir: tmp.path().join("state"),
             control_socket: tmp.path().join("control.sock"),
         };
-        let path = write_bootstrap_source(&paths, "executor-a", "single-use-secret").unwrap();
+        let token = bootstrap_token(
+            "byo-9f80f2fc51521691-gha-32583074998-1",
+            ("tenant_id", "tenant-production"),
+        );
+        let path = write_bootstrap_source(&paths, "production-smoke", &token).unwrap();
         let value: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(value["vm_id"], "executor-a");
-        assert_eq!(value["enrollment"]["token"], "single-use-secret");
+        log.record(format!("path={} payload={value}", path.display()));
+        assert_eq!(
+            value["vm_id"], "byo-9f80f2fc51521691-gha-32583074998-1",
+            "the server-authoritative token identity, not the local profile name, drives Hello"
+        );
+        assert_eq!(value["enrollment"]["token"], token);
+        assert_eq!(
+            path.parent().and_then(std::path::Path::file_name),
+            Some(std::ffi::OsStr::new("production-smoke")),
+            "the local enrollment name remains the on-disk profile key"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
