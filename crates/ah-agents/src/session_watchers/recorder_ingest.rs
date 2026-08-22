@@ -1387,11 +1387,31 @@ fn declared_gemini_metadata(path: &Path) -> NativeSessionFileMetadata {
     let Some(project_root) = single_line_utf8(&marker_bytes) else {
         return NativeSessionFileMetadata::default();
     };
-    let project_root = PathBuf::from(project_root);
-    if !project_root.is_absolute() || !native_path_is_canonical(&project_root) {
+    let marker_project_root = PathBuf::from(project_root);
+    if !marker_project_root.is_absolute() {
         return NativeSessionFileMetadata::default();
     }
-    let Some(project_root_text) = project_root.to_str() else {
+    let Some(project_root_text) = marker_project_root.to_str() else {
+        return NativeSessionFileMetadata::default();
+    };
+    // The marker is written by Gemini's `normalizePath()`, which CASE-FOLDS on
+    // Windows and macOS (see `crate::gemini::gemini_project_key`). Requiring the
+    // raw marker to be byte-identical to the canonical path therefore rejects
+    // every Windows/macOS transcript: `\\?\`-stripped canonicalization returns
+    // the real, mixed-case spelling. Prove ownership the way Gemini itself
+    // establishes it instead — resolve the marker and require it to normalize
+    // back to exactly this marker text. On Linux `normalizePath` is the identity
+    // so this stays the previous "fully-resolved absolute path" requirement.
+    let Ok(project_root) = dunce::canonicalize(&marker_project_root) else {
+        return NativeSessionFileMetadata::default();
+    };
+    if crate::gemini::gemini_project_key(&project_root) != project_root_text {
+        return NativeSessionFileMetadata::default();
+    }
+    // Gemini hashes the UN-normalized project root (`Storage.getFilePathHash`
+    // over `Storage.getProjectRoot()`), so the transcript's `projectHash` is
+    // taken over the REAL-cased path even where the registry key is folded.
+    let Some(real_project_root_text) = project_root.to_str() else {
         return NativeSessionFileMetadata::default();
     };
 
@@ -1431,7 +1451,7 @@ fn declared_gemini_metadata(path: &Path) -> NativeSessionFileMetadata {
         return NativeSessionFileMetadata::default();
     }
 
-    let expected_hash = format!("{:x}", Sha256::digest(project_root_text.as_bytes()));
+    let expected_hash = format!("{:x}", Sha256::digest(real_project_root_text.as_bytes()));
     if header.get("projectHash").and_then(serde_json::Value::as_str) != Some(expected_hash.as_str())
     {
         return NativeSessionFileMetadata::default();
@@ -3216,10 +3236,14 @@ mod tests {
             + "\n"
     }
 
+    /// Write the project registry and `.project_root` marker the way REAL
+    /// Gemini writes them: both are keyed by `normalizePath()`, which case-folds
+    /// on Windows and macOS. `std::fs::canonicalize` would produce the `\\?\`
+    /// verbatim spelling on Windows, which no Gemini build ever writes and which
+    /// would make this fixture prove the wrong thing.
     fn write_gemini_project_state(home: &Path, workspace: &Path, slug: &str) -> Result<PathBuf> {
-        let workspace =
-            workspace.canonicalize().context("canonicalize Gemini fixture workspace")?;
-        let workspace_text = workspace.to_str().context("UTF-8 Gemini fixture workspace")?;
+        let workspace_text = crate::gemini::gemini_project_key(workspace);
+        let workspace_text = workspace_text.as_str();
         let project_dir = home.join(".gemini/tmp").join(slug);
         std::fs::create_dir_all(project_dir.join("chats"))
             .context("create Gemini fixture chats")?;
@@ -3243,8 +3267,12 @@ mod tests {
         user: &str,
         assistant: &str,
     ) -> Result<PathBuf> {
+        // `projectHash` is `sha256(Storage.getProjectRoot())` over the
+        // UN-normalized cwd — the real-cased path, NOT the case-folded registry
+        // key and NOT the `\\?\` verbatim form. `dunce` keeps the ordinary
+        // Windows spelling while still resolving symlinks for macOS.
         let workspace =
-            workspace.canonicalize().context("canonicalize Gemini session workspace")?;
+            dunce::canonicalize(workspace).context("canonicalize Gemini session workspace")?;
         let workspace_text = workspace.to_str().context("UTF-8 Gemini session workspace")?;
         let started_at = chrono::Utc::now();
         let session_path = project_dir.join("chats").join(format!(
@@ -3466,8 +3494,11 @@ mod tests {
                 && is_native_session_file(&session, &AgentType::Gemini)
                 && owned.as_ref().and_then(|metadata| metadata.session_id.as_deref())
                     == Some(session_id.to_string().as_str())
+                // The ingest reports the REAL-cased ordinary spelling, not the
+                // case-folded registry key and not `std::fs::canonicalize`'s
+                // Windows verbatim (`\\?\`-prefixed) form.
                 && owned.as_ref().and_then(|metadata| metadata.cwd.as_deref())
-                    == Some(workspace.canonicalize()?.as_path())
+                    == Some(dunce::canonicalize(&workspace)?.as_path())
                 && foreign.is_none(),
             "Gemini recorder metadata did not enforce the current project ownership chain; {}",
             log.failure_hint()

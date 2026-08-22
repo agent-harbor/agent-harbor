@@ -30,9 +30,14 @@
 
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::native_tui_harness::{
-    CLAUDE_NATIVE_SMOKE_MODEL, CODEX_NATIVE_SMOKE_MODEL, GEMINI_NATIVE_SMOKE_MODEL,
-    NativeTuiHarnessBuilder, QWEN_NATIVE_SMOKE_MODEL,
+    CLAUDE_NATIVE_SMOKE_MODEL, CODEX_NATIVE_SMOKE_MODEL, NativeTuiHarnessBuilder,
+    QWEN_NATIVE_SMOKE_MODEL,
 };
+// Only the Nix-hosted Gemini pin puts the selected model on the wire verbatim,
+// so only that arm names the selection constant. See
+// `PinnedGeminiPackage::wire_model`.
+#[cfg(unix)]
+use acp_client_runs_scenario::native_tui_harness::GEMINI_NATIVE_SMOKE_MODEL;
 use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness};
 use acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch;
 use ah_core::agent_paths::{goose_isolated_path_root, goose_sessions_db_path_under_path_root};
@@ -133,6 +138,29 @@ struct QwenSessionState {
 struct PinnedGeminiPackage {
     version: String,
     launch: ResolvedAgentLaunch,
+    /// The model this build puts ON THE WIRE for the pinned
+    /// `--model GEMINI_NATIVE_SMOKE_MODEL` selection.
+    ///
+    /// Gemini routes every request through `ModelRouterService` before sending
+    /// it, and its `resolveModel()` REWRITES an explicitly requested model:
+    ///
+    /// ```js
+    /// if (useGemini3_5Flash && isFlashModel(resolved) && normalizedModel !== PREVIEW_GEMINI_FLASH_MODEL) {
+    ///   return DEFAULT_GEMINI_FLASH_MODEL;
+    /// }
+    /// ```
+    ///
+    /// so gemini-cli 0.50.0 sends `gemini-3.5-flash` for the pinned
+    /// `gemini-2.5-flash` selection, while still displaying the selection in its
+    /// composer footer (verified first-hand: footer `/model gemini-2.5-flash`,
+    /// captured proxy request `"model": "gemini-3.5-flash"`). gemini-cli 0.40.1
+    /// predates that rewrite and sends the selection verbatim.
+    ///
+    /// This is per-host for the same reason [`Self::version`] is: the pinned
+    /// build differs between a Nix shell and the Windows DIY sync. It stays an
+    /// EXACT expected value on both — a build whose routing changes must fail
+    /// this assertion, not slip past it.
+    wire_model: &'static str,
 }
 
 /// The exact Qwen build a live test is allowed to drive.
@@ -366,6 +394,27 @@ fn unique_nix_agent_version_pin(key: &str, log: &PersistentTestLog) -> Result<St
         log.failure_hint()
     );
     Ok(pins.into_iter().next().expect("validated exactly one pin"))
+}
+
+/// Copilot's dev-shell build is pinned differently per host, exactly like
+/// Gemini's: a Nix shell serves `pkgs.github-copilot-cli` from the pinned
+/// nixpkgs, while the Windows DIY sync installs the `copilot-default` pin from
+/// `nix/agent-versions.nix`. Both arms are a hard pin — neither accepts
+/// "whatever is on PATH" — and reading the Windows arm out of the repo's own pin
+/// file makes an install that has drifted (or SELF-UPDATED in place, which is
+/// what Copilot's auto-updater does) a visible failure rather than a silently
+/// different build behind a version-pinned test.
+#[cfg(unix)]
+const VERIFIED_COPILOT_VERSION: &str = "1.0.40";
+
+#[cfg(unix)]
+fn pinned_copilot_version(_log: &PersistentTestLog) -> Result<String> {
+    Ok(VERIFIED_COPILOT_VERSION.to_string())
+}
+
+#[cfg(windows)]
+fn pinned_copilot_version(log: &PersistentTestLog) -> Result<String> {
+    unique_nix_agent_version_pin("copilot-default", log)
 }
 
 /// Windows: the DIY-sync install directory holding `version` of `agent`, taken
@@ -833,6 +882,9 @@ fn current_packaged_gemini(log: &PersistentTestLog) -> Result<PinnedGeminiPackag
     Ok(PinnedGeminiPackage {
         version: VERIFIED_GEMINI_VERSION.to_string(),
         launch: ResolvedAgentLaunch::native(canonical),
+        // 0.40.1 predates the flash-model rewrite; the selection reaches the
+        // wire verbatim. See `PinnedGeminiPackage::wire_model`.
+        wire_model: GEMINI_NATIVE_SMOKE_MODEL,
     })
 }
 
@@ -858,7 +910,14 @@ fn current_packaged_gemini(log: &PersistentTestLog) -> Result<PinnedGeminiPackag
     })?;
     assert_windows_pinned_launch_binds("Gemini", &version, &install_dir, &launch, log)?;
     assert_windows_path_tool_is_pinned_launch("Gemini", "gemini", &version, &launch, log)?;
-    Ok(PinnedGeminiPackage { version, launch })
+    // The `gemini-default` pin is 0.50.0, whose `resolveModel()` rewrites the
+    // pinned flash selection on the wire. See `PinnedGeminiPackage::wire_model`.
+    let wire_model = "gemini-3.5-flash";
+    Ok(PinnedGeminiPackage {
+        version,
+        launch,
+        wire_model,
+    })
 }
 
 fn gemini_value_text(value: &serde_json::Value) -> String {
@@ -906,9 +965,13 @@ fn read_current_gemini_session_states(workspace: &Path) -> Result<Vec<GeminiSess
         .get("projects")
         .and_then(serde_json::Value::as_object)
         .context("Gemini project registry omitted projects object")?;
-    let workspace_key = canonical_workspace
-        .to_str()
-        .context("canonical Gemini workspace was not UTF-8")?;
+    // Gemini keys its registry (and writes its `.project_root` marker) through
+    // its own `normalizePath()`, which CASE-FOLDS the absolute path on Windows
+    // and macOS. Looking the workspace up with the real-cased canonical spelling
+    // misses on those platforms and reports "Gemini registry omitted the
+    // canonical workspace" — see `ah_agents::gemini::gemini_project_key`.
+    let workspace_key = ah_agents::gemini::gemini_project_key(&canonical_workspace);
+    let workspace_key = workspace_key.as_str();
     let project_slug = projects
         .get(workspace_key)
         .and_then(serde_json::Value::as_str)
@@ -1061,7 +1124,13 @@ fn assert_current_gemini_session(
     let workspace_text = canonical_workspace
         .to_str()
         .context("canonical Gemini workspace was not UTF-8")?;
+    // Two DIFFERENT spellings of the same workspace, and they must not be
+    // swapped. `projectHash` is `sha256(Storage.getProjectRoot())` over the
+    // UN-normalized cwd, i.e. the real-cased path; the `.project_root` marker is
+    // written through Gemini's `normalizePath()`, which case-folds on Windows
+    // and macOS. See `ah_agents::gemini::gemini_project_key`.
     let expected_hash = format!("{:x}", Sha256::digest(workspace_text.as_bytes()));
+    let expected_marker = ah_agents::gemini::gemini_project_key(&canonical_workspace);
     let session_id = state
         .metadata
         .get("sessionId")
@@ -1076,7 +1145,7 @@ fn assert_current_gemini_session(
     anyhow::ensure!(
         state.path.starts_with(canonical_workspace.join(".gemini/tmp"))
             && !state.project_slug.is_empty()
-            && state.project_marker == workspace_text
+            && state.project_marker == expected_marker
             && state.metadata["projectHash"] == expected_hash
             && state.metadata["kind"] == "main"
             && file_name.starts_with("session-")
@@ -1106,6 +1175,7 @@ fn assert_current_gemini_session(
 fn assert_gemini_normalized_provider_request(
     contents: &str,
     expected_version: &str,
+    expected_wire_model: &str,
     log: &PersistentTestLog,
 ) -> Result<()> {
     let requests = contents
@@ -1150,7 +1220,7 @@ fn assert_gemini_normalized_provider_request(
                     && request["client_format"] == "OpenAI"
                     && request["scenario"] == "unknown"
                     && request["api_key"] == "test-session"
-                    && body["model"] == GEMINI_NATIVE_SMOKE_MODEL
+                    && body["model"] == expected_wire_model
                     && body.as_object().is_some_and(|body| {
                         let keys = body
                             .keys()
@@ -2662,7 +2732,12 @@ async fn live_gemini_direct_pty_projects_owned_session_twice() -> Result<()> {
                 log.failure_hint()
             )
         })?;
-        assert_gemini_normalized_provider_request(&request_log, &packaged_gemini.version, &log)?;
+        assert_gemini_normalized_provider_request(
+            &request_log,
+            &packaged_gemini.version,
+            packaged_gemini.wire_model,
+            &log,
+        )?;
         assert_gemini_native_provider_route(&proxy_process_log, &log)?;
         assert_current_gemini_session(&session_states, temp.path(), &log)?;
         anyhow::ensure!(
@@ -2783,7 +2858,12 @@ async fn live_gemini_owned_session_is_captured_in_ahr() -> Result<()> {
         )
     })?;
     let ahr_events = ahr_result?;
-    assert_gemini_normalized_provider_request(&request_log, &packaged_gemini.version, &log)?;
+    assert_gemini_normalized_provider_request(
+        &request_log,
+        &packaged_gemini.version,
+        packaged_gemini.wire_model,
+        &log,
+    )?;
     assert_gemini_native_provider_route(&proxy_process_log, &log)?;
     assert_current_gemini_session(&session_states, temp.path(), &log)?;
     anyhow::ensure!(
@@ -3823,14 +3903,31 @@ async fn live_copilot_direct_pty_send_prompt_projects_session_events() -> Result
     // fallible result until after cleanup so failures cannot leak the real CLI
     // or mock proxy process.
     let session_states_before_cleanup = read_copilot_session_states(&session_root);
+    // The version the harness PROVED the launched Copilot to be, resolved by
+    // running that exact launch under the exact isolated environment it is
+    // driven in. Copilot re-execs the highest build it finds in any of its
+    // package caches, so this — not the install directory's name — is what the
+    // test actually drove.
+    let launched_copilot_version = harness.copilot_version();
+    let pinned_copilot_version = pinned_copilot_version(&log)?;
     let evidence_log_result = log.append(format!(
         "session_states_before_cleanup={session_states_before_cleanup:#?}\n\
+         launched_copilot_version={launched_copilot_version:?}\n\
+         pinned_copilot_version={pinned_copilot_version}\n\
          drive_result={drive_result:#?}"
     ));
     let cleanup_result = harness.cleanup().await;
     let cleanup_log_result = log.append(format!("cleanup_result={cleanup_result:#?}"));
     evidence_log_result?;
     cleanup_log_result?;
+    anyhow::ensure!(
+        launched_copilot_version.as_deref() == Some(pinned_copilot_version.as_str()),
+        "the driven Copilot was not the pinned {pinned_copilot_version} build: \
+         {launched_copilot_version:?}. Copilot self-updates its package cache in place, so \
+         re-install the pin (scripts\\windows-devenv\\windows-diy-sync.ps1 on Windows) rather \
+         than accepting the drifted build; {}",
+        log.failure_hint()
+    );
 
     let events = drive_result
         .with_context(|| {
@@ -3877,7 +3974,7 @@ async fn live_copilot_direct_pty_send_prompt_projects_session_events() -> Result
         state.event_count == 7
             && state.session_start["sessionId"] == persisted_session_id
             && state.session_start["producer"] == "copilot-agent"
-            && state.session_start["copilotVersion"] == "1.0.40"
+            && state.session_start["copilotVersion"] == pinned_copilot_version.as_str()
             && state.session_start["context"]["cwd"] == temp.path().to_string_lossy().as_ref(),
         "unexpected packaged Copilot session.start metadata: {:#?}; {}",
         state.session_start,

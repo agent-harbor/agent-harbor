@@ -16,6 +16,47 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use tracing::{debug, info, warn};
 
+/// Spell `workspace` exactly the way Gemini CLI keys its project registry and
+/// its per-project `.project_root` ownership marker.
+///
+/// Gemini CLI's `ProjectRegistry` runs every project path through a
+/// `normalizePath()` helper before it is used as a `~/.gemini/projects.json`
+/// key, as the content of `~/.gemini/tmp/<slug>/.project_root`, and as the
+/// `~/.gemini/history/<slug>/.project_root` marker. Verified first-hand against
+/// the bundled `@google/gemini-cli` 0.50.0 sources:
+///
+/// ```js
+/// function normalizePath(p) {
+///   const absolute = toAbsolutePath(p);
+///   const platform = process.platform;
+///   const isCaseInsensitive = platform === "win32" || platform === "darwin";
+///   return isCaseInsensitive ? absolute.toLowerCase() : absolute;
+/// }
+/// ```
+///
+/// So on Windows and macOS the registry key is the **case-folded** absolute
+/// path — a fourth spelling on top of the three this repo already has to keep
+/// straight (`\\?\C:\…` from `std::fs::canonicalize`, `C:\…` from
+/// `dunce::canonicalize`, and the `C:/…` POSIX-separator form Claude Code
+/// persists). Looking a workspace up with any other spelling silently misses,
+/// which reads as "Gemini never registered this project" rather than as a
+/// key-spelling bug. See [`crate::claude::claude_project_key`] for the same
+/// hazard on the Claude side.
+///
+/// Note that this is deliberately **not** the spelling Gemini hashes into a
+/// session transcript's `projectHash`: that field is
+/// `sha256(Storage.getProjectRoot())` over the *un-normalized* cwd, i.e. the
+/// real-cased path. The two must not be conflated.
+pub fn gemini_project_key(workspace: &Path) -> String {
+    let absolute = dunce::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let key = absolute.to_string_lossy().into_owned();
+    if cfg!(windows) || cfg!(target_os = "macos") {
+        key.to_lowercase()
+    } else {
+        key
+    }
+}
+
 pub struct GeminiAgent {
     binary_path: String,
 }

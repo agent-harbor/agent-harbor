@@ -178,6 +178,24 @@ pub fn goose_sessions_db_path_under_path_root(path_root: &Path) -> PathBuf {
     goose_sessions_dir_under_path_root(path_root).join(GOOSE_SESSIONS_DB_FILE)
 }
 
+/// Name of goose's YAML configuration file.
+pub const GOOSE_CONFIG_FILE: &str = "config.yaml";
+
+/// Goose's configuration directory below an explicit `GOOSE_PATH_ROOT`.
+///
+/// Goose appends `config` to the path root, exactly as it appends `data` for the
+/// session store. Confirmed against goose 1.41.0 (`goose info` prints
+/// `Config dir: <GOOSE_PATH_ROOT>\config`).
+pub fn goose_config_dir_under_path_root(path_root: &Path) -> PathBuf {
+    path_root.join("config")
+}
+
+/// Goose's `config.yaml` below an explicit `GOOSE_PATH_ROOT`.
+/// See [`goose_config_dir_under_path_root`].
+pub fn goose_config_path_under_path_root(path_root: &Path) -> PathBuf {
+    goose_config_dir_under_path_root(path_root).join(GOOSE_CONFIG_FILE)
+}
+
 /// Name of the environment variable whose value is goose's platform data-home
 /// root: `XDG_DATA_HOME` on unix, `APPDATA` on Windows.
 ///

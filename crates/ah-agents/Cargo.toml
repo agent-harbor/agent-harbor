@@ -68,6 +68,10 @@ rusqlite = { workspace = true }
 # Workspace dependencies
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+# Goose persists its configuration as YAML; `write_goose_first_run_config`
+# serializes rather than string-formats so provider/model names cannot break the
+# document.
+serde_yaml = { workspace = true }
 sha2 = { workspace = true }
 shell-words = "1.1"
 sysinfo = { workspace = true }

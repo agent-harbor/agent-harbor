@@ -111,6 +111,59 @@ pub use session_writer::{
 const DEFAULT_OPENAI_BASE_PATH: &str = "v1/chat/completions";
 const DEFAULT_OPENAI_MODEL: &str = "gpt-4o";
 
+/// Mark an isolated Goose store as already configured, so an interactive launch
+/// starts a session instead of goose's first-run onboarding wizard.
+///
+/// Load-bearing since goose 1.41. Verified first-hand under a PTY on Windows
+/// against goose 1.41.0 driven through `ah agent record`:
+///
+/// * With **no** `config.yaml` under the store, an interactive goose paints
+///   "Welcome to goose! Let's get you set up.", then the "Share anonymous usage
+///   data to help improve goose?" consent select, then "How would you like to set
+///   up your provider?". It never reaches the composer, never opens
+///   `sessions.db`, and exits 1 when the wizard is not answered. `GOOSE_PROVIDER`
+///   / `GOOSE_MODEL` in the environment do NOT suppress it, and neither does
+///   `GOOSE_TELEMETRY_OFF=1` — that variable overrides the effective telemetry
+///   setting, not the first-run wizard that asks for it.
+/// * With a `config.yaml` present, the same launch goes straight to
+///   "goose is ready" with the `>` composer mounted and creates `sessions.db`.
+///   Reproduced with a file carrying only an unrelated key, so it is the file's
+///   existence — not any single setting — that ends first-run.
+/// * A non-interactive `goose run` never showed the wizard on either arm, which
+///   is why this only surfaced on the native-TUI path.
+///
+/// The keys written are goose's own configuration names (the same ones
+/// `goose configure` persists), so the file states the truth about the launch
+/// rather than merely existing: the provider/model this store is pinned to, and
+/// an explicit opt-out from telemetry.
+///
+/// Existing configuration is never overwritten — a store that has already been
+/// configured is past first-run by definition.
+pub fn write_goose_first_run_config(
+    config_path: &Path,
+    provider: &str,
+    model: &str,
+) -> std::io::Result<()> {
+    if config_path.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = config_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let config = serde_yaml::to_string(&serde_yaml::Value::Mapping(
+        [
+            ("GOOSE_PROVIDER", serde_yaml::Value::from(provider)),
+            ("GOOSE_MODEL", serde_yaml::Value::from(model)),
+            ("GOOSE_TELEMETRY_ENABLED", serde_yaml::Value::from(false)),
+        ]
+        .into_iter()
+        .map(|(key, value)| (serde_yaml::Value::from(key), value))
+        .collect(),
+    ))
+    .map_err(std::io::Error::other)?;
+    std::fs::write(config_path, config)
+}
+
 /// Unified executor for Block's Goose CLI.
 pub struct GooseAgent {
     binary_path: String,

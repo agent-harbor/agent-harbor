@@ -199,10 +199,32 @@ fn grok_timed_out_after_plain_output(stdout: &str, stderr: &str) -> bool {
     !stdout.trim().is_empty() && stderr.trim().is_empty()
 }
 
+/// Agents whose native-TUI readiness — and therefore prompt submission — is
+/// gated on the RENDERED screen rather than on a process or stdio signal.
+///
+/// This is the single source of truth for that set, and it is load-bearing in
+/// two places that must agree: [`NativeTuiHarness::wait_for_native_composer_until`]
+/// refuses to gate an agent outside it, and the builder retains an `.ahr` for
+/// exactly these agents. The second half matters because under the recorder the
+/// ONLY screen source is the `.ahr` stream
+/// ([`NativeTuiHarness::recorder_screen_text`]) — with no recording the gate
+/// polls an empty screen and can never pass.
+///
+/// When the two drifted apart, Copilot was screen-gated but absent here, so on
+/// Windows (where every PTY agent takes the implicit recorder fallback) its
+/// composer gate ran against an empty screen and timed out after 45 s even
+/// though the composer was mounted and correct. Gemini and Qwen only escaped
+/// that because their live tests happen to request `capture_terminal_output`,
+/// which allocates a recording for an unrelated reason.
 fn uses_recorder_screen_gate(agent_type: AgentType) -> bool {
     matches!(
         agent_type,
-        AgentType::Codex | AgentType::ClaudeCode | AgentType::AntiGravity
+        AgentType::Codex
+            | AgentType::ClaudeCode
+            | AgentType::Gemini
+            | AgentType::Qwen
+            | AgentType::Copilot
+            | AgentType::AntiGravity
     )
 }
 use crate::test_harness::{TestEvent, TestHarness, TestState};
@@ -213,8 +235,8 @@ use ah_agents::session_watchers::{
     SessionEntryType, SessionFileEvent, SessionFileWatcher, create_watcher_for_path,
 };
 use ah_core::agent_paths::{
-    GOOSE_PATH_ROOT_ENV_VAR, GOOSE_SESSIONS_DB_FILE, goose_isolated_home_env,
-    goose_isolated_path_root, goose_sessions_dir_under_path_root,
+    GOOSE_PATH_ROOT_ENV_VAR, GOOSE_SESSIONS_DB_FILE, goose_config_path_under_path_root,
+    goose_isolated_home_env, goose_isolated_path_root, goose_sessions_dir_under_path_root,
 };
 use ah_scenario_format::Scenario;
 use anyhow::{Context, Result};
@@ -288,6 +310,13 @@ pub const CLAUDE_NATIVE_SMOKE_MODEL: &str = "test-model";
 /// Model displayed by Copilot's mounted composer and served by the local
 /// OpenAI-compatible smoke scenario.
 pub const COPILOT_NATIVE_SMOKE_MODEL: &str = "gpt-4o";
+
+/// Provider Goose is pinned to for the native-TUI smoke path: the local
+/// OpenAI-compatible mock proxy.
+pub const GOOSE_NATIVE_SMOKE_PROVIDER: &str = "openai";
+
+/// Model served to Goose by the OpenAI-compatible native-TUI smoke scenario.
+pub const GOOSE_NATIVE_SMOKE_MODEL: &str = "gpt-4o";
 
 /// Model served by the deterministic Gemini native-TUI smoke scenario.
 ///
@@ -822,6 +851,31 @@ fn goose_isolated_shell_prefix(home: &Path) -> String {
         .join(" ")
 }
 
+/// Mark the launch-local Goose store as already configured, so the interactive
+/// native TUI starts a session instead of goose's first-run onboarding wizard.
+///
+/// Goose 1.41 opens that wizard whenever the store it resolves has no
+/// `config.yaml`, and every native-TUI test points `GOOSE_PATH_ROOT` at a fresh
+/// per-test root — so without this seed the wizard blocks EVERY isolated
+/// interactive launch, `sessions.db` is never created, and the drive times out.
+/// The behavior, the environment variables that do NOT suppress it, and the
+/// evidence are documented on
+/// [`ah_agents::goose::write_goose_first_run_config`].
+fn seed_goose_first_run_config(home: &Path) -> Result<()> {
+    let config_path = goose_config_path_under_path_root(&goose_isolated_path_root(home));
+    ah_agents::goose::write_goose_first_run_config(
+        &config_path,
+        GOOSE_NATIVE_SMOKE_PROVIDER,
+        GOOSE_NATIVE_SMOKE_MODEL,
+    )
+    .with_context(|| {
+        format!(
+            "seed isolated Goose first-run config {}",
+            config_path.display()
+        )
+    })
+}
+
 /// Canonical recorder identity, deliberately independent of executable aliases
 /// such as `goose-local`, `codex-acp`, or `claude-agent-acp`.
 fn canonical_recorder_agent_software(agent: AgentType) -> Option<String> {
@@ -865,6 +919,84 @@ fn write_copilot_onboarding_skip(home_dir: &Path) -> std::io::Result<()> {
         serde_json::to_string_pretty(&settings)?,
     )?;
     Ok(())
+}
+
+/// Shared, launch-independent directory holding the extracted Copilot package.
+///
+/// The installed `copilot` executable is a Node SEA that unpacks its embedded
+/// package into a **package cache** before it can run, and that unpack cost 28.6 s
+/// on this Windows host. A per-test cache would therefore burn most of the
+/// composer-readiness budget on every launch, so the extraction is shared while
+/// everything that is genuinely per-session state (`~/.copilot`) stays isolated
+/// per test. The cache is keyed by version inside (`pkg/<platform>/<version>`),
+/// so pinning a different build cannot be served a stale extraction.
+fn copilot_package_cache_dir() -> Result<PathBuf> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/agent-caches/copilot");
+    fs::create_dir_all(&dir)
+        .with_context(|| format!("create Copilot package cache {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// The environment that makes the packaged Copilot CLI both HERMETIC and
+/// VERSION-PINNED.
+///
+/// `HOME`/`USERPROFILE` alone are not enough, and the gap is not cosmetic.
+/// Copilot's launcher searches a list of **package caches** and re-execs the
+/// HIGHEST version it finds anywhere in it (`@github/copilot` 1.0.70 bundle,
+/// `N0t()`/`p9e()`): `$COPILOT_CACHE_HOME/pkg`, the platform cache root
+/// (`%LOCALAPPDATA%\copilot\pkg` on Windows, `~/Library/Caches/copilot/pkg` on
+/// macOS, `$XDG_CACHE_HOME/copilot/pkg` elsewhere), `$COPILOT_HOME/pkg`, and
+/// `~/.copilot/pkg`. It also self-updates into that cache unless
+/// `COPILOT_AUTO_UPDATE=false` is set.
+///
+/// Observed first-hand on this host: every one of the eleven pinned Copilot
+/// installs — 1.0.48 through 1.0.70 — reported `GitHub Copilot CLI 1.0.80`,
+/// because a `copilot update` had populated `%LOCALAPPDATA%\copilot\pkg` with
+/// 1.0.80 and each pinned binary re-exec'd it. The live tests were therefore
+/// driving a developer-machine-dependent build behind a version-pinned launch,
+/// AND writing to a shared cache under the developer's real profile. Redirecting
+/// every cache root and disabling auto-update restores both properties: each
+/// pinned binary again reports its own version.
+fn copilot_isolated_environment(working_dir: &Path) -> Result<Vec<(String, String)>> {
+    let package_cache = copilot_package_cache_dir()?;
+    let entries: Vec<(&str, PathBuf)> = vec![
+        ("HOME", working_dir.to_path_buf()),
+        ("USERPROFILE", working_dir.to_path_buf()),
+        // Windows platform cache root.
+        ("LOCALAPPDATA", working_dir.join("AppData").join("Local")),
+        // Linux (and the non-Windows/non-macOS fallback) platform cache root.
+        ("XDG_CACHE_HOME", working_dir.join(".cache")),
+        ("COPILOT_HOME", working_dir.join(".copilot")),
+        ("COPILOT_CACHE_HOME", package_cache),
+    ];
+    let mut environment = entries
+        .into_iter()
+        .map(|(key, value)| {
+            Ok((
+                key.to_string(),
+                value
+                    .to_str()
+                    .with_context(|| format!("isolated Copilot {key} path is not valid UTF-8"))?
+                    .to_string(),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    environment.push(("COPILOT_AUTO_UPDATE".to_string(), "false".to_string()));
+    Ok(environment)
+}
+
+/// Extract the version from `copilot --version` output, which reads
+/// `GitHub Copilot CLI 1.0.70.` followed by an update hint on the next line.
+fn parse_copilot_version(output: &str) -> Option<String> {
+    output.split_whitespace().find_map(|token| {
+        let candidate = token.trim_end_matches('.');
+        let parts = candidate.split('.').collect::<Vec<_>>();
+        (parts.len() == 3
+            && parts
+                .iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())))
+        .then(|| candidate.to_string())
+    })
 }
 
 /// Write the amp settings file the RA-Amp native-TUI path needs and return its
@@ -1621,6 +1753,19 @@ pub struct NativeTuiHarness {
     /// This makes the transcript filename and declared session identity part of
     /// the launch contract instead of a recency-based discovery guess.
     qwen_session_id: String,
+
+    /// Version the packaged Copilot CLI reported for THIS launch, resolved once
+    /// just before the agent is spawned and reused by the composer-readiness
+    /// predicate and by callers asserting the persisted `copilotVersion`.
+    ///
+    /// It cannot be a constant: the pinned build differs by host (nixpkgs'
+    /// `github-copilot-cli` on a Nix shell, the `copilot-default` pin from
+    /// `nix/agent-versions.nix` on the Windows DIY sync), and Copilot renders its
+    /// own version in the banner the readiness gate matches. It is resolved by
+    /// running the very launch this harness will drive, under the very
+    /// environment it will drive it in — see
+    /// [`Self::resolve_copilot_version`] for why the environment is load-bearing.
+    copilot_version: Mutex<Option<String>>,
 }
 
 impl Drop for NativeTuiHarness {
@@ -1722,7 +1867,65 @@ impl NativeTuiHarness {
             agent_launch_override: None,
             qwen_launch: Mutex::new(None),
             qwen_session_id: uuid::Uuid::new_v4().to_string(),
+            copilot_version: Mutex::new(None),
         }
+    }
+
+    /// The version the packaged Copilot CLI reported for this launch, once
+    /// [`Self::resolve_copilot_version`] has run (i.e. after the Copilot agent
+    /// has been spawned). `None` for every other agent.
+    ///
+    /// Callers assert the persisted `copilotVersion` against this instead of a
+    /// literal, because the pinned build differs by host.
+    pub fn copilot_version(&self) -> Option<String> {
+        self.copilot_version.lock().unwrap().clone()
+    }
+
+    /// Ask the exact Copilot launch this harness will drive which version it is.
+    ///
+    /// Resolved by execution rather than declaration because Copilot's launcher
+    /// can re-exec a DIFFERENT build out of a package cache — see
+    /// [`copilot_isolated_environment`], which is why the probe runs under the
+    /// same isolated environment as the real launch. The result is cached: it is
+    /// a property of the launch, not of the call.
+    fn resolve_copilot_version(&self) -> Result<String> {
+        if let Some(version) = self.copilot_version.lock().unwrap().clone() {
+            return Ok(version);
+        }
+        let mut command = match self.agent_launch_override.as_ref() {
+            Some(launch) => {
+                let mut command = std::process::Command::new(&launch.program);
+                command.args(&launch.prefix_args);
+                command
+            }
+            None => std::process::Command::new(
+                which::which("copilot").context("resolve packaged Copilot from PATH")?,
+            ),
+        };
+        command.arg("--version");
+        command.current_dir(&self.working_dir);
+        for (key, value) in copilot_isolated_environment(&self.working_dir)? {
+            command.env(key, value);
+        }
+        let output = command.output().context("run packaged Copilot --version")?;
+        let reported = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let version = parse_copilot_version(&reported).with_context(|| {
+            format!(
+                "packaged Copilot did not report a version (status {}): {reported:?}",
+                output.status
+            )
+        })?;
+        anyhow::ensure!(
+            output.status.success(),
+            "packaged Copilot --version exited {}: {reported:?}",
+            output.status
+        );
+        *self.copilot_version.lock().unwrap() = Some(version.clone());
+        Ok(version)
     }
 
     /// Pin the agent to a specific installed version's launch. See
@@ -2250,6 +2453,17 @@ impl NativeTuiHarness {
         // Record the timestamp before spawning (used for session file discovery)
         *self.agent_spawned_at.lock().unwrap() = Some(std::time::SystemTime::now());
 
+        // Copilot's composer-readiness gate matches the version its banner
+        // renders, so the launch has to be asked which build it is BEFORE it is
+        // driven. Doing it here rather than while building the command string
+        // keeps command construction pure — the pinned-launch argv cases build
+        // commands for synthetic fixtures that are not runnable agents. It also
+        // warms the shared package cache, keeping the SEA's one-off unpack out
+        // of the readiness budget.
+        if matches!(self.agent_type, AgentType::Copilot) {
+            self.resolve_copilot_version()?;
+        }
+
         // For OpenCode and Grok, use reliable single-turn native CLI commands
         // instead of trying to drive their fully-interactive TUIs through PTY
         // stdin. Both commands still write native session files that the
@@ -2692,8 +2906,9 @@ impl NativeTuiHarness {
                 // Goose launcher so the live harness can never touch developer
                 // session state.
                 let host = format!("http://localhost:{proxy_port}");
-                cmd.env("GOOSE_PROVIDER", "openai");
-                cmd.env("GOOSE_MODEL", "gpt-4o");
+                seed_goose_first_run_config(&self.working_dir)?;
+                cmd.env("GOOSE_PROVIDER", GOOSE_NATIVE_SMOKE_PROVIDER);
+                cmd.env("GOOSE_MODEL", GOOSE_NATIVE_SMOKE_MODEL);
                 cmd.env("OPENAI_HOST", &host);
                 cmd.env("OPENAI_API_KEY", "test-session");
                 cmd.env("GOOSE_TELEMETRY_OFF", "1");
@@ -2751,8 +2966,9 @@ impl NativeTuiHarness {
                 cmd = CommandBuilder::new("copilot");
                 cmd.arg("--allow-all-paths");
                 cmd.arg("--no-color");
-                cmd.env("HOME", &self.working_dir);
-                cmd.env("USERPROFILE", &self.working_dir);
+                for (key, value) in copilot_isolated_environment(&self.working_dir)? {
+                    cmd.env(key, value);
+                }
                 cmd.env("COPILOT_PROVIDER_BASE_URL", &base_url);
                 cmd.env("COPILOT_PROVIDER_API_KEY", "test");
                 cmd.env("COPILOT_MODEL", COPILOT_NATIVE_SMOKE_MODEL);
@@ -2905,6 +3121,7 @@ impl NativeTuiHarness {
                 // native path (no recorder) goose keeps its default mode so the
                 // session completes without a dialog.
                 let host = format!("http://localhost:{proxy_port}");
+                seed_goose_first_run_config(&self.working_dir)?;
                 let isolated_environment = goose_isolated_shell_prefix(&self.working_dir);
                 if self.use_recorder && self.native_tui_auto_answer {
                     // RA-Goose consent round-trip. First-hand from goose 1.28.0
@@ -2958,7 +3175,8 @@ impl NativeTuiHarness {
                     // select renders for the recorder pipe to answer "Allow".
                     Ok(format!(
                         "{isolated_environment} GOOSE_MODE=approve GOOSE_TELEMETRY_OFF=1 AH_CMDTRACE_LOG=0 \
-                         GOOSE_PROVIDER=openai GOOSE_MODEL=gpt-4o OPENAI_HOST={host} \
+                         GOOSE_PROVIDER={GOOSE_NATIVE_SMOKE_PROVIDER} \
+                         GOOSE_MODEL={GOOSE_NATIVE_SMOKE_MODEL} OPENAI_HOST={host} \
                          OPENAI_API_KEY=test-session {bin} run --interactive --text {prompt}",
                         host = shell_escape::escape(host.into()),
                         bin = self.agent_launch_words(self.agent_type.binary_name()),
@@ -2966,9 +3184,10 @@ impl NativeTuiHarness {
                     ))
                 } else {
                     Ok(format!(
-                        "{isolated_environment} GOOSE_TELEMETRY_OFF=1 GOOSE_PROVIDER=openai \
-                         GOOSE_MODEL=gpt-4o OPENAI_HOST={} OPENAI_API_KEY=test-session \
-                         {}",
+                        "{isolated_environment} GOOSE_TELEMETRY_OFF=1 \
+                         GOOSE_PROVIDER={GOOSE_NATIVE_SMOKE_PROVIDER} \
+                         GOOSE_MODEL={GOOSE_NATIVE_SMOKE_MODEL} OPENAI_HOST={} \
+                         OPENAI_API_KEY=test-session {}",
                         shell_escape::escape(host.into()),
                         self.agent_launch_words(self.agent_type.binary_name())
                     ))
@@ -3023,14 +3242,16 @@ impl NativeTuiHarness {
                 if let Err(e) = write_copilot_onboarding_skip(&self.working_dir) {
                     warn!("Failed to pre-write copilot onboarding-skip config: {}", e);
                 }
-                let home_str = self.working_dir.to_string_lossy().to_string();
+                let isolated_environment = copilot_isolated_environment(&self.working_dir)?
+                    .into_iter()
+                    .map(|(key, value)| format!("{key}={}", shell_escape::escape(value.into())))
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 Ok(format!(
-                    "HOME={} USERPROFILE={} COPILOT_PROVIDER_BASE_URL={} \
+                    "{isolated_environment} COPILOT_PROVIDER_BASE_URL={} \
                      COPILOT_PROVIDER_API_KEY=test COPILOT_MODEL={COPILOT_NATIVE_SMOKE_MODEL} \
                      COPILOT_PROVIDER_WIRE_API=completions COPILOT_OFFLINE=true \
                      {} --allow-all-paths --no-color",
-                    shell_escape::escape(home_str.clone().into()),
-                    shell_escape::escape(home_str.into()),
                     shell_escape::escape(base_url.into()),
                     self.agent_launch_words("copilot"),
                 ))
@@ -6096,10 +6317,26 @@ impl NativeTuiHarness {
             && !lower.contains("error:")
     }
 
-    fn copilot_composer_ready_in_output(output: &str) -> bool {
+    /// Whether a Copilot frame shows the mounted composer of the build the
+    /// harness PROVED it is driving.
+    ///
+    /// `version` is threaded rather than baked in because the pinned Copilot
+    /// differs by host (nixpkgs' `github-copilot-cli` on a Nix shell, the
+    /// `copilot-default` pin on the Windows DIY sync), and Copilot renders its
+    /// own version in the banner — a literal here silently gates readiness on a
+    /// build this host never runs, which presents as "composer did not become
+    /// ready" rather than as a version mismatch.
+    ///
+    /// The composer's own evidence differs between those builds and both forms
+    /// are accepted: 1.0.4x renders the `Describe a task to get started.`
+    /// placeholder, while 1.0.70 (captured first-hand under `ah agent record`
+    /// on Windows) renders the bare `❯` prompt glyph with the placeholder gone.
+    /// Everything else is required of both: the exact version banner, both
+    /// footer affordances, the pinned model, and no blocking dialog or error.
+    fn copilot_composer_ready_in_output(output: &str, version: &str) -> bool {
         let lower = output.to_ascii_lowercase();
-        output.contains("GitHub Copilot v1.0.40")
-            && output.contains("Describe a task to get started.")
+        output.contains(&format!("Copilot v{version}"))
+            && (output.contains("Describe a task to get started.") || output.contains('❯'))
             && output.contains("/ commands")
             && output.contains("? help")
             && output.contains(COPILOT_NATIVE_SMOKE_MODEL)
@@ -6110,12 +6347,17 @@ impl NativeTuiHarness {
     }
 
     fn native_composer_visible(&self) -> bool {
+        // Copilot's banner carries its version, so readiness is only decidable
+        // once the launch has been resolved. An unresolved version is NOT ready.
+        let copilot_version = self.copilot_version();
         let ready = |output: &str| match self.agent_type {
             AgentType::Codex => Self::codex_composer_ready_in_output(output),
             AgentType::ClaudeCode => Self::claude_composer_ready_in_output(output),
             AgentType::Gemini => Self::gemini_composer_ready_on_screen(output),
             AgentType::Qwen => Self::qwen_composer_ready_on_screen(output),
-            AgentType::Copilot => Self::copilot_composer_ready_in_output(output),
+            AgentType::Copilot => copilot_version
+                .as_deref()
+                .is_some_and(|version| Self::copilot_composer_ready_in_output(output, version)),
             _ => false,
         };
         self.current_terminal_screen_text().as_deref().map(ready).unwrap_or(false)
@@ -6277,15 +6519,11 @@ impl NativeTuiHarness {
     }
 
     async fn wait_for_native_composer_until(&self, deadline: Instant) -> Result<()> {
+        // Share the screen-gated set with the builder's `.ahr` retention rule,
+        // so an agent can never be gated on a screen the harness does not keep.
+        // See [`uses_recorder_screen_gate`].
         anyhow::ensure!(
-            matches!(
-                self.agent_type,
-                AgentType::Codex
-                    | AgentType::ClaudeCode
-                    | AgentType::Gemini
-                    | AgentType::Qwen
-                    | AgentType::Copilot
-            ),
+            uses_recorder_screen_gate(self.agent_type),
             "native composer gate is unsupported for {:?}",
             self.agent_type
         );
@@ -6295,6 +6533,9 @@ impl NativeTuiHarness {
             AgentType::Gemini => "Gemini",
             AgentType::Qwen => "Qwen",
             AgentType::Copilot => "Copilot",
+            // AntiGravity is screen-gated too, but through its own dedicated
+            // wait (`wait_for_antigravity_composer`) rather than this one.
+            AgentType::AntiGravity => "AntiGravity",
             _ => unreachable!("validated composer-gated agent"),
         };
         let wait_budget = deadline.saturating_duration_since(Instant::now());
@@ -10408,9 +10649,20 @@ mod tests {
     fn copilot_composer_readiness_rejects_partial_or_blocked_frames() -> Result<()> {
         let log =
             NativeTuiTestLog::new("copilot_composer_readiness_rejects_partial_or_blocked_frames")?;
+        // The 1.0.4x splash (`GitHub Copilot v<version>` + the placeholder) and
+        // the 1.0.70 splash (`Copilot v<version> uses AI.` + the bare `❯`
+        // prompt, captured first-hand under `ah agent record` on Windows) are
+        // both accepted, and each must be rejected when it is missing a piece or
+        // carries a blocking dialog.
+        let version = "1.0.40";
+        let other_version = "1.0.70";
         let ready = format!(
-            "GitHub Copilot v1.0.40\nDescribe a task to get started.\n\
+            "GitHub Copilot v{version}\nDescribe a task to get started.\n\
              / commands\n? help\n{COPILOT_NATIVE_SMOKE_MODEL}"
+        );
+        let ready_current = format!(
+            "╰─╯╰─╯ Copilot v{other_version} uses AI.\n❯\n\
+             / commands · ? help · → next tab\n{COPILOT_NATIVE_SMOKE_MODEL}"
         );
         let prompt = "What is 2+2?";
         let prompt_screen = format!("{ready}\n{prompt}");
@@ -10419,30 +10671,47 @@ mod tests {
                 "Describe a task to get started.\n/ commands\n? help\n\
                  {COPILOT_NATIVE_SMOKE_MODEL}"
             ),
-            "GitHub Copilot v1.0.40\nDescribe a task to get started.".to_string(),
+            format!("GitHub Copilot v{version}\nDescribe a task to get started."),
             format!(
-                "GitHub Copilot v1.0.40\nDescribe a task to get started.\n/ commands\n\
+                "GitHub Copilot v{version}\nDescribe a task to get started.\n/ commands\n\
                  ? help\n{COPILOT_NATIVE_SMOKE_MODEL}\nConfirm folder trust"
             ),
             format!(
-                "GitHub Copilot v1.0.40\nDescribe a task to get started.\n/ commands\n\
+                "GitHub Copilot v{version}\nDescribe a task to get started.\n/ commands\n\
                  ? help\n{COPILOT_NATIVE_SMOKE_MODEL}\nAuthentication failed"
             ),
             format!(
-                "GitHub Copilot v1.0.40\nDescribe a task to get started.\n/ commands\n\
+                "GitHub Copilot v{version}\nDescribe a task to get started.\n/ commands\n\
                  ? help\n{COPILOT_NATIVE_SMOKE_MODEL}\nError: provider unavailable"
+            ),
+            // The banner names a DIFFERENT build than the one this launch
+            // resolved — the exact failure the hard-coded literal used to hide.
+            format!(
+                "Copilot v1.0.80 uses AI.\n❯\n/ commands · ? help\n\
+                 {COPILOT_NATIVE_SMOKE_MODEL}"
+            ),
+            // Splash present, composer not yet mounted.
+            format!(
+                "╰─╯╰─╯ Copilot v{other_version} uses AI.\n\
+                 / commands · ? help\n{COPILOT_NATIVE_SMOKE_MODEL}"
             ),
         ];
         log.append(format!(
-            "ready={ready:?}\nprompt_screen={prompt_screen:?}\nrejected={rejected:?}"
+            "ready={ready:?}\nready_current={ready_current:?}\n\
+             prompt_screen={prompt_screen:?}\nrejected={rejected:?}"
         ))?;
         anyhow::ensure!(
-            NativeTuiHarness::copilot_composer_ready_in_output(&ready)
+            NativeTuiHarness::copilot_composer_ready_in_output(&ready, version)
+                && NativeTuiHarness::copilot_composer_ready_in_output(
+                    &ready_current,
+                    other_version
+                )
                 && !NativeTuiHarness::rendered_prompt_visible(&ready, prompt)
                 && NativeTuiHarness::rendered_prompt_visible(&prompt_screen, prompt)
-                && rejected
-                    .iter()
-                    .all(|frame| !NativeTuiHarness::copilot_composer_ready_in_output(frame)),
+                && rejected.iter().all(|frame| {
+                    !NativeTuiHarness::copilot_composer_ready_in_output(frame, version)
+                        && !NativeTuiHarness::copilot_composer_ready_in_output(frame, other_version)
+                }),
             "Copilot readiness predicate accepted an incomplete/blocked frame; {}",
             log.failure_hint()
         );
