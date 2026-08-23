@@ -27,7 +27,10 @@ use ah_domain_types::{
     AcpLaunchCommand, AgentChoice, AgentSoftware, AgentSoftwareBuild, OperatingSystem,
 };
 use ah_fs_snapshots::GitProvider;
-use ah_local_db::DEFAULT_TENANT_ID;
+use ah_local_db::{
+    DEFAULT_CELL_ID, DEFAULT_TENANT_ID, ExecutorGatewayStore, IssuedSvidRow, IssuedSvidStore,
+    ServerNodeStore,
+};
 use ah_recorder::format::{EVENT_TAG_AGENT_MESSAGE, RecAgentEvent, Record};
 use ah_rest_api_contract::{
     ContextFile, ContextFileSource, CreateTaskRequest, FleetConfig, LogEntry, OutputConfig,
@@ -38,6 +41,7 @@ use ah_rest_server::{
     DeploymentMode, Server, ServerConfig,
     agentfs_snapshots::CreateAgentFsBranch,
     ahr_events::{AhrEventWriterRegistry, events_ahr_path},
+    config::PlatformConfig,
     fleet_assignment::AvailableHost,
     mock_dependencies::MockServerDependencies,
     mock_dependencies::RealAgentDependencies,
@@ -166,6 +170,60 @@ async fn spawn_server_with_state(config: ServerConfig) -> (String, JoinHandle<()
 
     wait_for_health(&bind).await;
     (bind, handle, state)
+}
+
+struct DurableByoGatewaySeed<'a> {
+    executor_id: &'a str,
+    gateway_id: &'a str,
+    tenant_id: &'a str,
+    bound_serial: &'a str,
+    issued_serial: &'a str,
+    expires_at: i64,
+    revoked_at: Option<i64>,
+}
+
+async fn seed_durable_byo_gateway(state: &AppState, seed: DurableByoGatewaySeed<'_>) {
+    let DurableByoGatewaySeed {
+        executor_id,
+        gateway_id,
+        tenant_id,
+        bound_serial,
+        issued_serial,
+        expires_at,
+        revoked_at,
+    } = seed;
+    ServerNodeStore::new(state.db.pool())
+        .register(
+            gateway_id,
+            "tenant-inventory-test",
+            &format!("internal-{gateway_id}"),
+        )
+        .await
+        .expect("register durable BYO gateway node");
+    IssuedSvidStore::new(state.db.pool())
+        .record_issued(&IssuedSvidRow {
+            serial_hex: issued_serial.to_string(),
+            tenant: tenant_id.to_string(),
+            project: None,
+            vm_id: executor_id.to_string(),
+            spiffe_id: format!("spiffe://example.test/ah/executor/{executor_id}"),
+            issued_at: expires_at - 3_600,
+            expires_at,
+            revoked_at,
+        })
+        .await
+        .expect("record durable BYO executor SVID");
+    ExecutorGatewayStore::new(state.db.pool())
+        .claim_authorized(
+            DEFAULT_CELL_ID,
+            executor_id,
+            gateway_id,
+            300,
+            tenant_id,
+            bound_serial,
+        )
+        .await
+        .expect("claim authorized durable BYO gateway");
 }
 
 async fn spawn_server_with_tray_metrics(
@@ -5154,6 +5212,281 @@ async fn test_executor_inventory_is_scoped_to_authenticated_tenant() {
     assert!(
         check_body["proposedAssignment"].is_null(),
         "cross-tenant executor must not produce an assignment: {check_body}"
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+#[serial(api_test)]
+async fn test_executor_inventory_uses_durable_byo_authority_with_exact_pagination_and_dedup() {
+    let mut log = TestLog::new("durable-byo-gateway-inventory");
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        enable_cors: true,
+        platform: PlatformConfig {
+            enabled: true,
+            local_identity_fixtures_enabled: true,
+            byo_executor_enabled: true,
+            ..PlatformConfig::default()
+        },
+        ..Default::default()
+    };
+
+    let (base_url, handle, state) = spawn_server_with_state(config).await;
+    let tenant_a = "11111111-1111-1111-1111-111111111111";
+    let tenant_b = "22222222-2222-2222-2222-222222222222";
+    let now = chrono::Utc::now().timestamp();
+
+    // The local registry remains visible for the authenticated tenant, but it
+    // is neither a substitute for durable BYO authority nor a source of
+    // cross-tenant/unscoped rows. A duplicated id must remain one item.
+    state.host_registry.register(
+        AvailableHost::new("byo-duplicate", OperatingSystem::Linux).with_tenant_id(tenant_a),
+    );
+    state.host_registry.register(
+        AvailableHost::new("local-tenant-a", OperatingSystem::Macos).with_tenant_id(tenant_a),
+    );
+    state.host_registry.register(
+        AvailableHost::new("local-tenant-b", OperatingSystem::Windows).with_tenant_id(tenant_b),
+    );
+    state
+        .host_registry
+        .register(AvailableHost::new("local-unscoped", OperatingSystem::Linux));
+
+    for (executor_id, gateway_id, tenant_id, serial, expires_at, revoked_at) in [
+        (
+            "byo-duplicate",
+            "gateway-duplicate",
+            tenant_a,
+            "01",
+            now + 3_600,
+            None,
+        ),
+        ("byo-a", "gateway-a", tenant_a, "02", now + 3_600, None),
+        ("byo-b", "gateway-b", tenant_a, "03", now + 3_600, None),
+        (
+            "byo-other-tenant",
+            "gateway-other",
+            tenant_b,
+            "04",
+            now + 3_600,
+            None,
+        ),
+        (
+            "byo-revoked",
+            "gateway-revoked",
+            tenant_a,
+            "05",
+            now + 3_600,
+            Some(now - 1),
+        ),
+        ("byo-expired", "gateway-expired", tenant_a, "06", now, None),
+        (
+            "byo-stale-lease",
+            "gateway-stale",
+            tenant_a,
+            "07",
+            now + 3_600,
+            None,
+        ),
+    ] {
+        seed_durable_byo_gateway(
+            &state,
+            DurableByoGatewaySeed {
+                executor_id,
+                gateway_id,
+                tenant_id,
+                bound_serial: serial,
+                issued_serial: serial,
+                expires_at,
+                revoked_at,
+            },
+        )
+        .await;
+    }
+    ExecutorGatewayStore::new(state.db.pool())
+        .set_deadline_for_test(DEFAULT_CELL_ID, "byo-stale-lease", -10)
+        .await
+        .expect("expire durable gateway lease in DB time");
+    seed_durable_byo_gateway(
+        &state,
+        DurableByoGatewaySeed {
+            executor_id: "byo-wrong-svid",
+            gateway_id: "gateway-wrong-svid",
+            tenant_id: tenant_a,
+            bound_serial: "08-bound",
+            issued_serial: "08-issued",
+            expires_at: now + 3_600,
+            revoked_at: None,
+        },
+    )
+    .await;
+
+    let client = Client::new();
+    let token = create_jwt_token(Some(tenant_a));
+    let mut pages = Vec::new();
+    for page in 1..=3 {
+        let response = client
+            .get(format!("{base_url}/api/v1/executors?page={page}&perPage=2"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("list tenant A executor inventory page");
+        assert_eq!(response.status().as_u16(), 200);
+        let body: serde_json::Value = response.json().await.expect("executor inventory json");
+        log.record(serde_json::to_string_pretty(&body).expect("serialize inventory log"));
+        assert_eq!(
+            body["total"], 4,
+            "deduplicated total must precede pagination"
+        );
+        assert_eq!(body["page"], page);
+        assert_eq!(body["perPage"], 2);
+        pages.push(body);
+    }
+
+    let ids = |body: &serde_json::Value| -> Vec<String> {
+        body["items"]
+            .as_array()
+            .expect("executor items")
+            .iter()
+            .map(|executor| executor["id"].as_str().expect("executor id").to_owned())
+            .collect()
+    };
+    assert_eq!(ids(&pages[0]), ["byo-duplicate", "local-tenant-a"]);
+    assert_eq!(ids(&pages[1]), ["byo-a", "byo-b"]);
+    assert!(
+        ids(&pages[2]).is_empty(),
+        "page beyond the total must be empty"
+    );
+
+    let visible: Vec<&serde_json::Value> =
+        pages[..2].iter().flat_map(|body| body["items"].as_array().unwrap()).collect();
+    assert_eq!(
+        visible.iter().filter(|executor| executor["id"] == "byo-duplicate").count(),
+        1,
+        "a local/durable duplicate must be returned once"
+    );
+    let live = visible
+        .iter()
+        .find(|executor| executor["id"] == "byo-a")
+        .expect("live tenant-authorized durable executor must be visible");
+    assert_eq!(live["health"], "healthy");
+    assert_eq!(live["tenantId"], tenant_a);
+    assert!(
+        visible.iter().all(|executor| executor["tenantId"] == tenant_a),
+        "all visible executor rows must stay tenant scoped"
+    );
+    for hidden_id in [
+        "local-tenant-b",
+        "local-unscoped",
+        "byo-other-tenant",
+        "byo-revoked",
+        "byo-expired",
+        "byo-stale-lease",
+        "byo-wrong-svid",
+    ] {
+        assert!(
+            visible.iter().all(|executor| executor["id"] != hidden_id),
+            "unauthorized executor {hidden_id} leaked into tenant A inventory"
+        );
+    }
+
+    handle.abort();
+}
+
+#[tokio::test]
+#[serial(api_test)]
+async fn test_hosted_executor_inventory_fails_closed_when_durable_authority_is_unavailable() {
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        enable_cors: true,
+        platform: PlatformConfig {
+            enabled: true,
+            local_identity_fixtures_enabled: true,
+            byo_executor_enabled: true,
+            ..PlatformConfig::default()
+        },
+        ..Default::default()
+    };
+    let (base_url, handle, state) = spawn_server_with_state(config).await;
+    let tenant_a = "11111111-1111-1111-1111-111111111111";
+    state.host_registry.register(
+        AvailableHost::new("local-fallback-must-not-be-served", OperatingSystem::Linux)
+            .with_tenant_id(tenant_a),
+    );
+
+    state.db.pool().close().await;
+    let response = Client::new()
+        .get(format!("{base_url}/api/v1/executors"))
+        .bearer_auth(create_jwt_token(Some(tenant_a)))
+        .send()
+        .await
+        .expect("request inventory with closed durable authority");
+    assert_eq!(
+        response.status().as_u16(),
+        500,
+        "hosted inventory must not silently fall back to process-local state"
+    );
+    let body = response.text().await.expect("inventory authority error body");
+    assert!(
+        body.contains("Hosted BYO executor inventory is temporarily unavailable"),
+        "the durable-authority failure must remain explicit: {body}"
+    );
+    assert!(
+        !body.contains("local-fallback-must-not-be-served"),
+        "a failed authority must not return a partial local inventory: {body}"
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+#[serial(api_test)]
+async fn test_single_user_executor_inventory_ignores_hosted_durable_byo_authority() {
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::SingleUser,
+        enable_cors: true,
+        platform: PlatformConfig {
+            enabled: true,
+            local_identity_fixtures_enabled: true,
+            byo_executor_enabled: true,
+            ..PlatformConfig::default()
+        },
+        ..Default::default()
+    };
+    let (base_url, handle, state) = spawn_server_with_state(config).await;
+    let now = chrono::Utc::now().timestamp();
+    seed_durable_byo_gateway(
+        &state,
+        DurableByoGatewaySeed {
+            executor_id: "hosted-row-must-not-change-single-user-inventory",
+            gateway_id: "gateway-single-user",
+            tenant_id: DEFAULT_TENANT_ID,
+            bound_serial: "single-user-01",
+            issued_serial: "single-user-01",
+            expires_at: now + 3_600,
+            revoked_at: None,
+        },
+    )
+    .await;
+
+    let response = Client::new()
+        .get(format!("{base_url}/api/v1/executors"))
+        .send()
+        .await
+        .expect("list single-user inventory");
+    assert_eq!(response.status().as_u16(), 200);
+    let body: serde_json::Value = response.json().await.expect("single-user inventory json");
+    let items = body["items"].as_array().expect("single-user executor items");
+    assert!(items.iter().any(|executor| executor["id"] == "linux-01"));
+    assert!(
+        items
+            .iter()
+            .all(|executor| executor["id"] != "hosted-row-must-not-change-single-user-inventory"),
+        "hosted durable inventory must remain disabled in single-user mode: {body}"
     );
 
     handle.abort();

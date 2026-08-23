@@ -380,12 +380,42 @@ impl<'a> ExecutorGatewayStore<'a> {
         now_unix: i64,
         requested_executor_id: Option<&str>,
     ) -> GatewayResult<Option<ExecutorGateway>> {
+        Ok(self
+            .query_active_for_tenant(cell_id, tenant_id, now_unix, requested_executor_id, true)
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    /// List every live, non-revoked executor authorized for `tenant_id`.
+    ///
+    /// This is the inventory counterpart to [`Self::active_for_tenant`]: it
+    /// uses the exact same durable gateway-lease and active-SVID predicates,
+    /// but returns the complete tenant-scoped set in executor-id order.
+    pub async fn list_active_for_tenant(
+        &self,
+        cell_id: &str,
+        tenant_id: &str,
+        now_unix: i64,
+    ) -> GatewayResult<Vec<ExecutorGateway>> {
+        self.query_active_for_tenant(cell_id, tenant_id, now_unix, None, false).await
+    }
+
+    async fn query_active_for_tenant(
+        &self,
+        cell_id: &str,
+        tenant_id: &str,
+        now_unix: i64,
+        requested_executor_id: Option<&str>,
+        limit_one: bool,
+    ) -> GatewayResult<Vec<ExecutorGateway>> {
         let now = db_now(self.pool).await?;
         let requested_clause = if requested_executor_id.is_some() {
             " AND g.executor_id = ?"
         } else {
             ""
         };
+        let limit_clause = if limit_one { " LIMIT 1" } else { "" };
         let sql = portable(
             self.pool,
             &format!(
@@ -410,7 +440,7 @@ impl<'a> ExecutorGatewayStore<'a> {
                    )
                    {requested_clause}
                  ORDER BY g.executor_id
-                 LIMIT 1
+                 {limit_clause}
                 "#
             ),
         )
@@ -419,7 +449,8 @@ impl<'a> ExecutorGatewayStore<'a> {
         if let Some(executor_id) = requested_executor_id {
             query = query.bind(executor_id);
         }
-        query.fetch_optional(self.pool).await?.as_ref().map(row_to_gateway).transpose()
+        let rows = query.fetch_all(self.pool).await?;
+        rows.iter().map(row_to_gateway).collect()
     }
 
     /// List the gateway entries owned by `node_id`.
@@ -599,6 +630,86 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "revocation removes the executor from placement"
+        );
+    }
+
+    #[tokio::test]
+    async fn tenant_inventory_uses_exact_placement_authority_and_order() {
+        let db = Database::open_in_memory().await.unwrap();
+        ServerNodeStore::new(db.pool()).register("g1", "v", "e").await.unwrap();
+        let gateways = ExecutorGatewayStore::new(db.pool());
+        let svids = IssuedSvidStore::new(db.pool());
+
+        for (executor_id, tenant_id, bound_serial, issued_serial, expires_at, revoked_at) in [
+            ("exec-b", "tenant-a", "02", "02", 10_000, None),
+            ("exec-a", "tenant-a", "01", "01", 10_000, None),
+            ("exec-cross-tenant", "tenant-b", "03", "03", 10_000, None),
+            ("exec-revoked", "tenant-a", "04", "04", 10_000, Some(900)),
+            ("exec-expired", "tenant-a", "05", "05", 1_000, None),
+            (
+                "exec-wrong-serial",
+                "tenant-a",
+                "06-bound",
+                "06-issued",
+                10_000,
+                None,
+            ),
+            ("exec-stale-lease", "tenant-a", "07", "07", 10_000, None),
+        ] {
+            gateways
+                .claim_authorized("c", executor_id, "g1", 300, tenant_id, bound_serial)
+                .await
+                .unwrap();
+            svids
+                .record_issued(&IssuedSvidRow {
+                    serial_hex: issued_serial.to_string(),
+                    tenant: tenant_id.to_string(),
+                    project: None,
+                    vm_id: executor_id.to_string(),
+                    spiffe_id: format!("spiffe://example/ah/executor/{executor_id}"),
+                    issued_at: 100,
+                    expires_at,
+                    revoked_at,
+                })
+                .await
+                .unwrap();
+        }
+        gateways.set_deadline_for_test("c", "exec-stale-lease", -10).await.unwrap();
+
+        // A lease without the SVID/tenant binding is not durable placement
+        // authority even if an independently active issuance exists.
+        gateways.claim("c", "exec-unqualified", "g1", 300).await.unwrap();
+        svids
+            .record_issued(&IssuedSvidRow {
+                serial_hex: "08".to_string(),
+                tenant: "tenant-a".to_string(),
+                project: None,
+                vm_id: "exec-unqualified".to_string(),
+                spiffe_id: "spiffe://example/ah/executor/exec-unqualified".to_string(),
+                issued_at: 100,
+                expires_at: 10_000,
+                revoked_at: None,
+            })
+            .await
+            .unwrap();
+
+        let inventory = gateways.list_active_for_tenant("c", "tenant-a", 1_000).await.unwrap();
+        let inventory_ids: Vec<&str> =
+            inventory.iter().map(|gateway| gateway.executor_id.as_str()).collect();
+        assert_eq!(
+            inventory_ids,
+            ["exec-a", "exec-b"],
+            "inventory must use the exact placement predicates and stable executor-id ordering"
+        );
+
+        let placed = gateways
+            .active_for_tenant("c", "tenant-a", 1_000, None)
+            .await
+            .unwrap()
+            .expect("same authority should make one executor placeable");
+        assert_eq!(
+            placed.executor_id, inventory[0].executor_id,
+            "placement and inventory must select from the same ordered authority set"
         );
     }
 }

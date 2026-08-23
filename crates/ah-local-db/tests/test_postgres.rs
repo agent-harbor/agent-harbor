@@ -708,6 +708,15 @@ async fn hosted_enrollment_stores_roundtrip_on_real_postgres() {
         .expect("active issued SVID must make the gateway placeable");
     assert_eq!(selected.executor_id, vm_id);
     assert_eq!(selected.svid_serial.as_deref(), Some(serial.as_str()));
+    let inventory = gateways
+        .list_active_for_tenant(&cell_id, &tenant, now_unix)
+        .await
+        .expect("list tenant-authorized gateways on Postgres");
+    assert_eq!(
+        inventory.iter().map(|gateway| gateway.executor_id.as_str()).collect::<Vec<_>>(),
+        [vm_id.as_str()],
+        "the PostgreSQL inventory query must expose the exact placement authority"
+    );
 
     let task_id = TaskId(format!("hosted-task-{}", uniq()));
     let tasks = TaskStore::new(pool, &tenant_context);
@@ -839,6 +848,14 @@ async fn hosted_enrollment_stores_roundtrip_on_real_postgres() {
             .expect("re-check placement after revocation")
             .is_none(),
         "revoked exact SVID must remove the gateway from tenant placement"
+    );
+    assert!(
+        gateways
+            .list_active_for_tenant(&cell_id, &tenant, now_unix + 1)
+            .await
+            .expect("re-check PostgreSQL inventory after revocation")
+            .is_empty(),
+        "revoked exact SVID must remove the gateway from PostgreSQL inventory"
     );
 
     let jti = format!("jti-{}", uniq());
