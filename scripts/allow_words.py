@@ -189,7 +189,10 @@ def load_cspell_words(cspell_path: Path) -> tuple[dict, list[str]]:
 
 def write_cspell_words(cspell_path: Path, cspell_data: dict) -> None:
     """Persist the updated cspell configuration back to disk."""
-    with cspell_path.open("w", encoding="utf-8") as handle:
+    # newline="\n" is load-bearing: Python's default text mode translates "\n"
+    # to "\r\n" on Windows, which rewrote all 2929 lines of this file every
+    # time a Windows contributor ran this script. See .gitattributes.
+    with cspell_path.open("w", encoding="utf-8", newline="\n") as handle:
         json.dump(cspell_data, handle, indent=2, ensure_ascii=False)
         handle.write("\n")
 
@@ -214,8 +217,9 @@ def write_vale_hunspell_dict(vale_dict_dir: Path, words: list[str]) -> None:
     all_words = existing_words.union(set(words))
     sorted_words = sorted(all_words)
 
-    # Write back the dictionary
-    with dict_file.open("w", encoding="utf-8") as f:
+    # Write back the dictionary. newline="\n" for the reason given in
+    # write_cspell_words: text mode on Windows would CRLF the whole file.
+    with dict_file.open("w", encoding="utf-8", newline="\n") as f:
         f.write(f"{len(sorted_words)}\n")
         for word in sorted_words:
             f.write(f"{word}\n")
@@ -223,7 +227,7 @@ def write_vale_hunspell_dict(vale_dict_dir: Path, words: list[str]) -> None:
     # Ensure affix file exists
     aff_file = vale_dict_dir / "en_custom.aff"
     if not aff_file.exists():
-        with aff_file.open("w", encoding="utf-8") as f:
+        with aff_file.open("w", encoding="utf-8", newline="\n") as f:
             f.write("SET UTF-8\n\n# Basic affix file for custom dictionary\n")
 
 

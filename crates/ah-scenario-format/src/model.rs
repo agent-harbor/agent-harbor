@@ -595,6 +595,64 @@ pub struct ServerConfig {
 /// hardcode its width.
 pub const PROMPT_MATCH_CAPTURE_PREFIX: &str = "${match:";
 
+/// Why a `${match:…}` substitution could not be completed.
+///
+/// Deliberately data, not a message: the two callers report the same two
+/// conditions with different context (the proxy names the ROLE whose captures
+/// were consulted, the amp backend lists the captures it holds), and inlining
+/// either phrasing here would force the other to be wrong.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MatchCaptureError {
+    /// A `${match:` with no closing `}`.
+    Unterminated,
+    /// A well-formed placeholder naming a capture the lookup does not hold.
+    UnknownCapture(String),
+}
+
+/// Substitute every `${match:name}` in `text` using `lookup`.
+///
+/// This is the SUBSTITUTER half of the `${match:…}` rule; [`parse_pattern`] and
+/// [`match_segments_at`] are the MATCHER half. Both halves have to agree on
+/// what a placeholder is, so they live in one crate. Two independent copies of
+/// the substituter existed before — `llm-api-proxy`'s
+/// `ScenarioSession::resolve_match_captures` and `amp-poc-backend`'s
+/// `substitute_captures` — with the same ~25-line scan and the same semantics,
+/// which is exactly the drift risk the shared matcher was created to remove.
+///
+/// An unknown name is an ERROR rather than a silent pass-through: a scenario
+/// that names a capture its predicate does not declare is a typo, and quietly
+/// writing `${match:styl}` into a file the loop then reads is a failure with no
+/// explanation attached.
+///
+/// `lookup` is a closure rather than a map so callers can keep whatever
+/// container they already have — the proxy holds a `BTreeMap`, the amp backend
+/// an association list — without either allocating to call this.
+pub fn substitute_match_captures(
+    text: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<String, MatchCaptureError> {
+    if !text.contains(PROMPT_MATCH_CAPTURE_PREFIX) {
+        return Ok(text.to_string());
+    }
+    let mut resolved = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(PROMPT_MATCH_CAPTURE_PREFIX) {
+        resolved.push_str(&rest[..start]);
+        let body_start = start + PROMPT_MATCH_CAPTURE_PREFIX.len();
+        let Some(end) = rest[body_start..].find('}') else {
+            return Err(MatchCaptureError::Unterminated);
+        };
+        let name = &rest[body_start..body_start + end];
+        let Some(value) = lookup(name) else {
+            return Err(MatchCaptureError::UnknownCapture(name.to_string()));
+        };
+        resolved.push_str(&value);
+        rest = &rest[body_start + end + 1..];
+    }
+    resolved.push_str(rest);
+    Ok(resolved)
+}
+
 /// The separator between a role's declared name and the captures that pin one
 /// INSTANCE of it (`explore#style=Minimalist`).
 ///

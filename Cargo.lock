@@ -3824,6 +3824,7 @@ dependencies = [
 name = "amp-poc-backend"
 version = "0.1.0"
 dependencies = [
+ "ah-scenario-format",
  "axum 0.8.9",
  "clap",
  "futures-util",

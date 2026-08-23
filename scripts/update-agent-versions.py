@@ -1712,7 +1712,13 @@ def _unified_diff_str(
 
 def _write_file(path: Path, text: str) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp-update-agent-versions")
-    tmp.write_text(text, encoding="utf-8")
+    # newline="" suppresses Python's Windows text-mode "\n" -> "\r\n"
+    # translation. Without it this rewrote all 561 lines of
+    # scripts/windows-devenv/toolchain-versions.env on every Windows run,
+    # which is the CRLF churn .gitattributes and the check-crlf hook exist to
+    # stop. The text already carries the terminators it wants.
+    with tmp.open("w", encoding="utf-8", newline="") as handle:
+        handle.write(text)
     os.replace(tmp, path)
 
 

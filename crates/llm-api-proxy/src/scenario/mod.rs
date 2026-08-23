@@ -2762,36 +2762,27 @@ impl ScenarioSession {
     /// its predicate does not declare is a typo, and quietly writing
     /// `${match:styl}` into a file the loop then reads is a failure with no
     /// explanation attached — the same reasoning as `${prompt_between:…}`.
+    /// The scan itself lives in `ah_scenario_format` next to the MATCHER that
+    /// produced these captures; only the diagnostics are this crate's.
     fn resolve_match_captures(&self, text: &str) -> Result<String> {
-        if !text.contains(ah_scenario_format::PROMPT_MATCH_CAPTURE_PREFIX) {
-            return Ok(text.to_string());
-        }
         let captures = self.role.as_deref().map(role_instance_captures).unwrap_or_default();
-        let mut resolved = String::with_capacity(text.len());
-        let mut rest = text;
-        while let Some(start) = rest.find(ah_scenario_format::PROMPT_MATCH_CAPTURE_PREFIX) {
-            resolved.push_str(&rest[..start]);
-            let body_start = start + ah_scenario_format::PROMPT_MATCH_CAPTURE_PREFIX.len();
-            let Some(end) = rest[body_start..].find('}') else {
-                return Err(Error::ScenarioAuthoring {
-                    message: format!("unterminated `${{match:…}}` placeholder in {text}"),
-                });
-            };
-            let name = &rest[body_start..body_start + end];
-            let Some(value) = captures.get(name) else {
-                return Err(Error::ScenarioAuthoring {
+        ah_scenario_format::substitute_match_captures(text, |name| {
+            captures.get(name).cloned()
+        })
+        .map_err(|error| match error {
+            ah_scenario_format::MatchCaptureError::Unterminated => Error::ScenarioAuthoring {
+                message: format!("unterminated `${{match:…}}` placeholder in {text}"),
+            },
+            ah_scenario_format::MatchCaptureError::UnknownCapture(name) => {
+                Error::ScenarioAuthoring {
                     message: format!(
                         "role {:?} has no `${{match:{name}}}` capture; the role's `promptContains` \
                          must declare it. Captured: {captures:?}",
                         self.role.as_deref().unwrap_or("<unnamed>")
                     ),
-                });
-            };
-            resolved.push_str(value);
-            rest = &rest[body_start + end + 1..];
-        }
-        resolved.push_str(rest);
-        Ok(resolved)
+                }
+            }
+        })
     }
 
     /// Every scenario placeholder a response body can carry, in one place.
@@ -11770,11 +11761,31 @@ timeline:
     fn antigravity_file_edit_uses_live_workspace_instead_of_stale_proxy_root() {
         let mut log =
             TestLog::new("antigravity_file_edit_uses_live_workspace_instead_of_stale_proxy_root");
-        let stale_root = "/tmp/stale-source-workspace";
-        let live_root = "/tmp/visible-rest-workspace/agent-harbor-task";
+        // Both roots must be absolute ON THIS HOST. The literals this replaces
+        // (`/tmp/stale-source-workspace`, `/tmp/visible-rest-workspace/...`)
+        // are not absolute on Windows — `Path::is_absolute()` is false without
+        // a drive prefix — so `antigravity_workspace_root_from_request`
+        // correctly refused them and the product returned
+        // "AntiGravity file edit requires an absolute active workspace in the
+        // live request". That is the PRODUCT behaving as designed against a
+        // fixture that could only ever be valid on unix; the assertion under
+        // test (live root beats stale root) is platform-independent, so the
+        // fixture is what changes.
+        let stale_dir = tempfile::tempdir().expect("stale workspace tempdir");
+        let live_dir = tempfile::tempdir().expect("live workspace tempdir");
+        let stale_root = stale_dir.path().to_path_buf();
+        let live_root = dunce::canonicalize(live_dir.path())
+            .expect("live workspace tempdir should canonicalize");
+        assert!(
+            stale_root.is_absolute() && live_root.is_absolute(),
+            "both fixture roots must be absolute on this platform"
+        );
+        let live_root = live_root.to_string_lossy().into_owned();
         let mut session = ScenarioSession::new(
             "antigravity-live-workspace".to_string(),
-            Arc::new(tool_profiles::ToolProfiles::with_workspace_root(stale_root)),
+            Arc::new(tool_profiles::ToolProfiles::with_workspace_root(
+                &stale_root,
+            )),
             tool_profiles::AgentSoftware::AntiGravity,
             "1.0.15".to_string(),
             None,
@@ -11821,7 +11832,12 @@ verifyWrite: true
         assert_eq!(aggregate.tool_calls.len(), 1, "log={}", log.path.display());
         let call = &aggregate.tool_calls[0];
         assert_eq!(call.name, "write_to_file", "log={}", log.path.display());
-        let expected_target = format!("{live_root}/.fs_test_marker");
+        // Native separator, not a hardcoded `/`: the mapper joins through
+        // `Path`, so on Windows this is `...\.fs_test_marker`.
+        let expected_target = std::path::Path::new(&live_root)
+            .join(".fs_test_marker")
+            .to_string_lossy()
+            .into_owned();
         assert_eq!(
             call.args.get("TargetFile").and_then(serde_yaml::Value::as_str),
             Some(expected_target.as_str()),

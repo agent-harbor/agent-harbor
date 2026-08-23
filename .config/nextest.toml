@@ -33,7 +33,16 @@ command = ['just', 'build-loop-driver']
 # Scope to the packages whose tests actually spawn the loop driver, so unrelated
 # unit-test runs don't pay the tsc compile. nextest only runs the setup when at
 # least one matching test is selected.
-filter = 'package(/ide-e2e/) | package(unified-e2e)'
+#
+# `binary(workflow_engine)` is here because `crates/ah-cli/tests/workflow_engine.rs`
+# runs `node` against the compiled `ah-lib/dist` too, and was NOT covered by the
+# two package filters. Its `workflows_available()` helper records a CI SKIP when
+# `ah-lib/dist` is absent, so an unbuilt tree reported "skipped", and a STALE
+# tree reported PASS for the previous behaviour of every prompt and router it
+# covers — which is exactly what bit M21, where an alias only took effect after
+# a manual `tsc`. Scoped by binary rather than `package(ah-cli)` so ah-cli's
+# unit tests still do not pay for a tsc compile they do not use.
+filter = 'package(/ide-e2e/) | package(unified-e2e) | binary(workflow_engine)'
 setup = 'build-loop-driver'
 
 # ── mock-tui-dashboard binary (Plugin-Framework X9a PTY test) ─────────────
@@ -310,6 +319,59 @@ slow-timeout = { period = "60s", terminate-after = 15, grace-period = "10s" }
 filter = 'package(loop-modes-e2e)'
 test-group = 'loop-modes-e2e'
 slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
+
+# ── Known contention flakes, MARKED ───────────────────────────────────────
+#
+# These four are green in isolation and fail intermittently only with the rest
+# of their package in flight. They were tracked in a milestone's prose, which
+# means a reader of a red run had no way to tell one of them from a real
+# regression without asking someone who remembered — so the same three names
+# were re-investigated by three separate verification passes.
+#
+# `retries` is the marking. nextest reports a test that fails and then passes
+# as FLAKY (with a `TRY 1 FAILED` line), which is a distinct outcome from both
+# PASS and FAIL: a flake now says so in the summary, in the machine-readable
+# output, and in CI. A test that fails all three attempts is still a FAIL, so
+# this hides no regression — it only stops one from being confused with a
+# scheduling artifact.
+#
+# Each is here for a stated, understood reason:
+#
+#   loop_mode_design_fanout_amp     Green 3/3 alone; observed failing once
+#   loop_mode_design_fanout_gemini  under `--profile single` and once in a full
+#                                   run. `design_fanout` runs the SAME campaign
+#                                   at two widths back to back (2 then 3), so it
+#                                   holds two cold daemons and two full loops
+#                                   inside one case — twice the contention
+#                                   surface of any sibling.
+#
+#   loop_mode_spec_refine_rigid_amp M14's documented `Every provider failed`
+#                                   contention signature: the amp backend's
+#                                   provider probe races the other five agents'
+#                                   probes when the group is saturated.
+#
+#   cold_spawns_daemon_and_returns_stream
+#                                   Passes alone and at HEAD; fails under a full
+#                                   `-p ah-cli` run. It is the COLD-start case —
+#                                   it must observe a daemon it spawned write its
+#                                   PID file, and concurrent daemon spawns starve
+#                                   that write. Already pinned to
+#                                   `daemon-spawn-heavy` above; the cap reduced
+#                                   the rate without eliminating it.
+#
+# Removing a name from here is the right move the moment its root cause is
+# fixed. Adding one requires the same thing every entry above has: evidence that
+# it passes in isolation and fails only under contention. A test that fails
+# alone is a regression and does not belong in this list.
+[[profile.default.overrides]]
+filter = '''
+(
+  package(loop-modes-e2e)
+  & test(/^loop_mode_(design_fanout_(amp|gemini)|spec_refine_rigid_amp)$/)
+)
+| (package(ah-cli) & binary(daemon_discovery) & test(cold_spawns_daemon_and_returns_stream))
+'''
+retries = 2
 
 [[profile.default.overrides]]
 # FUSE and FSKit tests in the agentfs package use pre-existing mounts with isolated
