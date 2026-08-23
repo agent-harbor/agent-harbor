@@ -699,19 +699,39 @@ pub(crate) async fn create_sub_session(
         None if tier_agent.is_some() => tier_agent.clone().expect("checked above"),
         None => match template {
             Some(session) => session.agent.clone(),
-            // Nothing named an agent — not the loop, not the task. This is the
-            // silent substitution `assert_only_the_named_agent_spoke` exists to
-            // catch, so it is at least recorded where an operator can find it.
-            None => {
-                tracing::warn!(
-                    task_id = %task_id,
-                    role = %request.role,
-                    agent = %fallback_agent.agent.software,
-                    "sub-session names no agent and its task has no session to \
-                     inherit one from; running the deployment default"
-                );
-                fallback_agent.clone()
-            }
+            // Nothing named an agent — not the request, not a tier, not the
+            // task. This is the mechanism M14 and M22 are both about, and it is
+            // REFUSED here rather than warned about.
+            //
+            // A warning was the previous answer, and a warning is what a silent
+            // default looks like from the inside: the campaign ran, every
+            // assertion about the documents passed, and the only trace that it
+            // had run an agent nobody named was a line in the daemon's log that
+            // no test reads. Correcting the call sites is what M14 did, and the
+            // class came back within one milestone in a path M14 had not swept.
+            // So the answer moves from the call sites to the mechanism.
+            //
+            // The DEPLOYMENT's default is still honoured, because it is not a
+            // silent one: `execution.default-agent` is a name an operator wrote
+            // down, documented in `specs/Public/Configuration.md` as "the
+            // default agent to use when not specified in the task creation
+            // request". What is removed is the invented fallback beneath it —
+            // the hardcoded Claude of [`default_agent`], which no operator ever
+            // chose and which four of five `spec_new_deep_*` matrix cases were
+            // silently running.
+            None => match explicitly_configured_default_agent(&state.config.execution) {
+                Some(configured) => configured,
+                None => {
+                    return Err(ServerError::BadRequest(format!(
+                        "this sub-session names no agent: not in the request (`agent`), not \
+                         through a tier, and its task '{task_id}' has no session to inherit one \
+                         from. Name the agent in the spawnSession request, or configure \
+                         `execution.default-agent` for this deployment. Refusing is deliberate: \
+                         resolving an unnamed agent to a built-in default runs a whole campaign \
+                         as an agent nobody chose, which is the defect this refusal replaces"
+                    )));
+                }
+            },
         },
     };
     if let Some(tier) = tier.as_ref() {
@@ -2429,6 +2449,42 @@ fn default_agent() -> AgentChoice {
 /// A configured name that is not a supported agent is reported and ignored
 /// rather than failing the request: refusing to spawn is a worse answer than
 /// spawning the documented fallback, and the warning names the typo.
+/// The deployment's default agent when — and only when — an operator configured
+/// one.
+///
+/// The difference from [`configured_default_agent`] is the whole of M22's
+/// mechanism deliverable. `configured_default_agent` never says "nobody chose":
+/// it starts from the built-in Claude of [`default_agent`] and overlays the
+/// configuration onto it, so its answer is indistinguishable between a
+/// deployment that named Claude and a deployment that named nothing at all.
+/// That is exactly the ambiguity that let `spec_new_deep_claude` pass while
+/// running an agent no case had named — the invented default and the named
+/// agent coincided, so the assertion had nothing to see.
+///
+/// This returns `None` for the second case, which lets the spawn path refuse it.
+/// A configured name this build does not know is also `None` rather than the
+/// built-in: an operator who typed `--default-agent codx` asked for something,
+/// and answering with Claude is the same silent substitution one level up.
+fn explicitly_configured_default_agent(
+    execution: &crate::config::ExecutionConfig,
+) -> Option<AgentChoice> {
+    let name = execution
+        .default_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())?;
+    if AgentSoftware::from_str_flexible(name).is_none() {
+        tracing::warn!(
+            configured = %name,
+            "execution.default-agent names an agent this build does not know; \
+             a sub-session that names none of its own will be refused rather than \
+             resolved to a built-in default"
+        );
+        return None;
+    }
+    Some(configured_default_agent(execution))
+}
+
 fn configured_default_agent(execution: &crate::config::ExecutionConfig) -> AgentChoice {
     let mut choice = default_agent();
     if let Some(name) = execution
@@ -2854,6 +2910,66 @@ mod tests {
         );
     }
 
+    /// A deployment that configured NO default agent has none to give.
+    ///
+    /// This is M22's mechanism deliverable in its testable form, and it is a
+    /// distinction `configured_default_agent` cannot make: that function starts
+    /// from the built-in Claude and overlays the configuration, so its answer is
+    /// the same object whether an operator wrote `default-agent = "claude"` or
+    /// wrote nothing at all. The spawn path used that answer for a sub-session
+    /// nothing had named, which is how four of the five `spec_new_deep_*` matrix
+    /// cases refined their suites with Claude — and how the fifth did the same
+    /// thing invisibly, since for `claude` the invented default and the named
+    /// agent coincide.
+    ///
+    /// Read the assertions as the three answers the spawn path needs:
+    /// a configured name is honoured, an empty one is not a name, and an absent
+    /// one is `None` so the request can be refused instead of guessed at.
+    #[test]
+    fn a_deployment_that_configured_no_default_agent_has_none_to_substitute() {
+        let unconfigured = crate::config::ExecutionConfig::default();
+        assert!(
+            explicitly_configured_default_agent(&unconfigured).is_none(),
+            "an unconfigured deployment must not manufacture a default agent; \
+             `configured_default_agent` answers {:?} for the same input, and that \
+             answer is indistinguishable from an operator who chose Claude",
+            configured_default_agent(&unconfigured).agent.software
+        );
+
+        let blank = crate::config::ExecutionConfig {
+            default_agent: Some("   ".to_string()),
+            ..Default::default()
+        };
+        assert!(
+            explicitly_configured_default_agent(&blank).is_none(),
+            "whitespace is not a name"
+        );
+
+        // A name this build does not know is ALSO nothing: answering an
+        // operator's typo with Claude is the same silent substitution one level
+        // up, and it is the shape M27 files against budget labels.
+        let typo = crate::config::ExecutionConfig {
+            default_agent: Some("codx".to_string()),
+            ..Default::default()
+        };
+        assert!(
+            explicitly_configured_default_agent(&typo).is_none(),
+            "a misspelled default-agent must not resolve to the built-in default"
+        );
+
+        // …and a real configured name is still honoured, model and all. The
+        // refusal must not cost a deployment the default it actually declared.
+        let configured = crate::config::ExecutionConfig {
+            default_agent: Some("codex".to_string()),
+            default_model: Some("gpt-5".to_string()),
+            ..Default::default()
+        };
+        let chosen = explicitly_configured_default_agent(&configured)
+            .expect("a configured, known agent is a default the deployment chose");
+        assert_eq!(chosen.agent.software, AgentSoftware::Codex);
+        assert_eq!(chosen.model, "gpt-5");
+    }
+
     /// An unknown name does NOT fall back to the default agent.
     ///
     /// A caller that asked for `codex` and silently got Claude has been
@@ -2959,7 +3075,12 @@ mod tests {
         let request = |parent: &str| SpawnSubSessionRequest {
             role: "reviewer".to_string(),
             prompt: "review the team-owned task".to_string(),
-            agent: None,
+            // NAMED, though this test is about team isolation rather than about
+            // agents. It read `None` and was answered by the built-in default —
+            // one of the sites M22's mechanism change makes visible. What it
+            // asserts is unaffected; what changes is that the request now says
+            // which agent it wanted instead of being handed one.
+            agent: Some(SubSessionAgent::Name("claude".to_string())),
             parent_session_ids: vec![parent.to_string()],
             continues_from: None,
             compaction_prompt: None,
@@ -3068,7 +3189,12 @@ mod tests {
         SpawnSubSessionRequest {
             role: "reviewer".to_string(),
             prompt: prompt.to_string(),
-            agent: None,
+            // NAMED. These cases are about declared output shapes and about who
+            // may write a result, not about agents — but they built a request
+            // that named none, and before M22 the spawn path answered that with
+            // the built-in Claude. Naming one keeps each case testing what it
+            // was written for and stops it depending on a default that is gone.
+            agent: Some(SubSessionAgent::Name("claude".to_string())),
             parent_session_ids: Vec::new(),
             continues_from: None,
             compaction_prompt: None,

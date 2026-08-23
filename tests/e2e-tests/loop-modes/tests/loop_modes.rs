@@ -190,6 +190,28 @@ fn drive_spec_new_deep(agent: &str) {
 {stdout}"
     );
 
+    // …and it hands off to a campaign that runs THIS case's agent.
+    //
+    // M22. `assert_only_the_named_agent_spoke` below is the fence, but it can
+    // only see an agent that actually spoke — and the campaign is stopped at the
+    // hand-off, so whether its supervisor got far enough to send a request is a
+    // race. For `claude` the fence could never see it at all, because the agent
+    // the hand-off used to fall back to and the agent the case names are the
+    // same word; that case passed while proving nothing, which is why the
+    // milestone counts five failures rather than four.
+    //
+    // This assertion does not depend on the race or on the agent's name: the
+    // loop states which agent it resolved for the campaign, and the case checks
+    // it is its own. Before M22 the hand-off omitted `--agent` entirely
+    // whenever the invocation had not spelled one — which is every case here —
+    // and `agentic/spec-refine.ts` answered the omission with a hardcoded
+    // `claude`.
+    assert!(
+        stdout.contains(&format!("Refinement campaign agent: {agent}")),
+        "the refinement campaign must be handed `{agent}`, the agent this case names; \
+         stdout was:\n{stdout}"
+    );
+
     t.assert_only_the_named_agent_spoke();
 }
 

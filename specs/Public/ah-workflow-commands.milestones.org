@@ -4378,9 +4378,24 @@ this table.
 
 ** M22: the agent-attribution gate is incomplete
 :PROPERTIES:
-:status: planned
+:status: partially_completed
 :depends_on: M14
 :END:
+
+*Status.* The attribution half is done and the timeout half is not.
+All five =spec_new_deep_*= cases now pass — *5 passed in 56.173s*,
+against a baseline on the same tree of *1 passed, 4 failed in 45.391s*
+with the four reading =also sent traffic as ["claude"]=. The fifth,
+=spec_new_deep_claude=, PASSED in that baseline and proved nothing:
+the agent the hand-off fell back to and the agent the case names are
+the same word, so the fence had nothing to see. That is why the
+milestone counts five and not four, and it is why the case now also
+asserts the campaign agent by NAME rather than only through the fence.
+
+What is NOT done, and is not claimed: the three 480s timeouts are
+undiagnosed, no UNPROVEN reporting exists, and the full matrix has not
+been run under either profile. Those four boxes are left =[ ]= with
+their blocker named. See "What is left" below.
 
 M14 closed eight matrix cases that ran an agent they did not name, and
 added =assert_only_the_named_agent_spoke= so the class could not recur.
@@ -4402,18 +4417,55 @@ daemon's default agent instead of the campaign's. This is the same
 shape as the M14 defect =sdk.rs= had, in a path M14 did not sweep.
 
 *** Deliverables
-- [ ] =ah spec new --deep= carries the campaign's agent through every hand-off, so no session runs an agent the case did not name
-- [ ] The three 480s timeouts are diagnosed and fixed, not raised away — a budget raise that hides an attribution failure is worse than the failure
-- [ ] A timeout is DISTINGUISHABLE from a clean pass at the matrix level: a case that does not reach =assert_only_the_named_agent_spoke= is reported as unproven rather than absent
-- [ ] The M14 sweep is REDONE across every hand-off site, not only the ones that were failing when M14 ran — M14's own audit is what missed these five
-- [ ] Any site that resolves an agent by falling back to a default is either removed or made to fail loudly, since a silent default is what both M14 and this milestone are about
+- [X] =ah spec new --deep= carries the campaign's agent through every hand-off, so no session runs an agent the case did not name. =rigid/spec-new.ts= now RESOLVES the campaign agent before it generates anything and forwards =--agent= unconditionally; the resolution reads =--agent= first and a single-entry =--only-agents --include= second, and refuses anything else. M14 added the forwarding and stopped there, so the case that named no agent — which is every matrix case, they pass =--only-agents --include <agent>= — kept the behaviour the forwarding existed to remove
+- [ ] The three 480s timeouts are diagnosed and fixed, not raised away — a budget raise that hides an attribution failure is worse than the failure. *BLOCKER: not attempted.* They did not reproduce in a focused five-case run (30-56s each, twice), so diagnosing them needs the full matrix under its own six-way contention, which this run was scoped out of. Nothing about the budget was touched, so the failure is still there to be found
+- [ ] A timeout is DISTINGUISHABLE from a clean pass at the matrix level: a case that does not reach =assert_only_the_named_agent_spoke= is reported as unproven rather than absent. *BLOCKER: not implemented.* Designed but unwritten — see "What is left"
+- [X] The M14 sweep is REDONE across every hand-off site, not only the ones that were failing when M14 ran — M14's own audit is what missed these five. Swept on the axis "does this site answer 'which agent?' with a constant?", which is the axis M14's audit did not use. Three ah-lib sites carried a hardcoded =flagString(args, 'agent', 'claude')= and all three are gone: =agentic/spec-refine.ts= (the site =ah spec new --deep= hands off to), =agentic/implement.ts= and =milestone-execution.ts= — the last of which spawns EVERY phase of an =ah implement= campaign with =ctx.agent=, so one unnamed flag decided the agent for a whole run. The sites that already resolved to absent (=refinement.ts=, =rigid/design.ts=, =agentic/design.ts=, =subcommands/spec-apply-findings.ts=) are correct and unchanged: they leave the field off the request, which is what makes the server-side refusal below reachable
+- [X] Any site that resolves an agent by falling back to a default is either removed or made to fail loudly, since a silent default is what both M14 and this milestone are about. Both halves: in ah-lib, =requireNamedAgent= replaces the three constants with a refusal that names the flag; in the server, =handlers/sdk.rs='s sub-session spawn no longer answers "nothing named an agent" with =configured_default_agent=. It answers with a 400 unless the DEPLOYMENT explicitly configured one, which is the distinction the old code could not make — =configured_default_agent= starts from the hardcoded Claude of =default_agent()= and overlays the config, so its answer is identical for a deployment that chose Claude and a deployment that chose nothing. =explicitly_configured_default_agent= returns =None= for the second, and for a configured name this build does not know
 
 *** Verification
-- [ ] All five =spec_new_deep_*= cases pass =assert_only_the_named_agent_spoke=
-- [ ] Test: a hand-off with NO agent named fails loudly rather than resolving to =default_agent()=. This is the root cause both times; a fix that only corrects the current call sites leaves the mechanism in place
-- [ ] Test: a case killed by its timeout is reported as UNPROVEN in the matrix summary, distinct from a pass
-- [ ] The whole loop-mode matrix runs green under both the =single= and the default nextest profile, since arrival order differs between them
-- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+- [X] All five =spec_new_deep_*= cases pass =assert_only_the_named_agent_spoke=. *5 passed in 56.173s*, 0 failed. Baseline on the same tree, both =dist/= trees rebuilt from HEAD sources: *1 passed, 4 failed in 45.391s*
+- [X] Test: a hand-off with NO agent named fails loudly rather than resolving to =default_agent()=. This is the root cause both times; a fix that only corrects the current call sites leaves the mechanism in place. Two tests, at the two seams. In ah-lib, =refuses a deep run whose campaign agent nothing named= (plus =…whose include list names more than one agent=, since an ambiguous roster is not a name either); against the pre-M22 loop both fail with =promise resolved "undefined" instead of rejecting=, and =reads the campaign agent from a single --only-agents --include= fails with =expected 'Generating deep spec for: Build a not…' to contain '--agent=codex'=. In the server, =a_deployment_that_configured_no_default_agent_has_none_to_substitute=
+- [ ] Test: a case killed by its timeout is reported as UNPROVEN in the matrix summary, distinct from a pass. *BLOCKER: not implemented*
+- [ ] The whole loop-mode matrix runs green under both the =single= and the default nextest profile, since arrival order differs between them. *BLOCKER: not run.* Only the five =spec_new_deep_*= cases were run, under the default profile. The =requireNamedAgent= refusal reaches the =implement_*= and =spec_refine_agentic= modes, and although each of those drivers passes =--agent= explicitly (=spec_refine_args=, =drive_implement_fixed=), that is read off the source rather than observed — so the matrix result is genuinely unknown, not assumed
+- [X] Scenario-driven only — no real provider (campaign test policy, M14). No test added or changed here reaches a provider: the four new ah-lib cases run against the in-process scripted =LoopDeps= with no network at all, the server test is a pure function over =ExecutionConfig=, and the matrix change is one assertion on the loop's own stdout inside the existing =LlmProxy= fence
+
+*** What is left, and why it is left
+
+Three of the four open boxes are one piece of work and it was scoped out
+of this run rather than attempted and abandoned. Recording the design so
+the next pass does not re-derive it:
+
+- *The timeouts did not reproduce under a focused run.* Two five-case
+  runs finished in 45s and 56s wall, with the slowest single case at
+  56s against a 480s cap. So the condition is the matrix's own six-way
+  contention (=loop-modes-e2e = { max-threads = 6 }=), not the mode, and
+  reproducing it costs a full matrix run. The likely mechanism, stated
+  so it can be checked rather than believed: =run_ah_bounded= stops the
+  child when the hand-off line appears and then =join=s the stdout
+  reader thread, and that join only returns at EOF on the pipe. The
+  campaign the hand-off starts launches a supervising agent that
+  inherits that pipe, so a descendant outliving =cleanup()= holds the
+  read open and the join blocks until nextest kills the case. That
+  predicts exactly what was observed — the three timing-out agents are
+  the ones whose supervisor is slowest to die — but it is a hypothesis
+  with a mechanism, not a diagnosis, and it must be confirmed against a
+  reproduction before anything is changed.
+
+- *UNPROVEN reporting.* The shape that fits this harness: a per-case
+  outcome ledger written by the driver (registered as =unproven= at
+  =LoopModeTest::new=, rewritten to =proven= by
+  =assert_only_the_named_agent_spoke= and to =skipped= by
+  =require_agent!=), plus a harness-owned deadline set BELOW nextest's
+  480s so the harness — not the process killer — is what ends a stuck
+  case. The point of the second half is that nextest's kill produces no
+  output at all, so today a timed-out case and a case that never ran are
+  the same absence in the summary. The deadline must not be a budget
+  raise: it must fire EARLIER than the cap and say why.
+
+- *The matrix under both profiles.* Blocked on the two above, since
+  running it before the timeouts are understood would report the same
+  three unreadable failures.
 
 ** M23: the suite is clean on this platform, and stays clean
 :PROPERTIES:

@@ -44,6 +44,7 @@ import {
   ledgerPathFromArgs,
   parseArgs,
   readAhLibAsset,
+  requireNamedAgent,
   runLoop,
   writeSupervisorPrompt,
 } from '../utils.js';
@@ -63,7 +64,17 @@ async function executeAgenticLoop(): Promise<void> {
   const projectName = flagString(args, 'project-name', 'unknown');
   const ledgerPath = path.resolve(ledgerPathFromArgs(args, 'spec'));
   const workspace = path.resolve(flagString(args, 'workspace', process.cwd()));
-  const agent = flagString(args, 'agent', 'claude');
+  // The supervising agent is NAMED or the campaign does not start.
+  //
+  // This line read `flagString(args, 'agent', 'claude')`, and that default is
+  // the whole of M22: `ah spec new --deep` hands off here, and for four of the
+  // five matrix agents the hand-off carried no name — so the generation half
+  // ran as the agent the operator asked for and the refinement campaign ran as
+  // Claude. `assert_only_the_named_agent_spoke` caught it for the four; for
+  // `claude` itself the same defect was invisible, because the default and the
+  // named agent happened to coincide. A default that can hide a defect for one
+  // value of the thing it defaults is not a convenience.
+  const agent = requireNamedAgent(args, '`ah spec refine --loop agentic`');
   const loopMode = flagString(args, 'loop', 'agentic');
 
   const raw = readAhLibAsset('workflows', DRIVER_WORKFLOW);

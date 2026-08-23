@@ -42,6 +42,7 @@ import {
   flagString,
   parseArgs,
   readAhLibAsset,
+  requireNamedAgent,
   runLoop,
   writeSupervisorPrompt,
 } from '../utils.js';
@@ -63,7 +64,13 @@ function executeLoop(): void {
   // The agent name is substituted verbatim, exactly as the native
   // `ah implement --loop=agentic` did — the driver prompt names an *agent*, and
   // resolving it to a concrete model is the launcher's job, not this script's.
-  const agent = flagString(args, 'agent', 'claude');
+  //
+  // NAMED, never defaulted: see `requireNamedAgent`. This site had the same
+  // `'claude'` fallback M22 found one loop over, and it is the same hazard —
+  // the playbook this loop renders tells the supervisor which agent it IS, so a
+  // defaulted name makes the campaign's own prompt state something the
+  // invocation never said.
+  const agent = requireNamedAgent(args, '`ah implement --loop agentic`');
   const pinAgent = flagBool(args, 'pin-agent');
 
   const body = extractFencedPrompt(readAhLibAsset('workflows', DRIVER_WORKFLOW));

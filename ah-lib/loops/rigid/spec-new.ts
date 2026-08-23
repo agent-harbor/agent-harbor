@@ -58,6 +58,67 @@ const DEEP_DOCUMENTS: Array<{ file: string; template: string; description: strin
   { file: 'API.md', template: 'spec-api.md', description: 'API contracts and endpoints' },
 ];
 
+/**
+ * The line that states which agent the refinement campaign will run as.
+ *
+ * Printed rather than merely resolved, because the resolution has two inputs
+ * and a reader of the run must be able to tell which one answered. A campaign
+ * that silently picked its own agent is the defect M22 exists for; a campaign
+ * that picked the right one and said nothing is the same run with the evidence
+ * removed.
+ */
+export const CAMPAIGN_AGENT_LINE = 'Refinement campaign agent:';
+
+/**
+ * Which agent the `--deep` refinement campaign runs as.
+ *
+ * `ah spec new` has no agent of its OWN — generation is an `ah ask` fan-out
+ * across providers, not a session — but the campaign it hands off to is a
+ * supervising agent session, so the hand-off must carry a name. There are
+ * exactly two places an invocation can have said one, and both are read:
+ *
+ * 1. `--agent <name>`. The `spec` workflow router forwards it for every action
+ *    (`ah-lib/workflows/spec.ts`), so `ah spec new --deep --agent codex` really
+ *    does arrive here with a name.
+ * 2. `--only-agents --include <one agent>`. Under `--only-agents` the include
+ *    list is the set of LOCAL AGENTS the run may use, so a list of exactly one
+ *    is the operator naming that agent — and handing the campaign a different
+ *    one would send traffic to an agent the invocation excluded. This is a
+ *    reading of what the caller said, not a default: it applies only when the
+ *    answer is unambiguous, and it is announced.
+ *
+ * Anything else REFUSES. That is the point of the milestone: this hand-off used
+ * to omit `--agent` whenever the invocation had not spelled one, and
+ * `agentic/spec-refine.ts` answered the omission with a hardcoded `claude`. So
+ * `ah spec new --deep --only-agents --include codex` generated its suite with
+ * codex and then refined it with Claude — for four of the five matrix agents at
+ * once, and invisibly for the fifth.
+ *
+ * The refusal happens BEFORE any document is generated. A campaign that cannot
+ * be started should cost one line, not a full generation pass first.
+ */
+export function resolveCampaignAgent(args: ReturnType<typeof parseArgs>): string {
+  const named = flagString(args, 'agent', '').trim();
+  if (named) return named;
+
+  if (flagBool(args, 'only-agents')) {
+    const included = flagList(args, 'include')
+      .map(name => name.trim())
+      .filter(name => name.length > 0);
+    if (included.length === 1) return included[0];
+  }
+
+  throw new Error(
+    '`ah spec new --deep` hands off to a refinement campaign, and the campaign ' +
+      'runs as an agent this invocation never named.\n\n' +
+      'Name one with `--agent <name>` (e.g. `ah spec new --deep --agent codex …`), ' +
+      'or restrict the run to a single local agent with `--only-agents --include <name>`.\n\n' +
+      'This is refused rather than defaulted on purpose: the hand-off used to omit ' +
+      'the name and let the campaign choose Claude for itself, so a run the operator ' +
+      'had pinned to one agent was refined by another and nothing said so.',
+  );
+}
+
 /** Render the suite's index from the documents that were actually written. */
 function generateSpecIndex(
   description: string,
@@ -122,6 +183,11 @@ export async function executeLoop(deps: LoopDeps = defaultDeps, argv?: string[])
     name => flagList(args, name),
   );
 
+  // Resolved BEFORE generation, and before the dry-run preview, so an
+  // invocation that cannot name its campaign agent fails in a line rather than
+  // after three document-generating fan-outs.
+  const campaignAgent = deep ? resolveCampaignAgent(args) : undefined;
+
   const documents = deep
     ? DEEP_DOCUMENTS
     : [
@@ -144,11 +210,13 @@ export async function executeLoop(deps: LoopDeps = defaultDeps, argv?: string[])
     console.log(`Project: ${projectName}`);
     console.log(`Output: ${projectDir}`);
     console.log(`Documents: ${documents.map(d => d.file).join(', ')}`);
+    if (campaignAgent) console.log(`${CAMPAIGN_AGENT_LINE} ${campaignAgent}`);
     emitDryRunPrompt(promptFor(documents[0].template));
     return;
   }
 
   console.log(`Generating ${deep ? 'deep' : 'quick'} spec for: ${description}`);
+  if (campaignAgent) console.log(`${CAMPAIGN_AGENT_LINE} ${campaignAgent}`);
   fs.mkdirSync(projectDir, { recursive: true });
 
   // The Tier-1 authoritative-requirements document is part of every mode's
@@ -188,6 +256,16 @@ export async function executeLoop(deps: LoopDeps = defaultDeps, argv?: string[])
   // directory this run actually wrote rather than a project name re-derived by
   // a second caller from the same description.
   console.log('Generation complete; handing off to the refinement campaign.');
+  // Resolved above for every `--deep` run, and this branch is only reachable
+  // when `deep` is true — so this narrows the type rather than deciding
+  // anything. It still THROWS rather than forwarding `--agent=`: an empty name
+  // is an unknown name, and the whole point of the milestone is that the
+  // campaign must never start without one.
+  if (!campaignAgent) {
+    throw new Error(
+      'internal: a deep run reached the refinement handoff without a campaign agent',
+    );
+  }
   // The ledger root travels explicitly. `getLedgerPath` reads `--output-dir` as
   // the PROJECT directory and takes its parent, but what this loop forwards is
   // the projects-parent (`specs`), so re-deriving there would root the campaign
@@ -195,22 +273,17 @@ export async function executeLoop(deps: LoopDeps = defaultDeps, argv?: string[])
   // `specs/.spec-refinement/` that `ah spec refine` and `ah spec status` read.
   // A campaign that writes a ledger nobody later reads is worse than a verbose
   // handoff.
-  // …and so does the campaign AGENT, when the caller named one. `ah spec new`
-  // itself has no `--agent` (generation is an `ah ask` fan-out across
-  // providers, not a session), but the `spec` workflow router does — it is a
-  // top-level option forwarded for every action — so `ah exec spec new --deep
-  // --agent codex` really does arrive here with a name. Dropping it left the
-  // refinement campaign's supervisor on `agentic/spec-refine.js`'s own
-  // `flagString(args, 'agent', 'claude')` fallback, which is the same defect
-  // shape as `agentic/design.ts` and the fixed refinement loops: an agent named
-  // in the invocation but not in the request. Absent stays absent, so an
-  // unnamed agent still means the campaign's own default rather than `""`.
-  const campaignAgent = flagString(args, 'agent', '').trim();
+  //
+  // …and so does the campaign AGENT, resolved above from what the invocation
+  // actually named. It is ALWAYS forwarded now: an omitted `--agent` is what
+  // let the campaign fall through to a default nobody chose, and the resolution
+  // that produced this name is announced on stdout rather than inferred by the
+  // reader.
   emitRunScript('ah-lib/dist/loops/agentic/spec-refine.js', [
     `--project-name=${projectName}`,
     `--output-dir=${outputDir}`,
     `--ledger-root=${path.resolve(outputDir, ledgerDirForDomain('spec'))}`,
-    ...(campaignAgent ? [`--agent=${campaignAgent}`] : []),
+    `--agent=${campaignAgent}`,
     '--until-converged',
   ]);
 }

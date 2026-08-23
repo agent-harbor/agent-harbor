@@ -66,6 +66,7 @@ import {
   flagOptional,
   flagString,
   renderWorkflowTemplate,
+  requireNamedAgent,
   runSession,
   runSessionsConcurrently,
   type ParsedArgs,
@@ -146,7 +147,11 @@ export async function implementContextFromArgs(args: ParsedArgs): Promise<Implem
     workDir: path.resolve(flagString(args, 'work-dir', path.join('.ah', 'implement'))),
     loopMode: flagString(args, 'loop', 'rigid'),
     milestoneStrategy: flagString(args, 'milestone-strategy', 'single'),
-    agent: flagString(args, 'agent', 'claude'),
+    // NAMED, never defaulted: see `requireNamedAgent`. Every phase of the
+    // campaign — implementation, coordination, both reviewer lenses and the
+    // supervisor — is spawned with `ctx.agent`, so one silent default here
+    // decided the agent for the entire run.
+    agent: requireNamedAgent(args, '`ah implement`'),
     ...(model ? { model } : {}),
     workingCopy: flagString(args, 'working-copy', 'in-place'),
     noSandbox: flagBool(args, 'no-sandbox'),
