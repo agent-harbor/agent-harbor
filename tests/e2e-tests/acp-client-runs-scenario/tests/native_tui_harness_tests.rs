@@ -966,10 +966,10 @@ fn read_current_gemini_session_states(workspace: &Path) -> Result<Vec<GeminiSess
         .and_then(serde_json::Value::as_object)
         .context("Gemini project registry omitted projects object")?;
     // Gemini keys its registry (and writes its `.project_root` marker) through
-    // its own `normalizePath()`, which CASE-FOLDS the absolute path on Windows
-    // and macOS. Looking the workspace up with the real-cased canonical spelling
-    // misses on those platforms and reports "Gemini registry omitted the
-    // canonical workspace" — see `ah_agents::gemini::gemini_project_key`.
+    // `ProjectRegistry.normalizePath()`, which CASE-FOLDS the absolute path on
+    // Windows. Looking the workspace up with the real-cased canonical spelling
+    // misses there and reports "Gemini registry omitted the canonical
+    // workspace" — see `ah_agents::gemini::gemini_project_key`.
     let workspace_key = ah_agents::gemini::gemini_project_key(&canonical_workspace);
     let workspace_key = workspace_key.as_str();
     let project_slug = projects
@@ -1127,8 +1127,8 @@ fn assert_current_gemini_session(
     // Two DIFFERENT spellings of the same workspace, and they must not be
     // swapped. `projectHash` is `sha256(Storage.getProjectRoot())` over the
     // UN-normalized cwd, i.e. the real-cased path; the `.project_root` marker is
-    // written through Gemini's `normalizePath()`, which case-folds on Windows
-    // and macOS. See `ah_agents::gemini::gemini_project_key`.
+    // written through `ProjectRegistry.normalizePath()`, which case-folds on
+    // Windows. See `ah_agents::gemini::gemini_project_key`.
     let expected_hash = format!("{:x}", Sha256::digest(workspace_text.as_bytes()));
     let expected_marker = ah_agents::gemini::gemini_project_key(&canonical_workspace);
     let session_id = state

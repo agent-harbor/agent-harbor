@@ -47,8 +47,75 @@
 //! - `etcetera` XDG strategy: <https://docs.rs/etcetera/latest/etcetera/app_strategy/struct.Xdg.html>
 //!
 //! [`etcetera`]: https://docs.rs/etcetera
+//!
+//! # Gemini
+//!
+//! Gemini CLI identifies a project by TWO different spellings of the same
+//! directory, and they must never be swapped. See [`gemini_project_key`].
 
 use std::path::{Path, PathBuf};
+
+/// Spell `project_path` exactly the way Gemini CLI keys its project registry
+/// and its per-project `.project_root` ownership marker.
+///
+/// Gemini CLI's `ProjectRegistry` runs every project path through its own
+/// `normalizePath()` method before using it as a `~/.gemini/projects.json` key,
+/// as the content of `~/.gemini/tmp/<slug>/.project_root`, and as the content of
+/// `~/.gemini/history/<slug>/.project_root`. Verified first-hand against the
+/// bundled `@google/gemini-cli` sources — byte-identical in 0.43.0, 0.45.3,
+/// 0.47.0, 0.49.0 and 0.50.0 (`packages/core/src/config/projectRegistry.ts`):
+///
+/// ```js
+/// normalizePath(projectPath) {
+///   let resolved = path.resolve(projectPath);
+///   if (os.platform() === "win32") {
+///     resolved = resolved.toLowerCase();
+///   }
+///   return resolved;
+/// }
+/// ```
+///
+/// So on **Windows** the registry key is the **case-folded** absolute path — a
+/// fourth spelling on top of the three this repo already has to keep straight
+/// (`\\?\C:\…` from `std::fs::canonicalize`, `C:\…` from `dunce::canonicalize`,
+/// and the `C:/…` POSIX-separator form Claude Code persists). Looking a
+/// workspace up with any other spelling silently misses, which reads as "Gemini
+/// never registered this project" rather than as a key-spelling bug. See
+/// `ah_agents::claude::claude_project_key` for the same hazard on the Claude
+/// side.
+///
+/// Two traps this function exists to keep everyone out of:
+///
+/// 1. **macOS does NOT fold.** The registry's method tests `win32` only. Gemini
+///    *does* carry a second, free `normalizePath()` in
+///    `packages/core/src/utils/paths.ts` that folds on `win32 || darwin` (and
+///    rewrites `\` to `/`), but that one drives workspace-trust checks — it is
+///    NOT what keys the registry. Folding on macOS would desync AH's pre-seeded
+///    registry from what gemini looks up, which is the same class of bug as not
+///    folding on Windows.
+/// 2. **This is not the spelling gemini hashes.** A session transcript's
+///    `projectHash` is `sha256(Storage.getProjectRoot())` over the
+///    *un-normalized* cwd, i.e. the real-cased path. See
+///    `ah_agents::gemini_session::GeminiSessionWriter::project_hash`.
+///
+/// Gemini applies `path.resolve` (make absolute against the process cwd), not a
+/// realpath. `dunce::canonicalize` is used here because the caller's spelling of
+/// an already-absolute path is what varies in practice: POSIX `getcwd(3)` — and
+/// therefore Node's `process.cwd()` — hands gemini a symlink-resolved path, and
+/// on Windows the fold makes any residual case difference moot. A path that
+/// cannot be canonicalized (it may not exist yet) falls back to its own
+/// spelling, so this is always defined.
+pub fn gemini_project_key(project_path: &Path) -> String {
+    let absolute = dunce::canonicalize(project_path).unwrap_or_else(|_| project_path.to_path_buf());
+    let key = absolute.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        // Rust's `str::to_lowercase` performs the same locale-independent
+        // Unicode default case conversion as JavaScript's `String#toLowerCase`.
+        key.to_lowercase()
+    } else {
+        key
+    }
+}
 
 /// Filename of goose's single SQLite session store. Goose only resumes from a
 /// file with exactly this name inside [`goose_sessions_dir`].
@@ -286,6 +353,83 @@ mod tests {
                 "XDG_DATA_HOME"
             }
         );
+    }
+
+    /// The Gemini registry key folds case on Windows and ONLY on Windows.
+    ///
+    /// Regression: the session forker used the project path verbatim on every
+    /// platform, on the belief that gemini keys `projects.json` by the exact
+    /// project-root string. It does not — `ProjectRegistry.normalizePath()`
+    /// lower-cases on `win32`, so a real-cased pre-seeded key is one gemini
+    /// never looks up and `--resume <id>` misses. The mirror-image mistake is
+    /// just as bad: gemini's registry does NOT fold on macOS (only the unrelated
+    /// workspace-trust helper in `utils/paths.ts` does), so folding everywhere
+    /// case-insensitive would break resume on macOS instead.
+    #[test]
+    fn gemini_project_key_folds_case_on_windows_only() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        // A mixed-case leaf whose folding is observable, and which contains no
+        // characters that any platform would rewrite.
+        let workspace = dir.path().join("MiXeD-Case-Gemini-Workspace");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+
+        // The un-folded baseline: gemini's `path.resolve`, which on the caller's
+        // side is a canonicalization that leaves the real casing intact.
+        let real_cased = dunce::canonicalize(&workspace)
+            .expect("canonicalize workspace")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            real_cased.contains("MiXeD-Case-Gemini-Workspace"),
+            "the fixture must keep a mixed-case component to be meaningful: {real_cased}"
+        );
+
+        let key = gemini_project_key(&workspace);
+        if cfg!(windows) {
+            assert_eq!(
+                key,
+                real_cased.to_lowercase(),
+                "Windows gemini keys projects.json by the case-folded path"
+            );
+            assert_ne!(
+                key, real_cased,
+                "a verbatim key is the spelling gemini never looks up on Windows"
+            );
+        } else {
+            assert_eq!(
+                key, real_cased,
+                "off Windows gemini's ProjectRegistry.normalizePath is the identity — \
+                 folding on macOS would desync the registry just as badly"
+            );
+        }
+
+        // Idempotent, exactly as gemini relies on when it re-normalizes the
+        // `.project_root` marker text it just read back off disk.
+        assert_eq!(
+            gemini_project_key(Path::new(&key)),
+            key,
+            "normalizing an already-normalized key must be a no-op"
+        );
+    }
+
+    /// A path that does not exist still yields a usable key rather than
+    /// panicking or emptying out — the forker computes the key for a workspace
+    /// whose directory may not be materialized yet.
+    #[test]
+    fn gemini_project_key_falls_back_when_canonicalization_fails() {
+        let missing = if cfg!(windows) {
+            PathBuf::from(r"C:\ah-does-not-exist\Gemini Workspace")
+        } else {
+            PathBuf::from("/ah-does-not-exist/Gemini Workspace")
+        };
+        let key = gemini_project_key(&missing);
+        let expected = missing.to_string_lossy().into_owned();
+        let expected = if cfg!(windows) {
+            expected.to_lowercase()
+        } else {
+            expected
+        };
+        assert_eq!(key, expected);
     }
 
     #[test]

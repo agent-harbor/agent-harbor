@@ -110,8 +110,10 @@ const GEMINI_PROJECT_ROOT_FILE: &str = ".project_root";
 /// without interfering with the user's Gemini registry.
 ///
 /// The registry and `.project_root` ownership markers mirror Gemini CLI's
-/// `ProjectRegistry` implementation. The returned path is ready for the caller
-/// to create after this function has installed the registry state.
+/// `ProjectRegistry` implementation, and are therefore keyed by
+/// [`crate::agent_paths::gemini_project_key`] — case-folded on Windows — rather
+/// than by `project_path` verbatim. The returned path is ready for the caller to
+/// create after this function has installed the registry state.
 pub fn prepare_gemini_session_path(
     home: &Path,
     project_path: &Path,
@@ -125,7 +127,14 @@ pub fn prepare_gemini_session_path(
         ));
     }
 
-    let project = normalize_gemini_project_path(project_path);
+    // The registry key and both `.project_root` ownership markers are the ONE
+    // spelling gemini's `ProjectRegistry` uses, which is case-folded on Windows.
+    // Seeding any other spelling makes gemini's own lookup miss, so it claims a
+    // fresh slug and `--resume <id>` never finds the session AH just wrote.
+    // See [`crate::agent_paths::gemini_project_key`] — and note that it is
+    // deliberately NOT the spelling the transcript's `projectHash` is taken
+    // over, which is the real-cased cwd.
+    let project = crate::agent_paths::gemini_project_key(project_path);
     let gemini_dir = home.join(GEMINI_DIR);
     let registry_path = gemini_dir.join(GEMINI_PROJECTS_FILE);
     std::fs::create_dir_all(&gemini_dir)?;
@@ -157,7 +166,11 @@ pub fn prepare_gemini_session_path(
         .filter_map(|(_, slug)| slug.as_str().map(str::to_owned))
         .collect::<std::collections::HashSet<_>>();
 
-    let base_slug = gemini_project_slug(project_path);
+    // Gemini's `claimNewSlug` slugifies `path.basename(normalizedPath)` — the
+    // basename of the SAME normalized spelling that keys the registry, not of
+    // whatever the caller passed in. Deriving it from a second spelling is how
+    // the key and the slug drift apart.
+    let base_slug = gemini_project_slug(Path::new(&project));
     let mut suffix = 0usize;
     let slug = loop {
         let candidate = existing_slug.clone().unwrap_or_else(|| {
@@ -198,22 +211,6 @@ pub fn prepare_gemini_session_path(
         .join(slug)
         .join("chats")
         .join(format!("session-{timestamp}-{id_prefix}.jsonl")))
-}
-
-/// The Gemini project-registry key and `.project_root` ownership marker use the
-/// EXACT project-root string, with no case folding on any platform.
-///
-/// This mirrors gemini's own project identity, which is derived "over the exact
-/// project-root string" (see `GeminiSessionWriter::project_hash` in
-/// `crates/ah-agents/src/gemini_session/session_writer.rs`, itself verified
-/// against `third-party/gemini-cli` v0.43.0/v0.50.0 per
-/// `specs/Public/Agent-Session-Scheme-Support.milestones.org` SW3). The real
-/// gemini binary resolves `--resume <id>` by consulting `projects.json` under the
-/// exact `cwd` string it is launched with; lowercasing the key on Windows would
-/// desync AH's pre-seeded registry from what gemini looks up and break real
-/// resume — the very contract SW3 requires.
-fn normalize_gemini_project_path(project_path: &Path) -> String {
-    project_path.to_string_lossy().to_string()
 }
 
 fn gemini_project_slug(project_path: &Path) -> String {
@@ -1960,6 +1957,155 @@ mod tests {
         );
     }
 
+    /// Gemini's `ProjectRegistry.normalizePath()`, re-derived here from the
+    /// upstream JS rather than by calling the product helper, so the tests
+    /// below constrain the product instead of agreeing with it:
+    ///
+    /// ```js
+    /// normalizePath(projectPath) {
+    ///   let resolved = path.resolve(projectPath);
+    ///   if (os.platform() === "win32") resolved = resolved.toLowerCase();
+    ///   return resolved;
+    /// }
+    /// ```
+    ///
+    /// Byte-identical in bundled `@google/gemini-cli` 0.43.0 through 0.50.0.
+    fn expected_gemini_registry_key(project_path: &Path) -> String {
+        let resolved = dunce::canonicalize(project_path)
+            .unwrap_or_else(|_| project_path.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        if cfg!(windows) {
+            resolved.to_lowercase()
+        } else {
+            resolved
+        }
+    }
+
+    /// The pre-seeded Gemini registry key (and both `.project_root` ownership
+    /// markers) must be the spelling real gemini LOOKS UP, not the spelling the
+    /// caller happened to hand us.
+    ///
+    /// Regression. `prepare_gemini_session_path` used to key `projects.json` by
+    /// `project_path.to_string_lossy()` verbatim, documented as "the EXACT
+    /// project-root string, with no case folding on any platform". That is
+    /// inverted on Windows: gemini's `ProjectRegistry.normalizePath()`
+    /// lower-cases on `win32`, so the CLI looks up a key AH never wrote, claims
+    /// a brand-new slug, and `--resume <session-id>` finds no session — the
+    /// exact failure the old comment believed it was preventing.
+    ///
+    /// The fixture path carries an upper-case component, so on Windows the old
+    /// verbatim behavior produces a key that is byte-different from the asserted
+    /// one and every assertion below fails. Off Windows the same assertions pin
+    /// the mirror-image mistake: gemini's registry does NOT fold on macOS or
+    /// Linux, so a fix that folded everywhere case-insensitive (or everywhere,
+    /// full stop) would break the "the mixed case survives" assertion here.
+    #[tokio::test]
+    async fn gemini_registry_key_is_the_spelling_gemini_looks_up() {
+        let mut log = TestLog::new("gemini_registry_key_is_the_spelling_gemini_looks_up");
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        // `HOME` and the project root are DISTINCT here, unlike the fork flow
+        // where the workspace doubles as both — the key must describe the
+        // project, never the home.
+        let home = temp_dir.path().join("home");
+        let workspace = temp_dir.path().join("MiXeD-Case Gemini Project");
+        std::fs::create_dir_all(&home).expect("home dir");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+
+        let session_path = prepare_gemini_session_path(
+            &home,
+            &workspace,
+            "11111111-2222-3333-4444-555555555555",
+            DateTime::<Utc>::from_timestamp(1_700_000_000, 0).expect("fixed test timestamp"),
+        )
+        .expect("prepare gemini session path");
+
+        let expected_key = expected_gemini_registry_key(&workspace);
+        let real_cased = dunce::canonicalize(&workspace)
+            .expect("canonicalize workspace")
+            .to_string_lossy()
+            .into_owned();
+
+        let registry: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(home.join(".gemini/projects.json")).expect("read registry"),
+        )
+        .expect("parse registry");
+        let projects = registry["projects"].as_object().expect("projects object");
+
+        writeln!(
+            log.file,
+            "workspace={}\nexpected_key={expected_key}\nreal_cased={real_cased}\n\
+             registry={registry}\nsession={}",
+            workspace.display(),
+            session_path.display(),
+        )
+        .expect("write gemini key diagnostics");
+
+        assert_eq!(
+            projects.keys().collect::<Vec<_>>(),
+            vec![&expected_key],
+            "projects.json must be keyed exactly by ProjectRegistry.normalizePath(cwd)"
+        );
+        let slug = projects[&expected_key].as_str().expect("registered slug").to_string();
+
+        // Both ownership markers gemini's `ensureOwnershipMarkers` maintains
+        // carry the SAME normalized spelling; gemini re-normalizes what it reads
+        // back and compares for equality, so a differently-cased marker on
+        // Windows makes it treat the slug as owned by a foreign project.
+        for marker in [
+            home.join(".gemini/tmp").join(&slug).join(GEMINI_PROJECT_ROOT_FILE),
+            home.join(".gemini/history").join(&slug).join(GEMINI_PROJECT_ROOT_FILE),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(&marker).expect("read ownership marker"),
+                expected_key,
+                "{} must hold the normalized project root",
+                marker.display()
+            );
+        }
+
+        if cfg!(windows) {
+            assert_eq!(expected_key, real_cased.to_lowercase());
+            assert_ne!(
+                expected_key, real_cased,
+                "fixture must have a foldable component, or this proves nothing"
+            );
+            assert!(
+                !projects.contains_key(&real_cased),
+                "a real-cased key is one gemini never looks up on Windows"
+            );
+        } else {
+            assert_eq!(
+                expected_key, real_cased,
+                "gemini's registry does not fold off Windows"
+            );
+            assert!(
+                expected_key.contains("MiXeD-Case Gemini Project"),
+                "the mixed case must survive verbatim off Windows: {expected_key}"
+            );
+        }
+
+        // The slug side is independent of the key spelling: gemini slugifies the
+        // basename (lower-case, non-alphanumerics collapsed to `-`).
+        assert_eq!(slug, "mixed-case-gemini-project");
+        assert_eq!(
+            session_path.parent(),
+            Some(home.join(".gemini/tmp").join(&slug).join("chats").as_path()),
+            "the session must land in the chats dir gemini scans for --resume"
+        );
+
+        // Idempotent: re-preparing the same project reuses the slug rather than
+        // claiming a second one, which only holds if the key round-trips.
+        let again = prepare_gemini_session_path(
+            &home,
+            &workspace,
+            "11111111-2222-3333-4444-555555555555",
+            DateTime::<Utc>::from_timestamp(1_700_000_000, 0).expect("fixed test timestamp"),
+        )
+        .expect("re-prepare gemini session path");
+        assert_eq!(again, session_path);
+    }
+
     #[tokio::test]
     async fn gemini_fork_registers_native_session_and_resumes_by_id() {
         let mut log = TestLog::new("gemini_fork_registers_native_session_and_resumes_by_id");
@@ -1997,8 +2143,11 @@ mod tests {
             &std::fs::read(&registry_path).expect("read Gemini project registry"),
         )
         .expect("parse Gemini project registry");
-        let project_key = workspace_path.to_string_lossy();
-        let slug = registry["projects"][project_key.as_ref()]
+        // Derived independently of the product helper, straight from gemini's
+        // `ProjectRegistry.normalizePath()`: `path.resolve`, lower-cased on
+        // win32 only. See `gemini_registry_key_is_the_spelling_gemini_looks_up`.
+        let project_key = expected_gemini_registry_key(&workspace_path);
+        let slug = registry["projects"][project_key.as_str()]
             .as_str()
             .expect("registered Gemini project slug");
         let args = forked.launch_config.to_cli_args();
@@ -2028,6 +2177,11 @@ mod tests {
                 project_key
             );
         }
+        assert_eq!(
+            registry["projects"].as_object().expect("projects object").len(),
+            1,
+            "the fork must register the workspace under exactly one key"
+        );
 
         let resume_pos = args.iter().position(|arg| arg == "--resume").expect("--resume arg");
         assert_eq!(

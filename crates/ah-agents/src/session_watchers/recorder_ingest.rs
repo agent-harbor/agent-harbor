@@ -1394,14 +1394,15 @@ fn declared_gemini_metadata(path: &Path) -> NativeSessionFileMetadata {
     let Some(project_root_text) = marker_project_root.to_str() else {
         return NativeSessionFileMetadata::default();
     };
-    // The marker is written by Gemini's `normalizePath()`, which CASE-FOLDS on
-    // Windows and macOS (see `crate::gemini::gemini_project_key`). Requiring the
-    // raw marker to be byte-identical to the canonical path therefore rejects
-    // every Windows/macOS transcript: `\\?\`-stripped canonicalization returns
+    // The marker is written by `ProjectRegistry.normalizePath()`, which
+    // CASE-FOLDS on Windows (see `crate::gemini::gemini_project_key`). Requiring
+    // the raw marker to be byte-identical to the canonical path therefore
+    // rejects every Windows transcript: `\\?\`-stripped canonicalization returns
     // the real, mixed-case spelling. Prove ownership the way Gemini itself
     // establishes it instead — resolve the marker and require it to normalize
-    // back to exactly this marker text. On Linux `normalizePath` is the identity
-    // so this stays the previous "fully-resolved absolute path" requirement.
+    // back to exactly this marker text. Off Windows `normalizePath` is the
+    // identity so this stays the previous "fully-resolved absolute path"
+    // requirement.
     let Ok(project_root) = dunce::canonicalize(&marker_project_root) else {
         return NativeSessionFileMetadata::default();
     };
@@ -3237,8 +3238,8 @@ mod tests {
     }
 
     /// Write the project registry and `.project_root` marker the way REAL
-    /// Gemini writes them: both are keyed by `normalizePath()`, which case-folds
-    /// on Windows and macOS. `std::fs::canonicalize` would produce the `\\?\`
+    /// Gemini writes them: both are keyed by `ProjectRegistry.normalizePath()`,
+    /// which case-folds on Windows. `std::fs::canonicalize` would produce the `\\?\`
     /// verbatim spelling on Windows, which no Gemini build ever writes and which
     /// would make this fixture prove the wrong thing.
     fn write_gemini_project_state(home: &Path, workspace: &Path, slug: &str) -> Result<PathBuf> {

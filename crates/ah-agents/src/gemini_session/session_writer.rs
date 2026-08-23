@@ -113,8 +113,21 @@ impl GeminiSessionWriter {
         }
     }
 
-    /// Compute Gemini CLI's native metadata `projectHash`: lowercase SHA-256
-    /// over the exact project-root string.
+    /// Compute Gemini CLI's native metadata `projectHash`: lowercase-hex SHA-256
+    /// over the exact, REAL-CASED project-root string.
+    ///
+    /// This mirrors gemini's `ChatRecordingService` constructor, which does
+    /// `getProjectHash(config.getProjectRoot())` where `getProjectHash(p)` is
+    /// `sha256(p)` and `getProjectRoot()` returns `path.resolve(targetDir)` with
+    /// no case folding at all — verified against the bundled `@google/gemini-cli`
+    /// 0.50.0 sources.
+    ///
+    /// Do NOT "fix" this to use
+    /// [`ah_core::agent_paths::gemini_project_key`]. That is the OTHER of gemini's
+    /// two project identities: the `projects.json` registry key and the
+    /// `.project_root` ownership markers, which ARE case-folded on Windows. The
+    /// two spellings must not be conflated — swapping them breaks resume in
+    /// exactly the way each was written to prevent.
     fn project_hash(cwd: &str) -> String {
         format!("{:x}", Sha256::digest(cwd.as_bytes()))
     }
@@ -475,6 +488,135 @@ mod tests {
             .filter(|l| !l.trim().is_empty())
             .map(|l| serde_json::from_str(l).expect("valid json line"))
             .collect()
+    }
+
+    /// Gemini identifies one project by TWO spellings, and a fork must produce
+    /// BOTH correctly — they are not interchangeable:
+    ///
+    /// * the `projects.json` key and the `.project_root` ownership markers are
+    ///   `ProjectRegistry.normalizePath(cwd)` — `path.resolve`, **lower-cased on
+    ///   `win32`**;
+    /// * the transcript's `projectHash` is `sha256(Storage.getProjectRoot())` —
+    ///   the **real-cased** cwd, folded nowhere.
+    ///
+    /// Regression, on the registry half: `prepare_gemini_session_path` used to
+    /// seed the key verbatim on every platform, so on Windows real gemini looked
+    /// up a lower-cased key AH had never written, claimed a fresh slug, and
+    /// `--resume <session-id>` found nothing. This test lives here rather than in
+    /// `ah-core` because it is the only place that can see both halves at once:
+    /// `ah-core` writes the registry, `ah-agents` writes the transcript.
+    ///
+    /// It fails against the old code on Windows (the folded key is absent from
+    /// the registry), and it fails on EVERY platform against the over-broad
+    /// "fold both identities" fix, because the hash is asserted over the
+    /// real-cased path.
+    #[test]
+    fn gemini_fork_writes_a_folded_registry_key_and_a_real_cased_project_hash() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("home");
+        let workspace = temp.path().join("MiXeD-Case Gemini Project");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+
+        // Gemini resolves the cwd it is launched with; `dunce::canonicalize`
+        // reproduces what POSIX `getcwd(3)` / Node's `process.cwd()` hand it,
+        // without Windows' `\\?\` verbatim prefix.
+        let real_cased = dunce::canonicalize(&workspace)
+            .expect("canonicalize workspace")
+            .to_string_lossy()
+            .into_owned();
+        // `ProjectRegistry.normalizePath`, re-derived from the upstream JS so
+        // this constrains the product rather than agreeing with it.
+        let expected_key = if cfg!(windows) {
+            real_cased.to_lowercase()
+        } else {
+            real_cased.clone()
+        };
+
+        let session_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let started_at =
+            DateTime::<Utc>::from_timestamp(1_700_000_000, 0).expect("fixed timestamp");
+
+        // --- identity 1: the registry key + ownership markers (folded on win32)
+        let session_path =
+            ah_core::prepare_gemini_session_path(&home, &workspace, session_id, started_at)
+                .expect("prepare gemini session path");
+
+        let registry: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(home.join(".gemini").join("projects.json")).expect("read registry"),
+        )
+        .expect("parse registry");
+        let projects = registry["projects"].as_object().expect("projects object");
+        let slug = projects
+            .get(&expected_key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_else(|| {
+                panic!(
+                    "gemini looks up {expected_key:?}; registry holds {:?}",
+                    projects.keys().collect::<Vec<_>>()
+                )
+            })
+            .to_string();
+        for marker in [
+            home.join(".gemini").join("tmp").join(&slug).join(".project_root"),
+            home.join(".gemini").join("history").join(&slug).join(".project_root"),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(&marker).expect("read marker"),
+                expected_key,
+                "{} must hold the normalized project root",
+                marker.display()
+            );
+        }
+        assert_eq!(
+            ah_core::agent_paths::gemini_project_key(&workspace),
+            expected_key,
+            "the shared key helper and the seeded registry must agree by construction"
+        );
+
+        // --- identity 2: the transcript's projectHash (never folded)
+        let metadata = SessionMetadata::new(session_id.to_string(), PathBuf::from(&real_cased));
+        let mut timeline = ObservedEventTimeline::new(AgentType::Gemini, metadata);
+        timeline.push_event(ObservedEvent::new(
+            "e0".to_string(),
+            ObservedEventKind::UserMessage {
+                content: "Continue this branch.".to_string(),
+            },
+            0,
+        ));
+        let content = GeminiSessionWriter::new()
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate session file");
+        std::fs::create_dir_all(session_path.parent().expect("chats dir")).expect("chats dir");
+        std::fs::write(&session_path, &content.bytes).expect("write transcript");
+
+        let lines = parse_lines(&content.bytes);
+        let project_hash = lines[0]["projectHash"].as_str().expect("projectHash").to_string();
+        assert_eq!(
+            project_hash,
+            format!("{:x}", Sha256::digest(real_cased.as_bytes())),
+            "projectHash is sha256 over the REAL-CASED project root"
+        );
+
+        // --- and the two must actually differ where gemini makes them differ,
+        //     otherwise this test could pass with both halves conflated.
+        if cfg!(windows) {
+            assert_ne!(
+                expected_key, real_cased,
+                "fixture must have a foldable component, or nothing is proven"
+            );
+            assert_ne!(
+                project_hash,
+                format!("{:x}", Sha256::digest(expected_key.as_bytes())),
+                "hashing the folded key is the mirror-image bug"
+            );
+        } else {
+            assert_eq!(expected_key, real_cased);
+            assert!(
+                expected_key.contains("MiXeD-Case Gemini Project"),
+                "the mixed case must survive verbatim off Windows: {expected_key}"
+            );
+        }
     }
 
     #[test]
