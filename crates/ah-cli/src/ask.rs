@@ -687,8 +687,14 @@ mod tests {
     fn deep_research_is_a_separate_flag_from_deep_think() {
         let research = parse(&["--deep-research", "What is Rust's borrow checker?"]);
         assert!(research.deep_research);
-        assert!(!research.deep_think, "--deep-research must not imply --deep-think at the FLAG level");
-        assert_eq!(research.question.as_deref(), Some("What is Rust's borrow checker?"));
+        assert!(
+            !research.deep_think,
+            "--deep-research must not imply --deep-think at the FLAG level"
+        );
+        assert_eq!(
+            research.question.as_deref(),
+            Some("What is Rust's borrow checker?")
+        );
 
         let think = parse(&["--deep-think", "q"]);
         assert!(think.deep_think);
@@ -723,8 +729,14 @@ mod tests {
             "What is Rust's borrow checker?",
         ]);
         assert!(args.deep_research);
-        assert!(args.all, "--all is what makes this a fan-out rather than one answer");
-        assert_eq!(args.output_dir.as_deref(), Some(std::path::Path::new("/tmp/research")));
+        assert!(
+            args.all,
+            "--all is what makes this a fan-out rather than one answer"
+        );
+        assert_eq!(
+            args.output_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/research"))
+        );
         assert_eq!(args.topic.as_deref(), Some("borrow-checker"));
         assert!(
             args.should_write_files(),

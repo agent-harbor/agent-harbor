@@ -391,6 +391,11 @@ fn build_user_command(cmd: &UserCommand, ctx: &ScenarioContext) -> Command {
         .env("GIT_ASKPASS", "echo")
         .env("SSH_ASKPASS", "echo")
         .env("AH_TASK_FORCE_MOCK_MANAGER", "1")
+        // M29: a named REST server routes `ah task create` to that server for
+        // ANY prompt, so an ambient one on the developer's machine would
+        // silently change what these local-workflow scenarios exercise.
+        .env_remove("AH_REMOTE_SERVER")
+        .env_remove("AH_REST_BASE_URL")
         .env("AH_BIN", &ctx.ah_bin);
 
     for (k, v) in &cmd.env {

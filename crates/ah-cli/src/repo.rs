@@ -430,6 +430,13 @@ impl RepoInitArgs {
             agent_ui_style: self.agent_ui_style,
             assume_yes: true,
             push_to_remote: Some("no".to_string()),
+            // `ah repo init` bootstraps the LOCAL working copy it just
+            // resolved, and has always run locally. State that, so a
+            // `remote-server` in the user's environment or configuration does
+            // not silently relocate it (M29 made a named server route every
+            // prompt; before that, this path was local by accident of the
+            // prompt not matching a substring heuristic).
+            execution: crate::task::TaskExecutionMode::Local,
             ..Default::default()
         };
         if let Some(agent) = &self.agent {

@@ -6317,7 +6317,10 @@ mod tests {
         ])
         .expect("`--only-agents --include <one>` is the second documented route");
         assert!(via_include.spec_new.only_agents);
-        assert_eq!(via_include.spec_new.include.as_deref(), Some(&["codex".to_string()][..]));
+        assert_eq!(
+            via_include.spec_new.include.as_deref(),
+            Some(&["codex".to_string()][..])
+        );
         assert_eq!(via_include.spec_new.agent, None);
     }
 

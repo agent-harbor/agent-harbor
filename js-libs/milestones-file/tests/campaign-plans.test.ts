@@ -1,0 +1,149 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The parser against plans of the size this repository actually writes.
+ *
+ * Every test of this parser used to run on a fixture a few kilobytes long, and
+ * that is how `ah implement` shipped unable to read the plan file the campaign
+ * that built it is written in:
+ *
+ *   $ ah implement --dry-run specs/Public/ah-workflow-commands.milestones.org M24
+ *   Error in rigid implement loop: Maximum call stack size exceeded
+ *
+ * The threshold sat near 95 KB. Nineteen of the eighty-four campaign plans in
+ * `specs/Public/` were over it. These tests use those files as the fixture, so
+ * a size the repository contains cannot again be a size the parser refuses.
+ *
+ * @see specs/Public/ah-workflow-commands.milestones.org — M28
+ */
+
+import { describe, it, expect } from 'vitest';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parse as upstreamParse } from 'orga';
+import { parse } from '../src/org-parse.js';
+import { parseStatusFile } from '../src/parser.js';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+const SPECS_DIR = path.join(REPO_ROOT, 'specs', 'Public');
+const CAMPAIGN_FILE = path.join(SPECS_DIR, 'ah-workflow-commands.milestones.org');
+
+function campaignPlans(): string[] {
+  return fs
+    .readdirSync(SPECS_DIR)
+    .filter(name => name.endsWith('.milestones.org'))
+    .sort();
+}
+
+describe('plans of production size', () => {
+  it('parses every .milestones.org in specs/Public', () => {
+    const plans = campaignPlans();
+    // Guard the guard: a glob that silently matched nothing would make every
+    // assertion below vacuous.
+    expect(plans.length).toBeGreaterThan(50);
+
+    const failures: string[] = [];
+    for (const name of plans) {
+      const content = fs.readFileSync(path.join(SPECS_DIR, name), 'utf-8');
+      try {
+        const plan = parseStatusFile(content, { requireProseSections: false });
+        // A parse that returns a plan with no `title` would mean the document
+        // keyword never reached us — worth failing on, not just not-throwing.
+        expect(plan.title, `${name} has no title`).toBeTruthy();
+      } catch (error) {
+        failures.push(`${name}: ${(error as Error).message}`);
+      }
+    }
+
+    expect(failures, `plans that failed to parse:\n${failures.join('\n')}`).toEqual([]);
+  }, 120_000);
+
+  it('parses the campaign file this initiative is written in', () => {
+    const content = fs.readFileSync(CAMPAIGN_FILE, 'utf-8');
+    expect(content.length).toBeGreaterThan(400_000);
+
+    const plan = parseStatusFile(content, { requireProseSections: false });
+    const ids = plan.milestones.map(m => m.id);
+    expect(ids).toContain('M24');
+    expect(ids).toContain('M28');
+    expect(plan.milestones.find(m => m.id === 'M28')?.name).toContain('read a real plan file');
+  });
+
+  it('still parses a plan ten times larger than the largest one here', () => {
+    // Structural, not a threshold moved once: the next campaign file will be
+    // bigger than this one, and it must not need a new limit either.
+    const content = fs.readFileSync(CAMPAIGN_FILE, 'utf-8');
+    const body = content.split(/\r?\n/).slice(1).join('\n');
+    const oversized = `#+TITLE: Ten Times The Largest Plan\n${body.repeat(10)}`;
+    expect(oversized.length).toBeGreaterThan(10 * content.length * 0.9);
+
+    const plan = parseStatusFile(oversized, { requireProseSections: false });
+    expect(plan.title).toBe('Ten Times The Largest Plan');
+    // Ten copies of a plan with a `* Milestones` section: the first section's
+    // milestones are what `parseStatusFile` returns, and they must be all there.
+    expect(plan.milestones.length).toBeGreaterThan(20);
+    expect(plan.milestones.map(m => m.id)).toContain('M28');
+  }, 120_000);
+});
+
+describe('equivalence with the upstream org parser', () => {
+  it('produces byte-identical ASTs wherever orga can still produce one', () => {
+    // This is what licenses the rewrite: the driver is a mechanical
+    // de-recursion of orga's own state machine and the chunking splits only
+    // where org itself allows a section to start, so on every file orga can
+    // still handle, the two ASTs must be the same object graph.
+    const compared: string[] = [];
+    const differences: string[] = [];
+
+    for (const name of campaignPlans()) {
+      const content = fs.readFileSync(path.join(SPECS_DIR, name), 'utf-8');
+      let expected: unknown;
+      try {
+        expected = upstreamParse(content);
+      } catch {
+        // orga overflows on this one — nothing to compare against.
+        continue;
+      }
+      compared.push(name);
+      if (JSON.stringify(parse(content)) !== JSON.stringify(expected)) {
+        differences.push(name);
+      }
+    }
+
+    expect(compared.length).toBeGreaterThan(50);
+    expect(differences, `ASTs differ from orga on:\n${differences.join('\n')}`).toEqual([]);
+  }, 120_000);
+
+  it('is the reason large plans work: upstream orga still overflows on them', () => {
+    // The discriminating fact. If a future orga release fixes its own
+    // recursion this test will fail, and that failure is the signal to
+    // reconsider whether this module is still needed — not a reason to
+    // weaken it silently.
+    const content = fs.readFileSync(CAMPAIGN_FILE, 'utf-8');
+    expect(() => upstreamParse(content)).toThrowError(/Maximum call stack size exceeded/);
+    expect(() => parse(content)).not.toThrow();
+  }, 60_000);
+
+  it('handles a headline inside a block the way orga does', () => {
+    // The splitter is deliberately blind to `#+begin_…`/`#+end_…`, because
+    // orga's block handler abandons a block when a headline token arrives.
+    // Split differently and the two would disagree on exactly this input.
+    const content = [
+      '#+TITLE: Blocks',
+      '',
+      '* One',
+      '',
+      '#+begin_example',
+      '* not really a headline',
+      '#+end_example',
+      '',
+      '* Two',
+      '  tail',
+      '',
+    ].join('\n');
+
+    expect(JSON.stringify(parse(content))).toBe(JSON.stringify(upstreamParse(content)));
+  });
+});

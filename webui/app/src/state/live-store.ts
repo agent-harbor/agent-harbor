@@ -81,6 +81,7 @@ export class LiveStore {
   private drafts = new Map<string, DraftTask>();
   private draftSaveState = new Map<string, DraftSaveState>();
   private draftDebounceTimer = new Map<string, TimeoutHandle>();
+  private draftChangeListeners = new Set<() => void>();
 
   // Focus/UI
   private focus: FocusState = { focusedElement: 'none' };
@@ -116,6 +117,7 @@ export class LiveStore {
         this.drafts.set(d.id, d);
         this.draftSaveState.set(d.id, { status: 'saved', lastError: null, nextRequestId: 1 });
       }
+      this.notifyDraftsChanged();
     }
   }
 
@@ -289,6 +291,26 @@ export class LiveStore {
     return this.draftSaveState.get(id);
   }
 
+  /**
+   * Subscribes to changes in the draft collection.
+   *
+   * LiveStore intentionally keeps its data structures independent from any UI
+   * framework. Consumers such as SolidJS contexts still need an explicit edge
+   * that invalidates their derived state whenever this plain Map changes.
+   */
+  subscribeDraftChanges(listener: () => void): () => void {
+    this.draftChangeListeners.add(listener);
+    return () => {
+      this.draftChangeListeners.delete(listener);
+    };
+  }
+
+  private notifyDraftsChanged(): void {
+    for (const listener of this.draftChangeListeners) {
+      listener();
+    }
+  }
+
   createDraft(
     draft: Omit<DraftTask, 'id' | 'createdAt' | 'updatedAt'> & { id?: string },
   ): Effect.Effect<DraftTask, Error> {
@@ -308,6 +330,7 @@ export class LiveStore {
         lastError: null,
         nextRequestId: 1,
       });
+      this.notifyDraftsChanged();
 
       return created;
     });
@@ -373,6 +396,7 @@ export class LiveStore {
       }, this.saveDebounceMs),
     );
     this.draftDebounceTimer.set(id, timer);
+    this.notifyDraftsChanged();
   }
 
   /**
@@ -440,6 +464,7 @@ export class LiveStore {
       // Remove from local state
       this.drafts.delete(id);
       this.draftSaveState.delete(id);
+      this.notifyDraftsChanged();
     });
   }
 
@@ -499,6 +524,7 @@ export class LiveStore {
           nextRequestId: 1,
         });
       }
+      this.notifyDraftsChanged();
     });
   }
 
@@ -539,6 +565,7 @@ export class LiveStore {
       delete current.inFlightRequestId;
       current.lastError = null;
       this.draftSaveState.set(id, current);
+      this.notifyDraftsChanged();
     });
 
     // Handle errors by catching them and updating state

@@ -832,3 +832,79 @@ async fn plan_implement_rejects_an_unknown_selector_in_every_mode() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Test 12: `ah implement --dry-run` on a plan of production size
+// ---------------------------------------------------------------------------
+
+/// `ah implement --dry-run` must work on the plan file this campaign is
+/// written in — 450 KB of org — and name the milestone it would run.
+///
+/// This is the M28 regression. Every other test on this page uses `SIMPLE_PLAN`,
+/// a fixture a few hundred bytes long, and that is precisely how `ah implement`
+/// shipped, marked complete, unable to read any real campaign file:
+///
+///   $ ah implement --dry-run --agent claude \
+///       specs/Public/ah-workflow-commands.milestones.org M24
+///   Error in rigid implement loop: Maximum call stack size exceeded
+///
+/// The overflow was in the TypeScript org parser the loop drivers load, which
+/// recursed once per token; the threshold sat near 95 KB, so nineteen of the
+/// eighty-four plans in `specs/Public/` were over it. The fixture here is a
+/// checked-in file rather than a generated one on purpose: a generated fixture
+/// is a size someone chose, and the size that broke this was the size the
+/// repository already had.
+#[tokio::test]
+async fn plan_implement_dry_run_on_a_production_size_plan() {
+    let ah = require_ah_binary!();
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("tests/unified-e2e sits two levels below the workspace root")
+        .to_path_buf();
+    let plan_path = repo_root.join("specs/Public/ah-workflow-commands.milestones.org");
+    assert!(
+        plan_path.exists(),
+        "the campaign plan is missing at {}",
+        plan_path.display()
+    );
+    let size = std::fs::metadata(&plan_path).unwrap().len();
+    assert!(
+        size > 400_000,
+        "this test is about a plan of production size; {} is only {size} bytes",
+        plan_path.display()
+    );
+
+    let output = std::process::Command::new(&ah)
+        .arg("implement")
+        .arg("--dry-run")
+        .arg("--agent")
+        .arg("claude")
+        .arg(&plan_path)
+        .arg("M24")
+        .current_dir(&repo_root)
+        .output()
+        .expect("Failed to run ah implement");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}{stderr}");
+
+    assert!(
+        !combined.contains("Maximum call stack size exceeded"),
+        "the parser overflowed on a 450 KB plan:\n{combined}"
+    );
+    assert!(
+        output.status.success(),
+        "ah implement --dry-run failed on a production-size plan:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("Milestone: M24"),
+        "the dry run must name the milestone it would implement:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("Milestones to implement: 1"),
+        "the selector must resolve to exactly the milestone asked for:\n{stdout}"
+    );
+}

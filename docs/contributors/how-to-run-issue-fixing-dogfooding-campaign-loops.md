@@ -31,7 +31,10 @@ these surfaces while the inner task agent drives the issue-fixing work:
 
 - Loop selection: a natural loop-like `ah task` prompt, without naming the
   long-horizon spec or forcing a strategy label, causes the Start-Up Agent to
-  select a repeated curated-backlog style strategy.
+  select a repeated curated-backlog style strategy. The prompt selects the
+  STRATEGY, on the server, by an agent that reads it. It does not select the
+  route: `--execution server` / `--remote-server` decides that, on the CLI
+  side, before the prompt is read (M29).
 - Loop persistence: loop state is stored in files such as `.ah/backlog.md` and
   `.ah/loop-state/*.json`, not in the Rust database.
 - Iteration behavior: each iteration picks a focused issue, reproduces it,
@@ -280,6 +283,7 @@ Campaign constraints:
 PROMPT
 
 target/debug/ah task create issue-fixing-dogfooding-loop \
+  --execution server \
   --prompt-file .ah/issue-fixing-campaign-prompt.md \
   --agent codex \
   --model "$CODEX_MODEL" \
@@ -291,8 +295,21 @@ target/debug/ah task create issue-fixing-dogfooding-loop \
   --yes
 ```
 
+`--execution server` is what sends the task to the REST API, where the Start-Up
+Agent picks the loop strategy. It is REQUIRED. Until M29 the CLI inferred the
+server route by matching the prompt text against about seven phrases (`"issue-
+fixing"` + `"campaign"`, `"dogfooding campaign"`, `"repeated focused passes"`,
+`"fix all failing tests"`, …) — this runbook's prompt happened to satisfy that
+heuristic, so the flag was not needed and nothing said what was carrying the
+decision. The heuristic is gone: routing now comes from the flags, environment,
+and configuration only, so a campaign prompt that no longer happens to say
+"repeated focused passes" still reaches the server. Without `--execution server`
+(or a named `--remote-server`), the launch runs LOCALLY and never reaches the
+loop driver.
+
 When launching against an already-running campaign REST server instead of the
-default local server, set the base URL explicitly:
+default local server, set the base URL explicitly — `--remote-server` names the
+server, which implies `--execution server`:
 
 ```bash
 BASE=http://127.0.0.1:<port>

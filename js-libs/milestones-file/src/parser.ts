@@ -7,8 +7,17 @@
  * Parses .milestones.org files into structured data following the specification
  * in specs/Public/Milestones-Files.md.
  *
- * This parser uses the `orga` package to parse org-mode content into an AST,
- * then walks the AST to extract our milestone file structure.
+ * Org content is turned into an AST by `./org-parse.js` — the `orga` grammar
+ * driven by a stack-safe, chunk-at-a-time driver, because `orga`'s own driver
+ * recurses once per token and overflows on any plan past ~95 KB. See that
+ * module for the full account. This file walks the resulting AST to extract our
+ * milestone file structure.
+ *
+ * The milestone-heading rule here (`MILESTONE_HEADLINE_RE`) is one half of a
+ * contract; the other half is `is_milestone_id` in
+ * `crates/ah-cli/src/milestone.rs`, and
+ * `crates/ah-cli/tests/milestone_parser_conformance.rs` holds them together
+ * over every plan in `specs/Public/`.
  *
  * @see specs/Public/Milestones-Files.md
  * @see https://github.com/orgapp/orgajs - orga parser documentation
@@ -16,7 +25,7 @@
 
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { parse } from 'orga';
+import { parse } from './org-parse.js';
 import type {
   Deliverable,
   Milestone,
@@ -657,7 +666,23 @@ export interface ParseStatusFileOptions {
  * ```
  */
 export function parseStatusFile(content: string, options: ParseStatusFileOptions = {}): StatusFile {
-  const { title, topLevelSections } = parseDocument(content);
+  return statusFileFromDocument(content, parseDocument(content), options);
+}
+
+/**
+ * The body of {@link parseStatusFile}, split out so a caller that already has
+ * the document AST does not pay for a second parse of the same text.
+ *
+ * That mattered once the parser started being handed real campaign files:
+ * `parseStatusFileFromPath` used to call `parseDocument` twice, which on a
+ * 450 KB plan is seconds of duplicated work for an identical result.
+ */
+function statusFileFromDocument(
+  content: string,
+  parsed: ParsedDocument,
+  options: ParseStatusFileOptions,
+): StatusFile {
+  const { title, topLevelSections } = parsed;
   const documentSection = findSectionByHeadline(topLevelSections, 'Document');
   const introductionSection = findSectionByHeadline(topLevelSections, 'Introduction');
   const milestoneContentSection = findSectionByHeadline(topLevelSections, 'Milestone Content');
@@ -719,11 +744,13 @@ export function parseStatusFile(content: string, options: ParseStatusFileOptions
   return result;
 }
 
-function parseDocument(content: string): {
+interface ParsedDocument {
   ast: OrgaDocument;
   title: string;
   topLevelSections: OrgaSection[];
-} {
+}
+
+function parseDocument(content: string): ParsedDocument {
   const ast = parse(sanitizeOrgForParser(content)) as OrgaDocument;
   const title = ast.properties?.['title'] ?? '';
   if (!title) {
@@ -806,6 +833,22 @@ function parseMilestonesForDocument(
 
   if (milestoneGroupsSection) {
     return parseMilestoneGroupsAsStubs(milestoneGroupsSection, content);
+  }
+
+  // A `* Milestones` section that is PRESENT but carries no milestones is a
+  // plan with nothing to do, not a malformed file — `specs/Public/`
+  // Platform-Commercial.milestones.org is exactly that, a redirect stub whose
+  // section holds prose pointing at the submodule that now owns the content.
+  // The Rust parser reads it as an empty list; refusing it here was the two
+  // parsers disagreeing about a file that ships in this repository, and the
+  // message ("Missing * Milestones section") was false besides.
+  //
+  // Callers that need a NON-empty plan still get their error, from the place
+  // that knows they need one: `ah implement` refuses an empty milestone list up
+  // front (`crates/ah-cli/src/implement.rs`, asserted by
+  // `plan_implement_e2e::plan_implement_rejects_empty_milestones`).
+  if (milestonesSection || milestoneContentSection) {
+    return [];
   }
 
   throw new StatusFileParseError('Missing * Milestones section');
@@ -1128,10 +1171,11 @@ export async function parseStatusFileFromPath(
   }
 
   const content = await fs.readFile(filePath, 'utf-8');
-  const statusFile = parseStatusFile(content, options);
+  const parsed = parseDocument(content);
+  const statusFile = statusFileFromDocument(content, parsed, options);
 
   const rootPath = path.resolve(filePath);
-  const { topLevelSections } = parseDocument(content);
+  const { topLevelSections } = parsed;
   const milestonesSection = findSectionByHeadline(topLevelSections, 'Milestones');
   const milestoneIndexSection = findSectionByHeadline(topLevelSections, 'Milestone Index');
   const milestoneGroupsSection = findSectionByHeadline(topLevelSections, 'Milestone Groups');

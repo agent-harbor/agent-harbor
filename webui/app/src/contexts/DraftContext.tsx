@@ -124,6 +124,16 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
     }
     return await getLiveStore();
   });
+  const [draftVersion, setDraftVersion] = createSignal(0);
+  createEffect(() => {
+    const storeInstance = store();
+    if (!storeInstance) return;
+
+    const unsubscribe = storeInstance.subscribeDraftChanges(() => {
+      setDraftVersion(version => version + 1);
+    });
+    onCleanup(unsubscribe);
+  });
   const [refreshTrigger, setRefreshTrigger] = createSignal(0);
   // Offered per-task Extras (EX13/EX17): fetch the effective enablement union once
   // (client-only) and project its session-affecting members into launch toggles.
@@ -148,6 +158,7 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
   const notifyDraftChanged = () => props.onDraftChanged?.();
 
   const drafts = createMemo<DraftTask[]>(() => {
+    draftVersion();
     if (!store()) return [createFallbackDraft()];
     const items = store()!.listDrafts();
     if (items.length === 0) {

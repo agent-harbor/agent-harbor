@@ -358,6 +358,36 @@ ah_project_privileged_nix_home() {
   printf '%s\n' "$resolved_home"
 }
 
+ah_project_privileged_nix_ca_bundle() {
+  local variable candidate resolved_candidate
+
+  if [[ "${NIX_SSL_CERT_FILE+x}" == "x" ]]; then
+    variable="NIX_SSL_CERT_FILE"
+    candidate="$NIX_SSL_CERT_FILE"
+  elif [[ "${SSL_CERT_FILE+x}" == "x" ]]; then
+    variable="SSL_CERT_FILE"
+    candidate="$SSL_CERT_FILE"
+  else
+    return 1
+  fi
+
+  if [[ -z "$candidate" || "$candidate" != /* ]]; then
+    ah_project_fail "refusing unsafe configured $variable: expected an absolute certificate-bundle path, got '${candidate:-<empty>}'"
+    return 126
+  fi
+  resolved_candidate="$(ah_project_realpath "$candidate")" || resolved_candidate=""
+  if [[ -z "$resolved_candidate" || "$resolved_candidate" != /* || ! -f "$resolved_candidate" || -L "$resolved_candidate" || ! -s "$resolved_candidate" ]]; then
+    ah_project_fail "refusing unsafe configured $variable='$candidate': path must resolve to a canonical, nonempty regular certificate bundle"
+    return 126
+  fi
+  if ! ah_project_path_is_root_controlled "$resolved_candidate"; then
+    ah_project_fail "refusing unsafe configured $variable='$candidate': resolved certificate bundle must be root-owned and not replaceable by the stage user: '$resolved_candidate'"
+    return 126
+  fi
+
+  printf '%s\n' "$resolved_candidate"
+}
+
 ah_project_run_nix_once() {
   local nix_config="$1"
   shift
@@ -383,6 +413,20 @@ ah_project_run_nix_once() {
         return 1
       fi
       local nix_bin privileged_path privileged_home privileged_nix_config
+      local ca_bundle ca_bundle_status
+      local -a privileged_ca_environment=()
+      ca_bundle=""
+      ca_bundle_status=0
+      ca_bundle="$(ah_project_privileged_nix_ca_bundle)" || ca_bundle_status=$?
+      if [[ "$ca_bundle_status" -gt 1 ]]; then
+        return "$ca_bundle_status"
+      fi
+      if [[ "$ca_bundle_status" -eq 0 ]]; then
+        privileged_ca_environment=(
+          "NIX_SSL_CERT_FILE=$ca_bundle"
+          "SSL_CERT_FILE=$ca_bundle"
+        )
+      fi
       nix_bin="$(ah_project_privileged_nix_executable)" || return
       privileged_path="$(ah_project_privileged_nix_path "$nix_bin")" || return
       privileged_home="$(ah_project_privileged_nix_home)" || return
@@ -395,6 +439,7 @@ ah_project_run_nix_once() {
         "PATH=$privileged_path" \
         "HOME=$privileged_home" \
         "NIX_CONFIG=$privileged_nix_config" \
+        "${privileged_ca_environment[@]}" \
         "$nix_bin" "$@"
       return
     else
@@ -557,6 +602,8 @@ ah_project_run_with_nix_devshell_environment() {
   (
     local restore_nounset=0
     local source_status=0
+    local skip_workspace_setup_was_set=0
+    local skip_workspace_setup_value=""
 
     # The generated script contains shell functions and the shellHook itself;
     # it must be sourced by bash. Keep that code and the requested argv in this
@@ -567,8 +614,22 @@ ah_project_run_with_nix_devshell_environment() {
       set +u
       ;;
     esac
+    # `print-dev-env` appends `eval "$shellHook"` to this file. Mark that
+    # evaluation as command-mode so project devshells can keep interactive
+    # workspace initialization out of deterministic command execution. Restore
+    # the caller's value before running its argv.
+    if [[ "${AH_DEVSHELL_SKIP_WORKSPACE_SETUP+x}" == "x" ]]; then
+      skip_workspace_setup_was_set=1
+      skip_workspace_setup_value="$AH_DEVSHELL_SKIP_WORKSPACE_SETUP"
+    fi
+    export AH_DEVSHELL_SKIP_WORKSPACE_SETUP="$BASHPID"
     # shellcheck disable=SC1090
     source "$env_file" || source_status=$?
+    if [[ "$skip_workspace_setup_was_set" == "1" ]]; then
+      export AH_DEVSHELL_SKIP_WORKSPACE_SETUP="$skip_workspace_setup_value"
+    else
+      unset AH_DEVSHELL_SKIP_WORKSPACE_SETUP
+    fi
     if [[ "$restore_nounset" == "1" ]]; then
       set -u
     fi
@@ -610,26 +671,18 @@ ah_project_run_nix_develop_from_environment() (
 )
 
 ah_project_run_nix_develop() {
-  local ref sudo_status
+  local ref
   if [[ "$#" -eq 0 ]]; then
     ah_project_fail "nix develop helper requires a command"
     return 64
   fi
   ref="$(ah_project_develop_ref)"
 
-  if [[ "$(ah_project_effective_uid)" != "0" ]]; then
-    if ah_project_should_sudo_nix; then
-      ah_project_run_nix_develop_from_environment "$ref" "$@"
-      return
-    else
-      sudo_status=$?
-      if [[ "$sudo_status" -gt 1 ]]; then
-        return "$sudo_status"
-      fi
-    fi
-  fi
-
-  ah_project_run_nix develop "$ref" --accept-flake-config --command "$@"
+  # Source the serialized environment in the same unprivileged Bash process
+  # for every command mode. Besides keeping shellHook execution outside the
+  # sudo boundary, this lets the process-bound setup marker resist inherited
+  # caller values without suppressing any other shellHook behavior.
+  ah_project_run_nix_develop_from_environment "$ref" "$@"
 }
 
 ah_project_run_devshell_command() {
@@ -806,10 +859,22 @@ if [[ ! -r "$env_file" ]]; then
   exit 127
 fi
 
+skip_workspace_setup_was_set=0
+skip_workspace_setup_value=""
+if [[ "${AH_DEVSHELL_SKIP_WORKSPACE_SETUP+x}" == "x" ]]; then
+  skip_workspace_setup_was_set=1
+  skip_workspace_setup_value="$AH_DEVSHELL_SKIP_WORKSPACE_SETUP"
+fi
+export AH_DEVSHELL_SKIP_WORKSPACE_SETUP="$BASHPID"
 set +u
 # shellcheck disable=SC1090
 source "$env_file" >/dev/null
 set -u
+if [[ "$skip_workspace_setup_was_set" == "1" ]]; then
+  export AH_DEVSHELL_SKIP_WORKSPACE_SETUP="$skip_workspace_setup_value"
+else
+  unset AH_DEVSHELL_SKIP_WORKSPACE_SETUP
+fi
 export IN_NIX_SHELL="${IN_NIX_SHELL:-cached-ah-agent-devshell}"
 export AH_DEV_MODE="${AH_DEV_MODE:-1}"
 

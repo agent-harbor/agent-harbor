@@ -211,69 +211,462 @@ if [[ -f Cargo.toml && -f Cargo.lock ]]; then
   placeholder_manifest="$(mktemp)"
   cleanup_cargo_placeholders() {
     local original_status=$?
-    local placeholder=""
-    local placeholder_path=""
+    local cleanup_status=0
     if [[ -n "${placeholder_manifest:-}" && -f "$placeholder_manifest" ]]; then
-      while IFS= read -r -d '' placeholder; do
-        placeholder_path="$PROJECT_ROOT/$placeholder"
-        # Remove only an empty regular file that this invocation recorded.
-        # A symlink, directory, or subsequently populated file may belong to a
-        # concurrent/retried operation and must survive cleanup.
-        if [[ -f "$placeholder_path" && ! -L "$placeholder_path" && ! -s "$placeholder_path" ]]; then
-          rm -f -- "$placeholder_path"
-        fi
-      done <"$placeholder_manifest"
+      python3 - "$PROJECT_ROOT" "$placeholder_manifest" <<'PY' || cleanup_status=$?
+import errno
+import json
+import os
+import pathlib
+import secrets
+import stat
+import sys
+
+root = pathlib.Path(sys.argv[1]).resolve(strict=True)
+record = pathlib.Path(sys.argv[2])
+directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+
+
+def safe_parts(raw):
+    if (
+        not isinstance(raw, list)
+        or not raw
+        or any(
+            not isinstance(part, str)
+            or not part
+            or part in (".", "..")
+            or "/" in part
+            or "\\" in part
+            or "\0" in part
+            for part in raw
+        )
+    ):
+        raise ValueError(f"unsafe placeholder cleanup path: {raw!r}")
+    return tuple(raw)
+
+
+def open_parent(root_fd, parts):
+    current = os.dup(root_fd)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, directory_flags, dir_fd=current)
+            os.close(current)
+            current = child
+        return current
+    except OSError:
+        os.close(current)
+        raise
+
+
+def file_metadata_matches(metadata, expected, *, ignore_ctime=False):
+    return (
+        stat.S_ISREG(metadata.st_mode)
+        and metadata.st_dev == expected["device"]
+        and metadata.st_ino == expected["inode"]
+        and metadata.st_mode == expected["mode"]
+        and metadata.st_uid == expected["uid"]
+        and metadata.st_gid == expected["gid"]
+        and metadata.st_nlink == expected["links"]
+        and metadata.st_size == expected["size"]
+        and metadata.st_mtime_ns == expected["mtime_ns"]
+        and (ignore_ctime or metadata.st_ctime_ns == expected["ctime_ns"])
+    )
+
+
+def create_quarantine(parent_fd):
+    for _ in range(64):
+        name = f".ah-cargo-placeholder-cleanup-{os.getpid()}-{secrets.token_hex(16)}"
+        try:
+            os.mkdir(name, mode=0o700, dir_fd=parent_fd)
+        except FileExistsError:
+            continue
+        return name, os.open(name, directory_flags, dir_fd=parent_fd)
+    raise RuntimeError("unable to allocate a unique Cargo placeholder quarantine")
+
+
+def restore_quarantined_file(parent_fd, quarantine_fd, leaf, display_path):
+    try:
+        # Hard-linking is the portable dir-fd operation with no-replace
+        # semantics for a regular file. It cannot overwrite a new concurrent
+        # entry at the original name.
+        os.link(
+            "entry",
+            leaf,
+            src_dir_fd=quarantine_fd,
+            dst_dir_fd=parent_fd,
+            follow_symlinks=False,
+        )
+    except FileExistsError as error:
+        raise RuntimeError(
+            f"concurrent Cargo target replacement preserved in quarantine for {display_path!r}"
+        ) from error
+    os.unlink("entry", dir_fd=quarantine_fd)
+
+
+def remove_unchanged_file(parent_fd, parts, expected):
+    leaf = parts[-1]
+    display_path = "/".join(parts)
+    try:
+        metadata = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if not file_metadata_matches(metadata, expected):
+        return
+
+    quarantine_name, quarantine_fd = create_quarantine(parent_fd)
+    try:
+        try:
+            # Moving first closes the lstat/unlink race: a replacement created
+            # at the public name after this point is never touched.
+            os.rename(
+                leaf,
+                "entry",
+                src_dir_fd=parent_fd,
+                dst_dir_fd=quarantine_fd,
+            )
+        except FileNotFoundError:
+            return
+        moved = os.stat("entry", dir_fd=quarantine_fd, follow_symlinks=False)
+        # rename(2) updates ctime on some supported filesystems. Every other
+        # ownership field must still match the pre-rename fingerprint.
+        if file_metadata_matches(moved, expected, ignore_ctime=True):
+            os.unlink("entry", dir_fd=quarantine_fd)
+        else:
+            restore_quarantined_file(
+                parent_fd, quarantine_fd, leaf, display_path
+            )
+    finally:
+        os.close(quarantine_fd)
+        try:
+            os.rmdir(quarantine_name, dir_fd=parent_fd)
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+                raise
+
+
+entries = []
+with record.open("r", encoding="utf-8") as input_file:
+    for line_number, line in enumerate(input_file, 1):
+        try:
+            entry = json.loads(line)
+            kind = entry["kind"]
+            parts = safe_parts(entry["parts"])
+            if kind not in ("file", "directory"):
+                raise ValueError(f"unsupported kind {kind!r}")
+            expected = {
+                field: entry[field]
+                for field in (
+                    "device",
+                    "inode",
+                    "mode",
+                    "uid",
+                    "gid",
+                    "links",
+                    "size",
+                    "mtime_ns",
+                    "ctime_ns",
+                )
+            }
+            if any(
+                isinstance(value, bool) or not isinstance(value, int) or value < 0
+                for value in expected.values()
+            ):
+                raise ValueError("filesystem metadata must contain non-negative integers")
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+            raise SystemExit(
+                f"invalid Cargo placeholder cleanup record at line {line_number}: {error}"
+            ) from error
+        entries.append((kind, parts, expected))
+
+root_fd = os.open(root, directory_flags)
+try:
+    # Creation records directories before their contents. Reverse traversal
+    # removes files first and then only directories that remain empty.
+    for kind, parts, expected in reversed(entries):
+        try:
+            parent_fd = open_parent(root_fd, parts)
+        except OSError as error:
+            if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                continue
+            raise
+        try:
+            if kind == "file":
+                remove_unchanged_file(parent_fd, parts, expected)
+                continue
+            try:
+                metadata = os.stat(parts[-1], dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if (
+                metadata.st_dev == expected["device"]
+                and metadata.st_ino == expected["inode"]
+                and stat.S_ISDIR(metadata.st_mode)
+            ):
+                try:
+                    os.rmdir(parts[-1], dir_fd=parent_fd)
+                except OSError as error:
+                    if error.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+                        raise
+        finally:
+            os.close(parent_fd)
+finally:
+    os.close(root_fd)
+PY
       rm -f -- "$placeholder_manifest"
     fi
-    return "$original_status"
+    if [[ "$original_status" -ne 0 ]]; then
+      return "$original_status"
+    fi
+    return "$cleanup_status"
   }
   trap cleanup_cargo_placeholders EXIT
   python3 - "$PROJECT_ROOT" "$placeholder_manifest" <<'PY'
+import errno
+import json
 import os
 import pathlib
+import stat
 import sys
 import tomllib
 
-root = pathlib.Path(sys.argv[1]).resolve()
+root = pathlib.Path(sys.argv[1]).resolve(strict=True)
 record = pathlib.Path(sys.argv[2])
-created = []
+directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+file_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
 
-for manifest in sorted(root.rglob("Cargo.toml")):
-    data = tomllib.loads(manifest.read_text(encoding="utf-8"))
-    if "package" not in data:
-        continue
-    package_root = manifest.parent
-    targets = []
-    lib = data.get("lib")
-    if isinstance(lib, dict):
-        targets.append(lib.get("path", "src/lib.rs"))
-    elif data.get("package", {}).get("autolib", True):
-        targets.append("src/lib.rs")
-    for table in ("bin", "example", "test", "bench"):
-        for target in data.get(table, []):
-            if isinstance(target, dict) and "path" in target:
-                targets.append(target["path"])
-    build = data.get("package", {}).get("build")
-    if isinstance(build, str):
-        targets.append(build)
-    elif data.get("package", {}).get("links"):
-        targets.append("build.rs")
-    for relative in targets:
-        path = (package_root / relative).resolve()
-        try:
-            path.relative_to(root)
-        except ValueError as error:
-            raise SystemExit(f"Cargo target path escapes dependency context: {path}") from error
-        if path.exists():
+
+def fail(message):
+    raise SystemExit(f"unsafe Cargo placeholder declaration: {message}")
+
+
+def safe_target_parts(package_parts, raw, description):
+    if not isinstance(raw, str) or not raw:
+        fail(f"{description} must be a non-empty string")
+    if "\\" in raw or "\0" in raw or pathlib.PurePosixPath(raw).is_absolute():
+        fail(f"{description} is not a safe relative path: {raw!r}")
+    resolved = list(package_parts)
+    for part in raw.split("/"):
+        if not part:
+            fail(f"{description} is not a safe relative path: {raw!r}")
+        if part == ".":
             continue
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.touch()
-        created.append(path)
+        if part == "..":
+            if not resolved:
+                fail(f"{description} escapes the bounded dependency context: {raw!r}")
+            resolved.pop()
+            continue
+        resolved.append(part)
+    if not resolved:
+        fail(f"{description} does not name a target file: {raw!r}")
+    return tuple(resolved)
 
-with record.open("wb") as output:
-    for path in created:
-        output.write(os.fsencode(path.relative_to(root)))
-        output.write(b"\0")
+
+def safe_target_name(raw, description):
+    if (
+        not isinstance(raw, str)
+        or not raw
+        or raw in (".", "..")
+        or "/" in raw
+        or "\\" in raw
+        or "\0" in raw
+        or any(ord(character) < 32 or ord(character) == 127 for character in raw)
+    ):
+        fail(f"{description} has an unsafe target name: {raw!r}")
+    return raw
+
+
+def package_auto_setting(package, key):
+    value = package.get(key, True)
+    if not isinstance(value, bool):
+        fail(f"package.{key} must be a boolean")
+    return value
+
+
+def record_created(output, kind, parts, metadata):
+    output.write(
+        json.dumps(
+            {
+                "kind": kind,
+                "parts": list(parts),
+                "device": metadata.st_dev,
+                "inode": metadata.st_ino,
+                "mode": metadata.st_mode,
+                "uid": metadata.st_uid,
+                "gid": metadata.st_gid,
+                "links": metadata.st_nlink,
+                "size": metadata.st_size,
+                "mtime_ns": metadata.st_mtime_ns,
+                "ctime_ns": metadata.st_ctime_ns,
+            },
+            separators=(",", ":"),
+        )
+        + "\n"
+    )
+    # The EXIT trap must see every completed creation if a later target is
+    # malformed or Cargo itself fails.
+    output.flush()
+
+
+def open_directory(root_fd, parts, create, output):
+    current = os.dup(root_fd)
+    walked = []
+    try:
+        for part in parts:
+            walked.append(part)
+            created = False
+            try:
+                child = os.open(part, directory_flags, dir_fd=current)
+            except FileNotFoundError:
+                if not create:
+                    os.close(current)
+                    return None
+                try:
+                    os.mkdir(part, mode=0o755, dir_fd=current)
+                    created = True
+                except FileExistsError:
+                    pass
+                child = os.open(part, directory_flags, dir_fd=current)
+            os.close(current)
+            current = child
+            if created:
+                record_created(output, "directory", tuple(walked), os.fstat(current))
+        return current
+    except OSError as error:
+        os.close(current)
+        fail(f"target parent contains a symlink or non-directory entry: {'/'.join(walked)!r}: {error}")
+
+
+def entry_exists(root_fd, parts, output):
+    parent = open_directory(root_fd, parts[:-1], False, output)
+    if parent is None:
+        return False
+    try:
+        try:
+            os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+            return True
+        except FileNotFoundError:
+            return False
+    finally:
+        os.close(parent)
+
+
+def create_placeholder(root_fd, parts, output):
+    parent = open_directory(root_fd, parts[:-1], True, output)
+    try:
+        try:
+            descriptor = os.open(parts[-1], file_flags, 0o644, dir_fd=parent)
+        except FileExistsError:
+            return
+        try:
+            metadata = os.fstat(descriptor)
+            if not stat.S_ISREG(metadata.st_mode):
+                fail(f"new placeholder is not a regular file: {'/'.join(parts)!r}")
+            record_created(output, "file", parts, metadata)
+        finally:
+            os.close(descriptor)
+    finally:
+        os.close(parent)
+
+
+def add_explicit_targets(target_groups, data, table, package_name, package_parts):
+    configured = data.get(table, [])
+    if not isinstance(configured, list):
+        fail(f"[[{table}]] declarations must form an array")
+    directory = {"bin": "src/bin", "example": "examples", "test": "tests", "bench": "benches"}[table]
+    for index, target in enumerate(configured):
+        description = f"[[{table}]] entry {index + 1}"
+        if not isinstance(target, dict):
+            fail(f"{description} must be a table")
+        if "path" in target:
+            target_groups.append(
+                (safe_target_parts(package_parts, target["path"], f"{description}.path"),)
+            )
+            # Cargo requires a name even when a custom path is present. Check
+            # it here so malformed manifests fail before any filesystem write.
+            safe_target_name(target.get("name"), f"{description}.name")
+            continue
+        name = safe_target_name(target.get("name"), f"{description}.name")
+        candidates = []
+        if table == "bin" and name == package_name:
+            candidates.append(tuple(package_parts) + ("src", "main.rs"))
+        candidates.extend(
+            (
+                tuple(package_parts) + tuple(directory.split("/")) + (f"{name}.rs",),
+                tuple(package_parts) + tuple(directory.split("/")) + (name, "main.rs"),
+            )
+        )
+        target_groups.append(tuple(candidates))
+
+
+root_fd = os.open(root, directory_flags)
+try:
+    with record.open("a", encoding="utf-8") as output:
+        for manifest in sorted(root.rglob("Cargo.toml")):
+            if manifest.is_symlink():
+                fail(f"Cargo manifest must not be a symlink: {manifest.relative_to(root)}")
+            data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+            package = data.get("package")
+            if package is None:
+                continue
+            if not isinstance(package, dict):
+                fail(f"[package] must be a table in {manifest.relative_to(root)}")
+            package_name = safe_target_name(
+                package.get("name"), f"package.name in {manifest.relative_to(root)}"
+            )
+            package_parts = manifest.parent.relative_to(root).parts
+            target_groups = []
+
+            lib = data.get("lib")
+            if lib is not None:
+                if not isinstance(lib, dict):
+                    fail(f"[lib] must be a table in {manifest.relative_to(root)}")
+                target_groups.append(
+                    (
+                        safe_target_parts(
+                            package_parts,
+                            lib.get("path", "src/lib.rs"),
+                            f"[lib].path in {manifest.relative_to(root)}",
+                        ),
+                    )
+                )
+            elif package_auto_setting(package, "autolib"):
+                target_groups.append((tuple(package_parts) + ("src", "lib.rs"),))
+
+            if package_auto_setting(package, "autobins"):
+                target_groups.append((tuple(package_parts) + ("src", "main.rs"),))
+
+            for table in ("bin", "example", "test", "bench"):
+                # Validate all Cargo automatic-target switches even though
+                # source-light contexts have no filenames from which to infer
+                # additional named targets.
+                package_auto_setting(
+                    package,
+                    {"bin": "autobins", "example": "autoexamples", "test": "autotests", "bench": "autobenches"}[table],
+                )
+                add_explicit_targets(target_groups, data, table, package_name, package_parts)
+
+            build = package.get("build")
+            if isinstance(build, str):
+                target_groups.append(
+                    (
+                        safe_target_parts(
+                            package_parts,
+                            build,
+                            f"package.build in {manifest.relative_to(root)}",
+                        ),
+                    )
+                )
+            elif build is True or (build is None and package.get("links") is not None):
+                target_groups.append((tuple(package_parts) + ("build.rs",),))
+            elif build not in (None, False):
+                fail(f"package.build must be a boolean or path string in {manifest.relative_to(root)}")
+
+            for candidates in target_groups:
+                if any(entry_exists(root_fd, candidate, output) for candidate in candidates):
+                    continue
+                create_placeholder(root_fd, candidates[0], output)
+finally:
+    os.close(root_fd)
 PY
   if [[ "$NIX_REQUIRED" == "1" ]]; then
     ah_project_run_devshell_command cargo fetch --locked
