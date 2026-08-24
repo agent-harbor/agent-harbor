@@ -376,6 +376,26 @@ fn drive_research_discovery(agent: &str) {
     assert!(audit.contains(":origin: agent"));
     assert!(audit.contains(":authoritative_proposal: true"));
 
+    // M30. Discovery is a SWEEP, and the catalog records whose sweep it was.
+    // This scenario runs one provider, so the interesting claim is not the
+    // count — it is that the run is attributable at all. A catalog that names
+    // no provider cannot be told apart from one built by discarding three of
+    // four answers, which is what this loop used to do.
+    let sync = t.read("specs/features/offline-first-sync.org");
+    assert!(
+        sync.contains(&format!(":reported_by: {agent}")),
+        "the feature must name the provider that reported it; file was:\n{sync}"
+    );
+    let index = t.read("specs/features/Feature-Index.org");
+    assert!(
+        index.contains("* Discovery Sweep") && index.contains("Providers asked: 1"),
+        "the index must record the sweep; index was:\n{index}"
+    );
+    assert!(
+        index.contains("No cross-provider contradictions were recorded."),
+        "a sweep with nothing contradicted must SAY so, not stay silent; index was:\n{index}"
+    );
+
     // The Tier-1 document sits at the spec ROOT and keeps the two halves apart.
     let ar = t.read("specs/Authoritative-Requirements.md");
     assert!(
