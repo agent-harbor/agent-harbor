@@ -2475,10 +2475,11 @@ if not path.exists():
 
     /// Initialize Copilot tool mappings.
     ///
-    /// GitHub Copilot CLI 1.0.21 uses OpenAI Chat format with tools such as
-    /// `bash`, `view`, and `apply_patch`. Copilot 1.0.40 no longer advertises
-    /// the older `create`/`edit` native file tools, so canonical file-write
-    /// scenario events are expressed as concrete patches.
+    /// GitHub Copilot CLI uses OpenAI Chat format and selects one of two native
+    /// file-mutating vocabularies per process: either `apply_patch`, or
+    /// `create` plus `edit`. The request-aware mapper below follows the live
+    /// declaration; the valid-tool profile contains the union so both genuine
+    /// catalogs pass request and response validation.
     ///
     /// The shell tool is named after the SHELL, so it differs per platform:
     /// 1.0.80 on Windows advertises `powershell` / `read_powershell` /
@@ -2501,10 +2502,20 @@ if not path.exists():
         copilot_tools.insert("stop_powershell".to_string());
         copilot_tools.insert("list_powershell".to_string());
         copilot_tools.insert("apply_patch".to_string());
+        copilot_tools.insert("create".to_string());
+        copilot_tools.insert("edit".to_string());
         copilot_tools.insert("view".to_string());
         copilot_tools.insert("rg".to_string());
+        copilot_tools.insert("grep".to_string());
         copilot_tools.insert("glob".to_string());
         copilot_tools.insert("task".to_string());
+        copilot_tools.insert("web_fetch".to_string());
+        copilot_tools.insert("report_intent".to_string());
+        copilot_tools.insert("fetch_copilot_cli_documentation".to_string());
+        copilot_tools.insert("skill".to_string());
+        copilot_tools.insert("sql".to_string());
+        copilot_tools.insert("read_agent".to_string());
+        copilot_tools.insert("list_agents".to_string());
 
         self.valid_tools.insert(AgentSoftware::Copilot, copilot_tools);
 
@@ -5106,9 +5117,17 @@ mod tests {
 
         assert!(profiles.is_valid_tool(AgentSoftware::Copilot, "bash"));
         assert!(profiles.is_valid_tool(AgentSoftware::Copilot, "apply_patch"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Copilot, "create"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Copilot, "edit"));
         assert!(profiles.is_valid_tool(AgentSoftware::Copilot, "view"));
-        assert!(!profiles.is_valid_tool(AgentSoftware::Copilot, "create"));
-        assert!(!profiles.is_valid_tool(AgentSoftware::Copilot, "edit"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Copilot, "grep"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Copilot, "web_fetch"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Copilot, "report_intent"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Copilot, "fetch_copilot_cli_documentation"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Copilot, "skill"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Copilot, "sql"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Copilot, "read_agent"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Copilot, "list_agents"));
         assert!(!profiles.is_valid_tool(AgentSoftware::Copilot, "write_file"));
 
         let mut write_args = HashMap::new();

@@ -29,13 +29,19 @@
 #     copilot-specific proxy broadcast code is needed (same as qwen).
 #   - No thinking blocks (copilot exposes no recoverable model reasoning).
 #   - No sub-agent dispatch (single role).
-#   - Native tools (real copilot tool names, from tool_profiles.rs Copilot
-#     mappings / advertised 1.0.40+ tool set): `apply_patch` (create + update),
-#     `view` (read), `bash` (shell). Copilot has NO dedicated listDir/grep
-#     scenario mapping, so — exactly like codex/goose (EVENT-COVERAGE note 2) —
-#     file listing and content search are expressed through `bash` (`ls`/`grep`).
-#   - Native tool sequence (in order): bash, view, bash, view, apply_patch,
-#     apply_patch, apply_patch, bash, bash.
+#   - The real request is authoritative for Copilot's native file vocabulary.
+#     Observed Copilot processes advertise either `apply_patch`, or `create` +
+#     `edit`; the proxy maps this scenario through that exact declared catalog.
+#     File listing and content search remain `bash` (`ls`/`grep`) because the
+#     scenario has no dedicated listDir/grep mapping.
+#   - Exact native sequence with an `apply_patch` catalog: bash, view, bash,
+#     view, apply_patch, apply_patch, apply_patch, bash, bash.
+#   - Exact native sequence with the captured `create`/`edit` catalog: bash,
+#     view, bash, view, bash, edit, edit, bash, bash. The initial write uses one
+#     parent-safe shell call because `create` rejects a missing parent directory.
+#     These are deterministic projections of the same nine generic scenario
+#     events, not alternative assertions; the agreement selects one from the
+#     catalog actually advertised by the process under test.
 #
 # Flow:
 #   1. User sends initial prompt
