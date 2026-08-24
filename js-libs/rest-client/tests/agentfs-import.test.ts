@@ -35,6 +35,7 @@ describe('AgentFS import requests', () => {
     expect(response.importId).toBe('import-1');
     expect(fetchMock).toHaveBeenCalledWith('http://127.0.0.1:3000/api/v1/agentfs/imports', {
       method: 'POST',
+      credentials: 'include',
       body: JSON.stringify({
         url: 'agent-harbor://fs/branch/branch-1?host=http%3A%2F%2F127.0.0.1%3A1',
         materializationMode: 'full-ahr',
