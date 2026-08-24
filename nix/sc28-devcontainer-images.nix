@@ -95,7 +95,7 @@
         agent:x:605:
         nixbld:x:30000:nixbld1,nixbld2,nixbld3,nixbld4,nixbld5,nixbld6,nixbld7,nixbld8,nixbld9,nixbld10
         GROUP
-        mkdir -p $out/home/agent $out/var/empty $out/var/lib/ah/enrollment-daemon
+        mkdir -p $out/root $out/home/agent $out/var/empty $out/var/lib/ah/enrollment-daemon
       '';
 
       runtimeFiles = pkgs.runCommand "ah-devcontainer-runtime-files" { } ''
@@ -663,6 +663,12 @@
             chmod 4755 ./bin/sudo
             chown 605:605 ./home/agent
             chmod 0755 ./home/agent
+            if [ ! -d ./root ] || [ -L ./root ]; then
+              echo "the privileged home must be a real directory" >&2
+              exit 1
+            fi
+            chown 0:0 ./root
+            chmod 0700 ./root
             chown 0:0 ./var/empty
             chmod 0555 ./var/empty
             chown 602:602 ./var/lib/ah/enrollment-daemon

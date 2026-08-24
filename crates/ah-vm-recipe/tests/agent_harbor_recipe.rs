@@ -5529,6 +5529,153 @@ in
 }
 
 #[test]
+fn nixos_layer2_devcontainer_provisions_restricted_privileged_home() {
+    let repo = repo_root();
+    let system = match std::env::consts::ARCH {
+        "x86_64" => "x86_64-linux",
+        "aarch64" => "aarch64-linux",
+        architecture => panic!("unsupported SC28 Layer-2 test architecture: {architecture}"),
+    };
+
+    // Realize the production users fragment and run the production image
+    // customization under fakeroot. Replacing only the final OCI builder
+    // keeps this ownership test small while preserving dockerTools' relevant
+    // realization semantics for fakeRootCommands.
+    let expression = format!(
+        r#"
+let
+  system = "{system}";
+  flake = builtins.getFlake ("git+file://" + toString ./.);
+  upstreamPkgs = import flake.inputs.nixpkgs {{ inherit system; }};
+  pkgs = upstreamPkgs // {{
+    dockerTools = upstreamPkgs.dockerTools // {{
+      buildLayeredImage = args:
+        let
+          usersFiles = upstreamPkgs.lib.findFirst
+            (package: (package.name or "") == "ah-devcontainer-users")
+            (throw "SC28 image contents omitted the users rootfs fragment")
+            args.contents;
+        in
+        upstreamPkgs.runCommand "ah-devcontainer-privileged-home-contract" {{
+          inherit (args) fakeRootCommands;
+          nativeBuildInputs = [ upstreamPkgs.fakeroot ];
+        }} ''
+          mkdir -p rootfs/bin rootfs/tmp
+          cp -a ${{usersFiles}}/. rootfs/
+          chmod -R u+w rootfs
+          touch rootfs/bin/sudo
+
+          test -d rootfs/root
+          test ! -L rootfs/root
+          fakeroot bash -e -c '
+            source "$stdenv/setup"
+            cd rootfs
+            eval "$fakeRootCommands"
+            test -d ./root
+            test ! -L ./root
+            test "$(stat -c %u ./root)" = 0
+            test "$(stat -c %g ./root)" = 0
+            test "$(stat -c %a ./root)" = 700
+            mkdir -p "$out"
+            printf "%s\n" \
+              "{{\"directory\":true,\"symlink\":false,\"uid\":$(stat -c %u ./root),\"gid\":$(stat -c %g ./root),\"mode\":\"$(stat -c %a ./root)\"}}" \
+              >"$out/root-metadata.json"
+          '
+
+          rm -rf rootfs/root
+          ln -s tmp rootfs/root
+          if symlink_output="$(fakeroot bash -e -c '
+            source "$stdenv/setup"
+            cd rootfs
+            eval "$fakeRootCommands"
+          ' 2>&1)"; then
+            echo "production fakeRootCommands accepted a symlinked privileged home" >&2
+            exit 1
+          fi
+          case "$symlink_output" in
+            *"the privileged home must be a real directory"*) ;;
+            *)
+              echo "production fakeRootCommands failed before validating the privileged home" >&2
+              printf "%s\n" "$symlink_output" >&2
+              exit 1
+              ;;
+          esac
+        '';
+    }};
+  }};
+  module = import ./nix/sc28-devcontainer-images.nix {{ lib = upstreamPkgs.lib; }};
+in
+(module.perSystem {{
+  inherit pkgs;
+  config = {{
+    legacyPackages = flake.legacyPackages.${{system}};
+    devShells = flake.devShells.${{system}};
+  }};
+}}).packages.ah-devcontainer-nixos-base
+"#
+    );
+
+    let output = Command::new("nix")
+        .args([
+            "build",
+            "--no-link",
+            "--print-out-paths",
+            "--impure",
+            "--expr",
+            &expression,
+        ])
+        .current_dir(&repo)
+        .output()
+        .expect("realize NixOS Layer-2 privileged-home contract");
+    let log = write_test_log(
+        "nixos_layer2_devcontainer_provisions_restricted_privileged_home",
+        &output,
+    );
+    assert!(
+        output.status.success(),
+        "NixOS Layer-2 privileged-home contract failed to realize; full output written to {}",
+        log.display()
+    );
+
+    let output_path = String::from_utf8(output.stdout)
+        .expect("Nix privileged-home output path is UTF-8")
+        .trim()
+        .to_owned();
+    assert!(
+        !output_path.is_empty() && !output_path.contains('\n'),
+        "Nix must return exactly one privileged-home contract output; see {}",
+        log.display()
+    );
+    let metadata_path = Path::new(&output_path).join("root-metadata.json");
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&fs::read(&metadata_path).unwrap_or_else(|error| {
+            panic!(
+                "failed to read realized root metadata {}: {error}; see {}",
+                metadata_path.display(),
+                log.display()
+            )
+        }))
+        .unwrap_or_else(|error| {
+            panic!(
+                "realized root metadata was not JSON ({error}); see {}",
+                log.display()
+            )
+        });
+    assert_eq!(
+        metadata,
+        serde_json::json!({
+            "directory": true,
+            "symlink": false,
+            "uid": 0,
+            "gid": 0,
+            "mode": "700",
+        }),
+        "the realized Layer-2 rootfs must provision a non-replaceable privileged home; see {}",
+        log.display()
+    );
+}
+
+#[test]
 fn ubuntu_test_vm_fuse_policy_normalizer_is_portable_and_idempotent() {
     let repo = repo_root();
     let normalizer = repo.join("nix/vm-recipes/normalize-fuse-conf.sh");
