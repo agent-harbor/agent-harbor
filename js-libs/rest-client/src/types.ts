@@ -230,6 +230,23 @@ export interface FleetConfig {
  *
  * A task represents a unit of work to be performed by an AI agent.
  */
+/** What a spend ceiling is counted in. */
+export type BudgetUnit = 'tokens' | 'usd';
+
+/**
+ * A task's spend ceiling, declared at task creation.
+ *
+ * `unit` defaults to `tokens`. `usd` is part of the wire contract but a
+ * deployment without a per-model price table refuses it rather than
+ * mis-enforcing it.
+ */
+export interface TaskBudget {
+  /** The ceiling itself. Required: the ceiling is the number, not the unit. */
+  total: number;
+  /** What `total` counts. Defaults to `tokens`. */
+  unit?: BudgetUnit;
+}
+
 export interface CreateTaskRequest {
   /** Tenant identifier for multi-tenant deployments */
   tenantId?: string;
@@ -253,6 +270,14 @@ export interface CreateTaskRequest {
   delivery?: Delivery;
   /** Output configuration */
   output: OutputConfig;
+  /**
+   * The task's spend ceiling. Omit for an uncapped task.
+   *
+   * Set here and nowhere else: spend is an infrastructure decision, and no
+   * SDK route raises it. A misspelled key is a `400`, not a silently uncapped
+   * task — see `Task-Orchestration-SDK.md` "Spend budget".
+   */
+  budget?: TaskBudget;
   /** Custom labels for categorization */
   labels?: Record<string, string>;
   /** Webhook configurations for notifications */

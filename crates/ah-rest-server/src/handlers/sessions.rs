@@ -1495,21 +1495,29 @@ async fn persisted_agent_config_authority(
     let Some(record) = record else {
         return Ok(AgentConfigAuthority::Persisted);
     };
-    agent_config_authority_from_persisted_value(record.agent_config.as_deref()).map_err(|()| {
-        ServerError::Internal(format!(
-            "persisted agent configuration for session {session_id} is invalid"
-        ))
-    })
+    Ok(agent_config_authority_from_persisted_value(
+        record.agent_config.as_deref(),
+        session_id,
+    ))
 }
 
 fn agent_config_authority_from_persisted_value(
     agent_config: Option<&str>,
-) -> Result<AgentConfigAuthority, ()> {
-    match agent_config {
-        None => Ok(AgentConfigAuthority::RecordingFallback),
-        Some(config) => serde_json::from_str::<AgentChoice>(config)
-            .map(|_| AgentConfigAuthority::Persisted)
-            .map_err(|_| ()),
+    session_id: &str,
+) -> AgentConfigAuthority {
+    let state = PersistedAgentConfigState::from_raw(agent_config);
+    state.report_if_invalid(session_id);
+    agent_config_authority_from_state(state)
+}
+
+fn agent_config_authority_from_state(state: PersistedAgentConfigState) -> AgentConfigAuthority {
+    match state {
+        PersistedAgentConfigState::Missing | PersistedAgentConfigState::LegacyTaskLaunch => {
+            AgentConfigAuthority::RecordingFallback
+        }
+        PersistedAgentConfigState::Valid | PersistedAgentConfigState::Invalid => {
+            AgentConfigAuthority::Persisted
+        }
     }
 }
 
@@ -2884,7 +2892,11 @@ pub async fn create_session(
         let extended = ExtendedRuntimeConfig {
             sandbox: request.sandbox.clone(),
         };
-        serde_json::to_string(&extended).ok()
+        Some(serde_json::to_string(&extended).map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to serialize runtime configuration for session {session_id}: {err}"
+            ))
+        })?)
     };
 
     let mut parent_session_ids = request.parent_session_ids.clone();
@@ -2901,6 +2913,18 @@ pub async fn create_session(
     )
     .await?;
 
+    let serialized_agent_config =
+        request.agent.as_ref().map(serde_json::to_string).transpose().map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to serialize agent configuration for session {session_id}: {err}"
+            ))
+        })?;
+    let serialized_parent_session_ids =
+        serde_json::to_string(&parent_session_ids).map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to serialize parent session IDs for session {session_id}: {err}"
+            ))
+        })?;
     let session_record = SessionRecord {
         id: session_id.clone(),
         task_id: request.task_id.clone(),
@@ -2935,9 +2959,9 @@ pub async fn create_session(
         workspace_path: workspace_path.clone(),
         started_at: chrono::Utc::now().to_rfc3339(),
         ended_at: None,
-        agent_config: request.agent.as_ref().map(|a| serde_json::to_string(a).unwrap_or_default()),
+        agent_config: serialized_agent_config,
         runtime_config: runtime_config_json,
-        parent_session_ids: Some(serde_json::to_string(&parent_session_ids).unwrap_or_default()),
+        parent_session_ids: Some(serialized_parent_session_ids),
         continues_from: request.continues_from.clone(),
         forked_from_session_id: request.parent_session_id.clone(),
         forked_from_moment_id: None,
@@ -3103,13 +3127,17 @@ pub async fn list_sessions(
     let org_id = tenant_id_string(&tenant_ctx);
     let team = team_ctx.team().map(|team| team.as_str());
     let allow_unscoped = allow_unscoped_sessions(&state);
+    let has_recording_store = allow_unscoped && state.config.recordings_dir.is_some();
     let status_requires_recording_reconciliation = session_list_status_requires_reconciliation(
         &filters,
         !live_recorder_session_ids.is_empty(),
-        allow_unscoped && state.config.recordings_dir.is_some(),
+        has_recording_store,
     );
+    let agent_requires_recording_reconciliation = filters.agent.is_some() && has_recording_store;
+    let filtered_list_requires_recording_reconciliation =
+        status_requires_recording_reconciliation || agent_requires_recording_reconciliation;
     let prefix_limit =
-        session_list_prefix_limit(&filters, status_requires_recording_reconciliation)?;
+        session_list_prefix_limit(&filters, filtered_list_requires_recording_reconciliation)?;
     let legacy_candidates = legacy_recording_candidates_for_list(&state, &tenant_ctx, &filters);
     let mut store_filters = filters.clone();
     if status_requires_recording_reconciliation {
@@ -3117,6 +3145,12 @@ pub async fn list_sessions(
         // requested status. Fetching only SQL matches would make that
         // reconciliation one-directional and corrupt totals.
         store_filters.status = None;
+    }
+    if agent_requires_recording_reconciliation {
+        // Legacy task rows can recover their authoritative agent from recording
+        // metadata. Filtering their conservative persisted projection first
+        // would omit matches and produce incorrect totals.
+        store_filters.agent = None;
     }
     let persisted_legacy_ids = state
         .session_store
@@ -3135,23 +3169,20 @@ pub async fn list_sessions(
     let persisted_agent_config_states = snapshot.persisted_agent_config_states;
     let store_candidate_count = filtered_sessions.len();
     let full_reconciliation = session_list_requests_full_reconciliation(&filters)
-        || status_requires_recording_reconciliation;
+        || filtered_list_requires_recording_reconciliation;
     if full_reconciliation {
         reconcile_listed_sessions_with_legacy_recordings(
             &state,
             &persisted_agent_config_states,
             &mut filtered_sessions,
-        )?;
+        );
     } else {
         reconcile_listed_sessions_with_live_recorder_processes(
             &mut filtered_sessions,
             &live_recorder_session_ids,
         );
     }
-    if let Some(status) = filters.status.as_deref() {
-        filtered_sessions
-            .retain(|session| status.eq_ignore_ascii_case(&session.status.to_string()));
-    }
+    apply_recording_reconciled_filters(&mut filtered_sessions, &filters);
     let reconciled_store_candidate_count = filtered_sessions.len();
     let appended_legacy = append_legacy_recording_sessions(
         &state,
@@ -3165,7 +3196,7 @@ pub async fn list_sessions(
 
     let removed_store_candidates =
         store_candidate_count.saturating_sub(reconciled_store_candidate_count);
-    let total = if status_requires_recording_reconciliation {
+    let total = if filtered_list_requires_recording_reconciliation {
         filtered_sessions.len()
     } else {
         snapshot
@@ -3180,11 +3211,8 @@ pub async fn list_sessions(
             &state,
             &persisted_agent_config_states,
             &mut filtered_sessions,
-        )?;
-        if let Some(status) = filters.status.as_deref() {
-            filtered_sessions
-                .retain(|session| status.eq_ignore_ascii_case(&session.status.to_string()));
-        }
+        );
+        apply_recording_reconciled_filters(&mut filtered_sessions, &filters);
     }
 
     let response_total = session_list_response_total(total)?;
@@ -3197,6 +3225,17 @@ pub async fn list_sessions(
 
 fn session_list_requests_full_reconciliation(filters: &FilterQuery) -> bool {
     filters.per_page == Some(0)
+}
+
+fn apply_recording_reconciled_filters(sessions: &mut Vec<Session>, filters: &FilterQuery) {
+    if let Some(status) = filters.status.as_deref() {
+        sessions.retain(|session| status.eq_ignore_ascii_case(&session.status.to_string()));
+    }
+    if let Some(agent) = filters.agent.as_deref() {
+        sessions.retain(|session| {
+            agent.eq_ignore_ascii_case(&session.agent.agent.software.to_string())
+        });
+    }
 }
 
 fn session_list_status_requires_reconciliation(
@@ -3314,37 +3353,28 @@ fn reconcile_listed_sessions_with_legacy_recordings(
     state: &AppState,
     persisted_agent_config_states: &HashMap<String, PersistedAgentConfigState>,
     sessions: &mut [Session],
-) -> ServerResult<()> {
+) {
     if !allow_unscoped_sessions(state) {
-        return Ok(());
+        return;
     }
     let Some(recordings_dir) = state.config.recordings_dir.as_ref() else {
-        return Ok(());
+        return;
     };
 
     for session in sessions {
-        let agent_config_authority = listed_agent_config_authority(
-            persisted_agent_config_states.get(&session.id).copied(),
-            &session.id,
-        )?;
+        let agent_config_authority =
+            listed_agent_config_authority(persisted_agent_config_states.get(&session.id).copied());
         if let Some(summary) = legacy_recording_summary(recordings_dir, &session.id) {
             reconcile_session_with_event_summary(session, &summary, agent_config_authority);
         }
         reconcile_session_with_live_recorder_process(session);
     }
-    Ok(())
 }
 
-fn listed_agent_config_authority(
-    state: Option<PersistedAgentConfigState>,
-    session_id: &str,
-) -> ServerResult<AgentConfigAuthority> {
+fn listed_agent_config_authority(state: Option<PersistedAgentConfigState>) -> AgentConfigAuthority {
     match state {
-        None | Some(PersistedAgentConfigState::Valid) => Ok(AgentConfigAuthority::Persisted),
-        Some(PersistedAgentConfigState::Missing) => Ok(AgentConfigAuthority::RecordingFallback),
-        Some(PersistedAgentConfigState::Invalid) => Err(ServerError::Internal(format!(
-            "persisted agent configuration for session {session_id} is invalid"
-        ))),
+        None => AgentConfigAuthority::Persisted,
+        Some(state) => agent_config_authority_from_state(state),
     }
 }
 
@@ -7686,20 +7716,51 @@ mod session_logs_tests {
         );
         let serialized_default = serde_json::to_string(&default_session_agent()).unwrap();
         assert_eq!(
-            agent_config_authority_from_persisted_value(Some(&serialized_default)),
-            Ok(AgentConfigAuthority::Persisted),
+            agent_config_authority_from_persisted_value(
+                Some(&serialized_default),
+                "persisted-default-session",
+            ),
+            AgentConfigAuthority::Persisted,
             "valid persisted JSON must retain provenance even when it encodes the default choice; {}",
             log_failure_hint(&log)
         );
         assert_eq!(
-            agent_config_authority_from_persisted_value(None),
-            Ok(AgentConfigAuthority::RecordingFallback),
+            agent_config_authority_from_persisted_value(None, "legacy-null-session"),
+            AgentConfigAuthority::RecordingFallback,
             "a legacy nullable config must recover runtime metadata; {}",
             log_failure_hint(&log)
         );
-        assert!(
-            agent_config_authority_from_persisted_value(Some("{not-json")).is_err(),
-            "a malformed persisted config must fail closed rather than silently adopting recorder metadata; {}",
+        let legacy_task_launch = serde_json::json!({
+            "delivery": "branch",
+            "notifications": false,
+            "fleet": null,
+            "labels": [],
+        })
+        .to_string();
+        assert_eq!(
+            agent_config_authority_from_persisted_value(
+                Some(&legacy_task_launch),
+                "legacy-task-launch-session",
+            ),
+            AgentConfigAuthority::RecordingFallback,
+            "the exact historical task-launch shape must recover runtime metadata; {}",
+            log_failure_hint(&log)
+        );
+        let malformed_lookalike = serde_json::json!({
+            "delivery": "branch",
+            "notifications": false,
+            "fleet": null,
+            "labels": [],
+            "unexpected": "must not authorize fallback",
+        })
+        .to_string();
+        assert_eq!(
+            agent_config_authority_from_persisted_value(
+                Some(&malformed_lookalike),
+                "malformed-session",
+            ),
+            AgentConfigAuthority::Persisted,
+            "a malformed persisted config must fail closed without adopting recorder metadata; {}",
             log_failure_hint(&log)
         );
     }

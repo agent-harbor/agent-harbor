@@ -244,6 +244,7 @@ async fn create_live_review_task(
     let repo_url = Url::parse(&format!("file://{}", working_dir.display()))
         .context("parse fixture repo URL")?;
     let request = CreateTaskRequest {
+        budget: None,
         org_id: None,
         project_id: None,
         prompt: "Review the current change and keep the live monitoring session open.".to_string(),

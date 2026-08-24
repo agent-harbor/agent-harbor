@@ -23,8 +23,8 @@ use ah_domain_types::executor_features::{
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::ExecutorFeaturesStore;
 use ah_rest_api_contract::{
-    CreateTaskRequest, CreateTaskResponse, OutputConfig, RepoConfig, RepoMode, RuntimeConfig,
-    RuntimeType, SessionEvent, SessionStatus,
+    BudgetUnit, CreateTaskRequest, CreateTaskResponse, OutputConfig, RepoConfig, RepoMode,
+    RuntimeConfig, RuntimeType, SessionEvent, SessionStatus, TaskBudget,
 };
 use ah_rest_server::{
     Server, ServerConfig, dependencies::DefaultServerDependencies, models::SessionStore,
@@ -370,13 +370,17 @@ async fn send_request(
     Ok(CapturedResponse { status, body })
 }
 
-fn task_request(workspace: &Path, budget_total: Option<&str>) -> CreateTaskRequest {
-    let mut labels = HashMap::new();
-    if let Some(total) = budget_total {
-        labels.insert("agentHarbor.budgetTotal".to_string(), total.to_string());
-    }
+fn task_request(workspace: &Path, budget_total: Option<f64>) -> CreateTaskRequest {
+    let labels = HashMap::new();
 
     CreateTaskRequest {
+        // The ceiling is a TYPED field (M27), not a label. A label map has no
+        // schema, so a misspelled key produced an UNCAPPED task and said
+        // nothing — the one door the refusal path could not see.
+        budget: budget_total.map(|total| TaskBudget {
+            unit: BudgetUnit::Tokens,
+            total,
+        }),
         org_id: None,
         project_id: None,
         prompt: "exercise task operational REST reads".to_string(),
@@ -434,7 +438,7 @@ async fn create_task(
     server: &RunningServer,
     log: &mut TestLog,
     workspace: &Path,
-    budget_total: Option<&str>,
+    budget_total: Option<f64>,
 ) -> anyhow::Result<CreateTaskResponse> {
     std::fs::create_dir_all(workspace)?;
     let body = serde_json::to_value(task_request(workspace, budget_total))?;
@@ -616,7 +620,7 @@ async fn complete_rest_task_budget_reports_structured_spend_and_enforces_sdk_sco
         &server,
         &mut log,
         &temp.path().join("budget-task"),
-        Some("250000"),
+        Some(250_000.0),
     )
     .await?;
     settle_startup_sessions(&http, &server, &mut log, &task).await?;

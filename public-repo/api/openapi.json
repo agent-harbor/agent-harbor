@@ -1482,6 +1482,14 @@
           }
         }
       },
+      "BudgetUnit": {
+        "type": "string",
+        "description": "What a spend ceiling is counted in — `Task-Orchestration-SDK.md`\n§\"Spend budget\".\n\n`usd` is part of the wire contract and is therefore representable, but a\ndeployment without a per-model price table cannot ENFORCE one, and a blended\nrate invented server-side would report a spend figure nobody could reconcile\nagainst an invoice. The daemon refuses such a ceiling at task creation rather\nthan accepting it and mis-enforcing it.",
+        "enum": [
+          "tokens",
+          "usd"
+        ]
+      },
       "ConfigReloadCatalogEntry": {
         "type": "object",
         "description": "A published catalog entry in a `marketplace` subsystem reload contribution.",
@@ -2317,6 +2325,17 @@
           "allowDesktopSharing": {
             "type": "boolean",
             "description": "Whether to allow sharing the desktop session with other agents."
+          },
+          "budget": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TaskBudget",
+                "description": "The task's spend ceiling (M27). `None` = uncapped.\n\nSet HERE and nowhere else: spend is an infrastructure decision like the\nfleet or the model, and no SDK route raises it. A Manager that wants more\nasks the user through `feedback.ask`."
+              }
+            ]
           },
           "contextFiles": {
             "type": [
@@ -12333,6 +12352,25 @@
             "minimum": 0
           }
         }
+      },
+      "TaskBudget": {
+        "type": "object",
+        "description": "The spend ceiling a task is created with (M27).\n\n**This is a TYPED field, and that is the whole point of it.** Until M27 the\nceiling rode in the create-task `labels` map, and a label map has no schema:\na caller who misspelled `agentHarbor.budgetTotal` got an UNCAPPED task and\nwas told nothing, which is the exact failure the whole refusal path exists to\nprevent, arriving through the one door admission cannot see. A typed field\ncloses it by construction — `budgt` is a field serde does not know, `total`\nis a number serde will not accept a word for, and `unit` is an enum with two\nmembers. `deny_unknown_fields` is what makes a misspelling INSIDE the object\nfatal too, so `{\"totl\": 250000}` is a `400` rather than a ceiling of nothing.\n\nThere is no route that raises it after creation; see\n`Task-Orchestration-SDK.md` §\"Spend budget\".",
+        "required": [
+          "total"
+        ],
+        "properties": {
+          "total": {
+            "type": "number",
+            "format": "double",
+            "description": "The ceiling itself. Required: the ceiling is the NUMBER, not the unit,\nso a budget object without one is a caller mistake rather than an\nuncapped task."
+          },
+          "unit": {
+            "$ref": "#/components/schemas/BudgetUnit",
+            "description": "What `total` counts. Defaults to `tokens`."
+          }
+        },
+        "additionalProperties": false
       },
       "TaskControlAffectedSession": {
         "type": "object",

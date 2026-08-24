@@ -31,6 +31,37 @@ export { MIN_CLEAN_INDEPENDENT_REVIEWERS, MIN_SURVIVED_RE_REVIEWS };
 /** The three refinement domains that share this ledger machinery. */
 export type RefinementDomain = 'spec' | 'research' | 'plan';
 
+/**
+ * Every domain, enumerated once.
+ *
+ * The list exists so a caller can iterate the domains without restating them,
+ * and so {@link parseRefinementDomain} can name the valid set in its refusal.
+ * Adding a fourth domain here without teaching the `switch`es below is a
+ * compile error, which is the point: the domain set has one home.
+ */
+export const REFINEMENT_DOMAINS: readonly RefinementDomain[] = ['spec', 'research', 'plan'];
+
+/**
+ * Read a refinement domain from an operator-supplied token.
+ *
+ * There is NO default. A refinement loop that guessed its domain would write
+ * into the wrong durable ledger and review against the wrong framing while
+ * reporting success — the campaign would look healthy and be measuring a
+ * different artifact. `undefined` and an unrecognised token are both refusals
+ * for the same reason, so a typo cannot silently become the spec domain.
+ */
+export function parseRefinementDomain(value: string | undefined): RefinementDomain {
+  const candidate = value?.trim();
+  if (candidate && (REFINEMENT_DOMAINS as readonly string[]).includes(candidate)) {
+    return candidate as RefinementDomain;
+  }
+  throw new Error(
+    `a refinement loop must be told its domain: --domain=${REFINEMENT_DOMAINS.join('|')} ` +
+      `(got ${candidate === undefined ? '<missing>' : JSON.stringify(candidate)}). ` +
+      "Defaulting would refine one artifact while recording into another domain's ledger.",
+  );
+}
+
 /** Directory (relative to the spec/features parent) holding the ledger. */
 export function ledgerDirForDomain(domain: RefinementDomain): string {
   switch (domain) {
@@ -280,6 +311,39 @@ export function subsystemHasConverged(subsystem: LedgerSubsystem): boolean {
     signals.frameChallengeOpenCount === 0 &&
     signals.survivedReReviews >= MIN_SURVIVED_RE_REVIEWS
   );
+}
+
+/**
+ * The gate conditions a subsystem has NOT met, spelled out for an operator.
+ *
+ * This lives here, beside `subsystemHasConverged`, because a status display that
+ * disagrees with the gate is worse than none: `ah spec status` printed
+ * `clean independent reviewers: N/2` and `survived re-reviews: N/2` from
+ * LITERALS — the fifth restatement of two floors that have exactly one home —
+ * and would have told an operator `2/2` while the gate demanded three. Every
+ * number below is the same constant the gate compares against, and every
+ * comparison is the gate's own.
+ *
+ * Returns one line per unmet condition, and an empty array for a converged
+ * subsystem.
+ */
+export function convergenceShortfall(signals: ConvergenceSignals): string[] {
+  const lines: string[] = [];
+  if (signals.cleanIndependentReviewers < MIN_CLEAN_INDEPENDENT_REVIEWERS) {
+    lines.push(
+      `clean independent reviewers: ${signals.cleanIndependentReviewers}/${MIN_CLEAN_INDEPENDENT_REVIEWERS} (a round that found something resets this)`,
+    );
+  }
+  if (signals.contradictionsIntroduced > 0) {
+    lines.push(`contradictions introduced last round: ${signals.contradictionsIntroduced}`);
+  }
+  if (signals.frameChallengeOpenCount > 0) {
+    lines.push(`open frame challenges: ${signals.frameChallengeOpenCount}`);
+  }
+  if (signals.survivedReReviews < MIN_SURVIVED_RE_REVIEWS) {
+    lines.push(`survived re-reviews: ${signals.survivedReReviews}/${MIN_SURVIVED_RE_REVIEWS}`);
+  }
+  return lines;
 }
 
 /** A ledger is converged when it has subsystems and every one of them has. */

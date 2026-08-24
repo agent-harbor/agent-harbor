@@ -579,6 +579,7 @@
               pkgs.jq
               pkgs.nix
               pkgs.pam
+              pkgs.python3
               pkgs.sudo
               pkgs.tini
               pkgs.shadow

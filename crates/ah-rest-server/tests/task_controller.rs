@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 fn make_request() -> CreateTaskRequest {
     CreateTaskRequest {
+        budget: None,
         org_id: None,
         project_id: None,
         prompt: "pause me".into(),

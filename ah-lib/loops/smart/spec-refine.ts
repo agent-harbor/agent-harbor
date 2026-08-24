@@ -46,6 +46,7 @@ import {
   flagNumber,
   goalOf,
   parseArgs,
+  refinementDomainFromArgs,
   renderWorkflowTemplate,
   runLoop,
   runSession,
@@ -71,11 +72,11 @@ function readDecision(decisionPath: string): HeartbeatDecision {
 
 async function executeSmartLoop(): Promise<void> {
   const args = parseArgs();
-  const ctx = campaignContextFromArgs(args, 'spec');
+  const ctx = campaignContextFromArgs(args, refinementDomainFromArgs(args));
   let reviewers = resolveReviewers(args);
   const maxRounds = flagNumber(args, 'rounds', flagBool(args, 'until-converged') ? 25 : 1);
 
-  console.log(`Smart refinement campaign for ${ctx.projectName}`);
+  console.log(`Smart ${ctx.domain} refinement campaign for ${ctx.projectName}`);
   console.log(`  ledger:    ${ctx.ledgerPath}`);
   console.log(`  reviewers: ${reviewers.map(r => r.key).join(', ')}`);
   console.log(`  delivery:  ${ctx.delivery}`);

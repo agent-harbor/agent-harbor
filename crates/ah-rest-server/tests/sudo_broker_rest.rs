@@ -98,6 +98,7 @@ async fn wait_for_health(base_url: &str) {
 /// deserializes cleanly through the real handler.
 fn task_request(prompt: &str, sudo: Option<SudoConfig>) -> CreateTaskRequest {
     CreateTaskRequest {
+        budget: None,
         org_id: None,
         project_id: None,
         prompt: prompt.to_string(),

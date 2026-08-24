@@ -113,6 +113,7 @@ async fn create_server(temp: &Path) -> anyhow::Result<(String, tokio::task::Join
 
 fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
     CreateTaskRequest {
+        budget: None,
         org_id: None,
         project_id: None,
         prompt: prompt.to_string(),

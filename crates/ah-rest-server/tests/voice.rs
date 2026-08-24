@@ -2316,6 +2316,7 @@ async fn seed_running_session(
 
 fn seed_session_request(workspace_path: &str) -> CreateTaskRequest {
     CreateTaskRequest {
+        budget: None,
         org_id: None,
         project_id: None,
         prompt: "VMC6 manager thinking running session".to_string(),

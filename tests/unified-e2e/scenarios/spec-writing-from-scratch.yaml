@@ -6,25 +6,31 @@
 # real `ah plan` gate in front of the ledgers they wrote.
 #
 # It is a sibling of `tests/e2e-tests/loop-modes/scenarios/spec-refine-converges.yaml`
-# and drives the same campaign SHAPE. It does not drive the same code: only
-# `ah spec refine` runs the ah-lib loop (`ah-lib/loops/refinement.ts` plus
-# `ah-lib/workflows/spec-refinement/*`). `ah research refine` still runs the
-# NATIVE Rust refinement runtime (`crates/ah-cli/src/spec.rs`,
-# `RefinementDomain::Research`) with its own triage prompt and its own prose
-# parser — the routing is `matches!(self.domain, RefinementDomain::Spec)`, so
-# the Research and Plan domains fall through. An earlier version of this comment
-# claimed the two "share one implementation"; that is not true and may never
-# have been. It is why the triage roles below are split native/ah-lib.
+# and drives the same campaign SHAPE. Since M26 it also drives the same CODE in
+# every domain: `ah spec refine`, `ah research refine` and `ah plan refine` all
+# run the ah-lib loop (`ah-lib/loops/refinement.ts` plus
+# `ah-lib/workflows/spec-refinement/*`), told apart by `--domain` and by the
+# framing fragment substituted from `ah-lib/workflows/refinement-domains/<domain>/`.
+#
+# A previous version of this comment recorded the opposite, and it was right at
+# the time: routing was `matches!(self.domain, RefinementDomain::Spec)`, so
+# Research and Plan fell through to the NATIVE Rust runtime with its own triage
+# prompt and its own prose parser. That is why the triage roles below are still
+# split native/ah-lib. The `*_native` roles are no longer consumed by this suite;
+# they are kept because `--review-only` still reaches the native triage, and a
+# role nobody asks for costs nothing while a missing one is a silent empty answer.
 #
 # It exists separately because this suite refines TWO projects —
 # `specs/features` (research domain) and `specs/product` (spec domain) — in one
-# repository, while the loop-mode matrix refines one.
+# repository, while the loop-mode matrix refines one. A third campaign,
+# `e2e_plan_refine_drives_the_shared_engine_to_its_coherence_gate`, reuses this
+# same file for the plan domain, which is the point: one engine, one scenario.
 #
-# Nothing in the apply prompt says which of the two asked: it names its target as
-# `Architecture.md`, relative to the project directory the editing session runs
+# Nothing in the apply prompt says which campaign asked: it names its target as
+# `Architecture.md`, relative to the working directory the editing session runs
 # in. So the campaigns are separated OUTSIDE this file — each gets its own mocked
-# provider rooted at its own project directory — and every path here is named the
-# way the prompt names it, relative to that root.
+# provider with its own resolved `__TARGET_DOC__` — and every path here is named
+# the way the prompt names it, relative to that root.
 #
 # The campaign shape, per round, is spec-refine-converges's:
 #

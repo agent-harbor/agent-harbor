@@ -27,16 +27,24 @@ import {
   runRefinementRound,
   selectSubsystems,
 } from '../refinement.js';
-import { flagBool, flagList, flagNumber, goalOf, parseArgs, runLoop } from '../utils.js';
+import {
+  flagBool,
+  flagList,
+  flagNumber,
+  goalOf,
+  parseArgs,
+  refinementDomainFromArgs,
+  runLoop,
+} from '../utils.js';
 import { subsystemHasConverged } from '@agent-harbor/workflow-sdk';
 
 async function executeRigidLoop(): Promise<void> {
   const args = parseArgs();
-  const ctx = campaignContextFromArgs(args, 'spec');
+  const ctx = campaignContextFromArgs(args, refinementDomainFromArgs(args));
   const reviewers = resolveReviewers(args);
   const maxRounds = flagNumber(args, 'rounds', flagBool(args, 'until-converged') ? 25 : 1);
 
-  console.log(`Rigid refinement campaign for ${ctx.projectName}`);
+  console.log(`Rigid ${ctx.domain} refinement campaign for ${ctx.projectName}`);
   console.log(`  ledger:    ${ctx.ledgerPath}`);
   console.log(`  reviewers: ${reviewers.map(r => r.key).join(', ')}`);
   console.log(`  delivery:  ${ctx.delivery}`);

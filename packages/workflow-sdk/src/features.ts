@@ -196,7 +196,27 @@ export function authoritativeProposals(features: Feature[]): Feature[] {
   return features.filter(feature => feature.origin === 'agent' && feature.authoritativeProposal);
 }
 
-/** The catalog index, grouped by priority. */
+/**
+ * The catalog index: features grouped by priority, plus the dependency graph.
+ *
+ * The graph half is what M2's deliverable asks for and what the M24 sweep found
+ * missing — the index grouped on priority and never read `dependsOn` at all, so
+ * the one question an index is for ("what has to exist before this can") could
+ * only be answered by opening every feature file. Three things are reported,
+ * and each of them is a question a planner asks before ordering work:
+ *
+ * - the ROOTS: features that depend on nothing, i.e. where work can start;
+ * - the EDGES, one line per feature that has any, so the ordering is readable
+ *   without opening a file;
+ * - DANGLING references — a `:depends_on:` naming a feature the catalog does
+ *   not contain. Those are reported rather than dropped, because a dependency
+ *   on something that does not exist is a discovery gap, and silently omitting
+ *   it from the graph is exactly how it stays invisible.
+ *
+ * Cycles are NOT resolved here. The index reports the edges it was given; a
+ * cyclic catalog is a finding for the completeness campaign, not something an
+ * index should quietly linearise.
+ */
 export function generateFeatureIndex(description: string, features: Feature[]): string {
   const lines = [
     '#+TITLE: Feature Index',
@@ -215,6 +235,58 @@ export function generateFeatureIndex(description: string, features: Feature[]): 
     for (const feature of features.filter(f => f.priority === priority)) {
       const basename = toKebabCase(feature.name);
       lines.push(`   - [[file:${basename}.org][${feature.name}]] (${feature.complexity})`);
+    }
+    lines.push('');
+  }
+
+  const known = new Map(features.map(f => [toKebabCase(f.name), f.name] as const));
+  const roots = features.filter(f => f.dependsOn.length === 0);
+  const dependents = features.filter(f => f.dependsOn.length > 0);
+  const dangling = new Set<string>();
+  for (const feature of dependents) {
+    for (const dep of feature.dependsOn) {
+      if (!known.has(toKebabCase(dep))) dangling.add(toKebabCase(dep));
+    }
+  }
+
+  lines.push('* Dependency Graph', '');
+  lines.push(
+    `Roots (no dependencies): ${roots.length}`,
+    `Features with dependencies: ${dependents.length}`,
+    '',
+  );
+
+  if (roots.length > 0) {
+    lines.push('** Roots', '');
+    for (const feature of roots) {
+      lines.push(`   - [[file:${toKebabCase(feature.name)}.org][${feature.name}]]`);
+    }
+    lines.push('');
+  }
+
+  if (dependents.length > 0) {
+    lines.push('** Edges', '');
+    for (const feature of dependents) {
+      const deps = feature.dependsOn
+        .map(dep => {
+          const key = toKebabCase(dep);
+          return known.has(key) ? `[[file:${key}.org][${known.get(key)}]]` : `${key} (MISSING)`;
+        })
+        .join(', ');
+      lines.push(`   - [[file:${toKebabCase(feature.name)}.org][${feature.name}]] <- ${deps}`);
+    }
+    lines.push('');
+  }
+
+  if (dangling.size > 0) {
+    lines.push('** Dangling dependencies', '');
+    lines.push(
+      '   These are named by a `:depends_on:` but have no feature file. Each is',
+      '   a gap in the catalog rather than an ordering constraint that can be met.',
+      '',
+    );
+    for (const key of [...dangling].sort()) {
+      lines.push(`   - ${key}`);
     }
     lines.push('');
   }

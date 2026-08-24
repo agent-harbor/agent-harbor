@@ -189,6 +189,7 @@ const PARKED_QUESTION: &str = "Delete temp/scratch.tmp? AQA-M8-MARKER-PARKED";
 fn make_request() -> CreateTaskRequest {
     use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
     CreateTaskRequest {
+        budget: None,
         org_id: None,
         project_id: None,
         prompt: "delete the scratch file".into(),

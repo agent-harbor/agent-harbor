@@ -393,9 +393,17 @@ async fn rest_list_uses_batched_agent_config_provenance_for_recording_reconcilia
     std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
 
     let persisted_default_id = "00000000-0000-4000-8000-000000a6e001";
-    let legacy_missing_id = "00000000-0000-4000-8000-000000a6e002";
-    let runtime_agent = reviewer_agent_choice();
-    for session_id in [persisted_default_id, legacy_missing_id] {
+    let legacy_task_launch_id = "00000000-0000-4000-8000-000000a6e002";
+    let legacy_missing_id = "00000000-0000-4000-8000-000000a6e003";
+    let malformed_id = "00000000-0000-4000-8000-000000a6e004";
+    let mut runtime_agent = reviewer_agent_choice();
+    runtime_agent.agent.software = AgentSoftware::Codex;
+    for session_id in [
+        persisted_default_id,
+        legacy_task_launch_id,
+        legacy_missing_id,
+        malformed_id,
+    ] {
         write_agent_metadata_events(
             &recordings_dir,
             session_id,
@@ -422,33 +430,116 @@ async fn rest_list_uses_batched_agent_config_provenance_for_recording_reconcilia
     );
     store.insert(&persisted_record).await.expect("insert persisted default session");
 
-    let mut legacy_record = test_session_record(
-        legacy_missing_id,
+    let mut legacy_task_launch_record = test_session_record(
+        legacy_task_launch_id,
         "agent-authority-project",
         "queued",
         1_700_000_000_001,
     );
-    legacy_record.agent_config = None;
-    store.insert(&legacy_record).await.expect("insert legacy missing-agent session");
-
-    let list: Value = Client::new()
-        .get(format!("{}/api/v1/sessions?perPage=0", server.base_url))
-        .send()
+    legacy_task_launch_record.agent_config = Some(
+        json!({
+            "delivery": "branch",
+            "notifications": false,
+            "fleet": null,
+            "labels": [],
+        })
+        .to_string(),
+    );
+    store
+        .insert(&legacy_task_launch_record)
         .await
-        .expect("list send")
-        .error_for_status()
-        .expect("list status")
-        .json()
-        .await
-        .expect("list json");
-    log.record(format!("list body: {list}"));
+        .expect("insert historical task-launch metadata session");
 
-    let items = list["items"].as_array().expect("items array");
+    let mut legacy_missing_record = test_session_record(
+        legacy_missing_id,
+        "agent-authority-project",
+        "queued",
+        1_700_000_000_002,
+    );
+    legacy_missing_record.agent_config = None;
+    store
+        .insert(&legacy_missing_record)
+        .await
+        .expect("insert legacy missing-agent session");
+
+    let mut malformed_record = test_session_record(
+        malformed_id,
+        "agent-authority-project",
+        "queued",
+        1_700_000_000_003,
+    );
+    malformed_record.agent_config = Some(
+        json!({
+            "delivery": "branch",
+            "notifications": false,
+            "fleet": null,
+            "labels": [],
+            "unexpected": "must not authorize recording fallback",
+        })
+        .to_string(),
+    );
+    store.insert(&malformed_record).await.expect("insert malformed-agent session");
+
+    let client = Client::new();
+    let mut items = Vec::new();
+    for page in 1..=2 {
+        let response = client
+            .get(format!(
+                "{}/api/v1/sessions?page={page}&perPage=2",
+                server.base_url
+            ))
+            .send()
+            .await
+            .expect("list send");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "one malformed row must not make the production list route fail"
+        );
+        let page_body: Value = response.json().await.expect("list json");
+        log.record(format!("list page {page}: {page_body}"));
+        assert_eq!(
+            page_body["total"].as_u64(),
+            Some(4),
+            "page {page}: {page_body}"
+        );
+        assert_eq!(
+            page_body["items"].as_array().map(Vec::len),
+            Some(2),
+            "page {page}: {page_body}"
+        );
+        if page == 1 {
+            assert!(
+                page_body["nextPage"].as_str().is_some(),
+                "first page must advertise the second page: {page_body}"
+            );
+        } else {
+            assert!(
+                page_body.get("nextPage").is_none(),
+                "last page must omit nextPage: {page_body}"
+            );
+        }
+        items.extend(page_body["items"].as_array().expect("items array").iter().cloned());
+    }
+    assert_eq!(
+        items
+            .iter()
+            .filter_map(|item| item["id"].as_str())
+            .collect::<std::collections::HashSet<_>>(),
+        std::collections::HashSet::from([
+            persisted_default_id,
+            legacy_task_launch_id,
+            legacy_missing_id,
+            malformed_id,
+        ]),
+        "pagination must retain every persisted row exactly once"
+    );
+
     let listed_agent = |session_id: &str| {
         let item = items
             .iter()
             .find(|item| item["id"].as_str() == Some(session_id))
-            .unwrap_or_else(|| panic!("session {session_id} missing from list: {list}"));
+            .unwrap_or_else(|| panic!("session {session_id} missing from paginated list"));
         serde_json::from_value::<AgentChoice>(item["agent"].clone())
             .unwrap_or_else(|error| panic!("invalid agent for {session_id}: {error}; item={item}"))
     };
@@ -459,10 +550,117 @@ async fn rest_list_uses_batched_agent_config_provenance_for_recording_reconcilia
         "a valid persisted default-valued choice must remain authoritative on the list path"
     );
     assert_eq!(
+        listed_agent(legacy_task_launch_id),
+        runtime_agent,
+        "the exact historical task-launch shape may recover recorder metadata on the list path"
+    );
+    assert_eq!(
         listed_agent(legacy_missing_id),
         runtime_agent,
         "a legacy NULL agent_config must recover recorder metadata on the list path"
     );
+    assert_eq!(
+        listed_agent(malformed_id),
+        persisted_default_agent_choice(),
+        "a malformed non-null config must retain the conservative persisted projection"
+    );
+
+    for (session_id, expected_agent) in [
+        (persisted_default_id, explicit_default),
+        (legacy_task_launch_id, runtime_agent.clone()),
+        (legacy_missing_id, runtime_agent.clone()),
+        (malformed_id, persisted_default_agent_choice()),
+    ] {
+        let response = client
+            .get(format!("{}/api/v1/sessions/{session_id}", server.base_url))
+            .send()
+            .await
+            .expect("show send");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "show must remain available for session {session_id}"
+        );
+        let show: Value = response.json().await.expect("show json");
+        log.record(format!("show {session_id}: {show}"));
+        let shown_agent = serde_json::from_value::<AgentChoice>(show["agent"].clone())
+            .unwrap_or_else(|error| panic!("invalid shown agent for {session_id}: {error}"));
+        assert_eq!(
+            shown_agent, expected_agent,
+            "show and list must apply the same provenance rule for {session_id}"
+        );
+    }
+
+    for (agent_filter, expected_ids) in [
+        (
+            "codex",
+            std::collections::HashSet::from([legacy_task_launch_id, legacy_missing_id]),
+        ),
+        (
+            "claude",
+            std::collections::HashSet::from([persisted_default_id, malformed_id]),
+        ),
+    ] {
+        let response = client
+            .get(format!(
+                "{}/api/v1/sessions?agent={agent_filter}&perPage=1",
+                server.base_url
+            ))
+            .send()
+            .await
+            .expect("filtered list send");
+        assert_eq!(response.status(), StatusCode::OK);
+        let first_page: Value = response.json().await.expect("filtered list json");
+        log.record(format!("{agent_filter} filter page 1: {first_page}"));
+        assert_eq!(
+            first_page["total"].as_u64(),
+            Some(expected_ids.len() as u64),
+            "agent-filter total must be computed after provenance reconciliation: {first_page}"
+        );
+        assert_eq!(
+            first_page["items"].as_array().map(Vec::len),
+            Some(1),
+            "agent-filter page size must remain bounded: {first_page}"
+        );
+        let next_page = first_page["nextPage"]
+            .as_str()
+            .expect("two filtered rows must produce a next page");
+        assert!(
+            next_page.contains(&format!("agent={agent_filter}")),
+            "next-page URL must retain the agent filter: {next_page}"
+        );
+        let second_page: Value = client
+            .get(format!("{}{}", server.base_url, next_page))
+            .send()
+            .await
+            .expect("filtered second-page send")
+            .error_for_status()
+            .expect("filtered second-page status")
+            .json()
+            .await
+            .expect("filtered second-page json");
+        log.record(format!("{agent_filter} filter page 2: {second_page}"));
+        assert_eq!(
+            second_page["total"].as_u64(),
+            Some(expected_ids.len() as u64)
+        );
+        assert!(
+            second_page.get("nextPage").is_none(),
+            "last filtered page must omit nextPage: {second_page}"
+        );
+
+        let actual_ids = first_page["items"]
+            .as_array()
+            .expect("first filtered items")
+            .iter()
+            .chain(second_page["items"].as_array().expect("second filtered items"))
+            .filter_map(|item| item["id"].as_str())
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(
+            actual_ids, expected_ids,
+            "agent filtering must use the reconciled authoritative identity"
+        );
+    }
 }
 
 /// Bugs A + C combined: post a `session_metadata` + Status::Running event

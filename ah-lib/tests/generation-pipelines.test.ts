@@ -122,6 +122,20 @@ describe('ah spec new --deep', () => {
     expect(index).toContain('[PRD.md](PRD.md)');
     expect(index).toContain('Product Requirements Document');
 
+    // The index must list the WHOLE suite. It used to list only the generated
+    // documents and omit `Authoritative-Requirements.md` — the binding half,
+    // written to the same directory, and the document a reader is most likely
+    // to be looking for. The loop's own completion line counted it
+    // (`written.length + 1`) while the index did not, which is the
+    // disagreement the M24 audit found.
+    expect(index).toContain(
+      '[Authoritative-Requirements.md](Authoritative-Requirements.md)',
+    );
+    for (const file of fs.readdirSync(path.join(tmp, 'specs/demo'))) {
+      if (file === 'Spec-Index.md') continue;
+      expect(index, `${file} is in the suite and must be in its index`).toContain(`[${file}](${file})`);
+    }
+
     // What makes deep "deep" is the handoff into refinement, and the loop —
     // not the Rust front-end — emits it, so the campaign is addressed at the
     // project name THIS run derived rather than one re-derived by a caller.

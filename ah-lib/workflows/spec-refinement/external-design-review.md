@@ -16,10 +16,7 @@ For each finding give:
 - **FAILURE SCENARIO** — a concrete sequence of events in which this bites
 - **FIX** — a specific recommended change, not a direction to explore
 
-A "must-fix design gap" is a finding whose absence would let a competent implementer build
-something that does not work, or that two implementers would build incompatibly. Grade
-honestly: inflating severity to look thorough corrupts the convergence signal this review
-feeds.
+{{DOMAIN_FRAMING}}
 
 MANDATORY closing section — **"External dependencies I could not verify"**. List every
 claim the bundle makes about a system outside it that you could not check.

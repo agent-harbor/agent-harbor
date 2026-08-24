@@ -7,8 +7,7 @@ not guess at one. Reviewers routinely restate something the spec already says, a
 routinely find real gaps; the split varies enormously between rounds and subsystems. Decide
 each finding independently by looking for it in the bundle.
 
-- `ALREADY_PRESENT` — the bundle already specifies this. Quote where.
-- `ACCEPT` — the bundle does not specify this, and it needs to.
+{{DOMAIN_FRAMING}}
 
 If a finding is partly covered, accept the uncovered part and say what was already there.
 

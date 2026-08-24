@@ -507,6 +507,7 @@ fn workflow_task_request(
     };
 
     CreateTaskRequest {
+        budget: None,
         org_id: None,
         project_id: None,
         prompt,

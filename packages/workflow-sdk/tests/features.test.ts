@@ -200,4 +200,44 @@ describe('generateFeatureIndex', () => {
     expect(index).toContain('** P2');
     expect(index).toContain('[[file:offline-first-sync.org][Offline-first sync]] (large)');
   });
+
+  // M2 asked for "Feature-Index.org with dependency graph summary" and the
+  // index never read `dependsOn` at all. The M24 audit found it; these are the
+  // cases that keep it found.
+  it('reports the dependency graph, not only the priority grouping', () => {
+    const features = parseFeatures(`[
+      {"name":"Local Storage","priority":"P0","complexity":"small"},
+      {"name":"Offline sync","priority":"P0","complexity":"large","depends_on":["Local Storage"]},
+      {"name":"Conflict UI","priority":"P1","complexity":"medium","depends_on":["Offline sync"]}
+    ]`);
+    const index = generateFeatureIndex('a note app', features);
+
+    expect(index).toContain('* Dependency Graph');
+    expect(index).toContain('Roots (no dependencies): 1');
+    expect(index).toContain('Features with dependencies: 2');
+    // A root is where work can start.
+    expect(index).toContain('[[file:local-storage.org][Local Storage]]');
+    // An edge is readable without opening the feature file.
+    expect(index).toContain(
+      '[[file:offline-sync.org][Offline sync]] <- [[file:local-storage.org][Local Storage]]',
+    );
+    expect(index).toContain(
+      '[[file:conflict-ui.org][Conflict UI]] <- [[file:offline-sync.org][Offline sync]]',
+    );
+    expect(index).not.toContain('Dangling dependencies');
+  });
+
+  it('reports a dependency on a feature the catalog does not contain', () => {
+    // Dropping it would hide a discovery gap: the catalog claims an ordering
+    // constraint against something nobody has written down.
+    const features = parseFeatures(
+      '[{"name":"Offline sync","priority":"P0","complexity":"large","depends_on":["Local Storage"]}]',
+    );
+    const index = generateFeatureIndex('a note app', features);
+
+    expect(index).toContain('** Dangling dependencies');
+    expect(index).toContain('local-storage');
+    expect(index).toContain('local-storage (MISSING)');
+    expect(index).toContain('Roots (no dependencies): 0');
+  });
 });

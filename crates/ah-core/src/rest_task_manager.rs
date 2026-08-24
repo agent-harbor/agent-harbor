@@ -807,6 +807,7 @@ where
         };
 
         let request = ah_rest_api_contract::CreateTaskRequest {
+            budget: None,
             org_id: None,
             project_id: None,
             prompt: params.description().to_string(),

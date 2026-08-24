@@ -289,6 +289,7 @@ async fn record_ahr_session(
     };
 
     let request = CreateTaskRequest {
+        budget: None,
         org_id: None,
         project_id: None,
         prompt: "Test session capture for interrupted sub-agent resume".to_string(),

@@ -18,14 +18,34 @@
 //! thing that was running got killed halfway". A half-finished implementation
 //! session is worse than no session, because someone has to work out which half.
 //!
-//! **The ceiling is set at task creation and NO SDK route raises it.** It rides
-//! in the create-task `labels` map (the same extension point
-//! `agentHarbor.taskTitle` and `agentHarbor.executorId` use) and is read back
-//! from the sessions that creation stamped it onto, so it is durable without a
-//! second store. `create_sub_session` REFUSES a sub-session that tries to carry
-//! one, and `budget` is in the task graph's forbidden-node-field list, so
-//! neither of the two routes that create work can move the ceiling. A Manager
-//! that wants more asks the user through `feedback.ask`.
+//! **The ceiling is set at task creation and NO SDK route raises it.** It is a
+//! TYPED field on `CreateTaskRequest` — [`ah_rest_api_contract::TaskBudget`],
+//! M27 — and the daemon stamps it onto the sessions creation makes, so it is
+//! durable without a second store and survives a restart.
+//! `create_sub_session` REFUSES a sub-session that tries to carry one, and
+//! `budget` is in the task graph's forbidden-node-field list, so neither of the
+//! two routes that create work can move the ceiling. A Manager that wants more
+//! asks the user through `feedback.ask`.
+//!
+//! **A ceiling that cannot be READ refuses the task; it never uncaps it.** M17
+//! carried the ceiling in the create-task `labels` map, and a label map has no
+//! schema: [`BudgetCeiling::from_labels`] returned `Ok(None)` for a key it did
+//! not recognise, so a caller who typo'd `agentHarbor.budgetTotal` got an
+//! UNCAPPED task and was told nothing. Admission cannot see that failure —
+//! from its point of view an uncapped task is simply a task with no ceiling —
+//! so every other guard in this module stayed sound and none of them fired.
+//! M27 closes it at the entrance, in three layers:
+//!
+//! 1. the ceiling is a typed field, so `budgt` is a field serde does not know
+//!    and `{"totl": 250000}` is a `400` (`deny_unknown_fields`);
+//! 2. [`refuse_unknown_agent_harbor_labels`] refuses every unrecognised
+//!    `agentHarbor.*` label key GENERALLY — silent-ignore is the mechanism and
+//!    the budget key was one instance of it — with the old budget spellings
+//!    named explicitly so a caller still sending them is redirected rather than
+//!    ignored;
+//! 3. [`looks_like_a_misspelled_budget_field`] catches a top-level request key
+//!    that was aiming at `budget` and missed, which is the one door a typed
+//!    field alone still leaves open.
 //!
 //! **The accounting is DERIVED, not incrementally booked.** `spent` and
 //! `reserved` are recomputed from the task's sessions and their event logs on
@@ -37,18 +57,149 @@
 //! construction rather than by bookkeeping discipline, and makes it survive a
 //! daemon restart for free.
 
-use ah_rest_api_contract::{SessionEvent, SessionStatus};
+use ah_rest_api_contract::{SessionEvent, SessionStatus, TaskBudget};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// Create-task label keys that declare the ceiling.
+/// Label keys the ceiling is STAMPED onto, once the typed field has been read.
 ///
-/// Two spellings, matching `loop_driver_task_title_from_labels` and
-/// `requested_hosted_executor_id`: callers that cannot put a dot in a label key
-/// use the camel form.
+/// These are no longer an INPUT. A create-task request carrying one is refused
+/// by [`refuse_unknown_agent_harbor_labels`]; the daemon writes them itself in
+/// `handlers::tasks::create_task` so that `GET /budget` can read the ceiling
+/// back off the task's own sessions without a second store, which is what makes
+/// it survive a daemon restart. `create_sub_session` refuses a spawn carrying
+/// one for the same reason it always did: the read-back is off session labels,
+/// so an unrefused spawn label would genuinely RAISE the budget.
+///
+/// Two spellings are still recognised on READ, matching
+/// `loop_driver_task_title_from_labels` and `requested_hosted_executor_id`, so
+/// tasks stamped before M27 keep their ceiling.
 pub const BUDGET_TOTAL_LABELS: &[&str] = &["agentHarbor.budgetTotal", "agentHarborBudgetTotal"];
-/// Create-task label keys that declare the ceiling's unit.
+/// Label keys the ceiling's unit is stamped onto. See [`BUDGET_TOTAL_LABELS`].
 pub const BUDGET_UNIT_LABELS: &[&str] = &["agentHarbor.budgetUnit", "agentHarborBudgetUnit"];
+
+/// `agentHarbor.*` create-task label keys this daemon UNDERSTANDS.
+///
+/// Both spellings of each, dotted and camel, because clients that cannot put a
+/// dot in a key send the camel form and several ship both. Anything outside
+/// this list is refused — see [`refuse_unknown_agent_harbor_labels`] for why a
+/// list of accepted keys is the point rather than an inconvenience.
+pub const KNOWN_AGENT_HARBOR_LABELS: &[&str] = &[
+    // Rendered as the task's display title (`loop_driver_task_title_from_labels`).
+    "agentHarbor.taskTitle",
+    "agentHarborTaskTitle",
+    // Pins the hosted executor (`requested_hosted_executor_id`).
+    "agentHarbor.executorId",
+    "agentHarborExecutorId",
+    // Client-side correlation handles: the editor plugins and the web UI stamp
+    // these so a session row can be traced back to the thing that made it. The
+    // daemon does not read them; it must still not REFUSE them.
+    "agentHarbor.taskId",
+    "agentHarborTaskId",
+    "agentHarbor.branchId",
+    "agentHarborBranchId",
+    "agentHarbor.source",
+    "agentHarborSource",
+];
+
+/// Refuse an `agentHarbor.*` label key this daemon does not understand.
+///
+/// **This is the general form of the M27 defect, not a special case of it.**
+/// The budget ceiling was silently uncapped by a typo because a label map has
+/// no schema and an unrecognised key was simply dropped. Making the ceiling a
+/// typed field fixes the ceiling; it does not fix the MECHANISM, and the next
+/// author to reach for `labels` as an extension point inherits the same hole.
+/// So an unknown key in the daemon's own namespace is a `400` naming the keys
+/// that exist. A caller who asked for something and got silence has been told
+/// the opposite of the truth.
+///
+/// Only the `agentHarbor.*` namespace is policed. Labels are also a general
+/// user-facing annotation surface — `sdk.role`, and whatever a deployment wants
+/// to tag its tasks with — and refusing those would be refusing the feature.
+pub fn refuse_unknown_agent_harbor_labels(labels: &HashMap<String, String>) -> Result<(), String> {
+    for key in labels.keys() {
+        if !is_agent_harbor_namespace(key) || KNOWN_AGENT_HARBOR_LABELS.contains(&key.as_str()) {
+            continue;
+        }
+        // The old budget spelling gets its own answer. A caller still sending
+        // it is not confused about the namespace, they are one release behind,
+        // and "unknown key" would send them looking for a typo they did not
+        // make.
+        if BUDGET_TOTAL_LABELS.contains(&key.as_str()) || BUDGET_UNIT_LABELS.contains(&key.as_str())
+        {
+            return Err(format!(
+                "the spend ceiling is no longer a label. Remove '{key}' and send the typed field \
+                 instead: \"budget\": {{ \"total\": <number>, \"unit\": \"tokens\" }}. A label map \
+                 has no schema, so a misspelled key produced an UNCAPPED task and said nothing"
+            ));
+        }
+        return Err(format!(
+            "unknown label key '{key}'. The 'agentHarbor.' namespace is the daemon's own, and a \
+             key it does not understand is refused rather than ignored — an ignored key tells a \
+             caller their request took effect when it did not. Known keys: {}. The spend ceiling \
+             is the typed 'budget' field, not a label",
+            KNOWN_AGENT_HARBOR_LABELS.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+fn is_agent_harbor_namespace(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.starts_with("agentharbor.") || lower.starts_with("agentharbor")
+}
+
+/// Was this top-level request key aiming at `budget` and missing?
+///
+/// The typed field closes the misspelling door for everything INSIDE the
+/// budget object (`deny_unknown_fields`) and for the label namespace
+/// ([`refuse_unknown_agent_harbor_labels`]). It leaves one open: a caller who
+/// writes `"budgt"` or `"budgetTotal"` at the top level of the create-task body
+/// gets an uncapped task, because serde drops unknown fields on
+/// `CreateTaskRequest` — and that is the SAME failure, reached by the same
+/// mechanism, one level up.
+///
+/// The whole request is deliberately NOT `deny_unknown_fields`: several
+/// generations of client send fields this server has since dropped, and turning
+/// every one of those into a `400` would be a compatibility break that has
+/// nothing to do with spend. So the rule is narrow and names what it protects —
+/// a key that is not `budget` but is within edit distance 2 of it, or contains
+/// it, is refused. `known_top_level_field_names_do_not_trip_the_budget_guard`
+/// pins that no real field of `CreateTaskRequest` matches.
+pub fn looks_like_a_misspelled_budget_field(key: &str) -> bool {
+    // Exact, before normalization. JSON keys are case-sensitive, so `"Budget"`
+    // is a key serde drops just as surely as `"budgt"` is — the one spelling
+    // that takes effect is the one spelling that passes.
+    if key == "budget" {
+        return false;
+    }
+    let normalized: String = key
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    normalized.contains("budget") || edit_distance(&normalized, "budget") <= 2
+}
+
+/// Levenshtein distance, for [`looks_like_a_misspelled_budget_field`] only.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    let mut current = vec![0usize; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        current[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let substitution = previous[j] + usize::from(ca != cb);
+            current[j + 1] = substitution.min(previous[j + 1] + 1).min(current[j] + 1);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[b.len()]
+}
 
 /// The label an ask's recorded session carries its charge on.
 ///
@@ -65,27 +216,15 @@ pub const ASK_ROLE: &str = "ask";
 
 /// What the numbers are counted in.
 ///
-/// `usd` is part of the wire contract in `Task-Orchestration-SDK.md` and is
-/// therefore representable here, but a task may not currently DECLARE one — see
-/// [`BudgetCeiling::from_labels`]. Enforcing a dollar ceiling needs per-model
-/// pricing this deployment does not have, and a blended rate invented here would
-/// report a spend figure nobody could reconcile against a real invoice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BudgetUnit {
-    #[default]
-    Tokens,
-    Usd,
-}
-
-impl std::fmt::Display for BudgetUnit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Tokens => write!(f, "tokens"),
-            Self::Usd => write!(f, "usd"),
-        }
-    }
-}
+/// Re-exported from the wire contract rather than restated here: the unit a
+/// caller DECLARES and the unit `GET /budget` REPORTS must be the same type, or
+/// a third member added to one of them would compile against the other and mean
+/// something else. `usd` is representable because
+/// `Task-Orchestration-SDK.md` names it, but a task may not currently declare
+/// one — see [`BudgetCeiling::from_request`]. Enforcing a dollar ceiling needs
+/// per-model pricing this deployment does not have, and a blended rate invented
+/// here would report a spend figure nobody could reconcile against an invoice.
+pub use ah_rest_api_contract::BudgetUnit;
 
 /// The ceiling itself. `total: None` is uncapped.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -102,16 +241,76 @@ impl BudgetCeiling {
         }
     }
 
-    /// Read a ceiling out of a create-task label map.
+    /// Read the ceiling out of the create-task request's TYPED field (M27).
     ///
-    /// `Ok(None)` means this label set says nothing about the budget — which is
-    /// every task created before this milestone, and the reason the absence of
-    /// a ceiling is uncapped rather than zero.
+    /// `Ok(None)` is uncapped, and it is now the only way to reach uncapped:
+    /// the caller sent no `budget` object at all. Every other shape of "I could
+    /// not read what you asked for" is an `Err` and refuses the task — a
+    /// misspelled field name never reaches here because serde rejects the
+    /// object (`deny_unknown_fields`), and a misspelled label never reaches
+    /// here because [`refuse_unknown_agent_harbor_labels`] refuses it.
     ///
-    /// A malformed ceiling is an `Err` at task creation rather than a silently
-    /// ignored label: a caller that asked for a bound and did not get one has
-    /// been told the opposite of the truth, which is the failure mode this whole
-    /// module exists to prevent.
+    /// That is the whole substance of this milestone. A caller who asked for a
+    /// bound and did not get one has been told the opposite of the truth, and
+    /// admission cannot detect it: an uncapped task and a task whose ceiling
+    /// was dropped are indistinguishable downstream.
+    pub fn from_request(budget: Option<&TaskBudget>) -> Result<Option<Self>, String> {
+        let Some(budget) = budget else {
+            return Ok(None);
+        };
+        match budget.unit {
+            BudgetUnit::Tokens => {}
+            BudgetUnit::Usd => {
+                return Err(
+                    "a usd spend ceiling is not enforceable on this deployment: there is no \
+                     per-model price table, and a blended rate invented here would report a \
+                     figure nobody could reconcile. Declare the ceiling in `tokens`"
+                        .to_string(),
+                );
+            }
+        }
+        if !budget.total.is_finite() || budget.total < 0.0 {
+            return Err(format!(
+                "budget total '{}' must be a finite, non-negative number of {}",
+                budget.total, budget.unit
+            ));
+        }
+        Ok(Some(Self {
+            unit: budget.unit,
+            total: Some(budget.total),
+        }))
+    }
+
+    /// Write this ceiling onto the labels every session of the task carries.
+    ///
+    /// The DURABILITY half of the typed field. `GET /budget` reads the ceiling
+    /// back off the task's own sessions (see `handlers::sdk::task_budget_ceiling`)
+    /// rather than out of a second in-memory registry, because a campaign that
+    /// lost its ceiling on a daemon restart would become uncapped exactly when a
+    /// long run is most expensive. M27 changed where the ceiling COMES FROM, not
+    /// where it lives afterwards.
+    ///
+    /// These labels are server-written and caller-refused, so the read-back
+    /// cannot be fed a value nobody authorized.
+    pub fn stamp_into(&self, labels: &mut HashMap<String, String>) {
+        let Some(total) = self.total else {
+            return;
+        };
+        labels.insert(BUDGET_TOTAL_LABELS[0].to_string(), total.to_string());
+        labels.insert(BUDGET_UNIT_LABELS[0].to_string(), self.unit.to_string());
+    }
+
+    /// Read a ceiling back out of the labels [`Self::stamp_into`] wrote.
+    ///
+    /// `Ok(None)` means these labels say nothing about the budget — an uncapped
+    /// task, or one created before ceilings existed. That is SAFE here in a way
+    /// it was not at task creation: this reads a value the daemon itself wrote,
+    /// so there is no caller whose typo could be silently swallowed. The
+    /// entrance is [`Self::from_request`], and it refuses.
+    ///
+    /// A malformed value is still an `Err` rather than an uncapped task: the
+    /// only way to reach one is a row written by an older daemon, and reporting
+    /// it is better than inventing either uncapped or zero.
     pub fn from_labels(labels: &HashMap<String, String>) -> Result<Option<Self>, String> {
         let raw_total = BUDGET_TOTAL_LABELS
             .iter()
@@ -386,7 +585,224 @@ mod tests {
     }
 
     #[test]
-    fn the_ceiling_is_read_from_the_create_task_labels() {
+    fn the_ceiling_is_read_from_the_typed_create_task_field() {
+        let ceiling = BudgetCeiling::from_request(Some(&TaskBudget {
+            unit: BudgetUnit::Tokens,
+            total: 250_000.0,
+        }))
+        .expect("parses")
+        .expect("a ceiling was declared");
+        assert_eq!(ceiling.total, Some(250_000.0));
+        assert_eq!(ceiling.unit, BudgetUnit::Tokens);
+
+        // No `budget` object at all is the ONLY road to uncapped.
+        assert_eq!(BudgetCeiling::from_request(None), Ok(None));
+    }
+
+    #[test]
+    fn a_typed_ceiling_that_cannot_be_read_refuses_the_task() {
+        // Non-finite and negative totals are caller mistakes, not uncapped
+        // tasks. Every one of these is an `Err`, never `Ok(None)` — the whole
+        // point of M27 is that "I could not read your ceiling" and "you asked
+        // for no ceiling" stop being the same answer.
+        for bad in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let parsed = BudgetCeiling::from_request(Some(&TaskBudget {
+                unit: BudgetUnit::Tokens,
+                total: bad,
+            }));
+            assert!(
+                parsed.is_err(),
+                "a total of {bad} must refuse the task, not uncap it: {parsed:?}"
+            );
+        }
+        // `usd` is refused explicitly rather than accepted and mis-enforced.
+        let err = BudgetCeiling::from_request(Some(&TaskBudget {
+            unit: BudgetUnit::Usd,
+            total: 100.0,
+        }))
+        .expect_err("a usd ceiling is not enforceable here");
+        assert!(err.contains("usd"), "{err}");
+    }
+
+    #[test]
+    fn a_misspelled_field_inside_the_budget_object_is_fatal() {
+        // The typed field's `deny_unknown_fields` is what makes this a refusal
+        // rather than a ceiling of nothing. Asserted on the CONTRACT type,
+        // because that is where the property lives.
+        let good: TaskBudget = serde_json::from_str(r#"{"total": 250000}"#).expect("parses");
+        assert_eq!(good.total, 250_000.0);
+        assert_eq!(good.unit, BudgetUnit::Tokens);
+
+        for bad in [
+            r#"{"totl": 250000}"#,
+            r#"{"total": 250000, "budgetUnit": "tokens"}"#,
+            r#"{"unit": "tokens"}"#,
+            r#"{"total": "lots"}"#,
+            r#"{"total": 250000, "unit": "credits"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<TaskBudget>(bad).is_err(),
+                "'{bad}' must not deserialize into a usable ceiling"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_agent_harbor_label_is_refused_rather_than_ignored() {
+        // The GENERAL form of the M27 defect. Silent-ignore is the mechanism;
+        // the budget key was one instance of it.
+        for known in KNOWN_AGENT_HARBOR_LABELS.iter().copied() {
+            assert_eq!(
+                refuse_unknown_agent_harbor_labels(&labels(&[(known, "x")])),
+                Ok(()),
+                "'{known}' is a key this daemon understands"
+            );
+        }
+        // Labels outside the daemon's own namespace are a user annotation
+        // surface; policing them would be refusing the feature.
+        assert_eq!(
+            refuse_unknown_agent_harbor_labels(&labels(&[
+                ("sdk.role", "reviewer"),
+                ("team", "platform"),
+            ])),
+            Ok(())
+        );
+
+        let err = refuse_unknown_agent_harbor_labels(&labels(&[("agentHarbor.taskTtle", "x")]))
+            .expect_err("an unknown key in the daemon's namespace is refused");
+        assert!(err.contains("agentHarbor.taskTtle"), "{err}");
+
+        // The old budget spellings get a redirect rather than "unknown key":
+        // a caller still sending them is one release behind, not confused.
+        for key in BUDGET_TOTAL_LABELS.iter().chain(BUDGET_UNIT_LABELS.iter()).copied() {
+            let err = refuse_unknown_agent_harbor_labels(&labels(&[(key, "250000")]))
+                .expect_err("the ceiling is no longer a label");
+            assert!(err.contains("budget"), "{err}");
+            assert!(err.contains("total"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_misspelled_budget_label_key_is_refused_rather_than_uncapping_the_task() {
+        // THE M27 SECURITY PROPERTY, at the unit. Under M17 every one of these
+        // returned `Ok(None)` from `from_labels` and produced a task with no
+        // ceiling and no warning — a caller who asked for a bound was told the
+        // opposite of the truth, and admission could not tell the difference
+        // because an uncapped task IS a task with no ceiling.
+        for typo in [
+            "agentHarbor.budgetTotl",
+            "agentHarbor.budgettotal",
+            "agentHarborBudget",
+            "agentHarbor.budget",
+            "agentHarbor.spendCeiling",
+        ] {
+            let labels = labels(&[(typo, "200000")]);
+            assert_eq!(
+                BudgetCeiling::from_labels(&labels),
+                Ok(None),
+                "precondition: this is the key the label reader silently drops"
+            );
+            assert!(
+                refuse_unknown_agent_harbor_labels(&labels).is_err(),
+                "'{typo}' must refuse the task rather than uncap it"
+            );
+        }
+    }
+
+    #[test]
+    fn a_top_level_key_aiming_at_budget_and_missing_is_caught() {
+        for near_miss in [
+            "budgt",
+            "budgets",
+            "Budget",
+            "budget_total",
+            "budgetTotal",
+            "spendBudget",
+            "bugdet",
+        ] {
+            assert!(
+                looks_like_a_misspelled_budget_field(near_miss),
+                "'{near_miss}' is aiming at `budget`"
+            );
+        }
+        assert!(!looks_like_a_misspelled_budget_field("budget"));
+    }
+
+    #[test]
+    fn known_top_level_field_names_do_not_trip_the_budget_guard() {
+        // The near-miss guard is a heuristic, so the thing that keeps it honest
+        // is this list: every field `CreateTaskRequest` actually has must pass
+        // through it. A future field named `budge` fails here rather than
+        // becoming a `400` nobody can explain.
+        for field in [
+            "budget",
+            "org_id",
+            "orgId",
+            "project_id",
+            "projectId",
+            "prompt",
+            "repo",
+            "runtime",
+            "workspace",
+            "workspace_path",
+            "working_copy_mode",
+            "sandbox",
+            "secretShielding",
+            "sudo",
+            "agents",
+            "llmProvider",
+            "statistics",
+            "delivery",
+            "output",
+            "taskExecutor",
+            "manager",
+            "extras",
+            "labels",
+            "webhooks",
+            "fleet",
+            "requires",
+            "fromSnapshot",
+            "contextFiles",
+            "taskContextFiles",
+            "withDesktop",
+            "allowDesktopSharing",
+            "parentSessionId",
+        ] {
+            assert!(
+                !looks_like_a_misspelled_budget_field(field),
+                "'{field}' is a real request field and must not be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn the_typed_ceiling_round_trips_through_the_labels_it_is_stamped_onto() {
+        // The durability half. M27 changed where the ceiling COMES FROM; it
+        // still lives on the task's own sessions afterwards, so a daemon
+        // restart cannot uncap a long campaign.
+        let declared = BudgetCeiling::from_request(Some(&TaskBudget {
+            unit: BudgetUnit::Tokens,
+            total: 250_000.0,
+        }))
+        .expect("parses")
+        .expect("declared");
+        let mut stamped = HashMap::new();
+        declared.stamp_into(&mut stamped);
+        assert_eq!(
+            BudgetCeiling::from_labels(&stamped),
+            Ok(Some(declared)),
+            "what creation stamped is what `GET /budget` reads back"
+        );
+
+        // An uncapped ceiling stamps nothing — there is no ceiling to record,
+        // and a label saying so would be a second encoding of "uncapped".
+        let mut nothing = HashMap::new();
+        BudgetCeiling::uncapped().stamp_into(&mut nothing);
+        assert!(nothing.is_empty());
+    }
+
+    #[test]
+    fn the_ceiling_is_read_back_from_the_labels_creation_stamped() {
         let ceiling = BudgetCeiling::from_labels(&labels(&[("agentHarbor.budgetTotal", "250000")]))
             .expect("parses")
             .expect("a ceiling was declared");

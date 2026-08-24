@@ -276,6 +276,7 @@ async fn wait_for_health(base_url: &str) {
 
 fn sample_task_request() -> CreateTaskRequest {
     CreateTaskRequest {
+        budget: None,
         org_id: None,
         project_id: None,
         prompt: "Export M5 transcript".to_string(),

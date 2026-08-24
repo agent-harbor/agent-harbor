@@ -135,6 +135,7 @@ mod tests {
     #[test]
     fn test_validate_create_task_request_valid() {
         let request = CreateTaskRequest {
+            budget: None,
             org_id: Some("acme".to_string()),
             project_id: Some("storefront".to_string()),
             prompt: "Fix the bug".to_string(),
@@ -193,6 +194,7 @@ mod tests {
     #[test]
     fn test_validate_create_task_request_empty_prompt() {
         let request = CreateTaskRequest {
+            budget: None,
             org_id: Some("acme".to_string()),
             project_id: Some("storefront".to_string()),
             prompt: "".to_string(), // Invalid: empty prompt
@@ -300,6 +302,7 @@ mod tests {
     #[test]
     fn test_serialization_roundtrip_create_task_request() {
         let original = CreateTaskRequest {
+            budget: None,
             org_id: Some("acme".to_string()),
             project_id: Some("storefront".to_string()),
             prompt: "Fix the bug".to_string(),
@@ -596,6 +599,7 @@ mod tests {
     #[test]
     fn test_create_task_request_with_task_executor() {
         let request = CreateTaskRequest {
+            budget: None,
             org_id: Some("acme".to_string()),
             project_id: Some("storefront".to_string()),
             prompt: "Fix the bug".to_string(),

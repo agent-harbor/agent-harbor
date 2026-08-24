@@ -36,6 +36,16 @@ const MEMORY_WORKSPACE_LIMIT_BYTES: u64 = 50 * 1024 * 1024;
 static LOOP_STATE_LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> =
     OnceLock::new();
 
+/// Per-task admission locks — the serialization the spend ceiling OWNS (M27).
+///
+/// M17 measured this property and judged it acceptable, but it held by
+/// INHERITANCE: the graph path was serialized by `loop_state_lock`, an
+/// in-process per-file mutex belonging to loop state, and `spawn_sub_session`
+/// took no lock at all. Nothing would have noticed if `loop_state_lock` moved,
+/// and "the budget is safe because a different feature happens to hold a mutex"
+/// is not a property anyone can maintain. See [`admission_lock`].
+static ADMISSION_LOCKS: OnceLock<StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>> = OnceLock::new();
+
 const SDK_CAPABILITIES: &[&str] = &[
     "spawnSession",
     "submitResult",
@@ -356,8 +366,8 @@ fn task_budget_ceiling(sessions: &[Session]) -> ServerResult<crate::budget::Budg
 /// Fold the task's sessions and their event logs into the reported budget.
 ///
 /// Derived on every read rather than booked incrementally — see
-/// [`crate::budget`] for why. The cost is one event-log read per session of the
-/// task, on the paths that spend money.
+/// [`crate::budget`] for why. The cost is ONE batched event-log read per
+/// snapshot, not one per session: see [`task_budget_snapshot_for`].
 pub(crate) async fn task_budget_snapshot(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -368,14 +378,46 @@ pub(crate) async fn task_budget_snapshot(
 }
 
 /// [`task_budget_snapshot`] over an already-fetched session list.
+///
+/// **One batched read, not N.** Deriving spend costs an event-log load per
+/// session, and this runs on every `GET /budget`, every `ask` and every
+/// `create_sub_session` — so one `advance_graph` pass over N sessions admitting
+/// K nodes issued O(N + K·N) individual loads under M17, which is what made
+/// `GET /budget` degrade linearly in sessions × events with no cap behind it.
+/// The N+1 is not inherent to deriving: `get_session_events_batch` collapses it
+/// to O(1 + K) round trips, and the persistent store implements it as a single
+/// query. The per-ADMISSION re-read stays, deliberately — it is what lets the
+/// second node in a batch see the first node's fresh reservation without a
+/// budget lock — but each re-read is now one call rather than N.
 async fn task_budget_snapshot_for(
     state: &AppState,
     sessions: &[Session],
 ) -> ServerResult<crate::budget::BudgetSnapshot> {
     let ceiling = task_budget_ceiling(sessions)?;
+    let session_ids: Vec<String> = sessions.iter().map(|session| session.id.clone()).collect();
+    // A failed BATCH is not an empty task. The default `get_session_events_batch`
+    // fails the whole call on the first session that errors, so treating the
+    // error as "no events anywhere" would report zero spend for a task whose
+    // logs merely could not be read — which uncaps it in effect. On failure it
+    // degrades to exactly the per-session `unwrap_or_default` M17 used, so one
+    // unreadable session costs its own spend and not the task's.
+    let mut batched = match state.session_store.get_session_events_batch(&session_ids).await {
+        Ok(batched) => batched,
+        Err(error) => {
+            tracing::warn!(%error, "batched budget event read failed; falling back per session");
+            let mut per_session = HashMap::with_capacity(session_ids.len());
+            for session_id in &session_ids {
+                per_session.insert(
+                    session_id.clone(),
+                    state.session_store.get_session_events(session_id).await.unwrap_or_default(),
+                );
+            }
+            per_session
+        }
+    };
     let mut spends = Vec::with_capacity(sessions.len());
     for session in sessions {
-        let events = state.session_store.get_session_events(&session.id).await.unwrap_or_default();
+        let events = batched.remove(&session.id).unwrap_or_default();
         let status = crate::handlers::tasks::latest_session_status(&events)
             .unwrap_or_else(|| session.status.clone());
         let role = session
@@ -568,6 +610,20 @@ pub(crate) async fn create_sub_session(
             )));
         }
     }
+
+    // Admission is SERIALIZED PER TASK, and by a lock the budget owns (M27).
+    //
+    // The unsafe interleaving is read-snapshot / create-session: two concurrent
+    // spawns that both read before either writes each see the same headroom and
+    // each admit against it. Held from here through the session insert below,
+    // so the second caller's snapshot contains the first caller's reservation.
+    //
+    // M17 got this property for free on the graph path — `advance_graph` runs
+    // under `loop_state_lock` — and not at all on `spawnSession`. Inheriting it
+    // from loop-state meant nothing would have noticed if that lock moved. See
+    // [`admission_lock`] for what this still does not close and its bound.
+    let admission = admission_lock(&task_id)?;
+    let _admitted = admission.lock().await;
 
     let existing = task_sessions(&state, &tenant_ctx, &task_id).await?;
 
@@ -1308,10 +1364,21 @@ async fn advance_graph(
     let before = serde_json::to_value(&*document).ok();
 
     let sessions = task_sessions(state, tenant_ctx, task_id).await?;
+    // ONE batched read for the observation pass (M27). This swept every session
+    // of the task individually, and then each admitted node swept them all again
+    // through `task_budget_snapshot_for` — O(N + K·N) event-log loads for one
+    // `advance_graph` pass. The per-admission re-read is load-bearing and stays;
+    // the N inside each of them is not.
+    let observed_ids: Vec<String> = sessions.iter().map(|session| session.id.clone()).collect();
+    let mut observed_events = state
+        .session_store
+        .get_session_events_batch(&observed_ids)
+        .await
+        .unwrap_or_default();
     let mut observed = HashMap::new();
     for session in &sessions {
         let mut status = session.status.clone();
-        if let Ok(events) = state.session_store.get_session_events(&session.id).await {
+        if let Some(events) = observed_events.remove(&session.id) {
             if let Some(latest) = crate::handlers::tasks::latest_session_status(&events) {
                 status = latest;
             }
@@ -2536,6 +2603,42 @@ pub(crate) fn validate_sub_session_role(role: &str) -> ServerResult<()> {
 
 fn loop_state_file(workspace: &FsPath) -> PathBuf {
     workspace.join(".ah").join("loop-state").join("loop-state.json")
+}
+
+/// The lock that serializes admission against a task's spend ceiling.
+///
+/// **Why this exists as its own lock.** Admission reads a snapshot and then
+/// creates the session the snapshot admitted. Two concurrent `spawnSession`
+/// calls that interleave those two steps both see the same headroom and each
+/// admit against it. M17's graph path did not race, but only because
+/// `advance_graph` runs under `loop_state_lock` — a mutex that belongs to
+/// loop-state and is keyed on a loop-state FILE. The budget's safety was a side
+/// effect of someone else's implementation detail, and a future author who moved
+/// or removed that lock would break spend admission without any test naming it.
+/// This lock is keyed on the TASK, held across read-snapshot-then-create, and
+/// taken by `create_sub_session` — which both `spawnSession` and the graph
+/// scheduler go through, so there is one entrance rather than two.
+///
+/// **What it does NOT close, stated with its bound.** It is an in-process mutex,
+/// like `loop_state_lock`. Two daemons serving the same task — a horizontally
+/// scaled deployment — still race, and the over-admission is bounded at ONE
+/// reservation per racing process: each reads a snapshot that admits, each
+/// creates one session, and the next admission on either side sees both
+/// reservations because spend is DERIVED rather than booked (see
+/// [`crate::budget`]). Nothing in flight is ever killed to make room. Closing
+/// the cross-process case needs the lock in the database, which is a different
+/// change with a different cost; this is the honest bound and it is stated here
+/// rather than left to be rediscovered.
+fn admission_lock(task_id: &str) -> ServerResult<Arc<AsyncMutex<()>>> {
+    let registry = ADMISSION_LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut guard = registry
+        .lock()
+        .map_err(|_| ServerError::Internal("admission lock registry poisoned".to_string()))?;
+    Ok(Arc::clone(
+        guard
+            .entry(task_id.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+    ))
 }
 
 fn loop_state_lock(path: &FsPath) -> ServerResult<Arc<AsyncMutex<()>>> {

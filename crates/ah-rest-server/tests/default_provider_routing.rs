@@ -61,6 +61,7 @@ impl Drop for TestLog {
 
 fn webui_task_request() -> CreateTaskRequest {
     CreateTaskRequest {
+        budget: None,
         org_id: None,
         project_id: None,
         prompt: "route this WebUI task through the production provider".to_string(),

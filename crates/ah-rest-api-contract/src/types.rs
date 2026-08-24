@@ -1792,10 +1792,70 @@ pub struct AppendContextFileRequest {
     pub text: String,
 }
 
+/// What a spend ceiling is counted in — `Task-Orchestration-SDK.md`
+/// §"Spend budget".
+///
+/// `usd` is part of the wire contract and is therefore representable, but a
+/// deployment without a per-model price table cannot ENFORCE one, and a blended
+/// rate invented server-side would report a spend figure nobody could reconcile
+/// against an invoice. The daemon refuses such a ceiling at task creation rather
+/// than accepting it and mis-enforcing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum BudgetUnit {
+    #[default]
+    Tokens,
+    Usd,
+}
+
+impl std::fmt::Display for BudgetUnit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tokens => write!(f, "tokens"),
+            Self::Usd => write!(f, "usd"),
+        }
+    }
+}
+
+/// The spend ceiling a task is created with (M27).
+///
+/// **This is a TYPED field, and that is the whole point of it.** Until M27 the
+/// ceiling rode in the create-task `labels` map, and a label map has no schema:
+/// a caller who misspelled `agentHarbor.budgetTotal` got an UNCAPPED task and
+/// was told nothing, which is the exact failure the whole refusal path exists to
+/// prevent, arriving through the one door admission cannot see. A typed field
+/// closes it by construction — `budgt` is a field serde does not know, `total`
+/// is a number serde will not accept a word for, and `unit` is an enum with two
+/// members. `deny_unknown_fields` is what makes a misspelling INSIDE the object
+/// fatal too, so `{"totl": 250000}` is a `400` rather than a ceiling of nothing.
+///
+/// There is no route that raises it after creation; see
+/// `Task-Orchestration-SDK.md` §"Spend budget".
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct TaskBudget {
+    /// What `total` counts. Defaults to `tokens`.
+    #[serde(default)]
+    pub unit: BudgetUnit,
+    /// The ceiling itself. Required: the ceiling is the NUMBER, not the unit,
+    /// so a budget object without one is a caller mistake rather than an
+    /// uncapped task.
+    pub total: f64,
+}
+
 /// Task creation request
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Validate)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CreateTaskRequest {
+    /// The task's spend ceiling (M27). `None` = uncapped.
+    ///
+    /// Set HERE and nowhere else: spend is an infrastructure decision like the
+    /// fleet or the model, and no SDK route raises it. A Manager that wants more
+    /// asks the user through `feedback.ask`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<TaskBudget>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub org_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

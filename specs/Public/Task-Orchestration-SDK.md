@@ -579,14 +579,35 @@ an infrastructure decision, like the fleet or the model. A Manager
 that wants more asks the user for it through `feedback.ask`, and the
 user issues the increase. There is no SDK call that writes the budget.
 
+It is declared as a typed field on the create-task body, not as a label:
+
+```
+POST /api/v1/tasks
+{ ..., "budget": { "total": 250000, "unit": "tokens" } }
+```
+
+`unit` defaults to `tokens` and `total` is required — the ceiling is the
+number, not the unit. Both the object and the daemon's own `agentHarbor.*`
+label namespace refuse a key they do not recognise, and so does a
+top-level field name that was aiming at `budget` and missed. That
+strictness is the point rather than pedantry: a label map has no schema,
+so a caller who misspelled the key used to receive a `201` and an
+**uncapped** task, and nothing downstream could tell — from admission's
+point of view an uncapped task is simply a task with no ceiling. A
+ceiling that cannot be read refuses the task; it never silently removes
+it.
+
 "There is no such call" is not enforcement on its own — an absent route
 is a thing a later author adds without noticing what it means — so the
 rule is stated three times where work is created: the SDK allowlist
 admits `GET /budget` and refuses every write verb; `spawnSession`
 refuses a sub-session that carries a budget label; and `budget` sits
 beside `agent`, `model` and `executor` in the graph's forbidden node
-fields. The second matters as much as the first, because the ceiling is
-read back off the task's own session labels.
+fields. The second matters as much as the first, because the daemon
+stamps the validated ceiling onto the task's own session labels — that
+is how it survives a restart without a second store, and it is why an
+unrefused spawn label would genuinely raise the budget rather than
+merely being ignored.
 
 **Admission is checked before work starts, not after.** `spawnSession`
 and `ask` both consult `remaining - reserved` and return `429` with
@@ -599,6 +620,13 @@ is worse than no session, because someone has to work out which half.
 `reserved` exists because sub-session spend is only known when the
 session ends. The scheduler reserves a per-role estimate on admission
 and settles the difference on completion.
+
+Admission is serialised per task, so two concurrent `spawnSession` calls
+against a ceiling with room for one admit exactly one and the other takes
+the `429`. The lock is in-process: two daemons serving the same task can
+each admit against the same snapshot, over-admitting by at most one
+reservation per racing process. Nothing in flight is ever killed to make
+room in either case.
 
 ### Context budget hints
 
@@ -722,6 +750,32 @@ narrower per-sub-session **tokens** remain a later refinement, but the
 `manager_note`) — MUST be rejected with `role_forbidden` at the supervisor
 and again at the API; the same implementer appending
 `deliverable_marked_done` succeeds; a `manager` caller succeeds for all.
+
+**What the gate is today: defence in depth, not a live boundary.** The
+rule above is implemented and asserted at both layers, and it is
+currently unreachable in production, because **no production path mints
+a non-`manager` SDK token**. `POST /tasks/{id}/sdk-token` mints
+`manager`; `mint_token_for_role` — the function that would mint anything
+else — has test call sites only. So every 403 the gate returns is
+asserted against a token no real caller can hold.
+
+This is stated here rather than left to be rediscovered, because the two
+readings of "the gate is enforced" differ sharply in what they promise. A
+reader planning around it should take exactly this: **the gate will hold
+the moment sub-sessions are issued role-scoped credentials, and it holds
+nothing before that** — until then a prompt-injected sub-session that
+inherits `AH_SDK_SOCK` inherits a `manager` token and the role check
+passes it. The gate is real code with real tests and it is the right
+shape; what it is not, yet, is the thing standing between an injected
+implementer and `spawnSession`.
+
+The order is deliberate and should not be inverted. Building the gate
+first means role-scoped minting can be turned on as a configuration
+change rather than as a security redesign, and it means the allowlist is
+already pinned by tests (five non-privileged roles get 403 and
+`supervisor` gets 200) so it cannot later be narrowed to `manager` alone
+without a test going red. Minting first, with no gate, would have been
+the unsafe order.
 
 Multi-tenant isolation is mandatory:
 `AhSdkToken` MUST embed the owning `org_id` as a signed claim at mint

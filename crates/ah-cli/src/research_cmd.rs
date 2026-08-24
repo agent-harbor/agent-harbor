@@ -80,8 +80,8 @@ impl ResearchArgs {
         match self.command {
             Some(ResearchCommand::New(args)) => args.run(config, ah_lib).await,
             Some(ResearchCommand::Refine(args)) => args.run(config, ah_lib).await,
-            Some(ResearchCommand::Consolidate(args)) => args.run(config).await,
-            Some(ResearchCommand::Status(args)) => args.run().await,
+            Some(ResearchCommand::Consolidate(args)) => args.run(config, ah_lib).await,
+            Some(ResearchCommand::Status(args)) => args.run(config, ah_lib).await,
             None => self.discover.run(config, ah_lib).await,
         }
     }
@@ -298,7 +298,7 @@ pub struct ResearchConsolidateArgs {
 }
 
 impl ResearchConsolidateArgs {
-    pub async fn run(self, config: &Config) -> Result<()> {
+    pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
         SpecConsolidateArgs {
             bundle_glob: self.bundle_glob,
             loop_mode: self.loop_mode,
@@ -309,9 +309,11 @@ impl ResearchConsolidateArgs {
             only_agents: self.only_agents,
             domain: RefinementDomain::Research,
         }
-        // Research consolidation has not been ported to the workflow engine, so
-        // it runs the native pass directly rather than through the Spec routing.
-        .run_native(config)
+        // Through the SHARED dispatch, not around it. Calling `run_native`
+        // straight from here is how the Research domain used to reach a second
+        // consolidation implementation while the routing condition beside it
+        // looked like the only decision being made.
+        .run(config, ah_lib)
         .await
     }
 }
@@ -345,8 +347,8 @@ impl ResearchStatusArgs {
         }
     }
 
-    pub async fn run(self) -> Result<()> {
-        self.to_spec_status().run_native().await
+    pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
+        self.to_spec_status().run(config, ah_lib).await
     }
 
     /// Render the coverage-ledger dashboard as a string (test seam).

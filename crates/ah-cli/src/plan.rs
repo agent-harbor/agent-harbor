@@ -86,7 +86,7 @@ impl PlanArgs {
         match self.command {
             Some(PlanCommand::New(args)) => args.run(config, ah_lib).await,
             Some(PlanCommand::Refine(args)) => args.run(config, ah_lib).await,
-            Some(PlanCommand::Status(args)) => args.run().await,
+            Some(PlanCommand::Status(args)) => args.run(config, ah_lib).await,
             None => self.bare_new.run(config, ah_lib).await,
         }
     }
@@ -1078,8 +1078,8 @@ impl PlanStatusArgs {
     }
 
     /// Execute the `ah plan status` command.
-    pub async fn run(self) -> Result<()> {
-        self.to_spec_status().run_native().await
+    pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
+        self.to_spec_status().run(config, ah_lib).await
     }
 
     /// Render the coherence-ledger dashboard as a string (test seam).

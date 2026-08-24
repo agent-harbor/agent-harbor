@@ -271,6 +271,7 @@ fn machinery(root: PathBuf, launcher: Arc<RecordingLauncher>) -> ProductionResum
 
 fn task_request() -> CreateTaskRequest {
     CreateTaskRequest {
+        budget: None,
         org_id: None,
         project_id: None,
         prompt: "resume activation barrier".into(),

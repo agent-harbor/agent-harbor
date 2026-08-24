@@ -656,3 +656,156 @@ fn capitalize(s: &str) -> String {
         Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    /// M1's argument surface, parsed the way clap actually parses it.
+    ///
+    /// `ah ask` had no test module at all until the M24 sweep audited M1 and
+    /// found its "unit tests for argument parsing" deliverable unmet. The
+    /// flags below are the ones M1 exists for, and the two that are easiest to
+    /// confuse — `--deep-research` (the service's multi-step research FEATURE)
+    /// and `--deep-think` (a reasoning LEVEL) — are pinned apart deliberately,
+    /// because the help text has to explain the difference twice and a parser
+    /// that collapsed them would look correct in every other test.
+    #[derive(Parser)]
+    struct AskHarness {
+        #[command(flatten)]
+        ask: AskArgs,
+    }
+
+    fn parse(argv: &[&str]) -> AskArgs {
+        let mut full = vec!["ah-ask"];
+        full.extend_from_slice(argv);
+        AskHarness::try_parse_from(full).expect("the ask flags must parse").ask
+    }
+
+    #[test]
+    fn deep_research_is_a_separate_flag_from_deep_think() {
+        let research = parse(&["--deep-research", "What is Rust's borrow checker?"]);
+        assert!(research.deep_research);
+        assert!(!research.deep_think, "--deep-research must not imply --deep-think at the FLAG level");
+        assert_eq!(research.question.as_deref(), Some("What is Rust's borrow checker?"));
+
+        let think = parse(&["--deep-think", "q"]);
+        assert!(think.deep_think);
+        assert!(!think.deep_research);
+    }
+
+    #[test]
+    fn deep_research_raises_the_thinking_level_without_overriding_an_explicit_one() {
+        let config = AskConfig::default();
+        // The documented default: deep research reasons at deep-think depth.
+        assert_eq!(
+            parse(&["--deep-research", "q"]).resolve_thinking_level(&config),
+            ThinkingLevel::DeepThink
+        );
+        // …but an explicit level still wins, or `--deep-research --instant`
+        // would silently cost what the operator was trying not to spend.
+        assert_eq!(
+            parse(&["--deep-research", "--instant", "q"]).resolve_thinking_level(&config),
+            ThinkingLevel::Instant
+        );
+    }
+
+    #[test]
+    fn the_batch_form_parses_and_selects_every_provider() {
+        let args = parse(&[
+            "--deep-research",
+            "--all",
+            "--output-dir",
+            "/tmp/research",
+            "--topic",
+            "borrow-checker",
+            "What is Rust's borrow checker?",
+        ]);
+        assert!(args.deep_research);
+        assert!(args.all, "--all is what makes this a fan-out rather than one answer");
+        assert_eq!(args.output_dir.as_deref(), Some(std::path::Path::new("/tmp/research")));
+        assert_eq!(args.topic.as_deref(), Some("borrow-checker"));
+        assert!(
+            args.should_write_files(),
+            "a batch run must write files rather than printing to stdout"
+        );
+    }
+
+    #[test]
+    fn a_batch_run_writes_one_file_per_provider_and_skips_the_ones_that_failed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let args = parse(&[
+            "--deep-research",
+            "--all",
+            "--output-dir",
+            dir.path().to_str().expect("utf-8 tempdir"),
+            "--topic",
+            "borrow-checker",
+            "q",
+        ]);
+
+        let results = vec![
+            ProviderResult {
+                provider: "chatgpt".to_string(),
+                content: "chatgpt says ownership".to_string(),
+                ..Default::default()
+            },
+            ProviderResult {
+                provider: "gemini".to_string(),
+                content: "gemini says lifetimes".to_string(),
+                ..Default::default()
+            },
+            // A provider that failed contributes no file. Writing an empty one
+            // would put a document on disk that reads as an answer.
+            ProviderResult {
+                provider: "grok".to_string(),
+                content: String::new(),
+                error: Some("not authenticated".to_string()),
+                ..Default::default()
+            },
+        ];
+
+        args.write_output_files(&results, &ResearchConfig::default())
+            .expect("the batch write must succeed");
+
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("borrow-checker-chatgpt.md"))
+                .expect("chatgpt's file"),
+            "chatgpt says ownership"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("borrow-checker-gemini.md"))
+                .expect("gemini's file"),
+            "gemini says lifetimes"
+        );
+        assert!(
+            !dir.path().join("borrow-checker-grok.md").exists(),
+            "a provider that errored must not leave an empty answer behind"
+        );
+    }
+
+    #[test]
+    fn a_custom_filename_template_reaches_the_written_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let args = parse(&[
+            "--output-dir",
+            dir.path().to_str().expect("utf-8 tempdir"),
+            "--topic",
+            "bc",
+            "--filename-template",
+            "{provider}--{topic}.md",
+            "q",
+        ]);
+        args.write_output_files(
+            &[ProviderResult {
+                provider: "claude".to_string(),
+                content: "answer".to_string(),
+                ..Default::default()
+            }],
+            &ResearchConfig::default(),
+        )
+        .expect("write");
+        assert!(dir.path().join("claude--bc.md").exists());
+    }
+}

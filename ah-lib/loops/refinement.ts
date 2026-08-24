@@ -75,6 +75,7 @@ import {
   flagList,
   flagOptional,
   flagString,
+  domainFraming,
   ledgerPathFromArgs,
   renderWorkflowTemplate,
   runSession,
@@ -444,6 +445,7 @@ async function dispatchReview(
   const prompt = renderWorkflowTemplate('spec-refinement/external-design-review.md', {
     REVIEWER_PERSONA: reviewer.persona,
     BUNDLE_PATH: bundlePath,
+    DOMAIN_FRAMING: domainFraming(ctx.domain, 'review'),
     GUIDANCE: guidanceSection(ctx.guidance),
   });
 
@@ -543,6 +545,7 @@ async function dispatchTriage(
 ): Promise<TriageOutcome> {
   const prompt = renderWorkflowTemplate('spec-refinement/unprimed-triage.md', {
     BUNDLE_PATH: bundlePath,
+    DOMAIN_FRAMING: domainFraming(ctx.domain, 'triage'),
     REVIEWS: review,
   });
   const outcome = await askStructured<TriageDocument>(
@@ -852,7 +855,7 @@ export async function runRefinementRound(
     );
     checkpointCommit = await checkpoint(
       ctx,
-      `spec(refine): checkpoint round ${roundNumber} for ${bundleName}`,
+      `${ctx.domain}(refine): checkpoint round ${roundNumber} for ${bundleName}`,
       touched,
     );
   } else {
@@ -945,7 +948,7 @@ export async function runConsolidationPass(
   );
   const checkpointCommit = await checkpoint(
     ctx,
-    `spec(consolidate): collapse redundancy for ${bundleName}`,
+    `${ctx.domain}(consolidate): collapse redundancy for ${bundleName}`,
     touched,
   );
 

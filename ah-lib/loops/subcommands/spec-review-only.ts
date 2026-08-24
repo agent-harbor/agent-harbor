@@ -16,7 +16,15 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { flagString, goalOf, parseArgs, renderWorkflowTemplate, runLoop } from '../utils.js';
+import {
+  domainFraming,
+  flagString,
+  goalOf,
+  parseArgs,
+  refinementDomainFromArgs,
+  renderWorkflowTemplate,
+  runLoop,
+} from '../utils.js';
 import {
   bundleSubsystem,
   campaignContextFromArgs,
@@ -27,7 +35,7 @@ import { askOne } from '../ask.js';
 
 async function executeReviewOnly(): Promise<void> {
   const args = parseArgs();
-  const ctx = campaignContextFromArgs(args, 'spec');
+  const ctx = campaignContextFromArgs(args, refinementDomainFromArgs(args));
   const bundleName = flagString(args, 'bundles', args.positional[0] ?? ctx.projectName);
   const brief = goalOf(args);
   const reviewers = resolveReviewers(args);
@@ -41,6 +49,7 @@ async function executeReviewOnly(): Promise<void> {
     renderWorkflowTemplate('spec-refinement/external-design-review.md', {
       REVIEWER_PERSONA: persona,
       BUNDLE_PATH: bundlePath,
+      DOMAIN_FRAMING: domainFraming(ctx.domain, 'review'),
       GUIDANCE: guidanceSection(brief || ctx.guidance),
     });
 
