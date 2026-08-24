@@ -92,6 +92,43 @@ const CLAUDE_PROJECTED_CREDENTIAL_PATH_ENV: &str = "AH_CLAUDE_CREDENTIALS_JSON_F
 const CLAUDE_OAUTH_PREFLIGHT_REFRESH_BUFFER_SECS: i64 = 300;
 const CLAUDE_CREDENTIAL_PREFLIGHT_ERROR: &str = "The selected Claude credential is unavailable, invalid, expired, or could not be refreshed before launch. Re-authenticate Claude and re-import the credential, or select another Agent Harbor account, then retry.";
 
+/// Root of Agent Harbor's own on-disk state — `$AH_HOME`, or `~/.agent-harbor`.
+///
+/// This is a **write** root: AH-managed agent HOMEs hang off it
+/// ([`AgentStartArgs::managed_agent_home_path`]), and launching an agent
+/// materializes seeded configuration and projected credentials underneath —
+/// including `.claude.json`, `.codex/auth.json` and the rest of
+/// [`AgentStartArgs::agent_home_projected_secret_relative_paths`].
+///
+/// The home therefore has to come from [`ah_core::resolve_effective_user_home`]
+/// and not from `dirs::home_dir()`. On Windows `dirs::home_dir()` is
+/// `SHGetKnownFolderPath(FOLDERID_Profile)`, which ignores `HOME` and
+/// `USERPROFILE`: a test that isolated itself by exporting those two variables
+/// would still have this function hand it the developer's real profile, and the
+/// launch would write agent state into it. That asymmetry is invisible on Linux,
+/// where `dirs::home_dir()` reads `$HOME` and the same test is genuinely
+/// isolated. See `ah_core::user_home` for the measured behavior, and
+/// `AgentStartArgs::build_agent_config` for the sibling `--home-isolation host`
+/// path that was fixed for the same reason after the 2026-07-17 incident.
+///
+/// An unresolvable home is an error rather than a `/tmp` guess: `/tmp` is not a
+/// real location on Windows, and quietly writing an agent HOME (with projected
+/// credentials in it) somewhere other than where the operator will look for it
+/// is worse than refusing to launch.
+fn ah_managed_state_root() -> anyhow::Result<PathBuf> {
+    if let Some(ah_home) = std::env::var_os("AH_HOME").filter(|value| !value.is_empty()) {
+        return Ok(PathBuf::from(ah_home));
+    }
+
+    let home = ah_core::resolve_effective_user_home().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Could not determine a home directory for Agent Harbor state. Set AH_HOME to an \
+             explicit directory, or ensure HOME/USERPROFILE names an existing path."
+        )
+    })?;
+    Ok(home.join(".agent-harbor"))
+}
+
 #[derive(Clone, Debug)]
 struct RecorderLifecycleSink {
     enabled: bool,
@@ -8304,11 +8341,10 @@ impl AgentStartArgs {
 
     /// Build the home directory path for the agent
     fn build_home_dir(&self, agent_software: AgentSoftware) -> anyhow::Result<PathBuf> {
-        let base_dir = std::env::var("AH_HOME").map(PathBuf::from).unwrap_or_else(|_| {
-            dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join(".agent-harbor")
-        });
-
-        Ok(Self::managed_agent_home_path(&base_dir, agent_software))
+        Ok(Self::managed_agent_home_path(
+            &ah_managed_state_root()?,
+            agent_software,
+        ))
     }
 
     async fn prepare_direct_acp_session_launch(
@@ -11620,6 +11656,99 @@ fn scan_for_shim(dir: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    // ==================================================================
+    // Home isolation — an isolated caller must be able to redirect every
+    // location a launch writes to.
+    //
+    // nextest runs each test in its own process, so the `set_var` calls
+    // below cannot race a sibling test.
+    // ==================================================================
+
+    /// Launching an agent materializes an AH-managed HOME and fills it with
+    /// seeded agent configuration and projected credentials
+    /// (`agent_home_projected_secret_relative_paths` — `.claude.json`,
+    /// `.codex/auth.json`, …). A caller that isolated itself must get all of
+    /// that inside its own directory.
+    ///
+    /// This is the regression for the `dirs::home_dir()` leak, and it fails on
+    /// the old code on **both** platform families — which is the whole point,
+    /// because the defect was invisible on Linux:
+    ///
+    /// * Windows: `dirs::home_dir()` is `SHGetKnownFolderPath(FOLDERID_Profile)`
+    ///   and ignores `HOME`/`USERPROFILE`, so the old body resolved the
+    ///   developer's real `C:\Users\<user>\.agent-harbor` and wrote agent state
+    ///   into it.
+    /// * unix: `dirs::home_dir()` reads `$HOME`, so the old body resolved the
+    ///   *decoy* rather than the home the caller actually asked for.
+    #[test]
+    fn ah_managed_state_root_stays_inside_an_isolated_home() {
+        let isolated = tempfile::TempDir::new().expect("isolated home");
+        let decoy = tempfile::TempDir::new().expect("decoy home");
+
+        std::env::remove_var("AH_HOME");
+        std::env::set_var("HOME", decoy.path());
+        std::env::set_var("USERPROFILE", decoy.path());
+        std::env::set_var(ah_core::AH_TEST_HOME_ENV, isolated.path());
+
+        let root = ah_managed_state_root().expect("resolve AH state root");
+        let agent_home = AgentStartArgs::managed_agent_home_path(&root, AgentSoftware::Claude);
+        let seeded_config = agent_home.join(".claude.json");
+
+        assert_eq!(
+            root,
+            isolated.path().join(".agent-harbor"),
+            "AH state must live under the isolated home"
+        );
+        assert!(
+            seeded_config.starts_with(isolated.path()),
+            "a launch would seed {} — outside the isolated home {}",
+            seeded_config.display(),
+            isolated.path().display()
+        );
+
+        // Without this the expectation would be one the buggy code already met
+        // on some platform, and the regression would not actually be pinned.
+        assert_ne!(
+            dirs::home_dir(),
+            Some(isolated.path().to_path_buf()),
+            "fixture is meaningless: dirs::home_dir() already agrees with the \
+             isolated home, so this test would pass on the unfixed code"
+        );
+    }
+
+    /// An explicit `AH_HOME` still outranks the home resolution — that is the
+    /// override most harnesses and the review path use, and collapsing it into
+    /// the home lookup would break session isolation.
+    #[test]
+    fn ah_managed_state_root_prefers_an_explicit_ah_home() {
+        let ah_home = tempfile::TempDir::new().expect("ah home");
+        let other = tempfile::TempDir::new().expect("other home");
+
+        std::env::set_var("AH_HOME", ah_home.path());
+        std::env::set_var(ah_core::AH_TEST_HOME_ENV, other.path());
+
+        assert_eq!(
+            ah_managed_state_root().expect("resolve AH state root"),
+            ah_home.path().to_path_buf()
+        );
+    }
+
+    /// An empty `AH_HOME` is not a directory. Taking it literally would root
+    /// AH's state at the process cwd, which is how "my agent HOME appeared in
+    /// the middle of my repo" bugs happen.
+    #[test]
+    fn ah_managed_state_root_treats_empty_ah_home_as_unset() {
+        let isolated = tempfile::TempDir::new().expect("isolated home");
+
+        std::env::set_var("AH_HOME", "");
+        std::env::set_var(ah_core::AH_TEST_HOME_ENV, isolated.path());
+
+        assert_eq!(
+            ah_managed_state_root().expect("resolve AH state root"),
+            isolated.path().join(".agent-harbor")
+        );
+    }
 
     // ==================================================================
     // EG3 — the base egress allowlist always includes the agent's LLM

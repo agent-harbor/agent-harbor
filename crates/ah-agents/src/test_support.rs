@@ -57,14 +57,27 @@ impl EnvVarGuard {
 
 /// RAII guard that sets HOME and `_AH_TEST_HOME` on all platforms.
 ///
-/// `_AH_TEST_HOME` overrides `ah_core::resolve_real_user_home()`, which
-/// normally reads the passwd database and ignores `$HOME`. Without this,
-/// tests that create files under a temp HOME will never be found by code
-/// that uses `resolve_real_user_home()` for credential / binary discovery.
+/// `_AH_TEST_HOME` overrides `ah_core::resolve_real_user_home()` and
+/// `ah_core::resolve_effective_user_home()`, which otherwise read the passwd
+/// database / the known-folder API and ignore `$HOME`. Without it, tests that
+/// create files under a temp HOME will never be found by code that uses those
+/// resolvers for credential / binary discovery.
 ///
-/// On Windows, `dirs::home_dir()` reads `USERPROFILE` (not `HOME`), so tests
-/// that rely on `dirs::home_dir()` pointing to a temp directory must set both
-/// `HOME` and `USERPROFILE`. This guard handles that transparently.
+/// `USERPROFILE` is set on Windows as well, because that is what Windows itself
+/// and every Node-based agent CLI treat as the home of a **child process**.
+///
+/// # `dirs::home_dir()` is NOT covered by this guard
+///
+/// There is no way to redirect it on Windows: `dirs::home_dir()` is
+/// `SHGetKnownFolderPath(FOLDERID_Profile)`, a registry read that ignores both
+/// `HOME` and `USERPROFILE` (measured against the pinned `dirs` 5.0.1; see
+/// `ah_core::user_home`). Code under test that resolves a home through
+/// `dirs::home_dir()` and then writes will write into the developer's real
+/// profile no matter what this guard sets — and will look perfectly isolated on
+/// Linux, where `dirs::home_dir()` does read `$HOME`. If a test needs isolation,
+/// the code it exercises has to resolve its home through
+/// `ah_core::resolve_effective_user_home()`; setting more environment variables
+/// cannot fix it.
 pub struct HomeGuard {
     _home: EnvVarGuard,
     _test_home: EnvVarGuard,

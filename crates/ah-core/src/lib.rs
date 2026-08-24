@@ -261,6 +261,15 @@ pub use audit_manager::{AuditManager, AuditManagerConfig, AuditQuery};
 /// environment (e.g., Claude Code sets HOME to its agent sandbox directory).
 pub use user_home::resolve_real_user_home;
 
+/// The home this process should treat as `~` — the resolver every **write**
+/// must go through, because it is the only one an isolated caller can redirect.
+///
+/// `dirs::home_dir()` is not a substitute: on Windows it is
+/// `SHGetKnownFolderPath(FOLDERID_Profile)` and ignores `HOME`/`USERPROFILE`
+/// entirely, so code that writes through it escapes test isolation on Windows
+/// while looking correct on Linux. See [`user_home`] for the full analysis.
+pub use user_home::{AH_TEST_HOME_ENV, resolve_effective_user_home};
+
 /// REST API server lifecycle management.
 ///
 /// This module provides functionality for on-demand server launch, PID file management,

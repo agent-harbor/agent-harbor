@@ -1,17 +1,128 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Real user home directory resolution, bypassing `$HOME`.
+//! User home directory resolution.
 //!
-//! When Agent Harbor runs inside a sandboxed environment (e.g., Claude Code sets
-//! `HOME` to its agent sandbox directory), `$HOME` no longer points to the real
-//! OS user home where agent CLIs store their OAuth tokens and API keys.
+//! There are two *different* questions a caller can be asking, and conflating
+//! them is a security-relevant bug in both directions. This module is the single
+//! place that answers either one.
 //!
-//! This module provides [`resolve_real_user_home()`] which consults the OS
-//! passwd database (via `getpwuid_r`) to determine the *real* user home directory,
-//! regardless of what `$HOME` is set to.
+//! * [`resolve_real_user_home()`] — "where does the human who owns this machine
+//!   keep their credentials?" When Agent Harbor runs inside a sandboxed
+//!   environment (e.g. Claude Code sets `HOME` to its agent sandbox directory),
+//!   `$HOME` no longer points at the real OS user home where agent CLIs store
+//!   their OAuth tokens and API keys. This function deliberately looks *past*
+//!   the environment, via the OS passwd database on unix.
+//!
+//! * [`resolve_effective_user_home()`] — "what should this process treat as
+//!   `~`?" This is the one to use for anything Agent Harbor **writes**, because
+//!   it is the only one an isolated caller (a test, a sandbox, a CI runner) can
+//!   redirect. See the module note below for why `dirs::home_dir()` is not an
+//!   acceptable substitute on Windows.
+//!
+//! # Why `dirs::home_dir()` cannot be used for isolation
+//!
+//! `dirs::home_dir()` is asymmetric across platforms, and the Windows half of
+//! that asymmetry is not documented anywhere near the call sites that depend on
+//! it. Verified empirically against the workspace-pinned `dirs` 5.0.1 /
+//! `dirs-sys` 0.4.1:
+//!
+//! * **unix** — `dirs_sys::home_dir()` reads `$HOME` first and only falls back
+//!   to `getpwuid_r`. An environment override therefore works.
+//! * **Windows** — `dirs::home_dir()` is `dirs_sys::known_folder_profile()`,
+//!   i.e. `SHGetKnownFolderPath(FOLDERID_Profile)`. That is a registry read
+//!   (`ProfileImagePath`); it **ignores `HOME` and `USERPROFILE` completely**.
+//!   With both variables pointed at a scratch directory it still returns the
+//!   real `C:\Users\<user>`.
+//!
+//! So a test that isolates itself by setting `HOME` + `USERPROFILE` is isolated
+//! on Linux and **silently not isolated on Windows**: the code under test writes
+//! into the developer's real profile. That is exactly how a temp test workspace
+//! ended up recorded in this machine's real `~/.claude.json` `projects` map, and
+//! it is the same class of defect as the 2026-07-17 `~/.codex/config.toml`
+//! pollution incident (see `AgentStartArgs::build_agent_config`).
+//!
+//! Note that the *sibling* `dirs` functions do not share the behavior:
+//! `dirs::config_dir()`, `data_dir()`, `data_local_dir()` and `cache_dir()` all
+//! resolve through `FOLDERID_RoamingAppData` / `FOLDERID_LocalAppData`, which
+//! *do* compose on top of a `USERPROFILE` override — but return `None` when the
+//! composed `AppData\{Roaming,Local}` directory does not exist, which sends
+//! callers down whatever fallback they wrote (often a hard-coded `/tmp`, which
+//! is not a real path on Windows). Do not reason about `dirs::*` as a family.
 
 use std::path::PathBuf;
+
+/// Read `key` from the environment, treating an empty value as unset.
+///
+/// An empty string is never a usable home directory, and letting one through
+/// would turn every `home.join(...)` into a relative path rooted at the process
+/// cwd — a silent, hard-to-trace escape from whatever isolation the caller
+/// intended.
+fn non_empty_env(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key).filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
+/// Name of the test-only home override honored by **both** resolvers.
+///
+/// Deliberately prefixed with `_` to signal that it is an internal, unsupported
+/// hook — production code must never set it. Tests (and test harnesses that
+/// spawn `ah` as a child process) set it to redirect every home-derived path
+/// into a per-test temporary directory.
+pub const AH_TEST_HOME_ENV: &str = "_AH_TEST_HOME";
+
+/// Resolve the directory this process should treat as `~`.
+///
+/// This is the resolver to use for anything Agent Harbor **writes** into a
+/// home-relative location: the AH state directory, AH-managed agent HOMEs,
+/// projected credentials, seeded agent configuration. It is the only home
+/// resolver a caller can redirect from the outside, which is what makes an
+/// isolated test (or a sandboxed run) actually isolated.
+///
+/// Precedence:
+///
+/// 1. [`AH_TEST_HOME_ENV`] — the explicit override, honored on every platform.
+/// 2. On Windows only: `HOME`, then `USERPROFILE`.
+/// 3. [`dirs::home_dir()`], which on unix already reads `$HOME` first and falls
+///    back to the passwd database.
+///
+/// Net effect: this is what `dirs::home_dir()` would do **if Windows behaved
+/// like unix**, plus the explicit test hook. That equivalence is deliberate —
+/// it makes the resolver's behavior one rule rather than two.
+///
+/// The `HOME`-before-`USERPROFILE` order is not arbitrary either: it is the
+/// order the *consumer* side already uses when it reconstructs an AH-managed
+/// agent home to watch
+/// (`ah_agents::session_watchers::recorder_ingest::{explicit_child_home,
+/// ah_managed_native_home}`). Producer and consumer deriving the same directory
+/// by two different rules is precisely the drift
+/// [`crate::agent_paths`] exists to prevent, so if this order is ever revisited
+/// both sides must move together.
+///
+/// Returns `None` only if every source failed, which on a healthy system means
+/// the process has no resolvable home at all. Callers must surface that as an
+/// error rather than substituting a guess like `/tmp` — a wrong home is worse
+/// than a failed launch, because it writes real state to the wrong place, and
+/// on Windows `/tmp` is not even a real location.
+pub fn resolve_effective_user_home() -> Option<PathBuf> {
+    if let Some(test_home) = non_empty_env(AH_TEST_HOME_ENV) {
+        return Some(test_home);
+    }
+
+    // Only Windows needs the explicit environment layer: `dirs::home_dir()`
+    // already consults `$HOME` on unix, and adding a second reading of it here
+    // would diverge from `dirs`' empty-value handling for no benefit.
+    #[cfg(windows)]
+    {
+        if let Some(home) = non_empty_env("HOME") {
+            return Some(home);
+        }
+        if let Some(profile) = non_empty_env("USERPROFILE") {
+            return Some(profile);
+        }
+    }
+
+    dirs::home_dir()
+}
 
 /// Resolve the real user home directory from the OS passwd database.
 ///
@@ -19,29 +130,34 @@ use std::path::PathBuf;
 /// (or NSS). Falls back to [`dirs::home_dir()`] (i.e., `$HOME`) if the lookup
 /// fails.
 ///
-/// On non-Unix platforms: delegates to [`dirs::home_dir()`], where `$HOME` /
-/// `USERPROFILE` is the authoritative source.
+/// On Windows: delegates to [`dirs::home_dir()`], which is
+/// `SHGetKnownFolderPath(FOLDERID_Profile)` — a registry read that already
+/// ignores `HOME`/`USERPROFILE`, and is therefore the correct primitive for
+/// *this* function's contract. (It is the wrong primitive for anything that
+/// wants to be redirectable; use [`resolve_effective_user_home()`] there.)
 ///
 /// # Why not just use `dirs::home_dir()`?
 ///
-/// `dirs::home_dir()` reads `$HOME`, which may be an agent sandbox path
+/// On unix `dirs::home_dir()` reads `$HOME`, which may be an agent sandbox path
 /// (e.g., `/home/user/.agent-harbor/agents/claude`) instead of the real OS
 /// user home (`/home/user`). This is critical for credential copying: Codex
 /// stores OAuth tokens at `~/.codex/auth.json`, Claude Code at
 /// `~/.claude/credentials.json`, etc. — all under the real home.
+///
+/// # This is NOT the resolver to write through
+///
+/// Anything that creates files must go through
+/// [`resolve_effective_user_home()`] instead, so an isolated caller can
+/// redirect it. This function's whole purpose is to defeat that redirection.
 #[cfg(unix)]
 pub fn resolve_real_user_home() -> Option<PathBuf> {
     // Test-only override: when `_AH_TEST_HOME` is set, return that path
     // instead of consulting the passwd database. This allows unit tests to
     // redirect home-based lookups (credential files, preferred binaries)
     // into a temporary directory without needing to mock libc calls.
-    //
-    // This variable is deliberately prefixed with `_` to signal that it is
-    // an internal, unsupported hook — production code must never set it.
-    if let Ok(test_home) = std::env::var("_AH_TEST_HOME") {
-        if !test_home.is_empty() {
-            return Some(PathBuf::from(test_home));
-        }
+    // See [`AH_TEST_HOME_ENV`].
+    if let Some(test_home) = non_empty_env(AH_TEST_HOME_ENV) {
+        return Some(test_home);
     }
 
     resolve_real_user_home_unix().or_else(|| {
@@ -109,15 +225,15 @@ fn resolve_real_user_home_unix() -> Option<PathBuf> {
     Some(home_path)
 }
 
-/// Non-Unix fallback: `$HOME` / `USERPROFILE` is the authoritative source on
-/// Windows and other platforms.
+/// Non-unix implementation.
+///
+/// On Windows `dirs::home_dir()` is already the "look past the environment"
+/// primitive this function's contract calls for — see the type-level docs.
 #[cfg(not(unix))]
 pub fn resolve_real_user_home() -> Option<PathBuf> {
     // Test-only override (see Unix implementation for rationale).
-    if let Ok(test_home) = std::env::var("_AH_TEST_HOME") {
-        if !test_home.is_empty() {
-            return Some(PathBuf::from(test_home));
-        }
+    if let Some(test_home) = non_empty_env(AH_TEST_HOME_ENV) {
+        return Some(test_home);
     }
     dirs::home_dir()
 }
@@ -224,5 +340,164 @@ mod tests {
             "resolved home {:?} should be an existing directory",
             home
         );
+    }
+
+    // ------------------------------------------------------------------
+    // `resolve_effective_user_home` — the write-side resolver.
+    //
+    // nextest runs every test in its own process, so the `set_var` calls
+    // below cannot race a sibling test.
+    // ------------------------------------------------------------------
+
+    /// Point every home-ish variable this repo knows about at `path`.
+    ///
+    /// Deliberately does NOT set `_AH_TEST_HOME`; tests that want the explicit
+    /// override set it themselves, so the two layers stay distinguishable.
+    fn point_ambient_home_env_at(path: &std::path::Path) {
+        std::env::remove_var(AH_TEST_HOME_ENV);
+        std::env::set_var("HOME", path);
+        std::env::set_var("USERPROFILE", path);
+    }
+
+    /// The load-bearing isolation regression.
+    ///
+    /// A caller that isolates itself must be able to redirect *every* home this
+    /// process writes through. `_AH_TEST_HOME` is that redirect, and it must
+    /// beat the ambient environment on every platform.
+    ///
+    /// This test is what the old `dirs::home_dir()` call sites fail, and it
+    /// fails them on BOTH platform families — which is the point, since the
+    /// original defect was invisible on Linux:
+    ///
+    /// * On Windows, `dirs::home_dir()` is `SHGetKnownFolderPath(FOLDERID_Profile)`
+    ///   and returns the developer's real `C:\Users\<user>` no matter what
+    ///   `HOME`/`USERPROFILE` say — a temp test workspace got recorded in this
+    ///   machine's real `~/.claude.json` exactly that way.
+    /// * On unix, `dirs::home_dir()` reads `$HOME`, so it returns the *decoy*
+    ///   rather than the isolated home.
+    ///
+    /// The `assert_ne!` against `dirs::home_dir()` is therefore not decoration:
+    /// it proves the expectation is not one the old code already satisfied.
+    #[test]
+    fn effective_user_home_prefers_the_explicit_override_over_ambient_env() {
+        let isolated = tempfile::TempDir::new().expect("create isolated home");
+        let decoy = tempfile::TempDir::new().expect("create decoy home");
+
+        point_ambient_home_env_at(decoy.path());
+        std::env::set_var(AH_TEST_HOME_ENV, isolated.path());
+
+        let resolved = resolve_effective_user_home();
+        let unredirected = dirs::home_dir();
+
+        assert_eq!(
+            resolved,
+            Some(isolated.path().to_path_buf()),
+            "{AH_TEST_HOME_ENV} must win over the ambient HOME/USERPROFILE"
+        );
+        assert_ne!(
+            unredirected,
+            Some(isolated.path().to_path_buf()),
+            "the fixture is meaningless unless dirs::home_dir() disagrees — it \
+             returned {unredirected:?}, so this test would pass on the buggy code too"
+        );
+
+        // The property the resolver exists to guarantee, stated the way the
+        // leak manifested: a home-relative agent config lands inside the
+        // isolated home and nowhere else.
+        let config = resolved.expect("resolved home").join(".claude.json");
+        assert!(
+            config.starts_with(isolated.path()),
+            "an agent config resolved to {} — outside the isolated home {}",
+            config.display(),
+            isolated.path().display()
+        );
+    }
+
+    /// With no explicit override, the ambient environment must still be
+    /// honored, so a harness that only exports `HOME`/`USERPROFILE` (the
+    /// portable way to isolate a *child process*) is isolated too.
+    #[test]
+    fn effective_user_home_honors_ambient_env_without_the_test_override() {
+        let isolated = tempfile::TempDir::new().expect("create isolated home");
+        point_ambient_home_env_at(isolated.path());
+
+        assert_eq!(
+            resolve_effective_user_home(),
+            Some(isolated.path().to_path_buf()),
+            "HOME/USERPROFILE must redirect the write-side home resolver on \
+             every platform, not only on unix"
+        );
+    }
+
+    /// When `HOME` and `USERPROFILE` disagree, `HOME` wins — on every platform.
+    ///
+    /// This pins the producer/consumer agreement: the recorder's session
+    /// watcher reconstructs the AH-managed agent home with
+    /// `HOME`-then-`USERPROFILE`
+    /// (`ah_agents::session_watchers::recorder_ingest::explicit_child_home`).
+    /// If this resolver preferred `USERPROFILE`, a launch that saw the two
+    /// disagree would write the agent's state into one directory while the
+    /// watcher tailed the other — a silent "no session was ever recorded".
+    #[test]
+    fn effective_user_home_prefers_home_over_userprofile() {
+        let home = tempfile::TempDir::new().expect("HOME");
+        let profile = tempfile::TempDir::new().expect("USERPROFILE");
+
+        std::env::remove_var(AH_TEST_HOME_ENV);
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("USERPROFILE", profile.path());
+
+        assert_eq!(
+            resolve_effective_user_home(),
+            Some(home.path().to_path_buf()),
+            "HOME must outrank USERPROFILE, matching the recorder's derivation"
+        );
+    }
+
+    /// An empty variable is not a home. Letting one through would turn every
+    /// `home.join(..)` into a cwd-relative path — isolation lost, silently.
+    #[test]
+    fn effective_user_home_ignores_empty_overrides() {
+        let isolated = tempfile::TempDir::new().expect("create isolated home");
+        point_ambient_home_env_at(isolated.path());
+        std::env::set_var(AH_TEST_HOME_ENV, "");
+
+        assert_eq!(
+            resolve_effective_user_home(),
+            Some(isolated.path().to_path_buf()),
+            "an empty {AH_TEST_HOME_ENV} must be treated as unset, not as a home"
+        );
+    }
+
+    /// Characterization test pinning the platform asymmetry documented at the
+    /// top of this module.
+    ///
+    /// It exists so that the false belief this defect grew out of — "on Windows
+    /// `dirs::home_dir()` reads `USERPROFILE`" — cannot be re-asserted without
+    /// a test failing, and so a future `dirs` upgrade that changes the behavior
+    /// is caught here rather than by another polluted `~/.claude.json`.
+    #[test]
+    fn dirs_home_dir_env_sensitivity_is_platform_asymmetric() {
+        let scratch = tempfile::TempDir::new().expect("create scratch home");
+        point_ambient_home_env_at(scratch.path());
+
+        let observed = dirs::home_dir();
+
+        if cfg!(windows) {
+            assert_ne!(
+                observed,
+                Some(scratch.path().to_path_buf()),
+                "dirs::home_dir() on Windows is SHGetKnownFolderPath(FOLDERID_Profile) \
+                 and must be assumed to ignore HOME/USERPROFILE; it returned {observed:?}. \
+                 If this now honors the environment, re-read the module docs before \
+                 relying on it — the seam still needs to honor {AH_TEST_HOME_ENV}."
+            );
+        } else {
+            assert_eq!(
+                observed,
+                Some(scratch.path().to_path_buf()),
+                "dirs::home_dir() on unix reads $HOME first (dirs-sys target_unix_not_redox)"
+            );
+        }
     }
 }
