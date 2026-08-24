@@ -16,6 +16,11 @@ name = "amp-poc-backend"
 path = "src/main.rs"
 
 [dependencies]
+# For the `${match:…}` substituter, which lives beside the matcher that
+# produces the captures. `ah-scenario-format` is a leaf model crate and does
+# not depend on this one, so there is no cycle; `llm-api-proxy` (which depends
+# on both) now shares one implementation with this backend instead of two.
+ah-scenario-format = { workspace = true }
 axum = { version = "0.8", features = ["ws"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 futures-util = "0.3"

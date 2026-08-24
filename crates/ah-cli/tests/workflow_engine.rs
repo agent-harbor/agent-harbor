@@ -439,6 +439,14 @@ fn the_agentic_refinement_driver_substitutes_every_campaign_variable() {
         &[
             "--project-name=myproj",
             "--output-dir=specs/myproj",
+            // The agentic driver refuses to pick an agent for you (M22): a
+            // hand-off that defaulted would run a whole campaign as an agent
+            // nobody named. This test asserted variable substitution, not the
+            // agent contract, so it names one. It only ever passed because
+            // `ah-lib/dist` was STALE — the compiled tree predated the refusal
+            // and nothing rebuilt it for this binary, which is precisely the
+            // "green suite for the OLD behaviour" this milestone is about.
+            "--agent=claude",
             "--dry-run",
         ],
         &[("AH_LIB_DIR", &ah_lib_dir())],

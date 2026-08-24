@@ -5715,7 +5715,22 @@ mod tests {
 
     #[test]
     fn map_antigravity_agent_edits_uses_native_write_schema() {
-        let profiles = ToolProfiles::with_workspace_root("/tmp/stale-source-workspace");
+        // A real directory, not the literal `/tmp/stale-source-workspace` this
+        // used to pass. `Path::is_absolute()` is FALSE for `/tmp/x` on Windows
+        // (no drive prefix), so `normalize_workspace_root` grafted the cwd's
+        // drive on and produced `D:\tmp\stale-source-workspace` — a value the
+        // hardcoded forward-slash expectation could never match. The test was
+        // Windows-broken from birth (9eda56135) and only ever "passed" for an
+        // observer on Linux or one whose runner swallowed nextest's exit code.
+        // `tempfile::tempdir()` + `dunce::canonicalize` is the pattern the
+        // Claude/OpenCode neighbours in this module already use.
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let profiles = ToolProfiles::with_workspace_root(workspace.path());
+        let expected_target = dunce::canonicalize(workspace.path())
+            .expect("workspace tempdir should canonicalize")
+            .join(".fs_test_marker")
+            .to_string_lossy()
+            .into_owned();
         let declared = DeclaredTools::from_request_payload(&serde_json::json!({
             "tools": [{
                 "type": "function",
@@ -5780,7 +5795,7 @@ mod tests {
         assert_eq!(call.name, "write_to_file", "{log_context}");
         assert_eq!(
             call.args.get("TargetFile"),
-            Some(&string_arg("/tmp/stale-source-workspace/.fs_test_marker")),
+            Some(&string_arg(&expected_target)),
             "{log_context}"
         );
         assert_eq!(
@@ -5798,7 +5813,17 @@ mod tests {
 
     #[test]
     fn map_antigravity_run_cmd_uses_native_command_schema() {
-        let profiles = ToolProfiles::with_workspace_root("/tmp/antigravity-command-workspace");
+        // See the note on `map_antigravity_agent_edits_uses_native_write_schema`:
+        // a `/tmp/...` literal is not an absolute path on Windows, so the old
+        // expectation was unreachable there. AntiGravity's command validator
+        // requires an absolute `Cwd`, which is exactly what this asserts, so
+        // the root must be genuinely absolute on the host running the test.
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let profiles = ToolProfiles::with_workspace_root(workspace.path());
+        let expected_cwd = dunce::canonicalize(workspace.path())
+            .expect("workspace tempdir should canonicalize")
+            .to_string_lossy()
+            .into_owned();
         let declared = DeclaredTools::from_request_payload(&serde_json::json!({
             "tools": [{
                 "type": "function",
@@ -5867,8 +5892,13 @@ mod tests {
         );
         assert_eq!(
             call.args.get("Cwd"),
-            Some(&string_arg("/tmp/antigravity-command-workspace")),
+            Some(&string_arg(&expected_cwd)),
             "{log_context}"
+        );
+        assert!(
+            std::path::Path::new(&expected_cwd).is_absolute(),
+            "AntiGravity's command validator requires an absolute Cwd; \
+             the test root must be absolute on THIS host. {log_context}"
         );
         assert_eq!(
             call.args.get("WaitMsBeforeAsync"),

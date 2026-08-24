@@ -1001,6 +1001,53 @@ mod tests {
         assert!(!pane.is_running());
     }
 
+    /// `has_pty()` is false before anything is spawned, on every platform.
+    ///
+    /// This function's `#[cfg(unix)]` arm was written on Windows and had never
+    /// been COMPILED, let alone run: nothing referenced it from a test, so a
+    /// Windows-only contributor could not tell whether `self.master_fd` even
+    /// still existed under that name. Calling it from an unconditional test
+    /// makes a Unix build type-check the unix arm, and a Unix run execute it.
+    #[test]
+    fn a_fresh_pane_has_no_pty() {
+        let pane = AhPane::new("test-pane".to_string(), 80, 24);
+        assert!(
+            !pane.has_pty(),
+            "a pane that has never spawned cannot own a PTY master"
+        );
+    }
+
+    /// On Unix, `has_pty()` reports the descriptor's presence, not a constant.
+    ///
+    /// The unconditional test above compiles the arm; this one proves it reads
+    /// `master_fd` rather than returning a fixed value — a regression that
+    /// hard-coded `false` (the shape of the non-unix arm) would pass that test
+    /// and silently stop every PTY drain on Unix.
+    #[cfg(unix)]
+    #[test]
+    fn has_pty_follows_the_master_descriptor_on_unix() {
+        // `OwnedFd` already arrives through `use super::*`; importing it again
+        // here would be a redundant import under `-D warnings`.
+        use std::os::fd::{FromRawFd, IntoRawFd};
+
+        let mut pane = AhPane::new("test-pane".to_string(), 80, 24);
+        assert!(!pane.has_pty());
+
+        // A real descriptor, so the `Option<OwnedFd>` is exercised as it is in
+        // production and closes cleanly when the pane drops.
+        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        // SAFETY: `into_raw_fd` transfers ownership of a valid, open descriptor
+        // and nothing else holds it.
+        pane.master_fd = Some(unsafe { OwnedFd::from_raw_fd(file.into_raw_fd()) });
+        assert!(
+            pane.has_pty(),
+            "has_pty() must report the presence of master_fd, not a constant"
+        );
+
+        pane.master_fd = None;
+        assert!(!pane.has_pty());
+    }
+
     /// Verifies pane title can be set and retrieved
     #[test]
     fn test_pane_title() {

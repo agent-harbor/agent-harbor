@@ -109,31 +109,25 @@ fn instance_key(captures: &[(String, String)]) -> String {
 /// An unknown name is an `Err`, for the same reason an unsatisfiable
 /// `${prompt_between:…}` is: the alternative is a file written where the loop is
 /// not looking, with no explanation attached.
+/// The scan and the `${match:` prefix both come from `ah_scenario_format`,
+/// which also owns the MATCHER that produced `captures`. This function used to
+/// carry its own copy of both — same algorithm, same semantics, its own
+/// hardcoded prefix constant — so a change to the placeholder syntax had to be
+/// made twice or the two halves of one rule would disagree. Only the wording of
+/// the two diagnostics is local.
 fn substitute_captures(text: &str, captures: &[(String, String)]) -> Result<String, String> {
-    const PREFIX: &str = "${match:";
-    if !text.contains(PREFIX) {
-        return Ok(text.to_string());
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find(PREFIX) {
-        out.push_str(&rest[..start]);
-        let body_start = start + PREFIX.len();
-        let Some(end) = rest[body_start..].find('}') else {
-            return Err(format!("unterminated `${{match:…}}` placeholder in {text}"));
-        };
-        let name = &rest[body_start..body_start + end];
-        let Some((_, value)) = captures.iter().find(|(key, _)| key == name) else {
-            return Err(format!(
-                "the role has no `${{match:{name}}}` capture; its `promptContains` must \
-                 declare it. Captured: {captures:?}"
-            ));
-        };
-        out.push_str(value);
-        rest = &rest[body_start + end + 1..];
-    }
-    out.push_str(rest);
-    Ok(out)
+    ah_scenario_format::substitute_match_captures(text, |name| {
+        captures.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone())
+    })
+    .map_err(|error| match error {
+        ah_scenario_format::MatchCaptureError::Unterminated => {
+            format!("unterminated `${{match:…}}` placeholder in {text}")
+        }
+        ah_scenario_format::MatchCaptureError::UnknownCapture(name) => format!(
+            "the role has no `${{match:{name}}}` capture; its `promptContains` must \
+             declare it. Captured: {captures:?}"
+        ),
+    })
 }
 
 /// Hook invoked once per scenario tool the moment it is *served* to amp as a

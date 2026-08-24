@@ -115,6 +115,54 @@ export function goalOf(args: ParsedArgs): string {
 }
 
 /**
+ * The agent a hand-off names, or nothing — never a guess.
+ *
+ * Absent rather than empty when unset, because `""` is an unknown agent NAME
+ * and the SDK answers an unknown name with a 400. The two facts a caller has to
+ * tell apart are "no agent was named" and "this agent was named"; a default
+ * substituted here would collapse them.
+ */
+export function namedAgent(args: ParsedArgs): string | undefined {
+  const agent = flagString(args, 'agent', '').trim();
+  return agent ? agent : undefined;
+}
+
+/**
+ * The agent a hand-off runs, or a refusal that says how to name one.
+ *
+ * This exists because of the failure it replaces, twice over. A hand-off that
+ * answered "which agent?" with a hardcoded `'claude'` produced M14's eight
+ * matrix cases and then M22's five: `ah spec new --deep` generated its suite as
+ * the agent the operator named and then supervised the whole refinement
+ * campaign as Claude, reaching every assertion about the documents while
+ * running an agent nobody had asked for. The defect is not any one call site —
+ * both milestones fixed the call sites of their day — it is the MECHANISM of a
+ * silent default, so the mechanism is what is removed.
+ *
+ * A refusal is the right answer rather than a harsh one. A campaign runs for
+ * minutes to hours and bills every turn of it; being told at the start that the
+ * invocation never said which agent to bill costs one line, and being told
+ * nothing costs the whole campaign. The message therefore names the flag rather
+ * than merely reporting the absence.
+ *
+ * The deployment-wide default is NOT re-implemented here. It lives where an
+ * operator configures it (`execution.default-agent`, applied server-side), so
+ * this refusal leaves that one explicit, configured default in place and takes
+ * away only the invented one.
+ */
+export function requireNamedAgent(args: ParsedArgs, handoff: string): string {
+  const agent = namedAgent(args);
+  if (agent) return agent;
+  throw new Error(
+    `${handoff} was given no agent to run.\n\n` +
+      'Name one with `--agent <name>` (e.g. `--agent claude`, `--agent codex`).\n\n' +
+      'This is refused rather than defaulted on purpose: a hand-off that picked ' +
+      'an agent for you would run a whole campaign as an agent nobody named, ' +
+      'which is the defect this refusal exists to prevent.',
+  );
+}
+
+/**
  * Resolve a path inside the ah-lib asset tree (`agents/`, `skills/`,
  * `workflows/`, …).
  *

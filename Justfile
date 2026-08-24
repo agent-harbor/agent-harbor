@@ -593,8 +593,23 @@ telegram-bot-stats:
 # (e.g. ah-platform-analytics, ah-platform-access-point). The second leg closes
 # that hole.
 
+# `Cargo.lock` must satisfy `--locked` or nothing in the workspace builds
+# `--locked` at all. This has silently broken at HEAD five times, always via a
+# `detours-rs` -> `cc` edge the pinned revision does not declare and that cargo
+# therefore cannot produce — it is carried in by merges and rebases from the one
+# commit that added it by hand. Cargo's own error names neither the package nor
+# the edge, which is why it was misdiagnosed and re-introduced repeatedly; the
+# script re-resolves and prints the exact drift.
+#
+# Reads no network and builds nothing. Runs as a `check` prerequisite and as a
+# prek hook (`cargo-lock-is-locked`), so CI refuses the merge either way.
+
+# Assert every workspace lockfile satisfies `cargo metadata --locked`
+check-cargo-lock:
+    python3 "{{root-dir}}/scripts/hooks/check-cargo-lock.py"
+
 # Check Rust code for compilation errors (both workspaces)
-check: check-workspace-dep-alignment
+check: check-workspace-dep-alignment check-cargo-lock
     #!/usr/bin/env bash
     set -uo pipefail
     status=0
@@ -1808,15 +1823,55 @@ fmt-rust:
 
 # `--all` means "all members of THIS workspace", so the platform submodule needs
 # its own invocation.
+#
+# On Windows `cargo fmt --all` cannot run at all: it builds ONE rustfmt command
+# line carrying every source path in the workspace, and with ~200 members and
+# `D:\ah\dev\agent-harbor\crates\…` paths that exceeds CreateProcess's 32767
+# character limit. The failure is `The filename or extension is too long.
+# (os error 206)` followed by cargo fmt's usage text, which reads like a bad
+# flag rather than a length limit and has cost several contributors time.
+#
+# There is no rustfmt or cargo flag that batches, so the fix is to invoke it per
+# package, which keeps each command line short. Windows only: on Linux and macOS
+# (which is what CI runs) `--all` is one process instead of ~200 and there is no
+# limit to hit, so the gate CI depends on is unchanged.
 
 # Check Rust code formatting, both workspaces (used by CI)
 fmt-rust-check:
     #!/usr/bin/env bash
     set -uo pipefail
     status=0
-    cargo fmt --all --check || status=$?
+
+    # Format-check one workspace, batching per package where the host requires
+    # it. $1 is an optional --manifest-path argument pair.
+    fmt_workspace() {
+      case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*)
+          local names
+          # `workspace_members`, not every entry in `packages`: metadata also
+          # lists local path dependencies that live in the OTHER workspace, and
+          # `cargo fmt -p` rejects those with "is not a member of the
+          # workspace". They are covered by their own workspace's pass.
+          # `tr -d '\r'`: python3 on Windows writes stdout in text mode, so each
+          # name arrives with a trailing CR and cargo reports every package as
+          # "not a member of the workspace".
+          names="$(cargo metadata --no-deps --format-version 1 "$@" | python3 -c 'import json,sys; d=json.load(sys.stdin); m=set(d["workspace_members"]); print("\n".join(p["name"] for p in d["packages"] if p["id"] in m))' | tr -d '\r')" || return 1
+          local result=0
+          while IFS= read -r name; do
+            [ -n "$name" ] || continue
+            cargo fmt "$@" -p "$name" --check || result=$?
+          done <<< "$names"
+          return $result
+          ;;
+        *)
+          cargo fmt "$@" --all --check
+          ;;
+      esac
+    }
+
+    fmt_workspace || status=$?
     if [ -f "{{commercial-manifest}}" ]; then
-      cargo fmt --manifest-path "{{commercial-manifest}}" --all --check || status=$?
+      fmt_workspace --manifest-path "{{commercial-manifest}}" || status=$?
     fi
     exit $status
 

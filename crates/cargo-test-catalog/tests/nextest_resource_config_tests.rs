@@ -1061,6 +1061,72 @@ fn nested_cargo_group_has_lock_tolerant_budget_for_runtime_cargo_callers() {
     }
 }
 
+/// The known contention flakes are MARKED in the suite, not only in prose.
+///
+/// Three separate verification passes re-investigated the same three loop-mode
+/// names because a red run gave a reader no way to tell a scheduling artifact
+/// from a regression. `retries` is what marks them: nextest reports a test that
+/// fails and then passes as FLAKY, a distinct outcome from both PASS and FAIL,
+/// so the suite itself now answers the question. This test keeps that marking
+/// from silently disappearing — deleting the override is a decision, not an
+/// accident.
+///
+/// The list is deliberately a closed set. `retries` anywhere else in the default
+/// profile would mask a genuine failure, so this also asserts nothing else has
+/// grown one. Removing a name is correct the moment its root cause is fixed.
+#[test]
+fn the_known_contention_flakes_are_marked_with_retries() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+    let overrides = profile_overrides(&config, "default");
+
+    let with_retries = overrides
+        .iter()
+        .filter(|override_table| override_table.contains_key("retries"))
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        with_retries.len(),
+        1,
+        "exactly one default-profile override may set `retries`, and it is the \
+         known-contention-flake list. Found {} — a second one would let an \
+         unrelated regression pass on a retry.",
+        with_retries.len()
+    );
+
+    let flake_override = with_retries[0];
+    let retries = flake_override
+        .get("retries")
+        .and_then(toml::Value::as_integer)
+        .expect("the flake override must set `retries` to an integer");
+    assert!(
+        (1..=3).contains(&retries),
+        "the flake list retries {retries} times; 1-3 is the useful range. \
+         Zero disables the FLAKY marking entirely, and more than three turns a \
+         hard failure into a long wait."
+    );
+
+    let filter = flake_override
+        .get("filter")
+        .and_then(toml::Value::as_str)
+        .expect("the flake override must carry a filter");
+    // Each name is listed individually rather than matched by a wildcard, so a
+    // newly flaky sibling cannot join the quarantine without someone saying so.
+    for expected in [
+        "loop_mode_",
+        "design_fanout_(amp|gemini)",
+        "spec_refine_rigid_amp",
+        "cold_spawns_daemon_and_returns_stream",
+    ] {
+        assert!(
+            filter.contains(expected),
+            "the known-contention-flake filter no longer covers {expected:?}. \
+             If its root cause was fixed, remove it from the comment block too; \
+             if it was dropped by accident, restore it.\nfilter was:\n{filter}"
+        );
+    }
+}
+
 #[test]
 fn production_webui_csr_build_is_exclusive_without_weakening_timeout() {
     let root = workspace_root();

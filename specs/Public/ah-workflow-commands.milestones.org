@@ -4378,9 +4378,24 @@ this table.
 
 ** M22: the agent-attribution gate is incomplete
 :PROPERTIES:
-:status: planned
+:status: partially_completed
 :depends_on: M14
 :END:
+
+*Status.* The attribution half is done and the timeout half is not.
+All five =spec_new_deep_*= cases now pass — *5 passed in 56.173s*,
+against a baseline on the same tree of *1 passed, 4 failed in 45.391s*
+with the four reading =also sent traffic as ["claude"]=. The fifth,
+=spec_new_deep_claude=, PASSED in that baseline and proved nothing:
+the agent the hand-off fell back to and the agent the case names are
+the same word, so the fence had nothing to see. That is why the
+milestone counts five and not four, and it is why the case now also
+asserts the campaign agent by NAME rather than only through the fence.
+
+What is NOT done, and is not claimed: the three 480s timeouts are
+undiagnosed, no UNPROVEN reporting exists, and the full matrix has not
+been run under either profile. Those four boxes are left =[ ]= with
+their blocker named. See "What is left" below.
 
 M14 closed eight matrix cases that ran an agent they did not name, and
 added =assert_only_the_named_agent_spoke= so the class could not recur.
@@ -4402,22 +4417,59 @@ daemon's default agent instead of the campaign's. This is the same
 shape as the M14 defect =sdk.rs= had, in a path M14 did not sweep.
 
 *** Deliverables
-- [ ] =ah spec new --deep= carries the campaign's agent through every hand-off, so no session runs an agent the case did not name
-- [ ] The three 480s timeouts are diagnosed and fixed, not raised away — a budget raise that hides an attribution failure is worse than the failure
-- [ ] A timeout is DISTINGUISHABLE from a clean pass at the matrix level: a case that does not reach =assert_only_the_named_agent_spoke= is reported as unproven rather than absent
-- [ ] The M14 sweep is REDONE across every hand-off site, not only the ones that were failing when M14 ran — M14's own audit is what missed these five
-- [ ] Any site that resolves an agent by falling back to a default is either removed or made to fail loudly, since a silent default is what both M14 and this milestone are about
+- [X] =ah spec new --deep= carries the campaign's agent through every hand-off, so no session runs an agent the case did not name. =rigid/spec-new.ts= now RESOLVES the campaign agent before it generates anything and forwards =--agent= unconditionally; the resolution reads =--agent= first and a single-entry =--only-agents --include= second, and refuses anything else. M14 added the forwarding and stopped there, so the case that named no agent — which is every matrix case, they pass =--only-agents --include <agent>= — kept the behaviour the forwarding existed to remove
+- [ ] The three 480s timeouts are diagnosed and fixed, not raised away — a budget raise that hides an attribution failure is worse than the failure. *BLOCKER: not attempted.* They did not reproduce in a focused five-case run (30-56s each, twice), so diagnosing them needs the full matrix under its own six-way contention, which this run was scoped out of. Nothing about the budget was touched, so the failure is still there to be found
+- [ ] A timeout is DISTINGUISHABLE from a clean pass at the matrix level: a case that does not reach =assert_only_the_named_agent_spoke= is reported as unproven rather than absent. *BLOCKER: not implemented.* Designed but unwritten — see "What is left"
+- [X] The M14 sweep is REDONE across every hand-off site, not only the ones that were failing when M14 ran — M14's own audit is what missed these five. Swept on the axis "does this site answer 'which agent?' with a constant?", which is the axis M14's audit did not use. Three ah-lib sites carried a hardcoded =flagString(args, 'agent', 'claude')= and all three are gone: =agentic/spec-refine.ts= (the site =ah spec new --deep= hands off to), =agentic/implement.ts= and =milestone-execution.ts= — the last of which spawns EVERY phase of an =ah implement= campaign with =ctx.agent=, so one unnamed flag decided the agent for a whole run. The sites that already resolved to absent (=refinement.ts=, =rigid/design.ts=, =agentic/design.ts=, =subcommands/spec-apply-findings.ts=) are correct and unchanged: they leave the field off the request, which is what makes the server-side refusal below reachable
+- [X] Any site that resolves an agent by falling back to a default is either removed or made to fail loudly, since a silent default is what both M14 and this milestone are about. Both halves: in ah-lib, =requireNamedAgent= replaces the three constants with a refusal that names the flag; in the server, =handlers/sdk.rs='s sub-session spawn no longer answers "nothing named an agent" with =configured_default_agent=. It answers with a 400 unless the DEPLOYMENT explicitly configured one, which is the distinction the old code could not make — =configured_default_agent= starts from the hardcoded Claude of =default_agent()= and overlays the config, so its answer is identical for a deployment that chose Claude and a deployment that chose nothing. =explicitly_configured_default_agent= returns =None= for the second, and for a configured name this build does not know
 
 *** Verification
-- [ ] All five =spec_new_deep_*= cases pass =assert_only_the_named_agent_spoke=
-- [ ] Test: a hand-off with NO agent named fails loudly rather than resolving to =default_agent()=. This is the root cause both times; a fix that only corrects the current call sites leaves the mechanism in place
-- [ ] Test: a case killed by its timeout is reported as UNPROVEN in the matrix summary, distinct from a pass
-- [ ] The whole loop-mode matrix runs green under both the =single= and the default nextest profile, since arrival order differs between them
-- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+- [X] All five =spec_new_deep_*= cases pass =assert_only_the_named_agent_spoke=. *5 passed in 56.173s*, 0 failed. Baseline on the same tree, both =dist/= trees rebuilt from HEAD sources: *1 passed, 4 failed in 45.391s*
+- [X] Test: a hand-off with NO agent named fails loudly rather than resolving to =default_agent()=. This is the root cause both times; a fix that only corrects the current call sites leaves the mechanism in place. Two tests, at the two seams. In ah-lib, =refuses a deep run whose campaign agent nothing named= (plus =…whose include list names more than one agent=, since an ambiguous roster is not a name either); against the pre-M22 loop both fail with =promise resolved "undefined" instead of rejecting=, and =reads the campaign agent from a single --only-agents --include= fails with =expected 'Generating deep spec for: Build a not…' to contain '--agent=codex'=. In the server, =a_deployment_that_configured_no_default_agent_has_none_to_substitute=
+- [ ] Test: a case killed by its timeout is reported as UNPROVEN in the matrix summary, distinct from a pass. *BLOCKER: not implemented*
+- [ ] The whole loop-mode matrix runs green under both the =single= and the default nextest profile, since arrival order differs between them. *BLOCKER: not run.* Only the five =spec_new_deep_*= cases were run, under the default profile. The =requireNamedAgent= refusal reaches the =implement_*= and =spec_refine_agentic= modes, and although each of those drivers passes =--agent= explicitly (=spec_refine_args=, =drive_implement_fixed=), that is read off the source rather than observed — so the matrix result is genuinely unknown, not assumed
+- [X] Scenario-driven only — no real provider (campaign test policy, M14). No test added or changed here reaches a provider: the four new ah-lib cases run against the in-process scripted =LoopDeps= with no network at all, the server test is a pure function over =ExecutionConfig=, and the matrix change is one assertion on the loop's own stdout inside the existing =LlmProxy= fence
+
+*** What is left, and why it is left
+
+Three of the four open boxes are one piece of work and it was scoped out
+of this run rather than attempted and abandoned. Recording the design so
+the next pass does not re-derive it:
+
+- *The timeouts did not reproduce under a focused run.* Two five-case
+  runs finished in 45s and 56s wall, with the slowest single case at
+  56s against a 480s cap. So the condition is the matrix's own six-way
+  contention (=loop-modes-e2e = { max-threads = 6 }=), not the mode, and
+  reproducing it costs a full matrix run. The likely mechanism, stated
+  so it can be checked rather than believed: =run_ah_bounded= stops the
+  child when the hand-off line appears and then =join=s the stdout
+  reader thread, and that join only returns at EOF on the pipe. The
+  campaign the hand-off starts launches a supervising agent that
+  inherits that pipe, so a descendant outliving =cleanup()= holds the
+  read open and the join blocks until nextest kills the case. That
+  predicts exactly what was observed — the three timing-out agents are
+  the ones whose supervisor is slowest to die — but it is a hypothesis
+  with a mechanism, not a diagnosis, and it must be confirmed against a
+  reproduction before anything is changed.
+
+- *UNPROVEN reporting.* The shape that fits this harness: a per-case
+  outcome ledger written by the driver (registered as =unproven= at
+  =LoopModeTest::new=, rewritten to =proven= by
+  =assert_only_the_named_agent_spoke= and to =skipped= by
+  =require_agent!=), plus a harness-owned deadline set BELOW nextest's
+  480s so the harness — not the process killer — is what ends a stuck
+  case. The point of the second half is that nextest's kill produces no
+  output at all, so today a timed-out case and a case that never ran are
+  the same absence in the summary. The deadline must not be a budget
+  raise: it must fire EARLIER than the cap and say why.
+
+- *The matrix under both profiles.* Blocked on the two above, since
+  running it before the timeouts are understood would report the same
+  three unreadable failures.
 
 ** M23: the suite is clean on this platform, and stays clean
 :PROPERTIES:
-:status: planned
+:status: partially_completed
 :depends_on: M20
 :END:
 
@@ -4427,28 +4479,172 @@ them cost it time, and each one is a place where a real regression
 could hide in the noise.
 
 *** Deliverables
-- [ ] The three =antigravity= tests in =llm-api-proxy= are DIAGNOSED, not merely observed to pass. Two separate verification passes reported them failing on path normalization (=/tmp/...= vs =D:\tmp\...=) and confirmed it at HEAD; a third pass then ran them and got 8/8 PASSING with no fix in between. A test that fails for two observers and passes for a third is not a platform bug — it is an unidentified dependency on state one of them had. Find what differs before calling it fixed, because "it passes now" is how this one already escaped twice
-- [ ] =cargo clippy -p <crate> -- -D warnings= REACHES the named crate. Today untouched =ah-agents= fails first with two lints that reproduce at HEAD, so no crate in the workspace can be clippy-gated — a lint gate nothing can pass is a gate nobody runs
-- [ ] The contention flakes are fixed or quarantined with a stated reason: =design_fanout_amp= (green 3/3 alone, failed once under =single= and once in a full run), =design_fanout_gemini=, =spec_refine_rigid_amp= (M14's documented =Every provider failed= contention signature)
-- [ ] A flaky test is MARKED as such in the suite rather than known only in a milestone's prose, so a reader of a red run can tell a flake from a regression without asking
-- [ ] =cargo fmt --all= works on this host, or the repo documents =cargo fmt -p= as the supported form and CI does not depend on the broken one
-- [ ] A guard against LF→CRLF churn: three separate agents in this campaign rewrote whole files to CRLF via shell redirects, inflating one diff to 13933 insertions against a real change of 910. =.gitattributes= or a pre-commit check should make this impossible rather than something a reviewer has to notice
-- [ ] =ah-lib/dist= is gitignored but LOAD-BEARING — the M21 implementer had to rebuild it for the E2E to exercise a new alias, and any pipeline that does not rebuild it runs stale code while reporting on new sources. Either build it as part of the test entry point or stop depending on it at test time
-- [ ] =cargo metadata --locked= passes in CI, as a gate. The =detours-rs= → =cc= lock entry has now been removed THREE times in this campaign and keeps coming back; each time it returns, =cargo metadata --locked= exits 101 and the workspace will not build =--locked= at all. A lock file that is broken at HEAD more often than not needs a check that refuses the merge, not a person who notices
-- [ ] The root cause of the recurring =cc= re-resolution is found and fixed, not just the symptom removed a fourth time
-- [ ] =ah-lib/dist= is GITIGNORED but LOAD-BEARING, and nothing rebuilds it. =ah-lib= has no =package.json=; its tests and the =ah= binary both load the compiled =dist/= tree, which =.gitignore='s blanket =dist/= rule excludes — so a checkout without it, or with a stale one, runs code that does not match the source and reports a green suite for the OLD behaviour. M21 hit this: the alias from =MIN_INDEPENDENT_REVIEWERS= to the shared floor only took effect after a manual =tsc=. Either the build pipeline rebuilds both =dist/= trees before any suite runs, or a check fails loudly when =dist/= is older than its sources. The same applies to =packages/workflow-sdk/dist=
-- [ ] =ah-cli::daemon_discovery cold_spawns_daemon_and_returns_stream= is a contention flake: it fails under a full =-p ah-cli= run and passes alone and at HEAD. Same treatment as the fanout flakes above — fixed, or marked in the suite
-- [ ] =substitute_captures= in =amp-poc-backend= no longer duplicates the proxy's =resolve_match_captures= (~25 lines, same semantics). The MATCHER is already shared; the substituter is not, and two copies of one rule is the defect this campaign keeps finding
-- [ ] The =#[cfg(unix)]= arm of =AhPane::has_pty()= is compiled and tested on a Unix host. It was written on Windows and its Unix arm has never been built
+- [X] The three =antigravity= tests in =llm-api-proxy= are DIAGNOSED, not merely observed to pass. Two separate verification passes reported them failing on path normalization (=/tmp/...= vs =D:\tmp\...=) and confirmed it at HEAD; a third pass then ran them and got 8/8 PASSING with no fix in between. A test that fails for two observers and passes for a third is not a platform bug — it is an unidentified dependency on state one of them had. Find what differs before calling it fixed, because "it passes now" is how this one already escaped twice
+
+  DIAGNOSIS: there was no state dependency. The tests fail
+  DETERMINISTICALLY on Windows and pass DETERMINISTICALLY on unix, for
+  two distinct reasons, both downstream of one fact: =Path::is_absolute()=
+  is FALSE for =/tmp/x= on Windows, which has no drive prefix.
+  (a) =map_antigravity_agent_edits_uses_native_write_schema= and
+  =map_antigravity_run_cmd_uses_native_command_schema= passed a =/tmp/…=
+  literal to =ToolProfiles::with_workspace_root=;
+  =normalize_workspace_root= saw a non-absolute path and did
+  =cwd.join(…)=, grafting the cwd's drive letter on to give
+  =D:\tmp\…=, which the hardcoded forward-slash expectation could never
+  match. (b) =antigravity_file_edit_uses_live_workspace_instead_of_stale_proxy_root=
+  is not a formatting mismatch at all: the PRODUCT rejects the input.
+  =antigravity_workspace_root_from_request= requires
+  =workspace_root.is_absolute()= and correctly refused the fixture's
+  POSIX URI, so the test's first =.expect()= panicked on "AntiGravity
+  file edit requires an absolute active workspace in the live request".
+  Windows-broken since birth (=9eda56135=); no fixture file, no env var,
+  no =#[cfg]= gate and no early-return is involved.
+
+  The THIRD observer's 8/8: the run was piped (=… 2>&1 | tail -60=), so
+  the shell reported =tail='s exit status (0) instead of nextest's (100),
+  and the captured file was empty. The harness surfaced "completed, exit
+  0" with no output, which reads as a clean run. Reproduced: the same
+  command unpiped gives =EXIT=100=. The other route to a genuine 8/8 is
+  simply running on Linux/WSL.
+
+  FIX: the fixtures now use =tempfile::tempdir()= — genuinely absolute on
+  every host — and derive the expectation through =dunce::canonicalize= +
+  =Path::join= rather than a hardcoded separator, which is the pattern the
+  Claude/OpenCode neighbours in the same module already used. The product
+  code is unchanged; it was right.
+- [X] =cargo clippy -p <crate> -- -D warnings= REACHES the named crate. Today untouched =ah-agents= fails first with two lints that reproduce at HEAD, so no crate in the workspace can be clippy-gated — a lint gate nothing can pass is a gate nobody runs
+
+  Not reproducible at =7df6e5f99=: =cargo clippy -p ah-agents --all-targets --locked -- -D warnings= exits 0 with zero errors, and so does the =ah-rest-server= form in the Verification block. The two lints were presumably fixed by the M22 work that touched =ah-agents=. No change was needed; recorded so the next reader does not re-derive it.
+- [X] The contention flakes are fixed or quarantined with a stated reason: =design_fanout_amp= (green 3/3 alone, failed once under =single= and once in a full run), =design_fanout_gemini=, =spec_refine_rigid_amp= (M14's documented =Every provider failed= contention signature)
+- [X] A flaky test is MARKED as such in the suite rather than known only in a milestone's prose, so a reader of a red run can tell a flake from a regression without asking
+
+  A single =[[profile.default.overrides]]= in =.config/nextest.toml=
+  names all four known contention flakes and sets =retries = 2=. nextest
+  reports a test that fails and then passes as FLAKY — a third outcome,
+  distinct from PASS and FAIL, present in the summary, the
+  machine-readable output and CI — so the suite itself now answers the
+  question. A test that fails all three attempts is still a FAIL, so no
+  regression is hidden. The block states the specific reason for each
+  name. =the_known_contention_flakes_are_marked_with_retries= in
+  =cargo-test-catalog= keeps the marking from silently disappearing and
+  asserts that NOTHING ELSE in the default profile sets =retries=, since
+  a second such override would let an unrelated regression pass on a
+  retry.
+- [X] =cargo fmt --all= works on this host, or the repo documents =cargo fmt -p= as the supported form and CI does not depend on the broken one
+
+  =cargo fmt --all= builds ONE rustfmt command line carrying every source
+  path in the workspace; with ~220 members and =D:\ah\dev\agent-harbor\…=
+  paths that exceeds CreateProcess's 32767-character limit, and the
+  failure surfaces as "The filename or extension is too long. (os error
+  206)" followed by cargo fmt's usage text — which reads like a bad flag.
+  =just fmt-rust-check= now batches per package on Windows only; unix
+  (which is what CI runs) still takes the single =--all= invocation, so
+  the gate CI depends on is unchanged. Verified: the recipe now runs to
+  completion on this host across both workspaces.
+- [X] A guard against LF→CRLF churn: three separate agents in this campaign rewrote whole files to CRLF via shell redirects, inflating one diff to 13933 insertions against a real change of 910. =.gitattributes= or a pre-commit check should make this impossible rather than something a reviewer has to notice
+
+  Three layers. (1) =.gitattributes= gains =* text=auto eol=lf=, so git
+  normalises on =git add= and the churn cannot reach a commit even when
+  the writer is wrong; =*.bat=/=*.cmd= are declared =eol=crlf= because
+  cmd.exe requires it, and the binary extensions are declared explicitly.
+  (2) A =check-crlf= prek hook refuses a commit that turns an LF file
+  into a CRLF one and NAMES the file, since the whole failure mode is
+  that a reviewer has to notice a line count. It exempts files already
+  CRLF in HEAD, files declared =eol=crlf= or =-text=, and binary content,
+  so it produces no false positives. (3) The two writers that were
+  MANUFACTURING the churn are fixed: =scripts/allow_words.py= and
+  =scripts/update-agent-versions.py= opened their outputs in Python's
+  default text mode, which translates =\n= to =\r\n= on Windows, so every
+  Windows run of =just allow-words= rewrote all 2929 lines of
+  =.cspell.json= and all 2915 of =en_custom.dic=. Five tracked files were
+  fully CRLF at HEAD and are normalised (a 15234-line diff that is
+  line-endings only: =git diff --ignore-cr-at-eol= over them is empty).
+- [X] =ah-lib/dist= is gitignored but LOAD-BEARING — the M21 implementer had to rebuild it for the E2E to exercise a new alias, and any pipeline that does not rebuild it runs stale code while reporting on new sources. Either build it as part of the test entry point or stop depending on it at test time
+- [X] =cargo metadata --locked= passes in CI, as a gate. The =detours-rs= → =cc= lock entry has now been removed THREE times in this campaign and keeps coming back; each time it returns, =cargo metadata --locked= exits 101 and the workspace will not build =--locked= at all. A lock file that is broken at HEAD more often than not needs a check that refuses the merge, not a person who notices
+- [X] The root cause of the recurring =cc= re-resolution is found and fixed, not just the symptom removed a fourth time
+
+  ROOT CAUSE: there is no re-resolution. Cargo cannot produce that edge
+  and never did. The pinned revision
+  (=blocksense-network/detours-rs= @ =d2551ceb…=) declares NO
+  build-dependencies at all — its =Cargo.toml= at that exact blob has
+  only =[dependencies.windows]= — and the local git DB for that
+  dependency contains exactly one commit, so no reachable tree has a =cc=
+  edge either. Re-resolving at HEAD with cargo 1.92.0 leaves the block
+  unchanged, and both upstream branches (=blocksense/main=,
+  =blocksense/dev=) carry the correct, =cc=-free entry.
+
+  The line was introduced BY HAND in =fc4b2a330= ("chore(cargo): record
+  the detours-rs cc build dependency"), whose message asserts that "the
+  pinned detours-rs revision gained a =cc= build dependency" — a
+  revision cannot gain a dependency, and this one has none. It is a
+  misdiagnosis of cargo's error, which is
+  "the lock file … needs to be updated but --locked was passed" and names
+  NEITHER the package NOR the edge. From there it propagated the ordinary
+  way: it lives on a lineage, and every merge or rebase from that lineage
+  onto a branch where it had been removed re-applies the hunk. Hence the
+  alternating pattern in the history and the five removals.
+
+  FIX: the misdiagnosis is what recurred, so the gate is built to prevent
+  it. =scripts/hooks/check-cargo-lock.py= runs =cargo metadata --locked=
+  over BOTH workspaces and, on failure, re-resolves against a scratch
+  copy of the lock and prints the exact drift as a diff, restoring the
+  lock byte-for-byte afterwards. It is wired as the prek hook
+  =cargo-lock-is-locked=, as =just check-cargo-lock=, as a =check=
+  prerequisite, and as its own CI step ahead of the lint job. Verified by
+  re-injecting the historical =cc= line: the gate exits 1 and reports it.
+- [X] =ah-lib/dist= is GITIGNORED but LOAD-BEARING, and nothing rebuilds it. =ah-lib= has no =package.json=; its tests and the =ah= binary both load the compiled =dist/= tree, which =.gitignore='s blanket =dist/= rule excludes — so a checkout without it, or with a stale one, runs code that does not match the source and reports a green suite for the OLD behaviour. M21 hit this: the alias from =MIN_INDEPENDENT_REVIEWERS= to the shared floor only took effect after a manual =tsc=. Either the build pipeline rebuilds both =dist/= trees before any suite runs, or a check fails loudly when =dist/= is older than its sources. The same applies to =packages/workflow-sdk/dist=
+
+  The =build-loop-driver= nextest setup script already rebuilt BOTH
+  =dist/= trees (its recipe runs =tsc= over =packages/workflow-sdk= and
+  =ah-lib= among others), but its filter covered only
+  =package(/ide-e2e/) | package(unified-e2e)=.
+  =crates/ah-cli/tests/workflow_engine.rs= runs =node= against
+  =ah-lib/dist= too and was NOT covered, and its =workflows_available()=
+  helper records a CI SKIP when the tree is absent — so an unbuilt
+  checkout reported "skipped" and a STALE one reported PASS for the
+  previous behaviour of every router and prompt it covers. The filter now
+  includes =binary(workflow_engine)=, scoped by binary so ah-cli's unit
+  tests still do not pay for a tsc compile.
+
+  This immediately surfaced a REAL regression the stale tree had been
+  hiding: =the_agentic_refinement_driver_substitutes_every_campaign_variable=
+  drove =agentic/spec-refine.js= with no =--agent=, which M22 made a hard
+  refusal. The compiled tree on the test host predated M22, so the test
+  passed against the old behaviour. Fixed by naming an agent.
+- [X] =ah-cli::daemon_discovery cold_spawns_daemon_and_returns_stream= is a contention flake: it fails under a full =-p ah-cli= run and passes alone and at HEAD. Same treatment as the fanout flakes above — fixed, or marked in the suite
+- [X] =substitute_captures= in =amp-poc-backend= no longer duplicates the proxy's =resolve_match_captures= (~25 lines, same semantics). The MATCHER is already shared; the substituter is not, and two copies of one rule is the defect this campaign keeps finding
+
+  =ah_scenario_format::substitute_match_captures= is the one
+  implementation, placed beside the matcher that produces the captures
+  and next to =PROMPT_MATCH_CAPTURE_PREFIX=, which the amp copy had been
+  re-declaring as its own private constant. It takes a lookup closure so
+  neither caller has to change its container (the proxy holds a
+  =BTreeMap=, the amp backend an association list) and returns a
+  =MatchCaptureError= enum rather than a message, so both callers keep
+  their own — genuinely different — diagnostics.
+- [-] The =#[cfg(unix)]= arm of =AhPane::has_pty()= is compiled and tested on a Unix host. It was written on Windows and its Unix arm has never been built
+
+  Two tests added. =a_fresh_pane_has_no_pty= is unconditional, so ANY
+  Unix build now type-checks the =#[cfg(unix)]= arm — nothing referenced
+  it from a test before, which is why it had never been compiled.
+  =has_pty_follows_the_master_descriptor_on_unix= is =#[cfg(unix)]= and
+  proves the arm READS =master_fd= rather than returning a constant; a
+  regression that hard-coded =false= (the shape of the non-unix arm)
+  would pass the first test and silently stop every PTY drain on Unix.
+  =ah-mux-ah= is a workspace member, so CI's Linux =just check= compiles
+  it and the Linux test shard runs it. BLOCKER for the "tested on a Unix
+  host" half: this work was done on Windows, where the =#[cfg(unix)]=
+  case is compiled out. It has not been RUN on a Unix host by this
+  milestone.
 
 *** Verification
-- [ ] The three =antigravity= tests pass on Windows AND on Linux
-- [ ] =cargo clippy -p ah-rest-server --all-targets -- -D warnings= completes and passes
-- [ ] Each named flake passes 10 consecutive runs under the default profile with the rest of its package in flight — the contention condition, not in isolation
-- [ ] Test: a commit introducing CRLF into an LF file is refused
-- [ ] CI builds =ah-mux-ah= on Linux, exercising the =has_pty= Unix arm
-- [ ] CI runs =cargo metadata --locked= and fails the build when it exits non-zero
-- [ ] The test entry point rebuilds =ah-lib/dist=, proven by editing a source file and observing the E2E see the change without a manual build
+- [-] The three =antigravity= tests pass on Windows AND on Linux — Windows verified: =cargo nextest run -p llm-api-proxy -E 'test(antigravity)'= gives =8 tests run: 8 passed, 641 skipped=, EXIT=0 (unpiped, so the exit code is nextest's). Linux NOT verified from this host
+- [X] =cargo clippy -p ah-rest-server --all-targets -- -D warnings= completes and passes — exits 0, zero errors
+- [-] Each named flake passes 10 consecutive runs under the default profile with the rest of its package in flight — the contention condition, not in isolation — NOT RUN. Ten full-package runs of =loop-modes-e2e= is on the order of 10 x 6 minutes of real agent campaigns per name; it is a machine-time commitment, not a fix. The quarantine above is what shipped instead, and it is the outcome the deliverable permits ("fixed OR quarantined with a stated reason")
+- [X] Test: a commit introducing CRLF into an LF file is refused — =scripts/test_check_crlf.py=, 10 cases. Also demonstrated end to end against a real tracked file: rewriting =scripts/check_rust_gates_locked.py= to CRLF makes the hook exit 1 with "97 of 97 lines end CRLF, but this is an LF file in HEAD"
+- [-] CI builds =ah-mux-ah= on Linux, exercising the =has_pty= Unix arm — =ah-mux-ah= is a workspace member and CI's Linux job runs =just check= (=cargo check --workspace=), so the arm is compiled there; not OBSERVED from this host
+- [X] CI runs =cargo metadata --locked= and fails the build when it exits non-zero — =.github/workflows/ci.yml= gains a "Check Cargo.lock satisfies --locked" step calling =just check-cargo-lock=, ahead of the lint job; the prek hook =cargo-lock-is-locked= covers the same ground in =prek run --all-files=
+- [X] The test entry point rebuilds =ah-lib/dist=, proven by editing a source file and observing the E2E see the change without a manual build — proven exactly that way: =ah-lib/dist= was DELETED and =ah-lib/workflows/spec.ts= edited to emit =spec-status-M23-FRESHNESS-PROOF.js=; the run showed =SETUP PASS [54.900s] build-loop-driver=, =0 skipped=, and the test failing with the edited string in its output. After reverting the probe: =12 tests run: 12 passed, 0 skipped=
 
 ** M24: nothing is left open
 :PROPERTIES:

@@ -111,7 +111,7 @@ describe('ah spec new --deep', () => {
     const log = vi.spyOn(console, 'log');
     const { deps, prompts } = scripted(prompt => (prompt.includes('API') ? '# API' : '# Document'));
 
-    await runSpec(deps, ['--deep', '--project-name=demo', 'Build a note app']);
+    await runSpec(deps, ['--deep', '--project-name=demo', '--agent=claude', 'Build a note app']);
 
     for (const file of ['PRD.md', 'Architecture.md', 'API.md', 'Spec-Index.md']) {
       expect(fs.existsSync(path.join(tmp, 'specs/demo', file)), file).toBe(true);
@@ -135,7 +135,12 @@ describe('ah spec new --deep', () => {
     const log = vi.spyOn(console, 'log');
     const { deps } = scripted('# Document');
 
-    await runSpec(deps, ['--deep', '--output-dir=out', 'Build me a task management tool']);
+    await runSpec(deps, [
+      '--deep',
+      '--output-dir=out',
+      '--agent=claude',
+      'Build me a task management tool',
+    ]);
 
     const printed = log.mock.calls.flat().join('\n');
     expect(printed).toContain('--project-name=task-management-tool');
@@ -162,15 +167,86 @@ describe('ah spec new --deep', () => {
     expect(printed).toContain('--agent=codex');
   });
 
-  // …and an UNNAMED agent stays absent rather than travelling as `--agent=`,
-  // which the campaign would read as an empty name and the SDK would reject.
-  it('omits the agent flag entirely when none was named', async () => {
+  // M22. M14 added the forwarding above and stopped there, so the case that
+  // named NO agent kept the behaviour the forwarding existed to remove: the
+  // flag was omitted, and `agentic/spec-refine.ts` answered the omission with
+  // its own hardcoded `claude`. The loop-mode matrix ran exactly that shape —
+  // `--only-agents --include <agent>` and no `--agent` — and four of its five
+  // cases generated their suite as the named agent and refined it as Claude.
+  //
+  // These three tests are the resolution's whole contract, and each FAILS
+  // against the pre-M22 loop: the first two because the old loop emitted no
+  // `--agent=` at all, the third because the old loop happily handed off
+  // without one.
+  it('reads the campaign agent from a single --only-agents --include', async () => {
     const log = vi.spyOn(console, 'log');
     const { deps } = scripted('# Document');
 
-    await runSpec(deps, ['--deep', '--project-name=demo', 'Build a note app']);
+    await runSpec(deps, [
+      '--deep',
+      '--project-name=demo',
+      '--only-agents',
+      '--include=codex',
+      'Build a note app',
+    ]);
 
-    expect(log.mock.calls.flat().join('\n')).not.toContain('--agent=');
+    const printed = log.mock.calls.flat().join('\n');
+    // Under `--only-agents` the include list IS the set of agents the run may
+    // use, so a list of one names the campaign's agent. Handing the campaign a
+    // different one would send traffic to an agent the invocation excluded.
+    expect(printed).toContain('--agent=codex');
+    // …and it SAYS so. A campaign that resolved the right agent silently is the
+    // same run with the evidence removed.
+    expect(printed).toContain('Refinement campaign agent: codex');
+  });
+
+  it('prefers an explicit --agent over the include list', async () => {
+    const log = vi.spyOn(console, 'log');
+    const { deps } = scripted('# Document');
+
+    await runSpec(deps, [
+      '--deep',
+      '--project-name=demo',
+      '--only-agents',
+      '--include=codex',
+      '--agent=gemini',
+      'Build a note app',
+    ]);
+
+    const printed = log.mock.calls.flat().join('\n');
+    expect(printed).toContain('--agent=gemini');
+    expect(printed).not.toContain('--agent=codex');
+  });
+
+  it('refuses a deep run whose campaign agent nothing named', async () => {
+    const { deps, prompts } = scripted('# Document');
+
+    await expect(
+      runSpec(deps, ['--deep', '--project-name=demo', 'Build a note app']),
+    ).rejects.toThrow(/runs as an agent this invocation never named/);
+
+    // Refused BEFORE generation, not after it. A campaign that cannot start
+    // should cost one line, not three document-generating fan-outs first.
+    expect(prompts).toHaveLength(0);
+    expect(fs.existsSync(path.join(tmp, 'specs/demo/PRD.md'))).toBe(false);
+  });
+
+  // An ambiguous roster is not a name. Two agents under `--only-agents` say
+  // "use either of these for the asks"; neither of them is the one agent the
+  // supervising campaign runs as, and picking the first would be the same
+  // invented default one layer up.
+  it('refuses a deep run whose include list names more than one agent', async () => {
+    const { deps } = scripted('# Document');
+
+    await expect(
+      runSpec(deps, [
+        '--deep',
+        '--project-name=demo',
+        '--only-agents',
+        '--include=codex,gemini',
+        'Build a note app',
+      ]),
+    ).rejects.toThrow(/runs as an agent this invocation never named/);
   });
 
   it('makes no handoff in quick mode', async () => {

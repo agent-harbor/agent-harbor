@@ -55,6 +55,15 @@ jobs:
           substituters: ${{ vars.SUBSTITUTERS }}
           devshell: default
 
+      # Fail the merge on a lock file that does not satisfy `--locked`. This
+      # is first because it is seconds long and because while it is broken
+      # NOTHING in the workspace builds `--locked` — every later step in every
+      # job is reporting on a resolution the lock does not describe. It has
+      # silently broken at HEAD five times; nothing caught it because nothing
+      # ran the check. See scripts/hooks/check-cargo-lock.py.
+      - name: Check Cargo.lock satisfies --locked
+        run: just check-cargo-lock
+
       - name: Run Lint
         run: yarn && prek run --all-files
 

@@ -1,3 +1,57 @@
+# Line endings
+#
+# Everything git detects as text is stored with LF in the object database and
+# checked out with LF on every platform, Windows included. This is not a style
+# preference: without it, a single shell redirect or text-mode write on Windows
+# (`cmd > file`, PowerShell `Out-File`/`Set-Content`, Python's default
+# `open(path, "w")`) silently rewrites a whole file with CRLF terminators and
+# git reports every line as changed. That has happened repeatedly here; one
+# such rewrite inflated a review diff to 13933 insertions against a real change
+# of 910 lines, at which point the real change stops being reviewable.
+#
+# `eol=lf` makes git normalise on `git add`, so the churn cannot reach a commit
+# even when the writer is wrong. `scripts/hooks/check-crlf.py` (prek hook
+# `check-crlf`) is the second line of defence for paths this rule does not
+# cover, and it names the offending file rather than leaving a reviewer to
+# notice a suspicious line count.
+#
+# Anything that genuinely needs CRLF must say so explicitly below.
+*                    text=auto eol=lf
+
+# cmd.exe requires CRLF: a batch file with LF terminators mis-parses `goto`
+# labels and multi-line blocks. `dev-bin/cargo.cmd` is the live case.
+*.bat                text eol=crlf
+*.cmd                text eol=crlf
+
+# Never line-ending-translate these, regardless of what the content heuristic
+# would guess.
+*.png                binary
+*.jpg                binary
+*.jpeg               binary
+*.gif                binary
+*.ico                binary
+*.icns               binary
+*.pdf                binary
+*.zip                binary
+*.gz                 binary
+*.xz                 binary
+*.zst                binary
+*.7z                 binary
+*.dll                binary
+*.exe                binary
+*.dylib              binary
+*.so                 binary
+*.lib                binary
+*.a                  binary
+*.woff               binary
+*.woff2              binary
+*.ttf                binary
+*.otf                binary
+*.pack               binary
+*.idx                binary
+*.snap.bin           binary
+*.cast               binary
+
 /.yarn/**            linguist-vendored
 /.yarn/releases/*    binary
 /.yarn/plugins/**/*  binary

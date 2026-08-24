@@ -121,9 +121,18 @@ const PLAN = `#+TITLE: Fixture
       status: pending
 `;
 
+/// Every case NAMES its agent, because `ah implement` no longer picks one.
+///
+/// It used to: `implementContextFromArgs` read
+/// `flagString(args, 'agent', 'claude')`, so these nine cases each ran a
+/// campaign as Claude without ever saying so — the same silent default M22
+/// found in `ah spec new --deep`'s hand-off, in a sibling loop. `ctx.agent` is
+/// spawned with every phase (implementation, coordination, both reviewer lenses
+/// and the supervisor), so one unnamed flag decided the agent for a whole run.
+/// The default is gone; a case that wants an agent says which.
 function args(extra: Record<string, string | true> = {}) {
   return {
-    flags: { file: planPath, 'work-dir': path.join(tmp, 'work'), ...extra },
+    flags: { file: planPath, 'work-dir': path.join(tmp, 'work'), agent: 'claude', ...extra },
     positional: [] as string[],
   };
 }
