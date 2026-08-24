@@ -5606,3 +5606,129 @@ mean re-implementing inline emphasis handling that this fix gets for
 free and proves identical — the equivalence test asserts byte-for-byte
 AST equality with =orga= on all 66 plans =orga= can still parse, and
 that oracle disappears the moment the grammar stops being =orga='s.
+
+** M29: =ah task= reaches the server for every prompt, not seven phrases
+:PROPERTIES:
+:status: planned
+:depends_on: M6
+:END:
+
+=ah task= routes to the REST API only when the prompt matches a
+substring heuristic of roughly seven phrases. Every other prompt runs
+locally, and =--remote-server= is IGNORED rather than refused.
+
+That is the campaign's recurring shape once more: a decision made by
+guessing at content rather than by reading what the caller said. A user
+who passes =--remote-server= and gets a local run has been told nothing
+went wrong.
+
+M6 is =:status: completed= and its =--remote-server= deliverable was
+never true for an ordinary prompt.
+
+*** Deliverables
+- [ ] =--remote-server= routes to that server for ANY prompt, or fails loudly. It must never be silently ignored
+- [ ] The phrase heuristic is removed, not extended. A list of seven magic strings cannot be made correct by adding an eighth
+- [ ] Where routing is genuinely ambiguous, the caller is asked or the default is documented — not inferred from prose
+- [ ] =CLI.md='s description of =ah task= routing matches what the binary does
+
+*** Verification
+- [ ] Test: =ah task --remote-server <url> "<prompt with no magic phrase>"= reaches the server. It must FAIL before the fix — today it runs locally and reports success
+- [ ] Test: a prompt containing a former magic phrase behaves identically to one that does not, so no residue of the heuristic remains
+- [ ] Test: =--remote-server= against an unreachable server FAILS rather than falling back to local execution
+- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+
+** M30: discovery is breadth, not redundancy
+:PROPERTIES:
+:status: planned
+:depends_on: M2
+:END:
+
+=ah research= fans out to several providers and then calls =askOne=,
+which keeps the first non-empty answer and DISCARDS the rest. So the
+fan-out costs N providers and yields one opinion: redundancy, not
+breadth. There is no cross-provider consolidation anywhere in the
+pipeline.
+
+M2 is =:status: completed= and its feature-discovery deliverable
+describes breadth the implementation never had.
+
+The multi-modal sweep is the point of asking several providers: each is
+blind to what the others surface, which is exactly why one answer is
+not a substitute for four.
+
+*** Deliverables
+- [ ] Discovery keeps EVERY provider's answer rather than the first non-empty one
+- [ ] A consolidation step merges them, and states what it did with disagreements rather than silently preferring one
+- [ ] A provider that fails is reported as a named absence, not silently dropped — a 3-of-4 sweep is a success that must say which one is missing
+- [ ] The cost is honest: if N providers are asked, N answers are used, or the command does not ask N
+
+*** Verification
+- [ ] Test: a four-provider discovery run whose providers return DIFFERENT features yields all of them. It must FAIL before the fix — today it yields the first
+- [ ] Test: one provider failing leaves the other three's findings intact and names the failure
+- [ ] Test: two providers reporting contradictory findings produce a consolidation that records the contradiction rather than dropping either
+- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+
+** M31: a generated artifact is validated before anything depends on it
+:PROPERTIES:
+:status: planned
+:depends_on: M3 M4
+:END:
+
+Nothing validates what =ah spec= and =ah research= produce. No test
+gates a GENERATED plan through =ah milestone check=, so the pipeline can
+emit a plan that its own tooling would refuse, and nobody finds out
+until a campaign tries to run it.
+
+Beside it: the =specs/Public/<Project>/= path convention is implemented
+by neither command — both default one level up and never derive a
+project segment.
+
+This is the same class as M28, which found =ah implement= unable to read
+a production-size plan because every test used a small fixture. A
+generator with no conformance gate is a generator whose output is
+checked only by whoever reads it next.
+
+*** Deliverables
+- [ ] A validator for generated spec files, defining what conformance means before a test asserts it
+- [ ] A validator for feature-catalog files
+- [ ] A GENERATED plan is gated through =ah milestone check= in a test, so the pipeline cannot emit a plan its own tooling refuses
+- [ ] =specs/Public/<Project>/= is derived by both =ah research= and =ah spec=, or the convention is withdrawn from the specs — one decision, applied to both
+- [ ] The validators run in CI, not only on request
+
+*** Verification
+- [ ] Test: a deliberately malformed generated spec is REFUSED. It must fail before the fix, since no validator exists today
+- [ ] Test: an end-to-end =research → spec → plan= run produces a plan that passes =ah milestone check=, asserted on the gate's own exit status
+- [ ] Test: the project segment is derived, proven by two projects producing distinct paths
+- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+
+** M32: the milestone-boundary features exist, or the docs stop promising them
+:PROPERTIES:
+:status: planned
+:depends_on: M5
+:END:
+
+Two of M5's deliverables are unimplemented: =--parallel= (run multiple
+milestone agents) and =ah review= integration at milestone boundaries.
+=--parallel= was documented in =CLI.md= as a working flag while the
+binary rejected it; M24 corrected the doc and recorded the absence.
+
+M5 is =:status: completed=. This milestone decides each: build it or
+withdraw it, and in either case make the docs and the binary agree.
+
+The campaign has now found this shape twice in =CLI.md= alone — a flag
+promised by documentation that the binary refuses. A doc that describes
+a flag nobody implemented is worse than no doc, because it sends a user
+to a remedy that does not exist.
+
+*** Deliverables
+- [ ] =--parallel= is implemented, or removed from the deliverable and the docs with the reason recorded
+- [ ] =ah review= at milestone boundaries is implemented, or withdrawn the same way
+- [ ] If implemented, =--parallel= respects the M17 budget admission path — parallel milestone agents are the case most able to exhaust a ceiling
+- [ ] If implemented, parallel milestones do not share a workspace unsafely: nodes are NOT pure functions of their inputs, and two milestone agents editing one tree is the interference case the task-graph spec warns about
+- [ ] A test asserts =CLI.md='s flag list against =--help= output, so the next promised-but-absent flag fails CI rather than a reader
+
+*** Verification
+- [ ] Test: every flag =CLI.md= documents for =ah implement= is accepted by the binary, and every flag the binary accepts is documented. It must fail before the fix if any drift remains
+- [ ] If =--parallel= ships: a test proving two milestones run concurrently AND that budget admission refuses the second when the ceiling has room for one
+- [ ] If =--parallel= ships: a test proving two parallel milestone agents do not corrupt a shared workspace
+- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
