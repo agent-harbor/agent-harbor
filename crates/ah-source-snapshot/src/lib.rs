@@ -55,7 +55,8 @@ use std::os::unix::io::{AsRawFd, FromRawFd};
 // `build_isolated_git_snapshot` bails before any of this is reached.
 #[cfg(unix)]
 const SOURCE_SNAPSHOT_FORMAT_VERSION: u32 = 1;
-#[cfg(unix)]
+// NOT `#[cfg(unix)]`: `build_isolated_git_snapshot` passes it on every platform,
+// including the Windows arm that bails immediately afterwards.
 const MAX_SUBMODULE_DEPTH: usize = 32;
 #[cfg(unix)]
 const MAX_SYMLINK_TARGET_BYTES: usize = 1024 * 1024;
