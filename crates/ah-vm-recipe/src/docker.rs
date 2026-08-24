@@ -683,10 +683,11 @@ fn materialize_recipe_root_context(
     recipe_root: &Path,
     context_dir: &Path,
 ) -> Result<(), DockerBuildError> {
-    if git_worktree_available(recipe_root)? {
-        materialize_git_tracked_recipe_context(recipe, recipe_root, context_dir)?;
-    } else {
-        materialize_fallback_recipe_root_context(recipe_root, context_dir)?;
+    match git_recipe_worktree(recipe_root)? {
+        Some(worktree) => {
+            materialize_git_tracked_recipe_context(recipe, &worktree, context_dir)?;
+        }
+        None => materialize_fallback_recipe_root_context(recipe_root, context_dir)?,
     }
 
     normalize_submodule_gitdirs(context_dir).map_err(|e| DockerBuildError::Io {
@@ -755,15 +756,11 @@ pub(crate) fn materialize_stage_share_context(
     share: &crate::schema::StageShare,
     dest: &Path,
 ) -> Result<(), DockerBuildError> {
-    if share.host == "." && git_worktree_available(recipe_root)? {
-        materialize_git_tracked_recipe_context(recipe, recipe_root, dest)?;
-        normalize_submodule_gitdirs(dest).map_err(|e| DockerBuildError::Io {
-            message: format!("normalize share submodule gitdir files: {e}"),
-        })?;
-        return Ok(());
-    }
     if share.host == "." {
-        materialize_fallback_recipe_root_context(recipe_root, dest)?;
+        match git_recipe_worktree(recipe_root)? {
+            Some(worktree) => materialize_git_tracked_recipe_context(recipe, &worktree, dest)?,
+            None => materialize_fallback_recipe_root_context(recipe_root, dest)?,
+        }
         normalize_submodule_gitdirs(dest).map_err(|e| DockerBuildError::Io {
             message: format!("normalize share submodule gitdir files: {e}"),
         })?;
@@ -793,22 +790,141 @@ pub(crate) fn materialize_stage_share_context(
     })
 }
 
-fn git_worktree_available(recipe_root: &Path) -> Result<bool, DockerBuildError> {
+#[derive(Debug)]
+struct GitRecipeWorktree {
+    root: PathBuf,
+    recipe_prefix: PathBuf,
+}
+
+fn git_recipe_worktree(recipe_root: &Path) -> Result<Option<GitRecipeWorktree>, DockerBuildError> {
+    let enclosing_git_metadata_present = git_metadata_above_recipe_root(recipe_root)?;
     let output = hardened_git_command()
         .arg("-C")
         .arg(recipe_root)
-        .args(["rev-parse", "--is-inside-work-tree"])
+        .args(["rev-parse", "--show-toplevel"])
         .output();
     let output = match output {
         Ok(output) => output,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound && !enclosing_git_metadata_present =>
+        {
+            return Ok(None);
+        }
         Err(error) => {
             return Err(DockerBuildError::Io {
                 message: format!("run git rev-parse in {}: {error}", recipe_root.display()),
             });
         }
     };
-    Ok(output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true")
+    if !output.status.success() {
+        if enclosing_git_metadata_present {
+            return Err(DockerBuildError::Io {
+                message: format!(
+                    "hardened Git could not resolve the worktree containing {}; refusing non-Git Docker-context fallback",
+                    recipe_root.display()
+                ),
+            });
+        }
+        return Ok(None);
+    }
+
+    let mut raw_root = output.stdout.as_slice();
+    if let Some(without_newline) = raw_root.strip_suffix(b"\n") {
+        raw_root = without_newline;
+    }
+    if let Some(without_carriage_return) = raw_root.strip_suffix(b"\r") {
+        raw_root = without_carriage_return;
+    }
+    if raw_root.is_empty() || raw_root.iter().any(|byte| matches!(byte, b'\0' | b'\n' | b'\r')) {
+        return Err(DockerBuildError::Io {
+            message: format!(
+                "git rev-parse returned an ambiguous worktree root for {}",
+                recipe_root.display()
+            ),
+        });
+    }
+
+    #[cfg(unix)]
+    let reported_root = {
+        use std::os::unix::ffi::OsStringExt as _;
+        PathBuf::from(std::ffi::OsString::from_vec(raw_root.to_vec()))
+    };
+    #[cfg(not(unix))]
+    let reported_root =
+        PathBuf::from(
+            std::str::from_utf8(raw_root).map_err(|error| DockerBuildError::Io {
+                message: format!(
+                    "git rev-parse returned a non-UTF-8 worktree root for {}: {error}",
+                    recipe_root.display()
+                ),
+            })?,
+        );
+
+    if !reported_root.is_absolute() {
+        return Err(DockerBuildError::Io {
+            message: format!(
+                "git rev-parse returned a non-absolute worktree root for {}",
+                recipe_root.display()
+            ),
+        });
+    }
+    let worktree_root = reported_root.canonicalize().map_err(|error| DockerBuildError::Io {
+        message: format!(
+            "canonicalize Git worktree root {}: {error}",
+            reported_root.display()
+        ),
+    })?;
+    let canonical_recipe_root =
+        recipe_root.canonicalize().map_err(|error| DockerBuildError::Io {
+            message: format!(
+                "canonicalize recipe root {}: {error}",
+                recipe_root.display()
+            ),
+        })?;
+    let recipe_prefix = canonical_recipe_root
+        .strip_prefix(&worktree_root)
+        .map_err(|_| DockerBuildError::Io {
+            message: format!(
+                "recipe root {} escapes reported Git worktree {}",
+                canonical_recipe_root.display(),
+                worktree_root.display()
+            ),
+        })?
+        .to_path_buf();
+
+    Ok(Some(GitRecipeWorktree {
+        root: worktree_root,
+        recipe_prefix,
+    }))
+}
+
+fn git_metadata_above_recipe_root(recipe_root: &Path) -> Result<bool, DockerBuildError> {
+    let canonical_recipe_root =
+        recipe_root.canonicalize().map_err(|error| DockerBuildError::Io {
+            message: format!(
+                "canonicalize recipe root {} while locating Git metadata: {error}",
+                recipe_root.display()
+            ),
+        })?;
+    // Standalone recipe roots may intentionally carry hand-authored Git
+    // metadata for the legacy fallback copier. Metadata above this directory
+    // proves it is nested in a project, where lookup failure must not select
+    // that broader copier.
+    for ancestor in canonical_recipe_root.ancestors().skip(1) {
+        match std::fs::symlink_metadata(ancestor.join(".git")) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(DockerBuildError::Io {
+                    message: format!(
+                        "inspect Git metadata beneath {}: {error}",
+                        ancestor.display()
+                    ),
+                });
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn hardened_git_command() -> Command {
@@ -845,7 +961,7 @@ fn hardened_git_command() -> Command {
 
 fn materialize_git_tracked_recipe_context(
     recipe: &Recipe,
-    recipe_root: &Path,
+    worktree: &GitRecipeWorktree,
     context_dir: &Path,
 ) -> Result<(), DockerBuildError> {
     // Never ask Git to inspect or diff the host worktree here. Repository-local
@@ -853,30 +969,61 @@ fn materialize_git_tracked_recipe_context(
     // snapshot boundary captures raw tracked bytes descriptor-relatively and
     // gives us a fresh repository whose metadata is safe to query and copy.
     let snapshot =
-        build_isolated_git_snapshot(recipe_root).map_err(|error| DockerBuildError::Io {
+        build_isolated_git_snapshot(&worktree.root).map_err(|error| DockerBuildError::Io {
             message: format!(
                 "capture isolated tracked Docker context from {}: {error:#}",
-                recipe_root.display()
+                worktree.root.join(&worktree.recipe_prefix).display()
             ),
         })?;
     let frozen_root = snapshot.workspace_path();
-    let git_path = frozen_root.join(".git");
-    if git_path.exists() {
-        copy_git_metadata(&git_path, &context_dir.join(".git")).map_err(|e| {
-            DockerBuildError::Io {
-                message: format!("copy git metadata {}: {e}", git_path.display()),
-            }
-        })?;
+    let frozen_recipe_root = frozen_root.join(&worktree.recipe_prefix);
+    if !frozen_recipe_root.is_dir() {
+        return Err(DockerBuildError::Io {
+            message: format!(
+                "nested recipe root {} is absent from the tracked Git snapshot",
+                worktree.recipe_prefix.display()
+            ),
+        });
     }
 
-    for rel in git_tracked_context_paths(frozen_root)? {
-        copy_context_path_if_present(frozen_root, &rel, context_dir)?;
+    let root_recipe = worktree.recipe_prefix.as_os_str().is_empty();
+    if root_recipe {
+        let git_path = frozen_root.join(".git");
+        if git_path.exists() {
+            copy_git_metadata(&git_path, &context_dir.join(".git")).map_err(|e| {
+                DockerBuildError::Io {
+                    message: format!("copy git metadata {}: {e}", git_path.display()),
+                }
+            })?;
+        }
+    }
+
+    for source_rel in git_tracked_context_paths(frozen_root)? {
+        let context_rel = if root_recipe {
+            source_rel.clone()
+        } else {
+            let Ok(relative_to_recipe) = source_rel.strip_prefix(&worktree.recipe_prefix) else {
+                continue;
+            };
+            let Some(relative_to_recipe) = normalize_context_relative_path(relative_to_recipe)
+            else {
+                continue;
+            };
+            relative_to_recipe
+        };
+        copy_context_path_if_present_as(frozen_root, &source_rel, context_dir, &context_rel)?;
     }
     for rel in recipe_declared_context_inputs(recipe) {
-        copy_context_path_if_present(recipe_root, &rel, context_dir)?;
+        copy_context_path_if_present(
+            &worktree.root.join(&worktree.recipe_prefix),
+            &rel,
+            context_dir,
+        )?;
     }
-    copy_submodule_worktree_git_metadata(frozen_root, context_dir)?;
-    write_precomputed_dirty_patches(&snapshot, context_dir)?;
+    if root_recipe {
+        copy_submodule_worktree_git_metadata(frozen_root, context_dir)?;
+        write_precomputed_dirty_patches(&snapshot, context_dir)?;
+    }
     Ok(())
 }
 
@@ -899,16 +1046,60 @@ fn git_tracked_context_paths(recipe_root: &Path) -> Result<Vec<PathBuf>, DockerB
         });
     }
 
-    Ok(output
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|raw| !raw.is_empty())
-        .filter_map(|raw| {
-            let path = PathBuf::from(String::from_utf8_lossy(raw).to_string());
-            normalize_context_relative_path(&path)
-        })
-        .filter(|path| !is_precomputed_dirty_patch_path(path))
-        .collect())
+    parse_git_tracked_context_paths(&output.stdout, recipe_root)
+}
+
+fn parse_git_tracked_context_paths(
+    stdout: &[u8],
+    recipe_root: &Path,
+) -> Result<Vec<PathBuf>, DockerBuildError> {
+    if (!stdout.is_empty() && stdout.last() != Some(&0))
+        || stdout.first() == Some(&0)
+        || stdout.windows(2).any(|pair| pair == [0, 0])
+    {
+        return Err(DockerBuildError::Io {
+            message: format!(
+                "git ls-files returned a malformed path stream in {}",
+                recipe_root.display()
+            ),
+        });
+    }
+
+    let mut paths = Vec::new();
+    for raw in stdout.split(|byte| *byte == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let path = git_path_from_bytes(raw, recipe_root)?;
+        let path = normalize_context_relative_path(&path).ok_or_else(|| DockerBuildError::Io {
+            message: format!(
+                "git ls-files returned an unsafe tracked path in {}",
+                recipe_root.display()
+            ),
+        })?;
+        if !is_precomputed_dirty_patch_path(&path) {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
+}
+
+#[cfg(unix)]
+fn git_path_from_bytes(raw: &[u8], _recipe_root: &Path) -> Result<PathBuf, DockerBuildError> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(raw.to_vec())))
+}
+
+#[cfg(not(unix))]
+fn git_path_from_bytes(raw: &[u8], recipe_root: &Path) -> Result<PathBuf, DockerBuildError> {
+    let path = std::str::from_utf8(raw).map_err(|_| DockerBuildError::Io {
+        message: format!(
+            "git ls-files returned a non-UTF-8 tracked path in {}",
+            recipe_root.display()
+        ),
+    })?;
+    Ok(PathBuf::from(path))
 }
 
 fn write_precomputed_dirty_patches(
@@ -1006,17 +1197,30 @@ fn copy_context_path_if_present(
     rel: &Path,
     context_dir: &Path,
 ) -> Result<(), DockerBuildError> {
-    let Some(rel) = normalize_context_relative_path(rel) else {
+    copy_context_path_if_present_as(recipe_root, rel, context_dir, rel)
+}
+
+fn copy_context_path_if_present_as(
+    source_root: &Path,
+    source_rel: &Path,
+    context_dir: &Path,
+    context_rel: &Path,
+) -> Result<(), DockerBuildError> {
+    let Some(source_rel) = normalize_context_relative_path(source_rel) else {
         return Ok(());
     };
-    if is_precomputed_dirty_patch_path(&rel) {
+    let Some(context_rel) = normalize_context_relative_path(context_rel) else {
+        return Ok(());
+    };
+    if is_precomputed_dirty_patch_path(&source_rel) || is_precomputed_dirty_patch_path(&context_rel)
+    {
         return Ok(());
     }
-    let src = recipe_root.join(&rel);
+    let src = source_root.join(&source_rel);
     if !src.exists() {
         return Ok(());
     }
-    let dest = context_dir.join(&rel);
+    let dest = context_dir.join(&context_rel);
     if dest.exists() {
         return Ok(());
     }
@@ -3747,6 +3951,279 @@ tags = ["latest"]
             "recipe-declared support inputs are copied even before they are committed"
         );
         assert!(share.join(".git").join("HEAD").is_file());
+    }
+
+    #[test]
+    fn render_only_mode_projects_nested_tracked_recipe_context() {
+        run_logged_docker_test("nested-tracked-recipe-context", |log| {
+            let tmp = tempfile::tempdir().context("create nested recipe fixture")?;
+            let root = tmp.path();
+            let recipe_root = root.join("packaging/devcontainers/agents-base");
+            write_file(&root.join("README.md"), "repository-only root file\n");
+            write_file(
+                &recipe_root.join("Dockerfile"),
+                "FROM scratch\nCOPY scripts/probe.sh /probe.sh\n",
+            );
+            write_file(&recipe_root.join("scripts/probe.sh"), "clean probe\n");
+            write_file(&recipe_root.join("hooks/README.md"), "clean hooks\n");
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(
+                    "../scripts/probe.sh",
+                    recipe_root.join("hooks/probe-link"),
+                )?;
+            }
+
+            run_git(root, &["init"]);
+            run_git(root, &["config", "user.name", "AH Test"]);
+            run_git(root, &["config", "user.email", "ah-test@example.invalid"]);
+            run_git(root, &["config", "commit.gpgsign", "false"]);
+            run_git(root, &["add", "."]);
+            run_git(root, &["commit", "-m", "nested recipe fixture"]);
+
+            write_file(
+                &recipe_root.join("scripts/probe.sh"),
+                "dirty tracked probe\n",
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+
+                std::fs::set_permissions(
+                    recipe_root.join("scripts/probe.sh"),
+                    std::fs::Permissions::from_mode(0o755),
+                )?;
+                std::fs::remove_file(recipe_root.join("hooks/probe-link"))?;
+                std::os::unix::fs::symlink("README.md", recipe_root.join("hooks/probe-link"))?;
+            }
+            write_file(&recipe_root.join("hooks/README.md"), "dirty staged hooks\n");
+            run_git(
+                root,
+                &["add", "packaging/devcontainers/agents-base/hooks/README.md"],
+            );
+            write_file(
+                &recipe_root.join("untracked-secret"),
+                "must not enter Docker context\n",
+            );
+            write_file(
+                &recipe_root.join("target/debug/private-artifact"),
+                "must not enter Docker context\n",
+            );
+            write_file(&root.join("outside-untracked"), "outside recipe subtree\n");
+            #[cfg(unix)]
+            let recipe_input = {
+                let alias = root.join("recipe-alias");
+                std::os::unix::fs::symlink("packaging/devcontainers/agents-base", &alias)?;
+                alias
+            };
+            #[cfg(not(unix))]
+            let recipe_input = recipe_root.clone();
+
+            let recipe = Recipe::from_str(
+                r#"
+[recipe]
+name = "nested-dc"
+description = "nested recipe context fixture"
+output_image_pattern = "nested-dc"
+
+[base]
+kind = "devcontainer"
+image = "scratch"
+family = "linux-test"
+
+[[stage]]
+name = "probe"
+script = "scripts/probe.sh"
+user = "root"
+cache_key_inputs = ["hooks/README.md"]
+
+[output]
+tags = ["latest"]
+"#,
+            )
+            .context("parse nested recipe fixture")?;
+            let context = tempfile::tempdir().context("create Docker context")?;
+            let outcome = build_devcontainer_image(
+                &recipe,
+                &recipe_input,
+                "nested-dc:latest",
+                &DockerBuildOptions {
+                    build_context_dir: Some(context.path().to_path_buf()),
+                    render_only: true,
+                    ..Default::default()
+                },
+            )
+            .context("render nested tracked Docker context")?;
+            writeln!(
+                log,
+                "recipe_root={}\ncontext={}\ndockerfile={}",
+                recipe_input.display(),
+                context.path().display(),
+                outcome.dockerfile
+            )?;
+
+            anyhow::ensure!(outcome.build_skipped, "render-only build must be skipped");
+            anyhow::ensure!(
+                std::fs::read_to_string(context.path().join("scripts/probe.sh"))?
+                    == "dirty tracked probe\n",
+                "unstaged tracked bytes were not projected exactly"
+            );
+            anyhow::ensure!(
+                std::fs::read_to_string(context.path().join("hooks/README.md"))?
+                    == "dirty staged hooks\n",
+                "staged tracked bytes were not projected exactly"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+
+                anyhow::ensure!(
+                    std::fs::metadata(context.path().join("scripts/probe.sh"))?
+                        .permissions()
+                        .mode()
+                        & 0o777
+                        == 0o755,
+                    "unstaged executable mode was not projected exactly"
+                );
+                let projected_link = context.path().join("hooks/probe-link");
+                anyhow::ensure!(
+                    std::fs::symlink_metadata(&projected_link)?.file_type().is_symlink()
+                        && std::fs::read_link(&projected_link)? == Path::new("README.md"),
+                    "unstaged symlink identity or target was not projected exactly"
+                );
+            }
+            anyhow::ensure!(
+                outcome
+                    .dockerfile
+                    .starts_with("FROM scratch\nCOPY scripts/probe.sh /probe.sh\n"),
+                "tracked sibling Dockerfile was not rendered"
+            );
+            anyhow::ensure!(
+                !context.path().join("packaging").exists()
+                    && !context.path().join("README.md").exists(),
+                "nested context retained paths outside the recipe subtree"
+            );
+            anyhow::ensure!(
+                !context.path().join("untracked-secret").exists()
+                    && !context.path().join("target").exists()
+                    && !context.path().join("outside-untracked").exists(),
+                "untracked files entered the nested Docker context"
+            );
+            anyhow::ensure!(
+                !context.path().join(".git").exists()
+                    && !context.path().join(PRECOMPUTED_DIRTY_PATCH).exists(),
+                "a projected subtree must not masquerade as the repository root"
+            );
+            Ok(())
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tracked_context_path_parser_is_lossless_and_fail_closed() {
+        run_logged_docker_test("tracked-path-parser", |log| {
+            use std::os::unix::ffi::OsStrExt as _;
+
+            let raw_path = b"hooks/non-utf-\xff";
+            let mut stream = raw_path.to_vec();
+            stream.push(0);
+            let paths = parse_git_tracked_context_paths(&stream, Path::new("/fixture"))?;
+            anyhow::ensure!(paths.len() == 1, "expected one parsed Git path");
+            writeln!(
+                log,
+                "parsed_path_bytes={:?}",
+                paths[0].as_os_str().as_bytes()
+            )?;
+            anyhow::ensure!(
+                paths[0].as_os_str().as_bytes() == raw_path,
+                "non-UTF-8 Git path bytes were rewritten"
+            );
+            anyhow::ensure!(
+                parse_git_tracked_context_paths(b"unterminated", Path::new("/fixture")).is_err(),
+                "unterminated Git path stream was accepted"
+            );
+            anyhow::ensure!(
+                parse_git_tracked_context_paths(b"first\0\0third\0", Path::new("/fixture"))
+                    .is_err(),
+                "Git path stream with an empty record was accepted"
+            );
+            anyhow::ensure!(
+                parse_git_tracked_context_paths(b"../outside\0", Path::new("/fixture")).is_err(),
+                "traversing Git path was accepted"
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn render_only_mode_refuses_fallback_for_invalid_git_worktree() {
+        run_logged_docker_test("invalid-git-worktree-no-fallback", |log| {
+            let tmp = tempfile::tempdir().context("create invalid Git fixture")?;
+            let root = tmp.path();
+            let recipe_root = root.join("packaging/devcontainers/agents-base");
+            write_file(&recipe_root.join("Dockerfile"), "FROM scratch\n");
+            write_file(&recipe_root.join("scripts/probe.sh"), "#!/bin/sh\nexit 0\n");
+            run_git(root, &["init"]);
+            run_git(root, &["config", "user.name", "AH Test"]);
+            run_git(root, &["config", "user.email", "ah-test@example.invalid"]);
+            run_git(root, &["config", "commit.gpgsign", "false"]);
+            run_git(root, &["add", "."]);
+            run_git(root, &["commit", "-m", "nested recipe fixture"]);
+            write_file(
+                &recipe_root.join("untracked-secret"),
+                "must not enter a fallback context\n",
+            );
+            write_file(&root.join(".git/config"), "[invalid\n");
+
+            let recipe = Recipe::from_str(
+                r#"
+[recipe]
+name = "nested-dc"
+description = "invalid Git fixture"
+output_image_pattern = "nested-dc"
+
+[base]
+kind = "devcontainer"
+image = "scratch"
+family = "linux-test"
+
+[[stage]]
+name = "probe"
+script = "scripts/probe.sh"
+user = "root"
+
+[output]
+tags = ["latest"]
+"#,
+            )?;
+            let context = tempfile::tempdir().context("create Docker context")?;
+            let error = build_devcontainer_image(
+                &recipe,
+                &recipe_root,
+                "nested-dc:latest",
+                &DockerBuildOptions {
+                    build_context_dir: Some(context.path().to_path_buf()),
+                    render_only: true,
+                    ..Default::default()
+                },
+            )
+            .expect_err("invalid repository metadata must fail closed");
+            writeln!(log, "error={error:#}")?;
+
+            anyhow::ensure!(
+                matches!(
+                    error,
+                    DockerBuildError::Io { ref message }
+                        if message.contains("refusing non-Git Docker-context fallback")
+                ),
+                "unexpected invalid-worktree error: {error:#}"
+            );
+            anyhow::ensure!(
+                !context.path().join("untracked-secret").exists(),
+                "invalid Git metadata selected the broad non-Git fallback"
+            );
+            Ok(())
+        });
     }
 
     #[test]
