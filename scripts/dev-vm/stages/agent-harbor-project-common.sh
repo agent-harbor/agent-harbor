@@ -602,6 +602,8 @@ ah_project_run_with_nix_devshell_environment() {
   (
     local restore_nounset=0
     local source_status=0
+    local skip_workspace_setup_was_set=0
+    local skip_workspace_setup_value=""
 
     # The generated script contains shell functions and the shellHook itself;
     # it must be sourced by bash. Keep that code and the requested argv in this
@@ -612,8 +614,22 @@ ah_project_run_with_nix_devshell_environment() {
       set +u
       ;;
     esac
+    # `print-dev-env` appends `eval "$shellHook"` to this file. Mark that
+    # evaluation as command-mode so project devshells can keep interactive
+    # workspace initialization out of deterministic command execution. Restore
+    # the caller's value before running its argv.
+    if [[ "${AH_DEVSHELL_SKIP_WORKSPACE_SETUP+x}" == "x" ]]; then
+      skip_workspace_setup_was_set=1
+      skip_workspace_setup_value="$AH_DEVSHELL_SKIP_WORKSPACE_SETUP"
+    fi
+    export AH_DEVSHELL_SKIP_WORKSPACE_SETUP="$BASHPID"
     # shellcheck disable=SC1090
     source "$env_file" || source_status=$?
+    if [[ "$skip_workspace_setup_was_set" == "1" ]]; then
+      export AH_DEVSHELL_SKIP_WORKSPACE_SETUP="$skip_workspace_setup_value"
+    else
+      unset AH_DEVSHELL_SKIP_WORKSPACE_SETUP
+    fi
     if [[ "$restore_nounset" == "1" ]]; then
       set -u
     fi
@@ -655,26 +671,18 @@ ah_project_run_nix_develop_from_environment() (
 )
 
 ah_project_run_nix_develop() {
-  local ref sudo_status
+  local ref
   if [[ "$#" -eq 0 ]]; then
     ah_project_fail "nix develop helper requires a command"
     return 64
   fi
   ref="$(ah_project_develop_ref)"
 
-  if [[ "$(ah_project_effective_uid)" != "0" ]]; then
-    if ah_project_should_sudo_nix; then
-      ah_project_run_nix_develop_from_environment "$ref" "$@"
-      return
-    else
-      sudo_status=$?
-      if [[ "$sudo_status" -gt 1 ]]; then
-        return "$sudo_status"
-      fi
-    fi
-  fi
-
-  ah_project_run_nix develop "$ref" --accept-flake-config --command "$@"
+  # Source the serialized environment in the same unprivileged Bash process
+  # for every command mode. Besides keeping shellHook execution outside the
+  # sudo boundary, this lets the process-bound setup marker resist inherited
+  # caller values without suppressing any other shellHook behavior.
+  ah_project_run_nix_develop_from_environment "$ref" "$@"
 }
 
 ah_project_run_devshell_command() {
@@ -851,10 +859,22 @@ if [[ ! -r "$env_file" ]]; then
   exit 127
 fi
 
+skip_workspace_setup_was_set=0
+skip_workspace_setup_value=""
+if [[ "${AH_DEVSHELL_SKIP_WORKSPACE_SETUP+x}" == "x" ]]; then
+  skip_workspace_setup_was_set=1
+  skip_workspace_setup_value="$AH_DEVSHELL_SKIP_WORKSPACE_SETUP"
+fi
+export AH_DEVSHELL_SKIP_WORKSPACE_SETUP="$BASHPID"
 set +u
 # shellcheck disable=SC1090
 source "$env_file" >/dev/null
 set -u
+if [[ "$skip_workspace_setup_was_set" == "1" ]]; then
+  export AH_DEVSHELL_SKIP_WORKSPACE_SETUP="$skip_workspace_setup_value"
+else
+  unset AH_DEVSHELL_SKIP_WORKSPACE_SETUP
+fi
 export IN_NIX_SHELL="${IN_NIX_SHELL:-cached-ah-agent-devshell}"
 export AH_DEV_MODE="${AH_DEV_MODE:-1}"
 

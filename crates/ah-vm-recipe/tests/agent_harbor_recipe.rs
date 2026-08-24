@@ -2045,29 +2045,16 @@ if [[ "${AH_TEST_EXPECT_NO_NIX:-0}" == "1" ]]; then
   exit 86
 fi
 
-found_command=0
-while [[ "$#" -gt 0 ]]; do
-  if [[ "$1" == "--command" ]]; then
-    shift
-    found_command=1
-    break
-  fi
-  shift
-done
-if [[ "$found_command" != "1" || "$#" -eq 0 ]]; then
-  echo "FAIL: fake nix expected a develop --command invocation" >&2
+if [[ "$#" -ne 3 || "${1:-}" != "print-dev-env" || "${2:-}" != "path:.#ci" || "${3:-}" != "--accept-flake-config" ]]; then
+  echo "FAIL: fake nix expected a bounded print-dev-env realization" >&2
   exit 64
 fi
 
-bash_path="${BASH:-}"
-if [[ "$bash_path" != /* ]]; then
-  bash_path="$(command -v bash)"
-fi
-if [[ "${1:-}" == "bash" ]]; then
-  shift
-  PATH="${AH_TEST_FAKE_DEVSHELL_PATH:?}" exec "$bash_path" "$@"
-fi
-PATH="${AH_TEST_FAKE_DEVSHELL_PATH:?}" exec "$@"
+cat <<'ENV'
+[[ "${AH_DEVSHELL_SKIP_WORKSPACE_SETUP:-}" == "$BASHPID" ]] || return 87
+export PATH="$AH_TEST_FAKE_DEVSHELL_PATH:$PATH"
+export AH_TEST_BOOTSTRAP_UNRELATED_HOOK=preserved
+ENV
 "#;
 
     let bootstrap_cases = [
@@ -2242,6 +2229,8 @@ fn agent_harbor_cached_devshell_wrapper_marks_shell_active() {
     fs::create_dir_all(&home).expect("create fake home");
     fs::write(project.join("flake.nix"), "{}").expect("write fake flake");
     let log_path = temp.path().join("nix.log");
+    let side_effect_log = temp.path().join("workspace-side-effects.log");
+    fs::write(&side_effect_log, "").expect("create workspace side-effect log");
 
     let nix_script = bin_dir.join("nix");
     fs::write(
@@ -2252,6 +2241,10 @@ if [[ "${1:-}" == "print-dev-env" ]]; then
   cat <<'ENV'
 export PATH="/cached/bin:${PATH:-}"
 export PKG_CONFIG_PATH="/cached/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+if [[ "${AH_DEVSHELL_SKIP_WORKSPACE_SETUP:-}" != "$BASHPID" ]]; then
+  printf 'serialized-shell-hook-ran-workspace-setup\n' >> "$AH_TEST_WORKSPACE_SIDE_EFFECT_LOG"
+  return 73
+fi
 ENV
   exit 0
 fi
@@ -2278,7 +2271,9 @@ exit 1
 set -euo pipefail
 source "$1"
 ah_project_install_cached_devshell "$2"
-"$HOME/.local/bin/ah-agent-devshell-exec" bash -c 'printf "shell=%s\nmode=%s\npkg=%s\n" "${IN_NIX_SHELL:-}" "${AH_DEV_MODE:-}" "${PKG_CONFIG_PATH:-}"'
+AH_DEVSHELL_SKIP_WORKSPACE_SETUP=caller-value \
+  "$HOME/.local/bin/ah-agent-devshell-exec" bash -c \
+    'printf "shell=%s\nmode=%s\npkg=%s\nskip=%s\n" "${IN_NIX_SHELL:-}" "${AH_DEV_MODE:-}" "${PKG_CONFIG_PATH:-}" "${AH_DEVSHELL_SKIP_WORKSPACE_SETUP-<unset>}"'
 "#,
         )
         .arg("--")
@@ -2297,41 +2292,58 @@ ah_project_install_cached_devshell "$2"
         .env("AH_AGENT_NIX_DEVSHELL", "lean")
         .env("AH_PROJECT_NIX_USE_SUDO", "0")
         .env("AH_TEST_NIX_LOG", &log_path)
+        .env("AH_TEST_WORKSPACE_SIDE_EFFECT_LOG", &side_effect_log)
         .output()
         .expect("install and run cached devshell wrapper");
 
-    if !output.status.success() {
-        let log = write_test_log(
-            "agent_harbor_cached_devshell_wrapper_marks_shell_active",
-            &output,
-        );
-        panic!(
-            "cached devshell wrapper test failed; full output written to {}",
-            log.display()
-        );
-    }
+    let (evidence_log, evidence_size) = write_test_log_with_artifacts(
+        "agent_harbor_cached_devshell_wrapper_marks_shell_active",
+        &output,
+        &[
+            ("nix-invocations", log_path.as_path()),
+            ("workspace-side-effects", side_effect_log.as_path()),
+        ],
+    );
+    let evidence = format!(
+        "full evidence: {} ({} bytes)",
+        evidence_log.display(),
+        evidence_size
+    );
+    assert!(
+        output.status.success(),
+        "cached devshell wrapper test failed; {evidence}"
+    );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         stdout
             .lines()
             .any(|line| line.strip_prefix("shell=").is_some_and(|value| !value.is_empty())),
-        "cached wrapper must expose a non-empty IN_NIX_SHELL for scripts/nix-env.sh; stdout={stdout:?}"
+        "cached wrapper must expose a non-empty IN_NIX_SHELL for scripts/nix-env.sh; stdout={stdout:?}; {evidence}"
     );
     assert!(
         stdout.contains("mode=1"),
-        "cached wrapper must preserve AH dev-mode paths; stdout={stdout:?}"
+        "cached wrapper must preserve AH dev-mode paths; stdout={stdout:?}; {evidence}"
     );
     assert!(
         stdout.contains("pkg=/cached/pkgconfig"),
-        "cached wrapper must source the cached nix print-dev-env payload; stdout={stdout:?}"
+        "cached wrapper must source the cached nix print-dev-env payload; stdout={stdout:?}; {evidence}"
+    );
+    assert!(
+        stdout.contains("skip=caller-value"),
+        "cached wrapper must restore the caller's marker before executing its command; stdout={stdout:?}; {evidence}"
     );
 
     let log = fs::read_to_string(&log_path).expect("read fake nix log");
     assert_eq!(
         log.lines().filter(|line| line.starts_with("nix ")).count(),
         1,
-        "running through the cached wrapper must not call nix again; log={log:?}"
+        "running through the cached wrapper must not call nix again; log={log:?}; {evidence}"
+    );
+    assert_eq!(
+        fs::read_to_string(&side_effect_log).expect("read workspace side-effect log"),
+        "",
+        "cached commands must source the serialized environment without rerunning workspace setup; {evidence}"
     );
 }
 
@@ -2906,6 +2918,12 @@ fn agent_harbor_project_common_warms_configured_nix_devshell() {
         &nix_script,
         r#"#!/usr/bin/env bash
 printf 'args=%s\n' "$*" >> "$AH_TEST_NIX_LOG"
+if [[ "${1:-}" == "print-dev-env" ]]; then
+  cat <<'ENV'
+[[ "${AH_DEVSHELL_SKIP_WORKSPACE_SETUP:-}" == "$BASHPID" ]] || return 91
+export AH_TEST_WARM_DEVSHELL=1
+ENV
+fi
 "#,
     )
     .expect("write fake nix");
@@ -2954,8 +2972,9 @@ AH_NIX_DEVSHELL=ci ah_project_warm_nix_develop "$2"
     );
     let log = fs::read_to_string(&log_path).expect("read invocation log");
     assert!(
-        log.contains("args=develop path:.#ci --accept-flake-config --command true"),
-        "helper should warm the configured devshell ref; log={log:?}"
+        log.contains("args=print-dev-env path:.#ci --accept-flake-config")
+            && !log.contains("args=develop"),
+        "helper should realize and source the configured devshell without rerunning interactive setup; log={log:?}"
     );
 }
 
@@ -2993,6 +3012,12 @@ fn agent_harbor_project_common_runs_nix_as_current_user_with_global_nix_state() 
   printf 'home=%s\n' "${HOME:-}"
   printf 'args=%s\n' "$*"
 } >> "$AH_TEST_NIX_LOG"
+if [[ "${1:-}" == "print-dev-env" ]]; then
+  cat <<'ENV'
+[[ "${AH_DEVSHELL_SKIP_WORKSPACE_SETUP:-}" == "$BASHPID" ]] || return 91
+export AH_TEST_UNRELATED_SHELL_HOOK_VALUE=preserved
+ENV
+fi
 "#,
     )
     .expect("write fake nix");
@@ -3015,7 +3040,9 @@ exit 42
             r#"
 set -euo pipefail
 source "$1"
-ah_project_run_nix_develop true
+AH_DEVSHELL_SKIP_WORKSPACE_SETUP=caller-value \
+  ah_project_run_nix_develop bash -c \
+    'printf "command_marker=%s unrelated=%s\n" "${AH_DEVSHELL_SKIP_WORKSPACE_SETUP-<unset>}" "${AH_TEST_UNRELATED_SHELL_HOOK_VALUE-<unset>}" >> "$AH_TEST_NIX_LOG"'
 "#,
         )
         .arg("--")
@@ -3058,8 +3085,13 @@ ah_project_run_nix_develop true
         "helper must not switch to sudo when multi-user Nix state is present; log={log:?}"
     );
     assert!(
-        log.contains("args=develop path:. --accept-flake-config --command true"),
-        "helper should preserve nix arguments; log={log:?}"
+        log.contains("args=print-dev-env path:. --accept-flake-config")
+            && !log.contains("args=develop"),
+        "helper should realize the environment directly as the current user; log={log:?}"
+    );
+    assert!(
+        log.contains("command_marker=caller-value unrelated=preserved"),
+        "helper should restore the caller marker while retaining unrelated shellHook behavior; log={log:?}"
     );
 }
 
@@ -3829,9 +3861,10 @@ fi
 env_file="${env_files[0]}"
 env_owner="$(stat -c '%u' -- "$env_file" 2>/dev/null || stat -f '%u' "$env_file")"
 env_mode="$(stat -c '%a' -- "$env_file" 2>/dev/null || stat -f '%Lp' "$env_file")"
-printf 'hook|privileged=%s|uid=%s|home=%s|env_owner=%s|env_mode=%s\n' \
-  "${AH_TEST_PRIVILEGED_CONTEXT:-0}" "$(id -u)" "${HOME:-}" "$env_owner" "$env_mode" >> "$AH_TEST_NIX_LOG"
-if [[ "${AH_TEST_PRIVILEGED_CONTEXT:-0}" != "0" || "$HOME" != "$AH_TEST_STAGE_HOME" || "$env_owner" != "$(id -u)" || "$env_mode" != "600" ]]; then
+printf 'hook|privileged=%s|uid=%s|home=%s|env_owner=%s|env_mode=%s|marker=%s|bashpid=%s\n' \
+  "${AH_TEST_PRIVILEGED_CONTEXT:-0}" "$(id -u)" "${HOME:-}" "$env_owner" "$env_mode" \
+  "${AH_DEVSHELL_SKIP_WORKSPACE_SETUP-<unset>}" "$BASHPID" >> "$AH_TEST_NIX_LOG"
+if [[ "${AH_TEST_PRIVILEGED_CONTEXT:-0}" != "0" || "$HOME" != "$AH_TEST_STAGE_HOME" || "$env_owner" != "$(id -u)" || "$env_mode" != "600" || "${AH_DEVSHELL_SKIP_WORKSPACE_SETUP:-}" != "$BASHPID" ]]; then
   return 92
 fi
 printf '[diff "ah-spell-driver"]\n\tcommand = cspell\n' > "$AH_TEST_PROJECT/.git/config"
@@ -3917,8 +3950,8 @@ exec "$@"
     let command_script = bin_dir.join("ah-test-command");
     fs::write(
         &command_script,
-        r#"#!/usr/bin/env bash
-printf 'command|privileged=%s|uid=%s\n' "${AH_TEST_PRIVILEGED_CONTEXT:-0}" "$(id -u)" >> "$AH_TEST_NIX_LOG"
+r#"#!/usr/bin/env bash
+printf 'command|privileged=%s|uid=%s|marker=%s\n' "${AH_TEST_PRIVILEGED_CONTEXT:-0}" "$(id -u)" "${AH_DEVSHELL_SKIP_WORKSPACE_SETUP-<unset>}" >> "$AH_TEST_NIX_LOG"
 for arg in "$@"; do
   printf 'command-arg=%s\n' "$arg" >> "$AH_TEST_NIX_LOG"
 done
@@ -4013,6 +4046,7 @@ fi
         .env("AH_TEST_PROJECT", &project)
         .env("AH_TEST_REALIZATION_STATUS_FILE", &realization_status_file)
         .env("AH_TEST_STAGE_HOME", &home)
+        .env("AH_DEVSHELL_SKIP_WORKSPACE_SETUP", "caller-value")
         .env("AH_PROJECT_EFFECTIVE_UID_FOR_TEST", "605")
         .env("AH_PROJECT_NIX_GLOBAL_STATE_DIR", &nix_state_dir)
         .env(
@@ -4184,6 +4218,7 @@ fi
     );
     assert!(
         invocations.contains("command|privileged=0")
+            && invocations.contains("marker=caller-value")
             && invocations.contains("command-arg=argument with spaces")
             && invocations.contains("command-arg=literal $(touch should-not-exist)"),
         "requested argv must reach the unprivileged command without re-parsing; invocations={invocations:?}; {evidence}"

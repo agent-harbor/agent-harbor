@@ -629,10 +629,17 @@
         # to be available in standard FHS paths, but NixOS doesn't use FHS.
         export LD_LIBRARY_PATH="${pkgs.stdenv.cc.cc.lib}/lib:''${LD_LIBRARY_PATH:-}"
 
-        # Install git pre-commit hooks using prek (Rust-based pre-commit alternative)
-        # The .pre-commit-config.yaml is manually maintained for cross-platform compatibility.
-        # This uses `language: system` hooks that rely on tools being in PATH.
-        prek install --install-hooks 2>/dev/null || true
+        # `nix print-dev-env` serializes and evaluates shellHook when its output
+        # is sourced. Agent Harbor's VM starting-point command wrapper marks the
+        # exact Bash process doing that evaluation, so mutable workspace setup
+        # remains exclusive to ordinary shell entry. Matching BASHPID prevents
+        # a caller's inherited marker from suppressing interactive setup.
+        if [[ "''${AH_DEVSHELL_SKIP_WORKSPACE_SETUP:-}" != "$BASHPID" ]]; then
+          # Install git pre-commit hooks using prek (Rust-based pre-commit alternative)
+          # The .pre-commit-config.yaml is manually maintained for cross-platform compatibility.
+          # This uses `language: system` hooks that rely on tools being in PATH.
+          prek install --install-hooks 2>/dev/null || true
+        fi
 
         # Set default license for addlicense tool
         export ADDLICENSE_LICENSE="AGPL-3.0-only"
@@ -650,17 +657,19 @@
             ""
         }"
 
-        # Spell config
-        just setup-git-spell
+        if [[ "''${AH_DEVSHELL_SKIP_WORKSPACE_SETUP:-}" != "$BASHPID" ]]; then
+          # Spell config
+          just setup-git-spell
 
-        # Seed lychee link checker cache with known-good URLs.
-        # The .lycheecache file cannot be committed to git because:
-        # 1. The pre-commit hook runs lychee with --cache, which updates the cache file
-        # 2. Pre-commit detects this modification and fails with "files were modified by this hook"
-        # 3. Cache entries include timestamps that change on every run, causing constant diffs
-        # Instead, we maintain .lychee-known-good-urls (committed) and seed the local cache on setup.
-        # Run `just md-links` after this to fully populate the cache (~20s).
-        just lychee-seed-cache
+          # Seed lychee link checker cache with known-good URLs.
+          # The .lycheecache file cannot be committed to git because:
+          # 1. The pre-commit hook runs lychee with --cache, which updates the cache file
+          # 2. Pre-commit detects this modification and fails with "files were modified by this hook"
+          # 3. Cache entries include timestamps that change on every run, causing constant diffs
+          # Instead, we maintain .lychee-known-good-urls (committed) and seed the local cache on setup.
+          # Run `just md-links` after this to fully populate the cache (~20s).
+          just lychee-seed-cache
+        fi
 
         # Playwright setup (use Nix-provided browsers, skip runtime downloads)
         export PLAYWRIGHT_BROWSERS_PATH="${pkgs.playwright-driver.browsers}"
