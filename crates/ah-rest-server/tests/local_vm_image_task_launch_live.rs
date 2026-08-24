@@ -926,6 +926,7 @@ fn create_live_task_request(
     from_snapshot: String,
 ) -> CreateTaskRequest {
     CreateTaskRequest {
+        budget: None,
         org_id: None,
         project_id: Some("live-local-vm-task-launch".to_string()),
         prompt: "live local-VM image task launch".to_string(),

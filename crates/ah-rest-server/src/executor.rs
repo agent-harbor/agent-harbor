@@ -483,6 +483,7 @@ fn remote_rest_create_task_request_for_session(
     };
 
     Ok(CreateTaskRequest {
+        budget: None,
         org_id: session.org_id.clone(),
         project_id: session.project_id.clone(),
         prompt: session.task.prompt.clone(),
@@ -8467,6 +8468,7 @@ mod tests {
     async fn recorder_session_events_are_persisted_and_broadcast() -> anyhow::Result<()> {
         let store = Arc::new(InMemorySessionStore::new());
         let request = CreateTaskRequest {
+            budget: None,
             org_id: None,
             project_id: None,
             prompt: "verify recorder events".into(),
@@ -8588,6 +8590,7 @@ mod tests {
 
         let store = Arc::new(InMemorySessionStore::new());
         let request = CreateTaskRequest {
+            budget: None,
             org_id: None,
             project_id: None,
             prompt: "verify thought linkification".into(),
@@ -8774,6 +8777,7 @@ mod tests {
 
         let store = Arc::new(InMemorySessionStore::new());
         let request = CreateTaskRequest {
+            budget: None,
             org_id: None,
             project_id: None,
             prompt: "verify terminal linkification".into(),
@@ -8970,6 +8974,7 @@ mod tests {
     async fn recorder_register_runner_session_events_are_persisted() -> anyhow::Result<()> {
         let store = Arc::new(InMemorySessionStore::new());
         let request = CreateTaskRequest {
+            budget: None,
             org_id: None,
             project_id: None,
             prompt: "verify runner registration".into(),
@@ -9076,6 +9081,7 @@ mod tests {
         let db = Arc::new(Database::open_in_memory().await?);
         let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let request = CreateTaskRequest {
+            budget: None,
             org_id: None,
             project_id: None,
             prompt: "verify stop task".into(),
@@ -9560,6 +9566,7 @@ mod tests {
 
     fn make_request() -> CreateTaskRequest {
         CreateTaskRequest {
+            budget: None,
             org_id: None,
             project_id: None,
             prompt: "hello".into(),
@@ -11362,6 +11369,7 @@ mod tests {
 
         // Build a CreateTaskRequest similar to what the REST handler receives.
         let request = CreateTaskRequest {
+            budget: None,
             org_id: None,
             project_id: None,
             prompt: "e2e starting point integration test".into(),
@@ -11570,6 +11578,7 @@ mod tests {
         runtime_type: RuntimeType,
     ) -> CreateTaskRequest {
         CreateTaskRequest {
+            budget: None,
             org_id: None,
             project_id: None,
             prompt: "m64 image-backed starting point launch".into(),

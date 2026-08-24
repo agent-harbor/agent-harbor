@@ -389,6 +389,7 @@ async fn get_sessions_with_token(
 
 fn sample_task_request(org_id: &str, prompt: &str) -> CreateTaskRequest {
     CreateTaskRequest {
+        budget: None,
         org_id: Some(org_id.to_string()),
         project_id: None,
         prompt: prompt.to_string(),

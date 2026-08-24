@@ -102,6 +102,7 @@ async fn wait_for_health(base_url: &str) {
 
 fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
     CreateTaskRequest {
+        budget: None,
         org_id: None,
         project_id: None,
         prompt: prompt.to_string(),

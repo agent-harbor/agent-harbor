@@ -1946,6 +1946,7 @@ impl RestClient {
 
         // Create the draft request
         let draft_request = CreateTaskRequest {
+            budget: None,
             org_id: None,
             project_id: None,
             prompt: description.to_string(),

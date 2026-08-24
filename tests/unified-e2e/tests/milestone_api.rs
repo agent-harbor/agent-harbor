@@ -127,6 +127,7 @@ fn init_git_repo(dir: &Path) {
 /// Returns the session_id from the response.
 async fn create_task_via_rest(rest_client: &RestClient, workspace_path: &Path) -> String {
     let request = CreateTaskRequest {
+        budget: None,
         org_id: None,
         project_id: None,
         prompt: "Test milestone progress API".to_string(),

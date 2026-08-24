@@ -88,6 +88,7 @@ impl TaskController for RecordingController {
 
 fn make_task_request() -> CreateTaskRequest {
     CreateTaskRequest {
+        budget: None,
         org_id: None,
         project_id: None,
         prompt: "session join stage4".into(),

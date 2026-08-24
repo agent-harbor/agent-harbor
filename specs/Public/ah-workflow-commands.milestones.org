@@ -3309,7 +3309,7 @@ are listed under Implementation Notes.
 
 *** Open items found while implementing M17
 - [ ] A =usd= ceiling is REFUSED, not enforced. =BudgetUnit::Usd= exists because the wire contract names it, but declaring one is a 400 at task creation with the reason spelled out: there is no per-model price table in this deployment, and a blended rate invented in =budget.rs= would report a spend figure nobody could reconcile against an invoice. Enforcement in tokens is complete. Whoever adds pricing owns this.
-- [ ] The ceiling rides in the create-task =labels= map (=agentHarbor.budgetTotal=), not in a typed field on =CreateTaskRequest=. That is the established extension point in this exact handler — =agentHarbor.taskTitle= and =agentHarbor.executorId= are read the same way — and it is validated at creation rather than trusted. The reason it is not typed is mechanical and worth recording: =CreateTaskRequest= derives no =Default= and is built as a struct literal in 66 files, so one typed field is a 66-file diff against a 900-line change. Promoting it is a clean follow-up, not a correctness gap. ONE hole the M17 verification pass found in it, and the reason the follow-up is worth filing rather than merely noting: "a malformed ceiling is refused" does not cover a MISSPELLED one. =BudgetCeiling::from_labels= returns =Ok(None)= for a key it does not recognise, so a caller who typos =agentHarbor.budgetTotal= gets an UNCAPPED task and is told nothing — the exact "asked for a bound and did not get one" failure the refusal path exists to prevent, arriving through the one door the refusal path cannot see. A typed field closes it by construction; until then nothing does.
+- [X] The ceiling rides in the create-task =labels= map (=agentHarbor.budgetTotal=), not in a typed field on =CreateTaskRequest=. That is the established extension point in this exact handler — =agentHarbor.taskTitle= and =agentHarbor.executorId= are read the same way — and it is validated at creation rather than trusted. The reason it is not typed is mechanical and worth recording: =CreateTaskRequest= derives no =Default= and is built as a struct literal in 66 files, so one typed field is a 66-file diff against a 900-line change. Promoting it is a clean follow-up, not a correctness gap. ONE hole the M17 verification pass found in it, and the reason the follow-up is worth filing rather than merely noting: "a malformed ceiling is refused" does not cover a MISSPELLED one. =BudgetCeiling::from_labels= returns =Ok(None)= for a key it does not recognise, so a caller who typos =agentHarbor.budgetTotal= gets an UNCAPPED task and is told nothing — the exact "asked for a bound and did not get one" failure the refusal path exists to prevent, arriving through the one door the refusal path cannot see. A typed field closes it by construction; until then nothing does. CLOSED BY M27: the ceiling is now =CreateTaskRequest.budget= (=ah_rest_api_contract::TaskBudget=), the struct-literal churn was paid across 86 files, and the misspelled-key hole is refused at three doors — =deny_unknown_fields= on the object, =budget::refuse_unknown_agent_harbor_labels= on the label namespace generally, and a near-miss guard on the top-level field name. =from_labels= survives only as the read-back of what the daemon itself stamps, where an unrecognised key cannot be a caller's typo.
 - [ ] The per-role estimates in =budget::role_estimate_tokens= are declared, not measured. They are deliberately generous — an UNDER-estimate lets a task admit work it cannot pay for and discover the overrun after the money is gone, while an over-estimate merely defers work that settlement re-admits. Nobody has profiled a real campaign against them.
 - [ ] An ask is charged an ESTIMATE, and it is labelled as one (=ask.budgetTokens= on the ask's recorded session). A browser-driven fan-out reports no token counts, so there is nothing to measure; the figure admission checks and the figure recorded can differ, because the first is per REQUESTED provider and the second per provider that actually ANSWERED.
 
@@ -3347,7 +3347,12 @@ the over-admission is BOUNDED by one reservation per racing caller and
 never kills anything in flight, whereas the incremental ledger's failure
 mode — a reservation stranded forever, a campaign that stops admitting
 work with nothing to show an operator — is unbounded in time and
-invisible. Serialising admission per task would close it.
+invisible. Serialising admission per task would close it. CLOSED BY M27:
+=handlers::sdk::admission_lock= is a per-task mutex held across
+read-snapshot-then-create, taken in =create_sub_session= so both
+=spawnSession= and the graph scheduler go through it. The property no
+longer holds by inheritance from =loop_state_lock=, and the residual
+cross-PROCESS bound is stated at the lock rather than left implicit.
 
 *The cost is per ADMISSION, not per pass.* =task_budget_snapshot_for=
 reads one event log per session of the task, and it runs on every
@@ -3360,7 +3365,11 @@ session, with no cap, cache or checkpoint behind it. The N+1 is
 avoidable with an API that already exists:
 =SessionStore::get_session_events_batch=, which the budget does not yet
 use. That is the honest trade and it is stated here so a future author
-who finds it hot knows exactly what to reach for.
+who finds it hot knows exactly what to reach for. CLOSED BY M27: both
+=task_budget_snapshot_for= and =advance_graph='s observation sweep now
+use it, so O(N + K·N) individual loads is O(1 + K) calls. The
+per-admission re-read stays — it is what lets the second node in a batch
+see the first node's fresh reservation.
 
 **** One entrance to the failure table, one meaning for =deferred=
 The M16 defect was not the routing line, it was that two different facts
@@ -5132,9 +5141,18 @@ exited with exit code 128)= and belong to whoever owns that change.
 
 ** M27: the spend ceiling is a typed field, and an unreadable one is fatal
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: M17
 :END:
+
+*Status.* Every deliverable and every verification bullet is met and
+run. The ceiling is a typed field, an unreadable one refuses the task at
+three separate doors, the N+1 is gone on both the =GET /budget= and the
+=advance_graph= paths, and admission owns its own lock — the concurrent
+race is now genuinely closed within a process rather than judged
+acceptable, and the residual cross-PROCESS bound is stated at the lock.
+Every new test was shown to FAIL before its fix; the discriminating runs
+are listed under Implementation Notes, with the observed output.
 
 M17 built admission and it holds. The M17 verification pass then found
 the ceiling's ENTRY is unsound in a way admission cannot see.
@@ -5174,16 +5192,113 @@ rather than incidental, because the property currently holds by
 inheritance and nothing would notice if =loop_state_lock= moved.
 
 *** Deliverables
-- [ ] The spend ceiling is a TYPED field on =CreateTaskRequest=, not a label. The 66-file struct-literal churn is the cost of the milestone, not a reason to defer again
-- [ ] An unparseable or unrecognized budget key is FATAL at task creation, not =Ok(None)=. A ceiling that cannot be read must refuse the task rather than uncap it
-- [ ] Unknown =agentHarbor.*= label keys are refused generally, not just the budget one — the silent-ignore behaviour is the mechanism, and the budget key is one instance of it
-- [ ] =GET /budget= and admission use =SessionStore::get_session_events_batch= rather than an N+1 sweep
-- [ ] The serialization admission relies on is EXPLICIT and budget-owned, not inherited from =loop_state_lock=; or the bounded over-admission is documented as intended with the bound stated
+- [X] The spend ceiling is a TYPED field on =CreateTaskRequest=, not a label — =ah_rest_api_contract::TaskBudget= (=unit=, =total=), with =BudgetUnit= moved into the contract crate so the unit a caller DECLARES and the unit =GET /budget= REPORTS are one type rather than two that could diverge. The struct-literal churn was paid: 86 files, one =budget: None,= line each, and =TaskBudget= carries =deny_unknown_fields= so a misspelling INSIDE the object (={"totl": 250000}=) is a =400= rather than a ceiling of nothing
+- [X] An unparseable or unrecognized budget key is FATAL at task creation, not =Ok(None)=. =BudgetCeiling::from_request= returns =Ok(None)= for exactly one input — no =budget= object at all — and =Err= for every other shape it cannot read. =from_labels= survives, demoted to a READ-BACK of the labels the daemon itself stamps, and documented as safe there for the reason it was unsafe at the entrance: there is no caller whose typo it could swallow
+- [X] Unknown =agentHarbor.*= label keys are refused generally — =budget::refuse_unknown_agent_harbor_labels= against =KNOWN_AGENT_HARBOR_LABELS=. The allowlist was built from what clients actually send (=taskTitle=, =executorId=, =taskId=, =branchId=, =source=, both spellings each — vscode, emacs, nvim and the web UI were read for it, not guessed), and the old budget spellings get their OWN refusal pointing at the typed field, because "unknown key" would send a caller one release behind looking for a typo they did not make. A third door was closed with it: =looks_like_a_misspelled_budget_field= reads the raw body and refuses a top-level key that was aiming at =budget= and missed, since serde drops unknown fields on =CreateTaskRequest= and =budgt= is the same silent uncapping one level up
+- [X] =GET /budget= and admission use =SessionStore::get_session_events_batch= — =task_budget_snapshot_for=, and =advance_graph='s observation sweep with it. The per-ADMISSION re-read stays deliberately (it is what lets the second node in a batch see the first node's fresh reservation without a budget lock); the N inside each of them is gone, so O(N + K·N) individual loads becomes O(1 + K) calls. A failed batch falls back to the per-session reads M17 used rather than to "no events": reporting zero spend for a task whose logs could not be read would UNCAP it in effect
+- [X] The serialization is EXPLICIT and budget-owned — =handlers::sdk::admission_lock=, a per-TASK mutex held across read-snapshot-then-create in =create_sub_session=, which both =spawnSession= and the graph scheduler go through. Lock order is =loop_state_lock= → =admission_lock= on the graph path and never the reverse. The bound that remains is stated at the lock rather than left to be rediscovered: it is in-process, so two daemons serving one task still race, over-admitting by one reservation per racing process, and nothing in flight is ever killed
 
 *** Verification
-- [ ] SECURITY test: a task created with a MISSPELLED budget key is refused. It must fail before the fix — under M17 it produces an uncapped task, so a test that merely passes proves nothing
-- [ ] Test: an unknown =agentHarbor.*= key is refused, so a future typed field cannot regress to silent-ignore
-- [ ] Test: the typed ceiling round-trips through create-task and =GET /budget= reports it
-- [ ] Performance test: =GET /budget= on a task with many sessions issues a bounded number of event-log reads, asserted on the read count rather than on wall-clock, which would be flaky under contention
-- [ ] Test: two concurrent =spawnSession= calls against a ceiling with room for one admit at most one, OR the bounded over-admission is asserted at its stated bound
-- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+All RUN. =sdk_budget= 17/17, =budget::= unit tests 15/15,
+=complete_rest_task_operational_reads= green,
+=ah-rest-api-contract= 241/241.
+
+FULL =ah-rest-server= REGRESSION: **1768 run, 1757 passed, 11 failed** —
+all 11 pre-existing and none of them this milestone's: the 8
+=hosted_boot_pg= / =hosted_rls_boot= "DATABASE_URL must name the real
+ephemeral PostgreSQL" refusals M16 and M17 both recorded, plus 3
+=failed to unpack tree object ... git exited with exit code: 128=
+failures from the upstream starting-points breakage
+(=auto_snapshot::tests::automatic_snapshot_diff_captures_*=,
+=e2e_starting_points_rest_workflow=). =ah-cli= / =ah-rest-client= /
+=ah-core= together: **3229 run, 3206 passed, 23 failed**, all 23 in the
+same pre-existing set (4 =in_vm_local_services=, 1
+=proxied_vm_selected_claude_*=, 2 =sandbox_workspace_agentfs_windows=,
+16 =starting_points_*= / =gc_starting_points= /
+=workspace_prepare_tests=). Zero regressions.
+=cargo clippy --no-deps -p ah-rest-server -p ah-rest-api-contract
+--all-targets -- -D warnings= is clean.
+- [X] SECURITY test: a task created with a MISSPELLED budget key is refused — =sdk_budget::a_misspelled_budget_key_is_refused_rather_than_uncapping_the_task=, and =budget::tests::a_misspelled_budget_label_key_is_refused_rather_than_uncapping_the_task= at the unit. It covers BOTH doors a misspelling arrives through (a typo'd =agentHarbor.*= label, and a near-miss of the typed field name) and carries a CONTROL — a correctly spelled ceiling is created and =GET /budget= reports it — so a server that refused every create-task could not pass it. Shown to fail: see the discriminating runs below, where the observed pre-fix result is =201 CREATED= with an uncapped task
+- [X] Test: an unknown =agentHarbor.*= key is refused — =sdk_budget::an_unknown_agent_harbor_label_is_refused=, with its own control asserting the keys real clients send (=taskTitle=, =taskId=, =source=, both spellings) are still =201=, and that labels OUTSIDE the daemon's namespace stay open, because that namespace is a user annotation surface and refusing it would be refusing the feature
+- [X] Test: the typed ceiling round-trips through create-task and =GET /budget= reports it — =sdk_budget::the_typed_ceiling_round_trips_through_create_task_and_get_budget=, driven over the raw wire at both ends, including the omitted-=unit= case (tokens is the default and the report SAYS so rather than leaving a client to assume it)
+- [X] Performance test: =GET /budget= issues a bounded number of event-log reads — =sdk_budget::get_budget_issues_a_bounded_number_of_event_log_reads=, asserted on the READ COUNT through a counting =SessionStore= decorator, never on wall-clock. It measures two tasks differing only in session count (1 vs 8) and asserts per-session reads = 0 and batched reads = 1 for BOTH, plus that the count does not move between them — a bound rather than a magic number, so it survives the harness gaining a session. The decorator delegates all 28 trait methods rather than letting the defaults stand in, so it measures the server that ships
+- [X] Test: two concurrent =spawnSession= calls against a ceiling with room for one admit exactly one — =sdk_budget::two_concurrent_spawns_against_room_for_one_admit_exactly_one=. The stronger form of the bullet: with the lock the answer is one admitted and one =429=, not "at most one". It also asserts nothing was killed to make room (exactly one reviewer session exists), and the cross-process bound the lock does NOT close is documented at =admission_lock= rather than asserted, because an in-process test cannot exercise it
+- [X] Scenario-driven only — no real provider (campaign test policy, M14). Same seam M17 established: =DefaultServerDependencies::new_read_only=, sessions driven by pushing status and =turn_complete= EVENTS through the store. No provider, executor or agent is reached
+
+*** Implementation Notes
+
+**** The entrance is closed at three doors, because there are three
+=budget= is a typed field, which closes the shape of the ceiling. It does
+not close the NAME of the thing carrying it, and that is where M17's
+defect actually lived. Three refusals, each for a different door:
+
+1. =TaskBudget= is =deny_unknown_fields=, so ={"budget": {"totl": 250000}}=
+   is a =400=. Without it the object deserializes with =total= defaulted
+   away and the task runs uncapped.
+2. =refuse_unknown_agent_harbor_labels= refuses any unrecognised key in
+   the daemon's own label namespace. This is the GENERAL form of the
+   defect rather than a special case of it: silent-ignore is the
+   mechanism, and the next author to reach for =labels= as an extension
+   point inherits a namespace that refuses what it does not understand.
+3. =looks_like_a_misspelled_budget_field= reads the raw create-task body
+   and refuses a top-level key within edit distance 2 of =budget=, or
+   containing it. The whole request is deliberately NOT
+   =deny_unknown_fields=: several generations of client send fields this
+   server has since dropped, and turning every one of those into a =400=
+   is a compatibility break with nothing to do with spend. The heuristic
+   is kept honest by
+   =known_top_level_field_names_do_not_trip_the_budget_guard=, which runs
+   every real field of =CreateTaskRequest= through it — a future field
+   named =budge= fails THERE rather than becoming a =400= nobody can
+   explain.
+
+**** The ceiling still lives on the session labels; only its entrance moved
+=BudgetCeiling::stamp_into= writes the validated ceiling onto the labels
+every session of the task carries, and =GET /budget= reads it back off
+them. That is M17's durability property and it was worth keeping: a
+campaign that lost its ceiling on a daemon restart would become uncapped
+exactly when a long run is most expensive. The labels are now
+server-WRITTEN and caller-REFUSED, so the read-back cannot be fed a value
+nobody authorized, and =create_sub_session= still refuses a spawn
+carrying one for the reason it always did — the read-back is off session
+labels, so an unrefused spawn label would genuinely RAISE the budget.
+
+**** Every new test was shown to FAIL before its fix
+Each run below is the suite with ONE change reverted, and the observed
+output is quoted rather than summarised.
+
+1. =refuse_unknown_agent_harbor_labels= not called from =create_task=
+   (the M17 silent-ignore): =sdk_budget::an_unknown_agent_harbor_label_is_refused=
+   FAILED =left: 201, right: 400=, and
+   =a_misspelled_budget_key_is_refused_rather_than_uncapping_the_task=
+   FAILED on =agentHarbor.budgetTotl= with =left: 201, right: 400= —
+   the response body in the failure is a created task with a queued
+   session, which is the M17 behaviour exactly: the caller asked for a
+   bound, got a =201=, and has no ceiling.
+2. The near-miss guard alone reverted (label refusal restored):
+   =a_misspelled_budget_key_is_refused_rather_than_uncapping_the_task=
+   FAILED on =budgt= with =left: 201, right: 400=. So the two guards are
+   independent — neither is carrying the other.
+3. =BudgetCeiling::from_request= with its validation removed:
+   =an_unusable_ceiling_is_refused_at_task_creation= FAILED on the
+   =negative= case with =left: 201, right: 400=, and
+   =budget::tests::a_typed_ceiling_that_cannot_be_read_refuses_the_task=
+   FAILED with =a total of -1 must refuse the task, not uncap it:
+   Ok(Some(BudgetCeiling { unit: Tokens, total: Some(-1.0) }))=.
+4. =deny_unknown_fields= removed from =TaskBudget=:
+   =a_misspelled_field_inside_the_budget_object_is_fatal= FAILED.
+5. =stamp_into= made a no-op:
+   =the_typed_ceiling_round_trips_through_create_task_and_get_budget=
+   FAILED with the budget reporting
+   ={"unit":"tokens","total":null,...}= — =left: Null, right: 321000.0=.
+   The typed field alone is not enough; it has to be made durable.
+6. =task_budget_snapshot_for= and =advance_graph= reverted to per-session
+   reads: =get_budget_issues_a_bounded_number_of_event_log_reads= FAILED
+   with =left: 2, right: 0= on the SMALL task — the N+1 is visible at
+   N=2, which is what makes the assertion a bound rather than a
+   threshold.
+7. =admission_lock= not taken:
+   =two_concurrent_spawns_against_room_for_one_admit_exactly_one= FAILED
+   with =left: 2, right: 1=. The race is real and reproducible, not
+   theoretical — both concurrent spawns were admitted against a ceiling
+   with room for one.

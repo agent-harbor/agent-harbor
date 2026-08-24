@@ -1643,6 +1643,7 @@ mod tests {
 
     fn resume_test_request() -> CreateTaskRequest {
         CreateTaskRequest {
+            budget: None,
             org_id: None,
             project_id: None,
             prompt: "durable resume identity".to_string(),

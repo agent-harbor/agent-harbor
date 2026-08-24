@@ -2522,6 +2522,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
     };
 
     let request = CreateTaskRequest {
+        budget: None,
         org_id: None,
         project_id: None,
         prompt: scenario_prompt,

@@ -792,6 +792,31 @@ fn request_claims_server_owned_provider_provenance(body: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
+/// A top-level create-task key that was aiming at `budget` and missed (M27).
+///
+/// The typed `budget` field closes the misspelling door for everything inside
+/// the object and `refuse_unknown_agent_harbor_labels` closes it for the label
+/// namespace. This closes the one that is left: serde drops unknown fields on
+/// `CreateTaskRequest`, so `{"budgt": {...}}` deserializes cleanly into an
+/// UNCAPPED task — the same silent-ignore failure, one level up.
+///
+/// Read off the raw body rather than solved with `deny_unknown_fields` on the
+/// whole request: several generations of client send fields this server has
+/// since dropped, and turning every one of those into a `400` is a
+/// compatibility break with nothing to do with spend. The rule is therefore
+/// narrow and names exactly what it protects.
+fn misspelled_budget_field_in(body: &[u8]) -> Option<String> {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|body| body.as_object().cloned())
+        .and_then(|object| {
+            object
+                .keys()
+                .find(|key| crate::budget::looks_like_a_misspelled_budget_field(key))
+                .cloned()
+        })
+}
+
 // =============================================================================
 // Task Endpoints
 // =============================================================================
@@ -845,6 +870,13 @@ pub async fn create_task(
             "llmProvider.apiKeyIsPlaceholder is server-managed and cannot be supplied by a task caller"
                 .to_string(),
         ));
+    }
+    if let Some(key) = misspelled_budget_field_in(&body_bytes) {
+        return Err(ServerError::BadRequest(format!(
+            "unknown field '{key}'. The spend ceiling is the typed field \"budget\": {{ \"total\": \
+             <number>, \"unit\": \"tokens\" }}. Ignoring a near-miss would create an UNCAPPED task \
+             and tell the caller nothing, which is the failure the ceiling exists to prevent"
+        )));
     }
     let request: CreateTaskRequest = serde_json::from_slice(&body_bytes).map_err(|e| {
         tracing::error!(error = %e, body_len = body_bytes.len(), "Failed to deserialize CreateTaskRequest");
@@ -941,6 +973,29 @@ pub async fn create_task(
         return Err(ServerError::BadRequest(
             "Prompt cannot be empty".to_string(),
         ));
+    }
+
+    // The spend ceiling is SET HERE and nowhere else
+    // (`Task-Orchestration-SDK.md` §"Spend budget"; M17 built it, M27 moved its
+    // entrance). It arrives as the TYPED `budget` field, is validated before any
+    // side effect, and is then STAMPED onto `labels` so every session created
+    // below carries a copy — which is how `GET /tasks/{id}/budget` reads it back
+    // without a second store, and how it survives a daemon restart.
+    //
+    // The order matters and is the point of M27. An unrecognised
+    // `agentHarbor.*` key is refused BEFORE the ceiling is read, so a caller who
+    // typo'd the old `agentHarbor.budgetTotal` label gets a `400` rather than an
+    // UNCAPPED task. Under M17 that typo produced a task with no ceiling and no
+    // warning: admission cannot tell "uncapped" from "the ceiling you asked for
+    // was dropped", so every other guard stayed sound and none of them fired.
+    crate::budget::refuse_unknown_agent_harbor_labels(&request.labels)
+        .map_err(ServerError::BadRequest)?;
+    let ceiling =
+        crate::budget::BudgetCeiling::from_request(request.budget.as_ref()).map_err(|detail| {
+            ServerError::BadRequest(format!("the task's spend ceiling is unusable: {detail}"))
+        })?;
+    if let Some(ceiling) = ceiling.as_ref() {
+        ceiling.stamp_into(&mut request.labels);
     }
 
     // Configurable Sudo Broker (M6): fold a top-level `sudo` config into the
@@ -1151,20 +1206,6 @@ pub async fn create_task(
     } else {
         None
     };
-
-    // The spend ceiling is SET HERE and nowhere else
-    // (`Task-Orchestration-SDK.md` §"Spend budget", M17). It rides in `labels`,
-    // the same create-task extension point `agentHarbor.taskTitle` and
-    // `agentHarbor.executorId` use, and every session created below carries a
-    // copy — which is how `GET /tasks/{id}/budget` reads it back without a
-    // second store, and how it survives a daemon restart.
-    //
-    // Validated before any side effect: a caller who asked for a bound and got
-    // an unusable label would be told the opposite of the truth, and would
-    // discover it only when the run cost more than they authorized.
-    crate::budget::BudgetCeiling::from_labels(&request.labels).map_err(|detail| {
-        ServerError::BadRequest(format!("the task's spend ceiling is unusable: {detail}"))
-    })?;
 
     // Generate a unique task ID (used as a logical grouping for sessions)
     let task_id = uuid::Uuid::new_v4().to_string();

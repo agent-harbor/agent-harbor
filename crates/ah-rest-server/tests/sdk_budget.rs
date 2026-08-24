@@ -23,16 +23,29 @@
 //! the status and `turn_complete` EVENTS a real executor pushes, which is the
 //! same seam M16's graph tests use (campaign test policy, M14).
 
-use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
-
-use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
-use ah_rest_api_contract::{
-    CreateTaskRequest, CreateTaskResponse, OutputConfig, RepoConfig, RepoMode, RuntimeConfig,
-    RuntimeType, SessionEvent, SessionStatus,
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+    },
+    time::Duration,
 };
+
+use ah_core::observed_events::ObservedEventTimeline;
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_local_db::TaskLaunchParamsRecord;
+use ah_rest_api_contract::{
+    BudgetUnit, CreateTaskRequest, CreateTaskResponse, OutputConfig, RepoConfig, RepoMode,
+    RuntimeConfig, RuntimeType, SessionEvent, SessionStatus, TaskBudget,
+};
+use ah_rest_api_contract::{FilterQuery, LogEntry, LogQuery, Session};
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::{
-    Server, ServerConfig, budget, dependencies::DefaultServerDependencies, models::SessionStore,
+    Server, ServerConfig, budget,
+    dependencies::DefaultServerDependencies,
+    models::{InternalSession, SessionListSnapshot, SessionStore},
     sdk_auth::SdkTokenIssuer,
 };
 use reqwest::{Client, Method, StatusCode};
@@ -47,7 +60,270 @@ struct RunningServer {
     base_url: String,
     sdk_issuer: Arc<SdkTokenIssuer>,
     session_store: Arc<dyn SessionStore>,
+    reads: Arc<EventReadCounts>,
     handle: JoinHandle<()>,
+}
+
+/// How many event-log reads the server issued, and of which shape.
+///
+/// The distinction is the whole assertion: `per_session` is the N+1 M17 left
+/// behind and `batched` is the single high-fan-in call that replaces it.
+/// Counting them separately is what makes the test fail LOUDLY on a regression
+/// rather than merely getting slower.
+#[derive(Default)]
+struct EventReadCounts {
+    per_session: AtomicUsize,
+    batched: AtomicUsize,
+}
+
+impl EventReadCounts {
+    fn reset(&self) {
+        self.per_session.store(0, AtomicOrdering::SeqCst);
+        self.batched.store(0, AtomicOrdering::SeqCst);
+    }
+
+    fn per_session(&self) -> usize {
+        self.per_session.load(AtomicOrdering::SeqCst)
+    }
+
+    fn batched(&self) -> usize {
+        self.batched.load(AtomicOrdering::SeqCst)
+    }
+}
+
+/// A `SessionStore` that counts event-log reads and delegates everything else.
+///
+/// Full delegation rather than a partial impl on purpose: a decorator that let
+/// the trait's DEFAULT bodies stand in for the inner store's overrides would be
+/// measuring a different server than the one that ships.
+struct CountingSessionStore {
+    inner: Arc<dyn SessionStore>,
+    counts: Arc<EventReadCounts>,
+}
+
+#[async_trait::async_trait]
+impl SessionStore for CountingSessionStore {
+    async fn get_session_events(&self, session_id: &str) -> anyhow::Result<Vec<SessionEvent>> {
+        self.counts.per_session.fetch_add(1, AtomicOrdering::SeqCst);
+        self.inner.get_session_events(session_id).await
+    }
+
+    async fn get_session_events_batch(
+        &self,
+        session_ids: &[String],
+    ) -> anyhow::Result<HashMap<String, Vec<SessionEvent>>> {
+        self.counts.batched.fetch_add(1, AtomicOrdering::SeqCst);
+        // Delegated to the inner store's OWN batch implementation, not to the
+        // trait default — the default is a per-session loop, and counting that
+        // as one batched read would make the assertion vacuous.
+        self.inner.get_session_events_batch(session_ids).await
+    }
+
+    async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
+        self.inner.create_session(request).await
+    }
+
+    async fn create_session_for_team(
+        &self,
+        request: &CreateTaskRequest,
+        team: Option<&ah_local_db::TeamId>,
+    ) -> anyhow::Result<Vec<String>> {
+        self.inner.create_session_for_team(request, team).await
+    }
+
+    async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>> {
+        self.inner.get_session(session_id).await
+    }
+
+    async fn get_session_for_tenant(
+        &self,
+        session_id: &str,
+        org_id: &str,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<Option<InternalSession>> {
+        self.inner.get_session_for_tenant(session_id, org_id, allow_unscoped).await
+    }
+
+    async fn update_session(
+        &self,
+        session_id: &str,
+        session: &InternalSession,
+    ) -> anyhow::Result<()> {
+        self.inner.update_session(session_id, session).await
+    }
+
+    async fn insert_session(
+        &self,
+        session: InternalSession,
+        task_id: Option<String>,
+        launch_params: Option<TaskLaunchParamsRecord>,
+    ) -> anyhow::Result<()> {
+        self.inner.insert_session(session, task_id, launch_params).await
+    }
+
+    async fn insert_session_for_team(
+        &self,
+        session: InternalSession,
+        task_id: Option<String>,
+        launch_params: Option<TaskLaunchParamsRecord>,
+        team: Option<&ah_local_db::TeamId>,
+    ) -> anyhow::Result<()> {
+        self.inner.insert_session_for_team(session, task_id, launch_params, team).await
+    }
+
+    async fn cache_persisted_session(
+        &self,
+        session: InternalSession,
+        task_id: Option<String>,
+    ) -> anyhow::Result<()> {
+        self.inner.cache_persisted_session(session, task_id).await
+    }
+
+    async fn cache_persisted_session_for_team(
+        &self,
+        session: InternalSession,
+        task_id: Option<String>,
+        team: Option<&ah_local_db::TeamId>,
+    ) -> anyhow::Result<()> {
+        self.inner.cache_persisted_session_for_team(session, task_id, team).await
+    }
+
+    async fn associate_session_with_task(
+        &self,
+        session_id: &str,
+        task_id: &str,
+    ) -> anyhow::Result<()> {
+        self.inner.associate_session_with_task(session_id, task_id).await
+    }
+
+    async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
+        self.inner.delete_session(session_id).await
+    }
+
+    async fn list_sessions(&self, filters: &FilterQuery) -> anyhow::Result<Vec<Session>> {
+        self.inner.list_sessions(filters).await
+    }
+
+    async fn list_sessions_for_tenant(
+        &self,
+        filters: &FilterQuery,
+        org_id: &str,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<Vec<Session>> {
+        self.inner.list_sessions_for_tenant(filters, org_id, allow_unscoped).await
+    }
+
+    async fn list_sessions_for_team(
+        &self,
+        filters: &FilterQuery,
+        org_id: &str,
+        team: Option<&str>,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<Vec<Session>> {
+        self.inner.list_sessions_for_team(filters, org_id, team, allow_unscoped).await
+    }
+
+    async fn list_session_prefix_for_team(
+        &self,
+        filters: &FilterQuery,
+        org_id: &str,
+        team: Option<&str>,
+        allow_unscoped: bool,
+        prefix_limit: Option<usize>,
+    ) -> anyhow::Result<SessionListSnapshot> {
+        self.inner
+            .list_session_prefix_for_team(filters, org_id, team, allow_unscoped, prefix_limit)
+            .await
+    }
+
+    async fn existing_session_ids_for_team(
+        &self,
+        session_ids: &[String],
+        org_id: &str,
+        team: Option<&str>,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<HashSet<String>> {
+        self.inner
+            .existing_session_ids_for_team(session_ids, org_id, team, allow_unscoped)
+            .await
+    }
+
+    async fn session_ids_by_task_for_team(
+        &self,
+        task_ids: &[String],
+        org_id: &str,
+        team: Option<&str>,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<HashMap<String, HashSet<String>>> {
+        self.inner
+            .session_ids_by_task_for_team(task_ids, org_id, team, allow_unscoped)
+            .await
+    }
+
+    async fn session_team_scope_for_tenant(
+        &self,
+        session_id: &str,
+        org_id: &str,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<Option<Option<String>>> {
+        self.inner
+            .session_team_scope_for_tenant(session_id, org_id, allow_unscoped)
+            .await
+    }
+
+    async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
+        self.inner.add_session_event(session_id, event).await
+    }
+
+    async fn add_session_log(&self, session_id: &str, log: LogEntry) -> anyhow::Result<()> {
+        self.inner.add_session_log(session_id, log).await
+    }
+
+    async fn get_session_logs(
+        &self,
+        session_id: &str,
+        query: &LogQuery,
+    ) -> anyhow::Result<Vec<LogEntry>> {
+        self.inner.get_session_logs(session_id, query).await
+    }
+
+    async fn publish_session_event(
+        &self,
+        session_id: &str,
+        event: SessionEvent,
+    ) -> anyhow::Result<()> {
+        self.inner.publish_session_event(session_id, event).await
+    }
+
+    async fn subscribe_session_events(
+        &self,
+        session_id: &str,
+    ) -> Option<tokio::sync::broadcast::Receiver<SessionEvent>> {
+        self.inner.subscribe_session_events(session_id).await
+    }
+
+    async fn get_observed_timeline(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Option<ObservedEventTimeline>> {
+        self.inner.get_observed_timeline(session_id).await
+    }
+
+    async fn set_observed_timeline(
+        &self,
+        session_id: &str,
+        timeline: ObservedEventTimeline,
+    ) -> anyhow::Result<()> {
+        self.inner.set_observed_timeline(session_id, timeline).await
+    }
+
+    async fn register_parent_session(
+        &self,
+        child_session_id: &str,
+        parent_session_id: &str,
+    ) -> anyhow::Result<()> {
+        self.inner.register_parent_session(child_session_id, parent_session_id).await
+    }
 }
 
 impl RunningServer {
@@ -125,7 +401,17 @@ async fn start_server(temp: &Path) -> anyhow::Result<RunningServer> {
         ..ServerConfig::default()
     };
     let deps = DefaultServerDependencies::new_read_only(config.clone()).await?;
-    let (state, _abort_handles) = deps.into_state_with_abort_handles();
+    let (mut state, _abort_handles) = deps.into_state_with_abort_handles();
+
+    // Every event-log read the budget makes goes through this decorator, which
+    // is how `get_budget_issues_a_bounded_number_of_event_log_reads` can assert
+    // on the READ COUNT rather than on wall-clock — a timing assertion would be
+    // flaky under contention and would not say what it was measuring.
+    let reads = Arc::new(EventReadCounts::default());
+    state.session_store = Arc::new(CountingSessionStore {
+        inner: Arc::clone(&state.session_store),
+        counts: Arc::clone(&reads),
+    }) as Arc<dyn SessionStore>;
 
     let sdk_issuer = Arc::clone(&state.sdk_tokens);
     let session_store = Arc::clone(&state.session_store);
@@ -156,27 +442,87 @@ async fn start_server(temp: &Path) -> anyhow::Result<RunningServer> {
         base_url,
         sdk_issuer,
         session_store,
+        reads,
         handle,
     })
 }
 
 /// Create a task, optionally declaring the spend ceiling it is created with.
 ///
-/// The ceiling rides in `labels`, the same create-task extension point
-/// `agentHarbor.taskTitle` uses. That is the ONLY place it can be set: every
-/// route that could otherwise raise it is refused, which
-/// [`no_sdk_route_raises_the_ceiling`] pins.
+/// The ceiling is the TYPED `budget` field (M27). It used to ride in `labels`,
+/// and a label map has no schema: a caller who misspelled the key got an
+/// UNCAPPED task and was told nothing, which
+/// [`a_misspelled_budget_key_is_refused_rather_than_uncapping_the_task`] pins.
+/// Task creation is still the ONLY place it can be set: every route that could
+/// otherwise raise it is refused, which [`no_sdk_route_raises_the_ceiling`]
+/// pins.
 async fn create_task_with_budget(
     server: &RunningServer,
     workspace: &Path,
-    ceiling: Option<&str>,
+    ceiling: Option<f64>,
 ) -> anyhow::Result<String> {
     std::fs::create_dir_all(workspace)?;
-    let mut labels = HashMap::new();
-    if let Some(total) = ceiling {
-        labels.insert("agentHarbor.budgetTotal".to_string(), total.to_string());
+    let request = task_request(workspace, ceiling);
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let created: CreateTaskResponse = client.create_task(&request).await?;
+    settle_startup_sessions(server, &created.task_id).await?;
+    Ok(created.task_id)
+}
+
+/// POST a create-task body the typed struct cannot express.
+///
+/// The M27 refusals are about keys nobody meant to send — a misspelled label, a
+/// near-miss field name, a `unit` that is not a unit — and a Rust struct
+/// literal cannot spell any of them. Driving the raw wire is what makes those
+/// tests test the thing.
+async fn create_task_raw(
+    server: &RunningServer,
+    workspace: &Path,
+    mutate: impl FnOnce(&mut serde_json::Map<String, Value>),
+) -> anyhow::Result<(StatusCode, Value)> {
+    std::fs::create_dir_all(workspace)?;
+    let mut body = match serde_json::to_value(task_request(workspace, None))? {
+        Value::Object(object) => object,
+        other => anyhow::bail!("a create-task request serializes to an object, got {other}"),
+    };
+    mutate(&mut body);
+    let response = Client::new()
+        .post(server.api_url("/tasks"))
+        .json(&Value::Object(body))
+        .send()
+        .await?;
+    let status = response.status();
+    let body: Value = response.json().await.unwrap_or(Value::Null);
+    Ok((status, body))
+}
+
+/// Task creation anchors a startup session, and the read-only test server runs
+/// no executor — so it would sit `queued` forever holding its whole reservation
+/// and every figure below would be measured against a session that never runs.
+/// In a real deployment that session is the Manager and its reservation is
+/// correct; here it is settled immediately so the assertions are about the work
+/// the test drives.
+async fn settle_startup_sessions(server: &RunningServer, task_id: &str) -> anyhow::Result<()> {
+    let sessions: Value = Client::new()
+        .get(server.api_url(&format!("/tasks/{task_id}/sessions")))
+        .send()
+        .await?
+        .json()
+        .await?;
+    for session in sessions["sessions"].as_array().cloned().unwrap_or_default() {
+        if let Some(id) = session["id"].as_str() {
+            server.end_session(id, SessionStatus::Completed).await;
+        }
     }
-    let request = CreateTaskRequest {
+    Ok(())
+}
+
+fn task_request(workspace: &Path, ceiling: Option<f64>) -> CreateTaskRequest {
+    CreateTaskRequest {
+        budget: ceiling.map(|total| TaskBudget {
+            unit: BudgetUnit::Tokens,
+            total,
+        }),
         org_id: None,
         project_id: None,
         prompt: "a campaign that can see its ceiling coming".to_string(),
@@ -216,7 +562,7 @@ async fn create_task_with_budget(
         task_executor: None,
         extras: None,
         manager: None,
-        labels,
+        labels: HashMap::new(),
         webhooks: Vec::new(),
         fleet: None,
         from_snapshot: None,
@@ -226,29 +572,7 @@ async fn create_task_with_budget(
         allow_desktop_sharing: false,
         parent_session_id: None,
         requires: Vec::new(),
-    };
-    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
-    let created: CreateTaskResponse = client.create_task(&request).await?;
-
-    // Task creation anchors a startup session, and the read-only test server
-    // runs no executor — so it would sit `queued` forever holding its whole
-    // reservation and every figure below would be measured against a session
-    // that never runs. In a real deployment that session is the Manager and its
-    // reservation is correct; here it is settled immediately so the assertions
-    // are about the work the test drives.
-    let sessions: Value = Client::new()
-        .get(server.api_url(&format!("/tasks/{}/sessions", created.task_id)))
-        .send()
-        .await?
-        .json()
-        .await?;
-    for session in sessions["sessions"].as_array().cloned().unwrap_or_default() {
-        if let Some(id) = session["id"].as_str() {
-            server.end_session(id, SessionStatus::Completed).await;
-        }
     }
-
-    Ok(created.task_id)
 }
 
 async fn read_budget(
@@ -412,7 +736,7 @@ async fn the_budget_reports_the_ceiling_the_task_was_created_with() -> anyhow::R
     assert_eq!(budget["breakdown"]["sessions"], 0.0, "{budget}");
 
     let capped =
-        create_task_with_budget(&server, &temp.path().join("capped"), Some("250000")).await?;
+        create_task_with_budget(&server, &temp.path().join("capped"), Some(250_000.0)).await?;
     let token = server.manager_token(&capped);
     let budget = read_budget(&http, &server, &token, &capped).await?;
     assert_eq!(budget["total"], 250_000.0, "{budget}");
@@ -456,7 +780,7 @@ async fn the_budget_reports_the_token_usage_the_sessions_reported() -> anyhow::R
     let temp = tempfile::tempdir()?;
     let server = start_server(temp.path()).await?;
     let task_id =
-        create_task_with_budget(&server, &temp.path().join("workspace"), Some("500000")).await?;
+        create_task_with_budget(&server, &temp.path().join("workspace"), Some(500_000.0)).await?;
     let token = server.manager_token(&task_id);
     let http = Client::new();
 
@@ -520,12 +844,8 @@ async fn an_admitted_session_runs_to_completion_and_the_next_one_is_refused() ->
 {
     let temp = tempfile::tempdir()?;
     let server = start_server(temp.path()).await?;
-    let task_id = create_task_with_budget(
-        &server,
-        &temp.path().join("workspace"),
-        Some(&CEILING.to_string()),
-    )
-    .await?;
+    let task_id =
+        create_task_with_budget(&server, &temp.path().join("workspace"), Some(CEILING)).await?;
     let token = server.manager_token(&task_id);
     let http = Client::new();
 
@@ -638,12 +958,8 @@ async fn reserved_is_released_and_settled_to_actual_on_completion() -> anyhow::R
     let server = start_server(temp.path()).await?;
     // Enough for one implementation node and nothing else in flight beside it.
     let ceiling = budget::role_estimate_tokens("implementation") + 10_000.0;
-    let task_id = create_task_with_budget(
-        &server,
-        &temp.path().join("workspace"),
-        Some(&ceiling.to_string()),
-    )
-    .await?;
+    let task_id =
+        create_task_with_budget(&server, &temp.path().join("workspace"), Some(ceiling)).await?;
     let token = server.manager_token(&task_id);
     let http = Client::new();
 
@@ -741,7 +1057,7 @@ async fn an_ask_is_refused_before_a_provider_is_reached() -> anyhow::Result<()> 
     };
 
     // A ceiling far below one ask's estimate.
-    let broke = create_task_with_budget(&server, &temp.path().join("broke"), Some("100")).await?;
+    let broke = create_task_with_budget(&server, &temp.path().join("broke"), Some(100.0)).await?;
     let (status, _) = ask(broke.clone(), server.manager_token(&broke)).await?;
     assert_eq!(
         status,
@@ -781,12 +1097,8 @@ async fn an_ask_is_refused_before_a_provider_is_reached() -> anyhow::Result<()> 
 async fn a_deferred_reviewer_is_excluded_from_the_convergence_gate() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let server = start_server(temp.path()).await?;
-    let task_id = create_task_with_budget(
-        &server,
-        &temp.path().join("workspace"),
-        Some(&CEILING.to_string()),
-    )
-    .await?;
+    let task_id =
+        create_task_with_budget(&server, &temp.path().join("workspace"), Some(CEILING)).await?;
     let token = server.manager_token(&task_id);
     let http = Client::new();
 
@@ -870,7 +1182,7 @@ async fn the_same_round_converges_when_the_ceiling_covers_both_reviewers() -> an
     let temp = tempfile::tempdir()?;
     let server = start_server(temp.path()).await?;
     let task_id =
-        create_task_with_budget(&server, &temp.path().join("workspace"), Some("1000000")).await?;
+        create_task_with_budget(&server, &temp.path().join("workspace"), Some(1_000_000.0)).await?;
     let token = server.manager_token(&task_id);
     let http = Client::new();
 
@@ -1012,12 +1324,8 @@ async fn a_deferred_node_reaches_its_dependents_and_the_gate_stalls() -> anyhow:
     let server = start_server(temp.path()).await?;
     // Room for the implementation node and nothing after it.
     let ceiling = budget::role_estimate_tokens("implementation") + 1_000.0;
-    let task_id = create_task_with_budget(
-        &server,
-        &temp.path().join("workspace"),
-        Some(&ceiling.to_string()),
-    )
-    .await?;
+    let task_id =
+        create_task_with_budget(&server, &temp.path().join("workspace"), Some(ceiling)).await?;
     let token = server.manager_token(&task_id);
     let http = Client::new();
 
@@ -1102,7 +1410,7 @@ async fn no_sdk_route_raises_the_ceiling() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let server = start_server(temp.path()).await?;
     let task_id =
-        create_task_with_budget(&server, &temp.path().join("workspace"), Some("100000")).await?;
+        create_task_with_budget(&server, &temp.path().join("workspace"), Some(100_000.0)).await?;
     let token = server.manager_token(&task_id);
     let http = Client::new();
 
@@ -1198,7 +1506,7 @@ async fn a_spawned_session_cannot_rewrite_its_own_spend() -> anyhow::Result<()> 
     let temp = tempfile::tempdir()?;
     let server = start_server(temp.path()).await?;
     let task_id =
-        create_task_with_budget(&server, &temp.path().join("workspace"), Some("200000")).await?;
+        create_task_with_budget(&server, &temp.path().join("workspace"), Some(200_000.0)).await?;
     let token = server.manager_token(&task_id);
     let http = Client::new();
 
@@ -1255,21 +1563,410 @@ async fn a_spawned_session_cannot_rewrite_its_own_spend() -> anyhow::Result<()> 
 /// Silently ignoring it would tell a caller who asked for a bound that they had
 /// one, and they would find out otherwise only when the run cost more than they
 /// authorized.
+///
+/// Driven over the raw wire because that is where the unusable shapes live: a
+/// `total` that is a word, a `unit` that is not a unit, a field name that is a
+/// near-miss. A struct literal cannot spell any of them.
 #[tokio::test]
 async fn an_unusable_ceiling_is_refused_at_task_creation() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let server = start_server(temp.path()).await?;
 
-    for bad in ["lots", "-5"] {
-        let created =
-            create_task_with_budget(&server, &temp.path().join(bad.trim_matches('-')), Some(bad))
-                .await;
-        assert!(
-            created.is_err(),
-            "a ceiling of '{bad}' must be refused rather than ignored"
+    let unusable: &[(&str, Value)] = &[
+        ("word", json!({ "total": "lots" })),
+        ("negative", json!({ "total": -5 })),
+        ("unit-only", json!({ "unit": "tokens" })),
+        ("unknown-unit", json!({ "total": 100, "unit": "credits" })),
+        // `usd` is representable in the wire contract and NOT enforceable here:
+        // there is no per-model price table, and a blended rate invented in the
+        // daemon would report a figure nobody could reconcile against an
+        // invoice. Refused explicitly rather than accepted and mis-enforced.
+        ("usd", json!({ "total": 100, "unit": "usd" })),
+        // A misspelling INSIDE the budget object. `deny_unknown_fields` is what
+        // makes this a refusal rather than a ceiling of nothing.
+        ("inner-typo", json!({ "totl": 250_000 })),
+    ];
+
+    for (name, budget) in unusable {
+        let (status, body) = create_task_raw(&server, &temp.path().join(name), |request| {
+            request.insert("budget".to_string(), budget.clone());
+        })
+        .await?;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "a '{name}' ceiling must be refused rather than ignored: {body}"
         );
     }
 
     stop(server).await;
     Ok(())
+}
+
+/// SECURITY: a MISSPELLED budget key refuses the task; it never uncaps it.
+///
+/// **This is the M27 defect, and it is the one failure every other guard in the
+/// budget is blind to.** Until M27 the ceiling rode in the create-task `labels`
+/// map, and `BudgetCeiling::from_labels` returned `Ok(None)` for a key it did
+/// not recognise. So a caller who typed `agentHarbor.budgetTotl` got a `201`, a
+/// running task, and NO CEILING — and nothing downstream could tell, because
+/// from admission's point of view an uncapped task is simply a task with no
+/// ceiling. Every refusal M17 built stayed sound and none of them fired.
+///
+/// Asserted at both doors a misspelling can arrive through, with a control that
+/// keeps it from passing for the wrong reason.
+#[tokio::test]
+async fn a_misspelled_budget_key_is_refused_rather_than_uncapping_the_task() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let server = start_server(temp.path()).await?;
+
+    // 1. The old LABEL spelling, misspelled. This is the exact wire a client
+    //    written against M17 sends with one character wrong.
+    for typo in [
+        "agentHarbor.budgetTotl",
+        "agentHarbor.budgettotal",
+        "agentHarborBudgetTotl",
+        "agentHarbor.spendCeiling",
+    ] {
+        let (status, body) = create_task_raw(&server, &temp.path().join("typo"), |request| {
+            request.insert("labels".to_string(), json!({ typo: "200000" }));
+        })
+        .await?;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "'{typo}' must refuse the task rather than produce an UNCAPPED one: {body}"
+        );
+        assert!(
+            body["detail"].as_str().unwrap_or_default().contains(typo),
+            "the refusal must name the key the caller got wrong: {body}"
+        );
+    }
+
+    // 2. The old label spelling, spelled RIGHT. A caller one release behind is
+    //    redirected to the typed field rather than silently obeyed — obeying it
+    //    would leave two ways to set the ceiling, and the label way is the one
+    //    with no schema.
+    let (status, body) = create_task_raw(&server, &temp.path().join("legacy"), |request| {
+        request.insert(
+            "labels".to_string(),
+            json!({ "agentHarbor.budgetTotal": "200000" }),
+        );
+    })
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["detail"].as_str().unwrap_or_default().contains("budget"),
+        "the refusal must point at the typed field: {body}"
+    );
+
+    // 3. A near-miss of the typed field NAME. serde drops unknown fields on the
+    //    request, so without this guard `budgt` is the same silent uncapping one
+    //    level up.
+    for near_miss in ["budgt", "budgetTotal", "Budget"] {
+        let (status, body) = create_task_raw(&server, &temp.path().join("near"), |request| {
+            request.insert(near_miss.to_string(), json!({ "total": 200_000 }));
+        })
+        .await?;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "'{near_miss}' must refuse the task rather than uncap it: {body}"
+        );
+    }
+
+    // 4. THE CONTROL. A correctly spelled ceiling is created and enforced, so
+    //    the refusals above are refusing something that otherwise works — a
+    //    server that refused every create-task would pass 1-3 for free.
+    let task_id =
+        create_task_with_budget(&server, &temp.path().join("spelled-right"), Some(200_000.0))
+            .await?;
+    let token = server.manager_token(&task_id);
+    let http = Client::new();
+    let budget = read_budget(&http, &server, &token, &task_id).await?;
+    assert_eq!(budget["total"], 200_000.0, "{budget}");
+    assert_eq!(budget["unit"], "tokens", "{budget}");
+
+    stop(server).await;
+    Ok(())
+}
+
+/// An unknown `agentHarbor.*` label key is refused, budget or not.
+///
+/// The silent-ignore behaviour is the MECHANISM; the budget key was one
+/// instance of it. Pinning the general rule is what stops a future typed field
+/// from regressing to the same hole through the same door — the next author who
+/// reaches for `labels` as an extension point inherits a namespace that refuses
+/// what it does not understand.
+#[tokio::test]
+async fn an_unknown_agent_harbor_label_is_refused() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let server = start_server(temp.path()).await?;
+
+    let (status, body) = create_task_raw(&server, &temp.path().join("unknown"), |request| {
+        request.insert(
+            "labels".to_string(),
+            json!({ "agentHarbor.reviewerFloor": "3" }),
+        );
+    })
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "an unrecognised key in the daemon's own namespace must be refused: {body}"
+    );
+
+    // The CONTROL, and it is what keeps this from being a refuse-everything
+    // test: the keys clients actually send still work, and labels outside the
+    // daemon's namespace are a user annotation surface that must stay open.
+    let (status, body) = create_task_raw(&server, &temp.path().join("known"), |request| {
+        request.insert(
+            "labels".to_string(),
+            json!({
+                "agentHarbor.taskTitle": "Implement M27",
+                "agentHarborTaskTitle": "Implement M27",
+                "agentHarbor.taskId": "task-7",
+                "agentHarbor.source": "vscode",
+                "team": "platform",
+                "sdk.role": "startup",
+            }),
+        );
+    })
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "the keys real clients send must still be accepted: {body}"
+    );
+
+    stop(server).await;
+    Ok(())
+}
+
+/// The typed ceiling round-trips: what creation declared is what `GET /budget`
+/// reports, over the wire at both ends.
+#[tokio::test]
+async fn the_typed_ceiling_round_trips_through_create_task_and_get_budget() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let server = start_server(temp.path()).await?;
+    let http = Client::new();
+
+    let (status, body) = create_task_raw(&server, &temp.path().join("typed"), |request| {
+        request.insert(
+            "budget".to_string(),
+            json!({ "total": 321_000, "unit": "tokens" }),
+        );
+    })
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let task_id = created_task_id(&body);
+    settle_startup_sessions(&server, &task_id).await?;
+
+    let budget = read_budget(&http, &server, &server.manager_token(&task_id), &task_id).await?;
+    assert_eq!(budget["total"], 321_000.0, "{budget}");
+    assert_eq!(budget["unit"], "tokens", "{budget}");
+    assert_eq!(budget["remaining"], 321_000.0, "{budget}");
+
+    // `unit` may be omitted; tokens is the default, and the report says so
+    // rather than leaving the client to assume it.
+    let (status, body) = create_task_raw(&server, &temp.path().join("default-unit"), |request| {
+        request.insert("budget".to_string(), json!({ "total": 50_000 }));
+    })
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let defaulted = created_task_id(&body);
+    settle_startup_sessions(&server, &defaulted).await?;
+    let budget = read_budget(
+        &http,
+        &server,
+        &server.manager_token(&defaulted),
+        &defaulted,
+    )
+    .await?;
+    assert_eq!(budget["total"], 50_000.0, "{budget}");
+    assert_eq!(budget["unit"], "tokens", "{budget}");
+
+    stop(server).await;
+    Ok(())
+}
+
+/// `GET /budget` issues a BOUNDED number of event-log reads, not one per session.
+///
+/// Asserted on the READ COUNT rather than on wall-clock. A timing assertion
+/// would be flaky under contention and, worse, would not say what it measured:
+/// a run that got slower for an unrelated reason would fail this test, and a
+/// genuine regression on a fast machine would pass it.
+///
+/// M17 derived spend from the sessions' event logs — which is the right shape,
+/// and the milestone's verification pass said so — but read them one at a time.
+/// `GET /budget` therefore degraded linearly in sessions, with no cap, cache or
+/// checkpoint behind it, and one `advance_graph` pass over N sessions admitting
+/// K nodes cost O(N + K·N) loads. `get_session_events_batch` already existed.
+#[tokio::test]
+async fn get_budget_issues_a_bounded_number_of_event_log_reads() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let server = start_server(temp.path()).await?;
+    let http = Client::new();
+
+    // Two tasks whose only difference is how many sessions they carry. The
+    // assertion is that the read count does not move between them — a bound,
+    // not a magic number, so it survives the harness gaining a session.
+    let mut counts = Vec::new();
+    for (name, extra_sessions) in [("small", 1usize), ("large", 8usize)] {
+        let task_id =
+            create_task_with_budget(&server, &temp.path().join(name), Some(5_000_000.0)).await?;
+        let token = server.manager_token(&task_id);
+
+        for index in 0..extra_sessions {
+            let (status, body) = spawn_session(
+                &http,
+                &server,
+                &token,
+                &task_id,
+                json!({ "role": "reviewer", "prompt": format!("Review round {index}.") }),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            let session_id = body["id"].as_str().expect("a spawned session has an id").to_string();
+            server.report_usage(&session_id, 1_000, 500).await;
+            server.end_session(&session_id, SessionStatus::Completed).await;
+        }
+
+        // Reset AFTER the setup: creation and spawning read event logs too, and
+        // this test is about what ONE `GET /budget` costs.
+        server.reads.reset();
+        let budget = read_budget(&http, &server, &token, &task_id).await?;
+        assert_eq!(
+            budget["breakdown"]["sessions"],
+            (extra_sessions as f64) * 1_500.0,
+            "the budget must actually be reading the sessions it is being \
+             measured on: {budget}"
+        );
+        counts.push((
+            name,
+            extra_sessions,
+            server.reads.per_session(),
+            server.reads.batched(),
+        ));
+    }
+
+    for (name, sessions, per_session, batched) in &counts {
+        assert_eq!(
+            *per_session, 0,
+            "'{name}' ({sessions} extra sessions): `GET /budget` must not read event logs one \
+             session at a time; that is the N+1 this closes"
+        );
+        assert_eq!(
+            *batched, 1,
+            "'{name}' ({sessions} extra sessions): one budget read is one batched event-log call"
+        );
+    }
+    assert_eq!(
+        counts[0].3, counts[1].3,
+        "the read count must not grow with the session count: {counts:?}"
+    );
+
+    stop(server).await;
+    Ok(())
+}
+
+/// Two concurrent `spawnSession` calls against a ceiling with room for one
+/// admit exactly one.
+///
+/// The unsafe interleaving is read-snapshot / create-session: without a lock
+/// both callers see the same headroom and each admit against it. M17 measured
+/// this and judged the over-admission acceptable — bounded at one reservation
+/// per racing caller, and never killing work in flight, which is strictly better
+/// than an incremental ledger's unbounded stranded reservation. But the property
+/// held by INHERITANCE: the graph path was serialized by `loop_state_lock`, a
+/// mutex belonging to loop-state, and `spawnSession` took no lock at all.
+///
+/// M27 gives admission its own per-task lock, so within one daemon the answer is
+/// exactly one. The bound that remains is stated at `admission_lock`: across
+/// PROCESSES an in-process mutex does not span, and the over-admission is one
+/// reservation per racing process.
+#[tokio::test]
+async fn two_concurrent_spawns_against_room_for_one_admit_exactly_one() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let server = start_server(temp.path()).await?;
+
+    // Room for one reviewer and not two, with no slack either side.
+    let reviewer = budget::role_estimate_tokens("reviewer");
+    let task_id = create_task_with_budget(
+        &server,
+        &temp.path().join("workspace"),
+        Some(reviewer * 1.5),
+    )
+    .await?;
+    let token = server.manager_token(&task_id);
+
+    let racers = (0..2).map(|index| {
+        let base_url = server.base_url.clone();
+        let token = token.clone();
+        let task_id = task_id.clone();
+        tokio::spawn(async move {
+            let response = Client::new()
+                .post(format!("{base_url}/api/v1/tasks/{task_id}/sub-sessions"))
+                .header("Authorization", format!("AhSdkToken {token}"))
+                .json(&json!({
+                    "role": "reviewer",
+                    "prompt": format!("Review the diff ({index})."),
+                }))
+                .send()
+                .await
+                .expect("the spawn request reaches the server");
+            response.status()
+        })
+    });
+
+    let mut admitted = 0usize;
+    let mut refused = 0usize;
+    for racer in futures::future::join_all(racers).await {
+        match racer? {
+            StatusCode::CREATED => admitted += 1,
+            StatusCode::TOO_MANY_REQUESTS => refused += 1,
+            other => panic!("a racing spawn answered {other}, which is neither"),
+        }
+    }
+
+    assert_eq!(
+        admitted, 1,
+        "a ceiling with room for one reviewer must admit exactly one, not both"
+    );
+    assert_eq!(
+        refused, 1,
+        "the loser is told it ran out of money, not dropped"
+    );
+
+    // And nothing was killed to make room: the admitted session is alive, which
+    // is the property admission exists to hold. The refusal is "the next thing
+    // did not start", never "the thing that was running got stopped".
+    let sessions: Value = Client::new()
+        .get(server.api_url(&format!("/tasks/{task_id}/sessions")))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let reviewers = sessions["sessions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|session| session["role"] == "reviewer")
+        .count();
+    assert_eq!(
+        reviewers, 1,
+        "exactly one reviewer session exists: {sessions}"
+    );
+
+    stop(server).await;
+    Ok(())
+}
+
+fn created_task_id(body: &Value) -> String {
+    body["taskId"]
+        .as_str()
+        .or_else(|| body["task_id"].as_str())
+        .unwrap_or_else(|| panic!("a created task carries its id: {body}"))
+        .to_string()
 }

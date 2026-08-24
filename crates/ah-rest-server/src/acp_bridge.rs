@@ -1405,6 +1405,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
 
         let request = CreateTaskRequest {
+            budget: None,
             org_id: None,
             project_id: None,
             prompt: "Test prompt".into(),

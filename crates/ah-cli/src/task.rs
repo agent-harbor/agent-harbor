@@ -947,6 +947,7 @@ impl TaskCreateArgs {
         labels: &[(String, String)],
     ) -> CreateTaskRequest {
         CreateTaskRequest {
+            budget: None,
             org_id: None,
             project_id: None,
             prompt: prompt.to_string(),

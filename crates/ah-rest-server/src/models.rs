@@ -3556,6 +3556,7 @@ mod tests {
 
     fn test_request(parent_session_id: Option<String>) -> CreateTaskRequest {
         CreateTaskRequest {
+            budget: None,
             org_id: None,
             project_id: None,
             prompt: "verify event persistence".into(),

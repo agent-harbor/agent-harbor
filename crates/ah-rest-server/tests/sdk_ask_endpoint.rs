@@ -148,6 +148,7 @@ async fn create_task_with_agents_and_auth(
 ) -> anyhow::Result<String> {
     std::fs::create_dir_all(workspace)?;
     let request = CreateTaskRequest {
+        budget: None,
         org_id: None,
         project_id: None,
         prompt: "refine the spec".to_string(),
