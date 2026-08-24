@@ -313,11 +313,44 @@ with stable field names.
 
 ```text
 ah task create [OPTIONS] [BRANCH_NAME]
+              [--execution <auto|local|server>] [--remote-server <URL>]
 ```
 
 Local task creation preserves the existing repository/task-file workflow.
-Direct `ah task create --remote-server <URL>` submission to `POST /api/v1/tasks`
-is planned, but is not wired in M18.
+
+##### Where the task runs
+
+`ah task create` either launches the task through this machine's local task
+manager or submits it to the Agent Harbor REST server (`POST /api/v1/tasks`).
+**The decision is made from what the caller said — flags, environment,
+configuration — and never from the prompt text.**
+
+- `--remote-server <URL>` (or `AH_REMOTE_SERVER` / `AH_REST_BASE_URL`, or the
+  `remote-server` configuration key, which
+  [Configuration.md](Configuration.md) defines as the local-vs-remote switch)
+  **names a server**. A named server is used for **any** prompt.
+- `--execution auto` (the default) resolves to `server` when a server is named
+  and to `local` when none is. **Local is the documented default for a plain
+  `ah task create` on a machine with no configured server.**
+- `--execution server` submits to the REST API even when no server is named; the
+  local REST server is started or reused in that case. This is the form
+  long-horizon campaign loops use (see
+  `docs/contributors/how-to-run-issue-fixing-dogfooding-campaign-loops.md`).
+- `--execution local` forces the local task manager, overriding a server named
+  by environment or configuration. Combining it with an explicit
+  `--remote-server <URL>` on the same command line is a **contradiction and is
+  refused** — the CLI does not pick one silently.
+- A named server that cannot be reached **fails the command**. There is no
+  fall back to local execution: a caller who named a server and got a local run
+  would have been told nothing went wrong.
+- `--dry-run` prints the resolved route under `## Execution Route` before any
+  mutation.
+
+History: before M29 this routing was performed by a lowercase substring match of
+the prompt against about seven phrases (`"dogfooding campaign"`, `"fix all
+failing tests"`, `"repeated focused passes"`, …). Any other prompt ran locally
+and `--remote-server` was silently ignored. That heuristic has been removed
+rather than extended.
 
 #### ah ssh / ah winrm (SSH Remote Sessions)
 
@@ -1112,8 +1145,17 @@ OPTIONS
   --dry-run                          Show execution plan (selected strategy, agent config,
                                      prompts) as markdown without creating or executing
                                      the task. Useful for previewing what ah task would do.
-  --task-executor <ENGINE>           Execution engine: native | agent-harbor (ah) |
-                                     manager-harness (mh). Default: agent-harbor.
+  --execution <auto|local|server>    Where the task runs (default: auto). See
+                                     "Where the task runs" under `ah task create`. Routing
+                                     never depends on the prompt text.
+  --remote-server <URL>              Names the REST server to submit the task to; implies
+                                     `--execution server` and is never silently ignored.
+  --task-executor <ENGINE>           NOT IMPLEMENTED on `ah task` — the binary answers
+                                     `unexpected argument '--task-executor'`. `ah task`
+                                     implies the `agent-harbor` engine and exposes no flag
+                                     to change it; the flag exists on `ah agent start`.
+                                     The engine-derived `--auto-answer` default below is
+                                     computed from that implied engine.
   --auto-answer <CATEGORIES>         Comma-separated set of interaction categories AH may
                                      answer automatically (via the Manager) instead of
                                      asking a human: questions, permissions, feedback,

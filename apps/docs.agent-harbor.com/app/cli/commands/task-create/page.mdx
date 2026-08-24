@@ -36,6 +36,23 @@ ah task create [OPTIONS] [BRANCH]
 | `--allow-containers <BOOL>` | Enable container device access | no      |
 | `--allow-kvm <BOOL>`        | Enable KVM device access       | no      |
 
+## Execution Options
+
+| Option                  | Description                                 | Default |
+| ----------------------- | ------------------------------------------- | ------- |
+| `--execution <TARGET>`  | `auto`, `local`, or `server`                | auto    |
+| `--remote-server <URL>` | REST server to submit the task to           | —       |
+
+`auto` submits the task to the REST API when a server is named — by
+`--remote-server`, `AH_REMOTE_SERVER`, `AH_REST_BASE_URL`, or the
+`remote-server` configuration key — and runs it locally when none is. A named
+server is used for **any** prompt and is never silently ignored; if it cannot be
+reached the command fails rather than falling back to a local run. Use
+`--execution server` to reach the REST API without naming a server (the local
+one is started on demand), and `--execution local` to override a configured
+server. `--execution local` together with an explicit `--remote-server` is
+refused as a contradiction.
+
 ## Delivery Options
 
 | Option                    | Description                |

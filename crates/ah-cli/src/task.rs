@@ -395,6 +395,35 @@ pub struct TaskResumeArgs {
     pub message: Option<String>,
 }
 
+/// Where `ah task create` executes a task.
+///
+/// M29: this is the ONLY input to the local-vs-server routing decision, next
+/// to the named REST base URL. It replaced a substring heuristic over the
+/// prompt text (`prompt_suggests_loop_driver`) that routed roughly seven
+/// phrases to the REST API and silently ignored `--remote-server` for every
+/// other prompt.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub enum TaskExecutionMode {
+    /// `server` when a REST server is named, `local` otherwise.
+    #[default]
+    Auto,
+    /// Run through this machine's local task manager.
+    Local,
+    /// Submit to the Agent Harbor REST server (`POST /api/v1/tasks`).
+    Server,
+}
+
+/// The resolved routing decision for a `ah task create` invocation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TaskExecutionRoute {
+    /// Launch through the local task manager.
+    Local,
+    /// Submit to a REST server. `base_url` is `None` when the caller asked for
+    /// the server route without naming one, in which case the local REST
+    /// server is started (or reused).
+    Server { base_url: Option<String> },
+}
+
 /// Arguments for creating a new task
 #[derive(Args)]
 pub struct TaskCreateArgs {
@@ -629,6 +658,19 @@ pub struct TaskCreateArgs {
     #[arg(long)]
     pub dry_run: bool,
 
+    /// Where the task runs: `local` (this machine's task manager), `server`
+    /// (submit to the Agent Harbor REST server), or `auto` (default).
+    ///
+    /// `auto` resolves to `server` when a server is NAMED — `--remote-server`,
+    /// `AH_REMOTE_SERVER`, `AH_REST_BASE_URL`, or the `remote-server`
+    /// configuration key — and to `local` otherwise. `--execution server`
+    /// without a named server starts/reuses the local REST server.
+    ///
+    /// The routing decision is made from these inputs ONLY; the prompt text
+    /// never affects it.
+    #[arg(long = "execution", value_enum, default_value_t = TaskExecutionMode::Auto)]
+    pub execution: TaskExecutionMode,
+
     // --- Phase S.8: schedule the task instead of creating a one-off
     //     dispatch.  When `--schedule` is supplied the CLI POSTs to
     //     `/api/v1/scheduled-tasks` (not `/api/v1/tasks`) and the other
@@ -686,7 +728,12 @@ pub struct TaskCreateArgs {
     #[arg(long = "schedule-name", value_name = "NAME")]
     pub schedule_name: Option<String>,
 
-    /// REST target (only relevant with --schedule).
+    /// REST target: `--remote-server` / `--api-key` / `--bearer-token`.
+    ///
+    /// With `--schedule` this is the host that stores the scheduled task.
+    /// Without it, `--remote-server` NAMES the server this task is submitted
+    /// to — for any prompt — and is never silently ignored (M29). See
+    /// `execution` above.
     #[command(flatten)]
     pub schedule_rest: crate::rest_cli::RestTargetArgs,
 
@@ -747,6 +794,7 @@ impl Default for TaskCreateArgs {
             with_desktop: None,
             allow_desktop_sharing: false,
             dry_run: false,
+            execution: TaskExecutionMode::Auto,
             schedule: None,
             schedule_timezone: "UTC".to_string(),
             schedule_jitter: 0,
@@ -900,18 +948,76 @@ impl TaskCreateArgs {
             .with_context(|| format!("Failed to open task tracking database at {db_url}"))
     }
 
-    fn prompt_suggests_loop_driver(prompt: &str) -> bool {
-        let prompt = prompt.to_lowercase();
-        let has_green_test_goal =
-            prompt.contains("green") && (prompt.contains("test") || prompt.contains("baseline"));
-        (prompt.contains("issue-fixing") && prompt.contains("campaign"))
-            || prompt.contains("dogfooding campaign")
-            || prompt.contains("repeated focused passes")
-            || prompt.contains("fix all failing tests")
-            || prompt.contains("fix all test failures")
-            || prompt.contains("fix all failures")
-            || (prompt.contains("until") && has_green_test_goal)
-            || (prompt.contains("drive") && has_green_test_goal)
+    /// The REST base URL the caller NAMED, if any.
+    ///
+    /// Precedence follows `specs/Public/Configuration.md`: the `--remote-server`
+    /// flag, then `AH_REMOTE_SERVER` / `AH_REST_BASE_URL`, then the
+    /// `remote-server` configuration key (whose documented meaning is exactly
+    /// "determines local vs remote mode").
+    fn named_rest_base_url(&self, resolved_config: &serde_json::Value) -> Option<String> {
+        self.loop_driver_rest_base_url_from_args_or_env().or_else(|| {
+            resolved_config
+                .get("remote-server")
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned)
+        })
+    }
+
+    /// The `--remote-server` value given on THIS command line (not env, not
+    /// config). Used to detect a caller contradicting themselves.
+    fn cli_remote_server(&self) -> Option<&str> {
+        self.schedule_rest
+            .remote_server
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Reject a command line that asks for two different things at once.
+    ///
+    /// `--execution local --remote-server <url>` names a server and then says
+    /// not to use it. Before M29 the CLI resolved that by ignoring
+    /// `--remote-server` without a word; naming a server is the clearest
+    /// possible statement of intent, so the contradiction is refused instead.
+    fn validate_execution_flags(&self) -> Result<()> {
+        if self.execution == TaskExecutionMode::Local {
+            if let Some(url) = self.cli_remote_server() {
+                anyhow::bail!(
+                    "Error: --execution local conflicts with --remote-server {url}. \
+                     Drop one: --remote-server submits the task to that server, \
+                     --execution local runs it on this machine."
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Decide where this task runs.
+    ///
+    /// M29: the decision is made from what the CALLER SAID — the `--execution`
+    /// flag and the named REST base URL (flag, environment, configuration) —
+    /// and never from the prompt text. `--remote-server` therefore routes to
+    /// that server for ANY prompt, and a server that cannot be reached is an
+    /// error rather than a silent fall back to local execution.
+    fn resolve_execution_route(
+        &self,
+        resolved_config: &serde_json::Value,
+    ) -> Result<TaskExecutionRoute> {
+        self.validate_execution_flags()?;
+        Ok(match self.execution {
+            TaskExecutionMode::Local => TaskExecutionRoute::Local,
+            TaskExecutionMode::Server => TaskExecutionRoute::Server {
+                base_url: self.named_rest_base_url(resolved_config),
+            },
+            TaskExecutionMode::Auto => match self.named_rest_base_url(resolved_config) {
+                Some(base_url) => TaskExecutionRoute::Server {
+                    base_url: Some(base_url),
+                },
+                None => TaskExecutionRoute::Local,
+            },
+        })
     }
 
     fn rest_output_config(&self) -> RestOutputConfig {
@@ -999,17 +1105,27 @@ impl TaskCreateArgs {
         }
     }
 
-    async fn launch_loop_driver_task_via_rest(
+    /// Submit the task to the REST server.
+    ///
+    /// Every error here propagates: a named server that cannot be reached
+    /// fails the command. There is deliberately no fall back to local
+    /// execution, because a caller who named a server and got a local run has
+    /// been told nothing went wrong (M29).
+    async fn launch_task_via_rest(
         &self,
         request: &CreateTaskRequest,
+        base_url: Option<&str>,
     ) -> Result<CreateTaskResponse> {
-        let base_url = self.loop_driver_rest_base_url().await?;
+        let base_url = match base_url {
+            Some(url) => url.to_string(),
+            None => self.local_rest_base_url().await?,
+        };
         let client = RestClient::from_url(&base_url, AuthConfig::default())
             .with_context(|| format!("Failed to create REST client for {base_url}"))?;
         client
             .create_task(request)
             .await
-            .with_context(|| format!("Failed to create loop-driver task via {base_url}"))
+            .with_context(|| format!("Failed to create task via {base_url}"))
     }
 
     fn loop_driver_rest_base_url_from_env() -> Option<String> {
@@ -1030,14 +1146,13 @@ impl TaskCreateArgs {
             .or_else(Self::loop_driver_rest_base_url_from_env)
     }
 
-    async fn loop_driver_rest_base_url(&self) -> Result<String> {
-        if let Some(base_url) = self.loop_driver_rest_base_url_from_args_or_env() {
-            return Ok(base_url);
-        }
-
+    /// Start (or reuse) the local REST server and return its base URL. Only
+    /// reached when the caller asked for the server route without naming a
+    /// server.
+    async fn local_rest_base_url(&self) -> Result<String> {
         let server_port = ah_core::server_lifecycle::ensure_server_running(None)
             .await
-            .context("Failed to start local REST server for loop-driver task")?;
+            .context("Failed to start local REST server for --execution server")?;
         Ok(format!("http://127.0.0.1:{server_port}"))
     }
 
@@ -1103,6 +1218,11 @@ impl TaskCreateArgs {
                 "Error: --prompt, --prompt-file, --voice-input, and --voice-prompt-file are mutually exclusive"
             );
         }
+
+        // M29: a command line that names a server and then says not to use it
+        // is refused here, before repository resolution, so the contradiction
+        // is reported even outside a repository.
+        self.validate_execution_flags()?;
 
         // Validate the explicit flag before scheduled-task dispatch, daemon
         // discovery, or repository resolution. A false value must continue so
@@ -1172,6 +1292,11 @@ impl TaskCreateArgs {
         // Guard cloud-only options and disallow browser-affiliated flags for this release.
         self.guard_cloud_and_browser_paths(&agent_selections, &resolved_config.json)?;
 
+        // M29: resolve local-vs-server before any mutation. The prompt has not
+        // even been read at this point, which is the property this milestone
+        // exists to guarantee.
+        let execution_route = self.resolve_execution_route(&resolved_config.json)?;
+
         // Dry-run: print the resolved execution plan and exit before any mutations.
         if self.dry_run {
             self.print_dry_run_plan(
@@ -1179,6 +1304,7 @@ impl TaskCreateArgs {
                 &orig_branch,
                 &agent_selections,
                 &resolved_config.json,
+                &execution_route,
             )?;
             return Ok(());
         }
@@ -1450,19 +1576,25 @@ impl TaskCreateArgs {
             let force_mock = std::env::var("AH_TASK_FORCE_MOCK_MANAGER")
                 .map(|v| v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("yes"))
                 .unwrap_or(false);
-            if Self::prompt_suggests_loop_driver(&processed_prompt) && !force_mock {
+
+            // M29: routing is decided by the caller (flags / env / config),
+            // never by the prompt text, and `AH_TASK_FORCE_MOCK_MANAGER` only
+            // substitutes the LOCAL task manager — it cannot override an
+            // explicit request for the server route.
+            if let TaskExecutionRoute::Server { base_url } = &execution_route {
                 let request = self.build_loop_driver_task_request(
                     &processed_prompt,
                     &prepared_workspace,
                     &agent_choices,
                     &label_vec,
                 );
-                let response = self.launch_loop_driver_task_via_rest(&request).await?;
+                let response =
+                    self.launch_task_via_rest(&request, base_url.as_deref()).await?;
 
                 tracing::info!(
                     task_id = %response.task_id,
                     session_ids = ?response.session_ids,
-                    "Created loop-driver task through REST"
+                    "Created task through REST"
                 );
 
                 self.handle_push_with_delivery(
@@ -2971,8 +3103,31 @@ impl TaskCreateArgs {
         current_branch: &str,
         agent_selections: &[AgentSelection],
         resolved_config: &serde_json::Value,
+        execution_route: &TaskExecutionRoute,
     ) -> Result<()> {
         println!("# Dry Run — Task Execution Plan\n");
+
+        // --- Execution Route (M29) ---
+        // Stated explicitly because it is a decision the caller makes and the
+        // one place a silent local run used to hide.
+        println!("## Execution Route\n");
+        match execution_route {
+            TaskExecutionRoute::Local => {
+                println!("- **Runs on:** this machine (local task manager)");
+            }
+            TaskExecutionRoute::Server {
+                base_url: Some(url),
+            } => {
+                println!("- **Runs on:** REST server {url} (POST /api/v1/tasks)");
+            }
+            TaskExecutionRoute::Server { base_url: None } => {
+                println!(
+                    "- **Runs on:** REST server (local server started on demand; \
+                     POST /api/v1/tasks)"
+                );
+            }
+        }
+        println!();
 
         // --- Task Summary ---
         println!("## Task Summary\n");
@@ -3325,6 +3480,13 @@ mod tests {
             std::env::set_var(key, value);
             Self { key, previous }
         }
+
+        /// Clear `key` for the lifetime of the guard, restoring it on drop.
+        fn remove(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, previous }
+        }
     }
 
     impl Drop for EnvVarGuard {
@@ -3659,6 +3821,7 @@ mod tests {
             with_desktop: None,
             allow_desktop_sharing: false,
             dry_run: false,
+            execution: TaskExecutionMode::Auto,
             schedule: None,
             schedule_timezone: "UTC".to_string(),
             schedule_jitter: 0,
@@ -4213,17 +4376,144 @@ kind = "fixture"
         );
     }
 
+    /// M29: `--remote-server` routes to that server, whatever the prompt says.
+    /// `resolve_execution_route` takes no prompt at all — the routing decision
+    /// cannot see the prose, which is the guarantee this milestone is about.
     #[test]
-    fn loop_driver_prompt_detection_matches_issue_fixing_campaigns() {
-        assert!(TaskCreateArgs::prompt_suggests_loop_driver(
-            "Run an issue-fixing dogfooding campaign in repeated focused passes until the test baseline is green."
-        ));
-        assert!(TaskCreateArgs::prompt_suggests_loop_driver(
-            "Fix all failing tests and keep going until green."
-        ));
-        assert!(!TaskCreateArgs::prompt_suggests_loop_driver(
-            "Fix the typo in the README."
-        ));
+    #[serial_test::serial(env)]
+    fn explicit_remote_server_routes_to_that_server() {
+        let _remote = EnvVarGuard::remove("AH_REMOTE_SERVER");
+        let _rest = EnvVarGuard::remove("AH_REST_BASE_URL");
+        let mut args = base_task_args();
+        args.schedule_rest.remote_server = Some("http://127.0.0.1:3124".to_string());
+
+        assert_eq!(
+            args.resolve_execution_route(&serde_json::json!({})).expect("routing resolves"),
+            TaskExecutionRoute::Server {
+                base_url: Some("http://127.0.0.1:3124".to_string())
+            }
+        );
+    }
+
+    /// M29: no server named anywhere means the documented default — local.
+    #[test]
+    #[serial_test::serial(env)]
+    fn no_named_server_defaults_to_local() {
+        let _remote = EnvVarGuard::remove("AH_REMOTE_SERVER");
+        let _rest = EnvVarGuard::remove("AH_REST_BASE_URL");
+        let args = base_task_args();
+
+        assert_eq!(
+            args.resolve_execution_route(&serde_json::json!({})).expect("routing resolves"),
+            TaskExecutionRoute::Local
+        );
+    }
+
+    /// M29: the `remote-server` configuration key means "local vs remote mode"
+    /// (`specs/Public/Configuration.md`), so it routes too.
+    #[test]
+    #[serial_test::serial(env)]
+    fn configured_remote_server_routes_to_that_server() {
+        let _remote = EnvVarGuard::remove("AH_REMOTE_SERVER");
+        let _rest = EnvVarGuard::remove("AH_REST_BASE_URL");
+        let args = base_task_args();
+
+        assert_eq!(
+            args.resolve_execution_route(&serde_json::json!({
+                "remote-server": "http://127.0.0.1:3999"
+            }))
+            .expect("routing resolves"),
+            TaskExecutionRoute::Server {
+                base_url: Some("http://127.0.0.1:3999".to_string())
+            }
+        );
+    }
+
+    /// M29: `--execution server` without a named server asks for the local
+    /// REST server, which is what the issue-fixing campaign loops used to get
+    /// from the prompt heuristic.
+    #[test]
+    #[serial_test::serial(env)]
+    fn execution_server_without_a_named_server_uses_the_local_rest_server() {
+        let _remote = EnvVarGuard::remove("AH_REMOTE_SERVER");
+        let _rest = EnvVarGuard::remove("AH_REST_BASE_URL");
+        let mut args = base_task_args();
+        args.execution = TaskExecutionMode::Server;
+
+        assert_eq!(
+            args.resolve_execution_route(&serde_json::json!({})).expect("routing resolves"),
+            TaskExecutionRoute::Server { base_url: None }
+        );
+    }
+
+    /// M29: `--execution local` overrides a configured/env server, because a
+    /// flag beats configuration...
+    #[test]
+    #[serial_test::serial(env)]
+    fn execution_local_overrides_a_configured_server() {
+        let _remote = EnvVarGuard::set_str("AH_REMOTE_SERVER", "http://127.0.0.1:3001");
+        let mut args = base_task_args();
+        args.execution = TaskExecutionMode::Local;
+
+        assert_eq!(
+            args.resolve_execution_route(&serde_json::json!({})).expect("routing resolves"),
+            TaskExecutionRoute::Local
+        );
+    }
+
+    /// ...but `--execution local --remote-server <url>` is one caller saying
+    /// two different things on one command line, and is refused rather than
+    /// silently resolved.
+    #[test]
+    #[serial_test::serial(env)]
+    fn execution_local_with_an_explicit_remote_server_is_refused() {
+        let _remote = EnvVarGuard::remove("AH_REMOTE_SERVER");
+        let _rest = EnvVarGuard::remove("AH_REST_BASE_URL");
+        let mut args = base_task_args();
+        args.execution = TaskExecutionMode::Local;
+        args.schedule_rest.remote_server = Some("http://127.0.0.1:3124".to_string());
+
+        let err = args
+            .resolve_execution_route(&serde_json::json!({}))
+            .expect_err("contradictory flags must be refused");
+        assert!(
+            err.to_string().contains("--execution local conflicts with --remote-server"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// M29 residue check at the unit level: two prompts, one carrying a former
+    /// magic phrase, resolve to the same route for the same flags. The route
+    /// resolver has no prompt parameter, so this test can only be written by
+    /// passing the same arguments twice — which is the point.
+    #[test]
+    #[serial_test::serial(env)]
+    fn routing_is_the_same_for_a_former_magic_phrase_and_an_ordinary_prompt() {
+        let _remote = EnvVarGuard::remove("AH_REMOTE_SERVER");
+        let _rest = EnvVarGuard::remove("AH_REST_BASE_URL");
+        let magic = "Fix all failing tests and keep going until green.";
+        let ordinary = "Fix the typo in the README.";
+
+        for prompt in [magic, ordinary] {
+            let mut args = base_task_args();
+            args.prompt = Some(prompt.to_string());
+            assert_eq!(
+                args.resolve_execution_route(&serde_json::json!({})).expect("routing resolves"),
+                TaskExecutionRoute::Local,
+                "prompt text must not affect routing: {prompt}"
+            );
+
+            let mut args = base_task_args();
+            args.prompt = Some(prompt.to_string());
+            args.schedule_rest.remote_server = Some("http://127.0.0.1:3124".to_string());
+            assert_eq!(
+                args.resolve_execution_route(&serde_json::json!({})).expect("routing resolves"),
+                TaskExecutionRoute::Server {
+                    base_url: Some("http://127.0.0.1:3124".to_string())
+                },
+                "prompt text must not affect routing: {prompt}"
+            );
+        }
     }
 
     #[test]
@@ -5102,6 +5392,7 @@ Ensure MFA is enforced
             voice_prompt_file: None,
             voice_required_leader: None,
             dry_run: false,
+            execution: TaskExecutionMode::Auto,
             schedule: None,
             schedule_timezone: "UTC".to_string(),
             schedule_jitter: 0,
@@ -5261,6 +5552,7 @@ Ensure MFA is enforced
             voice_prompt_file: None,
             voice_required_leader: None,
             dry_run: false,
+            execution: TaskExecutionMode::Auto,
             schedule: None,
             schedule_timezone: "UTC".to_string(),
             schedule_jitter: 0,
