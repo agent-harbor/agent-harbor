@@ -1555,19 +1555,24 @@ impl TaskCreateArgs {
                 &launched_working_dirs,
             );
 
-            // Create session record
-            let workspace_meta = serde_json::json!({
+            // Keep launch-only metadata alongside the runtime/workspace data;
+            // `agent_config` is reserved for the authoritative AgentChoice.
+            let runtime_meta = serde_json::json!({
                 "provider": provider_name,
                 "working_copy": format!("{:?}", prepared_workspace.working_copy),
                 "cleanup_token": prepared_workspace.cleanup_token,
                 "fs_snapshots_flag": Self::fs_snapshot_flag(fs_snapshots),
+                "task_launch": {
+                    "delivery": delivery,
+                    "notifications": notifications_enabled,
+                    "fleet": self.fleet,
+                    "labels": label_vec,
+                },
             });
-            let agent_meta = serde_json::json!({
-                "delivery": delivery,
-                "notifications": notifications_enabled,
-                "fleet": self.fleet,
-                "labels": label_vec,
-            });
+            let primary_agent_config = serde_json::to_string(&primary_agent)
+                .context("Failed to serialize primary agent configuration")?;
+            let runtime_config = serde_json::to_string(&runtime_meta)
+                .context("Failed to serialize task launch runtime metadata")?;
 
             let session_record = SessionRecord {
                 id: effective_session_id.clone(),
@@ -1594,8 +1599,8 @@ impl TaskCreateArgs {
                 workspace_path: Some(effective_workspace_path.to_string_lossy().to_string()),
                 started_at: chrono::Utc::now().to_rfc3339(),
                 ended_at: None,
-                agent_config: Some(agent_meta.to_string()),
-                runtime_config: Some(workspace_meta.to_string()),
+                agent_config: Some(primary_agent_config),
+                runtime_config: Some(runtime_config),
                 parent_session_ids: None,
                 continues_from: None,
                 forked_from_session_id: None,
@@ -3547,12 +3552,13 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("system time before epoch")
             .as_nanos();
-        let dir = PathBuf::from("target/test-logs/ah-cli-task").join(format!(
-            "{}-{}-{}",
-            test_name,
-            std::process::id(),
-            nanos
-        ));
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("ah-cli crate must be inside the workspace");
+        let dir = workspace_root
+            .join("target/test-logs/ah-cli-task")
+            .join(format!("{test_name}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&dir).expect("create task test log dir");
         dir
     }
@@ -4372,10 +4378,14 @@ kind = "fixture"
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn integration_task_records_workspace_metadata() -> Result<()> {
+        let log_dir = unique_task_test_log_dir("integration-task-records-workspace-metadata")
+            .canonicalize()?;
+        let log_path = log_dir.join("full-output.log");
+        let _failure_log = M19FailureLog(log_path.clone());
         let ah_home_dir = reset_ah_home()?; // Isolated AH_HOME for DB inspection
         let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
 
-        let (status, _output, _editor_called) = run_ah_task_create_integration(
+        let (status, output, _editor_called) = run_ah_task_create_integration(
             repo_dir.path(),
             "meta-branch",
             Some("metadata prompt"),
@@ -4387,8 +4397,13 @@ kind = "fixture"
             0,
             Some(ah_home_dir.path()),
         )?;
+        fs::write(&log_path, &output)?;
 
-        assert!(status.success());
+        assert!(
+            status.success(),
+            "task creation failed; {}",
+            log_file_hint(&log_path)
+        );
 
         let db = open_task_tracking_database_for_test().await;
         let tenant_ctx = ah_local_db::TenantContext::default();
@@ -4412,16 +4427,46 @@ kind = "fixture"
         assert_eq!(task.prompt, "metadata prompt");
         assert_eq!(task_store.get_sessions(&task.id).await?.len(), 1);
 
-        let agent_config = session.agent_config.as_deref().unwrap_or("");
-        let runtime_config = session.runtime_config.as_deref().unwrap_or("");
-
-        assert!(
-            agent_config.contains("delivery") && agent_config.contains("notifications"),
-            "agent_config should carry delivery/notification metadata: {agent_config}"
+        let persisted_agent_json: serde_json::Value = serde_json::from_str(
+            session.agent_config.as_deref().context("session agent_config missing")?,
+        )?;
+        let selected_primary = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
+            model: "default".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+            tier: None,
+        };
+        assert_eq!(
+            persisted_agent_json,
+            serde_json::to_value(&selected_primary)?,
+            "agent_config must contain only the exact serialized selected primary agent"
+        );
+        let persisted_agent: AgentChoice = serde_json::from_value(persisted_agent_json)?;
+        assert_eq!(persisted_agent, selected_primary);
+        let runtime_config: serde_json::Value = serde_json::from_str(
+            session.runtime_config.as_deref().context("session runtime_config missing")?,
+        )?;
+        assert_eq!(
+            runtime_config.get("task_launch"),
+            Some(&serde_json::json!({
+                "delivery": "branch",
+                "notifications": true,
+                "fleet": null,
+                "labels": [],
+            })),
+            "runtime_config.task_launch must preserve the exact launch metadata"
         );
         assert!(
-            runtime_config.contains("provider") && runtime_config.contains("working_copy"),
-            "runtime_config should capture workspace provider info: {runtime_config}"
+            runtime_config.get("provider").and_then(serde_json::Value::as_str).is_some()
+                && runtime_config.get("working_copy").and_then(serde_json::Value::as_str).is_some()
+                && runtime_config.get("fs_snapshots_flag").is_some(),
+            "relocating launch metadata must preserve workspace runtime metadata"
         );
 
         Ok(())

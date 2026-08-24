@@ -471,17 +471,59 @@ fn session_role_from_labels(labels: &HashMap<String, String>) -> Option<String> 
 pub(crate) enum PersistedAgentConfigState {
     Valid,
     Missing,
+    LegacyTaskLaunch,
     Invalid,
 }
 
 impl PersistedAgentConfigState {
-    fn from_raw(agent_config: Option<&str>) -> Self {
+    pub(crate) fn from_raw(agent_config: Option<&str>) -> Self {
         match agent_config {
             None => Self::Missing,
             Some(config) if serde_json::from_str::<AgentChoice>(config).is_ok() => Self::Valid,
+            Some(config) if is_legacy_task_launch_agent_config(config) => Self::LegacyTaskLaunch,
             Some(_) => Self::Invalid,
         }
     }
+
+    pub(crate) fn report_if_invalid(self, session_id: &str) {
+        if self == Self::Invalid {
+            tracing::warn!(
+                session_id,
+                "persisted agent configuration is malformed; retaining conservative persisted projection"
+            );
+        }
+    }
+}
+
+/// Recognize the exact object emitted by the historical `ah task` launcher.
+///
+/// Those releases stored task-launch options in `agent_config` instead of the
+/// selected agent. The match is deliberately narrow: unknown keys, malformed
+/// label tuples, and unsupported delivery values remain corruption and cannot
+/// authorize recorder metadata to replace persisted identity.
+fn is_legacy_task_launch_agent_config(config: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyTaskLaunchConfig {
+        delivery: String,
+        #[serde(rename = "notifications")]
+        _notifications: bool,
+        fleet: serde_json::Value,
+        #[serde(rename = "labels")]
+        _labels: Vec<(String, String)>,
+    }
+
+    let Ok(LegacyTaskLaunchConfig {
+        delivery,
+        _notifications: _,
+        fleet,
+        _labels: _,
+    }) = serde_json::from_str(config)
+    else {
+        return false;
+    };
+
+    matches!(delivery.as_str(), "branch" | "patch" | "pr") && (fleet.is_null() || fleet.is_string())
 }
 
 #[derive(Debug, Clone)]
@@ -1608,7 +1650,7 @@ impl DatabaseSessionStore {
     }
 
     /// Convert InternalSession to SessionRecord for database storage
-    fn internal_session_to_record(session: &InternalSession) -> SessionRecord {
+    fn internal_session_to_record(session: &InternalSession) -> anyhow::Result<SessionRecord> {
         let starting_point_selection = session.session.starting_point_selection.as_ref();
         let base_snapshot = session.session.base_snapshot.as_ref();
         let base_snapshot_id = base_snapshot.map(|snapshot| snapshot.id.clone()).or_else(|| {
@@ -1636,7 +1678,7 @@ impl DatabaseSessionStore {
                 starting_point_selection.and_then(|selection| selection.fallback_reason.clone())
             });
 
-        SessionRecord {
+        Ok(SessionRecord {
             id: session.session.id.clone(),
             task_id: None, // TODO: Link to parent task
             role: session_role_from_labels(&session.session.task.labels),
@@ -1656,14 +1698,9 @@ impl DatabaseSessionStore {
             workspace_path: None, // Will be set when workspace is provisioned
             started_at: session.session.started_at.unwrap_or_else(Utc::now).to_rfc3339(),
             ended_at: session.session.ended_at.map(|dt| dt.to_rfc3339()),
-            agent_config: Some(
-                serde_json::to_string(&session.session.agent).unwrap_or("{}".to_string()),
-            ),
+            agent_config: Some(serde_json::to_string(&session.session.agent)?),
             runtime_config: Some(persisted_runtime_config_json(&session.session)),
-            parent_session_ids: Some(
-                serde_json::to_string(&session.session.parent_session_ids)
-                    .unwrap_or_else(|_| "[]".to_string()),
-            ),
+            parent_session_ids: Some(serde_json::to_string(&session.session.parent_session_ids)?),
             continues_from: session.session.continues_from.clone(),
             forked_from_session_id: session
                 .session
@@ -1690,7 +1727,7 @@ impl DatabaseSessionStore {
             starting_point_selection_kind,
             starting_point_artifact_identity,
             starting_point_fallback_reason,
-        }
+        })
     }
 
     /// Convert SessionRecord to InternalSession
@@ -2349,6 +2386,12 @@ impl SessionStore for DatabaseSessionStore {
                     format!("{}-{}-{}", uuid::Uuid::new_v4(), agent_index, instance)
                 };
 
+                let serialized_agent_config = serde_json::to_string(agent_config).map_err(|err| {
+                    anyhow::anyhow!(
+                        "failed to serialize agent configuration for session {session_id}: {err}"
+                    )
+                })?;
+
                 // IMPORTANT: Cache the session FIRST before DB insert.
                 // This prevents a race condition where the executor's poll loop detects
                 // the DB record (status=queued) before the cache is populated. If that
@@ -2479,9 +2522,7 @@ impl SessionStore for DatabaseSessionStore {
                         workspace_path: None,
                         started_at: Utc::now().to_rfc3339(),
                         ended_at: None,
-                        agent_config: Some(
-                            serde_json::to_string(agent_config).unwrap_or("{}".to_string()),
-                        ),
+                        agent_config: Some(serialized_agent_config),
                         runtime_config: Some(runtime_config_json),
                         parent_session_ids: Some(
                             serde_json::to_string(
@@ -2554,6 +2595,10 @@ impl SessionStore for DatabaseSessionStore {
         team: Option<&ah_local_db::TeamId>,
     ) -> anyhow::Result<()> {
         let session_id = session.session.id.clone();
+        let mut record = Self::internal_session_to_record(&session)?;
+        record.task_id = task_id.clone();
+        record.workspace_path = Some(session.session.workspace.mount_path.clone());
+
         self.session_team_ids.write().await.insert(
             session_id.clone(),
             team.map(|team| team.as_str().to_string()),
@@ -2576,9 +2621,6 @@ impl SessionStore for DatabaseSessionStore {
             Self::tenant_context_for_optional_tenant_id(session.session.org_id.as_deref())?;
         let session_store = self.db_session_store(&tenant).with_team(team.cloned());
         let task_store = self.db_task_store(&tenant);
-        let mut record = Self::internal_session_to_record(&session);
-        record.task_id = task_id;
-        record.workspace_path = Some(session.session.workspace.mount_path.clone());
         session_store.insert(&record).await?;
 
         if let Some(mut launch_params) = launch_params {
@@ -2765,6 +2807,7 @@ impl SessionStore for DatabaseSessionStore {
         stamped.touch();
         let session = &stamped;
         let tenant = self.tenant_context_for_session_record(session_id, Some(session)).await?;
+        let record = Self::internal_session_to_record(session)?;
 
         // Update the in-memory cache
         let previous_status = {
@@ -2774,7 +2817,6 @@ impl SessionStore for DatabaseSessionStore {
             previous
         };
 
-        let record = Self::internal_session_to_record(session);
         {
             let session_store = self.db_session_store(&tenant);
             let mut record = record;
@@ -3050,10 +3092,9 @@ impl SessionStore for DatabaseSessionStore {
             .records
             .iter()
             .map(|record| {
-                (
-                    record.id.clone(),
-                    PersistedAgentConfigState::from_raw(record.agent_config.as_deref()),
-                )
+                let state = PersistedAgentConfigState::from_raw(record.agent_config.as_deref());
+                state.report_if_invalid(&record.id);
+                (record.id.clone(), state)
             })
             .collect::<HashMap<_, _>>();
         let mut sessions_map = self
@@ -3401,6 +3442,116 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn historical_task_launch_agent_config_classifier_is_exact() -> anyhow::Result<()> {
+        let mut log = TestLog::new("historical-task-launch-agent-config-classifier")?;
+        let accepted = [
+            serde_json::json!({
+                "delivery": "branch",
+                "notifications": false,
+                "fleet": null,
+                "labels": [],
+            }),
+            serde_json::json!({
+                "delivery": "patch",
+                "notifications": true,
+                "fleet": "reviewers",
+                "labels": [["role", "reviewer"], ["scope", "security"]],
+            }),
+            serde_json::json!({
+                "delivery": "pr",
+                "notifications": false,
+                "fleet": "",
+                "labels": [["", ""]],
+            }),
+        ];
+        for value in accepted {
+            let serialized = value.to_string();
+            log.record(format!("accepted historical shape: {serialized}"))?;
+            assert_eq!(
+                PersistedAgentConfigState::from_raw(Some(&serialized)),
+                PersistedAgentConfigState::LegacyTaskLaunch,
+                "every value the historical writer could emit must be recognized"
+            );
+        }
+
+        let rejected = [
+            "{not-json".to_string(),
+            serde_json::json!({
+                "delivery": "merge",
+                "notifications": false,
+                "fleet": null,
+                "labels": [],
+            })
+            .to_string(),
+            serde_json::json!({
+                "delivery": "branch",
+                "notifications": "false",
+                "fleet": null,
+                "labels": [],
+            })
+            .to_string(),
+            serde_json::json!({
+                "delivery": "branch",
+                "notifications": false,
+                "fleet": 7,
+                "labels": [],
+            })
+            .to_string(),
+            serde_json::json!({
+                "delivery": "branch",
+                "notifications": false,
+                "fleet": null,
+                "labels": {"role": "reviewer"},
+            })
+            .to_string(),
+            serde_json::json!({
+                "delivery": "branch",
+                "notifications": false,
+                "fleet": null,
+                "labels": [["role"]],
+            })
+            .to_string(),
+            serde_json::json!({
+                "delivery": "branch",
+                "notifications": false,
+                "fleet": null,
+                "labels": [["role", 7]],
+            })
+            .to_string(),
+            serde_json::json!({
+                "delivery": "branch",
+                "notifications": false,
+                "fleet": null,
+                "labels": [],
+                "unknown": true,
+            })
+            .to_string(),
+            r#"{"delivery":"branch","delivery":"branch","notifications":false,"fleet":null,"labels":[]}"#
+                .to_string(),
+            serde_json::json!({
+                "delivery": "branch",
+                "notifications": false,
+                "labels": [],
+            })
+            .to_string(),
+        ];
+        for serialized in rejected {
+            log.record(format!("rejected malformed lookalike: {serialized}"))?;
+            assert_eq!(
+                PersistedAgentConfigState::from_raw(Some(&serialized)),
+                PersistedAgentConfigState::Invalid,
+                "malformed lookalikes must not authorize recording provenance"
+            );
+        }
+
+        assert_eq!(
+            PersistedAgentConfigState::from_raw(None),
+            PersistedAgentConfigState::Missing
+        );
+        Ok(())
     }
 
     fn test_request(parent_session_id: Option<String>) -> CreateTaskRequest {
@@ -4375,7 +4526,7 @@ mod tests {
             );
         }
 
-        let mut record = DatabaseSessionStore::internal_session_to_record(&internal);
+        let mut record = DatabaseSessionStore::internal_session_to_record(&internal)?;
         record.task_id = Some(task_id.to_string());
         DbSessionStore::new(db.pool(), &tenant)
             .with_team(Some(team_a.clone()))
