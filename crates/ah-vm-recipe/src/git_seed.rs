@@ -1422,9 +1422,15 @@ fn copy_dependency_entry(source: &Path, destination: &Path) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     if metadata.file_type().is_symlink() {
-        let target = fs::read_link(source)?;
+        // Only the unix arm recreates the link, so only it needs the target;
+        // the fallback copies through the symlink by path. Reading the link is
+        // gated with its use rather than left unconditional, so this does not
+        // trip `-D warnings` on Windows.
         #[cfg(unix)]
-        std::os::unix::fs::symlink(target, destination)?;
+        {
+            let target = fs::read_link(source)?;
+            std::os::unix::fs::symlink(target, destination)?;
+        }
         #[cfg(not(unix))]
         fs::copy(source, destination).map(|_| ())?;
         return Ok(());
@@ -1460,7 +1466,11 @@ fn remove_path_no_follow(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn set_executable(path: &Path) -> Result<()> {
+/// Set the unix executable bit. A no-op elsewhere: Windows has no mode bits, and
+/// the guest scripts this is applied to are executed by the Linux guest, which
+/// reads the mode from the snapshot's own index rather than from the host
+/// filesystem.
+fn set_executable(#[cfg_attr(not(unix), allow(unused_variables))] path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

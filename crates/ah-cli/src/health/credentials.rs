@@ -12,7 +12,6 @@
 use ah_credentials::{AccountRegistry, AccountStatus, AgentSoftware, CredentialsConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use tracing::debug;
 
 /// Health status for a single credential account
