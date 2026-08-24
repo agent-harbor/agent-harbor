@@ -4,6 +4,7 @@
  */
 
 import { describe, it, expect, vi } from 'vitest';
+import { Effect } from 'effect';
 import { LiveStore } from '../live-store';
 import { createTestRuntime } from '~/test/TestRuntime';
 import type { Session, DraftTask, SessionEvent } from '~/lib/api';
@@ -445,6 +446,85 @@ describe('LiveStore', () => {
 
       const stateAfter = store.getDraftSaveState('draft-1');
       expect(stateAfter?.status).toBe('unsaved');
+    });
+  });
+
+  describe('test_live_store_draft_change_subscription', () => {
+    it('notifies each draft collection mutation exactly once until unsubscribed', async () => {
+      const upstreamDraft: DraftTask = {
+        id: 'draft-1',
+        prompt: 'Upstream replacement',
+        repo: { mode: 'git', url: 'https://github.com/example/upstream.git', branch: 'release' },
+        agents: [{ type: 'codex', version: 'latest', instances: 1 }],
+        runtime: { type: 'devcontainer' },
+        delivery: { mode: 'pr' },
+        createdAt: '2026-08-24T00:00:00Z',
+        updatedAt: '2026-08-24T00:00:02Z',
+      };
+      const createdDraft: DraftTask = {
+        ...upstreamDraft,
+        id: 'draft-created',
+        prompt: 'Created draft',
+        updatedAt: '2026-08-24T00:00:03Z',
+      };
+      const savedDraft: DraftTask = {
+        ...createdDraft,
+        prompt: 'Server-confirmed edit',
+        updatedAt: '2026-08-24T00:00:04Z',
+      };
+      const services = await createTestRuntime({
+        mockApiClient: {
+          createDraft: vi.fn().mockResolvedValue(createdDraft),
+          updateDraft: vi.fn().mockResolvedValue(savedDraft),
+          listDrafts: vi.fn().mockResolvedValue({ items: [upstreamDraft] }),
+          deleteDraft: vi.fn().mockResolvedValue(undefined),
+        },
+      });
+      const store = new LiveStore(services);
+      const listener = vi.fn();
+      const unsubscribe = store.subscribeDraftChanges(listener);
+
+      store.initialize({
+        drafts: [
+          {
+            ...upstreamDraft,
+            prompt: 'Initial prompt',
+            repo: { mode: 'none' },
+            updatedAt: '2026-08-24T00:00:00Z',
+          },
+        ],
+      });
+      expect(listener).toHaveBeenCalledTimes(1);
+
+      await Effect.runPromise(
+        store.createDraft({
+          prompt: createdDraft.prompt,
+          repo: createdDraft.repo,
+          agents: createdDraft.agents,
+          runtime: createdDraft.runtime,
+          delivery: createdDraft.delivery,
+        }),
+      );
+      expect(listener).toHaveBeenCalledTimes(2);
+
+      store.updateDraftLocal(createdDraft.id, { prompt: 'Local edit' });
+      expect(listener).toHaveBeenCalledTimes(3);
+
+      await Effect.runPromise(store.getDraftSaveEffect(createdDraft.id));
+      expect(listener).toHaveBeenCalledTimes(4);
+      expect(store.getDraft(createdDraft.id)).toEqual(savedDraft);
+
+      await Effect.runPromise(store.refreshDrafts());
+      expect(listener).toHaveBeenCalledTimes(5);
+      expect(store.getDraft('draft-1')).toEqual(upstreamDraft);
+
+      await Effect.runPromise(store.removeDraft('draft-1'));
+      expect(listener).toHaveBeenCalledTimes(6);
+
+      unsubscribe();
+      store.initialize({ drafts: [upstreamDraft] });
+      store.updateDraftLocal('draft-1', { prompt: 'No observer remains' });
+      expect(listener).toHaveBeenCalledTimes(6);
     });
   });
 
