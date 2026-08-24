@@ -4678,7 +4678,7 @@ with nobody assigned is how an open item becomes permanent.
 
 ** M25: consolidation and review-only cannot manufacture convergence
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: M21
 :END:
 
@@ -4706,18 +4706,18 @@ verification pass recorded them rather than blocking. Both are the same
 class: a gate input stated rather than observed.
 
 *** Deliverables
-- [ ] =run_consolidation_pass= does not record apply providers as =:reviewers:=. A consolidation pass is not a review round and must not be able to satisfy the re-review floor
-- [ ] =--review-only= dispatches the frame-challenge lens, or records =frame_challenge_open_count= as UNKNOWN rather than =0=. An unmeasured absence must never serialize as a measured zero
-- [ ] Every native write site that supplies a gate input is audited, and each one either MEASURES the value or records it as unknown — the M21 pass audited the read side only
-- [ ] =ah-lib/loops/subcommands/spec-status.ts= stops printing =N/2= from literals. It gates nothing, but it would tell an operator =2/2= while the gate demanded 3 — a status display that disagrees with the gate is worse than none
-- [ ] A malformed =STATUS: ACCEPT= block reports unreadable WITHOUT discarding the findings that reviewer had already parsed. M21 made it unreadable rather than fatal, which is right, but dropping the parsed findings is the gate-ADVANCING direction
+- [X] =run_consolidation_pass= does not record apply providers as =:reviewers:=. A consolidation pass is not a review round and must not be able to satisfy the re-review floor
+- [X] =--review-only= dispatches the frame-challenge lens, or records =frame_challenge_open_count= as UNKNOWN rather than =0=. An unmeasured absence must never serialize as a measured zero
+- [X] Every native write site that supplies a gate input is audited, and each one either MEASURES the value or records it as unknown — the M21 pass audited the read side only
+- [X] =ah-lib/loops/subcommands/spec-status.ts= stops printing =N/2= from literals. It gates nothing, but it would tell an operator =2/2= while the gate demanded 3 — a status display that disagrees with the gate is worse than none
+- [X] A malformed =STATUS: ACCEPT= block reports unreadable WITHOUT discarding the findings that reviewer had already parsed. M21 made it unreadable rather than fatal, which is right, but dropping the parsed findings is the gate-ADVANCING direction
 
 *** Verification
-- [ ] SECURITY test: two consolidation passes over two providers do NOT stamp =:status: completed=. This is the live defect; assert on the durable ledger
-- [ ] Test: =--review-only= either dispatches the lens or the recorded round is refused for having an unmeasured input — asserted by making the lens report an open challenge and observing it counted
-- [ ] Test: a discriminating case for each fixed site — one that FAILS under the pre-fix behaviour. The M21 pass found its own security test passed under the old rule too, so a test that merely passes proves nothing
-- [ ] Test: =spec-status='s displayed floor tracks the shared constant, proven by changing the constant
-- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+- [X] SECURITY test: two consolidation passes over two providers do NOT stamp =:status: completed=. This is the live defect; assert on the durable ledger
+- [X] Test: =--review-only= either dispatches the lens or the recorded round is refused for having an unmeasured input — asserted by making the lens report an open challenge and observing it counted
+- [X] Test: a discriminating case for each fixed site — one that FAILS under the pre-fix behaviour. The M21 pass found its own security test passed under the old rule too, so a test that merely passes proves nothing
+- [X] Test: =spec-status='s displayed floor tracks the shared constant, proven by changing the constant
+- [X] Scenario-driven only — no real provider (campaign test policy, M14)
 
 *** Implementation Details
 The discriminating-test requirement is the lesson of M21's own
@@ -4725,6 +4725,171 @@ verification: =no_sequence_of_unreadable_verdicts_stamps_completed=
 passes under the PRE-M21 rule as well, because a zero-reviewer round
 already failed the floor. It is worth keeping and it is not evidence.
 Every test added here must be shown to fail before the fix.
+
+*** Implementation Notes — as built
+
+**** The live defect had TWO routes, and the milestone text named one
+=run_consolidation_pass= is the NATIVE standalone pass, and it is what
+=ah research consolidate= and =ah plan consolidate= take. In the SPEC
+domain — the default, and the one an operator actually runs —
+=SpecConsolidateArgs::run= routes through =run_via_engine= to the ah-lib
+loop =ah-lib/loops/smart/spec-consolidate.ts=, which shelled out to
+=ah spec record-round --reviewers=<roster>= and recorded the identical
+shape. Both are fixed, and both carry their own test; fixing only the
+native one would have left the live route live.
+
+Beside them, =crates/ah-cli/src/spec.rs= carried a comment arguing FOR
+the defect — "Recording an empty roster would un-converge a converged
+subsystem the moment someone ran a standalone consolidation" — which is
+true and is the point. A standalone pass REWRITES the subsystem's
+documents. If it lands on a converged subsystem, the rewrite has not
+been reviewed by anybody, and the honest reading is that the subsystem
+needs re-review, not that the pass may borrow the convergence the
+previous rounds earned. That is asserted directly by
+=a_consolidation_pass_after_convergence_re_opens_the_subsystem=.
+
+**** The write-side audit, and what makes it more than a comment
+Five production sites write a gate input. Two MEASURE everything (the
+rigid round and =--review-only=, which now shares the rigid round's lens
+dispatch through =measure_frame_challenge=); one records NO review
+signal at all (=run_consolidation_pass=, via
+=LedgerRoundRecord::consolidation_only=); one is the =ah spec record-round=
+seam the ah-lib loops write through, whose values are measured by the
+caller and whose verdict is re-derived by =refresh_subsystem_progress=
+rather than trusted; and =fold_consolidation_into_last_round= touches
+none of them.
+
+The audit is kept honest by a TYPE rather than by the table.
+=LedgerRoundRecord::review_round= takes a =MeasuredFrameChallenges=, and
+the only thing that produces one is =measure_frame_challenge=, which
+dispatches the lens. A round body added later cannot write a literal
+zero into that field while claiming to have measured anything; the
+escape hatch is =MeasuredFrameChallenges::unmeasured()=, which records
+ONE open challenge and says in its own name what it is doing.
+=an_unmeasured_frame_challenge_records_an_open_challenge= pins both
+halves — the escape hatch keeps the gate shut, and the same round with a
+MEASURED zero converges, so the difference is the measurement and
+nothing else.
+
+The on-disk format is unchanged. Serializing an =unknown= sentinel into
+=:frame_challenge_open_count:= was considered and rejected: it would
+need a matching reader in =numeric_property_value= and in =ledger.ts='s
+=orgNumber=, i.e. a second place where "what an unmeasured signal means"
+is written down — which is the shape of the defect M21 closed, not a fix
+for it. Making the unknown cost one open challenge keeps the meaning in
+one place and in the gate-blocking direction.
+
+**** The fifth restatement moved, it did not multiply
+=ah-lib/loops/subcommands/spec-status.ts= printed =N/2= twice from
+literals. The renderer is now =convergenceShortfall= in
+=packages/workflow-sdk/src/ledger.ts=, beside =subsystemHasConverged=
+and reading the same generated constants, and =spec-status.ts= prints
+what it returns. The floor count is unchanged at one home and four
+consumers.
+
+The test for it is a behavioural probe, not a constant comparison: a
+renderer that kept its own literal =2= would pass a comparison against a
+constant that is also 2. =convergence-shortfall.test.ts= mocks the
+generated module to say the floors are 3 and 4 and requires the rendered
+lines to move with them.
+
+**** Keeping the parsed findings is the gate-BLOCKING direction
+=parse_triaged_findings= returned at the first malformed =STATUS: ACCEPT=
+block and discarded everything parsed before it. A triage answer with
+one good finding and one truncated block therefore recorded
+=new_must_fix_count: 0= — the shape a survived re-review has.
+=TriageOutcome::Unreadable= now carries the findings that DID parse,
+parsing continues past a malformed block rather than stopping at it, and
+both round bodies fold those findings into the round while still
+refusing to count the reviewer as READ or clean. The reviewer certified
+nothing; the findings it managed to state are real work.
+
+**** Every new test was shown to FAIL first
+This is the M25 requirement, and it was run rather than argued. Each
+fix was reverted in place, the tests re-run, and the source restored:
+
+: run_consolidation_pass records the roster again
+:   two_consolidation_passes_over_two_providers_do_not_stamp_completed
+:     FAILED — left: "completed", right: "in_progress"
+:   a_consolidation_pass_after_convergence_re_opens_the_subsystem
+:     FAILED — left: "completed", right: "in_progress"
+:
+: --review-only records frame_challenge_open_count: 0
+:   review_only_measures_the_frame_challenge_instead_of_asserting_zero
+:     FAILED — left: 0, right: 1
+:
+: parse_triaged_findings returns early and discards
+:   a_malformed_accept_block_keeps_the_findings_that_did_parse
+:     FAILED — left: 0, right: 1
+:   a_half_legible_triage_records_the_findings_it_did_state
+:     FAILED — left: 0, right: 1
+:
+: spec-consolidate.ts records resolveReviewers(args)
+:   'records no reviewers, so no number of passes can converge'
+:     FAILED — expected [ 'alpha:security', 'beta:sre' ] to deeply equal []
+:
+: convergenceShortfall spells the floors as literal 2
+:   'prints the floors the gate compares against, not its own literals'
+:     FAILED — expected [] to deeply equal [ …(2) ]
+
+Two of the new tests are CONTROLS and are NOT discriminating, which is
+the point of having them:
+=review_only_with_a_surviving_frame_still_converges= and the
+=subsystemHasConverged= half of the shortfall test both pass before and
+after, and they are what stop the fixes from being "block everything".
+
+**** Test policy
+No new test reaches a provider, so M14 holds. The Rust tests drive the
+REAL round bodies (=run_consolidate_with_query=,
+=run_review_only_with_query=) with scripted query doubles — the same
+seam the existing =spec::tests= use. The TypeScript tests are the loop
+body with its collaborators mocked, and pure functions over ledger
+fixtures. The only LLM-shaped thing any of them touches is a string.
+
+**** Test output, as run
+: ah-cli spec::/plan::/research    151 tests run: 151 passed
+: ah-cli (full)                    2531 tests run: 2524 passed, 7 failed, 6 skipped
+: ah-domain-types                  184 tests run: 184 passed
+: ah-rest-server task_graph        20 tests run: 20 passed
+: packages/workflow-sdk            157 passed (10 files)
+: ah-lib                           122 passed (11 files)
+: loop-modes-e2e -E test(spec)     25 tests run: 23 passed, 2 failed
+
+The seven =ah-cli= failures are the pre-existing ones this host always
+has: four =server::in_vm_local_services= session-diff tests, one
+=agent::start= proxied-VM test, and two Windows
+=sandbox_workspace_agentfs_windows= interpose tests. None is in
+=spec::=, =plan::=, =research= or =task_graph=.
+
+The =loop-modes-e2e= run is the M11 loop-mode-by-agent matrix, driven
+against the REAL agent CLIs, and it is the closest thing this milestone
+has to end-to-end coverage of the rigid round it touched. Both failures
+were re-run in ISOLATION and BOTH PASS there, so they are contention
+flakes rather than regressions:
+=loop_mode_spec_refine_rigid_codex= (103s, passed) and
+=loop_mode_spec_refine_smart_amp= (104s, passed; its matrix failure was
+=amp exited with exit code: 1: Error: Unexpected error inside Amp CLI=,
+an agent-CLI fault the loop reported faithfully). The eight rigid and
+smart =spec_refine= cases that DID pass in the matrix are the ones that
+exercise the extracted =measure_frame_challenge= dispatch against a real
+provider.
+
+NOT run: =unified-e2e::spec_writing_from_scratch_e2e= (324s per the M21
+notes). Its rigid round is behaviourally unchanged by this work — the
+lens dispatch moved into a helper without changing what it sends or how
+it counts, and the malformed-block path only fires on triage output the
+old code would have thrown away — so it was traded for the loop-modes
+matrix, which covers the same round across five agents. A verification
+pass that wants belt-and-braces should run it.
+
+**** What a reader should check first if this drifts again
+=MeasuredFrameChallenges= is the only thing standing between a future
+round body and another asserted zero, and it will look like ceremony at
+a glance. =convergenceShortfall='s mocked-constant test is the only
+thing standing between the status display and a sixth restatement of the
+floors. And =consolidate-is-not-a-review.test.ts= is the only coverage
+of the ah-lib consolidate route — the one an operator actually takes in
+the Spec domain, and the one the milestone text did not name.
 
 ** M26: refine reaches the Research and Plan domains
 :PROPERTIES:

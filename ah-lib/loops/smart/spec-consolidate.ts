@@ -30,20 +30,12 @@ import {
   campaignContextFromArgs,
   recordRound,
   resolveBundles,
-  resolveReviewers,
   runConsolidationPass,
 } from '../refinement.js';
 
 async function executeConsolidate(): Promise<void> {
   const args = parseArgs();
   const ctx = campaignContextFromArgs(args, 'spec');
-  // The pass records a round, and a round's `:reviewers:` is what the gate's
-  // "≥2 clean independent reviewers" signal is read from. Recording an EMPTY
-  // roster would silently un-converge a converged subsystem the moment someone
-  // ran a standalone consolidation, so the roster is resolved exactly as a
-  // refine round resolves it — which is what the native pass records too
-  // (`providers.iter().map(provider_perspective_key)`).
-  const reviewerKeys = resolveReviewers(args).map(reviewer => reviewer.key);
 
   // A consolidation pass runs over EVERY subsystem the project resolves to,
   // converged or not: convergence is a statement about review findings, and a
@@ -71,12 +63,20 @@ async function executeConsolidate(): Promise<void> {
 
     // Record the pass as its own ledger round. `ah spec consolidate` is a
     // campaign invocation in its own right, so the durable marker is a round
-    // whose `consolidation_passes` is 1 and whose review signals are empty —
+    // whose `consolidation_passes` is 1 and whose review signals are EMPTY —
     // exactly what the native standalone pass writes.
+    //
+    // `reviewers` is empty because a consolidation pass is not a review round.
+    // It used to record the resolved roster beside `newMustFixCount: 0`, which
+    // is precisely the shape `roundCountsAsSurvivedReReview` accepts: two
+    // consolidation passes over two providers stamped `:status: completed` into
+    // the durable ledger with no review having happened at all. That this
+    // un-converges a converged subsystem is the point — a standalone pass
+    // REWRITES the documents, and the rewrite has not been reviewed by anybody.
     await recordRound(ctx, bundleName, {
       bundleFile: bundlePath,
       roundNumber: 0, // re-derived by the ledger writer from the existing rounds
-      reviewers: reviewerKeys,
+      reviewers: [],
       newMustFixCount: 0,
       contradictionsIntroduced: outcome.contradictionsIntroduced,
       frameChallengeOpenCount: 0,

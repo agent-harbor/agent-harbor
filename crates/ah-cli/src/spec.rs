@@ -495,12 +495,14 @@ impl SpecConsolidateArgs {
         // A consolidation pass is mechanical collapse, not open-ended design
         // thought, so it runs instant — matching the native pass.
         args.push("--instant".to_string());
-        // The pass records a ledger ROUND, and a round's `:reviewers:` is what
-        // the gate's "≥2 clean independent reviewers" signal is read from, so the
-        // roster is resolved the same way a refine round resolves it (the native
-        // pass records `providers.iter().map(provider_perspective_key)` for the
-        // same reason). Recording an empty roster would un-converge a converged
-        // subsystem the moment someone ran a standalone consolidation.
+        // The roster travels so the pass runs against the models the operator
+        // chose, and so `resolve_forwarded_reviewer_roster` refuses a campaign
+        // with no usable provider before any work starts. It does NOT reach the
+        // ledger: the round the pass records carries an EMPTY `:reviewers:`,
+        // because a provider that rewrote a document did not review it, and
+        // `:reviewers:` is the gate's "≥2 clean independent reviewers" signal.
+        // Recording the roster there let two consolidation passes over two
+        // providers stamp `:status: completed` with no review having happened.
         args.push(format!("--reviewers={}", roster.join(",")));
         if self.with_agents {
             args.push("--with-agents".to_string());
@@ -1909,6 +1911,25 @@ impl SpecRefineArgs {
             // would count it as having reviewed a bundle it never spoke about.
             let mut read_reviewers = Vec::new();
             let mut unreadable_reviewers: Vec<(String, String)> = Vec::new();
+
+            // Gate signal 3, MEASURED. A review-only round records `:reviewers:`,
+            // so its `frame_challenge_open_count` is read by the same gate the
+            // rigid round's is; writing a literal `0` here asserted an absence
+            // nobody had checked. The lens goes to the reviewer roster's own
+            // providers — the round's evidence should come from the models the
+            // operator picked for it.
+            let lens_providers: Vec<provider_discovery::Provider> =
+                providers.iter().map(|reviewer| reviewer.provider.clone()).collect();
+            let frame_open_challenges = measure_frame_challenge(
+                bundle_name,
+                bundle_content,
+                &lens_providers,
+                query_config,
+                query,
+                &review_dir,
+            )
+            .await?;
+
             let mut counter = 0usize;
             for reviewer in providers {
                 let review = query_reviewer_with_retry(
@@ -1935,22 +1956,32 @@ impl SpecRefineArgs {
                 .await;
                 let triage = first_successful_result(&triage_results)?;
                 let triaged_findings = match parse_triaged_findings(&triage.content) {
-                    TriageOutcome::Unreadable(reason) => {
+                    TriageOutcome::Unreadable {
+                        reason,
+                        findings: salvaged,
+                    } => {
                         warn!(
                             reviewer = %reviewer.distinct_perspective_key,
                             bundle = %bundle_name,
-                            "{reason}; this reviewer does NOT count as a clean round"
+                            salvaged = salvaged.len(),
+                            "{reason}; this reviewer does NOT count as a clean round, and the \
+                             blocks that DID parse are kept"
                         );
                         unreadable_reviewers
                             .push((reviewer.distinct_perspective_key.clone(), reason));
-                        continue;
+                        // The reviewer is not READ and not clean — but the
+                        // findings it did state are real work, and dropping them
+                        // is the gate-ADVANCING direction.
+                        salvaged
                     }
-                    TriageOutcome::Read(findings) => findings,
+                    TriageOutcome::Read(findings) => {
+                        read_reviewers.push(reviewer.distinct_perspective_key.clone());
+                        if findings.is_empty() {
+                            clean_reviewers.insert(reviewer.distinct_perspective_key.clone());
+                        }
+                        findings
+                    }
                 };
-                read_reviewers.push(reviewer.distinct_perspective_key.clone());
-                if triaged_findings.is_empty() {
-                    clean_reviewers.insert(reviewer.distinct_perspective_key.clone());
-                }
                 for triaged in triaged_findings {
                     counter += 1;
                     findings.push(EvaluatedFinding {
@@ -1985,23 +2016,17 @@ impl SpecRefineArgs {
                 read_reviewers.len(),
                 &unreadable_reviewers,
             )?;
-            let ledger_record = LedgerRoundRecord {
+            let ledger_record = LedgerRoundRecord::review_round(
                 // Only the reviewers whose verdicts were READ. `:reviewers:` is
                 // what the durable gate counts as the round's independent
                 // reviewers, so recording every reviewer DISPATCHED would count
                 // an unreadable one as having certified the bundle.
-                reviewers: read_reviewers.clone(),
-                new_must_fix_count: findings.len(),
-                contradictions_introduced: 0,
-                frame_challenge_open_count: 0,
-                consolidation_passes: 0,
-                convergence_verdict: "needs_changes".to_string(),
-                checkpoint_commit: None,
-                accepted_summaries: findings
-                    .iter()
-                    .map(|finding| finding.summary.clone())
-                    .collect(),
-            };
+                read_reviewers.clone(),
+                findings.len(),
+                frame_open_challenges,
+                0,
+                findings.iter().map(|finding| finding.summary.clone()).collect(),
+            );
             record_round_in_ledger(ledger_path, bundle_name, bundle_content, &ledger_record)?;
 
             let doc = emit_findings_org(bundle_name, 0, &findings);
@@ -2292,31 +2317,15 @@ impl SpecRefineArgs {
                 // whatever the server would select by default: an open frame
                 // challenge is a gate signal, so which model produced it is part
                 // of the campaign's evidence.
-                let frame_open_challenges = {
-                    let frame_prompt = render_frame_challenge_prompt(bundle_content);
-                    let frame_results = query(&frame_prompt, &apply_providers, query_config).await;
-                    let count = match first_successful_result(&frame_results) {
-                        Ok(answer) => {
-                            std::fs::write(
-                                triage_dir.join(format!("{bundle_name}--frame-challenge.txt")),
-                                &answer.content,
-                            )?;
-                            frame_challenge_open_count(&answer.content)
-                        }
-                        // Nobody answered the lens at all. Same rule: silence is
-                        // not the frame surviving scrutiny.
-                        Err(_) => 1,
-                    };
-                    if count > 0 {
-                        warn!(
-                            bundle = %bundle_name,
-                            open_challenges = count,
-                            "the frame-challenge lens left challenges open; the convergence \
-                             gate stays shut until they are answered"
-                        );
-                    }
-                    count
-                };
+                let frame_open_challenges = measure_frame_challenge(
+                    bundle_name,
+                    bundle_content,
+                    &apply_providers,
+                    query_config,
+                    query,
+                    &triage_dir,
+                )
+                .await?;
 
                 for reviewer in providers {
                     let review = query_reviewer_with_retry(
@@ -2345,8 +2354,11 @@ impl SpecRefineArgs {
                         triage_dir.join(format!("{bundle_name}--{}.md", reviewer.artifact_slug));
                     std::fs::write(&triage_path, &triage.content)?;
 
-                    let findings = match parse_triaged_findings(&triage.content) {
-                        TriageOutcome::Unreadable(reason) => {
+                    match parse_triaged_findings(&triage.content) {
+                        TriageOutcome::Unreadable {
+                            reason,
+                            findings: salvaged,
+                        } => {
                             // The bug this milestone closes for Research and
                             // Plan. An unreadable verdict used to parse to an
                             // empty finding list, which is indistinguishable
@@ -2355,7 +2367,9 @@ impl SpecRefineArgs {
                             warn!(
                                 reviewer = %reviewer.distinct_perspective_key,
                                 bundle = %bundle_name,
-                                "{reason}; this reviewer does NOT count as a clean round"
+                                salvaged = salvaged.len(),
+                                "{reason}; this reviewer does NOT count as a clean round, and \
+                                 the blocks that DID parse are kept"
                             );
                             std::fs::write(
                                 triage_dir.join(format!(
@@ -2366,33 +2380,31 @@ impl SpecRefineArgs {
                             )?;
                             unreadable_reviewers
                                 .push((reviewer.distinct_perspective_key.clone(), reason));
-                            continue;
+                            // Not READ, not clean — but the findings it managed
+                            // to state are real work, and dropping them is the
+                            // gate-ADVANCING direction.
+                            all_findings.extend(salvaged);
                         }
-                        TriageOutcome::Read(findings) => findings,
-                    };
-                    read_reviewers.push(reviewer.distinct_perspective_key.clone());
-                    if findings.is_empty() {
-                        clean_reviewers.insert(reviewer.distinct_perspective_key.clone());
-                    } else {
-                        all_findings.extend(findings);
+                        TriageOutcome::Read(findings) => {
+                            read_reviewers.push(reviewer.distinct_perspective_key.clone());
+                            if findings.is_empty() {
+                                clean_reviewers.insert(reviewer.distinct_perspective_key.clone());
+                            } else {
+                                all_findings.extend(findings);
+                            }
+                        }
                     }
                 }
 
-                let mut ledger_record = LedgerRoundRecord {
+                let mut ledger_record = LedgerRoundRecord::review_round(
                     // Only the reviewers whose verdicts were READ — see
                     // `enforce_round_eligibility`.
-                    reviewers: read_reviewers.clone(),
-                    new_must_fix_count: all_findings.len(),
-                    contradictions_introduced: 0,
-                    frame_challenge_open_count: frame_open_challenges,
-                    consolidation_passes: 1,
-                    convergence_verdict: "needs_changes".to_string(),
-                    checkpoint_commit: None,
-                    accepted_summaries: all_findings
-                        .iter()
-                        .map(|finding| finding.summary.clone())
-                        .collect(),
-                };
+                    read_reviewers.clone(),
+                    all_findings.len(),
+                    frame_open_challenges,
+                    1,
+                    all_findings.iter().map(|finding| finding.summary.clone()).collect(),
+                );
 
                 enforce_round_eligibility(
                     self.domain,
@@ -2583,20 +2595,17 @@ impl SpecRefineArgs {
             )
             .await?;
 
-        let record = LedgerRoundRecord {
-            reviewers: providers.iter().map(provider_perspective_key).collect(),
-            new_must_fix_count: 0,
-            contradictions_introduced: outcome.contradictions_introduced,
-            frame_challenge_open_count: 0,
-            consolidation_passes: 1,
-            // The subsystem-progress refresh normalizes the round verdict to
-            // converged/needs_changes off the gate; a consolidation pass alone is
-            // never "converged", so the durable marker of the pass is the
-            // incremented `consolidation_passes` counter above.
-            convergence_verdict: "needs_changes".to_string(),
-            checkpoint_commit: outcome.checkpoint_commit,
-            accepted_summaries: Vec::new(),
-        };
+        // A consolidation pass is NOT a review round, so it records no review
+        // signals at all — see `LedgerRoundRecord::consolidation_only`. It used
+        // to record every APPLY provider in `:reviewers:` alongside
+        // `new_must_fix_count: 0`, which is exactly the shape
+        // `round_counts_as_survived_re_review` accepts: two consolidation passes
+        // over two providers stamped `:status: completed` into the durable
+        // ledger with no review having happened at all.
+        let record = LedgerRoundRecord::consolidation_only(
+            outcome.contradictions_introduced,
+            outcome.checkpoint_commit,
+        );
         record_round_in_ledger(ledger_path, bundle_name, bundle_content, &record)?;
         Ok(())
     }
@@ -3274,6 +3283,36 @@ struct ConsolidationOutcome {
     checkpoint_commit: Option<String>,
 }
 
+/// One round, as it is written into the durable ledger.
+///
+/// # The write-side audit
+///
+/// M21 audited every site that READS the convergence gate. This is the audit of
+/// every site that WRITES one of its inputs, because a gate input that was
+/// stated rather than measured is a gate that can be satisfied by work nobody
+/// did. There are five, and each is one of MEASURED or NOT-A-REVIEW-ROUND:
+///
+/// | write site | `:reviewers:` | `new_must_fix_count` | `frame_challenge_open_count` |
+/// |---|---|---|---|
+/// | the rigid round (`run_rigid_round_with_query`) | READ reviewers only | triaged findings | dispatched lens |
+/// | `--review-only` (`run_review_only_with_query`) | READ reviewers only | triaged findings | dispatched lens |
+/// | `ah spec consolidate` (`run_consolidation_pass`) | EMPTY — not a review | 0, inert (see below) | 0, inert (see below) |
+/// | `ah spec record-round` (`SpecRecordRoundArgs`) | the loop's measurement | the loop's measurement | the loop's measurement |
+/// | `fold_consolidation_into_last_round` | untouched | untouched | untouched |
+///
+/// `ah spec record-round` is the seam the `ah-lib` loops write through; its
+/// values are measured by the caller (`ah-lib/loops/refinement.ts` dispatches
+/// the lens and counts read reviewers), and the CLI cannot re-measure them. What
+/// it CAN do is refuse to derive a verdict from them, which it already does:
+/// `refresh_subsystem_progress` re-runs the gate over the whole section rather
+/// than trusting the `convergence_verdict` the caller passed.
+///
+/// The audit is kept honest by the two constructors below rather than by this
+/// table: [`Self::review_round`] takes a [`MeasuredFrameChallenges`], which only
+/// [`measure_frame_challenge`] produces, and [`Self::consolidation_only`] fixes
+/// every review signal at "no review happened". A round body added later still
+/// CAN write a struct literal — this is a private type in a large module — but
+/// it cannot do so while claiming to have measured anything.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LedgerRoundRecord {
     pub(crate) reviewers: Vec<String>,
@@ -3284,6 +3323,97 @@ pub(crate) struct LedgerRoundRecord {
     pub(crate) convergence_verdict: String,
     pub(crate) checkpoint_commit: Option<String>,
     pub(crate) accepted_summaries: Vec<String>,
+}
+
+impl LedgerRoundRecord {
+    /// A round that consolidated documents and reviewed nothing.
+    ///
+    /// `contradictions_introduced` is the one signal a consolidation pass
+    /// genuinely MEASURES — it is a before/after reading of the
+    /// single-source-of-truth checker over the pass's own edits.
+    ///
+    /// Every REVIEW signal is empty, and the empty `:reviewers:` is what makes
+    /// the other two inert rather than false: `round_counts_as_survived_re_review`
+    /// and `subsystem_has_converged` both require the reviewer floor, so a round
+    /// with no recorded reviewer can never join the survived-re-review streak
+    /// nor certify convergence, whatever the other numbers say.
+    ///
+    /// This is deliberately un-converging. A standalone consolidation pass
+    /// REWRITES the subsystem's documents; if it lands on a converged subsystem
+    /// the rewrite has not been reviewed by anybody, and the honest reading is
+    /// that the subsystem needs re-review — not that the pass may borrow the
+    /// convergence the previous rounds earned.
+    fn consolidation_only(
+        contradictions_introduced: usize,
+        checkpoint_commit: Option<String>,
+    ) -> Self {
+        Self {
+            reviewers: Vec::new(),
+            new_must_fix_count: 0,
+            contradictions_introduced,
+            frame_challenge_open_count: 0,
+            consolidation_passes: 1,
+            // The subsystem-progress refresh normalizes the round verdict to
+            // converged/needs_changes off the gate; a consolidation pass alone is
+            // never "converged", so the durable marker of the pass is the
+            // `consolidation_passes` counter above.
+            convergence_verdict: "needs_changes".to_string(),
+            checkpoint_commit,
+            accepted_summaries: Vec::new(),
+        }
+    }
+
+    /// A round that REVIEWED something, built from measurements.
+    ///
+    /// `frame_challenges` is a [`MeasuredFrameChallenges`], and the only way to
+    /// obtain one outside the test module is to call [`measure_frame_challenge`]
+    /// — which dispatches the lens. That is the whole point of the newtype: the
+    /// pre-M25 `--review-only` round wrote a literal `0` into this field beside a
+    /// populated `:reviewers:`, and nothing in the type system objected, because
+    /// an unmeasured zero and a measured zero are the same `usize`. A round body
+    /// added tomorrow cannot repeat that without writing
+    /// `MeasuredFrameChallenges::unmeasured()`, which records ONE open challenge
+    /// and says in its own name what it is doing.
+    fn review_round(
+        reviewers: Vec<String>,
+        new_must_fix_count: usize,
+        frame_challenges: MeasuredFrameChallenges,
+        consolidation_passes: usize,
+        accepted_summaries: Vec<String>,
+    ) -> Self {
+        Self {
+            reviewers,
+            new_must_fix_count,
+            contradictions_introduced: 0,
+            frame_challenge_open_count: frame_challenges.0,
+            consolidation_passes,
+            convergence_verdict: "needs_changes".to_string(),
+            checkpoint_commit: None,
+            accepted_summaries,
+        }
+    }
+}
+
+/// Gate signal 3, as a value only a MEASUREMENT can produce.
+///
+/// See [`LedgerRoundRecord::review_round`]. The inner count is deliberately
+/// unnamed and the constructors deliberately few: `measure_frame_challenge`
+/// dispatches the lens and returns one, and [`Self::unmeasured`] is the escape
+/// hatch that costs an open challenge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MeasuredFrameChallenges(usize);
+
+impl MeasuredFrameChallenges {
+    /// The lens was not dispatched.
+    ///
+    /// ONE open challenge, not zero — the same rule
+    /// [`frame_challenge_open_count`] applies to an answer nobody can read.
+    /// Zero would make "we never asked" a vote for "the frame survives
+    /// scrutiny", which is the gate-advancing direction.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn unmeasured() -> Self {
+        Self(1)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3646,6 +3776,54 @@ fn frame_challenge_open_count(answer: &str) -> usize {
     }
 }
 
+/// Dispatch the frame-challenge lens over a bundle and MEASURE gate signal 3.
+///
+/// One helper, two round bodies. The rigid round measured it and `--review-only`
+/// wrote a literal `0` beside it — an absence nobody had checked, serialized as
+/// a measured zero into the durable ledger. Sharing the dispatch is what stops
+/// that gap re-opening the next time a round body is added: a round that records
+/// `:reviewers:` records a `frame_challenge_open_count` this function returned.
+///
+/// Silence is not the frame surviving scrutiny, in either direction: an
+/// unreadable answer is one open challenge (see [`frame_challenge_open_count`])
+/// and nobody answering at all is also one.
+async fn measure_frame_challenge<F, Fut>(
+    bundle_name: &str,
+    bundle_content: &str,
+    providers: &[provider_discovery::Provider],
+    query_config: &QueryConfig,
+    query: &F,
+    artifact_dir: &Path,
+) -> Result<MeasuredFrameChallenges>
+where
+    F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
+    Fut: Future<Output = Vec<ProviderResult>>,
+{
+    let frame_prompt = render_frame_challenge_prompt(bundle_content);
+    let frame_results = query(&frame_prompt, providers, query_config).await;
+    let count = match first_successful_result(&frame_results) {
+        Ok(answer) => {
+            std::fs::write(
+                artifact_dir.join(format!("{bundle_name}--frame-challenge.txt")),
+                &answer.content,
+            )?;
+            frame_challenge_open_count(&answer.content)
+        }
+        // Nobody answered the lens at all. Same rule: silence is not the frame
+        // surviving scrutiny.
+        Err(_) => 1,
+    };
+    if count > 0 {
+        warn!(
+            bundle = %bundle_name,
+            open_challenges = count,
+            "the frame-challenge lens left challenges open; the convergence \
+             gate stays shut until they are answered"
+        );
+    }
+    Ok(MeasuredFrameChallenges(count))
+}
+
 /// Recover a JSON object from an answer that may be wrapped in prose or fences.
 fn extract_json_object(answer: &str) -> Option<String> {
     let start = answer.find('{')?;
@@ -3664,6 +3842,10 @@ fn render_consolidation_prompt(document_name: &str, document_content: &str) -> S
 
 /// Stable perspective key for a provider used in ledger round records (mirrors
 /// `ResolvedReviewer::distinct_perspective_key` for a bare provider).
+///
+/// Deliberately NOT used by `run_consolidation_pass`: a provider that rewrote a
+/// document did not review it, and `:reviewers:` is a review signal.
+#[cfg_attr(not(test), allow(dead_code))]
 fn provider_perspective_key(provider: &provider_discovery::Provider) -> String {
     provider.name().to_string()
 }
@@ -4137,8 +4319,20 @@ enum TriageOutcome {
     /// The verdict was read. The findings are what survived triage; an empty
     /// list means the reviewer genuinely reported nothing new.
     Read(Vec<TriagedFinding>),
-    /// Nothing countable came back, with the reason an operator needs.
-    Unreadable(String),
+    /// The verdict cannot be counted as a review, with the reason an operator
+    /// needs — AND whatever findings were legible before it stopped making
+    /// sense.
+    ///
+    /// The findings are not a consolation prize; they are the safe direction.
+    /// Discarding them is what ADVANCES the gate: a triage answer carrying one
+    /// well-formed `STATUS: ACCEPT` block and one malformed one would otherwise
+    /// record `new_must_fix_count: 0`, which is the shape a survived re-review
+    /// has. Keeping them makes the round dirty, which is what it is, and the
+    /// reviewer still does not count as clean or as READ.
+    Unreadable {
+        reason: String,
+        findings: Vec<TriagedFinding>,
+    },
 }
 
 impl TriageOutcome {
@@ -4146,13 +4340,13 @@ impl TriageOutcome {
     fn findings(&self) -> &[TriagedFinding] {
         match self {
             Self::Read(findings) => findings,
-            Self::Unreadable(_) => &[],
+            Self::Unreadable { findings, .. } => findings,
         }
     }
 
     #[cfg(test)]
     fn is_unreadable(&self) -> bool {
-        matches!(self, Self::Unreadable(_))
+        matches!(self, Self::Unreadable { .. })
     }
 }
 
@@ -4243,6 +4437,10 @@ fn parse_triaged_findings(content: &str) -> TriageOutcome {
         format!("- STATUS: {content}")
     };
     let mut saw_status_token = false;
+    // The reason the FIRST malformed block gave, if any. Parsing continues past
+    // it: a later block that IS well-formed is a finding somebody has to act on,
+    // and dropping it would make the round look cleaner than it is.
+    let mut malformed: Option<String> = None;
     for block in normalized.split("\n- STATUS: ").filter(|block| !block.trim().is_empty()) {
         let block = if TRIAGE_STATUS_TOKENS.iter().any(|token| block.starts_with(token)) {
             format!("- STATUS: {block}")
@@ -4280,18 +4478,27 @@ fn parse_triaged_findings(content: &str) -> TriageOutcome {
         match parsed {
             Ok(finding) => findings.push(finding),
             Err(error) => {
-                return TriageOutcome::Unreadable(format!(
-                    "a `STATUS: ACCEPT` block could not be read: {error}"
-                ));
+                malformed.get_or_insert_with(|| {
+                    format!("a `STATUS: ACCEPT` block could not be read: {error}")
+                });
             }
         }
     }
     if !saw_status_token {
-        return TriageOutcome::Unreadable(format!(
-            "no `- STATUS:` verdict in the triage answer (expected one of {}); \
-             a verdict nobody can read is neither clean nor dirty",
-            TRIAGE_STATUS_TOKENS.join(", ")
-        ));
+        return TriageOutcome::Unreadable {
+            reason: format!(
+                "no `- STATUS:` verdict in the triage answer (expected one of {}); \
+                 a verdict nobody can read is neither clean nor dirty",
+                TRIAGE_STATUS_TOKENS.join(", ")
+            ),
+            // Nothing was legible, so there is nothing to carry.
+            findings: Vec::new(),
+        };
+    }
+    // A malformed block does not abort the campaign and does not count the
+    // reviewer clean — and it does not throw away the blocks that DID parse.
+    if let Some(reason) = malformed {
+        return TriageOutcome::Unreadable { reason, findings };
     }
     TriageOutcome::Read(findings)
 }
@@ -10775,6 +10982,497 @@ write-off transition.\n";
         assert_eq!(measured_floor, MIN_SURVIVED_RE_REVIEWS);
     }
 
+    /// SECURITY (M25): the LIVE defect. Two consolidation passes over two
+    /// providers must not stamp `:status: completed` into the durable ledger.
+    ///
+    /// Nothing in this test reviews anything. `ah spec consolidate` dispatches a
+    /// consolidation model over each document and records a round; it used to
+    /// record every APPLY provider in `:reviewers:` beside
+    /// `new_must_fix_count: 0`, which is EXACTLY the shape
+    /// `round_counts_as_survived_re_review` accepts. Two providers cleared the
+    /// reviewer floor and two passes cleared the streak floor, so a campaign
+    /// could be declared converged by work that was never review — and
+    /// `:status: completed` is what `ah plan`'s admission gate reads.
+    ///
+    /// The assertion is on the DURABLE ledger, not an in-memory count.
+    ///
+    /// DISCRIMINATING: restore `reviewers: providers.iter().map(
+    /// provider_perspective_key).collect()` in `run_consolidation_pass` and this
+    /// fails on the second pass with `completed`.
+    #[tokio::test]
+    async fn two_consolidation_passes_over_two_providers_do_not_stamp_completed() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".spec-refinement");
+        let args = test_refine_args(tmp.path(), vec!["mock:alpha", "mock:beta"]);
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        // TWO apply providers — precisely the count the reviewer floor asks for,
+        // which is why recording them as `:reviewers:` was enough to clear it.
+        let providers = vec![
+            provider_discovery::Provider::Agent {
+                name: "alpha".to_string(),
+            },
+            provider_discovery::Provider::Agent {
+                name: "beta".to_string(),
+            },
+        ];
+
+        // The consolidation model hands the document back unchanged: a pass with
+        // nothing to collapse. No review prompt is dispatched anywhere here.
+        let seeded = std::fs::read_to_string(project_dir.join("Architecture.md")).unwrap();
+        let query = move |_prompt: &str,
+                          _providers: &[provider_discovery::Provider],
+                          _config: &QueryConfig| {
+            let seeded = seeded.clone();
+            async move { vec![mock_result(seeded)] }
+        };
+
+        for pass in 1..=2 {
+            args.run_consolidate_with_query(
+                &project_dir,
+                &ledger_path,
+                BundlesConfig::new(),
+                &providers,
+                &test_query_config(),
+                &query,
+                &default_git_commit,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                durable_subsystem_status(&ledger_path, "full-spec"),
+                "in_progress",
+                "consolidation pass {pass}: a pass that reviewed nothing must never \
+                 stamp the durable ledger completed"
+            );
+        }
+
+        let ledger = read_refinement_ledger(&ledger_path).unwrap();
+        let subsystem = ledger.subsystems.iter().find(|s| s.bundle_name == "full-spec").unwrap();
+        assert_eq!(subsystem.rounds.len(), 2, "both passes were recorded");
+        for (index, round) in subsystem.rounds.iter().enumerate() {
+            assert!(
+                round.reviewers.is_empty(),
+                "pass {}: a consolidation pass records NO reviewers, got {:?}",
+                index + 1,
+                round.reviewers
+            );
+            assert!(
+                round.consolidation_passes >= 1,
+                "pass {}: the durable marker of the pass is its consolidation counter",
+                index + 1
+            );
+        }
+
+        // Name the pre-fix shape explicitly: these are the keys the old code put
+        // in `:reviewers:`, and no round may carry one.
+        for key in providers.iter().map(provider_perspective_key) {
+            for round in &subsystem.rounds {
+                assert!(
+                    !round.reviewers.contains(&key),
+                    "an APPLY provider ({key}) is not a reviewer"
+                );
+            }
+        }
+
+        let ledger_text = std::fs::read_to_string(&ledger_path).unwrap();
+        assert!(
+            !ledger_text.contains(":convergence_verdict: converged"),
+            "no consolidation round may be stamped converged:\n{ledger_text}"
+        );
+    }
+
+    /// M25: a consolidation pass cannot borrow the convergence two genuine review
+    /// rounds earned, because it REWRITES documents nobody has reviewed since.
+    ///
+    /// This is the flip side of the test above, and it is what makes the empty
+    /// `:reviewers:` a rule rather than a convenience: the subsystem is converged
+    /// before the pass and not converged after it.
+    ///
+    /// DISCRIMINATING: pre-fix the pass recorded its TWO apply providers, so the
+    /// consolidation round joined the streak as a third clean round and the
+    /// subsystem stayed `completed`.
+    #[tokio::test]
+    async fn a_consolidation_pass_after_convergence_re_opens_the_subsystem() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".spec-refinement");
+        let args = test_refine_args(tmp.path(), vec!["mock:alpha", "mock:beta"]);
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        // Two genuine clean rounds from two distinct reviewers: converged.
+        for _ in 0..2 {
+            record_round_in_ledger(
+                &ledger_path,
+                "full-spec",
+                "# File: Architecture.md\n",
+                &LedgerRoundRecord {
+                    reviewers: vec!["mock:alpha".to_string(), "mock:beta".to_string()],
+                    new_must_fix_count: 0,
+                    contradictions_introduced: 0,
+                    frame_challenge_open_count: 0,
+                    consolidation_passes: 1,
+                    convergence_verdict: "needs_changes".to_string(),
+                    checkpoint_commit: None,
+                    accepted_summaries: Vec::new(),
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            durable_subsystem_status(&ledger_path, "full-spec"),
+            "completed",
+            "the CONTROL: two clean rounds of two distinct reviewers do converge"
+        );
+
+        // TWO apply providers: pre-fix this is exactly what let the pass borrow
+        // the convergence — two recorded "reviewers" and no findings.
+        let providers = vec![
+            provider_discovery::Provider::Agent {
+                name: "alpha".to_string(),
+            },
+            provider_discovery::Provider::Agent {
+                name: "beta".to_string(),
+            },
+        ];
+        let seeded = std::fs::read_to_string(project_dir.join("Architecture.md")).unwrap();
+        let query = move |_prompt: &str,
+                          _providers: &[provider_discovery::Provider],
+                          _config: &QueryConfig| {
+            let seeded = seeded.clone();
+            async move { vec![mock_result(seeded)] }
+        };
+        args.run_consolidate_with_query(
+            &project_dir,
+            &ledger_path,
+            BundlesConfig::new(),
+            &providers,
+            &test_query_config(),
+            &query,
+            &default_git_commit,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            durable_subsystem_status(&ledger_path, "full-spec"),
+            "in_progress",
+            "a rewrite nobody reviewed re-opens the subsystem"
+        );
+    }
+
+    /// M25: `--review-only` MEASURES the frame-challenge lens rather than
+    /// asserting `frame_challenge_open_count: 0`.
+    ///
+    /// A review-only round records `:reviewers:`, so its frame-challenge count is
+    /// read by the same gate the rigid round's is. Writing a literal zero there
+    /// serialized an absence nobody had checked as a measured signal — and a
+    /// measured zero is one of the four conditions that stamps the ledger.
+    ///
+    /// The lens here reports ONE open challenge and the reviewers are clean, so
+    /// the ONLY thing standing between these rounds and `:status: completed` is
+    /// whether the lens was dispatched at all.
+    ///
+    /// DISCRIMINATING: restore `frame_challenge_open_count: 0` in
+    /// `run_review_only_with_query` and this fails — both rounds record 0 and the
+    /// second stamps `completed`.
+    #[tokio::test]
+    async fn review_only_measures_the_frame_challenge_instead_of_asserting_zero() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".spec-refinement");
+
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        args.review_only = true;
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        // Clean reviewers, clean triage, and a lens that leaves ONE challenge
+        // standing. Every other gate signal says "converge".
+        let query = |prompt: &str,
+                     _providers: &[provider_discovery::Provider],
+                     _config: &QueryConfig| {
+            let prompt = prompt.to_string();
+            async move {
+                let response = if prompt.starts_with("# Frame Challenge") {
+                    r#"{ "openChallenges": ["is this the right problem to solve?"] }"#.to_string()
+                } else if prompt.contains("# External Design Review") {
+                    "SEVERITY: LOW\nLocation: Architecture.md / Reliability\n\
+                     Problem: No additional issues found in Architecture.md.\n\
+                     External dependencies I could not verify: none.\n"
+                        .to_string()
+                } else {
+                    "- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n  \
+                     SECTION: Reliability\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n"
+                        .to_string()
+                };
+                vec![mock_result(response)]
+            }
+        };
+
+        for _ in 0..2 {
+            args.run_review_only_with_query(
+                &project_dir,
+                &ledger_path,
+                BundlesConfig::new(),
+                &test_reviewers(&["mock:security", "mock:sre"]),
+                &test_query_config(),
+                &query,
+            )
+            .await
+            .unwrap();
+        }
+
+        let ledger = read_refinement_ledger(&ledger_path).unwrap();
+        let subsystem = ledger.subsystems.iter().find(|s| s.bundle_name == "full-spec").unwrap();
+        assert_eq!(subsystem.rounds.len(), 2);
+        for (index, round) in subsystem.rounds.iter().enumerate() {
+            assert_eq!(
+                round.frame_challenge_open_count,
+                1,
+                "round {}: the lens said one challenge is open, and the ledger must say so",
+                index + 1
+            );
+            assert_eq!(
+                round.reviewers,
+                vec!["mock:security".to_string(), "mock:sre".to_string()],
+                "round {}: both reviewers were readable",
+                index + 1
+            );
+        }
+        assert_eq!(
+            durable_subsystem_status(&ledger_path, "full-spec"),
+            "in_progress",
+            "an open frame challenge keeps the gate shut, even with two clean reviewers \
+             across two rounds"
+        );
+    }
+
+    /// M25: the write-side audit's escape hatch costs an open challenge.
+    ///
+    /// A round body that cannot dispatch the lens has to say so by name, and
+    /// what it records is ONE open challenge — the same reading
+    /// `frame_challenge_open_count` gives an answer nobody could read. Zero would
+    /// make "we never asked" a vote for "the frame survives scrutiny".
+    #[test]
+    fn an_unmeasured_frame_challenge_records_an_open_challenge() {
+        let record = LedgerRoundRecord::review_round(
+            vec!["mock:alpha".to_string(), "mock:beta".to_string()],
+            0,
+            MeasuredFrameChallenges::unmeasured(),
+            0,
+            Vec::new(),
+        );
+        assert_eq!(record.frame_challenge_open_count, 1);
+
+        // And that is enough to keep the gate shut on an otherwise-clean round.
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger_path = seed_empty_ledger(tmp.path(), "full-spec");
+        for _ in 0..MIN_SURVIVED_RE_REVIEWS + 1 {
+            record_round_in_ledger(
+                &ledger_path,
+                "full-spec",
+                "# File: Architecture.md\n",
+                &record,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            durable_subsystem_status(&ledger_path, "full-spec"),
+            "in_progress",
+            "an absence nobody checked must never close the gate"
+        );
+
+        // The CONTROL: the identical round with a MEASURED zero does converge, so
+        // the difference above is the measurement and nothing else.
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger_path = seed_empty_ledger(tmp.path(), "full-spec");
+        let mut measured = record.clone();
+        measured.frame_challenge_open_count = 0;
+        for _ in 0..MIN_SURVIVED_RE_REVIEWS + 1 {
+            record_round_in_ledger(
+                &ledger_path,
+                "full-spec",
+                "# File: Architecture.md\n",
+                &measured,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            durable_subsystem_status(&ledger_path, "full-spec"),
+            "completed"
+        );
+    }
+
+    /// M25 CONTROL for the test above: a review-only round whose lens says the
+    /// frame survives still converges. The fix measures the signal; it does not
+    /// simply block every review-only round.
+    #[tokio::test]
+    async fn review_only_with_a_surviving_frame_still_converges() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".spec-refinement");
+
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        args.review_only = true;
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        let clean_mock = agentic_campaign_mock(0);
+        for _ in 0..2 {
+            args.run_review_only_with_query(
+                &project_dir,
+                &ledger_path,
+                BundlesConfig::new(),
+                &test_reviewers(&["mock:security", "mock:sre"]),
+                &test_query_config(),
+                &clean_mock,
+            )
+            .await
+            .unwrap();
+        }
+
+        assert_eq!(
+            durable_subsystem_status(&ledger_path, "full-spec"),
+            "completed",
+            "a lens that SAYS the frame survives leaves the gate free to close"
+        );
+    }
+
+    /// M25: a malformed `STATUS: ACCEPT` block reports unreadable WITHOUT
+    /// discarding the findings that reviewer had already parsed.
+    ///
+    /// M21 made a malformed block unreadable rather than fatal, which is the
+    /// right direction — but it returned at the first bad block and threw away
+    /// every finding parsed before it. That is the gate-ADVANCING direction: a
+    /// triage answer carrying one good finding and one truncated block recorded
+    /// `new_must_fix_count: 0`, which is the shape a survived re-review has.
+    ///
+    /// DISCRIMINATING: restore the early `return TriageOutcome::Unreadable(...)`
+    /// and `findings()` is empty here.
+    #[test]
+    fn a_malformed_accept_block_keeps_the_findings_that_did_parse() {
+        let mixed = "- STATUS: ACCEPT\n  SEVERITY: high\n  LOCATION: Architecture.md\n  \
+                     SECTION: Reliability\n  SUMMARY: Define retry budgets.\n  \
+                     INSTRUCTION: Specify bounded retries.\n\
+                     \n- STATUS: ACCEPT\n  SEVERITY: high\n  LOCATION: Architecture.md\n";
+
+        let outcome = parse_triaged_findings(mixed);
+        assert!(
+            outcome.is_unreadable(),
+            "a reviewer with a malformed block has not certified anything: {outcome:?}"
+        );
+        assert_eq!(
+            outcome.findings().len(),
+            1,
+            "the block that DID parse is a finding somebody has to act on: {outcome:?}"
+        );
+        assert_eq!(outcome.findings()[0].summary, "Define retry budgets.");
+
+        // The malformed block comes FIRST: parsing does not stop at it either.
+        let malformed_first = "- STATUS: ACCEPT\n  SEVERITY: high\n  LOCATION: Architecture.md\n\
+                               \n- STATUS: ACCEPT\n  SEVERITY: high\n  \
+                               LOCATION: Architecture.md\n  SECTION: Reliability\n  \
+                               SUMMARY: Define retry budgets.\n  \
+                               INSTRUCTION: Specify bounded retries.\n";
+        let outcome = parse_triaged_findings(malformed_first);
+        assert!(outcome.is_unreadable());
+        assert_eq!(
+            outcome.findings().len(),
+            1,
+            "a well-formed block after a malformed one is still a finding: {outcome:?}"
+        );
+    }
+
+    /// M25: the salvaged findings reach the DURABLE round, so a half-legible
+    /// reviewer makes the round dirty rather than silently clean.
+    ///
+    /// DISCRIMINATING: with the pre-M25 discard, the recorded round carries
+    /// `new_must_fix_count: 0`.
+    #[tokio::test]
+    async fn a_half_legible_triage_records_the_findings_it_did_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".spec-refinement");
+
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        args.review_only = true;
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        // The security reviewer's triage carries one good ACCEPT block and one
+        // truncated one; the sre reviewer is clean.
+        let query =
+            |prompt: &str, _providers: &[provider_discovery::Provider], _config: &QueryConfig| {
+                let prompt = prompt.to_string();
+                async move {
+                    let response = if prompt.starts_with("# Frame Challenge") {
+                        FRAME_CHALLENGE_CLEAN.to_string()
+                    } else if prompt.contains("# External Design Review") {
+                        let severity = if prompt.contains("security") {
+                            "HIGH"
+                        } else {
+                            "LOW"
+                        };
+                        format!(
+                            "SEVERITY: {severity}\nLocation: Architecture.md / Reliability\n\
+                         Problem: Architecture.md omits bounded retries.\n\
+                         External dependencies I could not verify: none.\n"
+                        )
+                    } else if prompt.contains("SEVERITY: HIGH") {
+                        // Half-legible triage: one complete block, one truncated.
+                        "- STATUS: ACCEPT\n  SEVERITY: high\n  LOCATION: Architecture.md\n  \
+                     SECTION: Reliability\n  SUMMARY: Define retry budgets.\n  \
+                     INSTRUCTION: Specify bounded retries.\n\
+                     \n- STATUS: ACCEPT\n  SEVERITY: high\n  LOCATION: Architecture.md\n"
+                            .to_string()
+                    } else {
+                        "- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n  \
+                     SECTION: Reliability\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n"
+                            .to_string()
+                    };
+                    vec![mock_result(response)]
+                }
+            };
+
+        args.run_review_only_with_query(
+            &project_dir,
+            &ledger_path,
+            BundlesConfig::new(),
+            &test_reviewers(&["mock:security", "mock:sre"]),
+            &test_query_config(),
+            &query,
+        )
+        .await
+        .unwrap();
+
+        let ledger = read_refinement_ledger(&ledger_path).unwrap();
+        let subsystem = ledger.subsystems.iter().find(|s| s.bundle_name == "full-spec").unwrap();
+        let round = subsystem.rounds.last().unwrap();
+        assert_eq!(
+            round.new_must_fix_count, 1,
+            "the finding the reviewer DID state is recorded, so the round is dirty"
+        );
+        assert_eq!(
+            round.reviewers,
+            vec!["mock:sre".to_string()],
+            "the half-legible reviewer is still NOT counted as having reviewed"
+        );
+        assert_eq!(
+            durable_subsystem_status(&ledger_path, "full-spec"),
+            "in_progress"
+        );
+    }
+
     /// SECURITY: no sequence of unreadable verdicts can stamp
     /// `:status: completed` into the ledger.
     ///
@@ -10783,6 +11481,11 @@ write-off transition.\n";
     /// `:reviewers:`, so each of these rounds records zero reviewers and zero
     /// findings — the shape that used to accumulate into a convergence claim one
     /// silent round at a time.
+    ///
+    /// NOTE, carried from the M21 verification pass: this test also PASSES under
+    /// the pre-M21 rule, because a zero-reviewer round already failed
+    /// `clean_independent_reviewers >= 2`. It is an invariant guard worth
+    /// keeping and it is NOT evidence for any fix.
     #[test]
     fn no_sequence_of_unreadable_verdicts_stamps_completed_into_the_ledger() {
         let tmp = tempfile::tempdir().unwrap();

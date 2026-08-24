@@ -282,6 +282,39 @@ export function subsystemHasConverged(subsystem: LedgerSubsystem): boolean {
   );
 }
 
+/**
+ * The gate conditions a subsystem has NOT met, spelled out for an operator.
+ *
+ * This lives here, beside `subsystemHasConverged`, because a status display that
+ * disagrees with the gate is worse than none: `ah spec status` printed
+ * `clean independent reviewers: N/2` and `survived re-reviews: N/2` from
+ * LITERALS — the fifth restatement of two floors that have exactly one home —
+ * and would have told an operator `2/2` while the gate demanded three. Every
+ * number below is the same constant the gate compares against, and every
+ * comparison is the gate's own.
+ *
+ * Returns one line per unmet condition, and an empty array for a converged
+ * subsystem.
+ */
+export function convergenceShortfall(signals: ConvergenceSignals): string[] {
+  const lines: string[] = [];
+  if (signals.cleanIndependentReviewers < MIN_CLEAN_INDEPENDENT_REVIEWERS) {
+    lines.push(
+      `clean independent reviewers: ${signals.cleanIndependentReviewers}/${MIN_CLEAN_INDEPENDENT_REVIEWERS} (a round that found something resets this)`,
+    );
+  }
+  if (signals.contradictionsIntroduced > 0) {
+    lines.push(`contradictions introduced last round: ${signals.contradictionsIntroduced}`);
+  }
+  if (signals.frameChallengeOpenCount > 0) {
+    lines.push(`open frame challenges: ${signals.frameChallengeOpenCount}`);
+  }
+  if (signals.survivedReReviews < MIN_SURVIVED_RE_REVIEWS) {
+    lines.push(`survived re-reviews: ${signals.survivedReReviews}/${MIN_SURVIVED_RE_REVIEWS}`);
+  }
+  return lines;
+}
+
 /** A ledger is converged when it has subsystems and every one of them has. */
 export function ledgerFullyConverged(ledger: RefinementLedger): boolean {
   return ledger.subsystems.length > 0 && ledger.subsystems.every(subsystemHasConverged);

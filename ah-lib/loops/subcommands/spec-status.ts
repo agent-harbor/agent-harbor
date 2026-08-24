@@ -10,6 +10,7 @@
 import * as fs from 'fs';
 import {
   bundleMatchesGlob,
+  convergenceShortfall,
   convergenceSignals,
   parseRefinementLedger,
   renderLedgerStatus,
@@ -65,6 +66,12 @@ function executeStatus(): void {
       : ledger.subsystems.filter(subsystem => bundleMatchesGlob(bundleGlob, subsystem.bundleName));
 
   // The four gate signals, spelled out for the subsystems that have not passed.
+  //
+  // The floors come from `convergenceShortfall`, which compares against the same
+  // constants `subsystemHasConverged` does. Spelling them out here as literals
+  // is how this renderer would come to tell an operator `2/2` while the gate
+  // demanded three — a status display that disagrees with the gate is worse than
+  // none.
   for (const subsystem of selected) {
     if (subsystemHasConverged(subsystem)) continue;
     const signals = convergenceSignals(subsystem);
@@ -73,20 +80,7 @@ function executeStatus(): void {
       continue;
     }
     console.log(`\n${subsystem.bundleName} — why it has not converged:`);
-    if (signals.cleanIndependentReviewers < 2) {
-      console.log(
-        `  - clean independent reviewers: ${signals.cleanIndependentReviewers}/2 (a round that found something resets this)`,
-      );
-    }
-    if (signals.contradictionsIntroduced > 0) {
-      console.log(`  - contradictions introduced last round: ${signals.contradictionsIntroduced}`);
-    }
-    if (signals.frameChallengeOpenCount > 0) {
-      console.log(`  - open frame challenges: ${signals.frameChallengeOpenCount}`);
-    }
-    if (signals.survivedReReviews < 2) {
-      console.log(`  - survived re-reviews: ${signals.survivedReReviews}/2`);
-    }
+    for (const line of convergenceShortfall(signals)) console.log(`  - ${line}`);
   }
 }
 
