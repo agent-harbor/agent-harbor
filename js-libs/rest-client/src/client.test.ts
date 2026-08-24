@@ -57,6 +57,7 @@ describe('ApiClient', () => {
     } else {
       Reflect.deleteProperty(globalThis, 'EventSource');
     }
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -541,6 +542,227 @@ describe('ApiClient', () => {
         text: async () => JSON.stringify(body),
       };
     }
+
+    it('sends core draft and task mutations through the hosted cookie-session CSRF transport', async () => {
+      const draft = {
+        id: 'draft-1',
+        prompt: 'Prepare the production rollout',
+        repo: { mode: 'none' as const },
+        agents: [{ type: 'codex', version: 'latest', instances: 1 }],
+        runtime: { type: 'local' as const },
+        delivery: { mode: 'pr' as const },
+        createdAt: '2026-08-24T10:00:00Z',
+        updatedAt: '2026-08-24T10:00:00Z',
+      };
+      const responses = [
+        okJson(draft),
+        okJson({ ...draft, prompt: 'Launch the production rollout' }),
+        { ok: true, status: 204, headers: new Headers(), text: async () => '' },
+        okJson({
+          task_id: 'task-1',
+          session_ids: ['session-1'],
+          status: 'queued',
+          links: {
+            self: '/api/v1/tasks/task-1',
+            events: '/api/v1/tasks/task-1/events',
+            logs: '/api/v1/tasks/task-1/logs',
+          },
+        }),
+      ];
+      const fetchMock = vi.fn().mockImplementation(async () => responses.shift());
+      const client = new ApiClient({
+        baseUrl: 'https://agent-harbor.com/api/v1',
+        headers: { 'X-Client-Trace': 'browser-dashboard' },
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+      client.setActiveTeam('team-1');
+      vi.stubGlobal('document', {
+        cookie: '__Host-ah_csrf=csrf%2Ftoken%2Bfor%20owner; unrelated=value',
+      });
+
+      await client.createDraft({
+        prompt: draft.prompt,
+        repo: draft.repo,
+        agents: draft.agents,
+        runtime: draft.runtime,
+        delivery: draft.delivery,
+      });
+      await client.updateDraft(draft.id, { prompt: 'Launch the production rollout' });
+      await client.deleteDraft(draft.id);
+      await client.createTask({
+        prompt: 'Launch the production rollout',
+        repo: { mode: 'none' },
+        agents: [{ type: 'codex', version: 'latest' }],
+        runtime: { type: 'local' },
+        output: { format: 'stream-json', flavor: 'ah' },
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+        'https://agent-harbor.com/api/v1/drafts',
+        'https://agent-harbor.com/api/v1/drafts/draft-1',
+        'https://agent-harbor.com/api/v1/drafts/draft-1',
+        'https://agent-harbor.com/api/v1/tasks',
+      ]);
+      expect(fetchMock.mock.calls.map(([, init]) => init.method)).toEqual([
+        'POST',
+        'PUT',
+        'DELETE',
+        'POST',
+      ]);
+      for (const [, init] of fetchMock.mock.calls) {
+        const headers = new Headers(init.headers);
+        expect(headers.get('X-CSRF-Token')).toBe('csrf/token+for owner');
+        expect(init.credentials).toBe('include');
+        expect(headers.get('X-Client-Trace')).toBe('browser-dashboard');
+        expect(headers.get('X-AH-Team')).toBe('team-1');
+      }
+      expect(JSON.parse(fetchMock.mock.calls[0]![1].body as string)).toEqual({
+        prompt: draft.prompt,
+        repo: { mode: 'none' },
+        agents: draft.agents,
+        runtime: { type: 'local' },
+        delivery: { mode: 'pr' },
+      });
+      expect(JSON.parse(fetchMock.mock.calls[1]![1].body as string)).toEqual({
+        prompt: 'Launch the production rollout',
+      });
+      expect(JSON.parse(fetchMock.mock.calls[3]![1].body as string)).toEqual({
+        prompt: 'Launch the production rollout',
+        repo: { mode: 'none' },
+        agents: [{ type: 'codex', version: 'latest' }],
+        runtime: { type: 'local' },
+        output: { format: 'stream-json', flavor: 'ah' },
+      });
+    });
+
+    it('includes browser cookies on core safe reads without attaching a CSRF header', async () => {
+      const fetchMock = vi.fn().mockResolvedValue(okJson({ items: [] }));
+      const client = new ApiClient({
+        baseUrl: 'https://agent-harbor.com/api/v1',
+        headers: { 'X-Client-Trace': 'browser-dashboard' },
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+      client.setActiveTeam('team-2');
+      vi.stubGlobal('document', { cookie: '__Host-ah_csrf=read-token' });
+
+      await client.listDrafts();
+
+      const [url, init] = fetchMock.mock.calls[0]!;
+      const headers = new Headers(init.headers);
+      expect(url).toBe('https://agent-harbor.com/api/v1/drafts');
+      expect(init.method).toBeUndefined();
+      expect(init.credentials).toBe('include');
+      expect(headers.get('X-CSRF-Token')).toBeNull();
+      expect(headers.get('X-Client-Trace')).toBe('browser-dashboard');
+      expect(headers.get('X-AH-Team')).toBe('team-2');
+    });
+
+    it('keeps cookie-derived CSRF and selected-team headers authoritative over request options', async () => {
+      const fetchMock = vi.fn().mockResolvedValue(okJson({ accepted: true }));
+      const client = new ApiClient({
+        baseUrl: 'https://agent-harbor.com/api/v1',
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+      client.setActiveTeam('team-authoritative');
+      vi.stubGlobal('document', { cookie: '__Host-ah_csrf=cookie%2Fcsrf' });
+
+      const transport = client as unknown as {
+        request<T>(endpoint: string, options?: RequestInit): Promise<T>;
+      };
+      await transport.request('/drafts', {
+        method: 'POST',
+        credentials: 'omit',
+        headers: {
+          'X-CSRF-Token': 'caller-supplied-csrf',
+          'X-AH-Team': 'caller-supplied-team',
+        },
+        body: '{}',
+      });
+
+      const [, init] = fetchMock.mock.calls[0]!;
+      const headers = new Headers(init.headers);
+      expect(init.credentials).toBe('include');
+      expect(headers.get('X-CSRF-Token')).toBe('cookie/csrf');
+      expect(headers.get('X-AH-Team')).toBe('team-authoritative');
+    });
+
+    it('applies the same hosted contract to raw reads and byte mutations', async () => {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response('feedback bytes', {
+            status: 200,
+            headers: { 'Content-Type': 'application/octet-stream' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ task_id: 'task-raw' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        );
+      const client = new ApiClient({
+        baseUrl: 'https://agent-harbor.com/api/v1',
+        headers: { 'X-Client-Trace': 'raw-dashboard' },
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+      client.setActiveTeam('team-raw');
+      vi.stubGlobal('document', { cookie: '__Host-ah_csrf=raw%2Fcsrf' });
+
+      const feedback = await client.getFeedbackContent('task-raw', 'feedback-1', 'notes.txt');
+      await client.stashSessionBuffer('session-raw', 41, 'src/main.rs', 'dirty bytes');
+
+      expect(await feedback.text()).toBe('feedback bytes');
+      const [, readInit] = fetchMock.mock.calls[0]!;
+      const [, writeInit] = fetchMock.mock.calls[1]!;
+      const readHeaders = new Headers(readInit.headers);
+      const writeHeaders = new Headers(writeInit.headers);
+      expect(readInit.credentials).toBe('include');
+      expect(readHeaders.get('X-CSRF-Token')).toBeNull();
+      expect(readHeaders.get('X-Client-Trace')).toBe('raw-dashboard');
+      expect(readHeaders.get('X-AH-Team')).toBe('team-raw');
+      expect(writeInit.method).toBe('POST');
+      expect(writeInit.credentials).toBe('include');
+      expect(writeHeaders.get('X-CSRF-Token')).toBe('raw/csrf');
+      expect(writeHeaders.get('Content-Type')).toBe('application/octet-stream');
+      expect(writeHeaders.get('X-Client-Trace')).toBe('raw-dashboard');
+      expect(writeHeaders.get('X-AH-Team')).toBe('team-raw');
+      expect(writeInit.body).toBe('dirty bytes');
+    });
+
+    it('preserves Node bearer authentication without fabricating a CSRF token', async () => {
+      const fetchMock = vi.fn().mockResolvedValue(
+        okJson({
+          task_id: 'task-node',
+          session_ids: ['session-node'],
+          status: 'queued',
+          links: {
+            self: '/api/v1/tasks/task-node',
+            events: '/api/v1/tasks/task-node/events',
+            logs: '/api/v1/tasks/task-node/logs',
+          },
+        }),
+      );
+      const client = new ApiClient({
+        baseUrl: 'http://127.0.0.1:8080/api/v1',
+        headers: { Authorization: 'Bearer cli-access-token' },
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+
+      await client.createTask({
+        prompt: 'Run from the CLI',
+        repo: { mode: 'none' },
+        agents: [{ type: 'codex', version: 'latest' }],
+        runtime: { type: 'local' },
+        output: { format: 'stream-json', flavor: 'ah' },
+      });
+
+      const [, init] = fetchMock.mock.calls[0]!;
+      const headers = new Headers(init.headers);
+      expect(headers.get('Authorization')).toBe('Bearer cli-access-token');
+      expect(headers.get('X-CSRF-Token')).toBeNull();
+    });
 
     it('propagates the selected team across task, session, and executor reads and returns that team data', async () => {
       const teamA = '11111111-1111-4111-8111-111111111111';
