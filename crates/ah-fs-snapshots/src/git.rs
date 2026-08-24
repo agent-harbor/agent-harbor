@@ -19,6 +19,32 @@ use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use tracing::debug;
 
+/// Fully resolve `path` into a form that a `git` subprocess can consume.
+///
+/// `std::fs::canonicalize` on Windows returns the *verbatim* (extended-length)
+/// spelling `\\?\C:\...`. That prefix is a Win32 API escape hatch, not part of
+/// the path, and Git — which does its own path normalization in
+/// `compat/mingw.c` before handing paths to the CRT — does not understand it.
+/// Feeding a verbatim path to `GIT_OBJECT_DIRECTORY` makes every object lookup
+/// in that directory miss, which surfaces as
+/// `fatal: failed to unpack tree object <sha>` from `git read-tree`.
+///
+/// `dunce::canonicalize` performs the identical resolution (it calls
+/// `std::fs::canonicalize` internally) and then strips the `\\?\` prefix
+/// whenever the result is still a valid ordinary Win32 path — which is the case
+/// for every path Agent Harbor manages. On non-Windows targets it is a
+/// re-export of `std::fs::canonicalize`, so behavior there is unchanged.
+///
+/// Every path that reaches a `git` argument, a `GIT_*` environment variable, or
+/// the `objects/info/alternates` file must go through this function rather than
+/// `std::fs::canonicalize`.
+///
+/// See <https://github.com/git-for-windows/git/blob/main/compat/mingw.c> for
+/// Git's Windows path handling.
+fn canonicalize_for_git(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    dunce::canonicalize(path)
+}
+
 const MAX_SNAPSHOT_STAGING_ATTEMPTS: usize = 3;
 const GIT_REPOSITORY_ENVIRONMENT: [&str; 8] = [
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -1113,7 +1139,7 @@ impl GitProvider {
                 shadow_path.display()
             )));
         }
-        let configured_objects = std::fs::canonicalize(entries[0]).map_err(|error| {
+        let configured_objects = canonicalize_for_git(entries[0]).map_err(|error| {
             ah_fs_snapshots_traits::Error::provider(format!(
                 "Git shadow repository '{}' references an inaccessible alternate '{}': {error}",
                 shadow_path.display(),
@@ -1160,7 +1186,10 @@ impl GitProvider {
             repo_path.join(common_dir)
         };
 
-        std::fs::canonicalize(main_git_dir.join("objects")).map_err(|error| {
+        // This value is written straight into the shadow repository's
+        // `objects/info/alternates`, which Git parses, so it must be
+        // canonicalized into a Git-readable spelling.
+        canonicalize_for_git(main_git_dir.join("objects")).map_err(|error| {
             ah_fs_snapshots_traits::Error::provider(format!(
                 "Failed to resolve git common object directory: {error}"
             ))
@@ -1292,7 +1321,9 @@ impl GitProvider {
         let temp_index_dir = tempfile::tempdir()
             .map_err(|error| GitStagingFailure::io(GitStagingStep::CreateIndex, error))?;
         let temp_index_path = temp_index_dir.path().join("index");
-        let shadow_objects = std::fs::canonicalize(shadow_repo.join("objects"))
+        // `GIT_OBJECT_DIRECTORY` is consumed by Git itself, so it must be
+        // canonicalized into a Git-readable spelling (no Windows `\\?\`).
+        let shadow_objects = canonicalize_for_git(shadow_repo.join("objects"))
             .map_err(|error| GitStagingFailure::io(GitStagingStep::CreateIndex, error))?;
 
         let mut read_tree = Self::git_command();
@@ -2940,6 +2971,251 @@ mod tests {
             String::from_utf8_lossy(&contents.stdout),
             "tracked after\n",
             "snapshot contains the wrong staged content; full log: {}",
+            log.path().display()
+        );
+    }
+
+    /// Produce a *legitimate but non-canonical* spelling of `path` — the kind a
+    /// caller (CLI argument, REST payload, another crate that already called
+    /// `std::fs::canonicalize`) can realistically hand to the provider.
+    ///
+    /// * On Windows, `std::fs::canonicalize` yields the extended-length
+    ///   `\\?\C:\...` verbatim form. Git cannot parse it, so any provider path
+    ///   derived from it by plain `std::fs::canonicalize` is unusable.
+    /// * On Unix, a symlinked parent directory plays the same role: it names the
+    ///   same object through a spelling that is not the realpath.
+    ///
+    /// Both spellings must survive the provider unchanged in meaning, and both
+    /// must end up as a Git-readable path wherever the provider hands one to a
+    /// `git` subprocess.
+    fn alternate_path_spelling(path: &Path, link_root: &Path) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let _ = link_root;
+            let verbatim = std::fs::canonicalize(path).expect("canonicalize path");
+            assert!(
+                verbatim.as_os_str().to_string_lossy().starts_with(r"\\?\"),
+                "std::fs::canonicalize no longer returns the Windows verbatim form; \
+                 this regression test needs a new way to produce one"
+            );
+            verbatim
+        }
+        #[cfg(unix)]
+        {
+            let real_parent = path.parent().expect("path has a parent");
+            let name = path.file_name().expect("path has a file name");
+            std::os::unix::fs::symlink(real_parent, link_root)
+                .expect("create symlinked parent directory");
+            link_root.join(name)
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = link_root;
+            path.to_path_buf()
+        }
+    }
+
+    /// Assert that `path` is *already* the fully resolved realpath, spelled in
+    /// the ordinary (non-verbatim) form that `git` can parse.
+    ///
+    /// This is the property both halves of the fix must hold, and it fails for
+    /// each way of getting it wrong:
+    ///
+    /// * A path left in Windows verbatim form (`std::fs::canonicalize`) trips
+    ///   the prefix check.
+    /// * A path that was never resolved, or only *lexically* normalized (`..`
+    ///   stripped without consulting the filesystem), still contains symlink
+    ///   components, so it differs from its own realpath — this is what makes
+    ///   the assertion bite on Unix, where there is no verbatim form at all.
+    ///
+    /// `dunce::canonicalize` is used here as an independent oracle: it is
+    /// `std::fs::canonicalize` plus the verbatim-prefix strip, and on non-Windows
+    /// targets it *is* `std::fs::canonicalize`.
+    fn assert_already_fully_resolved(log: &GitTestLog, label: &str, path: &Path) {
+        assert!(
+            !path.to_string_lossy().starts_with(r"\\?\"),
+            "{label} must not carry a Windows verbatim prefix, got {}; full log: {}",
+            path.display(),
+            log.path().display()
+        );
+        let realpath = dunce::canonicalize(path).unwrap_or_else(|error| {
+            panic!(
+                "{label} {} could not be resolved: {error}; full log: {}",
+                path.display(),
+                log.path().display()
+            )
+        });
+        assert_eq!(
+            realpath,
+            path,
+            "{label} must already be the fully resolved realpath; full log: {}",
+            log.path().display()
+        );
+    }
+
+    /// Regression: every path the provider hands to `git` must be canonicalized
+    /// through [`canonicalize_for_git`], never `std::fs::canonicalize`.
+    ///
+    /// The provider is driven with a non-canonical-but-valid spelling of the
+    /// repository path (see [`alternate_path_spelling`]) and must still produce
+    /// a working snapshot. This pins two distinct requirements that a naive fix
+    /// would break in opposite directions:
+    ///
+    /// * The paths must be *fully resolved* — on Unix the symlinked repo path
+    ///   would otherwise leak into `objects/info/alternates` and into
+    ///   `validate_shadow_repo`'s comparison against the canonicalized alternate
+    ///   entry, so simply deleting the canonicalization fails here.
+    /// * The resolved paths must remain *Git-readable* — on Windows
+    ///   `std::fs::canonicalize` returns `\\?\C:\...`, which Git rejects. Passing
+    ///   it as `GIT_OBJECT_DIRECTORY` makes `git read-tree` fail with
+    ///   `fatal: failed to unpack tree object <sha>` (exit 128), which is exactly
+    ///   how this defect surfaced in the starting-points CLI suite.
+    #[test]
+    fn snapshot_paths_handed_to_git_are_resolved_and_git_readable() {
+        let mut log = GitTestLog::new("git-snapshot-paths-are-git-readable");
+        let temp = tempfile::tempdir().expect("create Git snapshot regression tempdir");
+        let real_root = temp.path().join("real");
+        std::fs::create_dir(&real_root).expect("create real repository root");
+        let repo = initialize_test_repo(&real_root, &mut log);
+        write_test_file(&mut log, &repo.join("tracked.txt"), "tracked before\n");
+        log.git_success(&repo, ["add", "--all"]);
+        log.git_success(&repo, ["commit", "--quiet", "-m", "initial"]);
+        write_test_file(&mut log, &repo.join("tracked.txt"), "tracked after\n");
+
+        let repo_as_given = alternate_path_spelling(&repo, &temp.path().join("link"));
+        log.record(format!("repo_as_given={}", repo_as_given.display()));
+
+        let provider = GitProvider::with_config(
+            temp.path().join("shadows"),
+            temp.path().join("worktrees"),
+            false,
+        );
+        // The failure this pins happens inside `create_snapshot_commit` ->
+        // `stage_snapshot_tree_once`, which is what `create_test_snapshot` runs.
+        let (shadow_repo, snapshot) = create_test_snapshot(&mut log, &provider, &repo_as_given);
+
+        // The alternates file is parsed by Git, so it must never carry a
+        // Windows verbatim prefix, and it must name the repository's *real*
+        // object store rather than the spelling the caller happened to use.
+        let alternates_file = shadow_repo.join("objects/info/alternates");
+        let alternates =
+            std::fs::read_to_string(&alternates_file).expect("read shadow alternates file");
+        log.record(format!("alternates={alternates:?}"));
+        let alternate_entry = Path::new(alternates.trim());
+        assert_already_fully_resolved(&log, "shadow alternates entry", alternate_entry);
+        assert_eq!(
+            std::fs::canonicalize(alternate_entry).expect("resolve alternate entry"),
+            std::fs::canonicalize(repo.join(".git/objects")).expect("resolve repo objects"),
+            "shadow alternates must resolve to the repository's real object store; full log: {}",
+            log.path().display()
+        );
+
+        // Proves the alternate is actually usable by Git: the base commit lives
+        // only in the primary repository's object store, and the snapshot commit
+        // is only reachable if Git could follow the alternate.
+        log.git_success(&shadow_repo, ["cat-file", "-t", snapshot.as_str()]);
+        let entries = log.git_success(
+            &shadow_repo,
+            ["ls-tree", "-r", "--name-only", snapshot.as_str()],
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&entries.stdout),
+            "tracked.txt\n",
+            "snapshot must contain the tracked file; full log: {}",
+            log.path().display()
+        );
+        let tracked_spec = format!("{snapshot}:tracked.txt");
+        let contents = log.git_success(&shadow_repo, ["show", tracked_spec.as_str()]);
+        assert_eq!(
+            String::from_utf8_lossy(&contents.stdout),
+            "tracked after\n",
+            "snapshot must capture the uncommitted modification; full log: {}",
+            log.path().display()
+        );
+    }
+
+    /// [`canonicalize_for_git`] must resolve as thoroughly as
+    /// `std::fs::canonicalize` while producing a spelling `git` accepts.
+    ///
+    /// The `git read-tree` round-trip at the end is the load-bearing part: it
+    /// runs a real `git` process against the returned path used as
+    /// `GIT_OBJECT_DIRECTORY`, which is the exact call that fails when the path
+    /// is left in Windows verbatim form.
+    #[test]
+    fn canonicalize_for_git_resolves_fully_and_git_accepts_the_result() {
+        let mut log = GitTestLog::new("git-canonicalize-for-git");
+        let temp = tempfile::tempdir().expect("create canonicalize regression tempdir");
+        let real_root = temp.path().join("real");
+        std::fs::create_dir(&real_root).expect("create real root");
+        let repo = initialize_test_repo(&real_root, &mut log);
+        write_test_file(&mut log, &repo.join("tracked.txt"), "tracked\n");
+        log.git_success(&repo, ["add", "--all"]);
+        log.git_success(&repo, ["commit", "--quiet", "-m", "initial"]);
+        let head = log.git_success(&repo, ["rev-parse", "HEAD"]);
+        let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
+
+        let objects_as_given =
+            alternate_path_spelling(&repo.join(".git/objects"), &temp.path().join("link"));
+        // A non-normalized spelling must be resolved, not merely made absolute.
+        let objects_as_given = objects_as_given.join("..").join("objects");
+        log.record(format!("objects_as_given={}", objects_as_given.display()));
+
+        let resolved = canonicalize_for_git(&objects_as_given).expect("canonicalize for git");
+        log.record(format!("resolved={}", resolved.display()));
+
+        assert!(
+            resolved.is_absolute(),
+            "canonicalize_for_git must return an absolute path, got {}; full log: {}",
+            resolved.display(),
+            log.path().display()
+        );
+        assert!(
+            !resolved.components().any(|component| matches!(
+                component,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )),
+            "canonicalize_for_git must resolve `.`/`..`, got {}; full log: {}",
+            resolved.display(),
+            log.path().display()
+        );
+        // No verbatim prefix, and no unresolved symlink components. The second
+        // half is what makes this bite on Unix: a lexical normalizer would strip
+        // the `..` above while leaving the symlinked parent in place.
+        assert_already_fully_resolved(&log, "canonicalize_for_git result", &resolved);
+        // Resolution must also land on the *same object* as `std::fs::canonicalize`
+        // — the only permitted difference is the spelling of the prefix.
+        assert_eq!(
+            std::fs::canonicalize(&resolved).expect("re-canonicalize resolved path"),
+            std::fs::canonicalize(&objects_as_given).expect("canonicalize given path"),
+            "canonicalize_for_git must resolve to the same object as std::fs::canonicalize; \
+             full log: {}",
+            log.path().display()
+        );
+
+        // Finally, prove `git` itself accepts the result. `read-tree` with an
+        // external object directory is precisely the operation that fails on a
+        // verbatim path with `fatal: failed to unpack tree object <sha>`.
+        let index = temp.path().join("index");
+        let read_tree = GitProvider::git_command()
+            .args(["read-tree", head.as_str()])
+            .current_dir(&repo)
+            .env("GIT_INDEX_FILE", &index)
+            .env("GIT_OBJECT_DIRECTORY", &resolved)
+            .env("LC_ALL", "C")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run git read-tree");
+        log.record(format!(
+            "read-tree status={} stderr={}",
+            read_tree.status,
+            String::from_utf8_lossy(&read_tree.stderr)
+        ));
+        assert!(
+            read_tree.status.success(),
+            "git rejected GIT_OBJECT_DIRECTORY={}: {}; full log: {}",
+            resolved.display(),
+            String::from_utf8_lossy(&read_tree.stderr).trim(),
             log.path().display()
         );
     }
