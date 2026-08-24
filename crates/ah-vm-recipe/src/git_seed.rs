@@ -2740,15 +2740,21 @@ tags = ["latest"]
 
                 let restricted_bin = temp.path().join("no-cmp-bin");
                 fs::create_dir_all(&restricted_bin)?;
-                let python = command(
-                    log,
-                    temp.path(),
-                    "bash",
-                    &["-c", "command -v python3"],
-                    None,
-                )?;
+                // Resolving python3 exists only to symlink it into the
+                // restricted bin dir, which is a unix-only construct. Gated with
+                // its use so Windows neither trips `-D warnings` on a dead
+                // binding nor pays for a pointless subprocess.
                 #[cfg(unix)]
-                std::os::unix::fs::symlink(&python, restricted_bin.join("python3"))?;
+                {
+                    let python = command(
+                        log,
+                        temp.path(),
+                        "bash",
+                        &["-c", "command -v python3"],
+                        None,
+                    )?;
+                    std::os::unix::fs::symlink(&python, restricted_bin.join("python3"))?;
+                }
                 let bash_env = temp.path().join("restrict-warmup-path.sh");
                 write_file(
                     &bash_env,
