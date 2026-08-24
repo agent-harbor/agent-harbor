@@ -3361,6 +3361,397 @@ ah_project_run_nix print-dev-env path:.#lean --accept-flake-config
 }
 
 #[test]
+fn agent_harbor_project_common_forwards_only_a_trusted_canonical_ca_bundle() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let bin_dir = temp.path().join("bin");
+    let trusted_dir = temp.path().join("trusted");
+    let untrusted_dir = temp.path().join("untrusted");
+    for dir in [&bin_dir, &trusted_dir, &untrusted_dir] {
+        fs::create_dir_all(dir)
+            .unwrap_or_else(|error| panic!("create fixture directory {}: {error}", dir.display()));
+    }
+
+    let trusted_ca = trusted_dir.join("ca-bundle.crt");
+    let trusted_ca_link = trusted_dir.join("ca-bundle-link.crt");
+    let untrusted_ca = untrusted_dir.join("fallback-ca-bundle.crt");
+    fs::write(&trusted_ca, "trusted test certificate bundle\n").expect("write trusted CA bundle");
+    std::os::unix::fs::symlink(&trusted_ca, &trusted_ca_link).expect("create trusted CA symlink");
+    fs::write(&untrusted_ca, "untrusted fallback certificate bundle\n")
+        .expect("write untrusted fallback CA bundle");
+    fs::set_permissions(&trusted_ca, fs::Permissions::from_mode(0o444))
+        .expect("make trusted CA bundle read-only");
+    fs::set_permissions(&trusted_dir, fs::Permissions::from_mode(0o555))
+        .expect("make trusted CA directory read-only");
+
+    let invocation_log = temp.path().join("invocations.log");
+    fs::write(&invocation_log, "").expect("create invocation log");
+    let nix_script = bin_dir.join("nix");
+    fs::write(
+        &nix_script,
+        r#"#!/usr/bin/env bash
+{
+  printf 'nix|nix_ssl=%s|ssl=%s|untrusted=%s|user_conf=%s|nix_config=%s|args=%s\n' \
+    "${NIX_SSL_CERT_FILE-<unset>}" "${SSL_CERT_FILE-<unset>}" \
+    "${AH_TEST_UNTRUSTED_ORIGINAL-<unset>}" "${NIX_USER_CONF_FILES-<unset>}" \
+    "${NIX_CONFIG-<unset>}" "$*"
+  printf 'environment-begin\n'
+  /usr/bin/env
+  printf 'environment-end\n'
+} >> "$AH_TEST_NIX_LOG"
+"#,
+    )
+    .expect("write fake nix");
+    fs::set_permissions(&nix_script, fs::Permissions::from_mode(0o755)).expect("chmod fake nix");
+
+    let sudo_script = bin_dir.join("sudo");
+    fs::write(
+        &sudo_script,
+        r#"#!/usr/bin/env bash
+printf 'sudo|args=%s\n' "$*" >> "$AH_TEST_NIX_LOG"
+if [[ "${1:-}" == "-n" && "${2:-}" == "/usr/bin/env" && "${3:-}" == "-i" ]]; then
+  shift 3
+  exec /usr/bin/env -i "AH_TEST_NIX_LOG=$AH_TEST_NIX_LOG" "$@"
+fi
+exit 92
+"#,
+    )
+    .expect("write fake sudo");
+    fs::set_permissions(&sudo_script, fs::Permissions::from_mode(0o755)).expect("chmod fake sudo");
+
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o555))
+        .expect("make fixture root read-only");
+    let configured_ca = trusted_dir.join("..").join("trusted").join("ca-bundle-link.crt");
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+eval "$(declare -f ah_project_path_is_root_controlled | sed '1s/ah_project_path_is_root_controlled/ah_project_original_path_is_root_controlled/')"
+ah_project_path_is_root_controlled() {
+  case "$1" in
+    "$AH_TEST_TRUSTED_CA") return 0 ;;
+    "$AH_TEST_UNTRUSTED_CA") return 1 ;;
+    *) ah_project_original_path_is_root_controlled "$1" ;;
+  esac
+}
+ah_project_privileged_nix_executable() {
+  printf '%s\n' "$AH_TEST_NIX_BIN"
+}
+ah_project_run_nix print-dev-env path:.#ca-regression --accept-flake-config
+unset NIX_SSL_CERT_FILE SSL_CERT_FILE
+ah_project_run_nix print-dev-env path:.#ca-unconfigured --accept-flake-config
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("AH_TEST_TRUSTED_CA", &trusted_ca)
+        .env("AH_TEST_UNTRUSTED_CA", &untrusted_ca)
+        .env("AH_TEST_NIX_BIN", &nix_script)
+        .env("AH_TEST_NIX_LOG", &invocation_log)
+        .env("AH_TEST_UNTRUSTED_ORIGINAL", "must-not-survive-env-i")
+        .env("AH_PROJECT_EFFECTIVE_UID_FOR_TEST", "605")
+        .env("AH_PROJECT_NIX_USE_SUDO", "1")
+        .env("AH_PROJECT_NIX_RETRY_ATTEMPTS", "1")
+        .env("NIX_SSL_CERT_FILE", &configured_ca)
+        .env("SSL_CERT_FILE", &untrusted_ca)
+        .env("NIX_USER_CONF_FILES", "/tmp/untrusted-nix.conf")
+        .env("NIX_PATH", "must-not-survive-nix-path")
+        .env("NIX_REMOTE", "must-not-survive-nix-remote")
+        .env("CURL_CA_BUNDLE", "/tmp/must-not-survive-curl-ca.pem")
+        .env("GIT_CONFIG_GLOBAL", "/tmp/must-not-survive-git-config")
+        .env("GIT_SSL_CAINFO", "/tmp/must-not-survive-git-ca.pem")
+        .env("SSH_AUTH_SOCK", "/tmp/must-not-survive-ssh-agent")
+        .env(
+            "NIX_CONFIG",
+            "plugin-files = /tmp/untrusted-plugin.so\nexperimental-features = nix-command flakes",
+        )
+        .output()
+        .expect("run trusted CA forwarding fixture");
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755))
+        .expect("restore fixture root permissions");
+
+    let (evidence_log, evidence_size) = write_test_log_with_artifacts(
+        "agent_harbor_project_common_forwards_only_a_trusted_canonical_ca_bundle",
+        &output,
+        &[("invocations", invocation_log.as_path())],
+    );
+    let evidence = format!(
+        "full evidence: {} ({} bytes)",
+        evidence_log.display(),
+        evidence_size
+    );
+    assert!(
+        output.status.success(),
+        "trusted CA fixture failed; {evidence}"
+    );
+
+    let invocations = fs::read_to_string(&invocation_log)
+        .unwrap_or_else(|error| panic!("read invocation log: {error}; {evidence}"));
+    let canonical_ca = trusted_ca.display().to_string();
+    assert_eq!(
+        invocations.lines().filter(|line| line.starts_with("sudo|")).count(),
+        2,
+        "configured and portable unconfigured realizations must each cross sudo exactly once; invocations={invocations:?}; {evidence}"
+    );
+    assert_eq!(
+        invocations.lines().filter(|line| line.starts_with("nix|")).count(),
+        2,
+        "configured and portable unconfigured realizations must each execute Nix exactly once; invocations={invocations:?}; {evidence}"
+    );
+    assert!(
+        invocations.contains("sudo|args=-n /usr/bin/env -i"),
+        "trusted CA must use the sanitized privileged invocation; invocations={invocations:?}; {evidence}"
+    );
+    assert!(
+        invocations.contains(&format!("nix_ssl={canonical_ca}|ssl={canonical_ca}")),
+        "both privileged certificate variables must receive the canonical trusted path; invocations={invocations:?}; {evidence}"
+    );
+    assert!(
+        invocations.contains(
+            "nix|nix_ssl=<unset>|ssl=<unset>|untrusted=<unset>|user_conf=<unset>|nix_config=experimental-features = nix-command flakes|args=print-dev-env path:.#ca-unconfigured --accept-flake-config"
+        ),
+        "privileged realization must remain portable when neither certificate variable is configured; invocations={invocations:?}; {evidence}"
+    );
+    assert!(
+        !invocations.contains(&configured_ca.display().to_string())
+            && !invocations.contains(&untrusted_ca.display().to_string()),
+        "neither the noncanonical spelling nor the lower-priority untrusted fallback may be forwarded; invocations={invocations:?}; {evidence}"
+    );
+    let privileged_environments: Vec<_> = invocations
+        .split("environment-begin\n")
+        .skip(1)
+        .map(|tail| {
+            tail.split_once("environment-end\n")
+                .unwrap_or_else(|| panic!("unterminated environment evidence; {evidence}"))
+                .0
+        })
+        .collect();
+    assert_eq!(
+        privileged_environments.len(),
+        2,
+        "each privileged Nix execution must record its complete environment; invocations={invocations:?}; {evidence}"
+    );
+    for privileged_environment in &privileged_environments {
+        assert!(
+            privileged_environment.lines().any(|line| line == "HOME=/root")
+                && privileged_environment
+                    .lines()
+                    .any(|line| line == "NIX_CONFIG=experimental-features = nix-command flakes"),
+            "the privileged environment must retain only the reconstructed HOME and Nix config; environment={privileged_environment:?}; {evidence}"
+        );
+        for unsafe_name in [
+            "AH_TEST_UNTRUSTED_ORIGINAL",
+            "NIX_USER_CONF_FILES",
+            "NIX_PATH",
+            "NIX_REMOTE",
+            "CURL_CA_BUNDLE",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_SSL_CAINFO",
+            "SSH_AUTH_SOCK",
+        ] {
+            assert!(
+                !privileged_environment
+                    .lines()
+                    .any(|line| line.starts_with(&format!("{unsafe_name}="))),
+                "env -i must exclude unsafe {unsafe_name}; environment={privileged_environment:?}; {evidence}"
+            );
+        }
+    }
+    assert!(
+        !invocations.contains("must-not-survive-env-i")
+            && !invocations.contains("untrusted-plugin")
+            && !invocations.contains("untrusted-nix.conf")
+            && !invocations.contains("must-not-survive-nix-path")
+            && !invocations.contains("must-not-survive-nix-remote")
+            && !invocations.contains("must-not-survive-curl-ca")
+            && !invocations.contains("must-not-survive-git")
+            && !invocations.contains("must-not-survive-ssh-agent"),
+        "no unsafe stage environment or config value may reach privileged Nix; invocations={invocations:?}; {evidence}"
+    );
+    assert!(
+        invocations.contains("args=print-dev-env path:.#ca-regression --accept-flake-config")
+            && invocations
+                .contains("args=print-dev-env path:.#ca-unconfigured --accept-flake-config"),
+        "certificate forwarding must not broaden the privileged Nix command; invocations={invocations:?}; {evidence}"
+    );
+}
+
+#[test]
+fn agent_harbor_project_common_rejects_unsafe_ca_paths_without_fallback_or_execution() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let bin_dir = temp.path().join("bin");
+    let trusted_dir = temp.path().join("trusted");
+    let untrusted_dir = temp.path().join("stage-user-controlled");
+    for dir in [&bin_dir, &trusted_dir, &untrusted_dir] {
+        fs::create_dir_all(dir)
+            .unwrap_or_else(|error| panic!("create fixture directory {}: {error}", dir.display()));
+    }
+
+    let trusted_ca = trusted_dir.join("ca-bundle.crt");
+    let unsafe_ca = untrusted_dir.join("ca-bundle.crt");
+    let unsafe_ca_link = trusted_dir.join("unsafe-ca-link.crt");
+    fs::write(&trusted_ca, "trusted test certificate bundle\n").expect("write trusted CA bundle");
+    fs::write(&unsafe_ca, "stage-user-controlled certificate bundle\n")
+        .expect("write unsafe CA bundle");
+    std::os::unix::fs::symlink(&unsafe_ca, &unsafe_ca_link)
+        .expect("create unsafe CA target symlink");
+    fs::set_permissions(&trusted_ca, fs::Permissions::from_mode(0o444))
+        .expect("make trusted CA bundle read-only");
+    fs::set_permissions(&trusted_dir, fs::Permissions::from_mode(0o555))
+        .expect("make trusted CA directory read-only");
+
+    let invocation_log = temp.path().join("invocations.log");
+    fs::write(&invocation_log, "").expect("create invocation log");
+    let nix_script = bin_dir.join("nix");
+    write_executable_script(
+        &nix_script,
+        "#!/usr/bin/env bash\nprintf 'nix-executed\\n' >> \"$AH_TEST_NIX_LOG\"\n",
+    );
+    let sudo_script = bin_dir.join("sudo");
+    write_executable_script(
+        &sudo_script,
+        "#!/usr/bin/env bash\nprintf 'sudo-executed\\n' >> \"$AH_TEST_NIX_LOG\"\nexit 93\n",
+    );
+
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o555))
+        .expect("make fixture root read-only");
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+eval "$(declare -f ah_project_path_is_root_controlled | sed '1s/ah_project_path_is_root_controlled/ah_project_original_path_is_root_controlled/')"
+ah_project_path_is_root_controlled() {
+  case "$1" in
+    "$AH_TEST_TRUSTED_CA") return 0 ;;
+    "$AH_TEST_UNSAFE_CA") return 1 ;;
+    *) ah_project_original_path_is_root_controlled "$1" ;;
+  esac
+}
+ah_project_privileged_nix_executable() {
+  printf 'nix-resolved\n' >> "$AH_TEST_NIX_LOG"
+  printf '%s\n' "$AH_TEST_NIX_BIN"
+}
+
+export NIX_SSL_CERT_FILE="$AH_TEST_UNSAFE_CA"
+export SSL_CERT_FILE="$AH_TEST_TRUSTED_CA"
+set +e
+ah_project_run_nix_once 'experimental-features = nix-command flakes' print-dev-env path:.#unsafe-preferred --accept-flake-config
+unsafe_preferred_status=$?
+set -e
+
+unset NIX_SSL_CERT_FILE
+export SSL_CERT_FILE="$AH_TEST_UNSAFE_CA_LINK"
+set +e
+ah_project_run_nix_once 'experimental-features = nix-command flakes' print-dev-env path:.#unsafe-symlink --accept-flake-config
+unsafe_symlink_status=$?
+set -e
+
+export NIX_SSL_CERT_FILE=""
+export SSL_CERT_FILE="$AH_TEST_TRUSTED_CA"
+set +e
+ah_project_run_nix_once 'experimental-features = nix-command flakes' print-dev-env path:.#empty-preferred --accept-flake-config
+empty_preferred_status=$?
+set -e
+
+printf 'unsafe_preferred_status=%s unsafe_symlink_status=%s empty_preferred_status=%s\n' \
+  "$unsafe_preferred_status" "$unsafe_symlink_status" "$empty_preferred_status"
+[[ "$unsafe_preferred_status" == "126" ]]
+[[ "$unsafe_symlink_status" == "126" ]]
+[[ "$empty_preferred_status" == "126" ]]
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("AH_TEST_NIX_BIN", &nix_script)
+        .env("AH_TEST_NIX_LOG", &invocation_log)
+        .env("AH_TEST_TRUSTED_CA", &trusted_ca)
+        .env("AH_TEST_UNSAFE_CA", &unsafe_ca)
+        .env("AH_TEST_UNSAFE_CA_LINK", &unsafe_ca_link)
+        .env("AH_PROJECT_EFFECTIVE_UID_FOR_TEST", "605")
+        .env("AH_PROJECT_NIX_USE_SUDO", "1")
+        .env_remove("NIX_SSL_CERT_FILE")
+        .env_remove("SSL_CERT_FILE")
+        .output()
+        .expect("run unsafe CA rejection fixture");
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755))
+        .expect("restore fixture root permissions");
+
+    let (evidence_log, evidence_size) = write_test_log_with_artifacts(
+        "agent_harbor_project_common_rejects_unsafe_ca_paths_without_fallback_or_execution",
+        &output,
+        &[("invocations", invocation_log.as_path())],
+    );
+    let evidence = format!(
+        "full evidence: {} ({} bytes)",
+        evidence_log.display(),
+        evidence_size
+    );
+    assert!(
+        output.status.success(),
+        "unsafe CA fixture failed; {evidence}"
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let invocations = fs::read_to_string(&invocation_log)
+        .unwrap_or_else(|error| panic!("read invocation log: {error}; {evidence}"));
+    assert!(
+        stdout.contains(
+            "unsafe_preferred_status=126 unsafe_symlink_status=126 empty_preferred_status=126"
+        ),
+        "every unsafe configuration must fail with status 126; stdout={stdout:?}; {evidence}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "refusing unsafe configured NIX_SSL_CERT_FILE='{}'",
+            unsafe_ca.display()
+        )) && stderr.contains(&format!(
+            "refusing unsafe configured SSL_CERT_FILE='{}'",
+            unsafe_ca_link.display()
+        )) && stderr.contains(&unsafe_ca.display().to_string())
+            && stderr.contains(
+                "refusing unsafe configured NIX_SSL_CERT_FILE: expected an absolute certificate-bundle path, got '<empty>'"
+            ),
+        "failures must identify the unsafe preferred path, resolved symlink target, and empty value; stderr={stderr:?}; {evidence}"
+    );
+    assert!(
+        invocations.is_empty(),
+        "unsafe CA configuration must fail before Nix resolution, sudo, or Nix execution with no trusted-variable fallback; invocations={invocations:?}; {evidence}"
+    );
+}
+
+#[test]
 fn agent_harbor_project_common_limits_privilege_to_devshell_realization() {
     let repo = repo_root();
     let common_script = repo

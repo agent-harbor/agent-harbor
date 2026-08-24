@@ -358,6 +358,36 @@ ah_project_privileged_nix_home() {
   printf '%s\n' "$resolved_home"
 }
 
+ah_project_privileged_nix_ca_bundle() {
+  local variable candidate resolved_candidate
+
+  if [[ "${NIX_SSL_CERT_FILE+x}" == "x" ]]; then
+    variable="NIX_SSL_CERT_FILE"
+    candidate="$NIX_SSL_CERT_FILE"
+  elif [[ "${SSL_CERT_FILE+x}" == "x" ]]; then
+    variable="SSL_CERT_FILE"
+    candidate="$SSL_CERT_FILE"
+  else
+    return 1
+  fi
+
+  if [[ -z "$candidate" || "$candidate" != /* ]]; then
+    ah_project_fail "refusing unsafe configured $variable: expected an absolute certificate-bundle path, got '${candidate:-<empty>}'"
+    return 126
+  fi
+  resolved_candidate="$(ah_project_realpath "$candidate")" || resolved_candidate=""
+  if [[ -z "$resolved_candidate" || "$resolved_candidate" != /* || ! -f "$resolved_candidate" || -L "$resolved_candidate" || ! -s "$resolved_candidate" ]]; then
+    ah_project_fail "refusing unsafe configured $variable='$candidate': path must resolve to a canonical, nonempty regular certificate bundle"
+    return 126
+  fi
+  if ! ah_project_path_is_root_controlled "$resolved_candidate"; then
+    ah_project_fail "refusing unsafe configured $variable='$candidate': resolved certificate bundle must be root-owned and not replaceable by the stage user: '$resolved_candidate'"
+    return 126
+  fi
+
+  printf '%s\n' "$resolved_candidate"
+}
+
 ah_project_run_nix_once() {
   local nix_config="$1"
   shift
@@ -383,6 +413,20 @@ ah_project_run_nix_once() {
         return 1
       fi
       local nix_bin privileged_path privileged_home privileged_nix_config
+      local ca_bundle ca_bundle_status
+      local -a privileged_ca_environment=()
+      ca_bundle=""
+      ca_bundle_status=0
+      ca_bundle="$(ah_project_privileged_nix_ca_bundle)" || ca_bundle_status=$?
+      if [[ "$ca_bundle_status" -gt 1 ]]; then
+        return "$ca_bundle_status"
+      fi
+      if [[ "$ca_bundle_status" -eq 0 ]]; then
+        privileged_ca_environment=(
+          "NIX_SSL_CERT_FILE=$ca_bundle"
+          "SSL_CERT_FILE=$ca_bundle"
+        )
+      fi
       nix_bin="$(ah_project_privileged_nix_executable)" || return
       privileged_path="$(ah_project_privileged_nix_path "$nix_bin")" || return
       privileged_home="$(ah_project_privileged_nix_home)" || return
@@ -395,6 +439,7 @@ ah_project_run_nix_once() {
         "PATH=$privileged_path" \
         "HOME=$privileged_home" \
         "NIX_CONFIG=$privileged_nix_config" \
+        "${privileged_ca_environment[@]}" \
         "$nix_bin" "$@"
       return
     else
