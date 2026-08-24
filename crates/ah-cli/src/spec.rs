@@ -208,6 +208,19 @@ pub struct SpecNewArgs {
     /// Input feature catalog directory (uses `ah research` output for context).
     #[arg(long, value_name = "DIR")]
     pub from_features: Option<PathBuf>,
+
+    /// The agent `--deep`'s refinement campaign runs as.
+    ///
+    /// Required by `--deep` and ignored by `--quick`, which generates and stops.
+    /// The loop refuses to pick one for itself (`resolveCampaignAgent`), and
+    /// its refusal message names this flag first — so the flag has to exist, or
+    /// the CLI tells the operator to pass an argument clap then rejects. That
+    /// is exactly the state the M24 audit found: `ah spec new --deep` said
+    /// "Name one with `--agent <name>`" and `--agent codex` came back
+    /// `unexpected argument`. Only the `--only-agents --include <one>` route
+    /// worked, which the message mentions second.
+    #[arg(long, value_name = "NAME")]
+    pub agent: Option<String>,
 }
 
 /// Arguments for `ah spec refine`.
@@ -1075,6 +1088,13 @@ impl SpecNewArgs {
         }
         if let Some(features) = &self.from_features {
             args.push(format!("--from-features={}", features.to_string_lossy()));
+        }
+        // The campaign agent. Forwarded whenever it is named — `--quick` reads
+        // it as inert rather than as an error, because an operator who pins an
+        // agent across a `--quick` then `--deep` pair should not have to
+        // remember which of the two consumes it.
+        if let Some(agent) = &self.agent {
+            args.push(format!("--agent={agent}"));
         }
         if let Some(service) = &self.service {
             args.push(format!("--service={service}"));
@@ -6245,6 +6265,60 @@ mod tests {
     fn spec_test_log_hint(path: &Path) -> String {
         let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
         format!("test log available at {} ({size} bytes)", path.display())
+    }
+
+    /// `ah spec new --deep --agent <name>` must PARSE.
+    ///
+    /// The M24 audit of M3 found the CLI and its own error message
+    /// disagreeing: `resolveCampaignAgent` refuses a `--deep` run that named
+    /// no agent and tells the operator "Name one with `--agent <name>`", while
+    /// clap answered `--agent codex` with `unexpected argument '--agent'
+    /// found`. The remedy the product recommends first has to be a remedy the
+    /// product accepts, or the only route left is the one the message mentions
+    /// second (`--only-agents --include <one>`) and the operator has to work
+    /// that out from a rejection.
+    ///
+    /// This is a clap-level test rather than an end-to-end one because clap is
+    /// where it failed: the loop side already resolved and forwarded the name
+    /// correctly, and every ah-lib case for it passed while the flag was
+    /// unreachable from the binary.
+    #[test]
+    fn spec_new_accepts_the_agent_its_own_refusal_message_names() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Harness {
+            #[command(flatten)]
+            spec_new: SpecNewArgs,
+        }
+
+        let parsed = Harness::try_parse_from([
+            "ah-spec-new",
+            "--deep",
+            "--agent",
+            "codex",
+            "--project-name",
+            "demo",
+            "Build a note app",
+        ])
+        .expect("`--deep --agent <name>` is the remedy the refusal message names first");
+        assert!(parsed.spec_new.deep);
+        assert_eq!(parsed.spec_new.agent.as_deref(), Some("codex"));
+
+        // The second route the message offers must keep working too — it is
+        // what every loop-mode matrix case uses.
+        let via_include = Harness::try_parse_from([
+            "ah-spec-new",
+            "--deep",
+            "--only-agents",
+            "--include",
+            "codex",
+            "Build a note app",
+        ])
+        .expect("`--only-agents --include <one>` is the second documented route");
+        assert!(via_include.spec_new.only_agents);
+        assert_eq!(via_include.spec_new.include.as_deref(), Some(&["codex".to_string()][..]));
+        assert_eq!(via_include.spec_new.agent, None);
     }
 
     #[test]

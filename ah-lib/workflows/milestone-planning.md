@@ -127,4 +127,18 @@ Key structural requirements:
 - Each milestone has `*** Deliverables` (checkbox items) and `*** Verification`
 - Verification entries should name specific, greppable tests
 
+### Deliverables must trace back to the catalog
+
+Every milestone that implements a catalogued feature must carry that feature's
+own acceptance criteria into its `*** Deliverables` and `*** Verification`,
+restated in the milestone's terms rather than referenced by name alone. Say
+which feature a deliverable comes from.
+
+This is what makes the plan auditable against the catalog. A deliverable that
+paraphrases a feature title tells a reader nothing about when it is done; the
+acceptance criterion is the thing that was agreed, and a milestone that drops
+it has quietly renegotiated the scope. A feature whose criteria are spread
+across several milestones is fine — each milestone takes the ones it closes —
+but no criterion may go unclaimed by any milestone.
+
 Output ONLY the org-mode content.

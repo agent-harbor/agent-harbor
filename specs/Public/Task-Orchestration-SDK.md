@@ -751,6 +751,32 @@ narrower per-sub-session **tokens** remain a later refinement, but the
 and again at the API; the same implementer appending
 `deliverable_marked_done` succeeds; a `manager` caller succeeds for all.
 
+**What the gate is today: defence in depth, not a live boundary.** The
+rule above is implemented and asserted at both layers, and it is
+currently unreachable in production, because **no production path mints
+a non-`manager` SDK token**. `POST /tasks/{id}/sdk-token` mints
+`manager`; `mint_token_for_role` — the function that would mint anything
+else — has test call sites only. So every 403 the gate returns is
+asserted against a token no real caller can hold.
+
+This is stated here rather than left to be rediscovered, because the two
+readings of "the gate is enforced" differ sharply in what they promise. A
+reader planning around it should take exactly this: **the gate will hold
+the moment sub-sessions are issued role-scoped credentials, and it holds
+nothing before that** — until then a prompt-injected sub-session that
+inherits `AH_SDK_SOCK` inherits a `manager` token and the role check
+passes it. The gate is real code with real tests and it is the right
+shape; what it is not, yet, is the thing standing between an injected
+implementer and `spawnSession`.
+
+The order is deliberate and should not be inverted. Building the gate
+first means role-scoped minting can be turned on as a configuration
+change rather than as a security redesign, and it means the allowlist is
+already pinned by tests (five non-privileged roles get 403 and
+`supervisor` gets 200) so it cannot later be narrowed to `manager` alone
+without a test going red. Minting first, with no gate, would have been
+the unsafe order.
+
 Multi-tenant isolation is mandatory:
 `AhSdkToken` MUST embed the owning `org_id` as a signed claim at mint
 time, and the API authorization middleware MUST `SET LOCAL ah.org_id`

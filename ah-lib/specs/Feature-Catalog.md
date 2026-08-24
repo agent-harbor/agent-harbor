@@ -149,6 +149,38 @@ The index contains:
 
 Agents and tooling should never manually edit `Feature-Index.org`; it is always derived from the individual feature files.
 
+## How a catalog is produced: `ah research`
+
+A Feature Catalog is the output of the discovery phase, and `ah research` is the
+command that produces it. Nothing in this format is meant to be typed by hand
+first — the workflow is discover, then refine, then plan against it.
+
+| Step        | Command                             | What it does to the catalog                                                          |
+| ----------- | ----------------------------------- | ------------------------------------------------------------------------------------ |
+| Discover    | `ah research "<project idea>"`      | Writes one `.org` file per discovered feature, plus `Feature-Index.org`                |
+| Expand      | `ah research --iterations N`        | Re-asks for what the previous pass missed; `mergeFeatures` keeps the earlier entry     |
+| Refine      | `ah research refine`                | Runs the completeness campaign over the catalog to its coverage gate                   |
+| Consolidate | `ah research consolidate`           | Dedup / merge / split, and resolve contradictions across feature files                 |
+| Inspect     | `ah research status`                | Renders the coverage ledger — how far the completeness campaign has got                |
+| Consume     | `ah spec --from-features <DIR>`     | Feeds the catalog into specification generation                                        |
+|             | `ah plan --from-features <DIR>`     | Feeds it into milestone planning, gated on the completeness verdict                    |
+
+Two properties of that pipeline matter to anyone reading a generated catalog:
+
+- **`:origin:` is set by the pipeline, not chosen by the writer.** Features the
+  developer stated in the project description come back `developer`; everything
+  the discovery pass inferred comes back `agent`. That is what makes the
+  authoritative-requirements split (see `:origin:` above) mechanical rather than
+  a matter of an agent's judgement about its own output.
+- **`ah plan` will refuse a catalog that has not converged.** `enforcePlanGate`
+  reads the discovery ledger for the directory named by `--from-features` and
+  refuses to plan from one whose completeness campaign is still open. A catalog
+  is a phase output, and planning against a half-discovered one is the failure
+  the gate exists to prevent.
+
+`Feature-Index.org` is regenerated on every discovery pass, so an operator never
+runs an index command by hand in the normal flow.
+
 ## Dependency Rules
 
 - No circular dependencies. Cycles are detected and reported as errors during validation.

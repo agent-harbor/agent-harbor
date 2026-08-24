@@ -103,6 +103,59 @@ describe('single-file generation', () => {
     expect(prompts[0]).not.toContain('{{');
   });
 
+  // M4 asked for "integration test with sample feature catalog", and the
+  // M24 audit found `--from-features` appearing only in the phase-GATE tests —
+  // never in a generation test proving the catalog reaches the prompt. A
+  // planner that silently ignored its catalog would pass every case there was.
+  it('carries a sample feature catalog into the planning prompt', async () => {
+    const features = path.join(tmp, 'catalog');
+    fs.mkdirSync(features, { recursive: true });
+    fs.writeFileSync(
+      path.join(features, 'user-auth.org'),
+      [
+        '#+TITLE: User authentication',
+        '',
+        '* Feature',
+        '  :PROPERTIES:',
+        '  :status: proposed',
+        '  :origin: developer',
+        '  :priority: P0',
+        '  :complexity: medium',
+        '  :depends_on: local-storage',
+        '  :END:',
+        '',
+        'Sign-in with email and password.',
+        '',
+        '* Acceptance Criteria',
+        '',
+        '- [ ] A wrong password is refused without saying which half was wrong',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const { deps, prompts } = scripted(milestoneFile('Auth', ['M0']));
+    await executeLoop(deps, [
+      '--output=plan.milestones.org',
+      `--from-features=${features}`,
+      'Build a note app',
+    ]);
+
+    expect(prompts).toHaveLength(1);
+    const prompt = prompts[0]!;
+    // The catalog's own text — not merely its directory name.
+    expect(prompt).toContain('User authentication');
+    // The two properties the ordering rules are stated over. If these did not
+    // reach the prompt, "respects priorities" and "respects dependencies"
+    // would be instructions about data the planner cannot see.
+    expect(prompt).toContain(':priority: P0');
+    expect(prompt).toContain(':depends_on: local-storage');
+    // The acceptance criterion, which deliverables are required to carry.
+    expect(prompt).toContain('A wrong password is refused');
+    // And the rule that tells the planner what to do with it.
+    expect(prompt).toContain('Deliverables must trace back to the catalog');
+    expect(prompt).not.toContain('{{');
+  });
+
   it('strips a code fence the model wrapped the org file in', async () => {
     const { deps } = scripted('```org\n' + milestoneFile('Fenced', ['M0']) + '\n```');
     await executeLoop(deps, ['--output=plan.milestones.org', 'goal']);

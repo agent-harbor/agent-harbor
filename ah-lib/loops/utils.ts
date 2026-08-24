@@ -280,18 +280,42 @@ export function readContextDir(
  * domain's directory alongside — not inside — the spec/features output
  * directory, so `specs/my-project/` is tracked by
  * `specs/.spec-refinement/my-project.milestones.org`.
+ *
+ * The two directories this can be derived from are DIFFERENT ones, and
+ * conflating them is the divergence M9 recorded:
+ *
+ * - `outputDir` is the PROJECT directory — the one named after the project —
+ *   exactly as the Rust function's `output_dir` parameter is, and the parent
+ *   is taken from it. `enforcePlanGate` holds one of these.
+ * - `projectsDir` is the projects-PARENT (`specs`), which is what the loop
+ *   entry scripts carry in `--output-dir`, because that is what `ah spec new`
+ *   / `ah spec refine` were given. It is used as-is, with NO parent step.
+ *
+ * Reading the second as the first is what rooted a derived ledger one level
+ * too high, at `<repo>/.spec-refinement/` rather than the
+ * `specs/.spec-refinement/` the native `refinement_ledger_path` and every
+ * routed `--ledger-root` agree on. Naming the two inputs separately is what
+ * stops the next caller from having to remember which one it holds.
  */
 export function getLedgerPath(
   projectName: string,
-  options: { outputDir?: string; ledgerRoot?: string; domain?: RefinementDomain } = {},
+  options: {
+    outputDir?: string;
+    projectsDir?: string;
+    ledgerRoot?: string;
+    domain?: RefinementDomain;
+  } = {},
 ): string {
   const domain = options.domain ?? 'spec';
   if (options.ledgerRoot) {
     return path.join(options.ledgerRoot, `${projectName}.milestones.org`);
   }
-  const outputDir = options.outputDir ? path.resolve(options.outputDir) : process.cwd();
-  const parent = options.outputDir ? path.dirname(outputDir) : outputDir;
-  return path.join(parent, ledgerDirForDomain(domain), `${projectName}.milestones.org`);
+  const root = options.projectsDir
+    ? path.resolve(options.projectsDir)
+    : options.outputDir
+      ? path.dirname(path.resolve(options.outputDir))
+      : process.cwd();
+  return path.join(root, ledgerDirForDomain(domain), `${projectName}.milestones.org`);
 }
 
 /**
@@ -337,11 +361,29 @@ export function refinementDomainFromArgs(args: ParsedArgs): RefinementDomain {
   return parseRefinementDomain(flagOptional(args, 'domain'));
 }
 
-/** The ledger arguments every refinement loop script accepts. */
+/**
+ * The ledger arguments every refinement loop script accepts.
+ *
+ * `--output-dir` is passed as `projectsDir`, NOT as `outputDir`, and that is
+ * the fix for a divergence M9 recorded. This function used to hand the flag
+ * over as `outputDir`, which made {@link getLedgerPath} take its parent — but
+ * what a loop script receives in `--output-dir` is already the projects-parent
+ * (`specs`), because that is what `ah spec new` / `ah spec refine` were given
+ * and what they forward. The derived root was therefore one directory level
+ * above the native `refinement_ledger_path`'s, and the only reason no campaign
+ * ever wrote a ledger nobody later read is that every routed emitter also
+ * passes `--ledger-root` explicitly (`ah spec refine`, `ah spec consolidate`,
+ * `ah spec status` and the `ah spec new --deep` handoff, all unconditional in
+ * `spec.rs`) and so never reached the derivation at all.
+ *
+ * `--ledger-root` still wins when present. What changed is that the fallback
+ * now lands in the same place the override does, so a caller that forgets the
+ * flag gets the right ledger rather than a silently orphaned one.
+ */
 export function ledgerPathFromArgs(args: ParsedArgs, domain: RefinementDomain): string {
   const projectName = flagString(args, 'project-name', 'unknown');
   return getLedgerPath(projectName, {
-    outputDir: flagOptional(args, 'output-dir'),
+    projectsDir: flagOptional(args, 'output-dir'),
     ledgerRoot: flagOptional(args, 'ledger-root'),
     domain,
   });

@@ -3665,9 +3665,18 @@ OPTIONS
   -f, --file <PATH>     Milestone file or split milestone directory to execute
                         (default: plan.milestones.org)
   --agent <TYPE>        Agent software to use (default: claude)
-  --parallel            Run independent milestones in parallel
   --dry-run             Show execution plan without executing
-  --max-retries <N>     Max retries per milestone (default: 3)
+
+                        NOT IMPLEMENTED: `--parallel` (run independent milestones
+                        in parallel). This block used to list it; the binary
+                        rejects it with `unexpected argument`, and documenting a
+                        flag that does not exist is worse than documenting its
+                        absence. Recorded as an open deliverable under M5 of
+                        `ah-workflow-commands.milestones.org`.
+  --max-retries <N>     Max implement->review iterations per milestone before the
+                        loop gives up on it. Threaded to the loop driver's
+                        `--max-iterations`. NO CLI DEFAULT: when omitted, the loop
+                        driver's own default applies.
   --loop <MODE>         Outer-loop mode (Axis A):
                           rigid   - hardcoded implementation->review->supervisor
                                     loop (deterministic control flow)
@@ -3685,22 +3694,22 @@ OPTIONS
                         the inner loop — the Axis-A outer loop reviews and runs the
                         `ah milestone complete` gate once the inner loop reports the
                         milestone done. Also settable via the REST task-launch API.
-                          agentic-backlog - (default) an AGENT drives the milestone:
-                                    it repeatedly launches implementer sub-agents to
-                                    complete the deliverables, using the milestone
-                                    file as its backlog (tracking progress /
-                                    outstanding tasks there), until the milestone is
-                                    done. The milestone file IS the backlog.
-                          backlog - the same "milestone file is the backlog" engine
-                                    driven by the fixed loop driver instead of an
-                                    agent (deterministic, cheaper, no live stop
-                                    judgment beyond the gate)
+                          backlog - the "milestone file is the backlog" engine
+                                    driven by the fixed loop driver (deterministic,
+                                    cheaper, no live stop judgment beyond the gate)
                           single  - one implementer session per milestone (cheapest;
                                     for trivial milestones)
-                          auto    - pick from the milestone's :complexity: property
-                                    (trivial/small -> single; otherwise ->
-                                    agentic-backlog)
-                        (default: agentic-backlog)
+                          auto    - (default) pick from the milestone's :complexity:
+                                    property (`large` -> backlog, otherwise single)
+                        (default: auto)
+
+                        NOT ACCEPTED TODAY: `agentic-backlog` — an AGENT driving
+                        the milestone and curating the backlog itself. It is the
+                        Axis-B strategy `packages/loop-driver` calls CUSTOM, and
+                        it is reachable only through the retained native path;
+                        `ah implement --milestone-strategy agentic-backlog` is
+                        refused by clap. Porting it to ah-lib is recorded as an
+                        open item under M10 of `ah-workflow-commands.milestones.org`.
   --task-executor <ENGINE>  native | agent-harbor (ah) | manager-harness (mh).
                         Default: agent-harbor.
   --auto-answer <CATEGORIES>  Categories AH may answer automatically (see `ah task`

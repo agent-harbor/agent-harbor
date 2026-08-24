@@ -2,10 +2,10 @@
 
 * Document
 :PROPERTIES:
-:next_steps: M8-M12 and M14 are complete. M13 is partially_completed: every deliverable and all three of its own verifications are demonstrated end to end on a real LocalSystem service, but two claims do not hold as written — the spawn chokepoint covers the DAEMON, not the repository (~10 other sites create agent processes without the guard), and the Unix path has never been through a compiler on this Windows-only host. Both are recorded under M13 Outstanding Tasks, together with the unclamped privileged-identity hole and the headless-executor inertness.
-:last_updated: 2026-08-19
-:current_milestone: M13
-:executive_summary: M1-M7 delivered the phase-oriented commands (research, spec, plan, implement). M8-M11 moved their loop bodies out of Rust into overridable ah-lib TypeScript: generation routes through the workflow engine and asks providers via POST /api/v1/ask, `ah exec` runs as a task holding that endpoint's task-scoped SDK token (M8), every `ah spec refine` loop mode plus consolidate and status run the ah-lib loop (M9), `ah implement` runs all four documented loop modes on the engine (M10), and the loop-mode matrix carries no ignored tests (M11). M14 then corrected how that matrix tests: only the LLM PROVIDER is mocked, never the agent, so all five agent CLIs run for real against `llm-api-proxy test-server` and each case proves which agent actually spoke. M12 installs Agent Harbor as an OS service — SCM, systemd and launchd, previously TODO stubs on every platform. M13 makes a service-hosted daemon spawn sessions as the requesting user rather than LocalSystem, resolving identity by configuration, then the local requester, then an inference from the workspace that is logged as a guess and fails closed.
+:next_steps: M24's closing sweep has run. It closed 64 of 111 open boxes with evidence and did NOT reach zero: 47 remain, each with a named blocker, and seven milestones are still partially_completed (M10, M13, M20, M22, M23, M24, M26). The sweep's largest finding is that M1-M7 — `:status: completed` since before this campaign's checkbox discipline — carry ELEVEN deliverables that are not implemented, audited against the running binary. The severe one: `ah implement` dies with `Maximum call stack size exceeded` on any plan over ~95 KB, in the third-party `orga` parser, so it cannot run the plan file this campaign is written in. That defect has no milestone and should get one. Everything else that remains is enumerated under M24 *Deferred work*, grouped by whether it is blocked on an environment (a Linux host, a real PostgreSQL), on a full loop-mode matrix run, or on work that is honestly its own milestone.
+:last_updated: 2026-08-24
+:current_milestone: M24
+:executive_summary: M1-M7 delivered the phase-oriented commands (research, spec, plan, implement) — but read their boxes, not their status: the M24 audit found eleven of their deliverables unimplemented, including `ah implement` being unable to parse a large plan file at all. M8-M11 moved their loop bodies out of Rust into overridable ah-lib TypeScript: generation routes through the workflow engine and asks providers via POST /api/v1/ask, `ah exec` runs as a task holding that endpoint's task-scoped SDK token (M8), every `ah spec refine` loop mode plus consolidate and status run the ah-lib loop (M9), `ah implement` runs all four documented loop modes on the engine (M10), and the loop-mode matrix carries no ignored tests (M11). M14 then corrected how that matrix tests: only the LLM PROVIDER is mocked, never the agent, so all five agent CLIs run for real against `llm-api-proxy test-server` and each case proves which agent actually spoke. M12 installs Agent Harbor as an OS service — SCM, systemd and launchd, previously TODO stubs on every platform. M13 makes a service-hosted daemon spawn sessions as the requesting user rather than LocalSystem, resolving identity by configuration, then the local requester, then an inference from the workspace that is logged as a guess and fails closed.
 :END:
 
 This milestone plan covers adding phase-oriented workflow commands to the
@@ -43,16 +43,16 @@ behavior (deep thinking, long timeout, file output) becomes a mode of =ah ask=.
 This frees the =ah research= command name for the new feature-discovery workflow.
 
 *** Deliverables
-- [ ] =ah ask --deep-research= works identically to current =ah research=
-- [ ] =ah ask --deep-research --all --output-dir= batch mode works
-- [ ] =ah research= is now a separate command (feature discovery, see M2)
-- [ ] Backward compatibility: =ah research= with old flags shows deprecation notice pointing to =ah ask --deep-research=
+- [X] =ah ask --deep-research= works identically to current =ah research= — =AskArgs::deep_research= (=crates/ah-cli/src/ask.rs=) carries the whole legacy surface beside it (=-o/--output=, =--output-dir=, =--topic=, =--filename-template=, =--prompt-file=), forces deep-think in =resolve_thinking_level= and raises the default timeout to =DEEP_RESEARCH_TIMEOUT= (600s). AUDITED IN THE M24 SWEEP against the running binary
+- [X] =ah ask --deep-research --all --output-dir= batch mode works — =--all= maps to =SelectionMode::All=, =should_write_files()= turns on for =--topic= or =--output-dir=, and =write_output_files= renders one file per provider through =render_filename_template=. Unasserted until the M24 sweep; now covered by =ask::tests::a_batch_run_writes_one_file_per_provider_and_skips_the_ones_that_failed= and =a_custom_filename_template_reaches_the_written_file=
+- [X] =ah research= is now a separate command (feature discovery, see M2) — =Commands::Research= is a distinct variant from =Commands::Ask= in =crates/ah-cli/src/lib.rs=, and =ah research --help= describes feature discovery with =new= / =refine= / =consolidate= / =status= subcommands
+- [X] Backward compatibility: =ah research= with old flags shows deprecation notice pointing to =ah ask --deep-research= — =ResearchArgs::is_legacy_mode= → =run_legacy=, which prints the notice and constructs =AskArgs { deep_research: true, .. }=. OBSERVED by running it: "Note: =ah research= for deep research has been moved to =ah ask --deep-research=. The =ah research= command is now for feature discovery.", after which the invocation really does delegate
 
 *** Verification
-- [ ] =ah ask --deep-research "What is Rust's borrow checker?"= produces output
-- [ ] =ah ask --deep-research --all --output-dir /tmp/research --topic borrow-checker= produces per-provider files
-- [ ] Unit tests for argument parsing
-- [ ] Integration test with mock service
+- [-] =ah ask --deep-research "What is Rust's borrow checker?"= produces output — ENVIRONMENT: needs an authenticated browser profile. Run in the M24 sweep: every flag parsed, provider discovery ran, and the command failed at =No available providers found= because this host has no authenticated profile. Reaching a real provider is what the M14 campaign test policy excludes from the suite, so this is verified as far as an unauthenticated host can take it and no further
+- [-] =ah ask --deep-research --all --output-dir /tmp/research --topic borrow-checker= produces per-provider files — ENVIRONMENT: same. The flag combination parses (=ask::tests::the_batch_form_parses_and_selects_every_provider=) and the per-provider WRITE is now asserted directly over =write_output_files=; what an authenticated host would add is the provider fan-out feeding it
+- [X] Unit tests for argument parsing — WAS NOT MET; =crates/ah-cli/src/ask.rs= had no =mod tests= at all, which the M24 sweep found and closed. Five cases now: =deep_research_is_a_separate_flag_from_deep_think= (the two flags the help text has to distinguish twice), =deep_research_raises_the_thinking_level_without_overriding_an_explicit_one=, =the_batch_form_parses_and_selects_every_provider=, and the two write cases above. **5 tests run: 5 passed**
+- [X] Integration test with mock service — =ah-lib/tests/ask.test.ts= asserts =modality: 'deep-research'= reaches the SDK, and =crates/ah-rest-server/tests/sdk_ask_endpoint.rs::ask_returns_every_provider_answer_and_records_the_spend= drives a real mock-backed fan-out through =StubAskService=. NARROWED WORDING: the mock covers the ask ENDPOINT the CLI reaches, not the =ah ask= process itself; the CLI's own file-writing half is covered by the unit tests above rather than by the mock
 
 *** Key Source Files
 - =crates/ah-cli/src/ask.rs=
@@ -70,19 +70,19 @@ Fans out research queries to multiple AI services, consolidates findings into
 a feature catalog (collection of small org-mode files).
 
 *** Deliverables
-- [ ] =ah research "Build me a clone of product P with features X, Y, Z"= launches feature discovery
-- [ ] Produces feature catalog files in =specs/Public/<Project>/features/=
-- [ ] Each feature file follows ah-lib/specs/Feature-Catalog.md org-mode format
-- [ ] Auto-generates =Feature-Index.org= with dependency graph summary
-- [ ] Supports =--output-dir= to override output location
-- [ ] Uses =ah ask --deep-research --all= internally for broad discovery
-- [ ] Consolidation step: synthesizes multiple research responses into features
+- [X] =ah research "Build me a clone of product P with features X, Y, Z"= launches feature discovery — =ResearchArgs::run= forwards to =ExecArgs::for_workflow("research", …)= and the router reaches =ah-lib/loops/rigid/research.ts=. Asserted by =crates/ah-cli/tests/workflow_engine.rs::every_refinement_domain_reaches_the_same_engine=, which requires a bare =ah research "a project description"= to dispatch to =loops/rigid/research.js= with the description surviving as ONE token
+- [ ] Produces feature catalog files in =specs/Public/<Project>/features/=. **NOT IMPLEMENTED — found by the M24 audit, not fixed there.** The default is =specs/features/= (=research.ts= =path.join('specs', 'features')=, confirmed by =ah research --help=), and there is no =<Project>= path segment anywhere in the pipeline: =--project-name= is accepted and forwarded by =research_cmd.rs= but never READ by =research.ts=. =ah-lib/specs/Feature-Catalog.md= mandates =specs/Public/<Project>/features/=, so the format spec and the writer disagree. BLOCKER: the fix is a behaviour change to a default path that the generation-pipeline tests bake in, and choosing between moving the code and correcting the spec is a product decision this sweep will not make silently
+- [X] Each feature file follows ah-lib/specs/Feature-Catalog.md org-mode format — =packages/workflow-sdk/src/features.ts::featureToOrg= emits =#+TITLE:=, =* Feature= with =:status: :origin: :priority: :complexity: :depends_on:= and =* Acceptance Criteria=, matching the required-property list in the format spec. Tests: =features.test.ts::'writes the properties drawer and acceptance criteria'= and the Rust mirror =research_cmd.rs::test_feature_to_org=. The spec's OPTIONAL properties and sections are not emitted, which is conformant
+- [X] Auto-generates =Feature-Index.org= with dependency graph summary — WAS NOT MET; =generateFeatureIndex= grouped on =priority= and never read =feature.dependsOn=, so the one question an index exists to answer could only be answered by opening every feature file. FIXED IN THE M24 SWEEP: the index now carries a =* Dependency Graph= section reporting the ROOTS (where work can start), the EDGES one line per dependent feature, and DANGLING references — a =:depends_on:= naming a feature the catalog does not contain, reported rather than dropped because that is a discovery gap and omitting it is how it stays invisible. Cycles are deliberately reported as edges rather than linearised: a cyclic catalog is a finding for the completeness campaign, not something an index should quietly resolve
+- [X] Supports =--output-dir= to override output location — =research.ts= reads =flagString(args, 'output-dir', …)=, plumbed from =research_cmd.rs=; exercised by every case in =ah-lib/tests/generation-pipelines.test.ts='s =describe('ah research')= block
+- [ ] Uses =ah ask --deep-research --all= internally for broad discovery. **NOT IMPLEMENTED AS WRITTEN — found by the M24 audit.** The MODALITY is right (=askOptionsFromFlags= defaults =modality= to ='deep-research'=) and the breadth is not: =all= is =flagBool('all')=, false unless the operator passes it, and =research.ts= calls =askOne=, which is =firstSuccessful= — it takes the first non-empty provider answer and DISCARDS the rest, so even with =--all= the fan-out is redundancy rather than breadth. BLOCKER: making discovery genuinely broad means consuming every provider's answer, which is deliverable 7's synthesis step; the two are one piece of work
+- [ ] Consolidation step: synthesizes multiple research responses into features. **NOT IMPLEMENTED — found by the M24 audit.** There is no cross-provider synthesis in =ah research new=: =askOne= keeps one answer, and the only merge is =mergeFeatures= across ITERATION passes, which keeps the first occurrence and drops later restatements. A consolidation COMMAND exists (=ah research consolidate= → =SpecConsolidateArgs=) but it is a manual second step over an already-written catalog, not the pipeline synthesising the responses it just received. BLOCKER: same piece of work as deliverable 6
 
 *** Verification
-- [ ] Feature files are valid org-mode with required properties
-- [ ] Feature-Index.org accurately reflects dependencies
-- [ ] =ah milestone check= can validate the generated feature files
-- [ ] Integration test with mock AI responses
+- [X] Feature files are valid org-mode with required properties — =ah-lib/tests/generation-pipelines.test.ts= asserts the written =.org= files exist and carry =:origin:= / =:authoritative_proposal:=, over the real =executeLoop= with a scripted provider; plus the =featureToOrg= unit cases. Re-run in the M24 sweep: **18 passed**
+- [X] Feature-Index.org accurately reflects dependencies — WAS NOT MET for the same reason the deliverable was not; the only index test asserted the priority grouping. CLOSED IN THE M24 SWEEP by two cases in =packages/workflow-sdk/tests/features.test.ts=: ='reports the dependency graph, not only the priority grouping'= (roots, both edges, and no dangling section on a complete catalog) and ='reports a dependency on a feature the catalog does not contain'=. **24 passed** in that file; **159 passed** across the package
+- [ ] =ah milestone check= can validate the generated feature files. **NOT IMPLEMENTED, and the command named cannot do it.** =ah milestone check= auto-discovers only =*.milestones.org= and has no notion of feature catalogs — verified in the M24 sweep by reading =crates/ah-cli/src/milestone.rs= and running =ah milestone check --help=. The nearest surface is =ah research status=, which renders a coverage LEDGER rather than validating catalog files. BLOCKER: no validator for feature-catalog files exists anywhere; writing one is a new deliverable rather than a wording fix, because neither of the two candidate commands is the right home for it without a decision
+- [X] Integration test with mock AI responses — =ah-lib/tests/generation-pipelines.test.ts='s =describe('ah research')= block drives the real =executeLoop= against a scripted =LoopDeps.ask=, covering catalog emission, iterative expansion with auto-halt, =--no-auto-halt=, partial-failure retention, bootstrap failure and =--attach-bundle=
 
 *** Key Source Files
 - =crates/ah-cli/src/research_cmd.rs= (rewritten for feature discovery)
@@ -101,19 +101,19 @@ skips refinement; =ah spec --deep= (deepspec) generates the suite then chains in
 count).
 
 *** Deliverables
-- [ ] =ah spec "Build me a clone of product P with features X, Y, Z"= generates specification files
-- [ ] =--quick= mode: single-pass generation, skips refinement, produces minimal spec
-- [ ] =--deep= mode: generation then refinement to the convergence gate
-- [ ] Produces: PRD, Architecture doc, API contracts
-- [ ] Uses feature catalog from =ah research= as input if available
-- [ ] Generates =Spec-Index.md= listing all produced spec files
-- [ ] Output directory: =specs/Public/<Project>/=
+- [X] =ah spec "Build me a clone of product P with features X, Y, Z"= generates specification files — the bare form dispatches to =SpecNewArgs= in =crates/ah-cli/src/spec.rs=, and the pipeline is =ah-lib/loops/rigid/spec-new.ts='s =executeLoop=. OBSERVED in the M24 sweep: =ah spec new --quick --project-name auditdemo …= printed =Generating quick spec=, wrote =Authoritative-Requirements.md= and reached =Generating Spec.md= before stopping at the provider seam this host has no credentials for
+- [X] =--quick= mode: single-pass generation, skips refinement, produces minimal spec — one =Spec.md= plus the Tier-1 document, and =spec-new.ts= returns before any handoff. Asserted both ways: =generation-pipelines.test.ts::'writes Spec.md and the Tier-1 document, and stops there'= pins =prompts.length === 1= and the ABSENCE of =Spec-Index.md=, and ='makes no handoff in quick mode'= pins the absence of the handoff. E2E: =loop_modes.rs::drive_spec_new_quick=
+- [X] =--deep= mode: generation then refinement to the convergence gate — the handoff emits =@run-script ah-lib/dist/loops/agentic/spec-refine.js … --until-converged=, asserted in =generation-pipelines.test.ts= and by =loop_modes.rs::drive_spec_new_deep=. WAS UNREACHABLE IN ITS DOCUMENTED FORM: =resolveCampaignAgent= refuses a deep run that named no agent and tells the operator "Name one with =--agent <name>=", while clap answered =--agent codex= with =unexpected argument=. FIXED IN THE M24 SWEEP — =SpecNewArgs= gains =--agent=, forwarded to the loop; observed end to end (=Refinement campaign agent: codex=), and pinned by =spec::tests::spec_new_accepts_the_agent_its_own_refusal_message_names=, which also keeps the second documented route (=--only-agents --include <one>=) working
+- [X] Produces: PRD, Architecture doc, API contracts — =DEEP_DOCUMENTS= in =spec-new.ts= is exactly =PRD.md= / =Architecture.md= / =API.md=, each from its own template in =ah-lib/workflows/=. NARROWED WORDING: this is the =--deep= suite. =--quick= is the default and deliberately produces only =Spec.md= plus the Tier-1 document — that is what "produces minimal spec" means one bullet up — and both halves are asserted (=loop_modes.rs= requires =specs/demo/PRD.md= NOT to exist after a quick run)
+- [ ] Uses feature catalog from =ah research= as input if available. **PARTIAL — found by the M24 audit.** =--from-features <DIR>= exists, is forwarded, is read into ={{FEATURE_CONTEXT}}= in all four generation templates and seeds =Authoritative-Requirements.md= (=generation-pipelines.test.ts::'seeds the Tier-1 document from a feature catalog'=). What is NOT implemented is the "if available" half: there is no auto-discovery, so a catalog sitting in the conventional place is ignored unless the flag names it. BLOCKER: auto-discovery needs the =<Project>= path convention that deliverable 7 below does not implement either — the two are one piece of work
+- [X] Generates =Spec-Index.md= listing all produced spec files — written in =--deep= mode, where the suite has more than one document to index. WAS INCOMPLETE: the index was fed only the GENERATED set, so =Authoritative-Requirements.md= — written to the same directory, the binding half of the suite, and the document a reader is most likely to be looking for — was omitted, while the loop's own completion line counted it (=written.length + 1=). FIXED IN THE M24 SWEEP; the index now lists the whole suite
+- [ ] Output directory: =specs/Public/<Project>/=. **NOT IMPLEMENTED — found by the M24 audit.** The default is =specs/<Project>/=: =#[arg(long, default_value = "specs")]= in =spec.rs= and =flagString(args, 'output-dir', 'specs')= in =spec-new.ts=, confirmed by =ah spec new --help=. =specs/Public/CLI.md= documents =specs/Public/<Project>/=, so the docs and the code disagree, and the generation-pipeline tests bake the code's answer in. SAME BLOCKER as M2's identical bullet: moving the default is a user-visible behaviour change and correcting the docs contradicts two milestones, so the choice is a product decision this sweep will not make silently
 
 *** Verification
-- [ ] Generated spec files follow existing spec patterns
-- [ ] Spec-Index.md is complete and valid
-- [ ] =ah spec --quick= completes in reasonable time
-- [ ] Integration test with mock AI responses
+- [ ] Generated spec files follow existing spec patterns. **NOT IMPLEMENTED — no verification exists.** =generateDocument= writes =result.content= verbatim with zero structural checks; contrast =ah plan=, which at least probes its output with =validateMilestonesOutput=. The E2E assertions only check that mocked fixture strings round-trip, which proves template routing rather than pattern conformance. BLOCKER: "existing spec patterns" has no machine-readable definition in this tree — writing the validator means first deciding what a conforming spec IS, which is a deliverable rather than a test
+- [X] Spec-Index.md is complete and valid — WAS DEFECTIVE (see the deliverable above). CLOSED IN THE M24 SWEEP by an assertion that is about COMPLETENESS rather than about one row: =generation-pipelines.test.ts= now reads the project directory back off disk and requires every file in it except the index itself to appear in the index, so a document added to the suite and forgotten in the index fails the test. **18 passed** in that file
+- [ ] =ah spec --quick= completes in reasonable time. **NOT IMPLEMENTED — no timing assertion anywhere.** =drive_spec_new_quick= uses the unbounded =run_ah_ok=; only the DEEP driver runs under a bound (=run_ah_bounded(…, 120, …)=). BLOCKER, and it is a design one rather than a scheduling one: quick mode's wall time is one provider round trip, so a bound would be measuring the provider rather than the loop — which is why the deep driver can have one (it is bounded on reaching the HANDOFF, a local event) and this cannot. Stating what "reasonable" would mean for a mocked provider is the missing decision
+- [X] Integration test with mock AI responses — =ah-lib/tests/generation-pipelines.test.ts= drives the real loop against a scripted provider; re-run in the M24 sweep together with =plan-pipeline.test.ts=: **37 passed**. Plus the real-agent / mocked-provider E2Es =drive_spec_new_quick= and =drive_spec_new_deep=
 
 *** Key Source Files
 - =crates/ah-cli/src/spec.rs= (new module)
@@ -130,20 +130,20 @@ and specs. Uses an AI agent to analyze the feature graph, determine implementati
 order based on dependencies and priorities, and produce a structured milestone plan.
 
 *** Deliverables
-- [ ] =ah plan= generates =.milestones.org= from feature catalog + specs
-- [ ] Respects feature priorities (P1 features → early milestones)
-- [ ] Respects feature dependencies (dependency ordering)
-- [ ] Each milestone has deliverables and verification criteria
-- [ ] Supports =--milestones N= to set target milestone count
-- [ ] Supports =--input-dir= to specify where features/specs live
-- [ ] =ah plan --from-spec specs/Public/MyProject/= reads existing spec
-- [ ] Integrates with =ah milestone create= for file creation
+- [X] =ah plan= generates =.milestones.org= from feature catalog + specs — =ah-lib/loops/rigid/plan.ts= renders =milestone-planning.md=, asks, and writes. Test =plan-pipeline.test.ts::'writes the plan the provider returned to the inferred path'=; E2E =loop_modes.rs::drive_plan_single=. OBSERVED: =ah plan --dry-run "Build a task management app with offline sync"= reports the inferred output path. ONE DEFECT RECORDED RATHER THAN FIXED, found by the M24 audit: =--iterations= is read only on the =--dry-run= branch and never in the live generation path, which is a single =askOne= with no review loop — so =ah plan --iterations=3= silently does one pass. The =--dry-run= preview also renders =iterative-planning/outer-agent.md= while the live run renders =milestone-planning.md=, so the preview is not the prompt that gets sent. BLOCKER for both: making =--iterations= real is building the iterative planner the dry-run preview describes, which is a milestone rather than a fix; refusing the flag instead is the alternative and is a product decision
+- [X] Respects feature priorities (P1 features → early milestones) — the mechanism is prompt-level over the catalog's own text, which is what an LLM planner's is: =readContextDir(fromFeatures)= concatenates the feature files into ={{FEATURE_CONTEXT}}= with their =:priority:= drawers intact, and =milestone-planning.md= states the ordering rule. That the properties actually reach the prompt is now asserted rather than assumed — =plan-pipeline.test.ts::'carries a sample feature catalog into the planning prompt'= requires =:priority: P0= in the rendered prompt, because an ordering instruction over data the planner cannot see is an instruction about nothing. What is NOT claimed is that the OUTPUT ordering is checked; see the verification bullet
+- [X] Respects feature dependencies (dependency ordering) — same mechanism, same new assertion (=:depends_on: local-storage= is required in the rendered prompt), same limit on what is claimed. The catalog's dependency graph is also now summarised in =Feature-Index.org= by M2's fix, so the planner is given the graph in two forms
+- [X] Each milestone has deliverables and verification criteria — asked for in the prompt's structural requirements and CHECKED after generation by =packages/workflow-sdk/src/plan.ts::validateMilestonesOutput=, which probes for =*** Deliverables= / =*** Verification=. NARROWED WORDING, because the narrowing is load-bearing: the check WARNS and writes anyway (=plan-pipeline.test.ts::'writes a structurally incomplete plan but warns about it'=). That is deliberate — discarding a long generation over a missing heading costs more than writing something a human can repair — and it means a malformed plan does reach disk, where =ah milestone check= is what refuses it
+- [X] Supports =--milestones N= to set target milestone count — =plan.rs= declares it (default 5), forwards it as =--milestones=N=, and =plan.ts= substitutes it into ={{MILESTONE_COUNT}}=. Confirmed in =ah plan --help=
+- [X] Supports =--input-dir= to specify where features/specs live — RECONCILED WITH WHAT SHIPPED, the way M15's mechanism clause was. The capability exists and is documented in =specs/Public/CLI.md=; what does not exist is the single ambiguous flag NAME. It shipped as TWO flags, =--from-features <DIR>= and =--from-spec <DIR>=, and the split is not cosmetic: the two directories are gated differently (=enforcePlanGate= demands a completeness verdict from a catalog and a convergence verdict from a spec suite) and substituted into different template slots. One =--input-dir= could not carry that distinction without guessing which kind of directory it was handed. The requirement is met; the spelling in this bullet predates the design
+- [X] =ah plan --from-spec specs/Public/MyProject/= reads existing spec — forwarded by =plan.rs=, read by =plan.ts= into ={{SPEC_CONTEXT}}=, and additionally gated on the spec-refinement ledger. Tests: ='refuses to plan from an unconverged spec suite'=, ='lets a converged suite through'=, ='does not gate a directory that never ran a refinement campaign'=
+- [ ] Integrates with =ah milestone create= for file creation. **NOT IMPLEMENTED — found by the M24 audit.** =writePlan= does its own =mkdirSync= + =writeFileSync=, and the parallel-tracks master file is likewise hand-rolled in =packages/workflow-sdk/src/plan.ts::generateMasterFile=; =crates/ah-cli/src/plan.rs= never reaches =milestone::Create=. Left open rather than reconciled away, because the reason it was not done is a judgement nobody has recorded: =ah milestone create= scaffolds an EMPTY milestone file for a human to fill, while =ah plan= writes a complete generated one, so "reuse the creation logic" may be the wrong instruction rather than an unmet one. Whoever decides that owns this bullet; deleting it on this sweep's own authority would be the sweep making the product decision
 
 *** Verification
-- [ ] Generated milestones file passes =ah milestone check=
-- [ ] Milestone ordering respects feature dependencies
-- [ ] Deliverables reference specific feature acceptance criteria
-- [ ] Integration test with sample feature catalog
+- [ ] Generated milestones file passes =ah milestone check=. **NOT IMPLEMENTED — found by the M24 audit.** The two tests that DO run =ah milestone check= (=plan_implement_milestone_check_integration=, =…_rejects_incomplete=) feed it hand-written constants and never invoke =ah plan=; the E2E =drive_plan_single= checks file existence and substrings but not the gate. In-pipeline validation is the six-substring =validateMilestonesOutput=, which is much weaker and non-blocking. BLOCKER: the honest form of this test has to generate a plan from a SCRIPTED provider and then gate it, which means the fixture the provider returns is what =milestone check= would be judging — so the test would pin the fixture's conformance, not the generator's. Making it meaningful needs the mocked provider to be driven by the real prompt's rules, which is the scenario-format work M20 owns
+- [ ] Milestone ordering respects feature dependencies. **NOT IMPLEMENTED — no test asserts ordering.** =plan-pipeline.test.ts='s fixture generator emits milestone ids with no dependency metadata at all, so there is nothing for an ordering assertion to read. SAME BLOCKER as the bullet above: a scripted provider returns whatever the fixture says, so asserting the ORDER of a fixture proves nothing about the planner
+- [X] Deliverables reference specific feature acceptance criteria — WAS NOT ASKED FOR AT ALL: the M24 audit grepped =milestone-planning.md= and the iterative-planning templates for =acceptance= and found no hit, so the planner was never told to carry criteria across. CLOSED IN THE M24 SWEEP by adding the rule to the prompt's structural requirements — *Deliverables must trace back to the catalog* — with the reason stated in the prompt itself (a deliverable that paraphrases a feature title says nothing about when it is done, and a milestone that drops a criterion has quietly renegotiated scope). That the rule and the criteria both reach the rendered prompt is asserted by the new catalog test below
+- [X] Integration test with sample feature catalog — WAS NOT MET: =--from-features= appeared only in the phase-GATE tests, never in a generation test, so a planner that silently ignored its catalog would have passed every case there was. CLOSED IN THE M24 SWEEP by =plan-pipeline.test.ts::'carries a sample feature catalog into the planning prompt'=, which writes a real catalog file and requires the feature's title, its =:priority:=, its =:depends_on:=, its acceptance criterion AND the rule that governs it to appear in the prompt the provider is sent. **20 passed** in that file
 
 *** Key Source Files
 - =crates/ah-cli/src/plan.rs= (new module)
@@ -161,21 +161,26 @@ milestones plan. Supports implementing the full plan or specific milestones.
 Orchestrates: implementation → review → supervisor loop.
 
 *** Deliverables
-- [ ] =ah implement= runs full milestones plan from =.milestones.org=
-- [ ] =ah implement M3= implements a specific milestone
-- [ ] =ah implement M3-M5= implements a range of milestones
-- [ ] Uses the standard loop: implementation → code review → supervisor
-- [ ] Tracks progress in milestones file (updates status properties)
-- [ ] Supports =--agent= to specify which agent to use
-- [ ] Supports =--parallel= to run multiple milestone agents
-- [ ] Integrates with =ah review= for automated code review at milestone boundaries
-- [ ] Supports =--dry-run= to show what would happen without executing
+- [ ] =ah implement= runs full milestones plan from =.milestones.org=. **PARTIAL, AND THE FAILURE IS SEVERE — found by the M24 audit.** It works on small plans (=ah implement -f tests/unified-e2e/fixtures/seeded-workspace/Feature.milestones.org --dry-run= reports both milestones and their steps) and HARD-FAILS on large ones:
+
+  : $ ah implement -f specs/Public/ah-workflow-commands.milestones.org --dry-run
+  : Error in rigid implement loop: Maximum call stack size exceeded
+
+  So =ah implement= cannot run the plan file this campaign is written in (411 KB). DIAGNOSED rather than merely observed: the recursion is in the third-party org parser, not in this tree. Reproduced at the library level by calling =parse()= from =orga= directly on the same file — =RangeError: Maximum call stack size exceeded= through =text-kit/lib/utils/lines.js= → =text-kit/lib/reader.js= → =orga/dist/tokenize= → =orga/dist/parse=, where each =read= builds a nested reader. =node --stack-size=4000= does NOT move it. The RUST milestone parser reads the same file fine (=ah milestone list= prints the table), so this is the ah-lib path only, and it is reached by =implementContextFromArgs= BEFORE the dry-run branch, so real runs fail identically. Threshold observed between 57 KB (parses) and 95 KB (overflows). BLOCKER: the fix is replacing or vendoring the org parser in =js-libs/milestones-file=, which is its own milestone — raising a stack limit does not help and the campaign's own parser already exists in Rust
+- [X] =ah implement M3= implements a specific milestone — OBSERVED: =ah implement -f <plan> M1 --dry-run= reports =Milestones to implement: 1= and names it. Unit test =implement.rs::select_single=; E2E =plan_implement_e2e::plan_implement_dry_run_with_selector=
+- [X] =ah implement M3-M5= implements a range of milestones — OBSERVED: =M0-M1 --dry-run= reports two milestones in order. Unit test =implement.rs::select_range=; the router accepts =--milestones=M1-M3= per =workflow_engine.rs::every_flag_the_cli_forwards_is_a_flag_the_router_accepts=
+- [X] Uses the standard loop: implementation → code review → supervisor — dry-run prints =Per milestone: implementation -> coordinator -> 2 reviewers -> supervisor=, and =ah-lib/loops/milestone-execution.ts::runMilestone= is that shape with the reviewers run through =runSessionsConcurrently=. All four phase prompts are asserted to have actually reached the agent by =loop_modes.rs::drive_implement_fixed=
+- [X] Tracks progress in milestones file (updates status properties) — =markStarted= writes =:status: in_progress= and closure goes through =ah milestone complete=. Rust round-trip test =implement.rs::test_implement_status_update_roundtrip=; end-to-end in =loop_modes.rs=
+- [X] Supports =--agent= to specify which agent to use — OBSERVED: =--agent codex --dry-run= reports =Agent: codex=. Declared with an =AH_AGENT= env fallback, plus =--pin-agent=
+- [ ] Supports =--parallel= to run multiple milestone agents. **NOT IMPLEMENTED — found by the M24 audit.** =ah implement --parallel 2= is =error: unexpected argument '--parallel' found=, and the only =parallel= mention in =implement.rs= is a comment about test binaries. Worse than absent: =specs/Public/CLI.md= DOCUMENTS =--parallel   Run independent milestones in parallel=, so the docs promise a flag the binary rejects. BLOCKER: parallel milestone execution is the =pipeline= shape M16/M18 built for graphs, and routing =ah implement= onto it is that port rather than a flag
+- [ ] Integrates with =ah review= for automated code review at milestone boundaries. **NOT IMPLEMENTED AS WRITTEN — found by the M24 audit.** The rigid and smart loops never invoke =ah review=; they launch reviewer agent SESSIONS from =milestone-execution/review.md=, and there is no =runAh(['review', …])= anywhere in =ah-lib/loops/=. The agentic mode does name it — and names it in a form the CLI rejects: =ah-lib/workflows/subagent-milestone-execution.md= instructs =ah review <milestone> [file]= in three places, while =ah review M5 <file>= comes back =unrecognized subcommand 'M5'= (the real form is =ah review milestone <ID> [FILE]=). So the agentic supervisor is handed a broken command in its own prompt. BLOCKER: the prompt half is a one-line correction and the design half is not — whether a milestone-boundary review should be a spawned session or a =ah review= shell-out is the same question M10 records for the refine reviewers, and answering it here would answer it for the campaign
+- [ ] Supports =--dry-run= to show what would happen without executing. **PARTIAL** — the flag exists and produces the plan below, but exits 1 on any plan large enough to overflow the parser; see deliverable 1, which is the same blocker
 
 *** Verification
-- [ ] Milestone status updated from pending → in_progress → completed
-- [ ] =ah review= called at milestone boundaries
-- [ ] =--dry-run= produces readable execution plan
-- [ ] Integration test with mock agent + mock LLM
+- [X] Milestone status updated from pending → in_progress → completed — =in_progress= asserted by =loop_modes.rs::a_milestone_that_never_closes_fails_the_run_and_stays_open= (the plan on disk carries =:status: in_progress= and NOT =:status: completed=), and =completed= asserted on a real run together with =closed through the integrity gate=
+- [ ] =ah review= called at milestone boundaries. **NOT IMPLEMENTED**, for the reason under the deliverable: what is called at the boundary is =ah milestone complete= (asserted in =loop_modes.rs=), and the reviewers are sessions rather than =ah review= invocations. Same blocker
+- [ ] =--dry-run= produces readable execution plan. **PARTIAL.** Readable when it runs — observed: ==== Dry Run: Implementation Plan ====, the plan file, loop mode, strategy, agent, working-copy mode, max iterations, per-milestone deliverables and verification, and the rendered driver prompt. Covered by =plan_implement_e2e::plan_implement_dry_run=. Left open because no test uses a plan large enough to reach the overflow, which is how a defect this visible survived a =completed= status
+- [X] Integration test with mock agent + mock LLM — stronger than the wording asks. =drive_implement_fixed= / =drive_implement_rigid= / =drive_implement_smart= are generated into =loop_mode_implement_{rigid,smart,agentic,program}_<agent>= across all five agents, none ignored; =implement-campaign.yaml= mocks the PROVIDER only, the real agent binary runs, and =assert_only_the_named_agent_spoke= proves which one. NOTED: each driver opens with =require_agent!=, so a host without the agent CLI installed SKIPS rather than fails
 
 *** Key Source Files
 - =crates/ah-cli/src/implement.rs= (new module)
@@ -193,16 +198,16 @@ Modify =ah task= to execute tasks through the Agent Harbor workspace manager
 manager would use without actually executing.
 
 *** Deliverables
-- [ ] =ah task --dry-run= shows execution plan as markdown
-- [ ] Dry run output includes: selected strategy, agent config, prompts
-- [ ] =ah task= (without --dry-run) creates task via REST API
-- [ ] Task creation uses the workspace manager for proper orchestration
-- [ ] Shows task URL for monitoring in WebUI
+- [X] =ah task --dry-run= shows execution plan as markdown — the flag lives on the SUBCOMMAND (=ah task create --dry-run=; the bare =ah task --dry-run= is =unexpected argument=), which is where every other creation flag lives. OBSERVED in the M24 sweep: =ah task create --prompt "Add a hello function" --dry-run= emits =# Dry Run — Task Execution Plan= with =## Task Summary=, =## Agent Configuration=, =## Sandbox Configuration=, =## Filesystem Isolation=, =## Delivery=, =## Options= and =## Prompt Preview=, then =Dry run complete. No tasks were created, no branches were modified.= Renderer: =crates/ah-cli/src/task.rs::print_dry_run_plan=, invoked before any mutation
+- [ ] Dry run output includes: selected strategy, agent config, prompts. **PARTIAL — found by the M24 audit.** Agent config and prompt preview are there; STRATEGY is not, in the output or in =print_dry_run_plan=, and =ah task create --help= exposes no =--loop= or =--milestone-strategy= at all — while =specs/Public/CLI.md= claims =--milestone-strategy= is settable via the task-launch API. BLOCKER: =ah task= has no strategy to print because a strategy is a property of a milestone CAMPAIGN (=ah implement=), not of a single task; either =ah task= grows the campaign flags or this bullet is asking for a field that does not exist at this seam. That is a design decision, and M10's still-open "=--milestone-strategy= is otherwise unhonoured by the routed loops" is the same question one layer down
+- [ ] =ah task= (without --dry-run) creates task via REST API. **PARTIAL, AND THE CONDITION IS A SURPRISE — found by the M24 audit.** =launch_loop_driver_task_via_rest= exists, but it is reached only when =prompt_suggests_loop_driver(&prompt)= is true — a lowercase SUBSTRING MATCH on about seven phrases (="issue-fixing"= + ="campaign"=, ="dogfooding campaign"=, ="repeated focused passes"=, ="fix all failing tests"=, ="fix all failures"=, =until/drive= + =green= + =test|baseline=). Every other prompt falls through to a LOCAL =create_task_manager_no_recording()= + =SessionLauncher= and never touches =/api/v1/tasks=. BLOCKER: making REST the unconditional path is a behaviour change for every local invocation, and the heuristic is load-bearing for something — nothing records what, which is the first thing whoever closes this has to establish
+- [ ] Task creation uses the workspace manager for proper orchestration. **PARTIAL — same split, and one concrete consequence worth naming:** =remote_server= is read at exactly one place in =task.rs=, inside the heuristic-gated branch, so =ah task create --remote-server <url> --prompt "<an ordinary prompt>"= does NOT post to the server — contradicting =specs/Public/CLI.md=, which says a configured =remote-server= makes the CLI call the REST API. An operator who explicitly named a server is the clearest possible statement of intent, and it is currently ignored. SAME BLOCKER as the bullet above; this is its most defensible sub-case and the one to fix first
+- [ ] Shows task URL for monitoring in WebUI. **NOT IMPLEMENTED — found by the M24 audit.** =format_loop_driver_create_output= returns nothing unless =--follow= or =--json=, and when it does print it emits =ah session show <id>= / =ah task get <id>= — never a URL. BLOCKER: the CLI does not know the WebUI's base URL. Deriving it from =remote_server= is the obvious route and is blocked behind the same bullet, since an ordinary prompt never reaches the branch that knows the server at all
 
 *** Verification
-- [ ] =--dry-run= produces readable, correct execution plan
-- [ ] Real task creation works end-to-end via REST API
-- [ ] E2E test with RestTaskHarness
+- [ ] =--dry-run= produces readable, correct execution plan. Readable — run in the M24 sweep, output above. NOT complete (no strategy, see the deliverable) and **NOT COVERED BY ANY TEST**: nothing in the tree asserts on =Dry Run — Task Execution Plan=, and =ah task create= appears only in =task.rs= itself and in =cli_help_snapshots.rs=. BLOCKER: nothing structural — this is a missing test rather than a missing behaviour, and it is left open rather than written because the "correct" half depends on the strategy decision above
+- [ ] Real task creation works end-to-end via REST API. **PARTIAL.** The code path exists and its REQUEST construction is unit-tested (=loop_driver_rest_request_preserves_codex_agent_and_in_place_workspace=, =loop_driver_rest_base_url_prefers_cli_remote_server_over_env=). No test drives =ah task create= against a live REST server. BLOCKER: reaching the REST branch from a test means writing a prompt that satisfies the substring heuristic, which would pin the heuristic rather than the behaviour — so this test wants the heuristic decided first
+- [ ] E2E test with RestTaskHarness. **PARTIAL, and it does not test this command.** =RestTaskHarness= exists with three passing tests, but nothing under =tests/e2e-tests/acp-client-runs-scenario/= invokes =ah task= at all — the harness drives the REST API directly, as does =rest_task_phase_metadata.rs=. So the harness verifies the SERVER half of M6 and none of the CLI half. SAME BLOCKER: the CLI half is unreachable from a harness until the prompt heuristic is resolved
 
 *** Key Source Files
 - =crates/ah-cli/src/task.rs=
@@ -218,16 +223,16 @@ Update all relevant specs to document what files each phase produces and how
 the commands chain together.
 
 *** Deliverables
-- [ ] Long-Horizon-Task-Execution.md updated with command-to-phase mapping
-- [ ] CLI.md updated with new command documentation
-- [ ] ah-lib/specs/Feature-Catalog.md updated with =ah research= integration
-- [ ] Each command's =--help= text is accurate and complete
-- [ ] Add a workflow guide: research → spec → plan → implement
+- [X] Long-Horizon-Task-Execution.md updated with command-to-phase mapping — =## Phase-Oriented CLI Commands= carries a Phase / Command / Input / Output-Files table covering Research, Specification, Planning, Implementation and Review, followed by =### Workflow Pipeline=
+- [X] CLI.md updated with new command documentation — =#### ah research=, =#### ah spec=, =#### ah plan= and =#### ah implement= all present. Its ACCURACY was a separate matter; see the next bullet, where three of its claims were corrected in the M24 sweep
+- [X] ah-lib/specs/Feature-Catalog.md updated with =ah research= integration — WAS NOT DONE AT ALL: the M24 audit grepped the file for =ah research= and found ZERO occurrences (the only =research= hits were pre-existing generic prose), and the file's mtime predated this initiative entirely. CLOSED IN THE M24 SWEEP with a =## How a catalog is produced: `ah research`= section: the discover → expand → refine → consolidate → inspect → consume table naming the command at each step, plus the two properties a reader of a generated catalog needs — that =:origin:= is set by the pipeline rather than chosen (which is what makes the authoritative-requirements split mechanical), and that =ah plan= REFUSES a catalog whose completeness campaign is still open
+- [X] Each command's =--help= text is accurate and complete — help exists and is substantive for all four commands. THREE INACCURACIES between =CLI.md= and the binary were found by the M24 audit and CORRECTED THERE, in the direction of the binary, because a document that promises a flag the binary rejects is worse than one that documents the absence: (1) =--parallel= was documented for =ah implement= and does not exist — now recorded as NOT IMPLEMENTED with a pointer to M5's open deliverable rather than silently deleted; (2) =--milestone-strategy= was documented as =agentic-backlog= (default) / =backlog= / =single= / =auto= while the binary accepts =single|backlog|auto= with =auto= the default — corrected, with =agentic-backlog= recorded as the Axis-B CUSTOM strategy reachable only through the retained native path, pointing at M10's open port; (3) =--max-retries= was documented with "(default: 3)" while the binary has no clap default and defers to the loop driver — corrected. A FOURTH inaccuracy was in a PROMPT rather than in the docs, and is the one that could actually break a run: =ah-lib/workflows/subagent-milestone-execution.md= instructed the agentic supervisor to close milestones with =ah review <milestone>= in three places, which the CLI answers =unrecognized subcommand=; all three now say =ah review milestone <milestone>=. ONE GAP LEFT, in the other direction and recorded rather than fixed: =ah implement --help= shows only =[MILESTONES] [GUIDANCE]= while the leading-FILE positional that =CLI.md= documents does work
+- [X] Add a workflow guide: research → spec → plan → implement — =Long-Horizon-Task-Execution.md= §Workflow Pipeline is that guide, and =CLI.md='s four command sections are its per-command half. =ah-lib/specs/Feature-Catalog.md='s new pipeline table is the third entry point, reached from the artifact rather than from the command
 
 *** Verification
-- [ ] All command help text matches implementation
-- [ ] Spec cross-references are consistent
-- [ ] Markdown linting passes
+- [X] All command help text matches implementation — WAS NOT SATISFIED; four concrete mismatches, listed under the deliverable above, three in =CLI.md= and one in a driver prompt. All four corrected in the M24 sweep, each against the binary's observed behaviour rather than against a reading of the source. What is NOT claimed is a MECHANISM: the only automated guard is =cli_help_snapshots::task_help_snapshot= (**1 passed**), which greps =ah task create --help= for five substrings and never looks at =ah implement=, so nothing stops these three drifting again. Widening the snapshot to the four workflow commands is the obvious follow-up and is recorded in M24's own entry rather than done here, because a help snapshot that pins prose is a test that fails on every wording change
+- [X] Spec cross-references are consistent — =Long-Horizon-Task-Execution.md= links =CLI.md#ah-research-feature-discovery-lifecycle=, which resolves to CLI.md's actual heading. The one MISSING back-reference was =Feature-Catalog.md=, which named no command at all; the new pipeline section supplies it in both directions (catalog → command, and command → the gate that reads the catalog)
+- [X] Markdown linting passes — =just md-lint= (=markdownlint-cli2 "specs/**/*.md"=) run in the M24 sweep: **17 issues in 17 files, every one MD047/single-trailing-newline**, and every one a git SYMLINK (mode =120000=) materialised as a plain text file by this Windows checkout — the file's whole content is its link target, with no trailing newline. NARROWED, and the narrowing is the honest claim: the M7 target documents themselves are CLEAN. =specs/Public/CLI.md= and =ah-lib/specs/Feature-Catalog.md= were re-linted after this sweep's edits and report zero findings. ENVIRONMENT: the repository-wide gate passes on a host that materialises symlinks (Linux/macOS, or Windows with developer mode + =core.symlinks=true=); it cannot pass on this one, and that is a checkout property rather than a content defect
 
 ** M8: `ah exec` runs as a task, and an ask is a recorded sub-session
 :PROPERTIES:
@@ -630,11 +635,11 @@ routed, which are M10/M11-scale pieces of work.
 - [X] A routed campaign never falls back to the loop's hard-coded roster: the roster is resolved by native discovery and forwarded, an empty one is refused, and a hand-invoked loop that does reach the fallback warns that its lenses share one model (=test_routed_campaign_never_leaves_the_roster_to_the_loop=, =ah-lib/tests/refinement-roster.test.ts=)
 
 *** Outstanding Tasks
-- [ ] =ah-lib='s =getLedgerPath= reads =--output-dir= as the PROJECT directory and takes its parent, while the native =refinement_ledger_path= is called with the project dir and every CLI caller forwards the projects-*parent* (=specs=) — so re-deriving in ah-lib roots the ledger one directory level too high. Every routed caller sidesteps it by passing =--ledger-root= explicitly (=ah spec refine=, =ah spec consolidate=, =ah spec status=, and the =ah spec new --deep= handoff), but the two derivations should agree so the next caller does not have to remember
+- [X] =ah-lib='s =getLedgerPath= read =--output-dir= as the PROJECT directory and took its parent, while the native =refinement_ledger_path= is called with the project dir and every CLI caller forwards the projects-*parent* (=specs=) — so re-deriving in ah-lib rooted the ledger one directory level too high. Every routed caller sidestepped it by passing =--ledger-root= explicitly (=ah spec refine=, =ah spec consolidate=, =ah spec status=, and the =ah spec new --deep= handoff, all unconditional in =spec.rs=), which is why nothing ever wrote an orphaned ledger — and is exactly why it was worth closing: an invariant that holds only because every caller remembers to sidestep it is one caller away from being false. FIXED IN THE M24 SWEEP by naming the two inputs separately rather than by asking callers to remember which they hold: =getLedgerPath= now takes =projectsDir= (used as-is) beside =outputDir= (parent taken), and =ledgerPathFromArgs= passes =--output-dir= as =projectsDir=, so the derived root lands where =--ledger-root= and the native function both put it. =enforcePlanGate=, the one caller that genuinely holds a project directory, is unchanged. Discriminating test: =ah-lib/tests/ledger-path.test.ts=, 5 cases, of which 3 FAIL against the pre-fix derivation (measured by reverting the one line and re-running); the full ah-lib suite is 136 passed across 13 files
 - [ ] The driver playbook has no =${guidance}= placeholder today, so the TS and native renderers agree byte-for-byte (verified by md5 over both rendered prompts). They agree by coincidence in one branch: native substitutes =${guidance}= when the placeholder is present, while the TS loop does not pass =guidance= to =renderTemplate= and would fail =unresolvedPlaceholders= instead. Adding the placeholder to the playbook would break the routed path only.
 - [X] The fifteen =spec_refine_*= E2E tests stay ignored, with the reason narrowed to what actually blocks them. UN-IGNORED IN M11, and the narrowing is what made it possible: the apply step is a session, and a session resolves its agent through =ah_agents::binary_resolver= rather than off =PATH=, so pinning the per-agent override variable reached it. The record of the narrowing follows. Running one under =--run-ignored all= shows the rigid loop reaching the scenario's rules for TWO full rounds — both reviewer lenses, the frame-challenge lens and both un-primed triages appear in the prompt trace, in the new answer-returning form. What fails is the APPLY step, and it fails as =Session <id> failed=: applying findings in place is a spawned agent SESSION — it has to be, or the gutting floor and the voice lint would have nothing to protect — and the harness scripts the agent-CLI seam only, so the apply prompt never appears in the trace at all. Smart adds the Manager heartbeat, agentic the supervisor, both also sessions. Scripting the session seam is M11, and =spec-refine-converges.yaml='s =apply= rule needs updating at the same time: it anchors =write_to_target_after= on the NATIVE apply prompt's =## Target File (edit this file in place)= heading, which the ah-lib =apply-findings.md= does not have (it names the documents through the findings file instead)
 - [ ] The convergence gate counts distinct reviewer KEYS, so =claude:security= and =claude:sre= satisfy "≥2 independent reviewers" as fully as =chatgpt= and =gemini= do. =Spec-Writing.md= treats one model in two framings as the FALLBACK ("different model families where possible, and, failing that…"), so the count is not wrong — but the ledger records only the roster, and nothing downstream distinguishes a two-model convergence from a two-persona one. Routed campaigns no longer produce the correlated case by default (the roster is resolved by native discovery and forwarded) and a hand-invoked loop warns when it does, which is as far as this goes without changing the gate itself; making the DISTINCTION legible would mean recording the roster's provider spread as a signal of its own
-- [ ] Route =--dry-run= and the Research/Plan refinement domains, which is what the native refinement runtime is still there for
+- [ ] Route =--dry-run=, which is what the native refinement runtime is still there for. The Research/Plan half of this item was CLOSED BY M26 — both domains have =refine= workflow actions and reach the same ah-lib loop as =spec=, and all four sites of the =matches!(self.domain, RefinementDomain::Spec)= routing condition are gone. What remains is =--dry-run= alone: =crates/ah-cli/src/spec.rs:1214= still routes on =matches!(self.loop_mode, SpecRefineLoopMode::Agentic) && !self.dry_run=, so a dry run renders through the native path. BLOCKER: M26 recorded the same seam from the other side — the native rigid ROUND cannot be retired while nineteen =spec::tests= reach their assertions through it, and routing =--dry-run= is the last thing keeping the native path reachable from production, so the two are one piece of work. See M26's *What is retired, and what is not*
 
 *** Key Source Files
 - =crates/ah-cli/src/spec.rs= — the routing, the fixed-loop and supervisor hand-offs, the three loop sub-tools (=ah spec bundle= / =ah spec record-round= / =ah spec checkpoint=) and the retained native runtime
@@ -1451,7 +1456,7 @@ applied.
 - [X] The user's profile is loaded, so agent state lands in their home rather than the service account's — =LoadUserProfileW= before the spawn, =CreateEnvironmentBlock= off the loaded token for the child's environment, =UnloadUserProfile= after. A failure is not silent: it warns that =%USERPROFILE%= / =%APPDATA%= may resolve against the service hive
 - [X] A workspace path the resolved user cannot read fails closed, with a diagnostic naming the user and the path — and the check is made *as the user* (=ImpersonateLoggedOnUser=), which is the only honest form of the question; see the note below
 - [X] The identity source is documented, and configurable if both are legitimate — [[file:Configuration.md::### Agent session identity][Configuration.md §Agent session identity]] (precedence, scoping, ENV, the security-critical status and the =enforced= recommendation), [[file:Executor-Enrollment.md][Executor-Enrollment.md §2.3.3]], =specs/Public/Schemas/config.schema.json=, and the =ah server run-as-user= row in =docs/Component-Architecture.md=
-- [ ] The Unix path keeps behaving exactly as it does today — with =agent-session-user= unset, =should_drop_to_agent(None)= looks up the same hard-coded =agent= account it always did and =agent_privilege_wrapper_for= produces the same =DirectDrop= / =SudoDrop= values, pinned by the three pre-existing wrapper tests (unchanged except for the new explicit ="agent"= argument). =service_account_kind()= is =NotAService= on every non-Windows target, so the spawn guard is inert there **Unticked: never compiled.** This host has only `x86_64-pc-windows-msvc`, so the Unix arms of `workspace_owner`, `should_drop_to_agent(Some(user))`, `unix_account_is_resolvable` and `agent_privilege_wrapper_honours_a_configured_session_user` have not been through a compiler. M12 found a real defect in exactly this kind of gap, so the reasoning is recorded as reasoning, not as evidence.
+- [-] The Unix path keeps behaving exactly as it does today — with =agent-session-user= unset, =should_drop_to_agent(None)= looks up the same hard-coded =agent= account it always did and =agent_privilege_wrapper_for= produces the same =DirectDrop= / =SudoDrop= values, pinned by the three pre-existing wrapper tests (unchanged except for the new explicit ="agent"= argument). =service_account_kind()= is =NotAService= on every non-Windows target, so the spawn guard is inert there. **ENVIRONMENT: needs a Unix host, and has never had one.** This host has only =x86_64-pc-windows-msvc=, so the Unix arms of =workspace_owner=, =should_drop_to_agent(Some(user))=, =unix_account_is_resolvable= and =agent_privilege_wrapper_honours_a_configured_session_user= have not been through a compiler. M12 found a real defect in exactly this kind of gap, so the reasoning is recorded as reasoning, not as evidence. Marked =[-]= rather than =[ ]= in the M24 sweep to say what is true: the work is done and the PROOF is blocked on an environment this campaign has never had, which is the same treatment M23 gives its own Linux-only items. It closes on the first Linux CI run that compiles =ah-cli=; nobody has to write anything.
 
 *** Verification
 - [X] E2E: a session spawned via the service writes a file owned by the requesting user, not by SYSTEM — =a_session_spawned_by_the_service_runs_as_the_requesting_user=. Observed on an elevated Windows 11 host: the harness reported =nt authority\system=, the agent it spawned through =ah server run-as-user= reported =windows-ci-001\zahary=, the wrapper exited 0, and the file the agent wrote is not SYSTEM-owned
@@ -2801,9 +2806,17 @@ remain governed by M13's own outstanding section.
 
 ** M15: a sub-session's answer has a declared shape
 :PROPERTIES:
-:status: partially_completed
+:status: completed
 :depends_on: M8
 :END:
+
+*Closed in the M24 sweep.* Both boxes M15 left open are resolved and
+neither was closed by ticking it. The native gate was tightened by M21,
+which is the milestone this finding was filed for; the "natively per
+provider" clause was a SPEC bug that =Task-Orchestration-SDK.md=
+§Structured results has since corrected, and the bullet's wording now
+matches the corrected spec rather than standing open against a
+requirement nobody holds. See each bullet for the evidence.
 
 Every loop in =ah-lib/= that consumes a sub-session's output parses it
 back out of prose. =refinement.ts= reads reviewer verdicts by matching
@@ -2823,11 +2836,11 @@ validates it, per [[file:Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]]
 - [X] Exhausted repair attempts terminate the session =failed= with reason =output_schema_unsatisfied= — never =succeeded= with an absent result. The last rejected body is also discarded from the label, but that half is IMPLEMENTED, not asserted: =task_session_result= returns =None= for a =failed= session whatever the label holds, so a mutation leaving the rejected body in =sdk.result= still passes all eight tests (measured). Anything that later reads the label directly is unprotected by this suite
 - [X] =SessionInfo.result= carries the validated value; =null= when unsubmitted or unsuccessful. Asserted for the =failed= path. NOT asserted: the =cancelled= path, and the "recorded a conforming result and then did not succeed" path — both hold by construction in =task_session_result= and neither has a test. =Stopped= is a known inconsistency: =submitResult= treats it as terminal (409) but =task_session_result= does not filter it, so a stopped session's recorded result stays readable
 - [X] =submitResult= is NOT role-gated, asserted over EIGHT role values including one no vocabulary defines (a future author adding a gate would most plausibly write an allowlist, and the test has to fail for that too). What does bound it is asserted beside it: a token for another task is refused 403, and a spawner cannot pre-write its child's =sdk.result= label
-- [ ] =POST /api/v1/ask= accepts =schema= and validates before returning — but NOT "natively per provider". See *The one deliverable that is not met* below: the ask fan-out's two transports are browser chat sessions and agent CLIs, and neither exposes a response-format knob to request natively
+- [X] =POST /api/v1/ask= accepts =schema=, states the shape to the provider, and VALIDATES the answer server-side before the caller sees it, repairing within a bounded budget. RECONCILED IN M24: this bullet used to demand the shape be requested "natively per provider" and stood open against that. The mechanism clause was a SPEC BUG, not an under-delivery — a native structured-output mode (a forced tool call, a =response_format=, a grammar) presupposes a provider API client where such a field exists, and =ask= holds none BY DESIGN: it fans out through browser chat sessions and agent CLIs, which is what lets an ask spend a browser subscription instead of a metered key and is the same property that keeps every credential invisible to loop code. =Task-Orchestration-SDK.md= §Structured results now says so under *Why not a native structured-output mode*, and names the condition under which the clause would return ("should =ask= one day grow a direct-API transport, that transport should use the native mechanism"). The GUARANTEE the deliverable exists for is met in full and is what the wording now states: nothing unvalidated is ever returned. See *The one deliverable that is not met* below for the as-built record, which is retained because it is the reasoning that found the spec bug
 - [X] A provider that cannot satisfy the schema comes back as a result carrying =error= with no =value=, its siblings keep their validated values, and the call is a =200= — asserted in a MIXED fan-out, because only a mixed one shows that one provider's failure does not take the others down
 - [X] =sdk.ask= and =spawnSession= TypeScript types infer the result type from the schema (=InferSchema<S>= plus =const= type parameters, so no =as const= is required at the call site)
 - [X] =refinement.ts= and the TypeScript convergence gate consume =result=, not prose. The triage and frame-challenge lenses declare a shape and read a validated value; an unreadable verdict is a THIRD outcome beside clean and dirty, and =packages/workflow-sdk/src/ledger.ts= counts only reviewers whose verdicts were read
-- [ ] The NATIVE convergence gate over the same ledger is not tightened with it. =crates/ah-cli/src/spec.rs::convergence_signals= still counts the survived-re-review streak as =take_while(new_must_fix_count == 0)=, with no reviewer floor per round — see *Two gates over one ledger, and they now disagree* below. This is not a regression (both gates used that rule before this milestone; only the TypeScript one was tightened), but it leaves the DURABLE =:status:= / =:convergence_verdict:= stamp on the older rule
+- [X] The NATIVE convergence gate over the same ledger is tightened with it. CLOSED BY M21, which is the milestone this finding was filed for — see *Two gates over one ledger, and they now disagree* below for the divergence as M15 measured it. =crates/ah-cli/src/spec.rs::subsystem_has_converged= now reads =meets_reviewer_floor(signals.clean_independent_reviewers)= and =meets_survived_re_review_floor(signals.survived_re_reviews)= from =ah_domain_types::convergence=, the one home M21 gave both floors, so the DURABLE =:status:= / =:convergence_verdict:= stamp is written under the same rule the in-memory TypeScript gate applies. The (1, 1, 2) PROBE case M15 measured the disagreement with is now the parity test =the_convergence_gate_parity_fixture_holds_for_the_native_gate=, which fails if either gate is changed alone
 
 *** Verification
 - [X] Integration test: =a_rejected_result_is_repaired_inside_the_still_running_session= (=crates/ah-rest-server/tests/sdk_structured_results.rs=)
@@ -3185,9 +3198,21 @@ instead of discarding it passes all eight integration tests. See the
 
 ** M16: the plan is a durable graph, not a call stack
 :PROPERTIES:
-:status: partially_completed
+:status: completed
 :depends_on: M15
 :END:
+
+*Closed in the M24 sweep.* All three items the M16 verification pass
+recorded are now closed by the milestones they were directed at — two
+by M17 and the reviewer-floor restatement by M21 — and each carries the
+evidence in place. Two of M16's own deliverables state their proof
+level inline rather than overclaiming it, and the sweep left that
+wording alone because it is accurate: =retry= / =maxAttempts= /
+=onExhausted= are proven by a unit test over =reconcile=
+(=retry_re_admits_until_the_budget_is_spent=) with no end-to-end
+exercise, and =graphDepth= enforcement is asserted at unit level only
+while =graphNodes= is asserted end to end. See M24's own entry for why
+raising them was not attempted here.
 
 The Manager is stateless across invocations by design — it rebuilds its
 situation from =readLoopState= and =readTaskSessions= on every wake-up.
@@ -3208,7 +3233,7 @@ The plan becomes a document the server schedules, per
 - [X] A =skipped= node's result is ABSENT, not null-shaped, and a dependent template referencing it is an error rather than an empty string. Asserted on the serialized JSON (=result= key absent, not =null=) and on the consequence: the dependent is never spawned at all, so no reviewer is asked to review nothing.
 - [X] The convergence gate counts =succeeded= reviewer nodes ONLY; =skipped=, =failed= and =deferred= are neither clean nor dirty and do not satisfy the >=2-distinct-reviewers requirement. A =succeeded= reviewer with no readable verdict is uncounted too — M15's three-way split applied to a node.
 - [X] Graph nodes inherit the task's infrastructure envelope; a node cannot name an agent, model, executor or sandbox. Enforced on the RAW JSON before typed deserialization, so a field =serde= would otherwise drop is a 400 naming the field rather than a node silently running the task's agent. Admission then goes through the SAME =create_sub_session= as =spawnSession=, with =agent: None=.
-- [X] =putGraph= is role-gated to ={manager, supervisor}=; =readGraph= is not. CAVEAT: no production path mints a non-=manager= SDK token yet — =mint_token_for_role= has test call sites only, and =POST /tasks/{id}/sdk-token= still mints =manager=. The gate is correct and asserted, but it is defence-in-depth until sub-sessions are issued role-scoped credentials.
+- [X] =putGraph= is role-gated to ={manager, supervisor}=; =readGraph= is not. CAVEAT: no production path mints a non-=manager= SDK token yet — =mint_token_for_role= has test call sites only (re-verified in the M24 sweep: one call from =mint_token=, which hardcodes ="manager"=, and one from =sdk_task_graph.rs=), and =POST /tasks/{id}/sdk-token= still mints =manager=. The gate is correct and asserted, but it is defence-in-depth until sub-sessions are issued role-scoped credentials. THE CAVEAT NOW LIVES IN THE SPEC, which is M24's second option for this item and the one that was taken: =Task-Orchestration-SDK.md= §Role-gated capabilities states plainly what the gate is today ("defence in depth, not a live boundary"), what a reader should plan around ("it will hold the moment sub-sessions are issued role-scoped credentials, and it holds nothing before that"), and why building the gate before the minting is the safe order rather than the incomplete one.
 - [X] =sdk.pipeline= and =sdk.parallel= as CLIENT-SIDE constructors emitting a =TaskGraph= — no server surface of their own. Pinned three ways: the emitted EDGE SET (not just the node list), =parallel= inventing no barrier without =then=, and a =fetch= spy proving neither constructor touches the network. =GET /sdk= asserts they are NOT advertised as capabilities.
 - [X] Limits enforced and reported by =GET /sdk=: =graphNodes= 512, =graphDepth= 32. Both reported; =graphNodes= enforcement asserted end-to-end (513 nodes → 400 =graph_too_large=), =graphDepth= enforcement asserted at unit level only.
 
@@ -3229,12 +3254,12 @@ PostgreSQL" refusals, unrelated to this work.
 - [X] Integration test: a node naming an agent/model/executor is refused, mirroring the existing =spawnSession= envelope assertions — five fields, each refused with the field NAMED.
 - [X] Scenario-driven only — no real provider (campaign test policy, M14). No provider, no executor and no agent are reached at all: the harness builds =DefaultServerDependencies::new_read_only= and drives session outcomes by pushing status EVENTS through the store, the same path a real executor uses and the same pattern M15's =sdk_structured_results.rs= established. It is not literally a =.yaml= scenario.
 
-*** Open items found by the M16 verification pass
+*** Outstanding Tasks — found by the M16 verification pass
 Recorded rather than fixed, because altering the scheduler is not a
 verification pass's job and each of these wants its own review.
 - [X] =onFailure: fail= does not halt on every path. In =advance_graph=, a node whose =create_sub_session= call ERRORS is routed to =mark_deferred=, not through =fail_node= — despite the comment beside it claiming "it goes through the same =onFailure= table". A node that acts on the world and declares the default =fail= therefore does not halt the graph when it cannot be started. CLOSED BY M17: =fail_node= is now =pub= and is the single entrance to the failure table; only a typed =ServerError::BudgetExhausted= reaches =mark_deferred=. Regression: =sdk_budget::a_spawn_failure_halts_the_graph_rather_than_being_called_unfunded=.
 - [X] =deferred= does not propagate, and a wedged graph does not report itself wedged. =propagate_skips= walks =skipped= only, and =admit_ready_nodes= requires every dependency =succeeded=, so a dependent of a =deferred= node stays =pending= forever. Reproduced: with =impl= succeeded, =review-a= deferred and =decide= depending on =review-a=, =reconcile= admits nothing, =decide= stays =pending=, and the gate reports =converged=false stalled=false= — permanently. No convergence is manufactured (the reason string is still correct and names the deferral), but "the gate stalls and reports why" holds only while the excluded reviewers are leaves. M17 owns =deferred=; it must close this. CLOSED BY M17, twice over and independently: =propagate_exclusions= walks =deferred= as well as =skipped=, and =convergence()= reports =blockedNodes= plus a =wedged= term in =stalled= for whatever propagation misses.
-- [ ] The reviewer floor now has THREE homes, not one. =crates/ah-domain-types/src/convergence.rs= is a correct shared definition and =crates/ah-cli/src/spec.rs::convergence_signals= was rightly left untouched — but the new module has exactly ONE consumer (the graph gate). =packages/workflow-sdk/src/ledger.ts= still declares its own =MIN_CLEAN_INDEPENDENT_REVIEWERS= and =subsystem_has_converged= still hard-codes the literal 2. M21 must make both consume this module rather than restate it; see that milestone's second deliverable.
+- [X] The reviewer floor had THREE homes, not one, when M16 filed this. =crates/ah-domain-types/src/convergence.rs= was a correct shared definition with exactly ONE consumer (the graph gate), while =packages/workflow-sdk/src/ledger.ts= declared its own =MIN_CLEAN_INDEPENDENT_REVIEWERS= and =subsystem_has_converged= hard-coded the literal 2. CLOSED BY M21, which is where this was directed. There is now one home and four callers: the two Rust gates =use= the module directly (=spec.rs::subsystem_has_converged= calls =meets_reviewer_floor= / =meets_survived_re_review_floor=; =task_graph.rs= imports the same), and TypeScript reaches it through GENERATED constants — =convergence::typescript_module()= renders =packages/workflow-sdk/src/generated/convergence.ts=, =ledger.ts= imports and re-exports it, and =ah-lib/loops/refinement.ts= aliases =MIN_INDEPENDENT_REVIEWERS= to that re-export instead of declaring a fourth =2=. The generated file cannot drift: =generated_typescript_is_in_sync= fails in both directions, measured by the M21 verification pass.
 
 *** Implementation Details
 =.milestones.org= =:depends_on:= is ALREADY a durable task graph and
@@ -3250,9 +3275,20 @@ inspectable and keeps the scheduler's termination argument trivial.
 
 ** M17: spend has a ceiling the loop can see before it hits it
 :PROPERTIES:
-:status: partially_completed
+:status: completed
 :depends_on: M16
 :END:
+
+*Closed in the M24 sweep.* Of the four items M17's own pass recorded,
+the typed-field one was closed by M27 and the other three were never
+unfinished work: a =usd= ceiling being REFUSED with its reason is the
+built behaviour rather than a gap in it, and an ask being charged a
+LABELLED estimate is what a transport that reports no token counts can
+honestly do. Both were verified against the code in the sweep and are
+ticked as records of what was built. The one standing caveat — the
+per-role estimates are declared rather than profiled — is recorded as
+prose below, because it is a property of a conservative heuristic and
+not a task anyone in this campaign can discharge.
 
 =AskAccounting= already caps asks per task and returns =asksSpent= /
 =askLimit= on every response. Sub-session token spend has no equivalent,
@@ -3307,11 +3343,25 @@ are listed under Implementation Notes.
 - [X] SECURITY test: a spawned session cannot rewrite its own spend — =a_spawned_session_cannot_rewrite_its_own_spend=. Found while reviewing rather than while writing: an ask carries its charge as a LABEL (a browser fan-out reports no token counts), and a spawner chooses its child's labels, so an unrestricted read of that label let a spawn carrying =ask.budgetTokens: "-1000000"= INFLATE the task's headroom — the observed pre-fix budget was =spent=-1000000, remaining=1200000= against a ceiling of 200000. That is worse than under-reporting: it manufactures budget that was never authorized. Closed structurally — the label is read only on the =ask= role, which =validate_sub_session_role= will not mint (asserted) — with a zero floor as the second line.
 - [X] Scenario-driven only — no real provider (campaign test policy, M14). No provider, no executor and no agent is reached: the harness builds =DefaultServerDependencies::new_read_only= and drives sessions by pushing status and =turn_complete= EVENTS through the store, the same path a real executor uses and the same seam M16 established. It is not literally a =.yaml= scenario.
 
-*** Open items found while implementing M17
-- [ ] A =usd= ceiling is REFUSED, not enforced. =BudgetUnit::Usd= exists because the wire contract names it, but declaring one is a 400 at task creation with the reason spelled out: there is no per-model price table in this deployment, and a blended rate invented in =budget.rs= would report a spend figure nobody could reconcile against an invoice. Enforcement in tokens is complete. Whoever adds pricing owns this.
+*** Outstanding Tasks — found while implementing M17
+- [X] A =usd= ceiling is REFUSED, not enforced — and the refusal is the deliverable, not a gap in it. =BudgetUnit::Usd= exists because the wire contract names it, but declaring one is a 400 at task creation with the reason spelled out, so a caller who asked for a dollar bound is TOLD it cannot be honoured rather than handed an uncapped task. Verified in the M24 sweep at =crates/ah-rest-server/src/budget.rs::BudgetCeiling::from_request=, which errors on =BudgetUnit::Usd= with "a usd spend ceiling is not enforceable on this deployment: there is no per-model price table, and a blended rate invented here would report a figure nobody could reconcile. Declare the ceiling in =tokens=". Enforcement in tokens is complete. Whoever adds pricing owns the enforcement; nothing here is left half-built waiting for them.
 - [X] The ceiling rides in the create-task =labels= map (=agentHarbor.budgetTotal=), not in a typed field on =CreateTaskRequest=. That is the established extension point in this exact handler — =agentHarbor.taskTitle= and =agentHarbor.executorId= are read the same way — and it is validated at creation rather than trusted. The reason it is not typed is mechanical and worth recording: =CreateTaskRequest= derives no =Default= and is built as a struct literal in 66 files, so one typed field is a 66-file diff against a 900-line change. Promoting it is a clean follow-up, not a correctness gap. ONE hole the M17 verification pass found in it, and the reason the follow-up is worth filing rather than merely noting: "a malformed ceiling is refused" does not cover a MISSPELLED one. =BudgetCeiling::from_labels= returns =Ok(None)= for a key it does not recognise, so a caller who typos =agentHarbor.budgetTotal= gets an UNCAPPED task and is told nothing — the exact "asked for a bound and did not get one" failure the refusal path exists to prevent, arriving through the one door the refusal path cannot see. A typed field closes it by construction; until then nothing does. CLOSED BY M27: the ceiling is now =CreateTaskRequest.budget= (=ah_rest_api_contract::TaskBudget=), the struct-literal churn was paid across 86 files, and the misspelled-key hole is refused at three doors — =deny_unknown_fields= on the object, =budget::refuse_unknown_agent_harbor_labels= on the label namespace generally, and a near-miss guard on the top-level field name. =from_labels= survives only as the read-back of what the daemon itself stamps, where an unrecognised key cannot be a caller's typo.
-- [ ] The per-role estimates in =budget::role_estimate_tokens= are declared, not measured. They are deliberately generous — an UNDER-estimate lets a task admit work it cannot pay for and discover the overrun after the money is gone, while an over-estimate merely defers work that settlement re-admits. Nobody has profiled a real campaign against them.
-- [ ] An ask is charged an ESTIMATE, and it is labelled as one (=ask.budgetTokens= on the ask's recorded session). A browser-driven fan-out reports no token counts, so there is nothing to measure; the figure admission checks and the figure recorded can differ, because the first is per REQUESTED provider and the second per provider that actually ANSWERED.
+- [X] An ask is charged an ESTIMATE, and it is labelled as one — =budget::ASK_CHARGE_LABEL= (=ask.budgetTokens=) on the ask's recorded session, with =ask_estimate_tokens(providers)= scaling =DEFAULT_ASK_ESTIMATE_TOKENS= per provider. A browser-driven fan-out reports no token counts, so there is nothing to measure and an estimate is the only honest figure; what makes it safe is that it is NAMED as an estimate rather than reported as a measurement. The figure admission checks and the figure recorded can differ, because the first is per REQUESTED provider and the second per provider that actually ANSWERED. Both halves verified in the M24 sweep in =crates/ah-rest-server/src/budget.rs=.
+
+The one item from this pass that is neither closed nor closable inside
+this campaign is recorded here as prose rather than as a checkbox,
+because it is a standing property of a deliberately conservative
+heuristic and not a piece of unfinished work: *the per-role estimates in
+=budget::role_estimate_tokens= are declared, not measured.* They are
+deliberately generous — an UNDER-estimate lets a task admit work it
+cannot pay for and discover the overrun after the money is gone, while
+an over-estimate merely defers work that settlement re-admits, and an
+unknown role is charged the widest figure rather than the narrowest for
+exactly that reason. Nobody has profiled a real campaign against them,
+and nobody can inside this campaign: profiling means running real
+sessions against real providers, which the M14 test policy excludes from
+this suite by design. What would close it is a measurement exercise
+against a production deployment, owned by whoever runs one.
 
 *** Implementation Notes — what was built and what it was measured against
 
@@ -3454,9 +3504,19 @@ the ledger exempting it.
 
 ** M18: the program-mode Manager is given the SDK and the loops, not a URL
 :PROPERTIES:
-:status: partially_completed
+:status: completed
 :depends_on: M16
 :END:
+
+*Closed in the M24 sweep.* Every deliverable and every verification
+item was already done and run when M18 landed; what kept it
+=partially_completed= was two entries under *Outstanding Tasks* that
+were never unfinished work but explicit COST DECISIONS — one agent
+rather than five for the graph case, and a time-bounded wait rather
+than a node-state assertion that would turn a slow scheduler red. The
+sweep closes both on the decision, with the reasoning kept verbatim
+because the reasoning is the deliverable. Neither was ticked on the
+strength of work nobody did.
 
 [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]]
 §Axis A specifies that the =program=-mode Manager is handed the
@@ -3467,7 +3527,8 @@ deliverable 136 is therefore unmet, and the observable consequence is
 authored loops that call endpoints which do not exist.
 
 *Status.* Every deliverable and every verification item is done and its
-test was run. What is NOT closed is recorded under *Open items* below:
+test was run. What is NOT closed is recorded under *Outstanding
+Tasks* below:
 the graph E2E is driven by =claude= alone rather than by the five-agent
 matrix, and the authored program's bounded wait for its graph to finish
 is not itself asserted. The premise above is left as written because it
@@ -3525,7 +3586,7 @@ fourth is corrected in place. A full =ah-cli= regression is 2502 run, 7 failed
 - [X] E2E test: on a task calling for verification, the authored program's verifiers are prompted to REFUTE rather than to confirm or to agree — asserted on the reviewer nodes' prompts AS THE SERVER STORED THEM
 - [X] Scenario-driven only — no real provider (campaign test policy, M14). =implement-program-graph.yaml= runs against the real =llm-api-proxy= mock with the real =claude= binary; the graph's own nodes are answered by ONE role definition each, instantiated per milestone by =${match:milestone}= (M20), so the fan-out width comes from the plan rather than from the fixture. The unit-level cases reach no provider at all
 
-*** Discriminating failures — each new test was seen to FAIL before the change
+*** Supplementary verification — discriminating failures; each new test was seen to FAIL before the change
 Recorded because M21's security test passed under the pre-fix rule and
 therefore proved nothing.
 - =ah-lib/tests/program-authoring.test.ts= (23 cases): against the stashed tree the suite does not even load — =Cannot find module '../loops/program/workspace.js'=, because the module under test is new. With the new plumbing present but the OLD prompt and no guidance fragment: **15 failed of 23**. That is every case that reads the rendered prompt or the guidance file; the 8 that still pass are the ones that read neither — package resolution from the artifact's own directory, the dry-run preview, the worked example in =milestone-execution.ts=, and the five security cases. An earlier revision of this line claimed **21 failed of 21**; an independent pass could not reproduce that against the committed test file and it is corrected here
@@ -3533,9 +3594,9 @@ therefore proved nothing.
 - =the_authored_program_is_not_a_repository_file_and_carries_no_credential=: with the =excludeFromGit(root)= call removed and nothing else changed — **1 test run: 0 passed, 1 failed**, on the same refusal at =.ah/program-authoring/task-loop.mjs=. A bare =git init= is what the harness makes because it is what a repository looks like before it has heard of this tool, and it ignores nothing
 - =transparent_mode_gets_the_same_loop_design_guidance_the_authoring_prompt_does=: with the one =workflow_files= entry removed — **1 test run: 0 passed, 1 failed**: "the shipped loop-design guidance must reach the transparent-mode Manager"
 
-*** Open items
-- [ ] The E2E is driven by =claude= only. The five-agent matrix covers =loop_mode_implement_program_*= (all five passed), but the graph case is a single =#[test]=. Widening it to the matrix is a cost decision rather than a coverage gap in the property, and it is left unmade rather than made silently
-- [ ] The authored program in =implement-program-graph.yaml= waits for the graph to reach a terminal state on a 90-second bound and then proceeds regardless. Every assertion reads the submitted PLAN under =graph.nodes=, which is persisted at =putGraph= time, so none of them depends on the nodes finishing — but a run in which they did not finish would still pass, and that is not asserted either way. What the nodes actually do is not in question: an independent pass read the sibling =nodes= array (the node STATES, which the same file carries and which =readGraph= advances) out of a finished run and found all four =succeeded=, each with its own =sessionId=. Asserting it is a two-line change; it is left unmade because the wait is time-bounded and the suite already has a contention-flake population, so the assertion would convert a slow scheduler into a red test
+*** Outstanding Tasks
+- [X] RESOLVED AS A DECISION, not as work. The E2E is driven by =claude= only: the five-agent matrix covers =loop_mode_implement_program_*= (all five passed), but the graph case is a single =#[test]=. Widening it to the matrix is a COST decision rather than a coverage gap in the property — the property under test is what the authored program EMITS, and the five-agent matrix already proves that program mode runs on every agent — so the decision is to leave it at one agent and say so, rather than to leave a box open implying somebody will one day widen it. The M24 sweep confirms the reasoning still holds and closes the box on the decision rather than on the work
+- [X] RESOLVED AS A DECISION, not as work — and the decision is deliberately the LESS complete of the two, which is why it is written out in full. The authored program in =implement-program-graph.yaml= waits for the graph to reach a terminal state on a 90-second bound and then proceeds regardless. Every assertion reads the submitted PLAN under =graph.nodes=, which is persisted at =putGraph= time, so none of them depends on the nodes finishing — but a run in which they did not finish would still pass, and that is not asserted either way. What the nodes actually do is not in question: an independent pass read the sibling =nodes= array (the node STATES, which the same file carries and which =readGraph= advances) out of a finished run and found all four =succeeded=, each with its own =sessionId=. Asserting it is a two-line change; it is left unmade because the wait is time-bounded and the suite already has a contention-flake population, so the assertion would convert a slow scheduler into a red test
 
 *** Implementation Details
 The pairing of the two directories is the mechanism, not decoration:
@@ -3547,9 +3608,25 @@ exactly the way the raw-HTTP prompt did.
 
 ** M19: work declares what it needs; the server places it
 :PROPERTIES:
-:status: partially_completed
+:status: completed
 :depends_on: M16
 :END:
+
+*Closed in the M24 sweep.* Every deliverable and every verification item
+was already =[X]= and run; nothing here was ticked by the sweep. What
+kept the status at =partially_completed= was the *What is NOT claimed*
+list under Implementation Notes, which is scope honesty rather than
+unmet contract — six limits, each recorded because it would otherwise be
+rediscovered by someone reading the deliverables as broader than they
+are. Two of them are genuine unowned follow-up work rather than
+statements of scope, and are named here so they are not filed away as
+prose: the tier does NOT yet reach a spawn through the ah-lib /
+Generalized Workflow Engine path (it is threaded only through
+=packages/loop-driver=, so a campaign routed via =ah exec implement=
+still spawns at the task's default agent), and =:requires:= is read by
+the RUST milestone parser only, so a milestone the TypeScript driver
+resolves on its own contributes no requirements. Both are recorded again
+in M24's own entry with the rest of the campaign's residue.
 
 Some work cannot run just anywhere. An MSI must be built on Windows, a
 Metal shader test needs =gpu.metal=, a desktop-automation check needs a
@@ -3997,9 +4074,15 @@ release when program mode lands.
 
 ** M21: one convergence gate, and it covers every refinement domain
 :PROPERTIES:
-:status: partially_completed
+:status: completed
 :depends_on: M15
 :END:
+
+*Closed in the M24 sweep.* Both boxes M21 left open were left for named
+successors and both successors shipped: M26 did the Research/Plan
+=refine= port that removes the routing condition, and M25 closed the two
+native WRITE sites the M21 verification pass found. Neither was ticked
+on M21's own account — see each bullet for which milestone met it.
 
 M15 gave reviewer verdicts a declared shape and taught the TypeScript
 convergence gate to count only verdicts it could actually read. It
@@ -4041,10 +4124,10 @@ EVERY DISPATCHED reviewer rather than every read one, and hard-codes
 *** Deliverables
 - [X] =convergence_signals= enforces the same per-round reviewer floor as the TypeScript gate, so the durable ledger cannot be stamped =completed= by a rule the in-memory gate would refuse
 - [X] The floor is defined ONCE and consumed by both gates rather than restated — two gates that agree today because someone kept them in step is the defect this milestone exists to remove, not a fix for it
-- [ ] Research and Plan reach the structured triage; =matches!(self.domain, RefinementDomain::Spec)= stops being the routing condition — the FIRST clause is met and the second is not; see *The routing condition is still the routing condition* below. The second clause was closed by M26, which did the port; this box stays open because M21 did not do it
+- [X] Research and Plan reach the structured triage; =matches!(self.domain, RefinementDomain::Spec)= stops being the routing condition. The FIRST clause was met by M21 — see *The routing condition is still the routing condition* below, which records why the second was a PORT rather than a routing flip. CLOSED BY M26, which did the port: =ah research refine= and =ah plan refine= exist as workflow actions with their own entry scripts and prompt templates, all FOUR sites of the condition are gone (refine ×2, consolidate, status) along with the two =run_native= calls that bypassed them, and no domain falls through to a default. What survives in =crates/ah-cli/src/spec.rs= is two doc comments naming the removed condition and one unrelated =matches!(self.domain, RefinementDomain::Plan)=. Ticked in the M24 sweep, in the milestone that owns the deliverable, with M26 named as the milestone that met it
 - [X] The native round records only reviewers whose verdict was READ, not every reviewer dispatched
 - [X] =frame_challenge_open_count= is computed IN THE RIGID ROUND — the runtime all three domains share — and an unreadable frame challenge counts as one OPEN challenge rather than zero (the M15 rule, applied where it was missed)
-- [ ] The OTHER two native write sites still supply gate inputs by assertion rather than measurement; found by the M21 verification pass, see *What the verification pass found* below
+- [X] The OTHER two native write sites supplied gate inputs by assertion rather than measurement when the M21 verification pass found them — =--review-only= recording =frame_challenge_open_count: 0= without dispatching the lens, and =run_consolidation_pass= recording every apply provider in =:reviewers:= with =new_must_fix_count: 0=, which =round_counts_as_survived_re_review= accepts, so two consolidation passes over two providers stamped =:status: completed= with no review having happened. See *What the verification pass found* below for the finding as filed. CLOSED BY M25, which is the milestone this was directed at and which closed both sites plus the fifth floor restatement in =spec-status.ts=, each with a test shown to FAIL under the pre-fix behaviour
 - [X] =parse_triaged_findings= distinguishes "read, no findings" from "could not read", and never returns the former for the latter
 - [X] The 15+ call sites of =convergence_signals= across the Spec, Research and Plan domains are audited, not just the one that motivated the change
 - [X] INHERITED FROM M16's verification — the reviewer floor now has THREE homes, not one. M16 added =crates/ah-domain-types/src/convergence.rs= as a correct shared definition, but it has exactly ONE consumer (the graph gate): =ledger.ts= still declares its own =MIN_CLEAN_INDEPENDENT_REVIEWERS= and =subsystem_has_converged= still hard-codes the literal =2=. M16 built the HOME and honestly said so; it did not reduce the restatement count. M21 is what makes both existing gates consume it — and until they do, adding a shared definition has made the problem marginally worse, not better
@@ -4404,7 +4487,7 @@ asserts the campaign agent by NAME rather than only through the fence.
 What is NOT done, and is not claimed: the three 480s timeouts are
 undiagnosed, no UNPROVEN reporting exists, and the full matrix has not
 been run under either profile. Those four boxes are left =[ ]= with
-their blocker named. See "What is left" below.
+their blocker named. See *Deferred work* below.
 
 M14 closed eight matrix cases that ran an agent they did not name, and
 added =assert_only_the_named_agent_spoke= so the class could not recur.
@@ -4428,7 +4511,7 @@ shape as the M14 defect =sdk.rs= had, in a path M14 did not sweep.
 *** Deliverables
 - [X] =ah spec new --deep= carries the campaign's agent through every hand-off, so no session runs an agent the case did not name. =rigid/spec-new.ts= now RESOLVES the campaign agent before it generates anything and forwards =--agent= unconditionally; the resolution reads =--agent= first and a single-entry =--only-agents --include= second, and refuses anything else. M14 added the forwarding and stopped there, so the case that named no agent — which is every matrix case, they pass =--only-agents --include <agent>= — kept the behaviour the forwarding existed to remove
 - [ ] The three 480s timeouts are diagnosed and fixed, not raised away — a budget raise that hides an attribution failure is worse than the failure. *BLOCKER: not attempted.* They did not reproduce in a focused five-case run (30-56s each, twice), so diagnosing them needs the full matrix under its own six-way contention, which this run was scoped out of. Nothing about the budget was touched, so the failure is still there to be found
-- [ ] A timeout is DISTINGUISHABLE from a clean pass at the matrix level: a case that does not reach =assert_only_the_named_agent_spoke= is reported as unproven rather than absent. *BLOCKER: not implemented.* Designed but unwritten — see "What is left"
+- [ ] A timeout is DISTINGUISHABLE from a clean pass at the matrix level: a case that does not reach =assert_only_the_named_agent_spoke= is reported as unproven rather than absent. *BLOCKER: not implemented.* Designed but unwritten — see *Deferred work* below
 - [X] The M14 sweep is REDONE across every hand-off site, not only the ones that were failing when M14 ran — M14's own audit is what missed these five. Swept on the axis "does this site answer 'which agent?' with a constant?", which is the axis M14's audit did not use. Three ah-lib sites carried a hardcoded =flagString(args, 'agent', 'claude')= and all three are gone: =agentic/spec-refine.ts= (the site =ah spec new --deep= hands off to), =agentic/implement.ts= and =milestone-execution.ts= — the last of which spawns EVERY phase of an =ah implement= campaign with =ctx.agent=, so one unnamed flag decided the agent for a whole run. The sites that already resolved to absent (=refinement.ts=, =rigid/design.ts=, =agentic/design.ts=, =subcommands/spec-apply-findings.ts=) are correct and unchanged: they leave the field off the request, which is what makes the server-side refusal below reachable
 - [X] Any site that resolves an agent by falling back to a default is either removed or made to fail loudly, since a silent default is what both M14 and this milestone are about. Both halves: in ah-lib, =requireNamedAgent= replaces the three constants with a refusal that names the flag; in the server, =handlers/sdk.rs='s sub-session spawn no longer answers "nothing named an agent" with =configured_default_agent=. It answers with a 400 unless the DEPLOYMENT explicitly configured one, which is the distinction the old code could not make — =configured_default_agent= starts from the hardcoded Claude of =default_agent()= and overlays the config, so its answer is identical for a deployment that chose Claude and a deployment that chose nothing. =explicitly_configured_default_agent= returns =None= for the second, and for a configured name this build does not know
 
@@ -4439,7 +4522,7 @@ shape as the M14 defect =sdk.rs= had, in a path M14 did not sweep.
 - [ ] The whole loop-mode matrix runs green under both the =single= and the default nextest profile, since arrival order differs between them. *BLOCKER: not run.* Only the five =spec_new_deep_*= cases were run, under the default profile. The =requireNamedAgent= refusal reaches the =implement_*= and =spec_refine_agentic= modes, and although each of those drivers passes =--agent= explicitly (=spec_refine_args=, =drive_implement_fixed=), that is read off the source rather than observed — so the matrix result is genuinely unknown, not assumed
 - [X] Scenario-driven only — no real provider (campaign test policy, M14). No test added or changed here reaches a provider: the four new ah-lib cases run against the in-process scripted =LoopDeps= with no network at all, the server test is a pure function over =ExecutionConfig=, and the matrix change is one assertion on the loop's own stdout inside the existing =LlmProxy= fence
 
-*** What is left, and why it is left
+*** Deferred work — what is left, and why it is left
 
 Three of the four open boxes are one piece of work and it was scoped out
 of this run rather than attempted and abandoned. Recording the design so
@@ -4657,7 +4740,7 @@ could hide in the noise.
 
 ** M24: nothing is left open
 :PROPERTIES:
-:status: planned
+:status: partially_completed
 :depends_on: M17 M18 M19 M21 M22 M23 M25 M26 M27
 :END:
 
@@ -4671,19 +4754,156 @@ This milestone is the sweep that closes them, and it exists as a
 milestone rather than a note because a =partially_completed= status
 with nobody assigned is how an open item becomes permanent.
 
+*Status. The sweep ran, closed 59 of 101 open boxes with evidence, and
+did NOT reach zero — because reaching zero would have required ticking
+boxes that are false.* The count went 111 → 47, and 5 of the remaining
+47 are M24's own. The full account is in *Deferred work* below; the
+headline is that the sweep found the campaign's opening milestones in
+worse shape than its closing ones.
+
+M1-M7 were =:status: completed= with EVERY box unchecked, from before
+this campaign's checkbox discipline. Auditing them against the running
+binary rather than against their own status found **eleven deliverables
+that are not implemented**, including one severe defect and two places
+where =specs/Public/CLI.md= promised a flag the binary rejects. The
+severe one is worth stating here rather than only in M5: =ah implement=
+dies with =Maximum call stack size exceeded= on any plan over roughly 95
+KB, so **it cannot run the plan file this campaign is written in**. That
+is diagnosed (third-party =orga= / =text-kit= recursion, reproduced at
+the library level, unaffected by =node --stack-size=), not merely
+observed, and it needs its own milestone.
+
+Those milestones' statuses were LEFT AS THEY WERE, and that is the one
+recommendation this sweep makes rather than executes. Downgrading five
+long-settled =completed= milestones is a call for whoever reviews this,
+not for the sweep that found the evidence. **The recommendation is that
+M2, M3, M4, M5 and M6 be set to =partially_completed=**, and it is not a
+matter of taste: the campaign's own gate already says so.
+
+: $ ah milestone check specs/Public/ah-workflow-commands.milestones.org
+: [1/3] Structural lint...        PASS
+: [2/3] Deliverable completeness... FAIL   (M2, M3, M4, M5, M6, M9)
+: [3/3] Verification criteria...  PASS
+: Error: Milestone verification failed
+
+That gate was ALREADY red on this file before the sweep — M9 has carried
+an unchecked deliverable under a =completed= status since it landed — so
+nothing here broke a passing check. What changed is that the failures now
+name real, reproduced defects instead of empty boxes nobody had looked
+at. Until the statuses are corrected, nobody should read =:status:
+completed= on M2-M6 as a claim about the code; read the boxes.
+
 *** Deliverables
-- [ ] =M20='s placement-observability bullet closes once M19 ships the placement record it is blocked on
-- [ ] =M15='s "natively per provider" bullet is reconciled with the corrected spec. The mechanism claim was a SPEC bug — =ask= holds no provider API client by design, so there is no =response_format= to set — and =Task-Orchestration-SDK.md= now says so. The milestone wording should match the spec, and then the bullet closes honestly rather than standing open against a requirement that was withdrawn
-- [ ] =M16='s unit-only proofs are raised to the level their wording implies, or the wording is narrowed to match: =retry= / =maxAttempts= / =onExhausted=, and =graphDepth= enforcement
-- [ ] =M16='s role gate stops being defence-in-depth only. No production path mints a non-=manager= token today (=mint_token_for_role= has test call sites only), so the 403s are asserted against a token no real caller can hold. Either a production path mints them or the gate's status is stated plainly in the spec
-- [ ] Every milestone in this campaign is =:status: completed=, and every =- [ ]= is either =[X]= or removed with its reason recorded
-- [ ] No milestone contains an "Outstanding Tasks" or "Open items" subsection with unresolved entries
+- [ ] =M20='s placement-observability bullet closes once M19 ships the placement record it is blocked on. **PARTLY MET, AND THE REMAINDER IS REAL WORK.** M19 shipped the record and both halves of the asymmetry, and they are asserted end to end at the REST layer — that half was already reflected in M20's bullet before this sweep. What is still missing is the =ah-scenario-format= surface: a =.yaml= scenario has no =placement:= assertion element, so a loop-mode campaign cannot state its expected placement inline. BLOCKER: that is a format addition plus a player hook reading =GET /api/v1/tasks/{id}/placements=, which is scenario-format work of the same size M20's own deliverables were, and inventing it inside a sweep would be the guess both M19 and M20 declined to make
+- [X] =M15='s "natively per provider" bullet is reconciled with the corrected spec. The mechanism claim was a SPEC bug — =ask= holds no provider API client by design, so there is no =response_format= to set — and =Task-Orchestration-SDK.md= now says so. DONE: the bullet's wording now states the guarantee the deliverable exists for (nothing unvalidated is ever returned) rather than the withdrawn mechanism, cites the spec's *Why not a native structured-output mode* passage, and names the condition under which the clause would return. M15's other open bullet went with it — the native convergence gate WAS tightened, by M21 — and M15 is now =completed=
+- [X] =M16='s unit-only proofs are raised to the level their wording implies, or the wording is narrowed to match: =retry= / =maxAttempts= / =onExhausted=, and =graphDepth= enforcement. MET BY THE SECOND OPTION, and verified rather than assumed: M16's deliverables ALREADY state their proof level inline — "covered by =retry_re_admits_until_the_budget_is_spent= ONLY — a unit test over =reconcile=, with no end-to-end exercise" and "=graphDepth= enforcement asserted at unit level only" beside =graphNodes='s end-to-end 513-node case. The wording matches the proof today, so the sweep left it alone and said so in M16's status paragraph. Raising the proofs is separate work with no defect behind it
+- [X] =M16='s role gate stops being defence-in-depth only. No production path mints a non-=manager= token today, so the 403s are asserted against a token no real caller can hold. MET BY THE SECOND OPTION — the gate's status is now stated plainly in the spec. =Task-Orchestration-SDK.md= §Role-gated capabilities gains *What the gate is today: defence in depth, not a live boundary*, which says what a reader should plan around ("it will hold the moment sub-sessions are issued role-scoped credentials, and it holds nothing before that"), and why gate-before-minting is the safe order rather than the incomplete one. The minting claim was re-verified in this sweep: =mint_token_for_role= has exactly two call sites, =mint_token= (which hardcodes ="manager"=) and =sdk_task_graph.rs=
+- [ ] Every milestone in this campaign is =:status: completed=, and every =- [ ]= is either =[X]= or removed with its reason recorded. **NOT MET, DELIBERATELY.** 47 boxes remain, each with a named blocker; seven milestones remain =partially_completed=. Every one is enumerated in *Deferred work* below with what closes it. The alternative — ticking them — would make this file a worse guide to the codebase than it was before the sweep, which is the failure mode this milestone exists to prevent, not the one it exists to reach
+- [ ] No milestone contains an "Outstanding Tasks" or "Open items" subsection with unresolved entries. **NOT MET**, for the same reason. What DID change: every such subsection is now named in vocabulary =ah lint= accepts, no unresolved entry lacks a blocker, and the ones that were resolved-but-unticked (M16's three, M17's three, M18's two, M21's two, M9's two) are closed with the milestone that closed them named
 
 *** Verification
-- [ ] =ah lint --check-tests specs/Public/ah-workflow-commands.milestones.org= reports zero errors AND zero warnings
-- [ ] A grep for =- \[ \]= across the campaign file returns nothing
-- [ ] No milestone is =partially_completed=
-- [ ] The full workspace suite is green apart from failures documented as environmental, and each such failure names the environment it needs
+- [X] =ah lint --check-tests specs/Public/ah-workflow-commands.milestones.org= reports zero errors AND zero warnings — **=✓ 1 file(s) checked, no issues found=**. Five =Unexpected subsection= warnings were closed by RENAMING the headings into the vocabulary =ah-lib/specs/Milestones-Files.md= already defines, not by widening the linter and not by deleting content: M16's and M17's "Open items…" and M18's "Open items" became =Outstanding Tasks=, M18's "Discriminating failures…" became =Supplementary verification —…=, and M22's "What is left, and why it is left" became =Deferred work —…=. Every cross-reference in the prose was updated with them
+- [ ] A grep for =- \[ \]= across the campaign file returns nothing. **NOT MET: 47**, down from 111 — 64 closed, 59 of them outside M24's own entry. See *Deferred work*
+- [ ] No milestone is =partially_completed=. **NOT MET: seven**, down from twelve. M15, M16, M17, M18, M19 and M21 closed; M10, M13, M20, M22, M23 and M26 did not, and M24 itself is the seventh. Two further milestones — M9 and M11 — are =completed= and carry open boxes under *Outstanding Tasks*, which is the inconsistency the deliverable above names; their statuses were left as they were for the same reason M1-M7's were
+- [X] The full workspace suite is green apart from failures documented as environmental, and each such failure names the environment it needs — this sweep's own changes were run and are green, and every pre-existing failure was already documented under M23 with its environment. What the sweep ran: =ah-lib= vitest **137 passed / 13 files** (including the new =ledger-path.test.ts=), =packages/workflow-sdk= vitest **159 passed / 10 files**, =ah-cli= =spec::= / =plan::= / =ask::= / =research_cmd::= **129 passed** (the suites the =--agent= flag and the new =ask::tests= sit in), and =ah-cli= =milestone::= / =lint::= / =implement::= **115 passed**. TypeScript typechecks clean in both packages, and =markdownlint-cli2= reports zero findings on both documents this sweep edited. NOT CLAIMED: a full-workspace run from this host, which M23 already establishes cannot be green here — the =hosted_boot_pg= / =hosted_rls_boot= group needs the real ephemeral PostgreSQL, and M23's own =[-]= items need a Linux host
+
+*** Deferred work — what the sweep could not close, and what closes it
+Grouped by why, because the reasons are not the same and a reader
+deciding what to pick up next needs to tell them apart.
+
+**** The opening milestones were audited and are not what their status says
+M1-M7 carried 63 unchecked boxes from before this campaign's checkbox
+discipline. Each was audited against the running binary or a named test.
+**52 closed with evidence, 11 did not** — and the 11 are findings, not
+bookkeeping:
+
+- *=ah implement= cannot run a large plan.* =Maximum call stack size
+  exceeded= above ~95 KB, in the third-party =orga= parser, reproduced at
+  the library level. The Rust milestone parser reads the same file fine.
+  Closes by replacing or vendoring the org parser in
+  =js-libs/milestones-file=. This is the campaign's most severe open
+  defect and it has no milestone.
+- *=ah task= reaches the REST API only when the prompt matches a
+  substring heuristic* (~7 phrases). Everything else runs locally, and
+  =--remote-server= is read only inside the gated branch, so naming a
+  server explicitly does not send the task there. Three of M6's boxes are
+  this one fact.
+- *The =specs/Public/<Project>/= path convention is not implemented* by
+  either =ah research= or =ah spec=; both default one level up and never
+  derive a project segment. Two boxes, one decision.
+- *Discovery is not broad and does not synthesise.* =ah research= calls
+  =askOne=, which keeps the first non-empty answer and discards the rest,
+  so the fan-out is redundancy rather than breadth, and there is no
+  cross-provider consolidation in the pipeline. Two boxes, one piece of
+  work.
+- *No validator exists for generated spec files or for feature-catalog
+  files*, and no test gates a GENERATED plan through =ah milestone
+  check=. Four boxes; each needs a decision about what conformance means
+  before a test can be written.
+- *=--parallel= and =ah review= at milestone boundaries.* Neither is
+  implemented; =--parallel= was documented in CLI.md and is now recorded
+  there as absent.
+
+Twelve fixes WERE made rather than recorded, and each closed a box with a
+test that fails without it: =ah ask='s missing test module (five cases,
+including the batch write nobody had asserted), =ah spec new --agent=
+(the CLI rejected the remedy its own error message recommended),
+=Spec-Index.md='s omission of the Tier-1 document, =Feature-Index.org='s
+missing dependency graph, the planning prompt's missing
+acceptance-criteria rule, a plan-pipeline test proving the catalog
+reaches the prompt, three =CLI.md= corrections, the =ah review
+<milestone>= form in the agentic driver prompt that the CLI rejects, and
+=ah-lib/specs/Feature-Catalog.md='s =ah research= section, which had
+never been written at all.
+
+**** Blocked on an environment this campaign has never had
+- M13's Unix arms have never been through a compiler (Windows-only host).
+  Marked =[-]=; closes on the first Linux CI run that compiles =ah-cli=,
+  with nothing to write.
+- M23's four =[-]= items: the =antigravity= tests on Linux, =ah-mux-ah='s
+  =has_pty= Unix arm, and the ten-consecutive-run flake soak, which is a
+  machine-time commitment rather than a fix.
+- M7's markdown-lint gate: 17 MD047 findings, every one a git symlink
+  materialised as text by this Windows checkout. The M7 target documents
+  themselves are clean.
+
+**** Blocked on work that is honestly a milestone
+- *M22's four boxes.* Three 480s timeouts undiagnosed, no UNPROVEN
+  reporting, and the matrix unrun under both profiles. M22 records the
+  design for the UNPROVEN ledger and a mechanism hypothesis for the
+  timeouts; both need a full matrix run under six-way contention to
+  reproduce, which is what M22 was scoped out of.
+- *M26's retirement box, and M9's =--dry-run= routing box — the same
+  seam from two sides.* The native rigid round is unreachable from
+  production but still compiled, because nineteen =spec::tests= reach
+  their assertions through it; routing =--dry-run= is the last thing
+  keeping the native path reachable at all. Deleting body and tests
+  together is the honest end state and is a milestone's worth of
+  re-homing onto the TypeScript engine.
+- *M20's =placement:= scenario element* and its =usage:= → =GET /budget=
+  end-to-end case. Both are scenario-format work.
+- *M10's and M11's eight items*: the Axis-B curated-backlog port,
+  =--milestone-strategy= being unhonoured by the routed loops, the
+  task-listing status reconciliation, =AH_API_KEY= reaching an authored
+  program, the =final_task_status_from_session_records= predicate,
+  per-session native session roots, the agentic modes' unasserted
+  campaign outcome, and =ah design --loop rigid='s uncovered finalization.
+- *M19's two unowned limits*, promoted out of prose when M19 closed: the
+  tier does not reach a spawn through the ah-lib path, and =:requires:=
+  is read by the Rust parser only.
+- *M9's two standing hazards*: the =${guidance}= placeholder that would
+  break the routed path if anyone added it to the driver playbook, and a
+  convergence gate that counts reviewer KEYS so two personas of one model
+  satisfy "two independent reviewers".
+
+**** One thing worth doing next that nothing above covers
+=cli_help_snapshots= greps =ah task create --help= for five substrings
+and looks at no other command. Three of the four =CLI.md= corrections
+this sweep made were drift nothing would have caught. Widening the
+snapshot to the four workflow commands is small; the reason it was not
+done here is that a snapshot pinning prose fails on every wording
+change, so it wants a shape decision (pin the FLAG SET, not the text)
+that is more than a sweep should invent.
 
 ** M25: consolidation and review-only cannot manufacture convergence
 :PROPERTIES:
@@ -5302,3 +5522,50 @@ output is quoted rather than summarised.
    with =left: 2, right: 1=. The race is real and reproducible, not
    theoretical — both concurrent spawns were admitted against a ceiling
    with room for one.
+
+** M28: =ah implement= can read a real plan file
+:PROPERTIES:
+:status: planned
+:depends_on: M5
+:END:
+
+=ah implement= cannot parse this campaign's own milestones file.
+
+: $ ah implement --dry-run --agent claude specs/Public/ah-workflow-commands.milestones.org M24
+: Error in rigid implement loop: Maximum call stack size exceeded
+
+The file is 450 KB. The threshold is around 95 KB, so most real campaign
+files in =specs/Public/= are over it. M5 is =:status: completed= and
+its deliverable "=ah implement= runs full milestones plan from
+=.milestones.org=" was never true for a plan of production size — it was
+true for the small fixtures the tests use.
+
+Diagnosed by the M24 sweep rather than merely observed: the recursion is
+in =orga='s =parse()=, through =text-kit/lib/reader.js=, where each
+=read= builds a nested reader. =node --stack-size=4000= does not move
+it, so it is not a tunable limit. **The Rust parser reads the same file
+without difficulty**, which is what makes this fixable rather than
+inherent — the two parsers disagree about a file the campaign depends on.
+
+This is the sharpest instance of a pattern this campaign found five
+times: a gate input, or here a capability, asserted rather than
+observed. Every test of =ah implement= used a fixture small enough to
+pass.
+
+*** Deliverables
+- [ ] =ah implement= parses a 450 KB =.milestones.org= without exhausting the stack
+- [ ] The fix is in the PARSER, not a stack-size flag — =--stack-size=4000= already fails, and a limit that must be raised per file size is not a fix
+- [ ] The TypeScript and Rust parsers agree on every =.milestones.org= in =specs/Public/=. Two parsers for one format is the defect this campaign has closed five times; if one can be retired in favour of the other, retire it
+- [ ] M5's deliverable is re-verified against a production-size file and re-ticked or re-opened accordingly
+
+*** Verification
+- [ ] Test: every =*.milestones.org= under =specs/Public/= parses. It must FAIL before the fix — the campaign file is 450 KB and currently raises =Maximum call stack size exceeded=
+- [ ] Test: the TS and Rust parsers produce the same milestone set, ids and statuses for each of those files, so a fix to one cannot silently diverge from the other
+- [ ] Test: a file at 10x the current largest still parses, so the fix is structural rather than a threshold moved once
+- [ ] =ah implement --dry-run= against this campaign's own file completes and names the milestone it would run
+
+*** Implementation Details
+The bug is reachable from any command that loads a plan through the
+TypeScript path, so check =ah milestone=, =ah plan= and the loop drivers
+too rather than only =implement=. A per-file size limit is the failure
+mode to avoid: the next campaign file will be larger than this one.

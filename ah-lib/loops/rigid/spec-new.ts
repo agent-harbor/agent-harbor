@@ -232,7 +232,21 @@ export async function executeLoop(deps: LoopDeps = defaultDeps, argv?: string[])
 
   if (deep) {
     const indexPath = path.join(projectDir, 'Spec-Index.md');
-    fs.writeFileSync(indexPath, generateSpecIndex(description, written), 'utf8');
+    // The index lists EVERY document in the suite, and the Tier-1 document is
+    // the one that most needs finding: it is the binding half, written first
+    // and referenced by every review. It used to be omitted, because the index
+    // was fed only the generated set — an index that under-reported the suite
+    // by exactly the document a reader is most likely to be looking for. The
+    // loop's own completion line already counted it (`written.length + 1`),
+    // which is how the M24 audit spotted the disagreement.
+    const suite = [
+      {
+        file: AUTHORITATIVE_REQUIREMENTS_FILE,
+        description: 'Tier-1 authoritative requirements (binding; the developer stated these)',
+      },
+      ...written,
+    ];
+    fs.writeFileSync(indexPath, generateSpecIndex(description, suite), 'utf8');
     console.log(`  Created: ${indexPath}`);
   }
 

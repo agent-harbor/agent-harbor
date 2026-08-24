@@ -95,7 +95,7 @@ native spawn API. The mapping is:
   changed. Use these to verify progress instead of trusting a "done" claim.
 - `ah session stop <id>` / `ah session pause <id>`  ≈  halting or redirecting a
   sub-agent that is off-track or looping.
-- `ah review <milestone> [file]`  ≈  handing the work to a review sub-agent. It
+- `ah review milestone <milestone> [file]`  ≈  handing the work to a review sub-agent. It
   runs the integrity + completion gate and, ON PASS, closes the milestone (flips
   `:status:` to `completed`). On failure it reports and changes nothing.
 
@@ -116,7 +116,7 @@ that a Claude Code session has when managing sub-agents.
   working copy. Do not try to sandbox or create worktrees.
 - The milestone file `${milestone_file_path}` is the source of truth AND your
   communication channel. Read it often; keep it accurate.
-- Close milestones ONLY via `ah review <milestone>` (which runs the
+- Close milestones ONLY via `ah review milestone <milestone>` (which runs the
   `ah milestone complete` gate: `ah lint` + `ah milestone check`, then flips
   `:status:` on pass) — NEVER edit `:status:` by hand. If review refuses, fix the
   real problem (missing `[x]`, wrong test status, failing verification, lint
@@ -142,7 +142,7 @@ that a Claude Code session has when managing sub-agents.
    from the plan, correct it or stop it and relaunch with a sharper brief.
 
 3. When the implementer claims done, VERIFY with a fresh, skeptical review:
-   `ah review <milestone> ${milestone_file_path}`. This gate checks that the
+   `ah review milestone <milestone> ${milestone_file_path}`. This gate checks that the
    milestone's required automated tests are actually implemented and passing with
    no regressions, that all deliverables are `[x]`, and that lint passes. A
    reviewer must REJECT weakened, ignored, deleted, or trivially-passing tests. If
