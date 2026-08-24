@@ -374,6 +374,73 @@ The same recipe should separate:
    portable source delta, run the starting-point build/verify commands, and
    produce Layer 4.
 
+### Dependency-First Layer-3 Boundary
+
+A dependency-first Layer-3 recipe MUST establish its cache boundary before it
+receives ordinary project source. The warmup phase MAY receive only a bounded,
+tracked dependency context: declared lockfiles and manifests, flake and Nix
+inputs, package-manager configuration, and the scripts that perform the
+warmup. It MUST NOT receive the whole checkout, an untracked file, host Git
+configuration, credentials, or branch-specific host binaries. In particular,
+large host artifacts such as `target/debug/ah` belong in the post-warmup
+carrier.
+
+The driver MUST derive that bounded context from tracked Git content and fail
+when a declared input is absent or a required tracked dependency input is not
+covered. Recipe tests MUST cover the declared dependency surface; for Nix this
+includes tracked files reached by path imports outside the recipe's `nix/`
+tree. A real compact-context evaluation is required for a production recipe
+whose warmup enters a Nix devshell, so host checkout success cannot mask a
+missing input.
+
+Before build lowering, the driver MUST create a bounded checkout carrier from
+the same frozen source snapshot. The carrier contains the selected
+superproject commit and its reachable trees/blobs, direct submodule commits
+and their materialization metadata, and one combined patch representing tracked
+staged and unstaged changes. It MUST exclude all
+untracked content and host-only Git state such as `.git/config`, hooks, and
+`.git/info`. The finalization phase materializes that carrier at the declared
+guest-local destination. A changed tracked source file can therefore produce a
+new final image without invalidating the dependency warmup layer.
+
+The snapshot used for dependency context, checkout seed, and dirty patches MUST
+be frozen before build lowering begins. A source race after this point MUST NOT
+silently combine dependency inputs from one revision with a checkout or patch
+from another; the driver must use the frozen snapshot or fail closed.
+
+Only direct Git submodules are supported by this carrier contract. Recursive or
+otherwise unresolved nested submodules MUST fail closed rather than being
+silently omitted or copied from host state.
+
+### Provider-Neutral Phase Contract
+
+Dependency-first recipes have the same phase semantics for OCI/BuildKit, local
+VM, and cloud image lowering:
+
+1. Materialize and validate the bounded dependency context.
+2. Run and reuse the dependency-warmup intermediate by its dependency cache
+   identity.
+3. Publish and materialize the already-frozen bounded checkout/dirty-state
+   carrier after warmup.
+4. Run final bootstrap and verification, then publish the finalized project or
+   starting-point artifact by its source identity.
+
+Providers may use Docker layers, a VM disk, or a provider-native cloud image,
+but they MUST NOT move a source or host-artifact input into phase 1 merely for
+implementation convenience. The dependency-warmup intermediate identity is the
+base identity plus recipe and bounded dependency-input identity. The finalized
+project/starting-point artifact additionally includes the frozen superproject
+commit, direct-submodule manifest, tracked dirty patch identity when applicable,
+final-stage scripts, and post-warmup carriers. Current production recipes still
+express both warmup and final bootstrap as legacy Layer-3 stages; making that
+artifact split a first-class Layer-3/Layer-4 recipe boundary is outstanding.
+Conditional dependency-warmup stages MUST fail closed unless every enabled
+provider evaluates the condition with identical inputs and places the source
+boundary at the same point; the current dependency-first lowering therefore
+rejects `only_if` before the checkout boundary.
+Cache metadata, timestamps, image tags, size, and retention policy are mutable
+metadata, not cache-identity inputs.
+
 ### Cloud Image Adapters
 
 Cloud-backed starting points require a provider-neutral image artifact

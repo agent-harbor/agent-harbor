@@ -25,16 +25,17 @@ pub mod cloud;
 pub mod docker;
 pub mod driver;
 pub mod expr;
+mod git_seed;
 pub mod schema;
 
 pub use cache::{
     CacheInputs, CacheKey, CacheStageScope, ImageCache, compute_cache_key,
-    compute_cache_key_for_scope, compute_layer3_project_input_key,
-    compute_per_stage_cache_keys_for_scope,
+    compute_cache_key_for_scope, compute_coherent_cache_key_for_scope,
+    compute_layer3_project_input_key, compute_per_stage_cache_keys_for_scope,
 };
 pub use cloud::{
-    CloudBuildExecutionPlan, CloudBuildResources, PlannedRecipeStage, PlannedStageHostFile,
-    PlannedStageSecret, PlannedStageShare, RecipeLayer, plan_cloud_vm_build,
+    CloudBuildExecutionPlan, CloudBuildPhase, CloudBuildResources, PlannedRecipeStage,
+    PlannedStageHostFile, PlannedStageSecret, PlannedStageShare, RecipeLayer, plan_cloud_vm_build,
 };
 pub use docker::{DockerBuildOptions, DockerBuildOutcome, build_devcontainer_image};
 pub use driver::{
@@ -42,8 +43,9 @@ pub use driver::{
     RecipeDriver, StageOutcome,
 };
 pub use expr::{Context as ExprContext, Expr};
+pub use git_seed::materialize_layer3_dependency_context;
 pub use schema::{
-    BaseKind, BaseRef, HostFileCacheKeyMode, Output, Recipe, RecipeError, RecipeMeta, Retention,
-    Shutdown, Stage, StageAction, StageEnv, StageGroup, StageHostFile, StageIdempotence,
-    StageSecret, StageShare,
+    BaseKind, BaseRef, HostFileCacheKeyMode, Layer3Source, Layer3SourceStrategy, Output, Recipe,
+    RecipeError, RecipeMeta, Retention, Shutdown, Stage, StageAction, StageEnv, StageGroup,
+    StageHostFile, StageIdempotence, StageSecret, StageShare,
 };

@@ -47,11 +47,11 @@ family = "linux-nixos-24.11"
 flavor = "nixos"
 min_ah_version = "1.6.0"
 
-# Stage 1 — in-container project bootstrap. Mirrors the substance of
-# `scripts/dev-vm/stage2-project.sh` minus the macOS-specific bits.
+# Stage 1 realizes only dependency inputs. The bounded checkout carrier is
+# materialized after this stage by dependency-first OCI lowering.
 [[stage]]
-name = "agent-harbor-devcontainer-bootstrap"
-script = "scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh"
+name = "agent-harbor-dependency-warmup"
+script = "scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh"
 # SC28: the default Layer-2 user is now `agent` (UID 605) for both
 # Family A and Family B. The legacy hybrid still runs as `vscode`
 # (UID 1000); when targeting that flavor the operator overrides the
@@ -64,19 +64,57 @@ user = "agent"
 timeout_secs = 0
 
 cache_key_inputs = [
+  ".cargo/config.toml",
+  ".config/nextest.toml",
+  ".pre-commit-config.yaml",
+  ".yarnrc.yml",
+  "Cargo.lock",
+  "Cargo.toml",
+  "bins/**/Cargo.toml",
+  "crates/**/Cargo.toml",
+  "tests/**/Cargo.toml",
+  "third_party/**/Cargo.toml",
+  "vendor/**/Cargo.toml",
+  "platform/Cargo.lock",
+  "platform/Cargo.toml",
+  "platform/crates/**/Cargo.toml",
   "flake.lock",
   "flake.nix",
-  "nix/devshell.nix",
+  "nix/**/*",
+  "tests/sc15-incus/nixos-configs/*.nix",
   "yarn.lock",
   "package.json",
-  "scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh",
+  "apps/agent-harbor.com/package.json",
+  "apps/docs.agent-harbor.com/package.json",
+  "electron-app/package.json",
+  "fixtures/computer-use/electron/package.json",
+  "ide-plugins/vscode/package.json",
+  "js-libs/milestones-file/package.json",
+  "js-libs/platform-contract/package.json",
+  "js-libs/plugin-host/package.json",
+  "js-libs/rest-client/package.json",
+  "js-libs/sdk/package.json",
+  "js-libs/sse-client/package.json",
+  "packages/coding-agent-harness/package.json",
+  "packages/delegating-agent-harness/package.json",
+  "packages/loop-driver/package.json",
+  "packages/workflow-sdk/package.json",
+  "packages/workspace-manager-harness/package.json",
+  "platform/package.json",
+  "scripts/windows-devenv/node-tools/package.json",
+  "webui/admin/package.json",
+  "webui/app/package.json",
+  "webui/e2e-tests/package.json",
+  "webui/mock-server/package.json",
+  "webui/shared/package.json",
+  "scripts/webui-build-lock.sh",
+  "scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh",
   "scripts/dev-vm/stages/agent-harbor-project-common.sh",
 ]
 
 [stage.env]
 AH_PROJECT_SOURCE_ROOT = "/mnt/workspaces"
 AH_PROJECT_BUILD_ROOT = "/home/agent/agent-harbor"
-AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT = "1"
 AH_NIX_DEVSHELL = "ci"
 # Cold devcontainer Layer-3 materialization runs without the host Nix daemon's
 # scheduler and can otherwise let heavyweight derivations such as rustdesk use
@@ -84,26 +122,35 @@ AH_NIX_DEVSHELL = "ci"
 # bound Nix jobs/cores so builders do not get OOM-killed before the cache exists.
 AH_PROJECT_NIX_MAX_JOBS = "1"
 AH_PROJECT_NIX_CORES = "1"
-# Starting-point materialization must be fast enough to use
-# interactively. The cached CI devshell carries the full test dependency
-# surface for review agents, while this bounded build command primes the
-# CLI/REST/VM surfaces used by security-review sessions without forcing a
-# full workspace check during image materialization. Route through the
-# resource-isolation wrapper and use `cargo check` so the starting point
-# warms incremental artifacts without linking heavy test binaries. Keep
-# cargo parallelism bounded because first clean materialization runs in an
-# 8 GiB VM/devcontainer and ah-cli's dependency graph is memory-heavy.
-# Disable dev-profile debug info for this cache warmup: review sessions need
-# fast type-check artifacts, not debuginfo-heavy local debugging artifacts.
+
+# Docker lowering copies only this stage's declared dependency inputs. The
+# guest-local destination prevents Linux artifacts from reaching the host.
+[[stage.share]]
+host = "."
+tag = "workspaces"
+mode = "ro"
+
+# Stage 2 receives the bounded checkout seed and branch-specific host `ah`
+# carrier. Its bytes cannot invalidate or rerun the dependency warmup layer.
+[[stage]]
+name = "agent-harbor-devcontainer-bootstrap"
+script = "scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh"
+user = "agent"
+timeout_secs = 0
+
+[stage.env]
+AH_PROJECT_SOURCE_ROOT = "/mnt/workspaces"
+AH_PROJECT_BUILD_ROOT = "/home/agent/agent-harbor"
+AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT = "1"
+AH_PROJECT_DEPENDENCIES_PRIMED = "1"
+AH_NIX_DEVSHELL = "ci"
+AH_PROJECT_NIX_MAX_JOBS = "1"
+AH_PROJECT_NIX_CORES = "1"
 CARGO_BUILD_JOBS = "2"
 CARGO_PROFILE_DEV_DEBUG = "0"
 AH_STARTING_POINT_BUILD_COMMAND = "CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 scripts/run-test-suite.sh cargo check --lib --bins -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked"
 AH_STARTING_POINT_VERIFY_COMMAND = "CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 scripts/run-test-suite.sh cargo check --lib --bins --quiet -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked"
 
-# Copy the VCS-filtered project context as an embedded source input.
-# The bootstrap script moves it into AH_PROJECT_BUILD_ROOT before doing
-# any writes so isolated devcontainers do not write Linux artifacts
-# back to the host checkout.
 [[stage.share]]
 host = "."
 tag = "workspaces"
@@ -115,6 +162,12 @@ dest = "/tmp/ah-vm-build/host-ah"
 mode = "0755"
 strip = true
 optional = true
+
+[layer3_source]
+strategy = "dependency-first"
+share = "workspaces"
+destination = "/home/agent/agent-harbor"
+warmup_through = "agent-harbor-dependency-warmup"
 
 [output]
 tags = ["latest"]

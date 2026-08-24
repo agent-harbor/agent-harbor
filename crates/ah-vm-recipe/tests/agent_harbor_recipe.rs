@@ -20,8 +20,12 @@
 // `feature = "real-tart"`).
 
 use std::{
+    any::Any,
+    collections::BTreeSet,
     fs,
+    io::Write,
     os::unix::{fs::PermissionsExt, net::UnixListener},
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
@@ -54,6 +58,43 @@ fn repo_root() -> PathBuf {
     p.pop();
     p.pop();
     p
+}
+
+fn run_logged_dependency_recipe_test(
+    name: &str,
+    test: impl FnOnce(&mut Vec<u8>) -> anyhow::Result<()>,
+) {
+    let mut log = Vec::new();
+    writeln!(log, "test={name}").expect("write dependency recipe test log header");
+    let outcome = catch_unwind(AssertUnwindSafe(|| test(&mut log)));
+    let failure = match outcome {
+        Ok(Ok(())) => None,
+        Ok(Err(error)) => {
+            writeln!(log, "error={error:#}").ok();
+            Some(format!("{error:#}"))
+        }
+        Err(payload) => {
+            let message = panic_payload_message(payload.as_ref()).to_string();
+            writeln!(log, "panic={message}").ok();
+            Some(message)
+        }
+    };
+    let log_path = write_test_evidence_log(name, &log);
+    if let Some(failure) = failure {
+        let bytes = fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+        panic!(
+            "{failure}; full test log: {} ({bytes} bytes)",
+            log_path.display()
+        );
+    }
+}
+
+fn panic_payload_message(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload")
 }
 
 fn active_fuse_allow_other_directives(text: &str) -> usize {
@@ -544,8 +585,26 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
         full_test_profile.source.display()
     );
     assert_eq!(recipe.recipe.output_image_pattern, "ah-{family}-{project}");
+    let source = recipe
+        .layer3_source
+        .as_ref()
+        .expect("Linux VM recipe must opt into dependency-first source provisioning");
+    assert_eq!(source.share, "workspaces");
+    assert_eq!(source.destination, "/home/agent/agent-harbor");
+    assert_eq!(source.warmup_through, "agent-harbor-dependency-warmup");
 
-    let stage = recipe.stages.first().expect("Linux VM recipe must declare a bootstrap stage");
+    assert_eq!(
+        recipe.stages.len(),
+        2,
+        "Linux VM recipe must split dependency warmup from source finalization"
+    );
+    let warmup = &recipe.stages[0];
+    let stage = &recipe.stages[1];
+    assert_eq!(warmup.name, "agent-harbor-dependency-warmup");
+    assert_eq!(
+        warmup.script,
+        "scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh"
+    );
     assert_eq!(stage.name, "agent-harbor-linux-vm-bootstrap");
     assert_eq!(
         stage.script,
@@ -553,34 +612,34 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
     );
     assert_eq!(stage.user.as_deref(), Some("agent"));
     assert_eq!(
-        stage.timeout_secs, 0,
+        warmup.timeout_secs, 0,
         "Linux VM recipe bootstrap warms the CI devshell and dependency graph; \
          it must opt out of the static stage execution timeout"
     );
     assert!(
-        stage
+        warmup
             .shares
             .iter()
             .any(|share| { share.host == "." && share.tag == "workspaces" && share.mode == "ro" }),
         "Linux VM recipe must mount the host checkout read-only"
     );
     assert!(
-        stage
+        warmup
             .cache_key_inputs
             .iter()
             .any(|path| path == "scripts/dev-vm/stages/agent-harbor-project-common.sh"),
         "shared project bootstrap helper must participate in the Linux VM cache key"
     );
     for path in [
-        "nix/devshell.nix",
-        "nix/ah-linux-nixos-base.nix",
-        "nix/sc27-base-images.nix",
-        "nix/nixos-modules/ah-enrollment-daemon.nix",
-        "nix/nixos-modules/agentfs-daemon.nix",
+        "Cargo.lock",
+        "Cargo.toml",
+        "nix/**/*",
+        "yarn.lock",
+        "package.json",
     ] {
         assert!(
-            stage.cache_key_inputs.iter().any(|input| input == path),
-            "Linux VM recipe must include {path} in cache_key_inputs so Layer-2 service changes invalidate Layer-3"
+            warmup.cache_key_inputs.iter().any(|input| input == path),
+            "Linux VM recipe must include {path} in the declared dependency surface"
         );
     }
     assert!(
@@ -612,10 +671,19 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
         Some("always"),
         "Linux VM recipe must require runtime agent launches to enter the cached agent devshell"
     );
+    assert!(
+        !warmup.env.0.contains_key("AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT"),
+        "Linux VM dependency warmup must not accept an embedded/full source checkout"
+    );
     assert_eq!(
         stage.env.0.get("AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT").map(String::as_str),
+        Some("0"),
+        "post-warmup VM source refresh must preserve guest-local dependency caches"
+    );
+    assert_eq!(
+        stage.env.0.get("AH_PROJECT_DEPENDENCIES_PRIMED").map(String::as_str),
         Some("1"),
-        "Linux VM recipe must move the VCS-filtered embedded context so dirty tracked files are preserved"
+        "post-warmup VM bootstrap must verify rather than repeat dependency realization"
     );
     assert_eq!(
         stage.env.0.get("CARGO_BUILD_JOBS").map(String::as_str),
@@ -689,6 +757,25 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("ah_project_checkout_from_source")
             && script.contains("ah_project_warm_nix_develop"),
         "Linux VM bootstrap must keep project setup in the shared helper"
+    );
+    let dependency_script = std::fs::read_to_string(
+        repo.join("scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh"),
+    )
+    .expect("read Agent Harbor dependency warmup script");
+    assert!(
+        dependency_script.contains("ah_project_warm_nix_develop")
+            && dependency_script.contains("ah_project_yarn_install")
+            && dependency_script.contains("cargo fetch --locked")
+            && dependency_script.contains(".ah-layer3-dependencies-primed")
+            && dependency_script.contains(".ah-layer3-dependency-context.json")
+            && dependency_script.contains("ah-vm-recipe producer marker")
+            && dependency_script.contains("declared dependency digest does not match"),
+        "dependency stage must verify the provider-created bounded context before warming Nix, Yarn, and Cargo"
+    );
+    assert!(
+        dependency_script.contains("dependency warmup refuses a Git checkout")
+            && !dependency_script.contains("ah_project_checkout_from_source \"$SOURCE_ROOT\""),
+        "dependency warmup must fail closed on a full Git checkout rather than bypassing the bounded context"
     );
     assert!(
         !script.contains("/Volumes/My Shared Files") && !script.contains("TART"),
@@ -777,6 +864,330 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
 }
 
 #[test]
+fn dependency_warmup_recipes_cover_nix_cargo_yarn_and_platform_inputs() {
+    run_logged_dependency_recipe_test("dependency-warmup-recipe-input-coverage", |log| {
+        let repo = repo_root();
+        let recipe_paths = [
+            ".ah/devcontainer-recipe.toml",
+            ".ah/devcontainer-recipe-ubuntu.toml",
+            ".ah/vm-recipe-linux.toml",
+        ];
+        let mut recipes = Vec::new();
+        for relative in recipe_paths {
+            let path = repo.join(relative);
+            let recipe_text = fs::read_to_string(&path)?;
+            let recipe = Recipe::from_str(&recipe_text)?;
+            let warmup = recipe
+                .stages
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("{relative} has no dependency warmup stage"))?;
+            anyhow::ensure!(
+                warmup.name == "agent-harbor-dependency-warmup",
+                "{relative} must start with the dependency-only warmup"
+            );
+            anyhow::ensure!(
+                warmup.host_files.is_empty(),
+                "{relative} must keep host-file carriers out of the warmup boundary"
+            );
+            anyhow::ensure!(
+                recipe.stages[1..].iter().any(|stage| {
+                    stage.host_files.iter().any(|file| file.source == "target/debug/ah")
+                }),
+                "{relative} must keep target/debug/ah post-warmup"
+            );
+            writeln!(
+                log,
+                "recipe={relative} warmup_inputs={:?}",
+                warmup.cache_key_inputs
+            )?;
+            recipes.push((relative, recipe));
+        }
+
+        let reference_inputs = &recipes[0].1.stages[0].cache_key_inputs;
+        for (relative, recipe) in &recipes[1..] {
+            anyhow::ensure!(
+                &recipe.stages[0].cache_key_inputs == reference_inputs,
+                "{relative} must declare the same dependency realization surface as {}",
+                recipes[0].0
+            );
+        }
+
+        // Use the exact traversal used by production materialization. Pattern
+        // matching against an already enumerated path set differs for `**`
+        // and separators and can produce a false-positive declaration test.
+        let expanded_inputs = expand_dependency_input_globs(&repo, reference_inputs, log)?;
+        let is_covered = |path: &Path| expanded_inputs.contains(path);
+
+        for path in [
+            Path::new("flake.nix"),
+            Path::new("flake.lock"),
+            Path::new("nix/devshell.nix"),
+            Path::new("Cargo.toml"),
+            Path::new("Cargo.lock"),
+            Path::new("platform/Cargo.toml"),
+            Path::new("platform/Cargo.lock"),
+            Path::new("package.json"),
+            Path::new("yarn.lock"),
+            Path::new(".yarnrc.yml"),
+        ] {
+            anyhow::ensure!(
+                is_covered(path),
+                "dependency warmup must declare {}",
+                path.display()
+            );
+        }
+
+        // nix/**/* owns in-tree Nix modules. Anything that a tracked Nix
+        // expression reaches outside nix/ must have a separately declared
+        // input, otherwise the compact context cannot evaluate the CI shell.
+        for nix_file in tracked_files_with_extension(&repo, "nix", "nix", log)? {
+            let text = fs::read_to_string(repo.join(&nix_file))?;
+            for external in nix_external_nix_paths(&repo, &nix_file, &text) {
+                writeln!(
+                    log,
+                    "nix_external={} referenced_by={}",
+                    external.display(),
+                    nix_file.display()
+                )?;
+                anyhow::ensure!(
+                    is_covered(&external),
+                    "Nix path {} referenced by {} escapes nix/ but is absent from the dependency warmup declarations",
+                    external.display(),
+                    nix_file.display()
+                );
+            }
+        }
+
+        for manifest in tracked_files(&repo, "", "Cargo.toml", log)? {
+            anyhow::ensure!(
+                is_covered(&manifest),
+                "Cargo dependency fetch requires tracked manifest {} in the bounded context",
+                manifest.display()
+            );
+        }
+
+        let root_package: serde_json::Value =
+            serde_json::from_slice(&fs::read(repo.join("package.json"))?)?;
+        for workspace in root_package["workspaces"]["packages"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("root package.json has no workspaces.packages array"))?
+        {
+            let workspace = workspace
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("Yarn workspace path is not a string"))?;
+            let manifest = PathBuf::from(workspace).join("package.json");
+            anyhow::ensure!(
+                repo.join(&manifest).is_file(),
+                "declared Yarn workspace {workspace} must have package.json"
+            );
+            anyhow::ensure!(
+                is_covered(&manifest),
+                "Yarn workspace manifest {} is absent from dependency warmup declarations",
+                manifest.display()
+            );
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn dependency_first_linux_vm_bootstrap_uses_the_materialized_checkout() {
+    run_logged_dependency_recipe_test("dependency-first-vm-materialized-checkout", |log| {
+        let temp = tempfile::tempdir()?;
+        let bounded_source = temp.path().join("bounded-source");
+        let project = temp.path().join("project");
+        let bin = temp.path().join("bin");
+        let home = temp.path().join("home");
+        let calls = temp.path().join("calls.log");
+        fs::create_dir_all(bounded_source.join("scripts/dev-vm/stages"))?;
+        fs::create_dir_all(project.join(".git"))?;
+        fs::create_dir_all(project.join("platform/.git"))?;
+        fs::create_dir_all(&bin)?;
+        fs::create_dir_all(&home)?;
+        fs::write(
+            bounded_source.join("scripts/dev-vm/stages/agent-harbor-project-common.sh"),
+            br#"ah_project_verify_source_root() {
+  printf 'verify:%s\n' "$1" >>"$AH_TEST_CALL_LOG"
+  test "$1" = "$AH_PROJECT_BUILD_ROOT"
+  test -d "$1/.git"
+}
+ah_project_checkout_from_source() {
+  printf 'checkout:%s:%s\n' "$1" "$2" >>"$AH_TEST_CALL_LOG"
+  return 97
+}
+ah_project_install_agentfs_interpose_shim() { :; }
+"#,
+        )?;
+        fs::write(
+            project.join(".ah-layer3-dependencies-primed"),
+            b"ah-layer3-dependencies/v1\n",
+        )?;
+        let fake_ah = bin.join("ah");
+        fs::write(&fake_ah, b"#!/bin/sh\nprintf 'ah 0.0-test\\n'\n")?;
+        let mut permissions = fs::metadata(&fake_ah)?.permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&fake_ah, permissions)?;
+
+        let bootstrap =
+            repo_root().join("scripts/dev-vm/stages/agent-harbor-linux-vm-bootstrap.sh");
+        let original_path = std::env::var("PATH").unwrap_or_default();
+        let output = Command::new("bash")
+            .arg(&bootstrap)
+            .env("HOME", &home)
+            .env("PATH", format!("{}:{original_path}", bin.display()))
+            .env("AH_PROJECT_SOURCE_ROOT", &bounded_source)
+            .env("AH_PROJECT_BUILD_ROOT", &project)
+            .env("AH_PROJECT_DEPENDENCIES_PRIMED", "1")
+            .env("AH_BASE_FLAVOR", "ubuntu")
+            .env("AH_TEST_CALL_LOG", &calls)
+            .env("AH_HOST_AH_BINARY", temp.path().join("missing-host-ah"))
+            .env("CARGO_TARGET_DIR", temp.path().join("empty-target"))
+            .output()?;
+        writeln!(
+            log,
+            "status={}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )?;
+        anyhow::ensure!(
+            output.status.success(),
+            "dependency-first Linux VM bootstrap failed after carrier materialization"
+        );
+        let calls = fs::read_to_string(&calls)?;
+        writeln!(log, "calls:\n{calls}")?;
+        anyhow::ensure!(
+            calls == format!("verify:{}\n", project.display()),
+            "bootstrap reread the bounded source mount instead of using the frozen checkout: {calls:?}"
+        );
+        Ok(())
+    });
+}
+
+fn expand_dependency_input_globs(
+    repo: &Path,
+    patterns: &[String],
+    log: &mut Vec<u8>,
+) -> anyhow::Result<BTreeSet<PathBuf>> {
+    let mut paths = BTreeSet::new();
+    for pattern in patterns {
+        let full_pattern = repo.join(pattern).to_string_lossy().to_string();
+        let mut matched = false;
+        for entry in glob::glob(&full_pattern)? {
+            let path = entry?;
+            let metadata = fs::symlink_metadata(&path)?;
+            if !metadata.file_type().is_file() && !metadata.file_type().is_symlink() {
+                continue;
+            }
+            let relative = path.strip_prefix(repo)?.to_path_buf();
+            writeln!(log, "glob={pattern:?} matched={}", relative.display())?;
+            paths.insert(relative);
+            matched = true;
+        }
+        anyhow::ensure!(
+            matched,
+            "dependency input glob {pattern:?} matched no files"
+        );
+    }
+    Ok(paths)
+}
+
+fn tracked_files(
+    repo: &Path,
+    directory: &str,
+    file_name: &str,
+    log: &mut Vec<u8>,
+) -> anyhow::Result<Vec<PathBuf>> {
+    Ok(tracked_paths(repo, directory, log)?
+        .into_iter()
+        .filter(|path| path.file_name().and_then(|name| name.to_str()) == Some(file_name))
+        .collect())
+}
+
+fn tracked_files_with_extension(
+    repo: &Path,
+    directory: &str,
+    extension: &str,
+    log: &mut Vec<u8>,
+) -> anyhow::Result<Vec<PathBuf>> {
+    Ok(tracked_paths(repo, directory, log)?
+        .into_iter()
+        .filter(|path| path.extension().and_then(|value| value.to_str()) == Some(extension))
+        .collect())
+}
+
+fn tracked_paths(repo: &Path, directory: &str, log: &mut Vec<u8>) -> anyhow::Result<Vec<PathBuf>> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "ls-files",
+            "--recurse-submodules",
+            "-z",
+        ])
+        .output()?;
+    writeln!(
+        log,
+        "git ls-files status={} stdout_bytes={} stderr:\n{}",
+        output.status,
+        output.stdout.len(),
+        String::from_utf8_lossy(&output.stderr)
+    )?;
+    anyhow::ensure!(output.status.success(), "git ls-files failed");
+    let prefix = if directory.is_empty() {
+        None
+    } else {
+        Some(Path::new(directory))
+    };
+    Ok(output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| PathBuf::from(String::from_utf8_lossy(entry).to_string()))
+        .filter(|path| prefix.is_none_or(|prefix| path.starts_with(prefix)))
+        .collect())
+}
+
+fn nix_external_nix_paths(repo: &Path, nix_file: &Path, text: &str) -> Vec<PathBuf> {
+    let source_dir = nix_file.parent().expect("Nix source has a parent");
+    let mut paths = Vec::new();
+    for line in text.lines() {
+        let code = line.split('#').next().unwrap_or_default();
+        for token in code.split_whitespace() {
+            let token = token.trim_matches(|character: char| {
+                matches!(
+                    character,
+                    '[' | ']' | '(' | ')' | '{' | '}' | ';' | ',' | '=' | '"'
+                )
+            });
+            if !token.starts_with("../") || !token.ends_with(".nix") {
+                continue;
+            }
+            let path = repo.join(source_dir).join(token).canonicalize().unwrap_or_else(|error| {
+                panic!(
+                    "Nix path {token:?} referenced by {} is unavailable: {error}",
+                    nix_file.display()
+                )
+            });
+            let relative = path
+                .strip_prefix(repo)
+                .unwrap_or_else(|_| panic!("Nix path {} escapes repository", path.display()))
+                .to_path_buf();
+            if !relative.starts_with("nix") {
+                paths.push(relative);
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+#[test]
 fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
     let repo = repo_root();
     for recipe_name in [
@@ -794,29 +1205,48 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
             BaseKind::Devcontainer,
             "{recipe_name} must be a devcontainer recipe"
         );
-        let stage = recipe
-            .stages
-            .first()
-            .unwrap_or_else(|| panic!("{recipe_name} must declare a bootstrap stage"));
+        assert_eq!(
+            recipe.stages.len(),
+            2,
+            "{recipe_name} must separate dependency warmup from checkout finalization"
+        );
+        let warmup = &recipe.stages[0];
+        let stage = &recipe.stages[1];
+        assert_eq!(
+            warmup.script,
+            "scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh"
+        );
         assert_eq!(
             stage.script,
             "scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh"
         );
         assert_eq!(
-            stage.timeout_secs, 0,
+            warmup.timeout_secs, 0,
             "{recipe_name} bootstrap warms project dependencies and must opt out of the static stage execution timeout"
         );
         assert!(
-            stage
+            warmup
                 .cache_key_inputs
                 .iter()
                 .any(|g| g == "scripts/dev-vm/stages/agent-harbor-project-common.sh"),
             "{recipe_name} must include the shared project component in cache_key_inputs"
         );
         assert!(
-            stage.cache_key_inputs.iter().any(|g| g == "nix/devshell.nix"),
-            "{recipe_name} must include nix/devshell.nix in cache_key_inputs because the recipe warms the cached agent devshell"
+            warmup.cache_key_inputs.iter().any(|g| g == "nix/**/*"),
+            "{recipe_name} must include the complete Nix recipe surface in cache_key_inputs because the recipe warms the cached agent devshell"
         );
+        for dependency in ["Cargo.lock", "Cargo.toml", "yarn.lock", "package.json"] {
+            assert!(
+                warmup.cache_key_inputs.iter().any(|input| input == dependency),
+                "{recipe_name} must declare dependency input {dependency}"
+            );
+        }
+        let source = recipe.layer3_source.as_ref().unwrap_or_else(|| {
+            panic!("{recipe_name} must opt into dependency-first source provisioning")
+        });
+        assert_eq!(source.share, "workspaces");
+        assert_eq!(source.destination, "/home/agent/agent-harbor");
+        assert_eq!(source.warmup_through, "agent-harbor-dependency-warmup");
 
         let source_root = stage
             .env
@@ -860,11 +1290,20 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
         );
         assert_eq!(
             embedded_context, "1",
-            "{recipe_name} must mark the Docker-copied source context so bootstrap moves it instead of cloning it"
+            "{recipe_name} must recognize the checkout carrier already materialized at the guest-local destination"
+        );
+        assert_eq!(
+            stage.env.0.get("AH_PROJECT_DEPENDENCIES_PRIMED").map(String::as_str),
+            Some("1"),
+            "{recipe_name} finalizer must verify rather than repeat dependency realization"
         );
         assert!(
             stage.shares.iter().any(|share| share.tag == "workspaces" && share.mode == "ro"),
             "{recipe_name} must mount the host checkout read-only"
+        );
+        assert!(
+            warmup.host_files.is_empty(),
+            "{recipe_name} must not place the large host ah carrier before dependency warmup"
         );
         assert!(
             stage.host_files.iter().any(|host_file| {

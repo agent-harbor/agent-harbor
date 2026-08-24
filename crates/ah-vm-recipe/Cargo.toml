@@ -10,7 +10,16 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+# A daemon-backed two-build regression. Kept opt-in so the ordinary Rust
+# package baseline remains runnable on hosts without Docker, while the
+# explicit `just test-vm-recipe-live-docker` target fails on every missing
+# runtime, capability, build, cache, or cleanup condition.
+live-docker-tests = []
+live-nix-context-tests = []
+
 [dependencies]
+ah-source-snapshot.workspace = true
 ah-vm = { workspace = true }
 anyhow = { workspace = true }
 # SC22 C1d: re-exports `chrono::DateTime` through the `image_created_at`
@@ -34,3 +43,13 @@ which = { workspace = true }
 [dev-dependencies]
 serde_yaml.workspace = true
 tempfile = { workspace = true }
+
+[[test]]
+name = "dependency_first_docker_live"
+path = "tests/dependency_first_docker_live.rs"
+required-features = ["live-docker-tests"]
+
+[[test]]
+name = "dependency_context_nix_live"
+path = "tests/dependency_context_nix_live.rs"
+required-features = ["live-nix-context-tests"]

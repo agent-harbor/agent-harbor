@@ -13,12 +13,23 @@ use ah_fs_snapshots_traits::{
     SnapshotOptions, SnapshotPresence, SnapshotProviderKind, SnapshotRef, WorkingCopyMode,
 };
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use tracing::debug;
 
 const MAX_SNAPSHOT_STAGING_ATTEMPTS: usize = 3;
+const GIT_REPOSITORY_ENVIRONMENT: [&str; 8] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_NAMESPACE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_QUARANTINE_PATH",
+    "GIT_WORK_TREE",
+];
 
 /// Git-based snapshot provider implementation.
 pub struct GitProvider {
@@ -99,8 +110,8 @@ impl GitStagingFailure {
             return false;
         };
 
-        git_status_is_sigbus(status)
-            || (self.step == GitStagingStep::Add && git_stderr_is_transient_file_race(stderr))
+        self.step == GitStagingStep::Add
+            && (git_status_is_sigbus(status) || git_stderr_is_transient_file_race(stderr))
     }
 
     fn into_provider_error(self) -> ah_fs_snapshots_traits::Error {
@@ -253,6 +264,13 @@ impl GitProvider {
         // https://git-scm.com/docs/git-config#Documentation/git-config.txt-maintenanceauto
         command.args(Self::git_runtime_config_args());
         command.env("GIT_TERMINAL_PROMPT", "0");
+        // A snapshot provider must discover repositories from its explicit
+        // current directory. Inherited Git plumbing variables can otherwise
+        // redirect an index or object write into a caller's temporary object
+        // quarantine and leave a returned snapshot dependent on that state.
+        for variable in GIT_REPOSITORY_ENVIRONMENT {
+            command.env_remove(variable);
+        }
         command
     }
 
@@ -826,91 +844,291 @@ impl GitProvider {
     }
 
     /// Ensure the shadow repository exists and is properly configured.
+    #[cfg(test)]
     fn ensure_shadow_repo(&self, repo_path: &Path) -> Result<PathBuf> {
+        self.ensure_shadow_repo_with_hooks(repo_path, || {}, || {})
+    }
+
+    #[cfg(test)]
+    fn ensure_shadow_repo_with_hooks<BeforePublish, OnContention>(
+        &self,
+        repo_path: &Path,
+        before_publish: BeforePublish,
+        on_contention: OnContention,
+    ) -> Result<PathBuf>
+    where
+        BeforePublish: FnOnce(),
+        OnContention: FnOnce(),
+    {
         let shadow_path = self.shadow_repo_path(repo_path);
-        let repo_lock = self.repo_lock(&shadow_path);
-        let _guard =
-            repo_lock.lock().map_err(|err| Self::lock_poisoned_error(&shadow_path, err))?;
+        let _lock = self.acquire_shadow_transaction_lock(&shadow_path, on_contention)?;
+        self.ensure_shadow_repo_locked(repo_path, &shadow_path, before_publish)
+    }
 
-        if !shadow_path.exists() {
-            // Create shadow repository
-            std::fs::create_dir_all(&shadow_path).map_err(|e| {
+    fn acquire_shadow_transaction_lock<F>(
+        &self,
+        shadow_path: &Path,
+        on_contention: F,
+    ) -> Result<fslock::LockFile>
+    where
+        F: FnOnce(),
+    {
+        std::fs::create_dir_all(&self.shadow_repo_dir).map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to create Git shadow repository root '{}': {error}",
+                self.shadow_repo_dir.display()
+            ))
+        })?;
+
+        // The lock must be a sibling of the repository: placing it inside the
+        // target would publish the target directory before initialization was
+        // complete, which is the race this transaction prevents.
+        let lock_path = shadow_path.with_extension("transaction.lock");
+        let mut lock = fslock::LockFile::open(&lock_path).map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to open Git shadow transaction lock '{}': {error}",
+                lock_path.display()
+            ))
+        })?;
+        let acquired = lock.try_lock().map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to acquire Git shadow transaction lock '{}': {error}",
+                lock_path.display()
+            ))
+        })?;
+        if !acquired {
+            on_contention();
+            lock.lock().map_err(|error| {
                 ah_fs_snapshots_traits::Error::provider(format!(
-                    "Failed to create shadow repo directory: {}",
-                    e
-                ))
-            })?;
-
-            // Initialize bare repository
-            let status = Self::git_command()
-                .args(["init", "--bare"])
-                .arg(&shadow_path)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map_err(|e| {
-                    ah_fs_snapshots_traits::Error::provider(format!(
-                        "Failed to init shadow repo: {}",
-                        e
-                    ))
-                })?;
-
-            if !status.success() {
-                return Err(ah_fs_snapshots_traits::Error::provider(
-                    "Failed to initialize shadow repository",
-                ));
-            }
-
-            // Configure shadow repository
-            let config_commands = vec![
-                vec!["config", "gc.auto", "0"],
-                vec!["config", "receive.denyCurrentBranch", "ignore"],
-            ];
-
-            for args in config_commands {
-                let status = Self::git_command()
-                    .args(&args)
-                    .current_dir(&shadow_path)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .map_err(|e| {
-                        ah_fs_snapshots_traits::Error::provider(format!(
-                            "Failed to configure shadow repo: {}",
-                            e
-                        ))
-                    })?;
-
-                if !status.success() {
-                    return Err(ah_fs_snapshots_traits::Error::provider(
-                        "Failed to configure shadow repository",
-                    ));
-                }
-            }
-
-            // Get the main repository's .git/objects path
-            let main_git_objects = self.get_main_repo_objects_path(repo_path)?;
-
-            // Add alternates to share objects with main repo
-            let alternates_file = shadow_path.join("objects").join("info").join("alternates");
-
-            std::fs::create_dir_all(alternates_file.parent().unwrap()).map_err(|e| {
-                ah_fs_snapshots_traits::Error::provider(format!(
-                    "Failed to create alternates dir: {}",
-                    e
-                ))
-            })?;
-
-            let alternates_content = format!("{}\n", main_git_objects.display());
-            std::fs::write(&alternates_file, alternates_content).map_err(|e| {
-                ah_fs_snapshots_traits::Error::provider(format!(
-                    "Failed to write alternates file: {}",
-                    e
+                    "Failed to acquire Git shadow transaction lock '{}': {error}",
+                    lock_path.display()
                 ))
             })?;
         }
+        Ok(lock)
+    }
 
-        Ok(shadow_path)
+    fn ensure_shadow_repo_locked<F>(
+        &self,
+        repo_path: &Path,
+        shadow_path: &Path,
+        before_publish: F,
+    ) -> Result<PathBuf>
+    where
+        F: FnOnce(),
+    {
+        let main_git_objects = self.get_main_repo_objects_path(repo_path)?;
+        let staging_root = shadow_path.with_extension("transaction");
+        self.remove_shadow_staging_root(&staging_root)?;
+
+        match std::fs::symlink_metadata(shadow_path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                        "Git shadow repository '{}' is not a real directory",
+                        shadow_path.display()
+                    )));
+                }
+                self.validate_shadow_repo(shadow_path, &main_git_objects)?;
+                return Ok(shadow_path.to_path_buf());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                    "Failed to inspect Git shadow repository '{}': {error}",
+                    shadow_path.display()
+                )));
+            }
+        }
+
+        // Build the complete bare repository under the same parent and expose
+        // it with one rename. No caller can observe a bare repository whose
+        // alternate object store has not been configured yet. A fixed,
+        // per-shadow staging parent lets the next lock owner remove residue
+        // left by a process crash without touching another shadow transaction.
+        std::fs::create_dir(&staging_root).map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to create Git shadow transaction directory '{}': {error}",
+                staging_root.display()
+            ))
+        })?;
+        let publish_result = (|| {
+            let staging = tempfile::Builder::new()
+                .prefix("staging-")
+                .tempdir_in(&staging_root)
+                .map_err(|error| {
+                    ah_fs_snapshots_traits::Error::provider(format!(
+                        "Failed to create transactional Git shadow directory: {error}"
+                    ))
+                })?;
+            self.initialize_shadow_repo(staging.path(), &main_git_objects)?;
+            before_publish();
+            std::fs::rename(staging.path(), shadow_path).map_err(|error| {
+                ah_fs_snapshots_traits::Error::provider(format!(
+                    "Failed to publish Git shadow repository '{}': {error}",
+                    shadow_path.display()
+                ))
+            })?;
+            let _published_path = staging.keep();
+
+            self.validate_shadow_repo(shadow_path, &main_git_objects)?;
+            Ok(shadow_path.to_path_buf())
+        })();
+        let cleanup_result = self.remove_shadow_staging_root(&staging_root);
+        match (publish_result, cleanup_result) {
+            (Ok(shadow), Ok(())) => Ok(shadow),
+            (Ok(_), Err(cleanup_error)) => Err(cleanup_error),
+            (Err(publish_error), Ok(())) => Err(publish_error),
+            (Err(publish_error), Err(cleanup_error)) => {
+                Err(ah_fs_snapshots_traits::Error::provider(format!(
+                    "{publish_error}; additionally failed to clean the shadow transaction: {cleanup_error}"
+                )))
+            }
+        }
+    }
+
+    fn remove_shadow_staging_root(&self, staging_root: &Path) -> Result<()> {
+        match std::fs::symlink_metadata(staging_root) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                Err(ah_fs_snapshots_traits::Error::provider(format!(
+                    "Git shadow transaction path '{}' is not a real directory",
+                    staging_root.display()
+                )))
+            }
+            Ok(_) => std::fs::remove_dir_all(staging_root).map_err(|error| {
+                ah_fs_snapshots_traits::Error::provider(format!(
+                    "Failed to clean Git shadow transaction directory '{}': {error}",
+                    staging_root.display()
+                ))
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to inspect Git shadow transaction directory '{}': {error}",
+                staging_root.display()
+            ))),
+        }
+    }
+
+    fn initialize_shadow_repo(&self, shadow_path: &Path, main_git_objects: &Path) -> Result<()> {
+        let init = Self::git_command()
+            .args(["init", "--bare", "--quiet"])
+            .arg(shadow_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|error| {
+                ah_fs_snapshots_traits::Error::provider(format!(
+                    "Failed to initialize Git shadow repository: {error}"
+                ))
+            })?;
+        if !init.status.success() {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to initialize Git shadow repository: {}",
+                String::from_utf8_lossy(&init.stderr).trim()
+            )));
+        }
+
+        for args in [
+            ["config", "gc.auto", "0"],
+            ["config", "receive.denyCurrentBranch", "ignore"],
+        ] {
+            let output = Self::git_command()
+                .args(args)
+                .current_dir(shadow_path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|error| {
+                    ah_fs_snapshots_traits::Error::provider(format!(
+                        "Failed to configure Git shadow repository: {error}"
+                    ))
+                })?;
+            if !output.status.success() {
+                return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                    "Failed to configure Git shadow repository: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+        }
+
+        let alternates_file = shadow_path.join("objects/info/alternates");
+        std::fs::write(
+            &alternates_file,
+            format!("{}\n", main_git_objects.display()),
+        )
+        .map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to configure Git shadow alternates '{}': {error}",
+                alternates_file.display()
+            ))
+        })?;
+        Ok(())
+    }
+
+    fn validate_shadow_repo(&self, shadow_path: &Path, main_git_objects: &Path) -> Result<()> {
+        let metadata = std::fs::symlink_metadata(shadow_path).map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to inspect Git shadow repository '{}': {error}",
+                shadow_path.display()
+            ))
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Git shadow repository '{}' is not a real directory",
+                shadow_path.display()
+            )));
+        }
+
+        let bare = Self::git_command()
+            .args(["rev-parse", "--is-bare-repository"])
+            .current_dir(shadow_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|error| {
+                ah_fs_snapshots_traits::Error::provider(format!(
+                    "Failed to validate Git shadow repository '{}': {error}",
+                    shadow_path.display()
+                ))
+            })?;
+        if !bare.status.success() || String::from_utf8_lossy(&bare.stdout).trim() != "true" {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Git shadow repository '{}' is incomplete or malformed: {}",
+                shadow_path.display(),
+                String::from_utf8_lossy(&bare.stderr).trim()
+            )));
+        }
+
+        let alternates_file = shadow_path.join("objects/info/alternates");
+        let alternates = std::fs::read_to_string(&alternates_file).map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Git shadow repository '{}' has no readable alternates file: {error}",
+                shadow_path.display()
+            ))
+        })?;
+        let entries: Vec<&str> = alternates.lines().filter(|entry| !entry.is_empty()).collect();
+        if entries.len() != 1 {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Git shadow repository '{}' has malformed alternate topology",
+                shadow_path.display()
+            )));
+        }
+        let configured_objects = std::fs::canonicalize(entries[0]).map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Git shadow repository '{}' references an inaccessible alternate '{}': {error}",
+                shadow_path.display(),
+                entries[0]
+            ))
+        })?;
+        if configured_objects != main_git_objects {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Git shadow repository '{}' references alternate '{}', expected '{}'",
+                shadow_path.display(),
+                configured_objects.display(),
+                main_git_objects.display()
+            )));
+        }
+        Ok(())
     }
 
     /// Get the path to the main repository's .git/objects directory
@@ -942,7 +1160,11 @@ impl GitProvider {
             repo_path.join(common_dir)
         };
 
-        Ok(main_git_dir.join("objects"))
+        std::fs::canonicalize(main_git_dir.join("objects")).map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to resolve git common object directory: {error}"
+            ))
+        })
     }
 
     /// Create a snapshot commit in the shadow repository.
@@ -1019,7 +1241,42 @@ impl GitProvider {
             )));
         }
 
-        Ok(String::from_utf8_lossy(&commit_output.stdout).trim().to_string())
+        let commit_hash = String::from_utf8_lossy(&commit_output.stdout).trim().to_string();
+        // The alternate intentionally supplies base history, but every object
+        // introduced by this snapshot, including the commit itself, must be
+        // owned by the shadow before a retained ref can make it durable.
+        Self::localize_snapshot_objects(shadow_repo, &commit_hash, &head_commit)?;
+
+        // Check the returned snapshot graph. Reflogs are unrelated to this
+        // transaction and can grow independently of the snapshot being
+        // published.
+        let integrity = Self::git_command()
+            .args([
+                "fsck",
+                "--connectivity-only",
+                "--strict",
+                "--no-dangling",
+                "--no-reflogs",
+                "--no-progress",
+                &commit_hash,
+            ])
+            .current_dir(shadow_repo)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|error| {
+                ah_fs_snapshots_traits::Error::provider(format!(
+                    "Failed to validate snapshot commit connectivity: {error}"
+                ))
+            })?;
+        if !integrity.status.success() {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Snapshot commit failed connectivity validation: {}",
+                String::from_utf8_lossy(&integrity.stderr).trim()
+            )));
+        }
+
+        Ok(commit_hash)
     }
 
     fn stage_snapshot_tree_once(
@@ -1035,12 +1292,15 @@ impl GitProvider {
         let temp_index_dir = tempfile::tempdir()
             .map_err(|error| GitStagingFailure::io(GitStagingStep::CreateIndex, error))?;
         let temp_index_path = temp_index_dir.path().join("index");
+        let shadow_objects = std::fs::canonicalize(shadow_repo.join("objects"))
+            .map_err(|error| GitStagingFailure::io(GitStagingStep::CreateIndex, error))?;
 
         let mut read_tree = Self::git_command();
         read_tree
             .args(["read-tree", head_commit])
             .current_dir(worktree_repo)
             .env("GIT_INDEX_FILE", &temp_index_path)
+            .env("GIT_OBJECT_DIRECTORY", &shadow_objects)
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         Self::run_snapshot_staging_command(GitStagingStep::ReadTree, &mut read_tree)?;
@@ -1054,6 +1314,7 @@ impl GitProvider {
         add.args(add_args)
             .current_dir(worktree_repo)
             .env("GIT_INDEX_FILE", &temp_index_path)
+            .env("GIT_OBJECT_DIRECTORY", &shadow_objects)
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         Self::run_snapshot_staging_command(GitStagingStep::Add, &mut add)?;
@@ -1070,8 +1331,60 @@ impl GitProvider {
             .stderr(Stdio::piped());
         let output =
             Self::run_snapshot_staging_command(GitStagingStep::WriteTree, &mut write_tree)?;
+        let tree_hash = String::from_utf8_lossy(&output.stdout).trim().to_string();
 
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        Ok(tree_hash)
+    }
+
+    fn localize_snapshot_objects(
+        shadow_repo: &Path,
+        commit_hash: &str,
+        head_commit: &str,
+    ) -> Result<()> {
+        let pack_prefix = shadow_repo.join("objects/pack/ah-snapshot");
+        let mut command = Self::git_command();
+        command
+            .arg("pack-objects")
+            .arg("--revs")
+            .arg(&pack_prefix)
+            .current_dir(shadow_repo)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("LC_ALL", "C");
+        let mut child = command.spawn().map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to start Git snapshot object localization: {error}"
+            ))
+        })?;
+        let write_result = match child.stdin.as_mut() {
+            Some(stdin) => {
+                writeln!(stdin, "{commit_hash}").and_then(|()| writeln!(stdin, "^{head_commit}"))
+            }
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "git pack-objects stdin was unavailable",
+            )),
+        };
+        drop(child.stdin.take());
+        let output = child.wait_with_output().map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to wait for Git snapshot object localization: {error}"
+            ))
+        })?;
+        if !output.status.success() {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to localize Git snapshot objects: {} (git exited with {})",
+                String::from_utf8_lossy(&output.stderr).trim(),
+                output.status
+            )));
+        }
+        write_result.map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to provide Git snapshot object revisions: {error}"
+            ))
+        })?;
+        Ok(())
     }
 
     fn run_snapshot_staging_command(
@@ -1467,7 +1780,9 @@ impl FsSnapshotProvider for GitProvider {
         label: Option<&str>,
         options: SnapshotOptions,
     ) -> Result<SnapshotRef> {
-        let shadow_repo = self.ensure_shadow_repo(&ws.exec_path)?;
+        let shadow_path = self.shadow_repo_path(&ws.exec_path);
+        let _transaction_lock = self.acquire_shadow_transaction_lock(&shadow_path, || {})?;
+        let shadow_repo = self.ensure_shadow_repo_locked(&ws.exec_path, &shadow_path, || {})?;
         let commit_hash =
             self.create_snapshot_commit(&ws.exec_path, &shadow_repo, label, options)?;
 
@@ -1505,7 +1820,7 @@ impl FsSnapshotProvider for GitProvider {
 
         Ok(SnapshotRef {
             id: commit_hash,
-            label: label.map(|s| s.to_string()),
+            label: label.map(str::to_string),
             provider: self.kind(),
             meta,
         })
@@ -1813,6 +2128,7 @@ mod tests {
     use std::fs::{File, OpenOptions};
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     static GIT_TEST_LOG_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -1994,6 +2310,313 @@ mod tests {
         snapshot
     }
 
+    fn test_workspace(repo: &Path) -> PreparedWorkspace {
+        PreparedWorkspace {
+            exec_path: repo.to_path_buf(),
+            working_copy: WorkingCopyMode::InPlace,
+            provider: SnapshotProviderKind::Git,
+            cleanup_token: format!("git:inplace:{}", repo.display()),
+        }
+    }
+
+    fn assert_snapshot_connectivity(
+        log: &mut GitTestLog,
+        shadow_repo: &Path,
+        snapshot: &SnapshotRef,
+    ) {
+        log.git_success(
+            shadow_repo,
+            [
+                "fsck",
+                "--connectivity-only",
+                "--strict",
+                "--no-dangling",
+                snapshot.id.as_str(),
+            ],
+        );
+        let request_spec = format!("{}:recordings/copilot/request.json", snapshot.id);
+        let contents = log.git_success(shadow_repo, ["show", request_spec.as_str()]);
+        assert_eq!(
+            String::from_utf8_lossy(&contents.stdout),
+            "recorded request\n",
+            "snapshot contains incomplete request data; full log: {}",
+            log.path().display()
+        );
+    }
+
+    fn assert_snapshot_delta_is_shadow_owned(
+        log: &mut GitTestLog,
+        shadow_repo: &Path,
+        snapshots: &[&SnapshotRef],
+        new_blob_id: &str,
+        base_commit: &str,
+    ) {
+        let alternates = shadow_repo.join("objects/info/alternates");
+        let disabled_alternates = shadow_repo.join("objects/info/alternates.disabled");
+        std::fs::rename(&alternates, &disabled_alternates)
+            .expect("temporarily disable the primary object alternate");
+        log.record(format!(
+            "disabled primary alternate {}",
+            disabled_alternates.display()
+        ));
+
+        for snapshot in snapshots {
+            let commit_spec = format!("{}^{{commit}}", snapshot.id);
+            let tree_spec = format!("{}^{{tree}}", snapshot.id);
+            log.git_success(shadow_repo, ["cat-file", "-e", commit_spec.as_str()]);
+            log.git_success(shadow_repo, ["cat-file", "-e", tree_spec.as_str()]);
+
+            let snapshot_ref =
+                snapshot.meta.get("snapshot_ref").expect("retained snapshot ref metadata");
+            let ref_spec = format!("{snapshot_ref}^{{commit}}");
+            let resolved =
+                log.git_success(shadow_repo, ["rev-parse", "--verify", ref_spec.as_str()]);
+            assert_eq!(
+                String::from_utf8_lossy(&resolved.stdout).trim(),
+                snapshot.id,
+                "retained ref did not resolve to its shadow-owned commit; full log: {}",
+                log.path().display()
+            );
+        }
+
+        let blob_spec = format!("{new_blob_id}^{{blob}}");
+        log.git_success(shadow_repo, ["cat-file", "-e", blob_spec.as_str()]);
+        let base_lookup = log.run_git(shadow_repo, ["cat-file", "-e", base_commit]);
+        assert!(
+            !base_lookup.status.success(),
+            "the fixture must preserve the intentional alternate dependency for base history; full log: {}",
+            log.path().display()
+        );
+
+        std::fs::rename(&disabled_alternates, &alternates)
+            .expect("restore the primary object alternate");
+        log.record(format!(
+            "restored primary alternate {}",
+            alternates.display()
+        ));
+    }
+
+    #[test]
+    fn concurrent_shadow_initialization_is_atomic_across_provider_instances() {
+        let mut log = GitTestLog::new("git-shadow-initialization-atomic");
+        let temp = tempfile::tempdir().expect("create Git snapshot regression tempdir");
+        let repo = initialize_test_repo(temp.path(), &mut log);
+        let request = repo.join("recordings/copilot/request.json");
+        std::fs::create_dir_all(request.parent().expect("request parent"))
+            .expect("create recording directory");
+        write_test_file(&mut log, &request, "initial request\n");
+        log.git_success(&repo, ["add", "--all"]);
+        log.git_success(&repo, ["commit", "--quiet", "-m", "initial"]);
+        let base = log.git_success(&repo, ["rev-parse", "HEAD"]);
+        let base_commit = String::from_utf8_lossy(&base.stdout).trim().to_string();
+        write_test_file(&mut log, &request, "recorded request\n");
+        let hash = log.git_success(
+            &repo,
+            ["hash-object", "-w", "--", "recordings/copilot/request.json"],
+        );
+        let object_id = String::from_utf8_lossy(&hash.stdout).trim().to_string();
+        let primary_object = repo.join(".git/objects").join(&object_id[..2]).join(&object_id[2..]);
+        assert!(
+            primary_object.is_file(),
+            "expected loose primary object fixture; full log: {}",
+            log.path().display()
+        );
+
+        let shadow_root = temp.path().join("shadows");
+        let worktree_root = temp.path().join("worktrees");
+        let first_provider =
+            GitProvider::with_config(shadow_root.clone(), worktree_root.clone(), false);
+        let second_provider = GitProvider::with_config(shadow_root, worktree_root, false);
+        let shadow_repo = first_provider.shadow_repo_path(&repo);
+        let staging_root = shadow_repo.with_extension("transaction");
+        std::fs::create_dir_all(staging_root.join("stale"))
+            .expect("create stale transaction fixture");
+        std::fs::write(
+            staging_root.join("stale/marker"),
+            "abandoned initialization\n",
+        )
+        .expect("write stale transaction fixture");
+        let first_workspace = test_workspace(&repo);
+        let second_workspace = test_workspace(&repo);
+        let retained = SnapshotOptions::default().retained();
+
+        let log_path = log.path().to_path_buf();
+        let first_publish_log = log_path.clone();
+        let first_contention_log = log_path.clone();
+        let first_done_log = log_path.clone();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let (first_done_tx, first_done_rx) = mpsc::sync_channel(1);
+        let first = std::thread::spawn(move || {
+            let initialized = first_provider.ensure_shadow_repo_with_hooks(
+                &first_workspace.exec_path,
+                move || {
+                    ready_tx.send(()).unwrap_or_else(|error| {
+                        panic!(
+                            "failed to signal staged shadow: {error}; full log: {}",
+                            first_publish_log.display()
+                        )
+                    });
+                    release_rx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|error| {
+                        panic!(
+                            "timed out waiting to publish staged shadow: {error}; full log: {}",
+                            first_publish_log.display()
+                        )
+                    });
+                },
+                || {
+                    panic!(
+                        "the first initializer unexpectedly contended; full log: {}",
+                        first_contention_log.display()
+                    )
+                },
+            );
+            let result = initialized.and_then(|_| {
+                first_provider.snapshot_now_with_options(
+                    &first_workspace,
+                    Some("first concurrent initializer"),
+                    retained,
+                )
+            });
+            first_done_tx.send(result).unwrap_or_else(|error| {
+                panic!(
+                    "failed to report first snapshot result: {error}; full log: {}",
+                    first_done_log.display()
+                )
+            });
+        });
+        ready_rx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|error| {
+            panic!(
+                "first provider did not reach pre-publication: {error}; full log: {}",
+                log_path.display()
+            )
+        });
+        assert!(
+            !shadow_repo.exists(),
+            "the final shadow path was visible before complete publication; full log: {}",
+            log.path().display()
+        );
+
+        let second_publish_log = log_path.clone();
+        let second_contention_log = log_path.clone();
+        let second_done_log = log_path.clone();
+        let (contended_tx, contended_rx) = mpsc::sync_channel(1);
+        let (second_done_tx, second_done_rx) = mpsc::sync_channel(1);
+        let second = std::thread::spawn(move || {
+            let initialized = second_provider.ensure_shadow_repo_with_hooks(
+                &second_workspace.exec_path,
+                || {
+                    panic!(
+                        "the second provider attempted initialization; full log: {}",
+                        second_publish_log.display()
+                    )
+                },
+                move || {
+                    contended_tx.send(()).unwrap_or_else(|error| {
+                        panic!(
+                            "failed to signal lock contention: {error}; full log: {}",
+                            second_contention_log.display()
+                        )
+                    });
+                },
+            );
+            let result = initialized.and_then(|_| {
+                second_provider.snapshot_now_with_options(
+                    &second_workspace,
+                    Some("second concurrent initializer"),
+                    retained,
+                )
+            });
+            second_done_tx.send(result).unwrap_or_else(|error| {
+                panic!(
+                    "failed to report second snapshot result: {error}; full log: {}",
+                    second_done_log.display()
+                )
+            });
+        });
+        contended_rx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|error| {
+            panic!(
+                "second provider did not contend on the shadow lock: {error}; full log: {}",
+                log_path.display()
+            )
+        });
+        assert!(
+            !shadow_repo.exists(),
+            "the contending provider observed a partially initialized shadow; full log: {}",
+            log.path().display()
+        );
+        release_tx.send(()).unwrap_or_else(|error| {
+            panic!(
+                "failed to release atomic publication: {error}; full log: {}",
+                log_path.display()
+            )
+        });
+
+        let first_snapshot = first_done_rx
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap_or_else(|error| {
+                panic!(
+                    "first snapshot did not finish: {error}; full log: {}",
+                    log_path.display()
+                )
+            })
+            .unwrap_or_else(|error| {
+                panic!(
+                    "first snapshot failed: {error}; full log: {}",
+                    log_path.display()
+                )
+            });
+        let second_snapshot = second_done_rx
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap_or_else(|error| {
+                panic!(
+                    "second snapshot did not finish: {error}; full log: {}",
+                    log_path.display()
+                )
+            })
+            .unwrap_or_else(|error| {
+                panic!(
+                    "second snapshot failed: {error}; full log: {}",
+                    log_path.display()
+                )
+            });
+        first.join().unwrap_or_else(|_| {
+            panic!(
+                "first snapshot thread panicked; full log: {}",
+                log_path.display()
+            )
+        });
+        second.join().unwrap_or_else(|_| {
+            panic!(
+                "second snapshot thread panicked; full log: {}",
+                log_path.display()
+            )
+        });
+        log.record(format!(
+            "shadow_repo={}\nprimary_object={}\nfirst_snapshot={first_snapshot:?}\nsecond_snapshot={second_snapshot:?}",
+            shadow_repo.display(),
+            primary_object.display()
+        ));
+
+        assert!(shadow_repo.is_dir());
+        assert!(
+            !staging_root.exists(),
+            "completed initialization left its transaction directory behind; full log: {}",
+            log.path().display()
+        );
+        std::fs::remove_file(&primary_object).expect("remove dangling primary object");
+        assert!(!primary_object.exists());
+        assert_snapshot_delta_is_shadow_owned(
+            &mut log,
+            &shadow_repo,
+            &[&first_snapshot, &second_snapshot],
+            &object_id,
+            &base_commit,
+        );
+        assert_snapshot_connectivity(&mut log, &shadow_repo, &first_snapshot);
+        assert_snapshot_connectivity(&mut log, &shadow_repo, &second_snapshot);
+    }
+
     #[test]
     fn snapshot_staging_retry_is_bounded_and_returns_the_final_error() {
         let mut log = GitTestLog::new("git-staging-retry-bounded");
@@ -2090,6 +2713,23 @@ mod tests {
                 "SIGBUS must be retryable; full log: {}",
                 log.path().display()
             );
+
+            let mut wrong_step_sigbus_attempts = 0;
+            retry_snapshot_staging(|| {
+                wrong_step_sigbus_attempts += 1;
+                Err(GitStagingFailure {
+                    step: GitStagingStep::WriteTree,
+                    kind: GitStagingFailureKind::Command {
+                        status: sigbus,
+                        stderr: Vec::new(),
+                    },
+                })
+            })
+            .expect_err("SIGBUS outside git add must not be retried");
+            log.record(format!(
+                "wrong_step_sigbus_attempts={wrong_step_sigbus_attempts}"
+            ));
+            assert_eq!(wrong_step_sigbus_attempts, 1);
         }
     }
 
@@ -2314,7 +2954,9 @@ mod tests {
     /// Verifies Git invocations cannot spawn automatic maintenance helpers.
     #[test]
     fn test_git_command_disables_auto_maintenance() {
+        let mut log = GitTestLog::new("git-command-sanitizes-repository-environment");
         let command = GitProvider::git_command();
+        log.record(format!("command={command:?}"));
 
         assert_eq!(command.get_program().to_string_lossy(), "git");
 
@@ -2332,6 +2974,19 @@ mod tests {
             })
             .flatten();
         assert_eq!(terminal_prompt.as_deref(), Some("0"));
+
+        for variable in GIT_REPOSITORY_ENVIRONMENT {
+            let configured = command
+                .get_envs()
+                .find(|(key, _)| key == &std::ffi::OsStr::new(variable))
+                .map(|(_, value)| value);
+            assert_eq!(
+                configured,
+                Some(None),
+                "{variable} must be removed from every Git subprocess; full log: {}",
+                log.path().display()
+            );
+        }
     }
 
     #[test]

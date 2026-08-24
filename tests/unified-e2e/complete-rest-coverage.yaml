@@ -56,6 +56,11 @@ endpoints:
     scenarios: [complete-rest-m1-task-details-prompt-and-stop]
   - endpoint: GET /api/v1/tasks/{id}/events
     scenarios: [complete-rest-m1-task-details-prompt-and-stop]
+  - endpoint: GET /api/v1/tasks/{param}/budget
+    scenarios: [complete_rest_task_budget_reports_structured_spend_and_enforces_sdk_scope]
+  - endpoint: GET /api/v1/tasks/{param}/placements
+    scenarios:
+      [complete_rest_task_placements_reports_empty_and_structured_records_with_operator_auth]
   - endpoint: POST /api/v1/tasks/{id}/pause
     scenarios: [complete-rest-m2-pause-resume-task, complete-rest-m18-cli-blackbox-against-server]
   - endpoint: POST /api/v1/tasks/{id}/resume

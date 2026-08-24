@@ -59,7 +59,7 @@ use ah_rest_server::dependencies::DefaultServerDependencies;
 use ah_scenario_format::{Scenario, TimelineEvent, extract_prompt_from_input_content};
 use anyhow::{Context, Result};
 use futures::{FutureExt, StreamExt};
-use llm_api_proxy::scenario::tool_profiles::ToolProfiles;
+use llm_api_proxy::scenario::tool_profiles::{DeclaredTools, ToolProfiles};
 use rusqlite::{Connection, OpenFlags};
 use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
@@ -714,6 +714,20 @@ fn scenario_expected_tool_evidence(
     software: AgentSoftware,
     workspace_root: &Path,
 ) -> Result<Vec<ExpectedToolEvidence>> {
+    scenario_expected_tool_evidence_for_declared(
+        scenario_path,
+        software,
+        workspace_root,
+        &DeclaredTools::default(),
+    )
+}
+
+fn scenario_expected_tool_evidence_for_declared(
+    scenario_path: &Path,
+    software: AgentSoftware,
+    workspace_root: &Path,
+    declared_tools: &DeclaredTools,
+) -> Result<Vec<ExpectedToolEvidence>> {
     let scenario = Scenario::from_file(scenario_path)
         .with_context(|| format!("Failed to parse scenario {}", scenario_path.display()))?;
     let mut expected_tools = Vec::new();
@@ -726,11 +740,12 @@ fn scenario_expected_tool_evidence(
         .into_iter()
         .map(|tool| {
             let native_tool_name = profiles
-                .map_tool_call_with_id(
+                .map_tool_call_for_declared(
                     software,
                     &tool.tool_name,
                     &tool.args,
                     tool.tool_call_id.as_deref(),
+                    declared_tools,
                 )
                 .map(|call| call.name)
                 .unwrap_or_else(|| tool.tool_name.clone());
@@ -740,6 +755,93 @@ fn scenario_expected_tool_evidence(
             }
         })
         .collect())
+}
+
+/// Read the live tool catalog from a consolidated proxy request log.
+///
+/// Copilot can select a different native file-tool vocabulary per process, so
+/// its request is the only authoritative input to scenario-to-native mapping.
+/// Every tool-bearing request in one run must retain the same mapper-relevant
+/// names and argument keys; accepting catalog drift would make one expected
+/// sequence ambiguous.
+fn consistent_declared_tools_from_request_log(request_log: &Path) -> Result<DeclaredTools> {
+    let raw = std::fs::read_to_string(request_log)
+        .with_context(|| format!("Failed to read request log {}", request_log.display()))?;
+    let records = serde_json::Deserializer::from_str(&raw).into_iter::<serde_json::Value>();
+    let mut declared_tools = None;
+    let mut tool_bearing_request_count = 0usize;
+
+    for (record_index, record) in records.enumerate() {
+        let record = record.with_context(|| {
+            format!(
+                "Invalid JSON record {record_index} in request log {}",
+                request_log.display()
+            )
+        })?;
+        if record.get("type").and_then(serde_json::Value::as_str) != Some("request") {
+            continue;
+        }
+
+        // Consolidated logs put the normalized catalog at the record's top
+        // level even though the full provider payload is retained under
+        // `body`. Requests without a catalog are legitimate utility requests,
+        // but a present catalog must be structurally complete; silently
+        // dropping one malformed entry could select the wrong native contract.
+        let Some(tool_definitions) = record.get("tools") else {
+            continue;
+        };
+        let tool_definitions = tool_definitions.as_array().with_context(|| {
+            format!(
+                "Request record {record_index} in {} has a non-array tools catalog",
+                request_log.display()
+            )
+        })?;
+        if tool_definitions.is_empty() {
+            continue;
+        }
+        let mut catalog_names = HashSet::new();
+        for (tool_index, tool) in tool_definitions.iter().enumerate() {
+            let name = DeclaredTools::tool_entry_name(tool).with_context(|| {
+                format!(
+                    "Tool {tool_index} in request record {record_index} of {} has no callable name",
+                    request_log.display()
+                )
+            })?;
+            anyhow::ensure!(
+                catalog_names.insert(name),
+                "Request record {record_index} in {} declares duplicate tool {name:?}",
+                request_log.display(),
+            );
+        }
+
+        let observed = DeclaredTools::from_request_payload(&record);
+        anyhow::ensure!(
+            !observed.is_empty(),
+            "Request record {record_index} in {} has a non-empty catalog that produced no declared tools",
+            request_log.display(),
+        );
+        tool_bearing_request_count += 1;
+
+        if let Some(first) = declared_tools.as_ref() {
+            anyhow::ensure!(
+                first == &observed,
+                "Tool catalog changed within request log {} at tool-bearing request {}: \
+                 first={first:?}, observed={observed:?}",
+                request_log.display(),
+                tool_bearing_request_count,
+            );
+        } else {
+            declared_tools = Some(observed);
+        }
+    }
+
+    declared_tools.ok_or_else(|| {
+        anyhow::anyhow!(
+            "Request log {} contains no tool-bearing request; cannot derive the native Copilot \
+             scenario contract",
+            request_log.display()
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1707,6 +1809,13 @@ fn is_codex_concurrent_scenario(agent_name: &str, scenario_name: &str) -> bool {
     agent_name == "codex" && scenario_name == "codex_all_events.yaml"
 }
 
+fn requires_exact_tool_sequence(agent_name: &str, scenario_name: &str) -> bool {
+    matches!(
+        (agent_name, scenario_name),
+        ("opencode", "opencode_all_events.yaml") | ("copilot", "copilot_all_events.yaml")
+    )
+}
+
 fn assert_expected_tool_evidence(
     agent_name: &str,
     scenario_name: &str,
@@ -1742,7 +1851,7 @@ fn assert_expected_tool_evidence(
             expected_counts,
             observed_counts,
         );
-    } else if agent_name == "opencode" && scenario_name == "opencode_all_events.yaml" {
+    } else if requires_exact_tool_sequence(agent_name, scenario_name) {
         assert!(
             is_tool_sequence_exact(expected, observed),
             "[{}] {} tool evidence must exactly match expected scenario tool sequence.\n\
@@ -1782,7 +1891,7 @@ fn tool_evidence_satisfied(
         expected_counts.iter().all(|(tool, expected_count)| {
             observed_counts.get(tool).copied().unwrap_or_default() >= *expected_count
         })
-    } else if agent_name == "opencode" && scenario_name == "opencode_all_events.yaml" {
+    } else if requires_exact_tool_sequence(agent_name, scenario_name) {
         is_tool_sequence_exact(expected, observed)
     } else {
         is_tool_sequence_covered(expected, observed)
@@ -2040,10 +2149,22 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
     let working_dir = temp_dir.path().join("workspace");
     std::fs::create_dir_all(&working_dir)?;
     init_git_repo(&working_dir, config.software)?;
+    let expectation_workspace = if config.software == AgentSoftware::Copilot {
+        // Live-catalog reconciliation happens after the agent completes, but
+        // Copilot's write mapping consults the filesystem to distinguish a new
+        // path from an existing one. Keep an untouched copy of the initial
+        // workspace so expected names reflect mapping time, not final state.
+        let path = temp_dir.path().join("expectation-workspace");
+        std::fs::create_dir_all(&path)?;
+        init_git_repo(&path, config.software)?;
+        path
+    } else {
+        working_dir.clone()
+    };
     let scenario_prompt = first_scenario_user_prompt(&scenario_path)?;
-    let expected_tool_evidence =
-        scenario_expected_tool_evidence(&scenario_path, config.software, &working_dir)?;
-    let expected_native_tool_names = expected_tool_evidence
+    let mut expected_tool_evidence =
+        scenario_expected_tool_evidence(&scenario_path, config.software, &expectation_workspace)?;
+    let mut expected_native_tool_names = expected_tool_evidence
         .iter()
         .map(|tool| tool.native_tool_name.clone())
         .collect::<Vec<_>>();
@@ -2484,6 +2605,30 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         rest_terminal_status,
     );
 
+    // Copilot selects either `apply_patch` or `create`/`edit` per live process.
+    // The static profile used before launch is only a fallback; once the real
+    // request exists, derive the exact ordered contract through the same
+    // request-aware mapper that generated the proxy responses.
+    if config.software == AgentSoftware::Copilot {
+        let declared_tools = consistent_declared_tools_from_request_log(&request_log)?;
+        expected_tool_evidence = scenario_expected_tool_evidence_for_declared(
+            &scenario_path,
+            config.software,
+            &expectation_workspace,
+            &declared_tools,
+        )?;
+        expected_native_tool_names = expected_tool_evidence
+            .iter()
+            .map(|tool| tool.native_tool_name.clone())
+            .collect();
+        tracing::info!(
+            "[{}] Live Copilot request declares {:?}; exact scenario projection is {:?}",
+            config.name,
+            declared_tools,
+            expected_tool_evidence,
+        );
+    }
+
     let mut type_counts: BTreeMap<&str, usize> = BTreeMap::new();
     for ev in &events {
         *type_counts.entry(event_type(ev)).or_default() += 1;
@@ -2613,6 +2758,13 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         // agreement. When a tool-event source lands, the AHR will carry tool
         // events and the REAL assertion below fires automatically.
         if ahr_tool_names.is_empty() {
+            anyhow::ensure!(
+                config.software != AgentSoftware::Copilot,
+                "[{}] Copilot produced zero AHR tool events for exact live-catalog contract {:?}; \
+                 the OpenAI-chat proxy bridge must record every served tool call",
+                config.name,
+                expected_native_tool_names,
+            );
             let test_name = ci_skip_tracker::current_test_name();
             let reason = format!(
                 "[blocked] {name}: ScenarioExpectation AHR agreement not asserted — the real agent \
@@ -4604,6 +4756,402 @@ fn opencode_all_events_expected_tool_sequence_has_nine_native_tools() {
         vec![
             "glob", "read", "grep", "read", "write", "edit", "edit", "bash", "bash",
         ]
+    );
+}
+
+#[test]
+fn copilot_all_events_expected_tool_sequence_follows_live_catalog() {
+    fn tool_definition(name: &str) -> serde_json::Value {
+        let (property_names, required): (&[&str], &[&str]) = match name {
+            "bash" => (
+                &[
+                    "command",
+                    "description",
+                    "shellId",
+                    "mode",
+                    "detach",
+                    "initial_wait",
+                ],
+                &["command", "description"],
+            ),
+            "view" => (&["path", "view_range", "forceReadLargeFiles"], &["path"]),
+            "create" => (&["path", "file_text"], &["path", "file_text"]),
+            "edit" => (&["path", "old_str", "new_str"], &["path"]),
+            "grep" => (
+                &[
+                    "pattern",
+                    "paths",
+                    "glob",
+                    "type",
+                    "-i",
+                    "-n",
+                    "-A",
+                    "-B",
+                    "-C",
+                    "multiline",
+                    "output_mode",
+                    "head_limit",
+                ],
+                &["pattern"],
+            ),
+            _ => (&[], &[]),
+        };
+        let properties = property_names
+            .iter()
+            .map(|name| ((*name).to_string(), serde_json::json!({ "type": "string" })))
+            .collect::<serde_json::Map<_, _>>();
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": name,
+                "parameters": {
+                    "type": "object",
+                    "properties": properties,
+                    "required": required,
+                }
+            }
+        })
+    }
+
+    fn request_record(request_id: &str, tool_names: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "type": "request",
+            "request_id": request_id,
+            "tools": tool_names.iter().map(|name| tool_definition(name)).collect::<Vec<_>>()
+        })
+    }
+
+    fn mapped_calls(
+        scenario_path: &Path,
+        workspace_root: &Path,
+        declared: &DeclaredTools,
+    ) -> Vec<llm_api_proxy::scenario::ToolCall> {
+        let scenario = Scenario::from_file(scenario_path).expect("parse Copilot scenario");
+        let mut scenario_tools = Vec::new();
+        for tagged in &scenario.timeline {
+            collect_expected_tool_uses_from_event(&tagged.event, &mut scenario_tools);
+        }
+        let profiles = ToolProfiles::with_workspace_root(workspace_root);
+        scenario_tools
+            .into_iter()
+            .map(|tool| {
+                profiles
+                    .map_tool_call_for_declared(
+                        AgentSoftware::Copilot,
+                        &tool.tool_name,
+                        &tool.args,
+                        tool.tool_call_id.as_deref(),
+                        declared,
+                    )
+                    .unwrap_or_else(|| panic!("Copilot tool {:?} must map", tool.tool_name))
+            })
+            .collect()
+    }
+
+    fn argument_keys(call: &llm_api_proxy::scenario::ToolCall) -> Vec<&str> {
+        let mut keys = call.args.keys().map(String::as_str).collect::<Vec<_>>();
+        keys.sort_unstable();
+        keys
+    }
+
+    let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+    let workspace = temp_dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("create pristine Copilot workspace");
+    init_git_repo(&workspace, AgentSoftware::Copilot).expect("seed pristine Copilot workspace");
+    assert!(
+        !workspace.join("src/strings.rs").exists(),
+        "the projection fixture must precede the scenario's file creation"
+    );
+    let request_log = temp_dir.path().join("copilot-requests.jsonl");
+    // Exact tool-name catalog in the captured 1.0.48 consolidated request log;
+    // the mapper-relevant bash/create/edit keys above mirror its schemas.
+    // Keeping the full name list here grounds every create/edit-era valid-tool
+    // addition in an observed declaration rather than speculation.
+    let create_edit_catalog = [
+        "bash",
+        "write_bash",
+        "read_bash",
+        "stop_bash",
+        "list_bash",
+        "view",
+        "create",
+        "edit",
+        "web_fetch",
+        "report_intent",
+        "fetch_copilot_cli_documentation",
+        "skill",
+        "sql",
+        "read_agent",
+        "list_agents",
+        "grep",
+        "glob",
+        "task",
+    ];
+    let records = [
+        request_record("req-1", &create_edit_catalog),
+        serde_json::json!({ "type": "response", "request_id": "req-1" }),
+        request_record("req-2", &create_edit_catalog),
+    ];
+    let raw = records
+        .iter()
+        .map(serde_json::to_string_pretty)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .expect("serialize request records")
+        .join("\n");
+    std::fs::write(&request_log, raw).expect("write consolidated request log");
+
+    let declared = consistent_declared_tools_from_request_log(&request_log)
+        .expect("parse stable live Copilot catalog");
+    let scenario_path = scenarios_dir().join("copilot_all_events.yaml");
+    let create_edit_calls = mapped_calls(&scenario_path, &workspace, &declared);
+    let create_edit_names =
+        create_edit_calls.iter().map(|call| call.name.as_str()).collect::<Vec<_>>();
+
+    let apply_patch_declared = DeclaredTools::from_names(["bash", "view", "apply_patch", "rg"]);
+    let apply_patch_calls = mapped_calls(&scenario_path, &workspace, &apply_patch_declared);
+    let apply_patch_names =
+        apply_patch_calls.iter().map(|call| call.name.as_str()).collect::<Vec<_>>();
+
+    let create_edit_argument_keys = create_edit_calls.iter().map(argument_keys).collect::<Vec<_>>();
+    let apply_patch_argument_keys = apply_patch_calls.iter().map(argument_keys).collect::<Vec<_>>();
+
+    let _log = write_test_log(
+        "copilot_all_events_expected_tool_sequence_follows_live_catalog",
+        &format!(
+            "declared={declared:?}\ncreate_edit={create_edit_names:?}\n\
+             create_edit_argument_keys={create_edit_argument_keys:?}\n\
+             apply_patch={apply_patch_names:?}\n\
+             apply_patch_argument_keys={apply_patch_argument_keys:?}\n"
+        ),
+    );
+
+    assert_eq!(
+        create_edit_names,
+        vec![
+            "bash", "view", "bash", "view", "bash", "edit", "edit", "bash", "bash",
+        ],
+        "the captured create/edit catalog must produce one exact ordered contract"
+    );
+    assert_eq!(
+        apply_patch_names,
+        vec![
+            "bash",
+            "view",
+            "bash",
+            "view",
+            "apply_patch",
+            "apply_patch",
+            "apply_patch",
+            "bash",
+            "bash",
+        ],
+        "an apply_patch catalog must retain its exact ordered contract"
+    );
+
+    assert_eq!(
+        create_edit_argument_keys[4],
+        vec!["command", "description", "mode"],
+        "a pristine-workspace create must use the parent-safe shell schema"
+    );
+    let create_command = create_edit_calls[4]
+        .args
+        .get("command")
+        .and_then(serde_yaml::Value::as_str)
+        .expect("parent-safe create command");
+    assert!(
+        create_command.contains("path.parent.mkdir(parents=True, exist_ok=True)")
+            && create_command.contains("path.write_bytes"),
+        "the pristine-workspace write must create parents and preserve bytes"
+    );
+    for edit_call in &create_edit_calls[5..=6] {
+        assert_eq!(
+            argument_keys(edit_call),
+            vec!["new_str", "old_str", "path"],
+            "captured edit calls must use Copilot's declared structured schema"
+        );
+        assert!(
+            edit_call
+                .args
+                .get("path")
+                .and_then(serde_yaml::Value::as_str)
+                .is_some_and(|path| Path::new(path).is_absolute()),
+            "Copilot edit paths must be absolute"
+        );
+        assert!(!edit_call.args.contains_key("input"));
+    }
+    for (index, patch_call) in apply_patch_calls[4..=6].iter().enumerate() {
+        assert_eq!(
+            argument_keys(patch_call),
+            vec!["input"],
+            "apply_patch must retain its freeform input schema"
+        );
+        let patch = patch_call
+            .args
+            .get("input")
+            .and_then(serde_yaml::Value::as_str)
+            .expect("apply_patch input");
+        let expected_directive = if index == 0 {
+            "*** Add File:"
+        } else {
+            "*** Update File:"
+        };
+        assert!(
+            patch.contains(expected_directive),
+            "apply_patch call {index} must use {expected_directive}: {patch}"
+        );
+    }
+}
+
+#[test]
+fn copilot_request_log_rejects_tool_catalog_drift() {
+    let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+    let request_log = temp_dir.path().join("copilot-drifted-requests.jsonl");
+    let record = |request_id: &str, file_tool: &str| {
+        serde_json::json!({
+            "type": "request",
+            "request_id": request_id,
+            "tools": [
+                { "type": "function", "function": { "name": "bash" } },
+                { "type": "function", "function": { "name": file_tool } }
+            ]
+        })
+    };
+    let raw = [record("req-1", "apply_patch"), record("req-2", "edit")]
+        .iter()
+        .map(serde_json::to_string_pretty)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .expect("serialize drifted request records")
+        .join("\n");
+    std::fs::write(&request_log, raw).expect("write drifted request log");
+
+    let error = consistent_declared_tools_from_request_log(&request_log)
+        .expect_err("a run with multiple native contracts must fail");
+    let message = format!("{error:#}");
+    let _log = write_test_log(
+        "copilot_request_log_rejects_tool_catalog_drift",
+        &format!("error={message}\n"),
+    );
+
+    assert!(
+        message.contains("Tool catalog changed within request log"),
+        "failure must identify ambiguous within-run catalog drift: {message}"
+    );
+}
+
+#[test]
+fn copilot_request_log_rejects_argument_schema_drift() {
+    let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+    let request_log = temp_dir.path().join("copilot-schema-drift-requests.jsonl");
+    let record = |request_id: &str, edit_properties: &[&str]| {
+        let properties = edit_properties
+            .iter()
+            .map(|name| ((*name).to_string(), serde_json::json!({ "type": "string" })))
+            .collect::<serde_json::Map<_, _>>();
+        serde_json::json!({
+            "type": "request",
+            "request_id": request_id,
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "edit",
+                    "parameters": { "type": "object", "properties": properties }
+                }
+            }]
+        })
+    };
+    let raw = [
+        record("req-1", &["path", "old_str", "new_str"]),
+        record("req-2", &["path", "old_string", "new_string"]),
+    ]
+    .iter()
+    .map(serde_json::to_string_pretty)
+    .collect::<std::result::Result<Vec<_>, _>>()
+    .expect("serialize schema-drifted request records")
+    .join("\n");
+    std::fs::write(&request_log, raw).expect("write schema-drifted request log");
+
+    let error = consistent_declared_tools_from_request_log(&request_log)
+        .expect_err("a run whose declared argument keys drift must fail");
+    let message = format!("{error:#}");
+    let _log = write_test_log(
+        "copilot_request_log_rejects_argument_schema_drift",
+        &format!("error={message}\n"),
+    );
+
+    assert!(
+        message.contains("Tool catalog changed within request log"),
+        "failure must identify mapper-relevant argument-schema drift: {message}"
+    );
+}
+
+#[test]
+fn copilot_request_log_rejects_malformed_tool_catalog() {
+    let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+    let request_log = temp_dir.path().join("copilot-malformed-requests.jsonl");
+    let raw = serde_json::to_string_pretty(&serde_json::json!({
+        "type": "request",
+        "request_id": "req-malformed",
+        "tools": [
+            { "type": "function", "function": { "name": "bash" } },
+            { "type": "function", "function": { "parameters": { "type": "object" } } }
+        ]
+    }))
+    .expect("serialize malformed request record");
+    std::fs::write(&request_log, raw).expect("write malformed request log");
+
+    let error = consistent_declared_tools_from_request_log(&request_log)
+        .expect_err("a malformed non-empty catalog must not be partially accepted");
+    let message = format!("{error:#}");
+    let _log = write_test_log(
+        "copilot_request_log_rejects_malformed_tool_catalog",
+        &format!("error={message}\n"),
+    );
+
+    assert!(
+        message.contains("has no callable name"),
+        "failure must identify the malformed catalog entry: {message}"
+    );
+}
+
+#[test]
+fn expected_tool_evidence_rejects_extra_copilot_tool_events() {
+    let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+    let scenario_path = scenarios_dir().join("copilot_all_events.yaml");
+    let declared = DeclaredTools::from_names(["bash", "view", "create", "edit", "grep"]);
+    let expected = scenario_expected_tool_evidence_for_declared(
+        &scenario_path,
+        AgentSoftware::Copilot,
+        temp_dir.path(),
+        &declared,
+    )
+    .expect("map exact Copilot contract")
+    .into_iter()
+    .map(|tool| tool.native_tool_name)
+    .collect::<Vec<_>>();
+    let mut observed = expected.clone();
+    observed.insert(5, "view".to_string());
+
+    let result = std::panic::catch_unwind(|| {
+        assert_expected_tool_evidence(
+            "copilot",
+            "copilot_all_events.yaml",
+            "AHR",
+            &expected,
+            &observed,
+        );
+    });
+    let _log = write_test_log(
+        "expected_tool_evidence_rejects_extra_copilot_tool_events",
+        &format!(
+            "expected={expected:?}\nobserved={observed:?}\nrejected={}",
+            result.is_err()
+        ),
+    );
+
+    assert!(
+        !tool_evidence_satisfied("copilot", "copilot_all_events.yaml", &expected, &observed,)
+            && result.is_err(),
+        "Copilot all-events agreement must reject extra AHR tool events"
     );
 }
 

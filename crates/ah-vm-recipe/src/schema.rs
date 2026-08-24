@@ -113,6 +113,12 @@ pub struct Recipe {
     #[serde(default, skip_serializing_if = "StageGroup::is_empty")]
     pub layer4: StageGroup,
 
+    /// `[layer3_source]` — optional project-source provisioning boundary.
+    /// Recipes that omit this block retain the historical behavior where
+    /// every stage share is provisioned before the stage runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer3_source: Option<Layer3Source>,
+
     /// `[output]` — tagging / retention / publication.
     pub output: Output,
 
@@ -128,6 +134,40 @@ pub struct StageGroup {
     /// `[[layerN.stage]]` — ordered stages in this layer.
     #[serde(default, rename = "stage", skip_serializing_if = "Vec::is_empty")]
     pub stages: Vec<Stage>,
+}
+
+/// Provider-neutral Layer-3 project-source provisioning contract.
+///
+/// The contract is deliberately independent of Docker. VM and cloud planners
+/// can execute the same stage graph with a normal read-only source share,
+/// while OCI lowering uses the declared boundary to place dependency inputs
+/// before the expensive warmup and the bounded checkout seed afterward.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Layer3Source {
+    /// Provisioning strategy. New strategies must be implemented explicitly
+    /// by every lowering and cache-identity path before they can parse.
+    pub strategy: Layer3SourceStrategy,
+
+    /// Tag of the read-only `host = "."` project share being provisioned.
+    pub share: String,
+
+    /// Absolute guest-local checkout destination retained in the Layer-3
+    /// image. Build products are written here, never into the host checkout.
+    pub destination: String,
+
+    /// Name of the last stage that belongs to the dependency-only warmup.
+    /// The bounded tracked checkout seed is provisioned immediately after it.
+    pub warmup_through: String,
+}
+
+/// Supported Layer-3 source provisioning strategies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Layer3SourceStrategy {
+    /// Copy declared dependency inputs first, run the warmup stages, then
+    /// materialize a bounded self-contained Git checkout seed.
+    DependencyFirst,
 }
 
 impl StageGroup {
@@ -714,6 +754,18 @@ impl Recipe {
         &self.layer4.stages
     }
 
+    /// Index of the final dependency-only warmup stage when
+    /// `[layer3_source]` is enabled.
+    ///
+    /// [`Recipe::validate`] guarantees that a configured stage exists, so a
+    /// missing index here can only arise from an unvalidated in-memory recipe.
+    pub fn layer3_source_warmup_index(&self) -> Option<usize> {
+        let source = self.layer3_source.as_ref()?;
+        self.layer3_stages()
+            .iter()
+            .position(|stage| stage.name == source.warmup_through)
+    }
+
     /// Provider-neutral stage graph in execution order: Layer 3, then Layer 4.
     pub fn execution_stages(&self) -> Vec<&Stage> {
         self.layer3_stages().iter().chain(self.layer4_stages()).collect()
@@ -776,6 +828,8 @@ impl Recipe {
                     .to_string(),
             ));
         }
+
+        validate_layer3_source(self)?;
 
         // Stage names unique.
         let mut seen = std::collections::HashSet::new();
@@ -959,6 +1013,163 @@ impl Recipe {
             self.stages.iter().map(|stage| ("stage", stage)).collect()
         }
     }
+}
+
+fn validate_layer3_source(recipe: &Recipe) -> Result<(), RecipeError> {
+    let Some(source) = recipe.layer3_source.as_ref() else {
+        return Ok(());
+    };
+
+    match source.strategy {
+        Layer3SourceStrategy::DependencyFirst => {}
+    }
+
+    if !is_valid_share_tag(&source.share) {
+        return Err(RecipeError::Validation(format!(
+            "[layer3_source].share = '{}' must be a single-line identifier drawn from [A-Za-z0-9._-]",
+            source.share
+        )));
+    }
+    validate_layer3_checkout_destination(&source.destination)?;
+
+    let stages = recipe.layer3_stages();
+    let Some(warmup_index) = stages.iter().position(|stage| stage.name == source.warmup_through)
+    else {
+        return Err(RecipeError::Validation(format!(
+            "[layer3_source].warmup_through references missing Layer-3 stage '{}'",
+            source.warmup_through
+        )));
+    };
+
+    // VM lowering evaluates `only_if` against its runtime expression context,
+    // while OCI lowering currently emits every stage. Accepting a conditional
+    // dependency-first graph would therefore move the checkout boundary or
+    // run different finalization steps depending on the provider.
+    if let Some(stage) = stages[..=warmup_index].iter().find(|stage| stage.only_if.is_some()) {
+        return Err(RecipeError::Validation(format!(
+            "stage '{}': dependency-first recipes do not support only_if before the checkout boundary until every provider lowering implements identical conditional-stage semantics",
+            stage.name
+        )));
+    }
+
+    let warmup_stage = &stages[warmup_index];
+    if !warmup_stage.shares.iter().any(|share| share.tag == source.share) {
+        return Err(RecipeError::Validation(format!(
+            "[layer3_source].share '{}' must be declared by warmup stage '{}'",
+            source.share, source.warmup_through
+        )));
+    }
+
+    // The dependency-first prefix is deliberately hermetic. Its only host
+    // input is the provider-materialized, read-only bounded dependency
+    // context. Host files are copied into Docker layers/VMs and secrets have
+    // no provider-neutral non-persistent lowering, so both fail closed here.
+    for stage in &stages[..=warmup_index] {
+        if !stage.host_files.is_empty() {
+            return Err(RecipeError::Validation(format!(
+                "stage '{}': dependency-first warmup stages may not declare [[stage.host_file]]",
+                stage.name
+            )));
+        }
+        if !stage.secrets.is_empty() {
+            return Err(RecipeError::Validation(format!(
+                "stage '{}': dependency-first warmup stages may not declare [[stage.secret]] without a provider-neutral non-persistent secret lowering",
+                stage.name
+            )));
+        }
+        for share in &stage.shares {
+            if share.tag != source.share || share.host != "." || share.mode != "ro" {
+                return Err(RecipeError::Validation(format!(
+                    "stage '{}': dependency-first warmup stages may only declare the bounded read-only share '{}' (host = \".\", mode = \"ro\")",
+                    stage.name, source.share
+                )));
+            }
+        }
+    }
+
+    let mut matching_share_count = 0usize;
+    for stage in recipe.execution_stages() {
+        for share in &stage.shares {
+            if share.tag != source.share {
+                continue;
+            }
+            matching_share_count += 1;
+            if share.host != "." || share.mode != "ro" {
+                return Err(RecipeError::Validation(format!(
+                    "[layer3_source].share '{}' must use host = \".\" and mode = \"ro\" in stage '{}'",
+                    source.share, stage.name
+                )));
+            }
+        }
+    }
+    if matching_share_count == 0 {
+        return Err(RecipeError::Validation(format!(
+            "[layer3_source].share '{}' is not declared by a Layer-3 stage",
+            source.share
+        )));
+    }
+
+    if stages[..=warmup_index].iter().all(|stage| stage.cache_key_inputs.is_empty()) {
+        return Err(RecipeError::Validation(format!(
+            "[layer3_source] dependency-first warmup through '{}' requires at least one declared cache_key_inputs entry",
+            source.warmup_through
+        )));
+    }
+    if warmup_index + 1 >= stages.len() {
+        return Err(RecipeError::Validation(format!(
+            "[layer3_source].warmup_through '{}' must be followed by at least one Layer-3 stage that verifies or finalizes the materialized checkout",
+            source.warmup_through
+        )));
+    }
+
+    Ok(())
+}
+
+fn validate_layer3_checkout_destination(destination: &str) -> Result<(), RecipeError> {
+    let path = Path::new(destination);
+    if !path.is_absolute()
+        || destination.contains('\\')
+        || destination.contains("//")
+        || destination.ends_with('/')
+        || destination.chars().any(char::is_control)
+        || path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::CurDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(RecipeError::Validation(format!(
+            "[layer3_source].destination = '{destination}' must be a normalized absolute POSIX path"
+        )));
+    }
+
+    if matches!(
+        destination,
+        "/" | "/bin"
+            | "/boot"
+            | "/dev"
+            | "/etc"
+            | "/home"
+            | "/mnt"
+            | "/nix"
+            | "/opt"
+            | "/proc"
+            | "/root"
+            | "/run"
+            | "/sbin"
+            | "/sys"
+            | "/tmp"
+            | "/usr"
+            | "/var"
+            | "/workspaces"
+    ) {
+        return Err(RecipeError::Validation(format!(
+            "[layer3_source].destination = '{destination}' is too broad for a disposable project checkout"
+        )));
+    }
+
+    Ok(())
 }
 
 fn validate_base_flavor(base: &BaseRef) -> Result<(), RecipeError> {
@@ -1225,6 +1436,53 @@ fn is_permitted_host_file_dest(dest: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::any::Any;
+    use std::fs::File;
+    use std::io::Write as _;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn run_logged_schema_test(name: &str, test: impl FnOnce(&mut File) -> anyhow::Result<()>) {
+        let log_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-vm-recipe/schema");
+        fs::create_dir_all(&log_root).expect("create M68 schema test log directory");
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before Unix epoch")
+            .as_nanos();
+        let log_path = log_root.join(format!("{name}-{}-{nonce}.log", std::process::id()));
+        let mut log = File::create(&log_path).expect("create M68 schema test log");
+        match catch_unwind(AssertUnwindSafe(|| test(&mut log))) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                writeln!(log, "failure={error:#}").ok();
+                log.flush().ok();
+                let bytes = fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+                panic!(
+                    "{error:#}; full test log: {} ({bytes} bytes)",
+                    log_path.display()
+                );
+            }
+            Err(payload) => {
+                let message = schema_panic_message(payload.as_ref()).to_string();
+                writeln!(log, "panic={message}").ok();
+                log.flush().ok();
+                let bytes = fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+                panic!(
+                    "{message}; full test log: {} ({bytes} bytes)",
+                    log_path.display()
+                );
+            }
+        }
+    }
+
+    fn schema_panic_message(payload: &(dyn Any + Send)) -> &str {
+        payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic payload")
+    }
 
     /// The full agent-harbor example from
     /// `specs/Public/Project-VM-Recipes.md §"Complete example: agent-harbor"`.
@@ -2764,5 +3022,149 @@ tags = ["latest"]
                 "{layer_name} diagnostic exposed the raw payload: {message:?}"
             );
         }
+    }
+
+    const M68_SOURCE_RECIPE: &str = r#"
+[recipe]
+name = "m68-schema"
+description = "dependency-first schema fixture"
+output_image_pattern = "m68-{project}"
+
+[base]
+kind = "devcontainer"
+image = "alpine:3.22"
+family = "linux-ubuntu-24.04"
+
+[[stage]]
+name = "warmup"
+script = "warmup.sh"
+cache_key_inputs = ["deps.lock"]
+
+[[stage.share]]
+host = "."
+tag = "workspace"
+mode = "ro"
+
+[[stage]]
+name = "finalize"
+script = "finalize.sh"
+
+[[stage.share]]
+host = "."
+tag = "workspace"
+mode = "ro"
+
+[layer3_source]
+strategy = "dependency-first"
+share = "workspace"
+destination = "/workspaces/m68"
+warmup_through = "warmup"
+
+[output]
+tags = ["latest"]
+"#;
+
+    #[test]
+    fn dependency_first_schema_validates_boundary_and_portable_paths() {
+        run_logged_schema_test("dependency-first-schema", |log| {
+            let recipe = Recipe::from_str(M68_SOURCE_RECIPE)?;
+            writeln!(log, "valid={recipe:#?}")?;
+            anyhow::ensure!(
+                recipe.layer3_source_warmup_index() == Some(0),
+                "valid dependency-first boundary resolved to wrong stage"
+            );
+
+            let invalid_cases = [
+                (
+                    "unknown strategy",
+                    M68_SOURCE_RECIPE.replace("dependency-first", "future-strategy"),
+                    "unknown variant",
+                ),
+                (
+                    "relative destination",
+                    M68_SOURCE_RECIPE.replace("/workspaces/m68", "workspaces/m68"),
+                    "normalized absolute POSIX path",
+                ),
+                (
+                    "backslash destination",
+                    M68_SOURCE_RECIPE.replace("/workspaces/m68", r"/workspaces/m68\\host"),
+                    "normalized absolute POSIX path",
+                ),
+                (
+                    "double slash destination",
+                    M68_SOURCE_RECIPE.replace("/workspaces/m68", "/workspaces//m68"),
+                    "normalized absolute POSIX path",
+                ),
+                (
+                    "broad destination",
+                    M68_SOURCE_RECIPE.replace("/workspaces/m68", "/workspaces"),
+                    "too broad",
+                ),
+                (
+                    "missing warmup stage",
+                    M68_SOURCE_RECIPE.replace(
+                        "warmup_through = \"warmup\"",
+                        "warmup_through = \"missing\"",
+                    ),
+                    "missing Layer-3 stage",
+                ),
+                (
+                    "wrong share host",
+                    M68_SOURCE_RECIPE.replacen("host = \".\"", "host = \"../host\"", 1),
+                    "bounded read-only share",
+                ),
+                (
+                    "missing dependency inputs",
+                    M68_SOURCE_RECIPE.replace(
+                        "cache_key_inputs = [\"deps.lock\"]",
+                        "cache_key_inputs = []",
+                    ),
+                    "requires at least one declared cache_key_inputs",
+                ),
+                (
+                    "provider-specific conditional stage",
+                    M68_SOURCE_RECIPE.replace(
+                        "cache_key_inputs = [\"deps.lock\"]",
+                        "only_if = 'arch == \"x86_64\"'\ncache_key_inputs = [\"deps.lock\"]",
+                    ),
+                    "dependency-first recipes do not support only_if before the checkout boundary",
+                ),
+                (
+                    "no post-warmup stage",
+                    M68_SOURCE_RECIPE.replace(
+                        "warmup_through = \"warmup\"",
+                        "warmup_through = \"finalize\"",
+                    ),
+                    "must be followed by at least one Layer-3 stage",
+                ),
+                (
+                    "pre-warmup host file",
+                    M68_SOURCE_RECIPE.replace(
+                        "[[stage]]\nname = \"finalize\"",
+                        "[[stage.host_file]]\nsource = \"host-secret\"\ndest = \"/tmp/host-secret\"\n\n[[stage]]\nname = \"finalize\"",
+                    ),
+                    "may not declare [[stage.host_file]]",
+                ),
+                (
+                    "pre-warmup extra share",
+                    M68_SOURCE_RECIPE.replace(
+                        "[[stage]]\nname = \"finalize\"",
+                        "[[stage.share]]\nhost = \"../host\"\ntag = \"extra\"\nmode = \"ro\"\n\n[[stage]]\nname = \"finalize\"",
+                    ),
+                    "may only declare the bounded read-only share",
+                ),
+            ];
+            for (label, toml, expected) in invalid_cases {
+                let error = Recipe::from_str(&toml)
+                    .expect_err("invalid dependency-first recipe unexpectedly parsed")
+                    .to_string();
+                writeln!(log, "case={label}\nerror={error}")?;
+                anyhow::ensure!(
+                    error.contains(expected),
+                    "{label} produced unexpected error: {error}"
+                );
+            }
+            Ok(())
+        });
     }
 }

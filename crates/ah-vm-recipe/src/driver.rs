@@ -28,15 +28,23 @@ use ah_vm::{
 use anyhow::Context as _;
 
 use crate::cache::{
-    CacheInputs, CacheKey, CacheStageScope, ImageCache, compute_cache_key_for_scope,
-    compute_per_stage_cache_keys_for_scope,
+    CacheInputs, CacheKey, CacheStageScope, ImageCache,
+    compute_cache_key_for_scope_with_source_plan,
+    compute_per_stage_cache_keys_for_scope_with_source_plan,
 };
 use crate::docker::{
-    AGENT_HARBOR_CACHE_KEY_LABEL, DockerBuildOptions, build_devcontainer_image,
+    AGENT_HARBOR_CACHE_KEY_LABEL, DockerBuildOptions, build_devcontainer_image_with_source_plan,
     find_devcontainer_image_by_cache_key, materialize_stage_share_context,
 };
 use crate::expr::{Context as ExprContext, Expr};
-use crate::schema::{BaseFlavor, BaseKind, Recipe, Stage, StageShare};
+use crate::git_seed::{
+    Layer3SourcePlan, capture_layer3_source_plan, materialize_layer3_dependency_context_from_plan,
+};
+use crate::schema::{BaseFlavor, BaseKind, Layer3Source, Recipe, Stage, StageShare};
+
+const LAYER3_DEPENDENCY_GUEST_CONTEXT: &str = "/tmp/ah-layer3-dependency-context";
+const LAYER3_CHECKOUT_GUEST_CARRIER: &str = "/tmp/ah-layer3-checkout-carrier";
+const LAYER3_CHECKOUT_HOST_CARRIER: &str = "_ah_internal_checkout_carrier";
 
 /// Build-time options.
 #[derive(Clone, Debug, Default)]
@@ -342,6 +350,16 @@ struct DevcontainerCacheRecovery<'a> {
     full_tag: &'a str,
 }
 
+struct DevcontainerBuildRequest<'a> {
+    recipe: &'a Recipe,
+    recipe_root: PathBuf,
+    opts: &'a BuildOptions,
+    cache_key: CacheKey,
+    stage_cache_keys: Vec<(usize, CacheKey)>,
+    base_image_digest: String,
+    source_plan: Option<&'a Layer3SourcePlan>,
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 struct BuildReport {
     schema_version: u32,
@@ -579,6 +597,16 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             backend: self.backend_id.clone(),
         };
 
+        // Freeze both the dependency bytes and checkout/dirty carrier before
+        // cache identity is observed. Later provider materialization reads the
+        // frozen snapshot, never the live worktree.
+        let source_plan = recipe
+            .layer3_source
+            .as_ref()
+            .map(|_| capture_layer3_source_plan(recipe, &recipe_root))
+            .transpose()
+            .context("freeze dependency-first Layer-3 source plan")?;
+
         // 2. Compute cache key.
         let cache_inputs = CacheInputs {
             recipe,
@@ -591,12 +619,20 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             expr_context: &expr_context,
         };
         let cache_scope = cache_scope_for_build_target(opts.target);
-        let cache_key = compute_cache_key_for_scope(&cache_inputs, cache_scope)?;
+        let cache_key = compute_cache_key_for_scope_with_source_plan(
+            &cache_inputs,
+            cache_scope,
+            source_plan.as_ref(),
+        )?;
         // SC22 C1e: per-stage cache key chain. Cheap (sha256 of the
         // recipe metadata + cumulative per-stage hash); always
         // computed so it can flow through `BuildOutcome` even on
         // cache-hit fast paths.
-        let stage_cache_keys = compute_per_stage_cache_keys_for_scope(&cache_inputs, cache_scope)?;
+        let stage_cache_keys = compute_per_stage_cache_keys_for_scope_with_source_plan(
+            &cache_inputs,
+            cache_scope,
+            source_plan.as_ref(),
+        )?;
 
         let cache_key_lock = if !opts.no_cache && opts.from_stage.is_none() {
             self.cache.as_ref().map(|cache| cache.lock_key(&cache_key)).transpose()?
@@ -659,14 +695,15 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         // (or the recipe's sibling hand-authored Dockerfile when present).
         // See crates/ah-vm-recipe/src/docker.rs for the dispatch.
         if recipe.base.kind == BaseKind::Devcontainer {
-            return self.build_devcontainer(
+            return self.build_devcontainer(DevcontainerBuildRequest {
                 recipe,
                 recipe_root,
-                &opts,
+                opts: &opts,
                 cache_key,
                 stage_cache_keys,
-                base_digest,
-            );
+                base_image_digest: base_digest,
+                source_plan: source_plan.as_ref(),
+            });
         }
 
         // 4. Resolve image_pattern → working VM name.
@@ -711,6 +748,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         let mut mounts: Vec<OwnedMount> = Vec::new();
         let mut seen_shares: std::collections::BTreeMap<String, (String, VmMountMode)> =
             std::collections::BTreeMap::new();
+        let mut dependency_context_host = None;
         for stage in &execution_stages {
             for share in &stage.shares {
                 let mode = vm_mount_mode_for_stage_share(&stage.name, share)?;
@@ -728,16 +766,33 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                     continue;
                 }
                 let host = share_context_root.join(&share.tag);
-                materialize_stage_share_context(recipe, &recipe_root, share, &host).map_err(
-                    |error| {
+                if recipe.layer3_source.as_ref().is_some_and(|source| source.share == share.tag) {
+                    let plan = source_plan.as_ref().ok_or_else(|| {
                         anyhow::anyhow!(
-                            "stage '{}': materialize share '{}' from '{}': {error}",
-                            stage.name,
-                            share.tag,
-                            share.host
+                            "validated dependency-first recipe has no frozen source plan"
                         )
-                    },
-                )?;
+                    })?;
+                    materialize_layer3_dependency_context_from_plan(plan, &host).with_context(
+                        || {
+                            format!(
+                                "stage '{}': materialize bounded dependency share '{}' from '{}'",
+                                stage.name, share.tag, share.host
+                            )
+                        },
+                    )?;
+                    dependency_context_host = Some(host.clone());
+                } else {
+                    materialize_stage_share_context(recipe, &recipe_root, share, &host).map_err(
+                        |error| {
+                            anyhow::anyhow!(
+                                "stage '{}': materialize share '{}' from '{}': {error}",
+                                stage.name,
+                                share.tag,
+                                share.host
+                            )
+                        },
+                    )?;
+                }
                 seen_shares.insert(share.tag.clone(), (share.host.clone(), mode));
                 mounts.push(OwnedMount {
                     name: share.tag.clone(),
@@ -747,6 +802,33 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                 });
             }
         }
+
+        // Plan and publish the bounded carrier before starting the VM so a
+        // source mutation cannot race a long dependency warmup. The carrier
+        // lives beside, not inside, the mounted dependency context and is
+        // transferred to the guest only after the declared boundary.
+        let checkout_seed_host = if recipe.layer3_source.is_some() {
+            let dependency_context_host = dependency_context_host.as_ref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "validated dependency-first recipe did not materialize its source share"
+                )
+            })?;
+            let carrier = share_context_root.join(LAYER3_CHECKOUT_HOST_CARRIER);
+            if carrier == *dependency_context_host {
+                return Err(anyhow::anyhow!(
+                    "[layer3_source].share conflicts with reserved internal carrier name '{}'",
+                    LAYER3_CHECKOUT_HOST_CARRIER
+                ));
+            }
+            let plan = source_plan.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("validated dependency-first recipe has no frozen source plan")
+            })?;
+            plan.materialize_frozen_checkout_carrier(&carrier)
+                .context("materialize bounded Layer-3 checkout carrier for VM build")?;
+            Some(carrier)
+        } else {
+            None
+        };
 
         let mount_refs: Vec<VmMount> = mounts
             .iter()
@@ -826,6 +908,31 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             );
         }
         self.orch.start_vm(&vm_id).map_err(|e| anyhow::anyhow!("start_vm: {e}"))?;
+
+        if let (Some(source), Some(dependency_context)) = (
+            recipe.layer3_source.as_ref(),
+            dependency_context_host.as_ref(),
+        ) {
+            let warmup_stage = recipe
+                .layer3_stages()
+                .get(
+                    recipe
+                        .layer3_source_warmup_index()
+                        .expect("validated dependency-first warmup stage"),
+                )
+                .expect("validated dependency-first warmup index");
+            let source_user = warmup_stage
+                .user
+                .as_deref()
+                .unwrap_or_else(|| platform_default_user(&self.platform));
+            provision_vm_dependency_context(
+                self.orch.as_ref(),
+                &vm_id,
+                dependency_context,
+                source,
+                source_user,
+            )?;
+        }
 
         // 6. Run stages.
         let mut stage_outcomes: Vec<StageOutcome> = Vec::new();
@@ -973,12 +1080,25 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             // idempotence contract. Legacy stages keep the historical
             // `/tmp/.../script.sh` path so existing diagnostics and tests
             // remain stable.
+            let stage_script_source = match source_plan.as_ref() {
+                Some(plan)
+                    if recipe.layer3_source_warmup_index().is_some_and(|last| {
+                        recipe.layer3_stages()[..=last]
+                            .iter()
+                            .any(|candidate| candidate.name == stage.name)
+                    }) =>
+                {
+                    StageScriptSource::FrozenDependency(plan)
+                }
+                Some(plan) => StageScriptSource::FrozenCheckout(plan),
+                None => StageScriptSource::Live(&recipe_root),
+            };
             let stage_scripts = materialize_stage_action_scripts(
                 self.orch.as_ref(),
                 &vm_id,
-                &recipe_root,
                 stage,
                 &tempdir,
+                stage_script_source,
             )?;
 
             let user = stage
@@ -1078,6 +1198,30 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                 stderr_path,
             });
 
+            if outcome.exit_code == 0
+                && recipe
+                    .layer3_source
+                    .as_ref()
+                    .is_some_and(|source| source.warmup_through == stage.name)
+            {
+                let source = recipe.layer3_source.as_ref().expect("source boundary checked above");
+                let carrier = checkout_seed_host.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "dependency-first VM build reached '{}' without a checkout carrier",
+                        stage.name
+                    )
+                })?;
+                let source_user =
+                    stage.user.as_deref().unwrap_or_else(|| platform_default_user(&self.platform));
+                provision_vm_checkout_seed(
+                    self.orch.as_ref(),
+                    &vm_id,
+                    carrier,
+                    source,
+                    source_user,
+                )?;
+            }
+
             if outcome.exit_code != 0 {
                 build_failed = true;
                 break;
@@ -1087,7 +1231,10 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         // 7. Optional finalize script.
         if !build_failed {
             if let Some(finalize_script) = &recipe.shutdown.finalize_script {
-                let script_path = recipe_root.join(finalize_script);
+                let script_path = match source_plan.as_ref() {
+                    Some(plan) => plan.frozen_checkout_file_path(Path::new(finalize_script))?,
+                    None => recipe_root.join(finalize_script),
+                };
                 let dest_script = "/tmp/ah-vm-finalize.sh";
                 if self.orch.copy_to_vm(&vm_id, &script_path, dest_script).is_ok() {
                     let user = recipe
@@ -1412,13 +1559,17 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
     /// surface "what would have been built".
     fn build_devcontainer(
         &self,
-        recipe: &Recipe,
-        recipe_root: PathBuf,
-        opts: &BuildOptions,
-        cache_key: CacheKey,
-        stage_cache_keys: Vec<(usize, CacheKey)>,
-        base_image_digest: String,
+        request: DevcontainerBuildRequest<'_>,
     ) -> anyhow::Result<BuildOutcome> {
+        let DevcontainerBuildRequest {
+            recipe,
+            recipe_root,
+            opts,
+            cache_key,
+            stage_cache_keys,
+            base_image_digest,
+            source_plan,
+        } = request;
         let tag = opts
             .tag_override
             .clone()
@@ -1464,12 +1615,19 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                 cache_key.clone(),
             )]),
             no_cache: opts.no_cache,
+            build_log_path: None,
         };
 
         let scoped_recipe = recipe_for_build_target(recipe, opts.target);
         let started = Instant::now();
-        let outcome = build_devcontainer_image(&scoped_recipe, &recipe_root, &full_tag, &dc_opts)
-            .map_err(|e| anyhow::anyhow!("devcontainer build: {e}"))?;
+        let outcome = build_devcontainer_image_with_source_plan(
+            &scoped_recipe,
+            &recipe_root,
+            &full_tag,
+            &dc_opts,
+            source_plan,
+        )
+        .map_err(|e| anyhow::anyhow!("devcontainer build: {e}"))?;
         let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
         // Always surface the build_context path so the operator can
@@ -1697,6 +1855,147 @@ fn stage_exec_timeout(timeout_secs: u64) -> Option<Duration> {
     }
 }
 
+fn provision_vm_dependency_context<O: VmOrchestrator + ?Sized>(
+    orch: &O,
+    vm_id: &VmId,
+    host_context: &Path,
+    source: &Layer3Source,
+    user: &str,
+) -> anyhow::Result<()> {
+    run_source_provisioning_command(
+        orch,
+        vm_id,
+        &["rm", "-rf", LAYER3_DEPENDENCY_GUEST_CONTEXT],
+        None,
+        "remove stale guest dependency context",
+    )?;
+    orch.copy_to_vm(vm_id, host_context, LAYER3_DEPENDENCY_GUEST_CONTEXT)
+        .map_err(|error| anyhow::anyhow!("copy bounded dependency context to VM: {error}"))?;
+
+    let result = (|| {
+        run_source_provisioning_command(
+            orch,
+            vm_id,
+            &["rm", "-rf", source.destination.as_str()],
+            Some(user),
+            "remove stale project destination before dependency provisioning",
+        )?;
+        run_source_provisioning_command(
+            orch,
+            vm_id,
+            &["mkdir", "-p", source.destination.as_str()],
+            Some(user),
+            "create project destination for dependency provisioning",
+        )?;
+        let context_contents = format!("{LAYER3_DEPENDENCY_GUEST_CONTEXT}/.");
+        run_source_provisioning_command(
+            orch,
+            vm_id,
+            &[
+                "cp",
+                "-R",
+                context_contents.as_str(),
+                source.destination.as_str(),
+            ],
+            Some(user),
+            "copy bounded dependency context into project destination",
+        )
+    })();
+
+    let cleanup = run_source_provisioning_command(
+        orch,
+        vm_id,
+        &["rm", "-rf", LAYER3_DEPENDENCY_GUEST_CONTEXT],
+        None,
+        "remove transferred guest dependency context",
+    );
+    match (result, cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(()), Err(cleanup)) => Err(cleanup),
+        (Err(error), Err(cleanup)) => Err(error.context(format!(
+            "guest dependency-context cleanup also failed: {cleanup:#}"
+        ))),
+    }
+}
+
+fn provision_vm_checkout_seed<O: VmOrchestrator + ?Sized>(
+    orch: &O,
+    vm_id: &VmId,
+    host_carrier: &Path,
+    source: &Layer3Source,
+    user: &str,
+) -> anyhow::Result<()> {
+    run_source_provisioning_command(
+        orch,
+        vm_id,
+        &["rm", "-rf", LAYER3_CHECKOUT_GUEST_CARRIER],
+        None,
+        "remove stale guest checkout carrier",
+    )?;
+    orch.copy_to_vm(vm_id, host_carrier, LAYER3_CHECKOUT_GUEST_CARRIER)
+        .map_err(|error| anyhow::anyhow!("copy bounded checkout carrier to VM: {error}"))?;
+
+    let materializer = format!("{LAYER3_CHECKOUT_GUEST_CARRIER}/materialize.sh");
+    let result = run_source_provisioning_command(
+        orch,
+        vm_id,
+        &[
+            "/bin/sh",
+            materializer.as_str(),
+            LAYER3_CHECKOUT_GUEST_CARRIER,
+            source.destination.as_str(),
+        ],
+        Some(user),
+        "materialize bounded checkout seed after dependency warmup",
+    );
+    let cleanup = run_source_provisioning_command(
+        orch,
+        vm_id,
+        &["rm", "-rf", LAYER3_CHECKOUT_GUEST_CARRIER],
+        None,
+        "remove transferred guest checkout carrier",
+    );
+    match (result, cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(()), Err(cleanup)) => Err(cleanup),
+        (Err(error), Err(cleanup)) => Err(error.context(format!(
+            "guest checkout-carrier cleanup also failed: {cleanup:#}"
+        ))),
+    }
+}
+
+fn run_source_provisioning_command<O: VmOrchestrator + ?Sized>(
+    orch: &O,
+    vm_id: &VmId,
+    command: &[&str],
+    user: Option<&str>,
+    operation: &str,
+) -> anyhow::Result<()> {
+    let outcome = orch
+        .exec(
+            vm_id,
+            command,
+            &ExecOptions {
+                cwd: None,
+                env: std::collections::HashMap::new(),
+                user,
+                timeout: None,
+            },
+        )
+        .map_err(|error| anyhow::anyhow!("{operation}: {error}"))?;
+    if outcome.exit_code != 0 {
+        return Err(anyhow::anyhow!(
+            "{operation} failed with exit code {} (stdout: {}; stderr: {})",
+            outcome.exit_code,
+            String::from_utf8_lossy(&outcome.stdout).trim(),
+            String::from_utf8_lossy(&outcome.stderr).trim(),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RecipeShutdown {
     Graceful,
@@ -1762,16 +2061,23 @@ struct MaterializedStageScripts {
     verify: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+enum StageScriptSource<'a> {
+    Live(&'a Path),
+    FrozenDependency(&'a Layer3SourcePlan),
+    FrozenCheckout(&'a Layer3SourcePlan),
+}
+
 fn materialize_stage_action_scripts<O: VmOrchestrator + ?Sized>(
     orch: &O,
     vm_id: &VmId,
-    recipe_root: &Path,
     stage: &Stage,
     tempdir: &str,
+    source: StageScriptSource<'_>,
 ) -> anyhow::Result<MaterializedStageScripts> {
     if !stage.has_explicit_idempotence() {
         let dest_script = format!("{tempdir}/script.sh");
-        copy_stage_action_script(orch, vm_id, recipe_root, &stage.script, &dest_script)
+        copy_stage_action_script(orch, vm_id, &stage.script, &dest_script, source)
             .map_err(|e| anyhow::anyhow!("stage '{}': scp script: {e}", stage.name))?;
         return Ok(MaterializedStageScripts {
             check: None,
@@ -1782,19 +2088,19 @@ fn materialize_stage_action_scripts<O: VmOrchestrator + ?Sized>(
 
     let check = stage.check_script().map(|script| {
         let dest = format!("{tempdir}/check.sh");
-        copy_stage_action_script(orch, vm_id, recipe_root, script, &dest)
+        copy_stage_action_script(orch, vm_id, script, &dest, source)
             .map(|()| dest)
             .map_err(|e| anyhow::anyhow!("stage '{}': scp check script: {e}", stage.name))
     });
     let repair = {
         let dest = format!("{tempdir}/repair.sh");
-        copy_stage_action_script(orch, vm_id, recipe_root, stage.repair_script(), &dest)
+        copy_stage_action_script(orch, vm_id, stage.repair_script(), &dest, source)
             .map(|()| dest)
             .map_err(|e| anyhow::anyhow!("stage '{}': scp repair script: {e}", stage.name))?
     };
     let verify = stage.verify_script().map(|script| {
         let dest = format!("{tempdir}/verify.sh");
-        copy_stage_action_script(orch, vm_id, recipe_root, script, &dest)
+        copy_stage_action_script(orch, vm_id, script, &dest, source)
             .map(|()| dest)
             .map_err(|e| anyhow::anyhow!("stage '{}': scp verify script: {e}", stage.name))
     });
@@ -1809,11 +2115,19 @@ fn materialize_stage_action_scripts<O: VmOrchestrator + ?Sized>(
 fn copy_stage_action_script<O: VmOrchestrator + ?Sized>(
     orch: &O,
     vm_id: &VmId,
-    recipe_root: &Path,
     script: &str,
     dest_script: &str,
+    source: StageScriptSource<'_>,
 ) -> anyhow::Result<()> {
-    let script_path = recipe_root.join(script);
+    let script_path = match source {
+        StageScriptSource::Live(recipe_root) => recipe_root.join(script),
+        StageScriptSource::FrozenDependency(plan) => {
+            plan.frozen_dependency_file_path(std::path::Path::new(script))?
+        }
+        StageScriptSource::FrozenCheckout(plan) => {
+            plan.frozen_checkout_file_path(std::path::Path::new(script))?
+        }
+    };
     orch.copy_to_vm(vm_id, &script_path, dest_script)?;
     let _ = orch.exec(
         vm_id,
@@ -2212,7 +2526,7 @@ pub struct MockOrchestrator {
     graceful_stop_timeout_secs: Mutex<Vec<Option<u64>>>,
     stage_exec_timeout_secs: Mutex<Vec<Option<u64>>>,
     image_capture_hygiene_users: Mutex<Vec<String>>,
-    materialized_mounts_at_create: Mutex<Vec<(PathBuf, bool, bool)>>,
+    materialized_mounts_at_create: Mutex<Vec<(PathBuf, bool, bool, bool)>>,
     create_vm_delay: Mutex<Option<Duration>>,
     transient_missing_vms: Mutex<BTreeSet<VmId>>,
     finalize_as_image_available: Mutex<bool>,
@@ -2335,6 +2649,7 @@ impl VmOrchestrator for MockOrchestrator {
                     mount.host_path.to_path_buf(),
                     mount.host_path.join("tracked.txt").is_file(),
                     mount.host_path.join(".git").exists(),
+                    mount.host_path.join("source.txt").exists(),
                 )
             }));
         self.inner.create_vm(opts)
@@ -2481,7 +2796,10 @@ impl VmOrchestrator for MockOrchestrator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::any::Any;
+    use std::fs::File;
     use std::io::Write;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     fn write(p: &std::path::Path, content: &str) {
         if let Some(parent) = p.parent() {
@@ -2499,6 +2817,151 @@ mod tests {
         std::env::temp_dir()
             .join("ah-vm-recipe-test-logs")
             .join(format!("{label}-{}-{now}.log", std::process::id()))
+    }
+
+    fn run_logged_driver_test(name: &str, test: impl FnOnce(&mut File) -> anyhow::Result<()>) {
+        let log_path = test_log_path(name);
+        let parent = log_path.parent().expect("test log has parent");
+        std::fs::create_dir_all(parent).expect("create driver test log directory");
+        let mut log = File::create(&log_path).expect("create driver test log");
+        writeln!(log, "test={name}").expect("write driver test log header");
+        match catch_unwind(AssertUnwindSafe(|| test(&mut log))) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                writeln!(log, "error={error:#}").ok();
+                log.flush().ok();
+                let bytes =
+                    std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+                panic!(
+                    "{error:#}; full test log: {} ({bytes} bytes)",
+                    log_path.display()
+                );
+            }
+            Err(payload) => {
+                let message = driver_panic_message(payload.as_ref()).to_string();
+                writeln!(log, "panic={message}").ok();
+                log.flush().ok();
+                let bytes =
+                    std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+                panic!(
+                    "{message}; full test log: {} ({bytes} bytes)",
+                    log_path.display()
+                );
+            }
+        }
+    }
+
+    fn driver_panic_message(payload: &(dyn Any + Send)) -> &str {
+        payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic payload")
+    }
+
+    fn init_dependency_first_fixture(log: &mut File, root: &Path) -> anyhow::Result<Recipe> {
+        write(&root.join("warmup.sh"), "#!/bin/sh\nexit 0\n");
+        write(&root.join("finalize.sh"), "#!/bin/sh\nexit 0\n");
+        write(&root.join("deps.lock"), "dependency-v1\n");
+        write(&root.join("source.txt"), "must-not-enter-warmup\n");
+        write(
+            &root.join("scripts/dev-vm/stages/agent-harbor-project-common.sh"),
+            "# fixture dependency helper\n",
+        );
+        let init = Command::new("git").arg("init").arg(root).output()?;
+        writeln!(
+            log,
+            "git init status={} stderr={}",
+            init.status,
+            String::from_utf8_lossy(&init.stderr)
+        )?;
+        anyhow::ensure!(
+            init.status.success(),
+            "initialize dependency-first fixture Git repository"
+        );
+        let add = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args([
+                "add",
+                "warmup.sh",
+                "finalize.sh",
+                "deps.lock",
+                "source.txt",
+                "scripts/dev-vm/stages/agent-harbor-project-common.sh",
+            ])
+            .output()?;
+        anyhow::ensure!(add.status.success(), "stage dependency-first fixture files");
+        let commit = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args([
+                "-c",
+                "user.name=AH test",
+                "-c",
+                "user.email=ah-test@example.invalid",
+                "commit",
+                "-m",
+                "dependency fixture",
+            ])
+            .output()?;
+        writeln!(
+            log,
+            "git commit status={} stderr={}",
+            commit.status,
+            String::from_utf8_lossy(&commit.stderr)
+        )?;
+        anyhow::ensure!(
+            commit.status.success(),
+            "commit dependency-first fixture files"
+        );
+        write(&root.join("target/debug/ah"), "host-ah-carrier\n");
+        Recipe::from_str(
+            r#"
+[recipe]
+name = "dependency-driver"
+description = "dependency-first VM driver fixture"
+output_image_pattern = "ah-{project}"
+
+[base]
+image = "ah-linux-ubuntu-base"
+family = "linux-ubuntu-24.04"
+
+[[stage]]
+name = "dependency-warmup"
+script = "warmup.sh"
+user = "agent"
+cache_key_inputs = [
+  "deps.lock",
+  "scripts/dev-vm/stages/agent-harbor-project-common.sh",
+]
+
+[[stage.share]]
+host = "."
+tag = "workspace"
+mode = "ro"
+
+[[stage]]
+name = "checkout-finalize"
+script = "finalize.sh"
+user = "agent"
+
+[[stage.host_file]]
+source = "target/debug/ah"
+dest = "/tmp/ah-vm-build/host-ah"
+mode = "0755"
+
+[layer3_source]
+strategy = "dependency-first"
+share = "workspace"
+destination = "/home/agent/project"
+warmup_through = "dependency-warmup"
+
+[output]
+tags = ["latest"]
+"#,
+        )
+        .map_err(Into::into)
     }
 
     const TWO_STAGE_RECIPE: &str = r#"
@@ -2556,6 +3019,178 @@ tags = ["latest"]
             Some(BaseFlavor::Nixos),
         );
         assert_eq!(rendered, "agent-harbor-agents-base-nixos-x86_64");
+    }
+
+    #[test]
+    fn dependency_first_vm_driver_transfers_only_bounded_context_before_warmup() {
+        run_logged_driver_test("dependency-first-vm-order", |log| {
+            let source = tempfile::tempdir()?;
+            let root = source.path();
+            let recipe = init_dependency_first_fixture(log, root)?;
+            let mock = Arc::new(MockOrchestrator::new());
+            let work_dir = tempfile::tempdir()?;
+            let cache_dir = tempfile::tempdir()?;
+            let driver: RecipeDriver<MockOrchestrator> =
+                RecipeDriver::new(mock.clone(), work_dir.path().to_path_buf())
+                    .with_cache(ImageCache::open_at(cache_dir.path().to_path_buf())?);
+            driver.build(
+                &recipe,
+                b"dependency-first driver fixture",
+                root.to_path_buf(),
+                BuildOptions::default(),
+                "sha256:test-ah",
+            )?;
+
+            let calls = mock.inner.calls();
+            writeln!(log, "calls={calls:#?}")?;
+            let position = |predicate: &dyn Fn(&ah_vm::mock::MethodCall) -> bool| {
+                calls.iter().position(predicate).context("expected VM call is missing")
+            };
+            let dependency_copy = position(&|call| {
+                call.method == "copy_to_vm"
+                    && call.args.get(2).is_some_and(|path| path == LAYER3_DEPENDENCY_GUEST_CONTEXT)
+            })?;
+            let warmup = position(&|call| {
+                call.method == "exec"
+                    && call.args.get(1).is_some_and(|path| {
+                        path.contains("dependency-warmup") && path.ends_with("/script.sh")
+                    })
+            })?;
+            let carrier_copy = position(&|call| {
+                call.method == "copy_to_vm"
+                    && call.args.get(2).is_some_and(|path| path == LAYER3_CHECKOUT_GUEST_CARRIER)
+            })?;
+            let carrier_materialize = position(&|call| {
+                call.method == "exec"
+                    && call.args.get(1).is_some_and(|program| program == "/bin/sh")
+                    && call.args.iter().any(|arg| arg.ends_with("/materialize.sh"))
+            })?;
+            let host_ah_copy = position(&|call| {
+                call.method == "copy_to_vm"
+                    && call.args.get(2).is_some_and(|path| path == "/tmp/ah-vm-build/host-ah")
+            })?;
+            anyhow::ensure!(
+                dependency_copy < warmup
+                    && warmup < carrier_copy
+                    && carrier_copy < carrier_materialize
+                    && carrier_materialize < host_ah_copy,
+                "dependency-first VM command order is invalid"
+            );
+            for call in calls.iter().take(warmup) {
+                if call.method == "copy_to_vm" {
+                    anyhow::ensure!(
+                        !call.args.iter().any(|arg| {
+                            arg == &root.display().to_string()
+                                || arg.ends_with("/source.txt")
+                                || arg.ends_with("/target/debug/ah")
+                        }),
+                        "full source or host ah entered pre-warmup context: {call:?}"
+                    );
+                }
+            }
+            let mounts = mock.materialized_mounts_at_create.lock().unwrap().clone();
+            anyhow::ensure!(
+                mounts.len() == 1,
+                "expected one bounded dependency mount: {mounts:?}"
+            );
+            anyhow::ensure!(
+                !mounts[0].2 && !mounts[0].3,
+                "pre-warmup mount exposed Git metadata or undeclared source: {mounts:?}"
+            );
+            let contexts = work_dir.path().join("vm-share-contexts");
+            let remaining =
+                std::fs::read_dir(&contexts).map(|entries| entries.count()).unwrap_or(0);
+            anyhow::ensure!(
+                remaining == 0,
+                "successful build left share contexts behind: {remaining}"
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn dependency_first_vm_driver_cleans_context_and_skips_checkout_on_warmup_failure() {
+        run_logged_driver_test("dependency-first-vm-warmup-failure", |log| {
+            let source = tempfile::tempdir()?;
+            let root = source.path();
+            let recipe = init_dependency_first_fixture(log, root)?;
+            let mock = Arc::new(MockOrchestrator::new());
+            for _ in 0..7 {
+                mock.inner.push_exec_response(ExecResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                });
+            }
+            mock.inner.push_exec_response(ExecResult {
+                exit_code: 42,
+                stdout: Vec::new(),
+                stderr: b"warmup failed\n".to_vec(),
+            });
+            let work_dir = tempfile::tempdir()?;
+            let cache_dir = tempfile::tempdir()?;
+            let driver: RecipeDriver<MockOrchestrator> =
+                RecipeDriver::new(mock.clone(), work_dir.path().to_path_buf())
+                    .with_cache(ImageCache::open_at(cache_dir.path().to_path_buf())?);
+            let error = driver
+                .build(
+                    &recipe,
+                    b"dependency-first driver failure fixture",
+                    root.to_path_buf(),
+                    BuildOptions::default(),
+                    "sha256:test-ah",
+                )
+                .expect_err("injected dependency warmup failure must fail the build");
+            let calls = mock.inner.calls();
+            writeln!(log, "error={error:#}\ncalls={calls:#?}")?;
+            let dependency_copy = calls
+                .iter()
+                .position(|call| {
+                    call.method == "copy_to_vm"
+                        && call
+                            .args
+                            .get(2)
+                            .is_some_and(|path| path == LAYER3_DEPENDENCY_GUEST_CONTEXT)
+                })
+                .context("dependency context was not copied before warmup")?;
+            let dependency_cleanup = calls
+                .iter()
+                .rposition(|call| {
+                    call.method == "exec"
+                        && call.args.get(1).is_some_and(|program| program == "rm")
+                        && call
+                            .args
+                            .get(3)
+                            .is_some_and(|path| path == LAYER3_DEPENDENCY_GUEST_CONTEXT)
+                })
+                .context("dependency context cleanup command is missing")?;
+            anyhow::ensure!(
+                dependency_copy < dependency_cleanup,
+                "guest dependency context was not cleaned after transfer"
+            );
+            anyhow::ensure!(
+                !calls.iter().any(|call| {
+                    call.method == "copy_to_vm"
+                        && call.args.get(2).is_some_and(|path| {
+                            path == LAYER3_CHECKOUT_GUEST_CARRIER
+                                || path == "/tmp/ah-vm-build/host-ah"
+                        })
+                }),
+                "checkout carrier or host ah crossed the failed warmup boundary"
+            );
+            anyhow::ensure!(
+                calls.iter().filter(|call| call.method == "delete_vm").count() == 1,
+                "failed warmup must delete its temporary VM"
+            );
+            let contexts = work_dir.path().join("vm-share-contexts");
+            let remaining =
+                std::fs::read_dir(&contexts).map(|entries| entries.count()).unwrap_or(0);
+            anyhow::ensure!(
+                remaining == 0,
+                "failed warmup left share contexts behind: {remaining}"
+            );
+            Ok(())
+        });
     }
 
     #[test]
@@ -3731,6 +4366,21 @@ tags = ["latest"]
             .args(["add", "first.sh"])
             .output()
             .expect("git add");
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args([
+                "-c",
+                "user.name=AH Test",
+                "-c",
+                "user.email=ah-test@example.invalid",
+                "commit",
+                "--quiet",
+                "-m",
+                "fixture",
+            ])
+            .output()
+            .expect("git commit");
 
         let mock = Arc::new(MockOrchestrator::new());
         mock.inner.push_exec_response(ExecResult {
@@ -4058,6 +4708,21 @@ tags = ["latest"]
             .args(["add", "stage.sh", "tracked.txt"])
             .output()
             .expect("git add");
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args([
+                "-c",
+                "user.name=AH Test",
+                "-c",
+                "user.email=ah-test@example.invalid",
+                "commit",
+                "--quiet",
+                "-m",
+                "fixture",
+            ])
+            .output()
+            .expect("git commit");
 
         let mock = Arc::new(MockOrchestrator::new());
         let work_dir = tempfile::tempdir().unwrap();

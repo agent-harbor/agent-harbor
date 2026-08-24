@@ -61,6 +61,7 @@ SOURCE_ROOT="${AH_PROJECT_SOURCE_ROOT:-${AH_HOST_SHARE_ROOT:-/mnt/workspaces}}"
 PROJECT_ROOT="${AH_PROJECT_BUILD_ROOT:-${AH_PROJECT_ROOT:-$USER_HOME/agent-harbor}}"
 SOURCE_TARGET_ROOT="${CARGO_TARGET_DIR:-$SOURCE_ROOT/target}"
 ISOLATION_MODE="${AH_WORKSPACE_ISOLATION_MODE:-isolated}"
+DEPENDENCIES_PRIMED="${AH_PROJECT_DEPENDENCIES_PRIMED:-0}"
 COMMON="$SOURCE_ROOT/scripts/dev-vm/stages/agent-harbor-project-common.sh"
 
 if [[ "$PROJECT_ROOT" == "$SOURCE_ROOT" && "$ISOLATION_MODE" != "in-place" ]]; then
@@ -83,6 +84,11 @@ echo "    project root: $PROJECT_ROOT" >&2
 
 ah_project_checkout_from_source "$SOURCE_ROOT" "$PROJECT_ROOT" 1
 cd "$PROJECT_ROOT"
+if [[ "$DEPENDENCIES_PRIMED" == "1" ]] &&
+  [[ "$(cat .ah-layer3-dependencies-primed 2>/dev/null || true)" != "ah-layer3-dependencies/v1" ]]; then
+  echo "FAIL: dependency-first Layer-3 marker is missing or invalid" >&2
+  exit 2
+fi
 
 ah_devcontainer_ensure_group_member() {
   local group="$1"
@@ -194,7 +200,7 @@ fi
 
 # 4. Devshell warmup — primes nix develop's closure into the
 # container's nix store. Heaviest step on a cold cache.
-if [[ "$NIX_REQUIRED" == "1" && "${AH_SKIP_DEVSHELL_WARMUP:-0}" != "1" ]]; then
+if [[ "$NIX_REQUIRED" == "1" && "$DEPENDENCIES_PRIMED" != "1" && "${AH_SKIP_DEVSHELL_WARMUP:-0}" != "1" ]]; then
   echo ">>> warming nix develop (heavy on cold cache)..." >&2
   if [[ -f flake.nix ]]; then
     ah_project_warm_nix_develop "$PROJECT_ROOT"
@@ -205,11 +211,14 @@ if [[ "$NIX_REQUIRED" == "1" && "${AH_SKIP_DEVSHELL_WARMUP:-0}" != "1" ]]; then
     exit 5
   fi
 fi
+if [[ "$NIX_REQUIRED" == "1" && "$DEPENDENCIES_PRIMED" == "1" ]]; then
+  ah_project_verify_cached_devshell_agent_clis
+fi
 
 # 5. yarn install — same rationale as stage2-project.sh § 2.7:
 # without this every ide-e2e-harness::* test fails for "Couldn't
 # find the node_modules state file".
-if [[ -f package.json && -f yarn.lock ]]; then
+if [[ -f package.json && -f yarn.lock && "$DEPENDENCIES_PRIMED" != "1" ]]; then
   ah_project_yarn_install "$PROJECT_ROOT" "$NIX_REQUIRED"
 fi
 

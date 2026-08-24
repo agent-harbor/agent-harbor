@@ -29,6 +29,7 @@ PROJECT_ROOT="${AH_PROJECT_BUILD_ROOT:-${AH_PROJECT_ROOT:-$USER_HOME/agent-harbo
 SOURCE_TARGET_ROOT="${CARGO_TARGET_DIR:-$SOURCE_ROOT/target}"
 TARGET_ROOT="${CARGO_TARGET_DIR:-$PROJECT_ROOT/target}"
 BASE_FLAVOR="${AH_BASE_FLAVOR:-${AH_FLAVOR:-nixos}}"
+DEPENDENCIES_PRIMED="${AH_PROJECT_DEPENDENCIES_PRIMED:-0}"
 COMMON="$SOURCE_ROOT/scripts/dev-vm/stages/agent-harbor-project-common.sh"
 if [[ ! -r "$COMMON" && -r /tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh ]]; then
   COMMON=/tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh
@@ -340,8 +341,25 @@ echo "    base flavor:  $BASE_FLAVOR" >&2
 echo "    source root:  $SOURCE_ROOT" >&2
 echo "    project root: $PROJECT_ROOT" >&2
 
-ah_project_checkout_from_source "$SOURCE_ROOT" "$PROJECT_ROOT" 1
+if [[ "$DEPENDENCIES_PRIMED" == "1" ]]; then
+  # Dependency-first provisioning has already materialized the frozen carrier
+  # at PROJECT_ROOT. SOURCE_ROOT is intentionally still the bounded warmup
+  # context and is not a Git repository; cloning or fetching from it would
+  # either fail or destroy the carrier's exact staged/unstaged state.
+  ah_project_verify_source_root "$PROJECT_ROOT"
+  if [[ ! -e "$PROJECT_ROOT/platform/.git" ]]; then
+    echo "FAIL: platform submodule is not available at '$PROJECT_ROOT/platform'" >&2
+    exit 2
+  fi
+else
+  ah_project_checkout_from_source "$SOURCE_ROOT" "$PROJECT_ROOT" 1
+fi
 cd "$PROJECT_ROOT"
+if [[ "$DEPENDENCIES_PRIMED" == "1" ]] &&
+  [[ "$(cat .ah-layer3-dependencies-primed 2>/dev/null || true)" != "ah-layer3-dependencies/v1" ]]; then
+  echo "FAIL: dependency-first Layer-3 marker is missing or invalid" >&2
+  exit 2
+fi
 
 if ! command -v ah >/dev/null 2>&1; then
   echo "FAIL: 'ah' not on PATH; Layer-2 Linux VM base must ship it" >&2
@@ -384,9 +402,11 @@ if [[ "$BASE_FLAVOR" != "ubuntu" ]]; then
   fi
 
   if [[ -f flake.nix ]]; then
-    echo ">>> warming nix develop..." >&2
-    ah_project_warm_nix_develop "$PROJECT_ROOT"
-    ah_project_install_cached_devshell "$PROJECT_ROOT"
+    if [[ "$DEPENDENCIES_PRIMED" != "1" ]]; then
+      echo ">>> warming nix develop..." >&2
+      ah_project_warm_nix_develop "$PROJECT_ROOT"
+      ah_project_install_cached_devshell "$PROJECT_ROOT"
+    fi
     ah_project_verify_cached_devshell_agent_clis
     ah_linux_vm_install_agentfs_daemon_systemd_override
   else
@@ -397,7 +417,7 @@ else
   echo "    nix:    intentionally absent for ubuntu flavor" >&2
 fi
 
-if [[ -f package.json && -f yarn.lock ]]; then
+if [[ -f package.json && -f yarn.lock && "$DEPENDENCIES_PRIMED" != "1" ]]; then
   nix_required=1
   if [[ "$BASE_FLAVOR" == "ubuntu" ]]; then
     nix_required=0
