@@ -2,7 +2,7 @@
 
 * Document
 :PROPERTIES:
-:next_steps: M24's closing sweep has run. It closed 64 of 111 open boxes with evidence and did NOT reach zero: 47 remain, each with a named blocker, and seven milestones are still partially_completed (M10, M13, M20, M22, M23, M24, M26). The sweep's largest finding is that M1-M7 — `:status: completed` since before this campaign's checkbox discipline — carry ELEVEN deliverables that are not implemented, audited against the running binary. The severe one: `ah implement` dies with `Maximum call stack size exceeded` on any plan over ~95 KB, in the third-party `orga` parser, so it cannot run the plan file this campaign is written in. That defect has no milestone and should get one. Everything else that remains is enumerated under M24 *Deferred work*, grouped by whether it is blocked on an environment (a Linux host, a real PostgreSQL), on a full loop-mode matrix run, or on work that is honestly its own milestone.
+:next_steps: M24's closing sweep has run. It closed 64 of 111 open boxes with evidence and did NOT reach zero: 47 remain, each with a named blocker, and seven milestones are still partially_completed (M10, M13, M20, M22, M23, M24, M26). The sweep's largest finding is that M1-M7 — `:status: completed` since before this campaign's checkbox discipline — carry ELEVEN deliverables that are not implemented, audited against the running binary. The severe one — `ah implement` dying with `Maximum call stack size exceeded` on any plan over ~95 KB, so it could not run the plan file this campaign is written in — became M28 and is CLOSED: the third-party org parser's per-token recursion is gone, the two milestone parsers are now held to the same answer on every plan in `specs/Public/` (which found a second, opposite defect — fourteen plans the RUST parser could not see at all), and M5's first deliverable is re-verified against the 450 KB file and re-ticked. Everything else that remains is enumerated under M24 *Deferred work*, grouped by whether it is blocked on an environment (a Linux host, a real PostgreSQL), on a full loop-mode matrix run, or on work that is honestly its own milestone.
 :last_updated: 2026-08-24
 :current_milestone: M24
 :executive_summary: M1-M7 delivered the phase-oriented commands (research, spec, plan, implement) — but read their boxes, not their status: the M24 audit found eleven of their deliverables unimplemented, including `ah implement` being unable to parse a large plan file at all. M8-M11 moved their loop bodies out of Rust into overridable ah-lib TypeScript: generation routes through the workflow engine and asks providers via POST /api/v1/ask, `ah exec` runs as a task holding that endpoint's task-scoped SDK token (M8), every `ah spec refine` loop mode plus consolidate and status run the ah-lib loop (M9), `ah implement` runs all four documented loop modes on the engine (M10), and the loop-mode matrix carries no ignored tests (M11). M14 then corrected how that matrix tests: only the LLM PROVIDER is mocked, never the agent, so all five agent CLIs run for real against `llm-api-proxy test-server` and each case proves which agent actually spoke. M12 installs Agent Harbor as an OS service — SCM, systemd and launchd, previously TODO stubs on every platform. M13 makes a service-hosted daemon spawn sessions as the requesting user rather than LocalSystem, resolving identity by configuration, then the local requester, then an inference from the workspace that is logged as a guess and fails closed.
@@ -161,12 +161,12 @@ milestones plan. Supports implementing the full plan or specific milestones.
 Orchestrates: implementation → review → supervisor loop.
 
 *** Deliverables
-- [ ] =ah implement= runs full milestones plan from =.milestones.org=. **PARTIAL, AND THE FAILURE IS SEVERE — found by the M24 audit.** It works on small plans (=ah implement -f tests/unified-e2e/fixtures/seeded-workspace/Feature.milestones.org --dry-run= reports both milestones and their steps) and HARD-FAILS on large ones:
+- [X] =ah implement= runs full milestones plan from =.milestones.org=. **RE-VERIFIED AGAINST A PRODUCTION-SIZE PLAN AND RE-TICKED BY M28.** The M24 audit left this open because it HARD-FAILED on large plans:
 
   : $ ah implement -f specs/Public/ah-workflow-commands.milestones.org --dry-run
   : Error in rigid implement loop: Maximum call stack size exceeded
 
-  So =ah implement= cannot run the plan file this campaign is written in (411 KB). DIAGNOSED rather than merely observed: the recursion is in the third-party org parser, not in this tree. Reproduced at the library level by calling =parse()= from =orga= directly on the same file — =RangeError: Maximum call stack size exceeded= through =text-kit/lib/utils/lines.js= → =text-kit/lib/reader.js= → =orga/dist/tokenize= → =orga/dist/parse=, where each =read= builds a nested reader. =node --stack-size=4000= does NOT move it. The RUST milestone parser reads the same file fine (=ah milestone list= prints the table), so this is the ah-lib path only, and it is reached by =implementContextFromArgs= BEFORE the dry-run branch, so real runs fail identically. Threshold observed between 57 KB (parses) and 95 KB (overflows). BLOCKER: the fix is replacing or vendoring the org parser in =js-libs/milestones-file=, which is its own milestone — raising a stack limit does not help and the campaign's own parser already exists in Rust
+  DIAGNOSED there rather than merely observed — the recursion was in the third-party org parser, one =advance()= call per token through =orga/dist/parse=, with =node --stack-size=4000= making no difference, and a threshold between 57 KB (parses) and 95 KB (overflows). CLOSED IN M28 by replacing =orga='s driver, not by raising a limit: see M28's second deliverable for the two structural changes. OBSERVED NOW on the 450 KB file this campaign is written in — =ah implement --dry-run --agent claude specs/Public/ah-workflow-commands.milestones.org M24= prints the plan, =Milestones to implement: 1= and =Milestone: M24 — nothing is left open=, in 3.8 s. The gap that let this survive a =completed= status — no test used a plan large enough — is closed by =plan_implement_e2e::plan_implement_dry_run_on_a_production_size_plan=, which runs against the checked-in campaign file and fails with exactly the old error when the fix is reverted
 - [X] =ah implement M3= implements a specific milestone — OBSERVED: =ah implement -f <plan> M1 --dry-run= reports =Milestones to implement: 1= and names it. Unit test =implement.rs::select_single=; E2E =plan_implement_e2e::plan_implement_dry_run_with_selector=
 - [X] =ah implement M3-M5= implements a range of milestones — OBSERVED: =M0-M1 --dry-run= reports two milestones in order. Unit test =implement.rs::select_range=; the router accepts =--milestones=M1-M3= per =workflow_engine.rs::every_flag_the_cli_forwards_is_a_flag_the_router_accepts=
 - [X] Uses the standard loop: implementation → code review → supervisor — dry-run prints =Per milestone: implementation -> coordinator -> 2 reviewers -> supervisor=, and =ah-lib/loops/milestone-execution.ts::runMilestone= is that shape with the reviewers run through =runSessionsConcurrently=. All four phase prompts are asserted to have actually reached the agent by =loop_modes.rs::drive_implement_fixed=
@@ -174,12 +174,12 @@ Orchestrates: implementation → review → supervisor loop.
 - [X] Supports =--agent= to specify which agent to use — OBSERVED: =--agent codex --dry-run= reports =Agent: codex=. Declared with an =AH_AGENT= env fallback, plus =--pin-agent=
 - [ ] Supports =--parallel= to run multiple milestone agents. **NOT IMPLEMENTED — found by the M24 audit.** =ah implement --parallel 2= is =error: unexpected argument '--parallel' found=, and the only =parallel= mention in =implement.rs= is a comment about test binaries. Worse than absent: =specs/Public/CLI.md= DOCUMENTS =--parallel   Run independent milestones in parallel=, so the docs promise a flag the binary rejects. BLOCKER: parallel milestone execution is the =pipeline= shape M16/M18 built for graphs, and routing =ah implement= onto it is that port rather than a flag
 - [ ] Integrates with =ah review= for automated code review at milestone boundaries. **NOT IMPLEMENTED AS WRITTEN — found by the M24 audit.** The rigid and smart loops never invoke =ah review=; they launch reviewer agent SESSIONS from =milestone-execution/review.md=, and there is no =runAh(['review', …])= anywhere in =ah-lib/loops/=. The agentic mode does name it — and names it in a form the CLI rejects: =ah-lib/workflows/subagent-milestone-execution.md= instructs =ah review <milestone> [file]= in three places, while =ah review M5 <file>= comes back =unrecognized subcommand 'M5'= (the real form is =ah review milestone <ID> [FILE]=). So the agentic supervisor is handed a broken command in its own prompt. BLOCKER: the prompt half is a one-line correction and the design half is not — whether a milestone-boundary review should be a spawned session or a =ah review= shell-out is the same question M10 records for the refine reviewers, and answering it here would answer it for the campaign
-- [ ] Supports =--dry-run= to show what would happen without executing. **PARTIAL** — the flag exists and produces the plan below, but exits 1 on any plan large enough to overflow the parser; see deliverable 1, which is the same blocker
+- [X] Supports =--dry-run= to show what would happen without executing — the flag exists and produces the plan below. It used to exit 1 on any plan large enough to overflow the parser; that was the same blocker as deliverable 1 and M28 closed both
 
 *** Verification
 - [X] Milestone status updated from pending → in_progress → completed — =in_progress= asserted by =loop_modes.rs::a_milestone_that_never_closes_fails_the_run_and_stays_open= (the plan on disk carries =:status: in_progress= and NOT =:status: completed=), and =completed= asserted on a real run together with =closed through the integrity gate=
 - [ ] =ah review= called at milestone boundaries. **NOT IMPLEMENTED**, for the reason under the deliverable: what is called at the boundary is =ah milestone complete= (asserted in =loop_modes.rs=), and the reviewers are sessions rather than =ah review= invocations. Same blocker
-- [ ] =--dry-run= produces readable execution plan. **PARTIAL.** Readable when it runs — observed: ==== Dry Run: Implementation Plan ====, the plan file, loop mode, strategy, agent, working-copy mode, max iterations, per-milestone deliverables and verification, and the rendered driver prompt. Covered by =plan_implement_e2e::plan_implement_dry_run=. Left open because no test uses a plan large enough to reach the overflow, which is how a defect this visible survived a =completed= status
+- [X] =--dry-run= produces readable execution plan — observed: ==== Dry Run: Implementation Plan ====, the plan file, loop mode, strategy, agent, working-copy mode, max iterations, per-milestone deliverables and verification, and the rendered driver prompt. Covered by =plan_implement_e2e::plan_implement_dry_run=. The reason this stayed open — "no test uses a plan large enough to reach the overflow, which is how a defect this visible survived a =completed= status" — is closed by M28's =plan_implement_dry_run_on_a_production_size_plan=, whose fixture is the 450 KB campaign file itself
 - [X] Integration test with mock agent + mock LLM — stronger than the wording asks. =drive_implement_fixed= / =drive_implement_rigid= / =drive_implement_smart= are generated into =loop_mode_implement_{rigid,smart,agentic,program}_<agent>= across all five agents, none ignored; =implement-campaign.yaml= mocks the PROVIDER only, the real agent binary runs, and =assert_only_the_named_agent_spoke= proves which one. NOTED: each driver opens with =require_agent!=, so a host without the agent CLI installed SKIPS rather than fails
 
 *** Key Source Files
@@ -5525,47 +5525,84 @@ output is quoted rather than summarised.
 
 ** M28: =ah implement= can read a real plan file
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: M5
 :END:
 
-=ah implement= cannot parse this campaign's own milestones file.
+CLOSED. =ah implement= could not parse this campaign's own milestones file.
 
 : $ ah implement --dry-run --agent claude specs/Public/ah-workflow-commands.milestones.org M24
 : Error in rigid implement loop: Maximum call stack size exceeded
 
-The file is 450 KB. The threshold is around 95 KB, so most real campaign
-files in =specs/Public/= are over it. M5 is =:status: completed= and
-its deliverable "=ah implement= runs full milestones plan from
-=.milestones.org=" was never true for a plan of production size — it was
-true for the small fixtures the tests use.
+The file is 450 KB. The threshold was around 95 KB, so most real campaign
+files in =specs/Public/= were over it — nineteen of eighty-four. M5 was
+=:status: completed= and its deliverable "=ah implement= runs full
+milestones plan from =.milestones.org=" was never true for a plan of
+production size — it was true for the small fixtures the tests used.
 
-Diagnosed by the M24 sweep rather than merely observed: the recursion is
-in =orga='s =parse()=, through =text-kit/lib/reader.js=, where each
-=read= builds a nested reader. =node --stack-size=4000= does not move
-it, so it is not a tunable limit. **The Rust parser reads the same file
-without difficulty**, which is what makes this fixable rather than
-inherent — the two parsers disagree about a file the campaign depends on.
+Diagnosed by the M24 sweep rather than merely observed: the recursion was
+in =orga='s =parse()=, whose =advance()= calls itself once per token.
+=node --stack-size=4000= did not move it, so it was not a tunable limit.
+**The Rust parser read the same file without difficulty**, which is what
+made this fixable rather than inherent — the two parsers disagreed about
+a file the campaign depends on.
 
 This is the sharpest instance of a pattern this campaign found five
 times: a gate input, or here a capability, asserted rather than
 observed. Every test of =ah implement= used a fixture small enough to
-pass.
+pass; every test of the parser now runs against =specs/Public/= itself.
+
+And the disagreement ran BOTH WAYS, which only became visible once the
+two parsers were compared file by file. The TypeScript side could not
+read nineteen plans; the RUST side could not see fourteen — every plan
+whose milestones are not named =M<digit>= was empty to =ah milestone
+list= and a full campaign to the loop drivers. Neither half was noticed
+because nothing had ever asked the two implementations the same question.
 
 *** Deliverables
-- [ ] =ah implement= parses a 450 KB =.milestones.org= without exhausting the stack
-- [ ] The fix is in the PARSER, not a stack-size flag — =--stack-size=4000= already fails, and a limit that must be raised per file size is not a fix
-- [ ] The TypeScript and Rust parsers agree on every =.milestones.org= in =specs/Public/=. Two parsers for one format is the defect this campaign has closed five times; if one can be retired in favour of the other, retire it
-- [ ] M5's deliverable is re-verified against a production-size file and re-ticked or re-opened accordingly
+- [X] =ah implement= parses a 450 KB =.milestones.org= without exhausting the stack — OBSERVED: =ah implement --dry-run --agent claude specs/Public/ah-workflow-commands.milestones.org M24= now prints the plan and =Milestone: M24 — nothing is left open= in 3.8 s. Pinned by =plan_implement_e2e::plan_implement_dry_run_on_a_production_size_plan=, which runs against the CHECKED-IN campaign file rather than a generated one, because the size that broke this was the size the repository already had
+- [X] The fix is in the PARSER, not a stack-size flag — =js-libs/milestones-file/src/org-parse.ts= replaces =orga='s =parse()= entry point with two structural changes and no limits. FIRST, the driver: =orga='s =advance()= calls itself once per token, every call in tail position, so recursion depth tracked FILE SIZE rather than nesting depth. It is now a loop — a mechanical de-recursion of the same state machine, reusing every one of =orga='s rule actions verbatim, so the grammar is untouched. SECOND, the tokenizer's input: =text-kit='s reader answers each regex by copying from the cursor to the end of its RANGE, and =orga= tries about a dozen regexes per token, which is O(size) work per token. Org gives an exact boundary for bounding that range — a headline can only start a section — so the document is parsed one headline-delimited piece at a time and the piece-local positions are translated back through the whole document's line index. Cost is now linear in file size with a constant set by the largest section: the campaign file went 4.2 s → 1.8 s and a 4.3 MB file went 258 s → 18 s
+- [X] The TypeScript and Rust parsers agree on every =.milestones.org= in =specs/Public/= — RECONCILED rather than retired, and the reconciliation found a SECOND disagreement running the other way. The Rust =is_milestone_id= required a literal =M= followed by a digit, so =ah milestone list= answered "No milestones found" for FOURTEEN plans that ship here — every one whose milestones are named =CM0=, =SW1=, =E.1=, =AG0=, =CFG1=, =CU0=, =F.1=, =EX0=, =IP-M0=, =A.1=, =OT1=, =X0=, =S.1= or =FM1= — while TypeScript read all of them. Rust now implements exactly =MILESTONE_HEADLINE_RE=. A third divergence went the other way: TypeScript threw =Missing * Milestones section= on =Platform-Commercial.milestones.org=, a redirect stub whose section is present but empty, where Rust returns an empty list; TypeScript now agrees, and the message was false besides. WHY NOT RETIRED: the TypeScript side needs a =StatusFile= the Rust =Milestone= does not model — implementation details, key source files, outstanding tasks, the =* Document= / =* Introduction= properties, references — and =writeStatusFile= round-trips that model back to disk. Retiring it means porting the writer too, which is a milestone rather than a bullet; what is retired is the THIRD implementation, =orga='s recursive driver
+- [X] M5's deliverable is re-verified against a production-size file and re-ticked — see M5, whose first deliverable and both =--dry-run= bullets are now =[X]= with the observed output, and whose "no test uses a plan large enough to reach the overflow" gap is closed by the E2E test named there
 
 *** Verification
-- [ ] Test: every =*.milestones.org= under =specs/Public/= parses. It must FAIL before the fix — the campaign file is 450 KB and currently raises =Maximum call stack size exceeded=
-- [ ] Test: the TS and Rust parsers produce the same milestone set, ids and statuses for each of those files, so a fix to one cannot silently diverge from the other
-- [ ] Test: a file at 10x the current largest still parses, so the fix is structural rather than a threshold moved once
-- [ ] =ah implement --dry-run= against this campaign's own file completes and names the milestone it would run
+- [X] Test: every =*.milestones.org= under =specs/Public/= parses — =js-libs/milestones-file/tests/campaign-plans.test.ts::parses every .milestones.org in specs/Public=, over all 84 files (**53 passed** in that package). It FAILED before the fix: with =parser.ts= pointed back at =orga=, the Rust-side conformance test reports =the TypeScript parser failed on specs/Public: RangeError: Maximum call stack size exceeded=
+- [X] Test: the TS and Rust parsers produce the same milestone set, ids and statuses — =crates/ah-cli/tests/milestone_parser_conformance.rs=, both implementations over all 84 plans (**2 tests run: 2 passed**). DISCRIMINATING: with both fixes reverted it reports =2 tests run: 0 passed, 2 failed= — the sweep on the =RangeError= above, and =milestone_ids_accept_every_prefix_this_repository_uses= on =Agent-Capability-Model.milestones.org= reading as empty
+- [X] Test: a file at 10x the current largest still parses — =campaign-plans.test.ts::still parses a plan ten times larger than the largest one here= builds a 4.3 MB plan from ten copies of this file and asserts it parses and still contains =M28=. 17 s, and LINEAR: 0.86 MB / 2.15 MB / 4.31 MB take 3.7 s / 9.1 s / 18.2 s, so it is the shape of the cost that changed, not a threshold
+- [X] =ah implement --dry-run= against this campaign's own file completes and names the milestone it would run — =plan_implement_e2e::plan_implement_dry_run_on_a_production_size_plan= asserts =Milestone: M24= and =Milestones to implement: 1=, and asserts the ABSENCE of =Maximum call stack size exceeded= so the old failure cannot return as a silent success. DISCRIMINATING: reverted, it fails with exactly =Error in rigid implement loop: Maximum call stack size exceeded=
 
 *** Implementation Details
 The bug is reachable from any command that loads a plan through the
 TypeScript path, so check =ah milestone=, =ah plan= and the loop drivers
 too rather than only =implement=. A per-file size limit is the failure
 mode to avoid: the next campaign file will be larger than this one.
+
+CHECKED, and the answer is that there is only one door. Every TypeScript
+caller reaches the format through =@agent-harbor/milestones-file=:
+=ah-lib/loops/milestone-execution.ts=, =ah-lib/loops/smart/implement-decision.ts=
+and =packages/loop-driver/= (=cli.ts=, =status-file-snapshot.ts=,
+=strategies/planning.ts=, =strategies/curated-backlog.ts=), the last of
+which RE-EXPORTS the package rather than carrying its own parser. So the
+one fix covers =ah implement=, =ah plan refine= and every loop driver.
+=ah milestone= is Rust and never overflowed — its half of this milestone
+was the opposite defect, fourteen plans it could not see at all.
+
+ONE DIFFERENCE IS LEFT, deliberately, and it is recorded rather than
+fixed: milestone TITLES. TypeScript reads the headline through the org
+AST, which strips inline emphasis, so =** M28: =ah implement= can read a
+real plan file= reaches it without the verbatim markers Rust's =title_raw()=
+keeps. The conformance test compares ids and statuses — what selection
+and the completion gate act on — and says so. Making them agree means
+choosing whether a milestone's name is its source text or its rendered
+text, which is a question about =ah milestone list='s output, not about
+parsing.
+
+WHAT WOULD HAVE BEEN CHEAPER AND IS NOT DONE: =text-kit= and =orga= are
+still upstream dependencies with a per-token cost this tree only bounds
+rather than removes. Parsing is now ~4 µs/byte, which is =orga='s
+tokenizer, not the recursion. Dropping to a purpose-built org reader
+would be faster still and would end the dependency, but it would also
+mean re-implementing inline emphasis handling that this fix gets for
+free and proves identical — the equivalence test asserts byte-for-byte
+AST equality with =orga= on all 66 plans =orga= can still parse, and
+that oracle disappears the moment the grammar stops being =orga='s.

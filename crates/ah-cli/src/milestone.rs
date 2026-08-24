@@ -1336,18 +1336,67 @@ fn split_milestone_heading(title: &str) -> Option<(String, String)> {
     if !is_milestone_id(id) {
         return None;
     }
-    Some((id.to_string(), rest.trim().to_string()))
+    let rest = rest.trim();
+    // A heading with no name is not a milestone heading. Matches the
+    // TypeScript rule's trailing `(.+)`, which likewise refuses `** M1:`.
+    if rest.is_empty() {
+        return None;
+    }
+    Some((id.to_string(), rest.to_string()))
 }
 
+/// Does `value` name a milestone?
+///
+/// This is the Rust half of a rule that has to hold in two languages, and it
+/// used to be much narrower than the other half: it required a literal `M`
+/// followed by a digit, so `ah milestone list` answered "No milestones found"
+/// for FOURTEEN campaign files that ship in this repository — every plan whose
+/// milestones are named `CM0`, `SW1`, `E.1`, `AG0`, `CFG1`, `CU0`, `F.1`,
+/// `EX0`, `IP-M0`, `A.1`, `OT1`, `X0`, `S.1` or `FM1`. The TypeScript parser
+/// read all of them, which is what made this a disagreement rather than a
+/// shared limitation: the same file was a plan to one tool and empty to the
+/// other.
+///
+/// The accepted shape is now exactly `MILESTONE_HEADLINE_RE` in
+/// `js-libs/milestones-file/src/parser.ts`:
+///
+/// ```text
+/// (?:[A-Za-z]+-)?[A-Za-z][A-Za-z0-9_.]*\d[A-Za-z0-9_.]*
+/// ```
+///
+/// an optional all-alphabetic `PREFIX-`, then a letter, then letters, digits,
+/// `_` and `.` — with at least one digit somewhere after the first letter, so
+/// that ordinary prose headings (`Deliverables`, `Verification`) are not
+/// mistaken for milestones.
+///
+/// `milestone_parser_conformance` holds the two implementations to this shape
+/// on every `.milestones.org` in `specs/Public/`.
 fn is_milestone_id(value: &str) -> bool {
-    let Some(rest) = value.strip_prefix('M') else {
-        return false;
+    // Optional `PREFIX-`, where PREFIX is non-empty and all alphabetic.
+    // `-` is not in the body character class, so only a leading prefix can
+    // carry one — `M0-a` and `AB-CD-M1` are rejected under both rules.
+    let core = match value.split_once('-') {
+        Some((prefix, rest))
+            if !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_alphabetic()) =>
+        {
+            rest
+        }
+        _ => value,
     };
-    let mut chars = rest.chars();
-    if !chars.next().is_some_and(|c| c.is_ascii_digit()) {
+
+    let mut chars = core.chars();
+    if !chars.next().is_some_and(|c| c.is_ascii_alphabetic()) {
         return false;
     }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+
+    let mut saw_digit = false;
+    for c in chars {
+        if !(c.is_ascii_alphanumeric() || c == '_' || c == '.') {
+            return false;
+        }
+        saw_digit |= c.is_ascii_digit();
+    }
+    saw_digit
 }
 
 fn headline_title(headline: &Headline) -> String {

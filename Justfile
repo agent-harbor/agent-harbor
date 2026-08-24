@@ -5087,6 +5087,20 @@ test-loop-modes:
 test-ah-lib:
     cd ah-lib && node ../node_modules/vitest/vitest.mjs run
 
+# Run the .milestones.org parser/writer tests.
+#
+# `tests/campaign-plans.test.ts` runs against every plan in `specs/Public/`
+# rather than a fixture, which is the whole point: `ah implement` shipped unable
+# to read any plan past ~95 KB because every test of this parser used a fixture
+# a few kilobytes long. It is slow (about a minute) for the same reason — the
+# largest input is 450 KB and one case is ten times that.
+#
+# The CROSS-parser half lives on the Rust side, in
+# `cargo nextest run -p ah-cli --test milestone_parser_conformance`, because it
+# has to run both implementations; this recipe covers the TypeScript one alone.
+test-milestones-file:
+    cd js-libs/milestones-file && node ../../node_modules/vitest/vitest.mjs run
+
 # Run loop driver CLI
 # Usage: just run-loop-driver --help
 #        just run-loop-driver parse specs/Public/Long-Horizon-Loop-Driver.milestones.org
