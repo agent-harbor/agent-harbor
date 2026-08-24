@@ -24,7 +24,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { bundleTopic } from '@agent-harbor/workflow-sdk';
-import { flagList, goalOf, parseArgs, runLoop } from '../utils.js';
+import { flagList, goalOf, parseArgs, refinementDomainFromArgs, runLoop } from '../utils.js';
 import {
   bundleSubsystem,
   campaignContextFromArgs,
@@ -35,7 +35,7 @@ import {
 
 async function executeConsolidate(): Promise<void> {
   const args = parseArgs();
-  const ctx = campaignContextFromArgs(args, 'spec');
+  const ctx = campaignContextFromArgs(args, refinementDomainFromArgs(args));
 
   // A consolidation pass runs over EVERY subsystem the project resolves to,
   // converged or not: convergence is a statement about review findings, and a

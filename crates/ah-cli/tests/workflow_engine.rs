@@ -121,6 +121,132 @@ fn spec_router_dispatches_every_documented_action() {
     }
 }
 
+/// M26: all three refinement domains reach ONE engine.
+///
+/// The assertion is deliberately that the scripts are the SAME strings the spec
+/// router emits, not merely that each router names a plausible script. Three
+/// routers pointing at three copies of a refinement loop would satisfy "research
+/// refine works" and would be the exact defect this milestone exists to avoid —
+/// so the table below is built from the spec domain's answers and the other two
+/// are required to match it.
+///
+/// It fails before the port, and not subtly: `research.ts` and `plan.ts` had no
+/// `refine` action at all, so `refine` was read as the project description and
+/// both routed to their generation pipeline.
+#[test]
+fn every_refinement_domain_reaches_the_same_engine() {
+    if !workflows_available("every_refinement_domain_reaches_the_same_engine") {
+        return;
+    }
+
+    for action in [
+        vec!["refine"],
+        vec!["refine", "--loop=rigid"],
+        vec!["refine", "--loop=smart"],
+        vec!["refine", "--review-only"],
+        vec!["refine", "--apply-findings=f.org"],
+        vec!["consolidate"],
+        vec!["status"],
+    ] {
+        let (stdout, stderr, ok) = run_workflow("spec", &action);
+        assert!(ok, "`spec {action:?}` failed: {stderr}");
+        let spec_line = directive(&stdout);
+        let spec_script = spec_line.split_whitespace().next().unwrap().to_string();
+        assert!(
+            spec_line.contains("--domain=spec"),
+            "the spec router must name its own domain: {spec_line}"
+        );
+
+        for domain in ["research", "plan"] {
+            let (stdout, stderr, ok) = run_workflow(domain, &action);
+            assert!(ok, "`{domain} {action:?}` failed: {stderr}");
+            let line = directive(&stdout);
+            assert_eq!(
+                line.split_whitespace().next().unwrap(),
+                spec_script,
+                "`{domain} {action:?}` must run the SAME loop script as spec, not a copy: {line}"
+            );
+            assert!(
+                line.contains(&format!("--domain={domain}")),
+                "`{domain} {action:?}` must name its domain: {line}"
+            );
+            assert!(
+                !line.contains("--domain=spec"),
+                "`{domain} {action:?}` must not claim the spec domain: {line}"
+            );
+        }
+    }
+
+    // The generation pipelines are untouched: a bare description is still a
+    // description, not an action nobody declared.
+    for (workflow, expected) in [
+        ("research", "loops/rigid/research.js"),
+        ("plan", "loops/rigid/plan.js"),
+    ] {
+        let (stdout, stderr, ok) = run_workflow(workflow, &["a project description"]);
+        assert!(ok, "bare `{workflow}` failed: {stderr}");
+        let line = directive(&stdout);
+        assert!(
+            line.contains(expected),
+            "bare `{workflow}` must still run its generation pipeline: {line}"
+        );
+        assert!(
+            line.contains(r#""a project description""#),
+            "the description must survive as one token: {line}"
+        );
+    }
+}
+
+/// M26: no domain falls through to a default.
+///
+/// The engine is shared and only `--domain` tells the three campaigns apart, so
+/// a loop that guessed would refine one artifact while recording into another
+/// domain's ledger — and every visible signal would say the campaign was
+/// healthy. Both the MISSING and the MISSPELLED case are refusals, because a
+/// typo that silently became `spec` is the same failure with a different cause.
+///
+/// This fails before the fix: every loop script but `spec-status.js` hard-coded
+/// `'spec'`, and `spec-status.js` defaulted to it.
+#[test]
+fn no_refinement_loop_defaults_its_domain() {
+    if !workflows_available("no_refinement_loop_defaults_its_domain") {
+        return;
+    }
+
+    for script in [
+        "rigid/spec-refine.js",
+        "smart/spec-refine.js",
+        "agentic/spec-refine.js",
+        "smart/spec-consolidate.js",
+        "subcommands/spec-review-only.js",
+        "subcommands/spec-status.js",
+    ] {
+        for args in [
+            vec!["--project-name=demo", "--agent=claude", "--dry-run"],
+            vec![
+                "--project-name=demo",
+                "--agent=claude",
+                "--dry-run",
+                "--domain=spce",
+            ],
+        ] {
+            let (stdout, stderr, ok) = run_node(
+                &loop_script(script),
+                &args,
+                &[("AH_LIB_DIR", &ah_lib_dir())],
+            );
+            assert!(
+                !ok,
+                "{script} proceeded without a declared domain ({args:?}):\n{stdout}"
+            );
+            assert!(
+                stderr.contains("--domain=spec|research|plan"),
+                "{script} must name the flag and its valid values ({args:?}): {stderr}"
+            );
+        }
+    }
+}
+
 #[test]
 fn spec_refine_subtools_take_precedence_over_the_loop_mode() {
     if !workflows_available("spec_refine_subtools_take_precedence_over_the_loop_mode") {
@@ -434,38 +560,56 @@ fn the_agentic_refinement_driver_substitutes_every_campaign_variable() {
         return;
     }
 
-    let (stdout, stderr, ok) = run_node(
-        &loop_script("agentic/spec-refine.js"),
-        &[
-            "--project-name=myproj",
-            "--output-dir=specs/myproj",
-            // The agentic driver refuses to pick an agent for you (M22): a
-            // hand-off that defaulted would run a whole campaign as an agent
-            // nobody named. This test asserted variable substitution, not the
-            // agent contract, so it names one. It only ever passed because
-            // `ah-lib/dist` was STALE — the compiled tree predated the refusal
-            // and nothing rebuilt it for this binary, which is precisely the
-            // "green suite for the OLD behaviour" this milestone is about.
-            "--agent=claude",
-            "--dry-run",
-        ],
-        &[("AH_LIB_DIR", &ah_lib_dir())],
-    );
-    assert!(ok, "agentic refine dry-run failed: {stderr}");
+    // One supervising-agent campaign per domain, each with its OWN playbook and
+    // its OWN durable ledger. Unlike the fixed loops — which share a round body
+    // and differ only in a framing fragment — the supervisor IS its playbook, so
+    // a domain that inherited the spec one would run a spec campaign under a
+    // research name. The ledger directory is asserted alongside it because the
+    // two are the pair a mis-routed campaign gets wrong together.
+    for (domain, ledger_dir, playbook_marker) in [
+        ("spec", ".spec-refinement", "spec"),
+        ("research", ".feature-discovery", "feature"),
+        ("plan", ".plan-refinement", "plan"),
+    ] {
+        let (stdout, stderr, ok) = run_node(
+            &loop_script("agentic/spec-refine.js"),
+            &[
+                "--project-name=myproj",
+                "--output-dir=specs/myproj",
+                // The agentic driver refuses to pick an agent for you (M22): a
+                // hand-off that defaulted would run a whole campaign as an agent
+                // nobody named. This test asserted variable substitution, not the
+                // agent contract, so it names one.
+                "--agent=claude",
+                &format!("--domain={domain}"),
+                "--dry-run",
+            ],
+            &[("AH_LIB_DIR", &ah_lib_dir())],
+        );
+        assert!(ok, "agentic {domain} refine dry-run failed: {stderr}");
 
-    // The driver prompt is the canonical ah-lib playbook, pointed at this
-    // campaign's ledger.
-    assert!(stdout.contains("@dry-run-prompt"));
-    assert!(stdout.contains("myproj"), "campaign name missing: {stdout}");
-    assert!(
-        stdout.contains(".spec-refinement"),
-        "the ledger path must be the domain-specific one: {stdout}"
-    );
-    // `subagent-spec-refinement.md` uses the `${var}` spelling; none may leak.
-    assert!(
-        !stdout.contains("${"),
-        "unsubstituted driver variable in: {stdout}"
-    );
+        // The driver prompt is the canonical ah-lib playbook, pointed at this
+        // campaign's ledger.
+        assert!(stdout.contains("@dry-run-prompt"));
+        assert!(stdout.contains("myproj"), "campaign name missing: {stdout}");
+        assert!(
+            stdout.contains(ledger_dir),
+            "the {domain} ledger path must be the domain-specific one: {stdout}"
+        );
+        let playbook = stdout
+            .lines()
+            .find(|line| line.starts_with("Playbook: "))
+            .unwrap_or_else(|| panic!("the dry run must name the playbook it rendered:\n{stdout}"));
+        assert!(
+            playbook.contains(playbook_marker),
+            "{domain} rendered the wrong playbook: {playbook}"
+        );
+        // The playbooks use the `${var}` spelling; none may leak.
+        assert!(
+            !stdout.contains("${"),
+            "unsubstituted driver variable in: {stdout}"
+        );
+    }
 }
 
 #[test]

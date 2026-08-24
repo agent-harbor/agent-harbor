@@ -15,18 +15,26 @@ import {
   parseRefinementLedger,
   renderLedgerStatus,
   subsystemHasConverged,
-  type RefinementDomain,
 } from '@agent-harbor/workflow-sdk';
-import { flagBool, flagString, ledgerPathFromArgs, parseArgs, runLoop } from '../utils.js';
+import {
+  flagBool,
+  ledgerPathFromArgs,
+  parseArgs,
+  refinementDomainFromArgs,
+  runLoop,
+} from '../utils.js';
 
 function executeStatus(): void {
   const args = parseArgs();
-  const domain = flagString(args, 'domain', 'spec') as RefinementDomain;
+  // The domain is DECLARED, never defaulted: the dashboard reads one ledger of
+  // three, and one that guessed would render `.spec-refinement/` while the
+  // operator asked about a plan and report "no campaign" for a live one.
+  const domain = refinementDomainFromArgs(args);
   const ledgerPath = ledgerPathFromArgs(args, domain);
 
   if (!fs.existsSync(ledgerPath)) {
     throw new Error(
-      `Ledger not found at ${ledgerPath}. Start a campaign with \`ah spec refine\` first.`,
+      `Ledger not found at ${ledgerPath}. Start a campaign with \`ah ${domain} refine\` first.`,
     );
   }
 

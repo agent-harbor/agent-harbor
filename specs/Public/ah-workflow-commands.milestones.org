@@ -4032,7 +4032,7 @@ EVERY DISPATCHED reviewer rather than every read one, and hard-codes
 *** Deliverables
 - [X] =convergence_signals= enforces the same per-round reviewer floor as the TypeScript gate, so the durable ledger cannot be stamped =completed= by a rule the in-memory gate would refuse
 - [X] The floor is defined ONCE and consumed by both gates rather than restated — two gates that agree today because someone kept them in step is the defect this milestone exists to remove, not a fix for it
-- [ ] Research and Plan reach the structured triage; =matches!(self.domain, RefinementDomain::Spec)= stops being the routing condition — the FIRST clause is met and the second is not; see *The routing condition is still the routing condition* below
+- [ ] Research and Plan reach the structured triage; =matches!(self.domain, RefinementDomain::Spec)= stops being the routing condition — the FIRST clause is met and the second is not; see *The routing condition is still the routing condition* below. The second clause was closed by M26, which did the port; this box stays open because M21 did not do it
 - [X] The native round records only reviewers whose verdict was READ, not every reviewer dispatched
 - [X] =frame_challenge_open_count= is computed IN THE RIGID ROUND — the runtime all three domains share — and an unreadable frame challenge counts as one OPEN challenge rather than zero (the M15 rule, applied where it was missed)
 - [ ] The OTHER two native write sites still supply gate inputs by assertion rather than measurement; found by the M21 verification pass, see *What the verification pass found* below
@@ -4893,7 +4893,7 @@ the Spec domain, and the one the milestone text did not name.
 
 ** M26: refine reaches the Research and Plan domains
 :PROPERTIES:
-:status: planned
+:status: partially_completed
 :depends_on: M21
 :END:
 
@@ -4910,16 +4910,225 @@ under-delivery. Burying a port inside a gate fix would have been the
 wrong call.
 
 *** Deliverables
-- [ ] =ah research refine= and =ah plan refine= exist as workflow actions, with entry scripts and domain-specific prompt templates
-- [ ] =matches!(self.domain, RefinementDomain::Spec)= stops being the routing condition, because all three domains now have somewhere to route TO
-- [ ] The three domains share one refinement engine rather than gaining a second and third copy — the campaign has closed one duplicated-rule defect per milestone for four milestones running
-- [ ] The native Rust triage path is retired where an =ah-lib= loop now covers it, rather than left beside it. Two implementations is how the M15 bug survived into M21
+- [X] =ah research refine= and =ah plan refine= exist as workflow actions, with entry scripts and domain-specific prompt templates
+- [X] =matches!(self.domain, RefinementDomain::Spec)= stops being the routing condition, because all three domains now have somewhere to route TO — all FOUR sites are gone (refine ×2, consolidate, status), and so are the two =run_native= calls that bypassed them
+- [X] The three domains share one refinement engine rather than gaining a second and third copy — the campaign has closed one duplicated-rule defect per milestone for four milestones running
+- [ ] The native Rust triage path is retired where an =ah-lib= loop now covers it, rather than left beside it. Two implementations is how the M15 bug survived into M21 — PARTIAL: the native consolidation pass and the native status dashboard are retired out of the shipped binary; the native RIGID ROUND is unreachable from production but still compiled. See *What is retired, and what is not* below
 
 *** Verification
-- [ ] E2E: =ah research refine= and =ah plan refine= each run a full round against the mocked provider and record a round the gate accepts
-- [ ] Test: an unreadable verdict in EACH domain fails to advance the streak, asserted on the durable ledger — the M15 rule, proven per domain rather than assumed to transfer
-- [ ] Test: the routing condition is gone and no domain falls through to a default
-- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+- [X] E2E: =ah research refine= and =ah plan refine= each run a full round against the mocked provider and record a round the gate accepts
+- [X] Test: an unreadable verdict in EACH domain fails to advance the streak, asserted on the durable ledger — the M15 rule, proven per domain rather than assumed to transfer
+- [X] Test: the routing condition is gone and no domain falls through to a default
+- [X] Scenario-driven only — no real provider (campaign test policy, M14)
+
+*** Implementation Notes — as built
+
+**** The port is three routers over one engine, not three engines
+=ah-lib/loops/refinement.ts= was already domain-parameterised —
+=CampaignContext.domain=, =ledgerPathFromArgs(args, domain)=, the
+=.ah/${domain}-refinement/= work dir — and =packages/workflow-sdk/ledger.ts=
+already carried =ledgerDirForDomain= and =ledgerVocabulary= for all three.
+What was hard-coded was the CALLERS: every loop entry script passed the
+literal ='spec'=, and =research.ts= / =plan.ts= had no =refine= action.
+
+So the port added no round, no gate and no triage. It added:
+
+- =packages/workflow-sdk/src/refinement-cli.ts= — the campaign's command
+  surface in ONE place: =REFINEMENT_CAMPAIGN_OPTIONS= (the flags),
+  =forwardRefinementCampaignFlags= (how they travel) and
+  =refinementLoopScript= (which loop an action reaches). All three
+  routers consume it. This is the file that keeps the milestone's rule:
+  if =refinementLoopScript= ever grows a per-domain branch, the campaign
+  has two engines again, and it is one =switch= over the ACTION with no
+  domain parameter at all.
+- =--domain= on every loop entry script, read by
+  =refinementDomainFromArgs= in =ah-lib/loops/utils.ts=.
+- =ah-lib/workflows/refinement-domains/{spec,research,plan}/{review,triage}.md=
+  — six small fragments substituted into the two shared templates as
+  ={{DOMAIN_FRAMING}}=.
+
+=ah research refine --loop rigid= and =ah plan refine --loop rigid= now
+emit the SAME =@run-script ah-lib/dist/loops/rigid/spec-refine.js= line
+that =ah spec refine= does, differing in one token.
+
+**** Why the router names the domain and the loop refuses to guess one
+=--domain= is emitted by the ROUTER, not forwarded by Rust: =ah exec
+research refine= is unambiguously the research domain, and the router is
+the thing that knows which command it is. Nothing has to remember a flag.
+
+The loop then REFUSES a missing or unrecognised value rather than
+defaulting to =spec=. That refusal is the whole safety of sharing an
+engine: a research campaign that silently assumed =spec= would review a
+feature catalog against a soundness framing and record its rounds into
+=.spec-refinement/= while the operator watched =.feature-discovery/= —
+and every visible signal would say the campaign was healthy. Measured,
+not argued: with the default restored,
+=no_refinement_loop_defaults_its_domain= fails with the loop bundling out
+of =.ah\spec-refinement\demo\= for a campaign that asked for neither.
+
+Three alternatives were rejected. Forwarding =--domain= from the Rust
+side puts the same fact in two places (the workflow NAME and the flag)
+and lets them disagree. Deriving the domain from the ledger root couples
+the loop to a path convention it does not own. Keeping =spec= as the
+default is the defect.
+
+**** The framing is a fragment, not a forked template
+The three domains genuinely look for different things — a soundness gap,
+a missing feature, a coherence gap — so the review and triage prompts do
+differ per domain. What must NOT differ is the rest of those templates:
+the output shape, the schema warning that makes an unreadable verdict
+unreadable, the "do not edit" rule that keeps reviewers independent.
+
+Forking =spec-refinement/*.md= three ways would put the triage contract
+in three files, which is the shape of the defect this campaign has spent
+five milestones removing. So the shared templates carry a
+={{DOMAIN_FRAMING}}= hole and the domain supplies six lines of prose.
+=renderWorkflowTemplate= already refuses a prompt with an unsubstituted
+placeholder, so a domain that lost its fragment fails loudly rather than
+reviewing against nothing.
+
+The supervising-agent campaign is the exception and is per-domain
+wholesale: there the playbook IS the campaign, and all three playbooks
+(=subagent-spec-refinement.md=, =subagent-feature-discovery.md=,
+=subagent-plan-refinement.md=) already existed and take identical
+variables. =driverWorkflowFor= is an exhaustive =switch= with no default
+arm.
+
+**** The routing condition, at all four sites
+It appeared four times — =SpecRefineArgs::run= (twice),
+=SpecConsolidateArgs::run= and =SpecStatusArgs::run= — and TWO more
+bypasses sat beside it: =ResearchConsolidateArgs::run= and both
+=*StatusArgs::run= called =run_native= DIRECTLY, so the condition next to
+them was not even the decision being made. All six are gone.
+
+What replaced it is =RefinementDomain::workflow()=, an exhaustive =match=
+with no wildcard: it decides WHICH router, never WHETHER to use one. A
+fourth domain must name its workflow or fail to compile.
+
+The refine decision itself is now the named predicate
+=refine_routes_through_the_engine()=, which does not mention the domain
+at all. It is a predicate rather than an inline condition so every domain
+can be asserted against it without a daemon, a node interpreter or a
+provider — =every_refinement_domain_routes_to_its_own_workflow= does
+exactly that, for all three domains and all three native sub-tools.
+
+**** What is retired, and what is not
+Retired OUT OF THE SHIPPED BINARY, proven by =#[cfg(test)]= rather than
+claimed: the native standalone consolidation pass
+(=SpecConsolidateArgs::run_native=, =run_consolidate_with_query=,
+=run_consolidation_pass=, =LedgerRoundRecord::consolidation_only=) and
+the native status dashboard (=SpecStatusArgs::run_native=,
+=render_status_dashboard=, =render_refinement_status=, =bundle_matches=).
+Both became dead the moment routing stopped consulting the domain, and
+the compiler said so. The consolidation one matters most: M25 had to fix
+that defect in TWO places because both routes were live, and the native
+route can no longer be one.
+
+NOT retired: the native rigid ROUND (=run_rigid_round_with_query=). It is
+unreachable from production — reaching it needs
+=!dry_run && !review_only && apply_findings.is_none()=, which is exactly
+the predicate =run= routes on — but it is still compiled, because
+NINETEEN =spec::tests= reach their assertions through it, including M21's
+read-reviewers-only rule, M25's malformed-block rule, the gutting floor,
+the design-voice lint, the off-topic filter, the modality passthrough and
+the three delivery modes. Deleting the body deletes that evidence.
+
+Three ways to close it were considered. Deleting body and tests together
+is the honest end state and is a milestone's worth of re-homing onto the
+TypeScript engine. =#[cfg(test)]=-gating the body alone was tried and
+reverted: it leaves nineteen tests exercising code that does not ship,
+and it cascades =#[cfg(test)]= onto eighteen more helpers. Leaving it
+with a comment is what shipped, and the comment names the blocker.
+
+The pieces the round assembles are NOT retired and must not be:
+=parse_triaged_findings=, =enforce_round_eligibility=,
+=measure_frame_challenge= and =render_review_prompt= are all still
+production code, because =--review-only= is a documented native sub-tool
+and uses all four.
+
+**** The discriminating failures, as run
+Every new test was run against the pre-fix code, not argued about.
+
+- =every_refinement_domain_reaches_the_same_engine= — with =research.ts=
+  and =plan.ts= reverted: FAILS,
+  : `research ["refine"]` must run the SAME loop script as spec, not a copy:
+  : ah-lib/dist/loops/rigid/research.js refine
+  i.e. =refine= was read as the project description and the campaign ran
+  the discovery pipeline.
+- =no_refinement_loop_defaults_its_domain= — with the =?? 'spec'= default
+  restored: FAILS, and the loop proceeds to bundle out of
+  =.ah\spec-refinement\demo\bundles= for a campaign that named no domain.
+- =ah-lib/tests/refinement-domains.test.ts= — with the rigid loop's
+  =campaignContextFromArgs(args, 'spec')= restored: 2 of 9 FAIL,
+  : expected '…' to contain '.feature-discovery'
+  : expected '…' to contain '.plan-refinement'
+- =e2e_plan_refine_drives_the_shared_engine_to_its_coherence_gate= — could
+  not run before the fix at all: =ah plan refine= had no workflow action.
+
+STATED PLAINLY: the three per-domain =refuses to advance the <domain>
+streak= cases and the three Rust
+=an_unreadable_<domain>_verdict_never_advances_the_durable_gate= cases
+PASS before the fix as well. The M15 rule lives in domain-independent
+code, so proving it per domain is new COVERAGE — which is what the
+milestone asked for — and not a discriminating failure. The test that
+discriminates M26 is the routing one.
+
+**** The E2E, and what it caught
+=spec_writing_from_scratch_e2e= already drove the REAL =ah research
+refine= binary to its completeness gate against =llm-api-proxy=. After
+the port that same test drives the ah-lib engine instead of the native
+round, which makes it the research half of this milestone's E2E bullet
+rather than a test that merely still passes. The log shows it:
+: --> Yielding control to rigid script: …/ah-lib/dist/loops/rigid/spec-refine.js
+: Rigid research refinement campaign for features
+:   ledger: …\specs\.feature-discovery\features.milestones.org
+four rounds, =verdict: converged=, =:status: completed=.
+
+It FAILED first, on =the two dirty rounds must each carry a real git
+checkpoint commit=, and the failure was real rather than a fixture
+detail: the native research loop ran its apply session in the PROJECT
+directory and the shared loop runs it at the repository root, so the
+scenario's =__TARGET_DOC__= pointed the agent at a file one directory up.
+The campaign recorded findings and touched nothing. The two domains now
+name the document the same way, which is the port working, and the
+assertion that caught it is kept as the thing that would catch it again.
+
+=e2e_plan_refine_drives_the_shared_engine_to_its_coherence_gate= is new
+and is the plan half. It reuses the SAME scenario file — one engine, one
+scenario — and asserts the four-signal gate on
+=specs/.plan-refinement/product.milestones.org=.
+
+**** Test output, as run
+: ah-lib                     131 passed (12 files)
+: packages/workflow-sdk      157 passed (10 files)
+: ah-cli spec::/plan::/research  153 tests run: 153 passed
+: ah-cli workflow_engine     14 tests run: 14 passed
+: ah-cli (full)              2538 tests run: 2515 passed, 23 failed, 6 skipped
+: unified-e2e  e2e_from_scratch_chains_discover_refine_new_refine_plan  PASS (422s)
+: unified-e2e  e2e_plan_refine_drives_the_shared_engine_to_its_coherence_gate  PASS (161s)
+
+The 23 =ah-cli= failures are all pre-existing and none is in =spec::=,
+=plan::=, =research= or =workflow_engine=. Seven are the ones this host
+always carries (four =server::in_vm_local_services=, one
+=agent::start::proxied_vm_selected_claude_*=, two
+=sandbox_workspace_agentfs_windows=). The other sixteen —
+=starting_points_*=, =gc_starting_points=, =workspace_prepare_tests= —
+were reproduced with this work STASHED, and they fail there too.
+
+**** An unrelated blocker had to be cleared first
+=crates/ah-source-snapshot/src/lib.rs= did not compile on Windows at
+=769f5a3e1=: =build_isolated_git_snapshot= (no =cfg=) passes
+=MAX_SUBMODULE_DEPTH=, which =d978398a0= had gated =#[cfg(unix)]=. That
+is every Rust crate downstream of it, so nothing in this milestone could
+be built or tested until it was fixed. The fix is one line — the constant
+is used unconditionally, so it is not gated — and it is NOT part of M26;
+it should be reviewed and landed on its own terms.
+
+Clearing it also un-masked sixteen =starting_points= failures from the
+same commit, which have never run on this host because the crate never
+compiled. They fail with
+=Failed to initialize index: fatal: failed to unpack tree object … (git
+exited with exit code 128)= and belong to whoever owns that change.
 
 ** M27: the spend ceiling is a typed field, and an unreadable one is fatal
 :PROPERTIES:

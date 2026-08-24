@@ -31,6 +31,37 @@ export { MIN_CLEAN_INDEPENDENT_REVIEWERS, MIN_SURVIVED_RE_REVIEWS };
 /** The three refinement domains that share this ledger machinery. */
 export type RefinementDomain = 'spec' | 'research' | 'plan';
 
+/**
+ * Every domain, enumerated once.
+ *
+ * The list exists so a caller can iterate the domains without restating them,
+ * and so {@link parseRefinementDomain} can name the valid set in its refusal.
+ * Adding a fourth domain here without teaching the `switch`es below is a
+ * compile error, which is the point: the domain set has one home.
+ */
+export const REFINEMENT_DOMAINS: readonly RefinementDomain[] = ['spec', 'research', 'plan'];
+
+/**
+ * Read a refinement domain from an operator-supplied token.
+ *
+ * There is NO default. A refinement loop that guessed its domain would write
+ * into the wrong durable ledger and review against the wrong framing while
+ * reporting success — the campaign would look healthy and be measuring a
+ * different artifact. `undefined` and an unrecognised token are both refusals
+ * for the same reason, so a typo cannot silently become the spec domain.
+ */
+export function parseRefinementDomain(value: string | undefined): RefinementDomain {
+  const candidate = value?.trim();
+  if (candidate && (REFINEMENT_DOMAINS as readonly string[]).includes(candidate)) {
+    return candidate as RefinementDomain;
+  }
+  throw new Error(
+    `a refinement loop must be told its domain: --domain=${REFINEMENT_DOMAINS.join('|')} ` +
+      `(got ${candidate === undefined ? '<missing>' : JSON.stringify(candidate)}). ` +
+      "Defaulting would refine one artifact while recording into another domain's ledger.",
+  );
+}
+
 /** Directory (relative to the spec/features parent) holding the ledger. */
 export function ledgerDirForDomain(domain: RefinementDomain): string {
   switch (domain) {

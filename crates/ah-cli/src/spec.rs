@@ -442,37 +442,36 @@ pub struct SpecConsolidateArgs {
 impl SpecConsolidateArgs {
     /// Execute `ah spec consolidate`.
     ///
-    /// In the Spec domain the pass runs as the ah-lib `spec-consolidate` loop.
-    /// It is a full campaign step there, not a side effect: it records a
+    /// The pass runs as the ah-lib `spec-consolidate` loop in EVERY domain.
+    /// It is a full campaign step, not a side effect: it records a
     /// dedicated round in the durable ledger (the `consolidation_passes` counter
     /// is what tells the convergence gate a subsystem has been consolidated), it
     /// holds every rewritten document to the design-as-planned voice lint and
     /// the gutting floor, and it commits per the delivery mode — the three
     /// things the native `run_consolidation_pass` does and the earlier TypeScript
-    /// pass did not. Research and Plan consolidation stay native, because their
-    /// campaigns have not been ported.
+    /// pass did not.
+    ///
+    /// The domain no longer decides WHETHER to route, only which router:
+    /// `self.domain.workflow()` picks `spec`, `research` or `plan`, and all
+    /// three hand the same loop the same flags with a different `--domain`.
     pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
-        if matches!(self.domain, RefinementDomain::Spec) {
-            return self.run_via_engine(config, ah_lib).await;
-        }
-        self.run_native(config).await
+        self.run_via_engine(config, ah_lib).await
     }
 
     async fn run_via_engine(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
+        let command = format!("`ah {} consolidate`", self.domain.workflow());
         let project_name = self.project_name.clone().ok_or_else(|| {
             anyhow::anyhow!(
-                "`ah spec consolidate` requires --project-name so it can locate the spec suite \
+                "{command} requires --project-name so it can locate the documents \
                  and refinement ledger."
             )
         })?;
         let project_dir = self.output_dir.join(&project_name);
         if !project_dir.exists() {
-            anyhow::bail!("Spec directory does not exist: {}", project_dir.display());
+            anyhow::bail!("Directory does not exist: {}", project_dir.display());
         }
         let refine_args = self.to_refine_args(&project_name);
-        let roster = refine_args
-            .resolve_forwarded_reviewer_roster("`ah spec consolidate`", config)
-            .await?;
+        let roster = refine_args.resolve_forwarded_reviewer_roster(&command, config).await?;
         let ledger_path = refine_args.bootstrap_refinement(&project_dir, None).await?;
         let ledger_abs = ledger_path.canonicalize().unwrap_or_else(|_| ledger_path.clone());
         let ledger_root = ledger_abs.parent().ok_or_else(|| {
@@ -514,7 +513,7 @@ impl SpecConsolidateArgs {
             args.push(glob.clone());
         }
 
-        crate::exec_cmd::ExecArgs::for_workflow("spec", args)
+        crate::exec_cmd::ExecArgs::for_workflow(self.domain.workflow(), args)
             .run(&repo_root, config, ah_lib)
             .await
     }
@@ -553,6 +552,17 @@ impl SpecConsolidateArgs {
         }
     }
 
+    /// RETIRED FROM PRODUCTION by M26 — kept as test-only regression evidence.
+    ///
+    /// Every domain's `consolidate` now runs through the ah-lib loop, so nothing in
+    /// `ah` reaches this body. `#[cfg(test)]` is what makes that a compile-time
+    /// fact rather than a claim: a second live implementation cannot come back
+    /// by someone re-adding a caller, which is how M15's bug survived into M21
+    /// and how M25 found the consolidation defect living in two places at once.
+    /// The tests that drive it still guard the durable ledger's semantics, and
+    /// deleting them outright is the remaining half of the retirement.
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) async fn run_native(self, config: &Config) -> Result<()> {
         let project_name = self.project_name.clone().ok_or_else(|| {
             anyhow::anyhow!(
@@ -1007,6 +1017,29 @@ impl RefinementDomain {
             Self::Plan => "ah-lib/workflows/subagent-plan-refinement.md",
         }
     }
+
+    /// The workflow this domain's campaigns run as — `ah exec <workflow> refine`.
+    ///
+    /// This is what REPLACED `matches!(self.domain, RefinementDomain::Spec)` as
+    /// the routing condition. Routing used to be a question of *whether* a
+    /// domain had somewhere to go; now every domain has a router, and all three
+    /// routers hand the same three loop scripts the same flags with a different
+    /// `--domain`. So the decision is no longer a predicate over one variant —
+    /// it is a total function over the domain, and the `match` below is
+    /// exhaustive with no wildcard arm on purpose: a fourth domain must NAME its
+    /// workflow rather than inherit the spec one, and the compiler is what
+    /// enforces that rather than a reviewer noticing.
+    pub(crate) fn workflow(self) -> &'static str {
+        match self {
+            Self::Spec => "spec",
+            Self::Research => "research",
+            Self::Plan => "plan",
+        }
+    }
+
+    /// Every domain, for tests and for callers that must cover all of them.
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 3] = [Self::Spec, Self::Research, Self::Plan];
 }
 
 impl SpecNewArgs {
@@ -1091,6 +1124,34 @@ impl SpecNewArgs {
 }
 
 impl SpecRefineArgs {
+    /// Whether this `ah <domain> refine` invocation runs through the workflow
+    /// engine.
+    ///
+    /// The DOMAIN IS NOT IN IT, and that absence is the milestone. It used to
+    /// open with `matches!(self.domain, RefinementDomain::Spec)` because
+    /// Research and Plan had nowhere to route TO — `research.ts` and `plan.ts`
+    /// carried no `refine` action at all. They do now, and all three routers
+    /// hand the same three loop scripts the same flags with a different
+    /// `--domain`, so the domain no longer decides WHETHER a campaign reaches
+    /// the shared engine. It survives only as `self.domain.workflow()`, which
+    /// decides WHICH router, exhaustively and with no default.
+    ///
+    /// What stays native is narrower than a loop mode and is the same in all
+    /// three domains:
+    ///
+    /// - `--dry-run`, whose second half is the per-reviewer × per-bundle
+    ///   dispatch preview — enumerable only from native provider discovery.
+    /// - `--review-only` / `--apply-findings`, the primed-evaluator sub-tools a
+    ///   supervisor calls. They are single mechanical steps with their own
+    ///   ledger and apply contracts, not campaigns.
+    ///
+    /// Spelled as one predicate rather than inline so the routing decision has a
+    /// single home and can be asserted for every domain without a daemon, a node
+    /// interpreter or a provider.
+    fn refine_routes_through_the_engine(&self) -> bool {
+        !self.dry_run && !self.review_only && self.apply_findings.is_none()
+    }
+
     pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
         let project_name = self.project_name.clone().ok_or_else(|| {
             anyhow::anyhow!(
@@ -1101,27 +1162,7 @@ impl SpecRefineArgs {
         let project_dir = self.output_dir.join(&project_name);
         let ledger_path = self.bootstrap_refinement(&project_dir, None).await?;
 
-        // Which `ah spec refine` surfaces run through the workflow engine.
-        //
-        // Everything the Spec domain drives as a CAMPAIGN routes: the loop body
-        // is the part an operator most wants to change, and all three modes now
-        // have an ah-lib loop that carries the round's guardrails (see
-        // `ah-lib/loops/refinement.ts`). What deliberately stays native is
-        // narrower than the mode:
-        //
-        // - `--dry-run`, whose second half is the per-reviewer × per-bundle
-        //   dispatch preview — enumerable only from native provider discovery.
-        // - `--review-only` / `--apply-findings`, the primed-evaluator sub-tools
-        //   a supervisor calls. They are single mechanical steps with their own
-        //   ledger and apply contracts, not campaigns.
-        // - Research and Plan refinement, which share `SpecRefineArgs` but have
-        //   not been ported and must not silently change meaning.
-        let routed = matches!(self.domain, RefinementDomain::Spec)
-            && !self.dry_run
-            && !self.review_only
-            && self.apply_findings.is_none();
-
-        if routed {
+        if self.refine_routes_through_the_engine() {
             return match self.loop_mode {
                 // The supervising-agent campaign: the loop renders the driver
                 // playbook and hands the launch back through `@launch-supervisor`.
@@ -1164,18 +1205,13 @@ impl SpecRefineArgs {
                 // - `--review-only` / `--apply-findings`, the primed-evaluator
                 //   sub-tools, which are single mechanical steps rather than
                 //   campaigns.
-                // - Research and Plan refinement, which share `SpecRefineArgs`
-                //   but have not been ported and must not silently change
-                //   meaning.
                 //
-                // A routed Spec campaign never gets here: `agentic` goes to
-                // `run_supervisor_campaign_via_engine` and `smart` — which is the
-                // fixed loop with a Manager heartbeat, not a
+                // A routed campaign in ANY domain never gets here: `agentic`
+                // goes to `run_supervisor_campaign_via_engine` and `smart` —
+                // which is the fixed loop with a Manager heartbeat, not a
                 // supervisor-plus-relaunch campaign — goes to
                 // `run_fixed_loop_via_engine`.
-                let routed = matches!(self.domain, RefinementDomain::Spec)
-                    && matches!(self.loop_mode, SpecRefineLoopMode::Agentic)
-                    && !self.dry_run;
+                let routed = matches!(self.loop_mode, SpecRefineLoopMode::Agentic) && !self.dry_run;
                 if !routed {
                     return self.run_agentic(config, &project_dir, &ledger_path).await;
                 }
@@ -1198,7 +1234,7 @@ impl SpecRefineArgs {
         ledger_path: &Path,
     ) -> Result<()> {
         let (repo_root, args) = self.supervisor_campaign_exec_args(ledger_path)?;
-        crate::exec_cmd::ExecArgs::for_workflow("spec", args)
+        crate::exec_cmd::ExecArgs::for_workflow(self.domain.workflow(), args)
             .run(&repo_root, config, ah_lib)
             .await
     }
@@ -1222,7 +1258,7 @@ impl SpecRefineArgs {
         let roster = self.resolve_forwarded_reviewer_roster("`ah spec refine`", config).await?;
         let delivery_branch = self.prepare_delivery(project_dir)?;
         let (repo_root, args) = self.fixed_loop_exec_args(project_dir, ledger_path, &roster)?;
-        let result = crate::exec_cmd::ExecArgs::for_workflow("spec", args)
+        let result = crate::exec_cmd::ExecArgs::for_workflow(self.domain.workflow(), args)
             .run(&repo_root, config, ah_lib)
             .await;
         self.finalize_delivery(project_dir, delivery_branch.as_deref());
@@ -1707,10 +1743,24 @@ impl SpecRefineArgs {
                 .await;
         }
 
-        // Prepare the delivery target BEFORE any round commits: `branch`/`pr`
-        // create/switch to the dedicated refinement branch so every checkpoint
-        // lands there rather than on the starting branch. `commit`/`no-commit`
-        // stay on the current branch.
+        // NOT REACHED IN PRODUCTION, and deliberately still compiled.
+        //
+        // Reaching this line needs `!dry_run && !review_only &&
+        // apply_findings.is_none()` — which is exactly
+        // `refine_routes_through_the_engine()`, consulted by `run` before this
+        // function is called and now true in EVERY domain. So the native round
+        // below no longer runs a campaign for anybody; `ah-lib/loops/refinement.ts`
+        // does, in all three.
+        //
+        // What keeps it here is its TEST corpus, not a caller: nineteen
+        // `spec::tests` reach their assertions through `run_rigid_round_with_query`
+        // — M21's read-reviewers-only rule, M25's malformed-block rule, the
+        // gutting floor, the design-voice lint, the off-topic filter, the
+        // modality passthrough and the three delivery modes among them. Deleting
+        // the body deletes that evidence, and re-homing it onto the TypeScript
+        // engine is a piece of work in its own right rather than something to
+        // bury inside a port. M26 leaves the retirement box open with this as
+        // the named blocker.
         let delivery_branch = self.prepare_delivery(project_dir)?;
 
         let commit = self.delivery_commit_closure(&default_git_commit);
@@ -1740,8 +1790,7 @@ impl SpecRefineArgs {
 
         // After the campaign, honor the delivery mode's post-step: `pr` prepares
         // a pull request (best-effort); `no-commit` reminds the operator that the
-        // edits are uncommitted. Only run these when the campaign itself
-        // succeeded so we do not muddy an error path.
+        // edits are uncommitted.
         if result.is_ok() {
             self.finalize_delivery(project_dir, delivery_branch.as_deref());
         }
@@ -2566,6 +2615,7 @@ impl SpecRefineArgs {
     /// marker is the incremented `consolidation_passes` counter). Used by
     /// `ah spec consolidate`, which is its own campaign invocation.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     async fn run_consolidation_pass<F, Fut, C>(
         &self,
         project_dir: &Path,
@@ -2616,6 +2666,7 @@ impl SpecRefineArgs {
     /// `run_consolidation_pass` the refine loop uses, so both surfaces collapse
     /// duplication / resolve contradictions identically.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     async fn run_consolidate_with_query<F, Fut, C>(
         &self,
         project_dir: &Path,
@@ -3132,22 +3183,21 @@ fn elide_bundle_body(review_prompt: &str, bundle_content: &str) -> String {
 impl SpecStatusArgs {
     /// Render the ledger dashboard.
     ///
-    /// In the Spec domain this is the ah-lib `spec-status` loop: it reads the
+    /// This is the ah-lib `spec-status` loop in EVERY domain: it reads the
     /// same ledger with the same parser and gate, and an operator who has
     /// overridden the dashboard gets their version. It runs WITHOUT a daemon —
     /// the loop reads a file and never reaches the SDK, and making a
     /// sub-second dashboard wait on a daemon it never calls would be a
-    /// two-minute regression. Research and Plan status stay native, because
-    /// their campaigns have not been ported and the two renderings must not be
-    /// allowed to drift apart per-domain.
+    /// two-minute regression.
+    ///
+    /// Routing by domain is gone: all three dashboards are one renderer over one
+    /// parser, told apart by `--domain`, which is the only arrangement in which
+    /// they cannot drift apart per-domain.
     pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
-        if !matches!(self.domain, RefinementDomain::Spec) {
-            return self.run_native().await;
-        }
-
         let project_name = self.project_name.as_deref().ok_or_else(|| {
             anyhow::anyhow!(
-                "`ah spec status` requires --project-name so it can locate the refinement ledger."
+                "`ah {} status` requires --project-name so it can locate the refinement ledger.",
+                self.domain.workflow()
             )
         })?;
         let project_dir = self.output_dir.join(project_name);
@@ -3168,7 +3218,7 @@ impl SpecStatusArgs {
         }
 
         let repo_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        crate::exec_cmd::ExecArgs::without_daemon("spec", args)
+        crate::exec_cmd::ExecArgs::without_daemon(self.domain.workflow(), args)
             .run(&repo_root, config, ah_lib)
             .await
     }
@@ -3177,11 +3227,23 @@ impl SpecStatusArgs {
     ///
     /// The entry point for the Research and Plan domains, whose refinement
     /// campaigns are still native: one ledger, one renderer.
+    /// RETIRED FROM PRODUCTION by M26 — kept as test-only regression evidence.
+    ///
+    /// Every domain's `status` dashboard now runs through the ah-lib loop, so nothing in
+    /// `ah` reaches this body. `#[cfg(test)]` is what makes that a compile-time
+    /// fact rather than a claim: a second live implementation cannot come back
+    /// by someone re-adding a caller, which is how M15's bug survived into M21
+    /// and how M25 found the consolidation defect living in two places at once.
+    /// The tests that drive it still guard the durable ledger's semantics, and
+    /// deleting them outright is the remaining half of the retirement.
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) async fn run_native(self) -> Result<()> {
         println!("{}", self.render_status_dashboard()?);
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn render_status_dashboard(&self) -> Result<String> {
         let project_name = self.project_name.as_deref().ok_or_else(|| {
             anyhow::anyhow!(
@@ -3343,6 +3405,7 @@ impl LedgerRoundRecord {
     /// the rewrite has not been reviewed by anybody, and the honest reading is
     /// that the subsystem needs re-review — not that the pass may borrow the
     /// convergence the previous rounds earned.
+    #[cfg(test)]
     fn consolidation_only(
         contradictions_introduced: usize,
         checkpoint_commit: Option<String>,
@@ -5736,6 +5799,7 @@ pub(crate) fn subsystem_has_converged(subsystem: &RefinementSubsystem) -> bool {
         && meets_survived_re_review_floor(signals.survived_re_reviews)
 }
 
+#[cfg(test)]
 pub(crate) fn render_refinement_status(
     ledger_path: &Path,
     ledger: &RefinementLedger,
@@ -5800,6 +5864,7 @@ pub(crate) fn render_refinement_status(
     output.trim_end().to_string()
 }
 
+#[cfg(test)]
 fn bundle_matches(glob: &str, bundle_name: &str) -> bool {
     if glob == "*" {
         return true;
@@ -11657,64 +11722,51 @@ write-off transition.\n";
         );
     }
 
-    /// Drive `rounds` native rigid rounds in `domain` where one of two reviewers
-    /// is always unreadable, and report the durable `:status:` afterwards.
-    async fn unreadable_verdict_campaign_status(domain: RefinementDomain, rounds: usize) -> String {
+    /// Drive `rounds` refinement rounds in `domain` through the DURABLE writer,
+    /// with one of two reviewers unreadable in every round, and report the
+    /// `:status:` the ledger file carries afterwards.
+    ///
+    /// The rounds are recorded through `ah spec record-round` — the one seam the
+    /// ah-lib loop writes the ledger through, and now the only production route
+    /// into `record_round_in_ledger` for a review round in any domain. The shape
+    /// handed to it is exactly what `runRefinementRound` emits when a verdict
+    /// cannot be read: the unreadable reviewer is absent from `--reviewers`,
+    /// because a reviewer nobody could read certified nothing. That the loop
+    /// emits that shape in each of the three domains is asserted on the
+    /// TypeScript side (`ah-lib/tests/refinement-domains.test.ts`); what is
+    /// asserted here is what the durable writer does with it.
+    fn unreadable_verdict_campaign_status(domain: RefinementDomain, rounds: usize) -> String {
         let tmp = tempfile::tempdir().unwrap();
-        init_git_repo(tmp.path());
-        let project_dir = seed_refine_project(tmp.path());
+        let project_dir = tmp.path().join("demo");
+        std::fs::create_dir_all(&project_dir).unwrap();
         let ledger_root = tmp.path().join(".refinement");
-        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
-        args.domain = domain;
-        args.until_converged = true;
-        args.rounds = Some(rounds);
-        let ledger_path =
-            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
-
-        let triage_calls = Arc::new(Mutex::new(0usize));
-        let triage_calls_for_query = Arc::clone(&triage_calls);
-        let query = move |prompt: &str,
-                          _providers: &[provider_discovery::Provider],
-                          _config: &QueryConfig| {
-            let prompt = prompt.to_string();
-            let triage_calls = Arc::clone(&triage_calls_for_query);
-            async move {
-                let response = if prompt.starts_with("# Frame Challenge") {
-                    FRAME_CHALLENGE_CLEAN.to_string()
-                } else if prompt.contains("# Un-primed Triage") {
-                    let mut seen = triage_calls.lock().unwrap();
-                    *seen += 1;
-                    // Every second triage is prose the parser cannot read. Before
-                    // M21 this parsed to an empty finding list, which reads as a
-                    // clean reviewer and advances the gate.
-                    if (*seen).is_multiple_of(2) {
-                        "Looks complete to me — I have nothing to add.".to_string()
-                    } else {
-                        "- STATUS: NO_FINDINGS\n".to_string()
-                    }
-                } else {
-                    "SEVERITY: LOW\nLocation: Architecture.md / Reliability\n\
-                     Problem: No additional issues found in Architecture.md.\n\
-                     External dependencies I could not verify: none.\n"
-                        .to_string()
-                };
-                vec![mock_result(response)]
-            }
-        };
-        let reviewers = test_reviewers(&["mock:security", "mock:sre"]);
-        let apply = apply_via_query_double(&query, &reviewers);
-        args.run_rigid_round_with_query(
-            &project_dir,
+        std::fs::create_dir_all(&ledger_root).unwrap();
+        let ledger_path = ledger_root.join("demo.milestones.org");
+        std::fs::write(
             &ledger_path,
-            BundlesConfig::new(),
-            &reviewers,
-            &test_query_config(),
-            &query,
-            &apply,
-            &default_git_commit,
+            initial_refinement_ledger("demo", &project_dir, domain),
         )
-        .await
         .unwrap();
+        let bundle_file = tmp.path().join("full-spec.md");
+        std::fs::write(&bundle_file, "# File: Architecture.md\n\n# Architecture\n").unwrap();
+
+        for _ in 0..rounds {
+            SpecRecordRoundArgs {
+                ledger: ledger_path.clone(),
+                bundle: "full-spec".to_string(),
+                bundle_file: Some(bundle_file.clone()),
+                // ONE reviewer: two were dispatched and one could not be read.
+                reviewers: vec!["mock:sre".to_string()],
+                new_must_fix: 0,
+                contradictions_introduced: 0,
+                frame_challenges: 0,
+                consolidation_passes: 0,
+                checkpoint_commit: None,
+                accepted: Vec::new(),
+            }
+            .run()
+            .unwrap();
+        }
 
         let ledger = read_refinement_ledger(&ledger_path).unwrap();
         let subsystem = &ledger.subsystems[0];
@@ -11733,84 +11785,153 @@ write-off transition.\n";
         durable_subsystem_status(&ledger_path, &subsystem.bundle_name)
     }
 
-    /// The half of M15 the native path never got: RESEARCH and PLAN reach the
-    /// same readable/unreadable triage, so an unreadable verdict does not
-    /// advance their streak either.
+    /// The M15 rule, proven in EACH domain against the durable artifact rather
+    /// than proven once for Spec and assumed to transfer.
     ///
     /// Asserted on the durable `:status:` rather than an in-memory count,
-    /// because the ledger is what `ah plan` reads.
-    #[tokio::test]
-    async fn an_unreadable_research_verdict_never_advances_the_durable_gate() {
+    /// because the ledger file is what `ah plan`'s admission gate reads.
+    #[test]
+    fn an_unreadable_spec_verdict_never_advances_the_durable_gate() {
         assert_eq!(
-            unreadable_verdict_campaign_status(RefinementDomain::Research, 4).await,
+            unreadable_verdict_campaign_status(RefinementDomain::Spec, 4),
+            "in_progress",
+            "four rounds of half-unreadable verdicts must not complete a spec campaign"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_research_verdict_never_advances_the_durable_gate() {
+        assert_eq!(
+            unreadable_verdict_campaign_status(RefinementDomain::Research, 4),
             "in_progress",
             "four rounds of half-unreadable verdicts must not complete a research campaign"
         );
     }
 
-    #[tokio::test]
-    async fn an_unreadable_plan_verdict_never_advances_the_durable_gate() {
+    #[test]
+    fn an_unreadable_plan_verdict_never_advances_the_durable_gate() {
         assert_eq!(
-            unreadable_verdict_campaign_status(RefinementDomain::Plan, 4).await,
+            unreadable_verdict_campaign_status(RefinementDomain::Plan, 4),
             "in_progress",
             "four rounds of half-unreadable verdicts must not complete a plan campaign"
         );
     }
 
-    /// The CONTROL for the two above: the same campaign with BOTH verdicts
-    /// readable converges, so those tests cannot pass merely by never
-    /// converging anything.
-    #[tokio::test]
-    async fn a_research_campaign_whose_verdicts_are_all_readable_still_converges() {
-        let tmp = tempfile::tempdir().unwrap();
-        init_git_repo(tmp.path());
-        let project_dir = seed_refine_project(tmp.path());
-        let ledger_root = tmp.path().join(".refinement");
-        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
-        args.domain = RefinementDomain::Research;
-        args.until_converged = true;
-        args.rounds = Some(4);
-        let ledger_path =
-            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+    /// The CONTROL for the three above: the same rounds with BOTH verdicts
+    /// readable converge in every domain, so those tests cannot pass merely by
+    /// never converging anything.
+    #[test]
+    fn a_campaign_whose_verdicts_are_all_readable_converges_in_every_domain() {
+        for domain in RefinementDomain::ALL {
+            let tmp = tempfile::tempdir().unwrap();
+            let project_dir = tmp.path().join("demo");
+            std::fs::create_dir_all(&project_dir).unwrap();
+            let ledger_path = tmp.path().join("demo.milestones.org");
+            std::fs::write(
+                &ledger_path,
+                initial_refinement_ledger("demo", &project_dir, domain),
+            )
+            .unwrap();
+            let bundle_file = tmp.path().join("full-spec.md");
+            std::fs::write(&bundle_file, "# File: Architecture.md\n\n# Architecture\n").unwrap();
 
-        let query = move |prompt: &str,
-                          _providers: &[provider_discovery::Provider],
-                          _config: &QueryConfig| {
-            let prompt = prompt.to_string();
-            async move {
-                let response = if prompt.starts_with("# Frame Challenge") {
-                    FRAME_CHALLENGE_CLEAN.to_string()
-                } else if prompt.contains("# Un-primed Triage") {
-                    "- STATUS: NO_FINDINGS\n".to_string()
-                } else {
-                    "SEVERITY: LOW\nLocation: Architecture.md / Reliability\n\
-                     Problem: No additional issues found in Architecture.md.\n\
-                     External dependencies I could not verify: none.\n"
-                        .to_string()
-                };
-                vec![mock_result(response)]
+            for _ in 0..2 {
+                SpecRecordRoundArgs {
+                    ledger: ledger_path.clone(),
+                    bundle: "full-spec".to_string(),
+                    bundle_file: Some(bundle_file.clone()),
+                    reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
+                    new_must_fix: 0,
+                    contradictions_introduced: 0,
+                    frame_challenges: 0,
+                    consolidation_passes: 1,
+                    checkpoint_commit: None,
+                    accepted: Vec::new(),
+                }
+                .run()
+                .unwrap();
             }
-        };
-        let reviewers = test_reviewers(&["mock:security", "mock:sre"]);
-        let apply = apply_via_query_double(&query, &reviewers);
-        args.run_rigid_round_with_query(
-            &project_dir,
-            &ledger_path,
-            BundlesConfig::new(),
-            &reviewers,
-            &test_query_config(),
-            &query,
-            &apply,
-            &default_git_commit,
-        )
-        .await
-        .unwrap();
 
-        let ledger = read_refinement_ledger(&ledger_path).unwrap();
-        assert_eq!(
-            durable_subsystem_status(&ledger_path, &ledger.subsystems[0].bundle_name),
-            "completed",
-            "two clean rounds from two readable reviewers converge"
-        );
+            assert_eq!(
+                durable_subsystem_status(&ledger_path, "full-spec"),
+                "completed",
+                "{domain:?}: two clean rounds from two readable reviewers converge"
+            );
+        }
+    }
+
+    /// M26: the routing condition is gone, and no domain falls through.
+    ///
+    /// `matches!(self.domain, RefinementDomain::Spec)` used to decide WHETHER a
+    /// campaign reached the shared engine. It now decides nothing: every domain
+    /// routes, and the domain survives only as `workflow()`, which decides WHICH
+    /// router. The two halves are asserted separately because a fix that routed
+    /// all three domains to the SPEC router would satisfy the first and be a
+    /// research campaign recording into a spec ledger.
+    #[test]
+    fn every_refinement_domain_routes_to_its_own_workflow() {
+        let mut workflows = std::collections::HashSet::new();
+        let mut ledgers = std::collections::HashSet::new();
+        for domain in RefinementDomain::ALL {
+            // Every domain has somewhere to route TO, and no two share it.
+            assert!(
+                workflows.insert(domain.workflow()),
+                "{domain:?} shares a workflow with another domain: {}",
+                domain.workflow()
+            );
+            // The router is a real file the engine can resolve, not a name.
+            let router = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../ah-lib/workflows")
+                .join(format!("{}.ts", domain.workflow()));
+            assert!(
+                router.exists(),
+                "{domain:?} names a workflow with no router: {}",
+                router.display()
+            );
+            // And the ledger it records into is its own.
+            assert!(
+                ledgers.insert(domain.ledger_dir()),
+                "{domain:?} shares a ledger directory with another domain"
+            );
+            // As is the framing its reviewers are given.
+            for template in ["review", "triage"] {
+                let framing = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../ah-lib/workflows/refinement-domains")
+                    .join(domain.workflow())
+                    .join(format!("{template}.md"));
+                assert!(
+                    framing.exists(),
+                    "{domain:?} has no {template} framing: {}",
+                    framing.display()
+                );
+            }
+        }
+
+        // The refine dispatch no longer consults the domain at all. Whatever the
+        // domain, a plain campaign is routed and the three native sub-tools are
+        // not — identically in all three.
+        for domain in RefinementDomain::ALL {
+            let mut args = test_refine_args(Path::new("."), vec!["mock:security", "mock:sre"]);
+            args.domain = domain;
+            assert!(
+                args.refine_routes_through_the_engine(),
+                "{domain:?}: a plain campaign must reach the shared engine"
+            );
+
+            let tweaks: [fn(&mut SpecRefineArgs); 3] = [
+                |a| a.dry_run = true,
+                |a| a.review_only = true,
+                |a| a.apply_findings = Some(PathBuf::from("f.org")),
+            ];
+            for tweak in tweaks {
+                let mut args = test_refine_args(Path::new("."), vec!["mock:security", "mock:sre"]);
+                args.domain = domain;
+                tweak(&mut args);
+                assert!(
+                    !args.refine_routes_through_the_engine(),
+                    "{domain:?}: the native sub-tools stay native in every domain"
+                );
+            }
+        }
     }
 }

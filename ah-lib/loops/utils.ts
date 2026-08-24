@@ -12,6 +12,7 @@ import {
   flagString,
   ledgerDirForDomain,
   parseArgs as parseArgvTail,
+  parseRefinementDomain,
   quoteArg,
   renderTemplate,
   unresolvedPlaceholders,
@@ -291,6 +292,49 @@ export function getLedgerPath(
   const outputDir = options.outputDir ? path.resolve(options.outputDir) : process.cwd();
   const parent = options.outputDir ? path.dirname(outputDir) : outputDir;
   return path.join(parent, ledgerDirForDomain(domain), `${projectName}.milestones.org`);
+}
+
+/**
+ * The DOMAIN-SPECIFIC half of a refinement round's prompt.
+ *
+ * The rest of `workflows/spec-refinement/*.md` is the round's shared contract —
+ * the output shape, the schema warning that makes an unreadable verdict
+ * unreadable, the "do not edit" rule that keeps reviewers independent. What
+ * genuinely differs per domain is what the reviewer is looking FOR: a soundness
+ * gap, a missing feature, or a coherence gap. Those three framings live in
+ * `workflows/refinement-domains/<domain>/`, one small file each, and are
+ * substituted into the shared templates as `{{DOMAIN_FRAMING}}`.
+ *
+ * Splitting it this way rather than forking the templates per domain is
+ * deliberate: three copies of the triage contract would be three places to fix
+ * the next time the declared shape changes, which is the duplicated-rule defect
+ * this campaign has spent five milestones removing.
+ *
+ * There is no fallback. An unknown domain never gets here (see
+ * {@link refinementDomainFromArgs}) and a domain whose framing file is missing
+ * fails loudly in `readAhLibAsset` rather than reviewing against nothing.
+ */
+export function domainFraming(domain: RefinementDomain, template: 'review' | 'triage'): string {
+  return readAhLibAsset('workflows', 'refinement-domains', domain, `${template}.md`).trimEnd();
+}
+
+/**
+ * The domain a refinement loop is running, read from `--domain`.
+ *
+ * REQUIRED, with no fallback. The three domains share one engine — the round,
+ * the guardrails, the triage and the convergence gate are identical, and only
+ * the ledger path, the column vocabulary and the reviewer's framing differ.
+ * That is exactly why the domain cannot be guessed: a loop that assumed `spec`
+ * would review a milestone plan against a spec's framing and record the result
+ * in `.spec-refinement/` while the operator watched `.plan-refinement/`, and
+ * every visible signal would say the campaign was healthy.
+ *
+ * Each workflow router states its own domain when it emits the run-script
+ * (`ah exec research refine` -> `--domain=research`), so this is never
+ * something an operator has to remember; it is the router naming itself.
+ */
+export function refinementDomainFromArgs(args: ParsedArgs): RefinementDomain {
+  return parseRefinementDomain(flagOptional(args, 'domain'));
 }
 
 /** The ledger arguments every refinement loop script accepts. */

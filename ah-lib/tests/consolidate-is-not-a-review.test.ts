@@ -42,6 +42,10 @@ vi.mock('../loops/utils.js', () => ({
   }),
   flagList: () => ['full-spec'],
   goalOf: () => '',
+  // The loop reads its domain rather than assuming one (M26). The property
+  // under test is domain-agnostic — a consolidation pass reviews nothing in any
+  // of the three — so the stub names the domain this test's route takes.
+  refinementDomainFromArgs: () => 'spec' as const,
   runLoop: (_name: string, fn: () => Promise<void> | void) => {
     const result = fn();
     body = result instanceof Promise ? result : Promise.resolve();

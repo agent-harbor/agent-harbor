@@ -44,14 +44,36 @@ import {
   ledgerPathFromArgs,
   parseArgs,
   readAhLibAsset,
+  refinementDomainFromArgs,
   requireNamedAgent,
   runLoop,
   writeSupervisorPrompt,
 } from '../utils.js';
 import { completionProbeFor } from '../refinement.js';
+import type { RefinementDomain } from '@agent-harbor/workflow-sdk';
 
-/** The driver workflow for each refinement domain. */
-const DRIVER_WORKFLOW = 'subagent-spec-refinement.md';
+/**
+ * The supervisor's playbook, per refinement domain.
+ *
+ * Unlike the fixed loops — which share one round body and differ only in the
+ * framing fragment substituted into it — the supervising-agent campaign IS its
+ * playbook: the document is the whole of what the supervisor does, and the
+ * three domains genuinely ask for different campaigns. All three already exist
+ * and each documents its own soundness / completeness / coherence mapping.
+ *
+ * Exhaustive over `RefinementDomain` with no default arm: a fourth domain must
+ * name its playbook rather than inherit the spec one.
+ */
+function driverWorkflowFor(domain: RefinementDomain): string {
+  switch (domain) {
+    case 'spec':
+      return 'subagent-spec-refinement.md';
+    case 'research':
+      return 'subagent-feature-discovery.md';
+    case 'plan':
+      return 'subagent-plan-refinement.md';
+  }
+}
 
 function agentPolicyLine(agent: string, pinned: boolean): string {
   return pinned
@@ -61,8 +83,10 @@ function agentPolicyLine(agent: string, pinned: boolean): string {
 
 async function executeAgenticLoop(): Promise<void> {
   const args = parseArgs();
+  const domain = refinementDomainFromArgs(args);
+  const driverWorkflow = driverWorkflowFor(domain);
   const projectName = flagString(args, 'project-name', 'unknown');
-  const ledgerPath = path.resolve(ledgerPathFromArgs(args, 'spec'));
+  const ledgerPath = path.resolve(ledgerPathFromArgs(args, domain));
   const workspace = path.resolve(flagString(args, 'workspace', process.cwd()));
   // The supervising agent is NAMED or the campaign does not start.
   //
@@ -74,13 +98,13 @@ async function executeAgenticLoop(): Promise<void> {
   // `claude` itself the same defect was invisible, because the default and the
   // named agent happened to coincide. A default that can hide a defect for one
   // value of the thing it defaults is not a convenience.
-  const agent = requireNamedAgent(args, '`ah spec refine --loop agentic`');
+  const agent = requireNamedAgent(args, `\`ah ${domain} refine --loop agentic\``);
   const loopMode = flagString(args, 'loop', 'agentic');
 
-  const raw = readAhLibAsset('workflows', DRIVER_WORKFLOW);
+  const raw = readAhLibAsset('workflows', driverWorkflow);
   const body = extractFencedPrompt(raw);
   if (!body) {
-    throw new Error(`${DRIVER_WORKFLOW} has no fenced prompt block under \`## Prompt\``);
+    throw new Error(`${driverWorkflow} has no fenced prompt block under \`## Prompt\``);
   }
 
   let prompt = renderTemplate(body, {
@@ -101,11 +125,13 @@ async function executeAgenticLoop(): Promise<void> {
 
   const unresolved = unresolvedPlaceholders(prompt);
   if (unresolved.length > 0) {
-    throw new Error(`${DRIVER_WORKFLOW} left placeholders unsubstituted: ${unresolved.join(', ')}`);
+    throw new Error(`${driverWorkflow} left placeholders unsubstituted: ${unresolved.join(', ')}`);
   }
 
   if (flagBool(args, 'dry-run')) {
     console.log(`Outer loop mode: ${loopMode}`);
+    console.log(`Domain:   ${domain}`);
+    console.log(`Playbook: workflows/${driverWorkflow}`);
     console.log(`Campaign: ${projectName}`);
     console.log(`Ledger:   ${ledgerPath}`);
     emitDryRunPrompt(prompt);

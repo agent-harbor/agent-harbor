@@ -70,6 +70,13 @@
 //!      convergence-unmet) are pinned via the `spec-writing-gate` fixtures.
 //!   3. BOTH loops are driven to their gates for real → `ah plan` clears the gate
 //!      and proceeds (`assert_real_binary_drives_loops_to_gate_then_plan_proceeds`).
+//!
+//! A second test in this binary,
+//! `e2e_plan_refine_drives_the_shared_engine_to_its_coherence_gate`, drives the
+//! THIRD refinement domain. Since M26 all three run one engine
+//! (`ah-lib/loops/refinement.ts`) told apart by `--domain`, so the plan campaign
+//! reuses this suite's scenario file unchanged — which is the point rather than
+//! a convenience.
 
 use loop_modes_e2e::proxy::LlmProxy;
 use std::fs::OpenOptions;
@@ -439,21 +446,19 @@ fn drive_real_refine_to_gate(
     let until_flag = "--until-converged";
     // Where the apply session runs, and what its edit is named relative to.
     //
-    // The two loops differ, and the difference is observable in the request log:
-    // `ah research refine` runs its apply session in the PROJECT directory, so
-    // the document is `Architecture.md`; `ah spec refine` runs its at the
-    // REPOSITORY ROOT, which is why the loop-mode matrix's own spec-refine
-    // scenario names `specs/demo/Architecture.md`. Naming the document as the
-    // session will resolve it is the whole reason this is a per-campaign value.
-    let project_dir = repo_root.join(output_dir_rel).join(project_name);
-    let (session_cwd, target_doc) = if is_research {
-        (project_dir.clone(), "Architecture.md".to_string())
-    } else {
-        (
-            repo_root.to_path_buf(),
-            format!("{output_dir_rel}/{project_name}/Architecture.md"),
-        )
-    };
+    // The two loops NO LONGER differ, and that is M26: `ah research refine` and
+    // `ah spec refine` are one engine (`ah-lib/loops/refinement.ts`) told apart
+    // by `--domain`, so both run their apply session at the REPOSITORY ROOT and
+    // both name the document `<output-dir>/<project>/Architecture.md` — the same
+    // convention the loop-mode matrix's own spec-refine scenario uses.
+    //
+    // Before the port, research ran its apply session in the PROJECT directory
+    // and named the document `Architecture.md`; a research campaign that still
+    // did would edit a file at the repository root, leave the real document
+    // untouched, and record rounds with no checkpoint commit — which is exactly
+    // what the `checkpoints >= 2` assertion below catches.
+    let session_cwd = repo_root.to_path_buf();
+    let target_doc = format!("{output_dir_rel}/{project_name}/Architecture.md");
     let campaign = Campaign::start(&session_cwd, &target_doc, label);
     let (_out, _err, ok) = run_ah(
         ah,
@@ -523,6 +528,84 @@ fn drive_real_refine_to_gate(
     assert!(
         body.contains(expected_title),
         "the real ledger must carry the `{expected_title}` title; {}",
+        test_log_hint(),
+    );
+    ledger
+}
+
+/// Drive the REAL `ah plan refine` binary to its coherence gate — M26's third
+/// domain, through the SAME engine the two campaigns above run.
+///
+/// Kept beside `drive_real_refine_to_gate` rather than folded into it because
+/// the plan front-end's surface genuinely differs: it names the plan FILE with
+/// `--output` and derives `output_dir`/`project_name` from it, where the other
+/// two are given both directly. Everything BELOW the front-end is identical,
+/// which is the property this exists to demonstrate: same loop script, same
+/// round, same guardrails, same durable writer, same mocked scenario — only
+/// `--domain=plan` and `.plan-refinement` differ.
+fn drive_real_plan_refine_to_gate(
+    ah: &Path,
+    label: &str,
+    repo_root: &Path,
+    output_dir_rel: &str,
+    project_name: &str,
+) -> PathBuf {
+    // `ah plan refine --output <specs/product.milestones.org>` resolves the
+    // campaign's documents to `<output_dir_rel>/<project_name>/`, exactly where
+    // the spec campaign's live, so the apply session's target is named the same
+    // way and the SAME scenario answers it.
+    let plan_file = repo_root.join(output_dir_rel).join(format!("{project_name}.milestones.org"));
+    let target_doc = format!("{output_dir_rel}/{project_name}/Architecture.md");
+    let campaign = Campaign::start(repo_root, &target_doc, label);
+    let (_out, _err, ok) = run_ah(
+        ah,
+        &campaign,
+        repo_root,
+        &[
+            "plan",
+            "refine",
+            "--loop",
+            "rigid",
+            "--only-agents",
+            "--output",
+            plan_file.to_str().unwrap(),
+            "--reviewers",
+            "claude:alpha,claude:beta",
+            "--until-converged",
+            "true",
+        ],
+    );
+    let ledger = repo_root
+        .join(output_dir_rel)
+        .join(".plan-refinement")
+        .join(format!("{project_name}.milestones.org"));
+    campaign.assert_llm_traffic_was_mocked();
+    assert!(
+        ok,
+        "the REAL `ah plan refine` loop must run to its gate and exit 0 \
+         (only the LLM provider was mocked); {}\n--- provider log ---\n{}",
+        test_log_hint(),
+        campaign.proxy.server_log(),
+    );
+    assert!(
+        ledger.exists(),
+        "the REAL `ah plan refine` binary must have written its ledger at {}; {}",
+        ledger.display(),
+        test_log_hint(),
+    );
+    let body = std::fs::read_to_string(&ledger).unwrap();
+    append_test_log(format_args!(
+        "\n=== ledger {} ===\n{body}\n=== end ledger ===",
+        ledger.display()
+    ));
+    assert!(
+        body.contains(":generated_by: ah plan refine"),
+        "the ledger must carry the real writer's plan-domain stamp; {}",
+        test_log_hint(),
+    );
+    assert!(
+        body.contains("Plan Refinement Ledger"),
+        "the real ledger must carry the `Plan Refinement Ledger` title; {}",
         test_log_hint(),
     );
     ledger
@@ -1035,4 +1118,46 @@ async fn e2e_from_scratch_chains_discover_refine_new_refine_plan() {
     // the gate with the (1,1,0,0) new-gap shape, and prove `ah plan` PROCEEDS off
     // the two real passed ledgers — no seeded fixtures for the passed states.
     assert_real_binary_drives_loops_to_gate_then_plan_proceeds(&ah);
+}
+
+/// M26: the THIRD domain runs the same engine, end to end.
+///
+/// The test above already drives `ah research refine` and `ah spec refine`
+/// through the shared loop; this one adds `ah plan refine`, which had no `refine`
+/// action at all before the port. It is a separate `#[test]` rather than a fourth
+/// sub-phase of the one above because that test is already the suite's slowest
+/// and the two prove different things: that one is about the plan GATE reading
+/// two ledgers, this one is about a plan CAMPAIGN writing one.
+///
+/// Only the LLM provider is mocked (campaign test policy, M14): the real `ah`
+/// binary, the real workflow router, the real node loop, the real `claude` CLI
+/// and the real durable writer all run.
+#[tokio::test]
+async fn e2e_plan_refine_drives_the_shared_engine_to_its_coherence_gate() {
+    let _test_log = TestLogGuard::new();
+    let ah = require_host!();
+
+    let ws = TempDir::new().unwrap();
+    let repo = ws.path();
+    let (_features_dir, _spec_dir) = seed_real_repo(repo);
+    // The plan file the campaign is named from. `ah plan refine --output` derives
+    // `output_dir`/`project_name` from it, so the documents it refines are the
+    // ones `seed_real_repo` put in `specs/product/`.
+    std::fs::write(
+        repo.join("specs/product.milestones.org"),
+        "#+TITLE: Product Plan\n\n* Milestones\n\n** M1: first release\n",
+    )
+    .unwrap();
+    assert!(git(repo, &["add", "-A"]));
+    assert!(git(repo, &["commit", "-qm", "seed plan"]));
+
+    let ledger = drive_real_plan_refine_to_gate(&ah, "plan-refine", repo, "specs", "product");
+
+    // The same four-signal gate, on the plan domain's own durable ledger.
+    assert_ledger_at_gate(&ledger);
+    assert!(
+        ledger_is_converged(&ledger),
+        "the real plan ledger must show the subsystem converged at the gate; {}",
+        test_log_hint(),
+    );
 }
