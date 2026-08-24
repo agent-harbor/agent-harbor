@@ -5440,6 +5440,95 @@ fn production_devcontainer_and_ubuntu_images_normalize_fuse_allow_other() {
 }
 
 #[test]
+fn nixos_layer2_devcontainer_exposes_python3_before_devshell_bootstrap() {
+    let repo = repo_root();
+    let system = match std::env::consts::ARCH {
+        "x86_64" => "x86_64-linux",
+        "aarch64" => "aarch64-linux",
+        architecture => panic!("unsupported SC28 Layer-2 test architecture: {architecture}"),
+    };
+
+    // Replace only the final image builder so Nix evaluates the production
+    // module's complete arguments without realizing the large OCI closure.
+    let expression = format!(
+        r#"
+let
+  system = "{system}";
+  flake = builtins.getFlake ("git+file://" + toString ./.);
+  upstreamPkgs = import flake.inputs.nixpkgs {{ inherit system; }};
+  pkgs = upstreamPkgs // {{
+    dockerTools = upstreamPkgs.dockerTools // {{
+      buildLayeredImage = args: args;
+    }};
+  }};
+  module = import ./nix/sc28-devcontainer-images.nix {{ lib = upstreamPkgs.lib; }};
+  image = (module.perSystem {{
+    inherit pkgs;
+    config = {{
+      legacyPackages = flake.legacyPackages.${{system}};
+      devShells = flake.devShells.${{system}};
+    }};
+  }}).packages.ah-devcontainer-nixos-base;
+in
+{{
+  includeNixDB = image.includeNixDB;
+  path = upstreamPkgs.lib.removePrefix "PATH=" (
+    upstreamPkgs.lib.findFirst (upstreamPkgs.lib.hasPrefix "PATH=") null image.config.Env
+  );
+  python3Count = builtins.length (
+    builtins.filter (
+      package: package.outPath == upstreamPkgs.python3.outPath
+    ) image.contents
+  );
+}}
+"#
+    );
+
+    let output = Command::new("nix")
+        .args(["eval", "--json", "--impure", "--expr", &expression])
+        .current_dir(&repo)
+        .output()
+        .expect("evaluate NixOS Layer-2 devcontainer image arguments");
+    let log = write_test_log(
+        "nixos_layer2_devcontainer_exposes_python3_before_devshell_bootstrap",
+        &output,
+    );
+    assert!(
+        output.status.success(),
+        "NixOS Layer-2 devcontainer image arguments failed to evaluate; full output written to {}",
+        log.display()
+    );
+    let evaluated: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "evaluated Layer-2 image arguments were not JSON ({error}); see {}",
+                log.display()
+            )
+        });
+    assert_eq!(
+        evaluated["python3Count"],
+        1,
+        "the Layer-2 image contents must include exactly one trusted pkgs.python3 output; see {}",
+        log.display()
+    );
+    assert_eq!(
+        evaluated["includeNixDB"],
+        true,
+        "the Layer-2 image must register the Python closure in its Nix DB; see {}",
+        log.display()
+    );
+    assert!(
+        evaluated["path"]
+            .as_str()
+            .expect("evaluated image PATH is a string")
+            .split(':')
+            .any(|entry| entry == "/bin"),
+        "the Layer-2 image PATH must expose the root-linked Python binary before devshell bootstrap; see {}",
+        log.display()
+    );
+}
+
+#[test]
 fn ubuntu_test_vm_fuse_policy_normalizer_is_portable_and_idempotent() {
     let repo = repo_root();
     let normalizer = repo.join("nix/vm-recipes/normalize-fuse-conf.sh");
