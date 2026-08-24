@@ -276,9 +276,10 @@ pub async fn collect_credential_health() -> CredentialHealthReport {
 
 /// Load credentials configuration from the system.
 fn load_credentials_config() -> anyhow::Result<CredentialsConfig> {
-    let base_config_dir = std::env::var("AH_HOME").map(PathBuf::from).unwrap_or_else(|_| {
-        dirs::config_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join("agent-harbor")
-    });
+    // Shared definition — see `ah_core::ah_base_config_dir`.
+    let base_config_dir = ah_core::ah_base_config_dir().ok_or_else(|| {
+        anyhow::anyhow!("could not determine the Agent Harbor configuration directory")
+    })?;
 
     let config = CredentialsConfig::default().with_base_config_dir(base_config_dir);
     Ok(config)

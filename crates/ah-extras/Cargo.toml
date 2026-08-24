@@ -11,6 +11,14 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+# The Extra store root is `$AH_HOME/extras`, and the `$AH_HOME`-or-config-dir
+# rule underneath it is shared with the credential vault's loaders. Taken from
+# `ah_core::ah_base_config_dir` rather than re-derived here: this crate's own
+# copy had drifted onto a `dirs::config_dir()` -> `/tmp` fallback, which sends
+# an isolated run's Extra writes and publish-audit appends outside its home
+# (and `/tmp` is not a real location on Windows).
+ah-core = { workspace = true }
+
 # The MCP `type` field reuses the shared transport enum so an Extra's MCP
 # server declaration parses identically to the rest of the codebase.
 ah-domain-types = { workspace = true }

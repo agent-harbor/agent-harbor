@@ -156,6 +156,55 @@ pub fn resolve_effective_local_data_dir() -> Option<PathBuf> {
     }
 }
 
+/// Resolve the per-user roaming configuration directory, honoring isolation.
+///
+/// The [`dirs::config_dir`] counterpart of [`resolve_effective_local_data_dir`],
+/// with the same reasoning: it composes on a `USERPROFILE` override but returns
+/// `None` when `AppData\Roaming` is absent beneath the resolved profile, which is
+/// what a freshly-created isolated home looks like. The fallback therefore
+/// derives what `config_dir()` WOULD have returned — `<effective
+/// home>/AppData/Roaming` on Windows, the XDG `<effective home>/.config`
+/// elsewhere — instead of a fixed literal.
+pub fn resolve_effective_config_dir() -> Option<PathBuf> {
+    if let Some(dir) = dirs::config_dir() {
+        return Some(dir);
+    }
+
+    let home = resolve_effective_user_home()?;
+    if cfg!(windows) {
+        Some(home.join("AppData").join("Roaming"))
+    } else {
+        Some(home.join(".config"))
+    }
+}
+
+/// The base directory for Agent Harbor's own configuration state.
+///
+/// `$AH_HOME` when set, otherwise `<effective config dir>/agent-harbor`. This is
+/// the ONE definition of that rule: it was previously open-coded in four places
+/// (the credential vault's three loaders plus the Extras store), every copy
+/// ending `dirs::config_dir().unwrap_or_else(|| PathBuf::from("/tmp"))`. Four
+/// copies of one rule is the drift these resolvers exist to prevent, and `/tmp`
+/// is not a real location on Windows.
+///
+/// This follows the EFFECTIVE home, not the real one. Everything under here is
+/// state Agent Harbor itself writes — `accounts.toml`, the credential vault, the
+/// Extras store and its publish audit log — so an isolated caller must be able
+/// to redirect it. That is the whole point of `$AH_HOME` being the first
+/// precedence step, and it is what makes a test's writes land in its own
+/// temporary directory instead of the developer's real profile. Reading a *real
+/// user's* agent OAuth tokens is the other question entirely; that is
+/// [`resolve_real_user_home`].
+///
+/// An empty `$AH_HOME` is treated as unset rather than as the current directory:
+/// see [`non_empty_env`].
+pub fn ah_base_config_dir() -> Option<PathBuf> {
+    if let Some(ah_home) = non_empty_env("AH_HOME") {
+        return Some(ah_home);
+    }
+    Some(resolve_effective_config_dir()?.join("agent-harbor"))
+}
+
 /// Resolve the real user home directory from the OS passwd database.
 ///
 /// On Unix: uses `getpwuid_r(getuid())` to read `pw_dir` from `/etc/passwd`
@@ -531,6 +580,45 @@ mod tests {
                 "dirs::home_dir() on unix reads $HOME first (dirs-sys target_unix_not_redox)"
             );
         }
+    }
+
+    /// `$AH_HOME` is the isolation lever for AH's own config state.
+    ///
+    /// Regression. Four call sites open-coded this rule and each ended in
+    /// `dirs::config_dir().unwrap_or_else(|| PathBuf::from("/tmp"))`. Two
+    /// properties are pinned here: `$AH_HOME` wins outright, and an EMPTY
+    /// `$AH_HOME` is treated as unset. The old sites used
+    /// `std::env::var("AH_HOME")`, which accepts `""` and would have rooted the
+    /// credential vault and the Extras store at the process cwd.
+    #[test]
+    fn ah_base_config_dir_honors_ah_home_and_rejects_an_empty_one() {
+        let isolated = tempfile::TempDir::new().expect("create isolated home");
+        point_ambient_home_env_at(isolated.path());
+
+        std::env::set_var("AH_HOME", isolated.path());
+        assert_eq!(
+            ah_base_config_dir(),
+            Some(isolated.path().to_path_buf()),
+            "$AH_HOME must be used verbatim as the base config dir"
+        );
+
+        std::env::set_var("AH_HOME", "");
+        let resolved = ah_base_config_dir().expect("an isolated home must resolve a config dir");
+        assert_ne!(
+            resolved,
+            PathBuf::new(),
+            "an empty $AH_HOME must not resolve to a relative/empty path"
+        );
+        assert!(
+            resolved.is_absolute(),
+            "an empty $AH_HOME must fall through to an absolute config dir, got {}",
+            resolved.display()
+        );
+        assert!(
+            resolved.ends_with("agent-harbor"),
+            "the fallthrough must land under agent-harbor, got {}",
+            resolved.display()
+        );
     }
 
     /// Runtime artifacts must not escape an isolated home.

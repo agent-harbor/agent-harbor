@@ -58,10 +58,12 @@ pub fn ref_name(reference: &str) -> String {
 /// The primary (writable) Extra store root — `$AH_HOME/extras`, honoring
 /// `AH_HOME` and otherwise the platform config dir (`~/.config/agent-harbor`).
 pub fn extras_store_root() -> PathBuf {
-    let base = std::env::var("AH_HOME").map(PathBuf::from).unwrap_or_else(|_| {
-        dirs::config_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join("agent-harbor")
-    });
-    base.join("extras")
+    // Shared definition — see `ah_core::ah_base_config_dir`. This used to be a
+    // fourth open-coded copy of the rule, ending in a `/tmp` fallback that
+    // placed Extra writes and the publish-audit log outside an isolated home.
+    ah_core::ah_base_config_dir()
+        .expect("no resolvable Agent Harbor configuration directory for the Extras store")
+        .join("extras")
 }
 
 /// Directories searched for Extra source trees (`<root>/<name>/extra.toml`),

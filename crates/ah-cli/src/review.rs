@@ -3071,14 +3071,16 @@ fn fan_out_accounts_via_policy(
     result
 }
 
-/// Load `CredentialsConfig` for the running process. Mirrors the helper
-/// in `agent/start.rs::load_credentials_config` (which is private to that
-/// module). Kept local so the review path doesn't have to take a
-/// dependency on the agent-start internals.
+/// Load `CredentialsConfig` for the running process.
+///
+/// The base-directory RULE is no longer duplicated here: it lives in
+/// `ah_core::ah_base_config_dir`. This wrapper stays local only so the review
+/// path does not have to depend on `agent/start.rs` internals — previously it
+/// also carried its own copy of the resolution, which is how the four copies
+/// drifted onto a `/tmp` fallback that is not a real location on Windows.
 fn load_credentials_config() -> anyhow::Result<ah_credentials::CredentialsConfig> {
-    let base_config_dir = std::env::var("AH_HOME").map(PathBuf::from).unwrap_or_else(|_| {
-        dirs::config_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join("agent-harbor")
-    });
+    let base_config_dir = ah_core::ah_base_config_dir()
+        .context("could not determine the Agent Harbor configuration directory")?;
     Ok(ah_credentials::CredentialsConfig::default().with_base_config_dir(base_config_dir))
 }
 

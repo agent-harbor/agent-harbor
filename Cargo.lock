@@ -1833,6 +1833,7 @@ dependencies = [
 name = "ah-extras"
 version = "0.4.0"
 dependencies = [
+ "ah-core",
  "ah-domain-types",
  "ah-org-context",
  "ah-vault-crypto",

@@ -7000,10 +7000,12 @@ impl AgentStartArgs {
 
     /// Load the credentials configuration from the system.
     fn load_credentials_config(&self) -> anyhow::Result<ah_credentials::CredentialsConfig> {
-        // Use AH_HOME or default config directory
-        let base_config_dir = std::env::var("AH_HOME").map(PathBuf::from).unwrap_or_else(|_| {
-            dirs::config_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join("agent-harbor")
-        });
+        // `$AH_HOME`, else `<effective config dir>/agent-harbor`. One shared
+        // definition — this rule used to be open-coded here, in `review.rs`, in
+        // `health/credentials.rs` and in the Extras store, each ending in a
+        // `/tmp` fallback that is not a real location on Windows.
+        let base_config_dir = ah_core::ah_base_config_dir()
+            .context("could not determine the Agent Harbor configuration directory")?;
 
         // Try to load from config-core resolved config if available,
         // otherwise use default configuration
