@@ -27,8 +27,8 @@ flavor = "ubuntu"
 min_ah_version = "1.6.0"
 
 [[stage]]
-name = "agent-harbor-devcontainer-bootstrap"
-script = "scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh"
+name = "agent-harbor-dependency-warmup"
+script = "scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh"
 user = "agent"
 # Project dependency warmup can exceed a fixed one-hour budget on cold
 # starting-point materialization. `0` intentionally disables the
@@ -36,21 +36,77 @@ user = "agent"
 timeout_secs = 0
 
 cache_key_inputs = [
+  ".cargo/config.toml",
+  ".config/nextest.toml",
+  ".pre-commit-config.yaml",
+  ".yarnrc.yml",
+  "Cargo.lock",
+  "Cargo.toml",
+  "bins/**/Cargo.toml",
+  "crates/**/Cargo.toml",
+  "tests/**/Cargo.toml",
+  "third_party/**/Cargo.toml",
+  "vendor/**/Cargo.toml",
+  "platform/Cargo.lock",
+  "platform/Cargo.toml",
+  "platform/crates/**/Cargo.toml",
   "flake.lock",
   "flake.nix",
-  "nix/devshell.nix",
+  "nix/**/*",
+  "tests/sc15-incus/nixos-configs/*.nix",
   "yarn.lock",
   "package.json",
-  "scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh",
+  "apps/agent-harbor.com/package.json",
+  "apps/docs.agent-harbor.com/package.json",
+  "electron-app/package.json",
+  "fixtures/computer-use/electron/package.json",
+  "ide-plugins/vscode/package.json",
+  "js-libs/milestones-file/package.json",
+  "js-libs/platform-contract/package.json",
+  "js-libs/plugin-host/package.json",
+  "js-libs/rest-client/package.json",
+  "js-libs/sdk/package.json",
+  "js-libs/sse-client/package.json",
+  "packages/coding-agent-harness/package.json",
+  "packages/delegating-agent-harness/package.json",
+  "packages/loop-driver/package.json",
+  "packages/workflow-sdk/package.json",
+  "packages/workspace-manager-harness/package.json",
+  "platform/package.json",
+  "scripts/windows-devenv/node-tools/package.json",
+  "webui/admin/package.json",
+  "webui/app/package.json",
+  "webui/e2e-tests/package.json",
+  "webui/mock-server/package.json",
+  "webui/shared/package.json",
+  "scripts/webui-build-lock.sh",
+  "scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh",
   "scripts/dev-vm/stages/agent-harbor-project-common.sh",
 ]
 
 [stage.env]
 AH_PROJECT_SOURCE_ROOT = "/mnt/workspaces"
 AH_PROJECT_BUILD_ROOT = "/home/agent/agent-harbor"
-AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT = "1"
 # Ubuntu flavor has no Nix; the bootstrap script honours this and
 # skips the `nix develop` warmup step.
+AH_BASE_FLAVOR = "ubuntu"
+
+[[stage.share]]
+host = "."
+tag = "workspaces"
+mode = "ro"
+
+[[stage]]
+name = "agent-harbor-devcontainer-bootstrap"
+script = "scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh"
+user = "agent"
+timeout_secs = 0
+
+[stage.env]
+AH_PROJECT_SOURCE_ROOT = "/mnt/workspaces"
+AH_PROJECT_BUILD_ROOT = "/home/agent/agent-harbor"
+AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT = "1"
+AH_PROJECT_DEPENDENCIES_PRIMED = "1"
 AH_BASE_FLAVOR = "ubuntu"
 CARGO_BUILD_JOBS = "2"
 CARGO_PROFILE_DEV_DEBUG = "0"
@@ -68,6 +124,12 @@ dest = "/tmp/ah-vm-build/host-ah"
 mode = "0755"
 strip = true
 optional = true
+
+[layer3_source]
+strategy = "dependency-first"
+share = "workspaces"
+destination = "/home/agent/agent-harbor"
+warmup_through = "agent-harbor-dependency-warmup"
 
 [output]
 tags = ["latest"]

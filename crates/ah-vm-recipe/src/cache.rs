@@ -26,11 +26,19 @@ use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, OnceLock};
 
+use anyhow::Context as _;
 use fs2::FileExt;
 use sha2::{Digest, Sha256};
 
 use crate::expr::{Context, Expr};
-use crate::schema::{HostFileCacheKeyMode, Recipe, Stage};
+use crate::git_seed::{
+    Layer3SourcePlan, capture_layer3_source_plan, tracked_dependency_inputs_for_globs,
+};
+use crate::schema::{
+    BaseFlavor, BaseKind, HostFileCacheKeyMode, Layer3SourceStrategy, Recipe, Stage,
+};
+
+const LAYER3_CACHE_IDENTITY_VERSION: &[u8] = b"ah-layer3-recipe-cache/v2\n";
 
 /// Hex-encoded sha256 cache key.
 pub type CacheKey = String;
@@ -110,7 +118,28 @@ pub fn compute_per_stage_cache_keys_for_scope(
     inputs: &CacheInputs<'_>,
     scope: CacheStageScope,
 ) -> anyhow::Result<Vec<(usize, CacheKey)>> {
+    if scope == CacheStageScope::FullGraph {
+        reject_unfrozen_full_graph_scope(inputs, scope, None)?;
+    }
+    let source_plan = inputs
+        .recipe
+        .layer3_source
+        .as_ref()
+        .map(|_| capture_layer3_source_plan(inputs.recipe, inputs.recipe_root))
+        .transpose()?;
+    compute_per_stage_cache_keys_for_scope_with_source_plan(inputs, scope, source_plan.as_ref())
+}
+
+/// Compute per-stage keys from a caller-owned frozen source plan. This is
+/// crate-visible because build lowering must not recapture live inputs after
+/// selecting its cache identity.
+pub(crate) fn compute_per_stage_cache_keys_for_scope_with_source_plan(
+    inputs: &CacheInputs<'_>,
+    scope: CacheStageScope,
+    source_plan: Option<&Layer3SourcePlan>,
+) -> anyhow::Result<Vec<(usize, CacheKey)>> {
     inputs.recipe.validate().map_err(|e| anyhow::anyhow!("invalid recipe: {e}"))?;
+    reject_unfrozen_full_graph_scope(inputs, scope, source_plan)?;
 
     // Recipe-meta prefix: feed once at the top, then per-stage we
     // extend it. `sha2::Sha256` is `Clone`, so we incrementally
@@ -138,14 +167,39 @@ pub fn compute_per_stage_cache_keys_for_scope(
         Ok(h)
     };
 
-    let mut running = prefix()?;
+    let mut running = match scope {
+        CacheStageScope::Layer3 => layer3_semantic_prefix(inputs, source_plan)?,
+        CacheStageScope::FullGraph => prefix()?,
+    };
     let mut keys: Vec<(usize, CacheKey)> = Vec::new();
     let stages = scoped_stages(inputs.recipe, scope);
+    let source_boundary = layer3_source_boundary(inputs, scope, source_plan)?;
     for (idx, stage) in stages.iter().enumerate() {
+        if let Some(boundary) = source_boundary
+            .as_ref()
+            .filter(|boundary| idx == boundary.after_stage_index + 1)
+        {
+            hash_semantic_field(
+                &mut running,
+                b"checkout-seed-identity",
+                boundary.identity.as_bytes(),
+            );
+        }
         if !stage_survives_only_if(stage, inputs.expr_context)? {
             continue;
         }
-        hash_stage(&mut running, stage, inputs.recipe_root)?;
+        match scope {
+            CacheStageScope::Layer3 => hash_layer3_stage(
+                &mut running,
+                stage,
+                inputs.recipe_root,
+                source_boundary
+                    .as_ref()
+                    .is_some_and(|boundary| idx <= boundary.after_stage_index),
+                source_plan,
+            )?,
+            CacheStageScope::FullGraph => hash_stage(&mut running, stage, inputs.recipe_root)?,
+        }
         // Snapshot the running hasher and emit the key for this
         // cumulative stage chain. `clone()` is cheap (a single
         // sha2 state copy).
@@ -166,6 +220,17 @@ pub fn compute_cache_key_for_scope(
     scope: CacheStageScope,
 ) -> anyhow::Result<CacheKey> {
     inputs.recipe.validate().map_err(|e| anyhow::anyhow!("invalid recipe: {e}"))?;
+
+    if inputs.recipe.layer3_source.is_some() {
+        if scope == CacheStageScope::FullGraph {
+            reject_unfrozen_full_graph_scope(inputs, scope, None)?;
+        }
+        let source_plan = capture_layer3_source_plan(inputs.recipe, inputs.recipe_root)?;
+        return compute_layer3_semantic_cache_key(inputs, Some(&source_plan));
+    }
+    if scope == CacheStageScope::Layer3 {
+        return compute_layer3_semantic_cache_key(inputs, None);
+    }
 
     let mut hasher = Sha256::new();
 
@@ -207,6 +272,459 @@ pub fn compute_cache_key_for_scope(
 
     let digest = hasher.finalize();
     Ok(hex(&digest))
+}
+
+/// Compute a dependency-first cache key from a coherently captured source
+/// state. Selection paths use this rather than independently reading the
+/// dependency context and checkout/dirty state from a live worktree.
+pub fn compute_coherent_cache_key_for_scope(
+    inputs: &CacheInputs<'_>,
+    scope: CacheStageScope,
+) -> anyhow::Result<CacheKey> {
+    compute_cache_key_for_scope(inputs, scope)
+}
+
+/// Compute a cache key using a caller-owned immutable Layer-3 source plan.
+pub(crate) fn compute_cache_key_for_scope_with_source_plan(
+    inputs: &CacheInputs<'_>,
+    scope: CacheStageScope,
+    source_plan: Option<&Layer3SourcePlan>,
+) -> anyhow::Result<CacheKey> {
+    inputs.recipe.validate().map_err(|e| anyhow::anyhow!("invalid recipe: {e}"))?;
+    reject_unfrozen_full_graph_scope(inputs, scope, source_plan)?;
+    if scope == CacheStageScope::Layer3 {
+        return compute_layer3_semantic_cache_key(inputs, source_plan);
+    }
+    compute_cache_key_for_scope(inputs, scope)
+}
+
+/// A dependency-first plan freezes the Layer-3 boundary only. FullGraph also
+/// hashes post-boundary stages whose generic host inputs have no frozen-plan
+/// representation, so accepting it would silently mix frozen and live state.
+/// Keep this fail-closed until FullGraph gains a complete frozen input model.
+fn reject_unfrozen_full_graph_scope(
+    inputs: &CacheInputs<'_>,
+    scope: CacheStageScope,
+    source_plan: Option<&Layer3SourcePlan>,
+) -> anyhow::Result<()> {
+    if scope == CacheStageScope::FullGraph && inputs.recipe.layer3_source.is_some() {
+        anyhow::bail!(
+            "dependency-first FullGraph cache identity is unsupported: the frozen source plan only covers the Layer-3 boundary"
+        );
+    }
+    if scope == CacheStageScope::Layer3
+        && inputs.recipe.layer3_source.is_some()
+        && source_plan.is_none()
+    {
+        anyhow::bail!(
+            "dependency-first Layer3 cache identity requires one coherently frozen source plan"
+        );
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+struct Layer3SourceBoundary {
+    after_stage_index: usize,
+    identity: String,
+}
+
+fn compute_layer3_semantic_cache_key(
+    inputs: &CacheInputs<'_>,
+    source_plan: Option<&Layer3SourcePlan>,
+) -> anyhow::Result<CacheKey> {
+    let mut hasher = layer3_semantic_prefix(inputs, source_plan)?;
+    let source_boundary = layer3_source_boundary(inputs, CacheStageScope::Layer3, source_plan)?;
+    for (idx, stage) in inputs.recipe.layer3_stages().iter().enumerate() {
+        if let Some(boundary) = &source_boundary {
+            if idx == boundary.after_stage_index + 1 {
+                hash_semantic_field(
+                    &mut hasher,
+                    b"checkout-seed-identity",
+                    boundary.identity.as_bytes(),
+                );
+            }
+        }
+        if !stage_survives_only_if(stage, inputs.expr_context)? {
+            continue;
+        }
+        hash_layer3_stage(
+            &mut hasher,
+            stage,
+            inputs.recipe_root,
+            source_boundary
+                .as_ref()
+                .is_some_and(|boundary| idx <= boundary.after_stage_index),
+            source_plan,
+        )?;
+    }
+    Ok(hex(&hasher.finalize()))
+}
+
+fn layer3_source_boundary(
+    inputs: &CacheInputs<'_>,
+    scope: CacheStageScope,
+    source_plan: Option<&Layer3SourcePlan>,
+) -> anyhow::Result<Option<Layer3SourceBoundary>> {
+    if scope != CacheStageScope::Layer3 || inputs.recipe.layer3_source.is_none() {
+        return Ok(None);
+    }
+    let after_stage_index = inputs
+        .recipe
+        .layer3_source_warmup_index()
+        .ok_or_else(|| anyhow::anyhow!("validated [layer3_source] warmup stage is missing"))?;
+    let identity = source_plan
+        .context("dependency-first Layer-3 cache boundary has no frozen source plan")?
+        .checkout_seed()
+        .source_identity()
+        .to_string();
+    Ok(Some(Layer3SourceBoundary {
+        after_stage_index,
+        identity,
+    }))
+}
+
+fn layer3_semantic_prefix(
+    inputs: &CacheInputs<'_>,
+    source_plan: Option<&Layer3SourcePlan>,
+) -> anyhow::Result<Sha256> {
+    let mut hasher = Sha256::new();
+    hasher.update(LAYER3_CACHE_IDENTITY_VERSION);
+
+    // Exhaustive destructuring is intentional. A schema field added later
+    // must be classified here as material or transport-only before the crate
+    // compiles, preventing silent Layer-3 cache aliasing.
+    let Recipe {
+        recipe,
+        base,
+        stages: _,
+        layer3: _,
+        layer4: _,
+        layer3_source,
+        output,
+        shutdown,
+    } = inputs.recipe;
+    let crate::schema::RecipeMeta {
+        name,
+        description: _,
+        output_image_pattern: _,
+        maintainers: _,
+    } = recipe;
+    hash_semantic_field(&mut hasher, b"recipe-name", name.as_bytes());
+
+    let crate::schema::BaseRef {
+        kind,
+        image,
+        family,
+        flavor,
+        ssh_user,
+        cpus,
+        memory_mb,
+        disk_gb,
+        min_ah_version,
+    } = base;
+    hash_semantic_field(
+        &mut hasher,
+        b"base-kind",
+        match kind {
+            BaseKind::Vm => b"vm",
+            BaseKind::Devcontainer => b"devcontainer",
+        },
+    );
+    hash_semantic_field(&mut hasher, b"base-image-reference", image.as_bytes());
+    hash_semantic_field(
+        &mut hasher,
+        b"base-image-digest",
+        inputs.base_image_digest.as_bytes(),
+    );
+    hash_semantic_field(&mut hasher, b"base-family", family.as_bytes());
+    hash_optional_semantic_field(
+        &mut hasher,
+        b"base-flavor",
+        flavor.map(|value| match value {
+            BaseFlavor::Nixos => "nixos",
+            BaseFlavor::Ubuntu => "ubuntu",
+            BaseFlavor::Hybrid => "hybrid",
+        }),
+    );
+    hash_optional_semantic_field(&mut hasher, b"base-ssh-user", ssh_user.as_deref());
+    hash_optional_u64(&mut hasher, b"base-cpus", cpus.map(u64::from));
+    hash_optional_u64(&mut hasher, b"base-memory-mb", memory_mb.map(u64::from));
+    hash_optional_u64(&mut hasher, b"base-disk-gb", disk_gb.map(u64::from));
+    hash_optional_semantic_field(
+        &mut hasher,
+        b"base-min-ah-version",
+        min_ah_version.as_deref(),
+    );
+
+    match layer3_source {
+        None => hash_semantic_field(&mut hasher, b"layer3-source", b"legacy-eager"),
+        Some(source) => {
+            let crate::schema::Layer3Source {
+                strategy,
+                share,
+                destination,
+                warmup_through,
+            } = source;
+            hash_semantic_field(
+                &mut hasher,
+                b"layer3-source-strategy",
+                match strategy {
+                    Layer3SourceStrategy::DependencyFirst => b"dependency-first",
+                },
+            );
+            hash_semantic_field(&mut hasher, b"layer3-source-share", share.as_bytes());
+            hash_semantic_field(
+                &mut hasher,
+                b"layer3-source-destination",
+                destination.as_bytes(),
+            );
+            hash_semantic_field(
+                &mut hasher,
+                b"layer3-source-warmup-through",
+                warmup_through.as_bytes(),
+            );
+        }
+    }
+
+    // `output.env` is applied to the generated OCI image and therefore changes
+    // retained Layer-3 contents. Tags, publication, retention and running-image
+    // policy consume an already-built image and remain transport-only.
+    let crate::schema::Output {
+        tags: _,
+        env,
+        retention: _,
+        publish: _,
+        produce_running_variant: _,
+    } = output;
+    hash_stage_env(&mut hasher, b"retained-output-env", env);
+    // Graceful shutdown timing consumes an already-built image. A VM finalize
+    // script, however, runs before image capture and is retained in Layer 3,
+    // so both its frozen bytes and execution user are material identity.
+    let crate::schema::Shutdown {
+        graceful_timeout_secs: _,
+        finalize_script,
+        finalize_user,
+    } = shutdown;
+    if matches!(kind, BaseKind::Vm) {
+        if let (Some(plan), Some(script)) = (source_plan, finalize_script.as_deref()) {
+            hash_optional_script_bytes(
+                &mut hasher,
+                b"vm-finalize-script",
+                script,
+                plan.frozen_script_bytes(script)?,
+            );
+        } else {
+            hash_optional_script(
+                &mut hasher,
+                b"vm-finalize-script",
+                finalize_script.as_deref(),
+                inputs.recipe_root,
+            );
+        }
+        hash_optional_semantic_field(&mut hasher, b"vm-finalize-user", finalize_user.as_deref());
+    }
+
+    hash_semantic_field(
+        &mut hasher,
+        b"ah-self-digest",
+        inputs.ah_self_digest.as_bytes(),
+    );
+    hash_semantic_field(&mut hasher, b"architecture", inputs.arch.as_bytes());
+    hash_semantic_field(&mut hasher, b"backend", inputs.backend.as_bytes());
+    Ok(hasher)
+}
+
+fn hash_layer3_stage(
+    hasher: &mut Sha256,
+    stage: &Stage,
+    recipe_root: &Path,
+    tracked_dependency_stage: bool,
+    source_plan: Option<&Layer3SourcePlan>,
+) -> anyhow::Result<()> {
+    let Stage {
+        name,
+        script,
+        idempotence,
+        user,
+        only_if,
+        timeout_secs,
+        cache_key_inputs,
+        env,
+        secrets,
+        host_files,
+        shares,
+    } = stage;
+    hash_semantic_field(hasher, b"stage-name", name.as_bytes());
+    hash_semantic_field(hasher, b"stage-script-anchor", script.as_bytes());
+    hash_optional_semantic_field(hasher, b"stage-user", user.as_deref());
+    hash_optional_semantic_field(hasher, b"stage-only-if", only_if.as_deref());
+    hash_semantic_field(hasher, b"stage-timeout-secs", &timeout_secs.to_le_bytes());
+    hash_stage_env(hasher, b"stage-env", env);
+
+    let crate::schema::StageIdempotence {
+        check,
+        repair,
+        verify,
+    } = idempotence;
+    for (phase, action) in [
+        (b"check".as_slice(), check),
+        (b"repair", repair),
+        (b"verify", verify),
+    ] {
+        let script = action.as_ref().map(|action| {
+            let crate::schema::StageAction { script } = action;
+            script.as_str()
+        });
+        if let (Some(plan), Some(script)) = (source_plan, script) {
+            let bytes = if tracked_dependency_stage {
+                plan.script_bytes(script)?
+            } else {
+                plan.frozen_script_bytes(script)?
+            };
+            hash_optional_script_bytes(hasher, phase, script, bytes);
+        } else {
+            hash_optional_script(hasher, phase, script, recipe_root);
+        }
+    }
+    if idempotence.is_empty() {
+        if let Some(plan) = source_plan {
+            let bytes = if tracked_dependency_stage {
+                plan.script_bytes(script)?
+            } else {
+                plan.frozen_script_bytes(script)?
+            };
+            hash_optional_script_bytes(hasher, b"legacy-stage-script", script, bytes);
+        } else {
+            hash_optional_script(hasher, b"legacy-stage-script", Some(script), recipe_root);
+        }
+    }
+
+    let entries = if let Some(plan) = source_plan {
+        plan.dependency_inputs_for_stage(name)?
+            .iter()
+            .map(|input| {
+                (
+                    input.relative_path.to_string_lossy().to_string(),
+                    format!("{}:{}", input.git_mode, input.digest),
+                )
+            })
+            .collect()
+    } else if tracked_dependency_stage {
+        tracked_dependency_inputs_for_globs(cache_key_inputs, recipe_root)?
+            .into_iter()
+            .map(|input| {
+                (
+                    input.relative_path.to_string_lossy().to_string(),
+                    format!("{}:{}", input.git_mode, input.digest),
+                )
+            })
+            .collect()
+    } else {
+        expand_cache_key_inputs(cache_key_inputs, recipe_root)?
+    };
+    for (path, digest) in entries {
+        hash_semantic_field(hasher, b"cache-input-path", path.as_bytes());
+        hash_semantic_field(hasher, b"cache-input-digest", digest.as_bytes());
+    }
+
+    for secret in secrets {
+        let crate::schema::StageSecret {
+            host_env,
+            host_file,
+            expose_as,
+            optional,
+        } = secret;
+        hash_optional_semantic_field(hasher, b"secret-host-env", host_env.as_deref());
+        hash_optional_semantic_field(hasher, b"secret-host-file", host_file.as_deref());
+        hash_semantic_field(hasher, b"secret-expose-as", expose_as.as_bytes());
+        hash_semantic_field(hasher, b"secret-optional", &[*optional as u8]);
+    }
+
+    for host_file in host_files {
+        let crate::schema::StageHostFile {
+            source,
+            dest,
+            mode,
+            strip,
+            cache_key,
+            optional,
+        } = host_file;
+        hash_semantic_field(hasher, b"host-file-source", source.as_bytes());
+        hash_semantic_field(hasher, b"host-file-dest", dest.as_bytes());
+        hash_semantic_field(hasher, b"host-file-mode", mode.as_bytes());
+        hash_semantic_field(hasher, b"host-file-strip", &[*strip as u8]);
+        hash_semantic_field(hasher, b"host-file-optional", &[*optional as u8]);
+        match cache_key {
+            HostFileCacheKeyMode::Content => {
+                hash_semantic_field(hasher, b"host-file-cache-mode", b"content");
+                let digest = resolve_host_file_source(source, recipe_root)
+                    .and_then(|path| fs::read(path).ok())
+                    .map(|bytes| sha256_hex(&bytes))
+                    .unwrap_or_else(|| "<unresolved-or-unreadable>".to_string());
+                hash_semantic_field(hasher, b"host-file-content", digest.as_bytes());
+            }
+            HostFileCacheKeyMode::Metadata => {
+                hash_semantic_field(hasher, b"host-file-cache-mode", b"metadata");
+            }
+        }
+    }
+
+    for share in shares {
+        let crate::schema::StageShare { host, tag, mode } = share;
+        hash_semantic_field(hasher, b"share-host", host.as_bytes());
+        hash_semantic_field(hasher, b"share-tag", tag.as_bytes());
+        hash_semantic_field(hasher, b"share-mode", mode.as_bytes());
+    }
+    Ok(())
+}
+
+fn hash_stage_env(hasher: &mut Sha256, label: &[u8], env: &crate::schema::StageEnv) {
+    hash_semantic_field(hasher, label, b"begin");
+    for (key, value) in &env.0 {
+        hash_semantic_field(hasher, b"env-key", key.as_bytes());
+        hash_semantic_field(hasher, b"env-value", value.as_bytes());
+    }
+}
+
+fn hash_optional_script(
+    hasher: &mut Sha256,
+    label: &[u8],
+    script: Option<&str>,
+    recipe_root: &Path,
+) {
+    match script {
+        None => hash_semantic_field(hasher, label, b"<none>"),
+        Some(script) => {
+            hash_semantic_field(hasher, label, script.as_bytes());
+            let bytes =
+                fs::read(recipe_root.join(script)).unwrap_or_else(|_| b"<missing>".to_vec());
+            hash_semantic_field(hasher, b"script-bytes", &bytes);
+        }
+    }
+}
+
+fn hash_optional_script_bytes(hasher: &mut Sha256, label: &[u8], script: &str, bytes: Vec<u8>) {
+    hash_semantic_field(hasher, label, script.as_bytes());
+    hash_semantic_field(hasher, b"script-bytes", &bytes);
+}
+
+fn hash_optional_semantic_field(hasher: &mut Sha256, label: &[u8], value: Option<&str>) {
+    hash_semantic_field(hasher, label, value.unwrap_or("<none>").as_bytes());
+}
+
+fn hash_optional_u64(hasher: &mut Sha256, label: &[u8], value: Option<u64>) {
+    match value {
+        Some(value) => hash_semantic_field(hasher, label, &value.to_le_bytes()),
+        None => hash_semantic_field(hasher, label, b"<none>"),
+    }
+}
+
+fn hash_semantic_field(hasher: &mut Sha256, label: &[u8], value: &[u8]) {
+    hasher.update((label.len() as u64).to_le_bytes());
+    hasher.update(label);
+    hasher.update((value.len() as u64).to_le_bytes());
+    hasher.update(value);
 }
 
 /// Compute a provider-neutral Layer-3 project-input fingerprint.
@@ -758,7 +1276,12 @@ fn default_cache_dir() -> anyhow::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::any::Any;
+    use std::fs::File;
     use std::io::Write;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn write(p: &Path, content: &str) {
         if let Some(parent) = p.parent() {
@@ -1414,6 +1937,745 @@ tags = ["latest"]
         assert_ne!(
             keys_a[1].1, keys_b[1].1,
             "stage 1 key must change after its script changes"
+        );
+    }
+
+    const M68_RECIPE_TOML: &str = r#"
+[recipe]
+name = "m68-cache"
+description = "semantic Layer-3 cache fixture"
+output_image_pattern = "example/{project}:{tag}"
+maintainers = ["cache@example.invalid"]
+
+[base]
+kind = "devcontainer"
+image = "alpine:3.22"
+family = "linux-ubuntu-24.04"
+flavor = "ubuntu"
+
+[layer3_source]
+strategy = "dependency-first"
+share = "workspace"
+destination = "/workspaces/m68"
+warmup_through = "dependency-warmup"
+
+[[layer3.stage]]
+name = "dependency-warmup"
+script = "scripts/warmup-repair.sh"
+user = "root"
+timeout_secs = 120
+cache_key_inputs = ["deps.lock"]
+
+[layer3.stage.idempotence.check]
+script = "scripts/warmup-check.sh"
+[layer3.stage.idempotence.repair]
+script = "scripts/warmup-repair.sh"
+[layer3.stage.idempotence.verify]
+script = "scripts/warmup-verify.sh"
+
+[layer3.stage.env]
+WARMUP_MODE = "full"
+
+[[layer3.stage.share]]
+host = "."
+tag = "workspace"
+mode = "ro"
+
+[[layer3.stage]]
+name = "checkout-verify"
+script = "scripts/checkout-repair.sh"
+user = "root"
+timeout_secs = 60
+
+[layer3.stage.idempotence.check]
+script = "scripts/checkout-check.sh"
+[layer3.stage.idempotence.repair]
+script = "scripts/checkout-repair.sh"
+[layer3.stage.idempotence.verify]
+script = "scripts/checkout-verify.sh"
+
+[[layer3.stage.share]]
+host = "."
+tag = "workspace"
+mode = "ro"
+
+[[layer3.stage]]
+name = "image-finalize"
+script = "scripts/final-repair.sh"
+user = "root"
+
+[layer3.stage.idempotence.check]
+script = "scripts/final-check.sh"
+[layer3.stage.idempotence.repair]
+script = "scripts/final-repair.sh"
+[layer3.stage.idempotence.verify]
+script = "scripts/final-verify.sh"
+
+[[layer4.stage]]
+name = "session-materialize"
+script = "scripts/layer4-repair.sh"
+user = "root"
+
+[layer4.stage.idempotence.check]
+script = "scripts/layer4-check.sh"
+[layer4.stage.idempotence.repair]
+script = "scripts/layer4-repair.sh"
+[layer4.stage.idempotence.verify]
+script = "scripts/layer4-verify.sh"
+
+[output]
+tags = ["latest"]
+env = { RETAINED_OUTPUT_VALUE = "one" }
+retention = { keep_count = 2, keep_for = "7d" }
+produce_running_variant = false
+
+[[output.publish]]
+destination = "registry.example.invalid/m68"
+channel = "test"
+arch = "x86_64"
+
+[shutdown]
+graceful_timeout_secs = 30
+finalize_script = "scripts/shutdown.sh"
+finalize_user = "root"
+"#;
+
+    fn run_m68_logged_test(name: &str, test: impl FnOnce(&mut File) -> anyhow::Result<()>) {
+        let log_root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/ah-vm-recipe/cache");
+        fs::create_dir_all(&log_root).expect("create M68 cache test log directory");
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before Unix epoch")
+            .as_nanos();
+        let log_path = log_root.join(format!("{name}-{}-{nonce}.log", std::process::id()));
+        let mut log = File::create(&log_path).expect("create M68 cache test log");
+        writeln!(log, "test={name}").expect("write M68 cache test log");
+        match catch_unwind(AssertUnwindSafe(|| test(&mut log))) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                writeln!(log, "error={error:#}").ok();
+                log.flush().ok();
+                let bytes = fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+                panic!(
+                    "{error:#}; full test log: {} ({bytes} bytes)",
+                    log_path.display()
+                );
+            }
+            Err(payload) => {
+                let message = panic_payload(payload.as_ref()).to_string();
+                writeln!(log, "panic={message}").ok();
+                log.flush().ok();
+                let bytes = fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+                panic!(
+                    "{message}; full test log: {} ({bytes} bytes)",
+                    log_path.display()
+                );
+            }
+        }
+    }
+
+    fn panic_payload(payload: &(dyn Any + Send)) -> &str {
+        payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic payload")
+    }
+
+    #[derive(Clone, Copy)]
+    struct M68CacheIdentity<'a> {
+        base_digest: &'a str,
+        ah_digest: &'a str,
+        arch: &'a str,
+        backend: &'a str,
+    }
+
+    fn m68_default_cache_identity() -> M68CacheIdentity<'static> {
+        M68CacheIdentity {
+            base_digest: "sha256:base-v1",
+            ah_digest: "sha256:ah-v1",
+            arch: "x86_64",
+            backend: "docker",
+        }
+    }
+
+    fn m68_git(log: &mut File, root: &Path, args: &[&str]) -> anyhow::Result<String> {
+        writeln!(log, "cwd={} git {:?}", root.display(), args)?;
+        let output = Command::new("git").arg("-C").arg(root).args(args).output()?;
+        writeln!(log, "status={}", output.status)?;
+        writeln!(log, "stdout:\n{}", String::from_utf8_lossy(&output.stdout))?;
+        writeln!(log, "stderr:\n{}", String::from_utf8_lossy(&output.stderr))?;
+        anyhow::ensure!(
+            output.status.success(),
+            "git {args:?} failed with {}",
+            output.status
+        );
+        Ok(String::from_utf8(output.stdout)?.trim().to_string())
+    }
+
+    fn m68_cache_fixture(log: &mut File) -> anyhow::Result<tempfile::TempDir> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        for script in [
+            "warmup-check",
+            "warmup-repair",
+            "warmup-verify",
+            "checkout-check",
+            "checkout-repair",
+            "checkout-verify",
+            "final-check",
+            "final-repair",
+            "final-verify",
+            "layer4-check",
+            "layer4-repair",
+            "layer4-verify",
+            "shutdown",
+            "alternate",
+        ] {
+            write(
+                &root.join(format!("scripts/{script}.sh")),
+                &format!("#!/bin/sh\necho {script}\n"),
+            );
+        }
+        write(&root.join("deps.lock"), "dependency-v1\n");
+        write(&root.join("other.dep"), "other-dependency\n");
+        write(&root.join("source.txt"), "source-v1\n");
+        write(&root.join("host.bin"), "host-carrier-v1\n");
+        m68_git(log, root, &["init", "--quiet", "--initial-branch=main"])?;
+        m68_git(log, root, &["config", "user.name", "M68 Cache Test"])?;
+        m68_git(
+            log,
+            root,
+            &["config", "user.email", "m68-cache@example.invalid"],
+        )?;
+        m68_git(log, root, &["add", "-A"])?;
+        m68_git(log, root, &["commit", "--quiet", "-m", "fixture"])?;
+        Ok(temp)
+    }
+
+    fn m68_context() -> Context {
+        Context {
+            platform: "linux".to_string(),
+            family: "linux-ubuntu-24.04".to_string(),
+            arch: "x86_64".to_string(),
+            backend: "docker".to_string(),
+        }
+    }
+
+    fn m68_layer3_key(
+        recipe: &Recipe,
+        recipe_bytes: &[u8],
+        root: &Path,
+        context: &Context,
+        identity: M68CacheIdentity<'_>,
+    ) -> anyhow::Result<CacheKey> {
+        compute_cache_key_for_scope(
+            &CacheInputs {
+                recipe,
+                recipe_toml_bytes: recipe_bytes,
+                base_image_digest: identity.base_digest,
+                recipe_root: root,
+                ah_self_digest: identity.ah_digest,
+                arch: identity.arch,
+                backend: identity.backend,
+                expr_context: context,
+            },
+            CacheStageScope::Layer3,
+        )
+    }
+
+    fn m68_stage_keys(
+        recipe: &Recipe,
+        recipe_bytes: &[u8],
+        root: &Path,
+        context: &Context,
+    ) -> anyhow::Result<Vec<(usize, CacheKey)>> {
+        compute_per_stage_cache_keys_for_scope(
+            &CacheInputs {
+                recipe,
+                recipe_toml_bytes: recipe_bytes,
+                base_image_digest: "sha256:base-v1",
+                recipe_root: root,
+                ah_self_digest: "sha256:ah-v1",
+                arch: "x86_64",
+                backend: "docker",
+                expr_context: context,
+            },
+            CacheStageScope::Layer3,
+        )
+    }
+
+    #[test]
+    fn layer3_semantic_identity_excludes_transport_and_covers_material_inputs() {
+        run_m68_logged_test("layer3-semantic-identity", |log| -> anyhow::Result<()> {
+            let temp = m68_cache_fixture(log)?;
+            let root = temp.path();
+            let context = m68_context();
+            let recipe = Recipe::from_str(M68_RECIPE_TOML)?;
+            let baseline = m68_layer3_key(
+                &recipe,
+                M68_RECIPE_TOML.as_bytes(),
+                root,
+                &context,
+                m68_default_cache_identity(),
+            )?;
+            let baseline_stages =
+                m68_stage_keys(&recipe, M68_RECIPE_TOML.as_bytes(), root, &context)?;
+            writeln!(
+                log,
+                "baseline={baseline}\nbaseline_stages={baseline_stages:?}"
+            )?;
+
+            let mut transport = recipe.clone();
+            transport.recipe.description = "different documentation".to_string();
+            transport.recipe.output_image_pattern = "elsewhere/{project}:{arch}".to_string();
+            transport.recipe.maintainers = vec!["other@example.invalid".to_string()];
+            transport.output.tags = vec!["nightly".to_string(), "candidate".to_string()];
+            transport.output.retention = Some(crate::schema::Retention {
+                keep_count: Some(99),
+                keep_for: Some("365d".to_string()),
+            });
+            transport.output.publish = vec![crate::schema::OutputPublish {
+                destination: "other.invalid/m68".to_string(),
+                channel: "stable".to_string(),
+                arch: Some("aarch64".to_string()),
+            }];
+            transport.output.produce_running_variant = true;
+            transport.shutdown.graceful_timeout_secs = 999;
+            transport.shutdown.finalize_script = Some("scripts/alternate.sh".to_string());
+            transport.shutdown.finalize_user = Some("nobody".to_string());
+            transport.layer4.stages[0].name = "different-layer4".to_string();
+            transport.layer4.stages[0].script = "scripts/alternate.sh".to_string();
+            transport.layer4.stages[0]
+                .env
+                .0
+                .insert("LAYER4_ONLY".to_string(), "changed".to_string());
+
+            let transport_bytes = b"transport-only recipe bytes deliberately differ";
+            let transport_key = m68_layer3_key(
+                &transport,
+                transport_bytes,
+                root,
+                &context,
+                m68_default_cache_identity(),
+            )?;
+            let transport_stages = m68_stage_keys(&transport, transport_bytes, root, &context)?;
+            anyhow::ensure!(
+                transport_key == baseline && transport_stages == baseline_stages,
+                "Layer-4/output/Docker shutdown transport changes invalidated Layer 3"
+            );
+
+            let mut vm_recipe = recipe.clone();
+            vm_recipe.base.kind = BaseKind::Vm;
+            let mut vm_context = context.clone();
+            vm_context.backend = "qemu".to_string();
+            let vm_identity = M68CacheIdentity {
+                backend: "qemu",
+                ..m68_default_cache_identity()
+            };
+            let vm_baseline = m68_layer3_key(
+                &vm_recipe,
+                M68_RECIPE_TOML.as_bytes(),
+                root,
+                &vm_context,
+                vm_identity,
+            )?;
+            vm_recipe.shutdown.finalize_script = Some("scripts/alternate.sh".to_string());
+            vm_recipe.shutdown.finalize_user = Some("nobody".to_string());
+            let changed_vm_finalizer = m68_layer3_key(
+                &vm_recipe,
+                M68_RECIPE_TOML.as_bytes(),
+                root,
+                &vm_context,
+                vm_identity,
+            )?;
+            anyhow::ensure!(
+                changed_vm_finalizer != vm_baseline,
+                "VM finalizer script/user did not invalidate retained Layer-3 identity"
+            );
+
+            let full_graph_error = compute_cache_key_for_scope(
+                &CacheInputs {
+                    recipe: &recipe,
+                    recipe_toml_bytes: M68_RECIPE_TOML.as_bytes(),
+                    base_image_digest: "sha256:base-v1",
+                    recipe_root: root,
+                    ah_self_digest: "sha256:ah-v1",
+                    arch: "x86_64",
+                    backend: "docker",
+                    expr_context: &context,
+                },
+                CacheStageScope::FullGraph,
+            )
+            .expect_err("dependency-first public FullGraph cache key must fail closed");
+            anyhow::ensure!(
+                format!("{full_graph_error:#}").contains("FullGraph cache identity is unsupported"),
+                "unexpected public FullGraph rejection: {full_graph_error:#}"
+            );
+
+            macro_rules! recipe_change {
+                ($label:literal, $mutation:expr) => {{
+                    let mut changed = recipe.clone();
+                    ($mutation)(&mut changed);
+                    let key = m68_layer3_key(
+                        &changed,
+                        M68_RECIPE_TOML.as_bytes(),
+                        root,
+                        &context,
+                        m68_default_cache_identity(),
+                    )?;
+                    writeln!(log, "{}={key}", $label)?;
+                    anyhow::ensure!(
+                        key != baseline,
+                        "material Layer-3 input '{}' did not change identity",
+                        $label
+                    );
+                }};
+            }
+
+            recipe_change!("recipe-name", |changed: &mut Recipe| changed.recipe.name =
+                "m68-cache-renamed".to_string());
+            recipe_change!("base-kind", |changed: &mut Recipe| {
+                changed.base.kind = BaseKind::Vm;
+                changed.base.image = "ah-linux-ubuntu-base".to_string();
+            });
+            recipe_change!("base-image", |changed: &mut Recipe| changed.base.image =
+                "ubuntu:24.04".to_string());
+            recipe_change!("base-family", |changed: &mut Recipe| changed.base.family =
+                "linux-debian-12".to_string());
+            recipe_change!("base-flavor", |changed: &mut Recipe| changed.base.flavor =
+                None);
+            recipe_change!("base-ssh-user", |changed: &mut Recipe| changed
+                .base
+                .ssh_user =
+                Some("agent".to_string()));
+            recipe_change!("base-cpus", |changed: &mut Recipe| changed.base.cpus =
+                Some(8));
+            recipe_change!("base-memory", |changed: &mut Recipe| changed
+                .base
+                .memory_mb =
+                Some(16384));
+            recipe_change!("base-disk", |changed: &mut Recipe| changed.base.disk_gb =
+                Some(100));
+            recipe_change!("base-min-ah", |changed: &mut Recipe| changed
+                .base
+                .min_ah_version =
+                Some("9.9.9".to_string()));
+            recipe_change!("source-destination", |changed: &mut Recipe| changed
+                .layer3_source
+                .as_mut()
+                .unwrap()
+                .destination =
+                "/workspaces/other".to_string());
+            recipe_change!("source-share", |changed: &mut Recipe| {
+                changed.layer3_source.as_mut().unwrap().share = "other-workspace".to_string();
+                for stage in &mut changed.layer3.stages {
+                    for share in &mut stage.shares {
+                        if share.tag == "workspace" {
+                            share.tag = "other-workspace".to_string();
+                        }
+                    }
+                }
+            });
+            recipe_change!("source-boundary", |changed: &mut Recipe| changed
+                .layer3_source
+                .as_mut()
+                .unwrap()
+                .warmup_through =
+                "checkout-verify".to_string());
+            recipe_change!("stage-name", |changed: &mut Recipe| changed.layer3.stages
+                [2]
+            .name =
+                "image-finalize-renamed".to_string());
+            recipe_change!("stage-script-anchor", |changed: &mut Recipe| changed
+                .layer3
+                .stages[2]
+                .script =
+                "scripts/alternate.sh".to_string());
+            recipe_change!("stage-action", |changed: &mut Recipe| changed
+                .layer3
+                .stages[2]
+                .idempotence
+                .repair
+                .as_mut()
+                .unwrap()
+                .script =
+                "scripts/alternate.sh".to_string());
+            recipe_change!("stage-user", |changed: &mut Recipe| changed.layer3.stages
+                [2]
+            .user =
+                Some("nobody".to_string()));
+            recipe_change!("stage-only-if", |changed: &mut Recipe| changed
+                .layer3
+                .stages[2]
+                .only_if =
+                Some("platform == \"linux\"".to_string()));
+            recipe_change!("stage-timeout", |changed: &mut Recipe| changed
+                .layer3
+                .stages[2]
+                .timeout_secs =
+                42);
+            recipe_change!("stage-env", |changed: &mut Recipe| {
+                changed.layer3.stages[2].env.0.insert("MATERIAL".to_string(), "yes".to_string());
+            });
+            recipe_change!("stage-cache-input-declaration", |changed: &mut Recipe| {
+                changed.layer3.stages[0].cache_key_inputs.push("other.dep".to_string())
+            });
+            recipe_change!("stage-secret-contract", |changed: &mut Recipe| changed
+                .layer3
+                .stages[2]
+                .secrets
+                .push(crate::schema::StageSecret {
+                    host_env: Some("M68_TOKEN".to_string()),
+                    host_file: None,
+                    expose_as: "M68_TOKEN".to_string(),
+                    optional: true,
+                }));
+            recipe_change!("stage-host-file", |changed: &mut Recipe| changed
+                .layer3
+                .stages[2]
+                .host_files
+                .push(crate::schema::StageHostFile {
+                    source: "host.bin".to_string(),
+                    dest: "/tmp/m68-host.bin".to_string(),
+                    mode: "0600".to_string(),
+                    strip: false,
+                    cache_key: HostFileCacheKeyMode::Content,
+                    optional: false,
+                }));
+            recipe_change!("stage-share", |changed: &mut Recipe| changed.layer3.stages
+                [2]
+            .shares
+            .push(crate::schema::StageShare {
+                host: ".".to_string(),
+                tag: "secondary".to_string(),
+                mode: "ro".to_string(),
+            }));
+            recipe_change!("retained-output-env", |changed: &mut Recipe| {
+                changed
+                    .output
+                    .env
+                    .0
+                    .insert("RETAINED_OUTPUT_VALUE".to_string(), "two".to_string());
+            });
+
+            for (label, base_digest, ah_digest, arch, backend) in [
+                (
+                    "resolved-base",
+                    "sha256:base-v2",
+                    "sha256:ah-v1",
+                    "x86_64",
+                    "docker",
+                ),
+                (
+                    "ah-identity",
+                    "sha256:base-v1",
+                    "sha256:ah-v2",
+                    "x86_64",
+                    "docker",
+                ),
+                (
+                    "architecture",
+                    "sha256:base-v1",
+                    "sha256:ah-v1",
+                    "aarch64",
+                    "docker",
+                ),
+                (
+                    "backend",
+                    "sha256:base-v1",
+                    "sha256:ah-v1",
+                    "x86_64",
+                    "podman",
+                ),
+            ] {
+                let key = m68_layer3_key(
+                    &recipe,
+                    M68_RECIPE_TOML.as_bytes(),
+                    root,
+                    &context,
+                    M68CacheIdentity {
+                        base_digest,
+                        ah_digest,
+                        arch,
+                        backend,
+                    },
+                )?;
+                writeln!(log, "{label}={key}")?;
+                anyhow::ensure!(
+                    key != baseline,
+                    "material Layer-3 input '{label}' did not change identity"
+                );
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn dependency_boundary_separates_source_and_warmup_invalidation() {
+        run_m68_logged_test(
+            "layer3-dependency-cache-boundary",
+            |log| -> anyhow::Result<()> {
+                let temp = m68_cache_fixture(log)?;
+                let root = temp.path();
+                let context = m68_context();
+                let recipe = Recipe::from_str(M68_RECIPE_TOML)?;
+                let baseline = m68_stage_keys(&recipe, M68_RECIPE_TOML.as_bytes(), root, &context)?;
+                anyhow::ensure!(
+                    baseline.len() == 3,
+                    "fixture expected 3 Layer-3 stage keys, got {}",
+                    baseline.len()
+                );
+                let baseline_whole = m68_layer3_key(
+                    &recipe,
+                    M68_RECIPE_TOML.as_bytes(),
+                    root,
+                    &context,
+                    m68_default_cache_identity(),
+                )?;
+
+                write(&root.join("source.txt"), "source-only-change\n");
+                let source_changed =
+                    m68_stage_keys(&recipe, M68_RECIPE_TOML.as_bytes(), root, &context)?;
+                let source_whole = m68_layer3_key(
+                    &recipe,
+                    M68_RECIPE_TOML.as_bytes(),
+                    root,
+                    &context,
+                    m68_default_cache_identity(),
+                )?;
+                writeln!(
+                    log,
+                    "baseline={baseline:?}\nsource_changed={source_changed:?}"
+                )?;
+                anyhow::ensure!(
+                    baseline[0].1 == source_changed[0].1,
+                    "ordinary source edit invalidated dependency warmup stage"
+                );
+                anyhow::ensure!(
+                    baseline[1].1 != source_changed[1].1 && baseline[2].1 != source_changed[2].1,
+                    "ordinary source edit did not invalidate post-warmup materialization keys"
+                );
+                anyhow::ensure!(
+                    baseline_whole != source_whole,
+                    "ordinary source edit did not change final Layer-3 identity"
+                );
+
+                write(&root.join("source.txt"), "source-v1\n");
+                write(&root.join("deps.lock"), "dependency-v2\n");
+                let dependency_changed =
+                    m68_stage_keys(&recipe, M68_RECIPE_TOML.as_bytes(), root, &context)?;
+                writeln!(log, "dependency_changed={dependency_changed:?}")?;
+                anyhow::ensure!(
+                    baseline[0].1 != dependency_changed[0].1,
+                    "declared dependency edit did not invalidate dependency warmup stage"
+                );
+                anyhow::ensure!(
+                    baseline[1].1 != dependency_changed[1].1
+                        && baseline[2].1 != dependency_changed[2].1,
+                    "declared dependency edit did not invalidate cumulative post-warmup keys"
+                );
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn frozen_source_plan_cache_key_ignores_live_mutation_and_fails_closed() {
+        run_m68_logged_test(
+            "frozen-source-plan-cache-key",
+            |log| -> anyhow::Result<()> {
+                let temp = m68_cache_fixture(log)?;
+                let root = temp.path();
+                let mut recipe = Recipe::from_str(M68_RECIPE_TOML)?;
+                recipe.base.kind = BaseKind::Vm;
+                let mut context = m68_context();
+                context.backend = "qemu".to_string();
+                let cache_inputs = CacheInputs {
+                    recipe: &recipe,
+                    recipe_toml_bytes: M68_RECIPE_TOML.as_bytes(),
+                    base_image_digest: "sha256:base-v1",
+                    recipe_root: root,
+                    ah_self_digest: "sha256:ah-v1",
+                    arch: "x86_64",
+                    backend: "qemu",
+                    expr_context: &context,
+                };
+                let plan = capture_layer3_source_plan(&recipe, root)?;
+                let normal_key =
+                    compute_cache_key_for_scope(&cache_inputs, CacheStageScope::Layer3)?;
+                let frozen_key = compute_cache_key_for_scope_with_source_plan(
+                    &cache_inputs,
+                    CacheStageScope::Layer3,
+                    Some(&plan),
+                )?;
+                anyhow::ensure!(
+                    normal_key == frozen_key,
+                    "plan-aware cache key differs from the normal key for an unchanged source state"
+                );
+                let normal_stage_keys =
+                    compute_per_stage_cache_keys_for_scope(&cache_inputs, CacheStageScope::Layer3)?;
+                let frozen_stage_keys = compute_per_stage_cache_keys_for_scope_with_source_plan(
+                    &cache_inputs,
+                    CacheStageScope::Layer3,
+                    Some(&plan),
+                )?;
+                anyhow::ensure!(
+                    normal_stage_keys == frozen_stage_keys,
+                    "plan-aware per-stage keys differ from normal keys for unchanged source"
+                );
+                let full_graph_error = compute_cache_key_for_scope_with_source_plan(
+                    &cache_inputs,
+                    CacheStageScope::FullGraph,
+                    Some(&plan),
+                )
+                .expect_err("dependency-first FullGraph key must fail closed");
+                anyhow::ensure!(
+                    format!("{full_graph_error:#}")
+                        .contains("FullGraph cache identity is unsupported"),
+                    "unexpected FullGraph frozen-plan rejection: {full_graph_error:#}"
+                );
+                for full_graph_error in [
+                    compute_per_stage_cache_keys(&cache_inputs).expect_err(
+                        "public dependency-first FullGraph stage keys must fail closed",
+                    ),
+                    compute_per_stage_cache_keys_for_scope_with_source_plan(
+                        &cache_inputs,
+                        CacheStageScope::FullGraph,
+                        Some(&plan),
+                    )
+                    .expect_err("frozen dependency-first FullGraph stage keys must fail closed"),
+                ] {
+                    anyhow::ensure!(
+                        format!("{full_graph_error:#}")
+                            .contains("FullGraph cache identity is unsupported"),
+                        "unexpected FullGraph per-stage rejection: {full_graph_error:#}"
+                    );
+                }
+                write(&root.join("deps.lock"), "dependency-raced\n");
+                write(&root.join("source.txt"), "source-raced\n");
+                write(
+                    &root.join("scripts/shutdown.sh"),
+                    "#!/bin/sh\necho shutdown-raced\n",
+                );
+                let key_after_live_mutation = compute_cache_key_for_scope_with_source_plan(
+                    &cache_inputs,
+                    CacheStageScope::Layer3,
+                    Some(&plan),
+                )?;
+                anyhow::ensure!(
+                    frozen_key == key_after_live_mutation,
+                    "live worktree mutation altered a key derived from the frozen source plan"
+                );
+                let recaptured_key =
+                    compute_cache_key_for_scope(&cache_inputs, CacheStageScope::Layer3)?;
+                anyhow::ensure!(
+                    recaptured_key != frozen_key,
+                    "a fresh source capture did not invalidate after dependency/source mutation"
+                );
+                Ok(())
+            },
         );
     }
 }

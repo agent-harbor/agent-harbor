@@ -5842,6 +5842,147 @@
 
 *** Outstanding Tasks
 
+** M68: Dependency-First Layer-3 Cache Boundary
+   :PROPERTIES:
+:status: partially_completed
+   :platforms: linux
+   :END:
+
+   Split production project recipes into a dependency-only Layer-3 warmup and
+   a bounded tracked-source finalization phase. The implementation is provider
+   neutral at the recipe/phase-contract level; this milestone does not claim a
+   live cloud recipe build.
+
+*** Deliverables
+    - [X] Add a dependency-warmup cache boundary, lowering, bounded dependency context, and bounded Git checkout/dirty-patch carrier within legacy Layer-3 recipe stages
+    - [X] Keep host `target/debug/ah` and other host-file carriers after dependency warmup in `.ah/devcontainer-recipe.toml`, `.ah/devcontainer-recipe-ubuntu.toml`, and `.ah/vm-recipe-linux.toml`
+    - [X] Declare production Nix, Cargo, Yarn, platform-submodule, and warmup-script inputs in the Layer-3 dependency surface
+    - [X] Add non-skipping live Docker/BuildKit two-build cache regression through `ah_vm_recipe::build_devcontainer_image`
+    - [X] Add non-skipping live compact-context `nix develop .#ci --command true` regression
+    - [X] Document the dependency-first boundary, frozen carrier, provider-neutral phases, cache identity, and direct-submodule limitation
+    - [ ] Exercise the phase contract through an in-repository production consumer of `plan_cloud_vm_build`
+    - [ ] Prove a live cloud recipe build and cleanup through a concrete cloud adapter
+    - [ ] Publish a separately addressable dependency-only Layer-3 artifact whose identity and cadence exclude source, then represent final bootstrap as explicit Layer-4 recipe/artifact semantics. The current legacy Layer-3 stages provide a reusable provider/build cache boundary only.
+
+*** Implementation Notes
+    - `crates/ah-vm-recipe/src/git_seed.rs` creates the bounded dependency
+      context and checkout seed from tracked Git state. Untracked files and
+      host Git state are excluded; dirty tracked changes are serialized as an
+      explicit carrier patch. Direct submodules are materialized, while nested
+      or unresolved submodules fail closed.
+    - `crates/ah-vm-recipe/src/docker.rs` lowers the dependency context before
+      the checkout seed, streams BuildKit stdout/stderr into an append-only
+      caller log when requested, and exposes the production
+      `build_devcontainer_image` path used by the live regression.
+    - Production recipe warmups use the shared
+      `scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh`; final bootstrap
+      scripts receive the checkout after warmup and validate the producer marker.
+    - `plan_cloud_vm_build` has adapter phase-contract implementation, but no
+      in-repository production caller currently consumes it. This is an
+      implementation and live-proof gap, not completed cloud execution.
+
+*** Verification
+    - test_name: dependency_warmup_recipes_cover_nix_cargo_yarn_and_platform_inputs
+      description: Deterministically checks the three production warmup recipes,
+      all tracked Cargo manifests, Yarn workspace manifests, and tracked Nix
+      imports that escape `nix/` against declared bounded-context inputs.
+      test_type: integration
+      mocks: none
+      status: passed
+      evidence: `just test-rust-package-focused ah-vm-recipe dependency_warmup_recipes_cover_nix_cargo_yarn_and_platform_inputs` passed 1 test, 0 ignored.
+
+    - test_name: production_dependency_context_evaluates_ci_devshell
+      description: Materializes the actual production compact dependency context
+      and runs `nix develop <context>#ci --accept-flake-config --command true`.
+      test_type: live integration
+      mocks: none
+      status: passed
+      evidence: `just test-vm-recipe-live-nix-context` passed 1 test, 0 ignored.
+
+    - test_name: dependency_first_buildkit_cache_reuses_warmup_and_freezes_checkout
+      description: Builds two unique images from a compact tracked Git fixture,
+      leaves B as an unstaged tracked source edit, proves the random warmup
+      marker is unchanged, proves A/B checkout states, scans saved image
+      archives in bounded memory for excluded secrets, and verifies cleanup.
+      test_type: live Docker/BuildKit integration
+      mocks: none
+      status: passed
+      evidence: `just test-vm-recipe-live-docker` passed 1 test, 0 ignored; the unique retained log records BuildKit output for both builds and archive byte counts.
+
+*** Independent Review Evidence
+    - The independent M68 review corrected five boundary defects before the
+      final gates: primed Linux VM bootstrap now validates the materialized
+      checkout instead of cloning from the bounded dependency context;
+      concurrent cache publication keeps losing temporary directories guarded
+      until cleanup; dependency manifests verify executable modes; pre-warmup
+      `only_if` conditions fail closed until all providers lower them
+      identically; and the hostile-Git regression covers clean/process filters,
+      fsmonitor, hooks, textconv, external diff, and CRLF attributes without
+      executing repository-controlled helpers.
+    - The focused regressions
+      `dependency_first_linux_vm_bootstrap_uses_the_materialized_checkout`,
+      `dependency_context_publication_cleans_a_losing_concurrent_temporary`,
+      `dependency_context_manifest_matches_warmup_verifier_and_rejects_tampering`,
+      `dependency_first_schema_validates_boundary_and_portable_paths`, and
+      `hostile_git_filters_fsmonitor_and_hooks_never_execute_on_host` passed with
+      0 ignored tests. The complete focused M68 set comprised 10 passing tests.
+    - Final package and live evidence: `just test-rust-package ah-vm-recipe`
+      passed 193 tests with 0 skipped; `just test-vm-recipe-live-nix-context`
+      passed 1 test with 0 skipped; and `just test-vm-recipe-live-docker` passed
+      1 test with 0 skipped. The Docker test performed two real BuildKit builds,
+      reused every dependency-warmup layer on the second build, rebuilt the
+      carrier/final layers, and passed its image-archive leak assertions.
+    - `just lint-rust`, `cargo fmt --all --check`, `git diff --check`, and the
+      complete `prek run` passed after rebasing onto `7df6e5f99c`, including
+      cargo-sort, Clippy, cspell, Markdown, Prettier, Rustfmt, shfmt, SPDX,
+      milestone-plan validation, and Taplo. No hook was bypassed.
+    - The M68 candidate's `just test-rust` main leg ran 22,408 tests: 22,394
+      passed, 14 failed, and 93 were skipped by the repository's configured
+      nextest policy. The platform leg passed all 505 tests with 0 skipped. The
+      broad command exited 100 because of the independent main-workspace
+      failures and is not represented as a passing full-suite gate.
+    - A detached, unmodified `7df6e5f99c` upstream worktree ran the same broad
+      command. Its main leg ran 22,382 tests: 22,345 passed, 37 failed, and 97
+      were skipped; its platform leg passed all 505 tests with 0 skipped.
+      Thirteen of the candidate's 14 failures reproduced on exact upstream:
+      one workflow-engine case, one session-file live-agent agreement case,
+      two Complete REST coverage cases, eight loop-mode cases, and one
+      spec-writing loop case. The upstream-only failures comprised six
+      privilege-dependent ZFS cases, one detached Nix-package fixture case,
+      three REST/sandbox environment cases, and fourteen IDE E2E cases caused
+      by the detached worktree initially lacking its local
+      `target/debug/mock-agent` carrier while Cargo used a shared target.
+    - The remaining candidate-only broad failure,
+      `loop_mode_implement_rigid_copilot`, passed when run alone on both exact
+      upstream and the M68 candidate (1 passed, 0 ignored in each run), showing
+      broad-suite order sensitivity outside M68. No focused, live, lint, hook,
+      or broad-suite evidence identifies an M68-caused regression.
+
+*** Key Source Files
+    - .ah/devcontainer-recipe.toml
+    - .ah/devcontainer-recipe-ubuntu.toml
+    - .ah/vm-recipe-linux.toml
+    - crates/ah-vm-recipe/src/git_seed.rs
+    - crates/ah-vm-recipe/src/docker.rs
+    - crates/ah-vm-recipe/src/driver.rs
+    - crates/ah-vm-recipe/tests/agent_harbor_recipe.rs
+    - crates/ah-vm-recipe/tests/dependency_context_nix_live.rs
+    - crates/ah-vm-recipe/tests/dependency_first_docker_live.rs
+    - scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh
+    - scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh
+    - scripts/dev-vm/stages/agent-harbor-linux-vm-bootstrap.sh
+    - Justfile
+    - specs/Public/Session-Starting-Points.md
+
+*** Outstanding Tasks
+    - Wire an in-repository production consumer to `plan_cloud_vm_build` and
+      prove adapter consumption with integration coverage.
+    - Run live cloud-provider or provider-emulator recipe execution, including
+      image/context cleanup and phase-boundary cache proof.
+    - Publish a dependency-only Layer-3 artifact and promote the current
+      dependency-warmup/final-bootstrap cache boundary to explicit
+      Layer-3/Layer-4 recipe semantics and artifact records.
+
 * Test Strategy & Tooling
 
 ** Test Type Classification

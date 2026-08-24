@@ -794,6 +794,20 @@ test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single {{args}}'
 
+# M68 live dependency-first OCI cache regression. This is deliberately an
+# explicit daemon-backed suite: it never skips or degrades when Docker,
+# BuildKit, the preloaded Git-capable base, a build, cache reuse, or cleanup is
+# unavailable. The test itself creates a unique full log under
+# target/test-logs/ah-vm-recipe/live-docker/ on every invocation.
+test-vm-recipe-live-docker:
+    DOCKER_BUILDKIT=1 "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-vm-recipe --features live-docker-tests --test dependency_first_docker_live --profile single'
+
+# Materialize the real production dependency context and evaluate the CI shell
+# from it. Like the Docker target, this is explicit and non-skipping: missing
+# Nix, an incomplete context, evaluation failure, or cleanup failure is red.
+test-vm-recipe-live-nix-context:
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-vm-recipe --features live-nix-context-tests --test dependency_context_nix_live --profile single'
+
 # ============================================================================
 # Commercial platform (`platform/` submodule) Rust workspace
 # ============================================================================

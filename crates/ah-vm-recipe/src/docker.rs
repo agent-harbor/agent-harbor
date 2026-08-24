@@ -56,12 +56,22 @@
 //! `ah vm build` invocation).
 
 use std::collections::{BTreeMap, HashMap};
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ah_source_snapshot::{IsolatedGitSnapshot, build_isolated_git_snapshot};
+
+use crate::git_seed::{
+    Layer3SourcePlan, capture_layer3_source_plan, materialize_layer3_dependency_context_from_plan,
+};
 use crate::schema::{BaseFlavor, BaseKind, Recipe};
 
 const PRECOMPUTED_DIRTY_PATCH: &str = ".ah-vm-dirty.patch";
@@ -97,6 +107,11 @@ pub struct DockerBuildOptions {
 
     /// When `true`, pass `--no-cache` to `docker build`.
     pub no_cache: bool,
+
+    /// Optional append-only log receiving the complete stdout and stderr from
+    /// the runtime build. A log write failure makes the build fail so callers
+    /// that require an audit trail never report a successful unlogged build.
+    pub build_log_path: Option<PathBuf>,
 }
 
 /// What the devcontainer build path produced.
@@ -128,6 +143,19 @@ pub fn build_devcontainer_image(
     output_image_tag: &str,
     opts: &DockerBuildOptions,
 ) -> Result<DockerBuildOutcome, DockerBuildError> {
+    build_devcontainer_image_with_source_plan(recipe, recipe_root, output_image_tag, opts, None)
+}
+
+/// Internal entry point that consumes the caller's already frozen source plan.
+/// The VM driver uses this to keep its cache identity and Docker context tied
+/// to one source generation.
+pub(crate) fn build_devcontainer_image_with_source_plan(
+    recipe: &Recipe,
+    recipe_root: &Path,
+    output_image_tag: &str,
+    opts: &DockerBuildOptions,
+    supplied_source_plan: Option<&Layer3SourcePlan>,
+) -> Result<DockerBuildOutcome, DockerBuildError> {
     recipe.validate().map_err(|err| DockerBuildError::InvalidRecipe {
         message: err.to_string(),
     })?;
@@ -136,7 +164,17 @@ pub fn build_devcontainer_image(
         return Err(DockerBuildError::WrongBaseKind);
     }
 
-    validate_available_submodule_commits(recipe_root)?;
+    if recipe.layer3_source.is_none() {
+        validate_available_submodule_commits(recipe_root)?;
+    }
+
+    let sibling_dockerfile = sibling_dockerfile_for_recipe(recipe, recipe_root);
+    if recipe.layer3_source.is_some() && sibling_dockerfile.is_some() {
+        return Err(DockerBuildError::InvalidRecipe {
+            message: "[layer3_source] dependency-first OCI lowering requires the generated Dockerfile path; sibling Dockerfiles cannot guarantee the declared cache boundary"
+                .to_string(),
+        });
+    }
 
     let runtime_bin = opts.runtime_bin.as_deref().unwrap_or("docker").to_string();
 
@@ -165,10 +203,22 @@ pub fn build_devcontainer_image(
     };
     reset_build_context_dir(&context_dir, recipe_root)?;
 
+    let captured_source_plan = if recipe.layer3_source.is_some() && supplied_source_plan.is_none() {
+        Some(
+            capture_layer3_source_plan(recipe, recipe_root).map_err(|error| {
+                DockerBuildError::InvalidRecipe {
+                    message: format!("freeze dependency-first Layer-3 source plan: {error:#}"),
+                }
+            })?,
+        )
+    } else {
+        None
+    };
+    let source_plan = supplied_source_plan.or(captured_source_plan.as_ref());
+
     let stage_host_files = materialize_stage_host_files(recipe, recipe_root, &context_dir)?;
 
     // 2. Render the Dockerfile.
-    let sibling_dockerfile = sibling_dockerfile_for_recipe(recipe, recipe_root);
     let uses_sibling_dockerfile = sibling_dockerfile.is_some();
     let dockerfile_body = if let Some(sibling_dockerfile) = sibling_dockerfile {
         // The recipe ships a hand-authored Dockerfile. Use it
@@ -199,7 +249,7 @@ pub fn build_devcontainer_image(
         materialize_recipe_root_context(recipe, recipe_root, &context_dir)?;
     }
     if recipe.execution_stages().into_iter().any(|stage| !stage.shares.is_empty()) {
-        materialize_stage_share_contexts(recipe, recipe_root, &context_dir)?;
+        materialize_stage_share_contexts(recipe, recipe_root, &context_dir, source_plan)?;
     }
 
     // Copy each stage action script into the build context so the generated
@@ -208,7 +258,14 @@ pub fn build_devcontainer_image(
     for stage in recipe.execution_stages() {
         for script in stage.idempotence_script_paths() {
             let src = recipe_root.join(script);
-            if !src.exists() {
+            let is_pre_warmup_script = source_plan.is_some_and(|_| {
+                recipe.layer3_source_warmup_index().is_some_and(|last| {
+                    recipe.layer3_stages()[..=last]
+                        .iter()
+                        .any(|candidate| candidate.name == stage.name)
+                })
+            });
+            if source_plan.is_none() && !src.exists() {
                 return Err(DockerBuildError::ScriptMissing {
                     stage: stage.name.clone(),
                     path: src,
@@ -229,9 +286,20 @@ pub fn build_devcontainer_image(
                     message: format!("mkdir {parent:?}: {e}"),
                 })?;
             }
-            std::fs::copy(&src, &dest).map_err(|e| DockerBuildError::Io {
-                message: format!("copy {src:?} -> {dest:?}: {e}"),
-            })?;
+            if let Some(plan) = source_plan {
+                let result = if is_pre_warmup_script {
+                    plan.copy_frozen_dependency_file(Path::new(script), &dest)
+                } else {
+                    plan.copy_frozen_checkout_file(Path::new(script), &dest)
+                };
+                result.map_err(|error| DockerBuildError::Io {
+                    message: format!("copy frozen stage script {script}: {error:#}"),
+                })?;
+            } else {
+                std::fs::copy(&src, &dest).map_err(|e| DockerBuildError::Io {
+                    message: format!("copy {src:?} -> {dest:?}: {e}"),
+                })?;
+            }
         }
     }
 
@@ -266,7 +334,8 @@ pub fn build_devcontainer_image(
         &context_dir,
         opts,
     );
-    let build_output = run_streaming_runtime_build(&runtime_bin, &argv)?;
+    let build_output =
+        run_streaming_runtime_build(&runtime_bin, &argv, opts.build_log_path.as_deref())?;
 
     if !build_output.exit_success {
         let stderr = build_output.failure_text();
@@ -435,7 +504,21 @@ impl RuntimeBuildOutput {
 fn run_streaming_runtime_build(
     runtime_bin: &str,
     argv: &[String],
+    build_log_path: Option<&Path>,
 ) -> Result<RuntimeBuildOutput, DockerBuildError> {
+    let build_log = build_log_path
+        .map(|path| {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map(|file| Arc::new(Mutex::new(file)))
+                .map_err(|error| DockerBuildError::Io {
+                    message: format!("open Docker build log {}: {error}", path.display()),
+                })
+        })
+        .transpose()?;
+    let build_log_write_failed = Arc::new(AtomicBool::new(false));
     let mut child = Command::new(runtime_bin)
         .args(argv)
         .stdout(Stdio::piped())
@@ -455,8 +538,18 @@ fn run_streaming_runtime_build(
         reason: "runtime stderr pipe was unavailable".to_string(),
     })?;
 
-    let stdout_thread = forward_stream(stdout, StreamDestination::Stdout);
-    let stderr_thread = forward_stream(stderr, StreamDestination::Stderr);
+    let stdout_thread = forward_stream(
+        stdout,
+        StreamDestination::Stdout,
+        build_log.clone(),
+        Arc::clone(&build_log_write_failed),
+    );
+    let stderr_thread = forward_stream(
+        stderr,
+        StreamDestination::Stderr,
+        build_log,
+        Arc::clone(&build_log_write_failed),
+    );
     let status = child.wait().map_err(|e| DockerBuildError::SpawnFailed {
         runtime: runtime_bin.to_string(),
         reason: format!("wait for runtime build: {e}"),
@@ -464,6 +557,11 @@ fn run_streaming_runtime_build(
 
     let stdout = join_forwarded_stream(stdout_thread);
     let stderr = join_forwarded_stream(stderr_thread);
+    if build_log_write_failed.load(Ordering::SeqCst) {
+        return Err(DockerBuildError::Io {
+            message: "write complete Docker build log".to_string(),
+        });
+    }
 
     Ok(RuntimeBuildOutput {
         exit_success: status.success(),
@@ -479,7 +577,12 @@ enum StreamDestination {
     Stderr,
 }
 
-fn forward_stream<R>(reader: R, destination: StreamDestination) -> JoinHandle<Vec<u8>>
+fn forward_stream<R>(
+    reader: R,
+    destination: StreamDestination,
+    build_log: Option<Arc<Mutex<File>>>,
+    build_log_write_failed: Arc<AtomicBool>,
+) -> JoinHandle<Vec<u8>>
 where
     R: Read + Send + 'static,
 {
@@ -504,6 +607,18 @@ where
                     let mut stderr = std::io::stderr();
                     let _ = stderr.write_all(&chunk);
                     let _ = stderr.flush();
+                }
+            }
+            if let Some(build_log) = &build_log {
+                let write_result = build_log
+                    .lock()
+                    .map_err(|_| std::io::Error::other("Docker build log lock poisoned"))
+                    .and_then(|mut file| {
+                        file.write_all(&chunk)?;
+                        file.flush()
+                    });
+                if write_result.is_err() {
+                    build_log_write_failed.store(true, Ordering::SeqCst);
                 }
             }
         }
@@ -584,9 +699,20 @@ fn materialize_stage_share_contexts(
     recipe: &Recipe,
     recipe_root: &Path,
     context_dir: &Path,
+    source_plan: Option<&Layer3SourcePlan>,
 ) -> Result<(), DockerBuildError> {
+    if recipe.layer3_source.is_some() {
+        let source_plan = source_plan.ok_or_else(|| DockerBuildError::InvalidRecipe {
+            message: "missing frozen dependency-first source plan".to_string(),
+        })?;
+        materialize_dependency_first_contexts(recipe, context_dir, source_plan)?;
+    }
+
     let mut seen = std::collections::BTreeSet::new();
     for share in recipe.execution_stages().into_iter().flat_map(|stage| stage.shares.iter()) {
+        if recipe.layer3_source.as_ref().is_some_and(|source| source.share == share.tag) {
+            continue;
+        }
         if !seen.insert(share.tag.clone()) {
             continue;
         }
@@ -596,6 +722,30 @@ fn materialize_stage_share_contexts(
         }
         materialize_stage_share_context(recipe, recipe_root, share, &dest)?;
     }
+    Ok(())
+}
+
+fn materialize_dependency_first_contexts(
+    recipe: &Recipe,
+    context_dir: &Path,
+    plan: &Layer3SourcePlan,
+) -> Result<(), DockerBuildError> {
+    let source = recipe.layer3_source.as_ref().ok_or_else(|| DockerBuildError::InvalidRecipe {
+        message: "dependency-first context requested without [layer3_source]".to_string(),
+    })?;
+    let dependency_destination = context_dir.join(dependency_context_rel(&source.share));
+    materialize_layer3_dependency_context_from_plan(plan, &dependency_destination).map_err(
+        |error| DockerBuildError::InvalidRecipe {
+            message: format!("materialize bounded Layer-3 dependency context: {error:#}"),
+        },
+    )?;
+
+    plan.materialize_frozen_checkout_carrier(
+        &context_dir.join(checkout_seed_context_rel(&source.share)),
+    )
+    .map_err(|error| DockerBuildError::Io {
+        message: format!("materialize bounded Layer-3 checkout carrier: {error:#}"),
+    })?;
     Ok(())
 }
 
@@ -644,7 +794,7 @@ pub(crate) fn materialize_stage_share_context(
 }
 
 fn git_worktree_available(recipe_root: &Path) -> Result<bool, DockerBuildError> {
-    let output = Command::new("git")
+    let output = hardened_git_command()
         .arg("-C")
         .arg(recipe_root)
         .args(["rev-parse", "--is-inside-work-tree"])
@@ -661,22 +811,36 @@ fn git_worktree_available(recipe_root: &Path) -> Result<bool, DockerBuildError> 
     Ok(output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true")
 }
 
-fn git_head_available(recipe_root: &Path) -> Result<bool, DockerBuildError> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(recipe_root)
-        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
-        .output();
-    let output = match output {
-        Ok(output) => output,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => {
-            return Err(DockerBuildError::Io {
-                message: format!("run git rev-parse in {}: {error}", recipe_root.display()),
-            });
-        }
-    };
-    Ok(output.status.success())
+fn hardened_git_command() -> Command {
+    let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let mut command = Command::new("git");
+    command
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", null_device)
+        .env("GIT_CONFIG_SYSTEM", null_device)
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_PROTOCOL_FROM_USER", "0")
+        .env("GIT_CONFIG_COUNT", "3")
+        .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+        .env("GIT_CONFIG_VALUE_0", null_device)
+        .env("GIT_CONFIG_KEY_1", "core.fsmonitor")
+        .env("GIT_CONFIG_VALUE_1", "false")
+        .env("GIT_CONFIG_KEY_2", "protocol.allow")
+        .env("GIT_CONFIG_VALUE_2", "never")
+        .env("LC_ALL", "C")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_CEILING_DIRECTORIES");
+    command
 }
 
 fn materialize_git_tracked_recipe_context(
@@ -684,7 +848,19 @@ fn materialize_git_tracked_recipe_context(
     recipe_root: &Path,
     context_dir: &Path,
 ) -> Result<(), DockerBuildError> {
-    let git_path = recipe_root.join(".git");
+    // Never ask Git to inspect or diff the host worktree here. Repository-local
+    // clean/process filters can execute during those operations. The shared
+    // snapshot boundary captures raw tracked bytes descriptor-relatively and
+    // gives us a fresh repository whose metadata is safe to query and copy.
+    let snapshot =
+        build_isolated_git_snapshot(recipe_root).map_err(|error| DockerBuildError::Io {
+            message: format!(
+                "capture isolated tracked Docker context from {}: {error:#}",
+                recipe_root.display()
+            ),
+        })?;
+    let frozen_root = snapshot.workspace_path();
+    let git_path = frozen_root.join(".git");
     if git_path.exists() {
         copy_git_metadata(&git_path, &context_dir.join(".git")).map_err(|e| {
             DockerBuildError::Io {
@@ -693,19 +869,19 @@ fn materialize_git_tracked_recipe_context(
         })?;
     }
 
-    for rel in git_tracked_context_paths(recipe_root)? {
-        copy_context_path_if_present(recipe_root, &rel, context_dir)?;
+    for rel in git_tracked_context_paths(frozen_root)? {
+        copy_context_path_if_present(frozen_root, &rel, context_dir)?;
     }
     for rel in recipe_declared_context_inputs(recipe) {
         copy_context_path_if_present(recipe_root, &rel, context_dir)?;
     }
-    copy_submodule_worktree_git_metadata(recipe_root, context_dir)?;
-    write_precomputed_dirty_patches(recipe_root, context_dir)?;
+    copy_submodule_worktree_git_metadata(frozen_root, context_dir)?;
+    write_precomputed_dirty_patches(&snapshot, context_dir)?;
     Ok(())
 }
 
 fn git_tracked_context_paths(recipe_root: &Path) -> Result<Vec<PathBuf>, DockerBuildError> {
-    let output = Command::new("git")
+    let output = hardened_git_command()
         .arg("-C")
         .arg(recipe_root)
         .args(["ls-files", "--recurse-submodules", "-z"])
@@ -736,16 +912,13 @@ fn git_tracked_context_paths(recipe_root: &Path) -> Result<Vec<PathBuf>, DockerB
 }
 
 fn write_precomputed_dirty_patches(
-    recipe_root: &Path,
+    snapshot: &IsolatedGitSnapshot,
     context_dir: &Path,
 ) -> Result<(), DockerBuildError> {
-    write_precomputed_dirty_patch_for_repo(recipe_root, context_dir)?;
-    for submodule in git_submodule_paths(recipe_root)? {
-        let source = recipe_root.join(&submodule);
-        let dest = context_dir.join(&submodule);
-        if git_worktree_available(&source)? {
-            write_precomputed_dirty_patch_for_repo(&source, &dest)?;
-        }
+    for repository in snapshot.repositories() {
+        let source = snapshot.workspace_path().join(&repository.relative_path);
+        let dest = context_dir.join(&repository.relative_path);
+        write_precomputed_dirty_patch_for_repo(&source, &dest)?;
     }
     Ok(())
 }
@@ -754,11 +927,10 @@ fn write_precomputed_dirty_patch_for_repo(
     source_root: &Path,
     context_root: &Path,
 ) -> Result<(), DockerBuildError> {
-    if !git_head_available(source_root)? {
-        return Ok(());
-    }
-
-    let output = Command::new("git")
+    // `source_root` must be a generated ah-source-snapshot repository. Git
+    // worktree conversion is forbidden on host checkouts because local
+    // clean/process filter configuration can execute arbitrary commands.
+    let output = hardened_git_command()
         .arg("-C")
         .arg(source_root)
         .args(["diff", "--binary", "--ignore-submodules=all", "HEAD", "--"])
@@ -788,37 +960,6 @@ fn write_precomputed_dirty_patch_for_repo(
             patch_path.display()
         ),
     })
-}
-
-fn git_submodule_paths(recipe_root: &Path) -> Result<Vec<PathBuf>, DockerBuildError> {
-    if !recipe_root.join(".gitmodules").is_file() {
-        return Ok(Vec::new());
-    }
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(recipe_root)
-        .args([
-            "config",
-            "-f",
-            ".gitmodules",
-            "--get-regexp",
-            r"^submodule\..*\.path$",
-        ])
-        .output()
-        .map_err(|e| DockerBuildError::Io {
-            message: format!(
-                "run git config -f .gitmodules in {}: {e}",
-                recipe_root.display()
-            ),
-        })?;
-    if !output.status.success() {
-        return Ok(Vec::new());
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| line.split_whitespace().nth(1))
-        .filter_map(|raw| normalize_context_relative_path(Path::new(raw)))
-        .collect())
 }
 
 fn recipe_declared_context_inputs(recipe: &Recipe) -> Vec<PathBuf> {
@@ -1213,6 +1354,10 @@ fn render_dockerfile_from_scratch_and_host_files(
     recipe: &Recipe,
     host_files: &DockerStageHostFiles,
 ) -> String {
+    if recipe.layer3_source.is_some() {
+        return render_dependency_first_dockerfile(recipe, host_files);
+    }
+
     let mut s = String::new();
     s.push_str(&format!(
         "# Generated by ah-vm-recipe::docker — DO NOT EDIT\n# recipe: {}\nFROM {}\n",
@@ -1231,6 +1376,107 @@ fn render_dockerfile_from_scratch_and_host_files(
     append_output_env(&mut s, recipe);
     append_final_workdir(&mut s, recipe);
     s
+}
+
+fn render_dependency_first_dockerfile(
+    recipe: &Recipe,
+    host_files: &DockerStageHostFiles,
+) -> String {
+    let source = recipe.layer3_source.as_ref().expect("caller checked [layer3_source]");
+    let warmup_index = recipe
+        .layer3_source_warmup_index()
+        .expect("validated dependency-first warmup stage");
+    let warmup_stage = &recipe.layer3_stages()[warmup_index];
+    let source_user = warmup_stage.user.as_deref().unwrap_or("root");
+
+    let mut s = String::new();
+    s.push_str("# syntax=docker/dockerfile:1.7\n");
+    s.push_str(&format!(
+        "# Generated by ah-vm-recipe::docker - DO NOT EDIT\n# recipe: {}\nFROM {} AS ah-layer3-dependency-warmup\n",
+        recipe.recipe.name, recipe.base.image,
+    ));
+    s.push_str("WORKDIR /tmp/ah-vm-build\n");
+    append_dependency_context(&mut s, source, source_user);
+
+    for (index, stage) in recipe.layer3_stages().iter().enumerate() {
+        append_stage_shares_except(&mut s, stage, Some(&source.share));
+        append_stage_action_copies(&mut s, stage, "layer3-stage");
+        append_stage_host_files(&mut s, stage, host_files);
+        if let Some(user) = &stage.user {
+            s.push_str(&format!("USER {user}\n"));
+        }
+        append_stage_run(&mut s, stage);
+
+        if index == warmup_index {
+            append_checkout_seed_boundary(&mut s, source, source_user);
+        }
+    }
+
+    for stage in recipe.layer4_stages() {
+        append_stage_shares_except(&mut s, stage, Some(&source.share));
+        append_stage_action_copies(&mut s, stage, "layer4-stage");
+        append_stage_host_files(&mut s, stage, host_files);
+        if let Some(user) = &stage.user {
+            s.push_str(&format!("USER {user}\n"));
+        }
+        append_stage_run(&mut s, stage);
+    }
+
+    append_output_env(&mut s, recipe);
+    append_final_workdir(&mut s, recipe);
+    s
+}
+
+fn append_dependency_context(
+    dockerfile: &mut String,
+    source: &crate::schema::Layer3Source,
+    source_user: &str,
+) {
+    let mount_path = format!("/mnt/{}", source.share);
+    dockerfile.push_str("USER root\n");
+    dockerfile.push_str(&format!(
+        "RUN mkdir -p {} /mnt && chown {} {} && rm -rf {} && ln -s {} {}\n",
+        shell_quote(&source.destination),
+        shell_quote(source_user),
+        shell_quote(&source.destination),
+        shell_quote(&mount_path),
+        shell_quote(&source.destination),
+        shell_quote(&mount_path),
+    ));
+    dockerfile.push_str(&format!(
+        "COPY --chown={source_user} {}\n",
+        dockerfile_json_array(&[
+            &format!(
+                "{}/",
+                docker_context_path(&dependency_context_rel(&source.share))
+            ),
+            &format!("{}/", source.destination.trim_end_matches('/')),
+        ])
+    ));
+}
+
+fn append_checkout_seed_boundary(
+    dockerfile: &mut String,
+    source: &crate::schema::Layer3Source,
+    source_user: &str,
+) {
+    dockerfile.push_str("FROM scratch AS ah-layer3-checkout-carrier\n");
+    dockerfile.push_str(&format!(
+        "COPY {}\n",
+        dockerfile_json_array(&[
+            &format!(
+                "{}/",
+                docker_context_path(&checkout_seed_context_rel(&source.share))
+            ),
+            "/seed/",
+        ])
+    ));
+    dockerfile.push_str("FROM ah-layer3-dependency-warmup AS ah-layer3-checkout-materialized\n");
+    dockerfile.push_str(&format!("USER {source_user}\n"));
+    dockerfile.push_str(&format!(
+        "RUN --mount=type=bind,from=ah-layer3-checkout-carrier,source=/seed,target=/tmp/ah-layer3-seed,readonly /tmp/ah-layer3-seed/materialize.sh /tmp/ah-layer3-seed {}\n",
+        shell_quote(&source.destination),
+    ));
 }
 
 /// Append the recipe's `[[stage]]` blocks as a probe-suffix on top
@@ -1417,12 +1663,29 @@ fn shell_quote(value: &str) -> String {
 }
 
 fn append_stage_shares(s: &mut String, stage: &crate::schema::Stage) {
+    append_stage_shares_except(s, stage, None);
+}
+
+fn append_stage_shares_except(
+    s: &mut String,
+    stage: &crate::schema::Stage,
+    excluded_tag: Option<&str>,
+) {
     if stage.shares.is_empty() {
         return;
     }
 
+    let shares = stage
+        .shares
+        .iter()
+        .filter(|share| excluded_tag != Some(share.tag.as_str()))
+        .collect::<Vec<_>>();
+    if shares.is_empty() {
+        return;
+    }
+
     s.push_str("USER root\nRUN mkdir -p /mnt\n");
-    for share in &stage.shares {
+    for share in shares {
         let chown = stage
             .user
             .as_deref()
@@ -1452,6 +1715,14 @@ fn append_stage_shares(s: &mut String, stage: &crate::schema::Stage) {
 
 fn share_context_rel(tag: &str) -> PathBuf {
     PathBuf::from("_ah_shares").join(sanitize_context_component(tag))
+}
+
+fn dependency_context_rel(tag: &str) -> PathBuf {
+    PathBuf::from("_ah_dependencies").join(sanitize_context_component(tag))
+}
+
+fn checkout_seed_context_rel(tag: &str) -> PathBuf {
+    PathBuf::from("_ah_checkout_seed").join(sanitize_context_component(tag))
 }
 
 fn embedded_share_destination(
@@ -1548,7 +1819,7 @@ fn gitlink_commit_at_head(
     repo_root: &Path,
     submodule_path: &Path,
 ) -> Result<Option<String>, DockerBuildError> {
-    let output = Command::new("git")
+    let output = hardened_git_command()
         .arg("-C")
         .arg(repo_root)
         .args(["ls-tree", "HEAD", "--"])
@@ -1572,7 +1843,7 @@ fn gitlink_commit_at_head(
 }
 
 fn git_commit_exists(repo_root: &Path, commit: &str) -> Result<bool, DockerBuildError> {
-    let output = Command::new("git")
+    let output = hardened_git_command()
         .arg("-C")
         .arg(repo_root)
         .args(["cat-file", "-e", &format!("{commit}^{{commit}}")])
@@ -1906,7 +2177,7 @@ fn resolve_git_dir_with_git(src: &Path) -> std::io::Result<Option<PathBuf>> {
     let Some(worktree) = src.parent() else {
         return Ok(None);
     };
-    let output = Command::new("git")
+    let output = hardened_git_command()
         .args(["rev-parse", "--absolute-git-dir"])
         .current_dir(worktree)
         .output();
@@ -2269,6 +2540,54 @@ pub enum DockerBuildError {
 mod tests {
     use super::*;
     use crate::schema::Recipe;
+    use anyhow::Context as _;
+    use std::any::Any;
+    use std::fs::File;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    fn run_logged_docker_test(name: &str, test: impl FnOnce(&mut File) -> anyhow::Result<()>) {
+        let log_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-vm-recipe/docker");
+        std::fs::create_dir_all(&log_root).expect("create M68 Docker test log directory");
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before Unix epoch")
+            .as_nanos();
+        let log_path = log_root.join(format!("{name}-{}-{nonce}.log", std::process::id()));
+        let mut log = File::create(&log_path).expect("create M68 Docker test log");
+        match catch_unwind(AssertUnwindSafe(|| test(&mut log))) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                writeln!(log, "failure={error:#}").ok();
+                log.flush().ok();
+                let bytes =
+                    std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+                panic!(
+                    "{error:#}; full test log: {} ({bytes} bytes)",
+                    log_path.display()
+                );
+            }
+            Err(payload) => {
+                let message = docker_panic_message(payload.as_ref()).to_string();
+                writeln!(log, "panic={message}").ok();
+                log.flush().ok();
+                let bytes =
+                    std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+                panic!(
+                    "{message}; full test log: {} ({bytes} bytes)",
+                    log_path.display()
+                );
+            }
+        }
+    }
+
+    fn docker_panic_message(payload: &(dyn Any + Send)) -> &str {
+        payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic payload")
+    }
 
     const SIMPLE_DC_RECIPE: &str = r#"
 [recipe]
@@ -3413,7 +3732,7 @@ tags = ["latest"]
             std::fs::read_to_string(share.join(PRECOMPUTED_DIRTY_PATCH))
                 .unwrap()
                 .contains("dirty"),
-            "project contexts must carry a host-computed dirty patch for mounted VM fallbacks"
+            "project contexts must carry a snapshot-computed dirty patch for mounted VM fallbacks"
         );
         assert!(
             !share.join("platform").join("target").join("debug").join("artifact").exists(),
@@ -3941,5 +4260,241 @@ tags = ["latest"]
         .unwrap();
         assert!(outcome.build_skipped);
         assert!(outcome.build_stderr.contains("not found on PATH"));
+    }
+
+    const M68_DOCKER_RECIPE: &str = r#"
+[recipe]
+name = "m68-docker"
+description = "dependency-first Docker lowering"
+output_image_pattern = "m68-docker"
+
+[base]
+kind = "devcontainer"
+image = "alpine:3.22"
+family = "linux-ubuntu-24.04"
+
+[[stage]]
+name = "dependency-warmup"
+script = "scripts/warmup.sh"
+user = "root"
+cache_key_inputs = ["deps.lock"]
+
+[[stage.share]]
+host = "."
+tag = "workspace"
+mode = "ro"
+
+[[stage]]
+name = "finalize-checkout"
+script = "scripts/finalize.sh"
+user = "root"
+
+[[stage.share]]
+host = "."
+tag = "workspace"
+mode = "ro"
+
+[[stage.host_file]]
+source = "host-ah"
+dest = "/tmp/host-ah"
+mode = "0755"
+cache_key = "metadata"
+
+[layer3_source]
+strategy = "dependency-first"
+share = "workspace"
+destination = "/workspaces/m68"
+warmup_through = "dependency-warmup"
+
+[output]
+tags = ["latest"]
+env = { M68_RETAINED = "yes" }
+"#;
+
+    fn m68_docker_git(log: &mut File, root: &Path, args: &[&str]) -> anyhow::Result<String> {
+        writeln!(log, "cwd={} git {:?}", root.display(), args)?;
+        let output = Command::new("git").arg("-C").arg(root).args(args).output()?;
+        writeln!(log, "status={}", output.status)?;
+        writeln!(log, "stdout:\n{}", String::from_utf8_lossy(&output.stdout))?;
+        writeln!(log, "stderr:\n{}", String::from_utf8_lossy(&output.stderr))?;
+        anyhow::ensure!(
+            output.status.success(),
+            "git {args:?} failed with {}",
+            output.status
+        );
+        Ok(String::from_utf8(output.stdout)?.trim().to_string())
+    }
+
+    #[test]
+    fn dependency_first_docker_lowering_orders_bounded_context_and_preserves_legacy() {
+        run_logged_docker_test("dependency-first-lowering", |log| {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            std::fs::create_dir_all(root.join("scripts"))?;
+            std::fs::write(root.join("scripts/warmup.sh"), b"#!/bin/sh\necho warmup\n")?;
+            std::fs::write(
+                root.join("scripts/finalize.sh"),
+                b"#!/bin/sh\ntest -d /workspaces/m68/.git\n",
+            )?;
+            std::fs::write(root.join("deps.lock"), b"dependency-v1\n")?;
+            std::fs::write(root.join("source.txt"), b"ordinary-source\n")?;
+            std::fs::write(root.join("host-ah"), b"#!/bin/sh\necho ah\n")?;
+            std::fs::write(root.join("untracked-secret"), b"must-not-enter-context\n")?;
+            m68_docker_git(log, root, &["init", "--quiet", "--initial-branch=main"])?;
+            m68_docker_git(log, root, &["config", "user.name", "M68 Docker Test"])?;
+            m68_docker_git(
+                log,
+                root,
+                &["config", "user.email", "m68-docker@example.invalid"],
+            )?;
+            m68_docker_git(
+                log,
+                root,
+                &["add", "scripts", "deps.lock", "source.txt", "host-ah"],
+            )?;
+            m68_docker_git(log, root, &["commit", "--quiet", "-m", "fixture"])?;
+
+            let recipe = Recipe::from_str(M68_DOCKER_RECIPE)?;
+            let mut direct_host_files = DockerStageHostFiles::new();
+            direct_host_files.insert(
+                ("finalize-checkout".to_string(), 0),
+                DockerStageHostFile {
+                    context_path: "_ah_host_files/finalize-checkout/0-host-ah".to_string(),
+                    dest: "/tmp/host-ah".to_string(),
+                    mode: "0755".to_string(),
+                },
+            );
+            let direct_render =
+                render_dockerfile_from_scratch_and_host_files(&recipe, &direct_host_files);
+            writeln!(log, "direct Dockerfile:\n{direct_render}")?;
+            let dependency_copy = direct_render
+                .find("_ah_dependencies/workspace/")
+                .context("dependency context COPY missing")?;
+            let warmup_run = direct_render
+                .find("RUN /tmp/ah-vm-build/dependency-warmup-script.sh")
+                .context("warmup RUN missing")?;
+            let carrier_copy = direct_render
+                .find("_ah_checkout_seed/workspace/")
+                .context("checkout carrier COPY missing")?;
+            let materialize_run = direct_render
+                .find("materialize.sh /tmp/ah-layer3-seed")
+                .context("checkout materialization RUN missing")?;
+            let host_ah =
+                direct_render.find("/tmp/host-ah").context("post-warmup host ah COPY missing")?;
+            let final_run = direct_render
+                .find("RUN /tmp/ah-vm-build/finalize-checkout-script.sh")
+                .context("final checkout RUN missing")?;
+            anyhow::ensure!(
+                dependency_copy < warmup_run
+                    && warmup_run < carrier_copy
+                    && carrier_copy < materialize_run
+                    && materialize_run < host_ah
+                    && host_ah < final_run,
+                "dependency-first Docker ordering is incorrect"
+            );
+            anyhow::ensure!(
+                !direct_render.contains("_ah_shares/workspace"),
+                "opted-in Dockerfile copied the whole project share"
+            );
+            anyhow::ensure!(
+                direct_render.contains("ENV M68_RETAINED=\"yes\""),
+                "retained output env is missing from final image"
+            );
+
+            let legacy = Recipe::from_str(SIMPLE_DC_RECIPE)?;
+            let legacy_render = render_dockerfile_from_scratch(&legacy);
+            writeln!(log, "legacy Dockerfile:\n{legacy_render}")?;
+            anyhow::ensure!(
+                legacy_render.starts_with("# Generated by ah-vm-recipe::docker"),
+                "non-opted-in renderer changed its historical header"
+            );
+            anyhow::ensure!(
+                !legacy_render.contains("ah-layer3-dependency-warmup")
+                    && !legacy_render.contains("_ah_dependencies")
+                    && !legacy_render.contains("_ah_checkout_seed"),
+                "non-opted-in recipe acquired dependency-first semantics"
+            );
+
+            let sibling = root.join("Dockerfile");
+            std::fs::write(&sibling, b"FROM alpine:3.22\n")?;
+            let sibling_context = temp.path().join("sibling-context");
+            let sibling_error = build_devcontainer_image(
+                &recipe,
+                root,
+                "m68:sibling",
+                &DockerBuildOptions {
+                    build_context_dir: Some(sibling_context),
+                    render_only: true,
+                    ..Default::default()
+                },
+            )
+            .expect_err("dependency-first sibling Dockerfile must fail closed");
+            writeln!(log, "sibling_error={sibling_error}")?;
+            anyhow::ensure!(
+                sibling_error
+                    .to_string()
+                    .contains("cannot guarantee the declared cache boundary"),
+                "sibling Dockerfile rejection was not explicit"
+            );
+            std::fs::remove_file(sibling)?;
+
+            let context = temp.path().join("context");
+            let outcome = build_devcontainer_image(
+                &recipe,
+                root,
+                "m68:render",
+                &DockerBuildOptions {
+                    build_context_dir: Some(context.clone()),
+                    render_only: true,
+                    ..Default::default()
+                },
+            )?;
+            writeln!(log, "materialized Dockerfile:\n{}", outcome.dockerfile)?;
+            let dependency_root = context.join("_ah_dependencies/workspace");
+            anyhow::ensure!(
+                dependency_root.join("deps.lock").is_file(),
+                "declared dependency input missing"
+            );
+            anyhow::ensure!(
+                !dependency_root.join("source.txt").exists()
+                    && !dependency_root.join("host-ah").exists()
+                    && !dependency_root.join(".git").exists(),
+                "dependency context crossed its declared boundary"
+            );
+            anyhow::ensure!(
+                !context.join("_ah_shares/workspace").exists(),
+                "opted-in context retained historical whole-share carrier"
+            );
+            let carrier = context.join("_ah_checkout_seed/workspace");
+            anyhow::ensure!(
+                carrier.join("materialize.sh").is_file()
+                    && carrier.join("repos/superproject.git").is_dir(),
+                "bounded checkout carrier was not materialized"
+            );
+            let context_listing = recursive_context_paths(&context)?;
+            writeln!(log, "context_paths={context_listing:#?}")?;
+            anyhow::ensure!(
+                !context_listing.iter().any(|path| path.ends_with("untracked-secret")),
+                "untracked secret entered Docker context"
+            );
+            Ok(())
+        });
+    }
+
+    fn recursive_context_paths(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+        let mut pending = vec![root.to_path_buf()];
+        let mut paths = Vec::new();
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(&directory)? {
+                let entry = entry?;
+                let path = entry.path();
+                paths.push(path.strip_prefix(root)?.to_path_buf());
+                if entry.file_type()?.is_dir() {
+                    pending.push(path);
+                }
+            }
+        }
+        paths.sort();
+        Ok(paths)
     }
 }

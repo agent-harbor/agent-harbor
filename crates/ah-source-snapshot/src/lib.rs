@@ -203,20 +203,35 @@ enum OpenedTrackedPath {
 pub fn build_isolated_git_snapshot(
     host_workspace: impl AsRef<Path>,
 ) -> Result<IsolatedGitSnapshot> {
+    build_isolated_git_snapshot_with_max_submodule_depth(host_workspace, MAX_SUBMODULE_DEPTH)
+}
+
+/// Build an isolated snapshot while rejecting submodules deeper than `max_depth`.
+///
+/// The superproject has depth zero and its direct submodules have depth one.
+/// Consumers with a narrower carrier contract can therefore reject nested
+/// repositories before inspecting or materializing them.
+pub fn build_isolated_git_snapshot_with_max_submodule_depth(
+    host_workspace: impl AsRef<Path>,
+    max_depth: usize,
+) -> Result<IsolatedGitSnapshot> {
     #[cfg(not(unix))]
     {
-        let _ = host_workspace;
+        let _ = (host_workspace, max_depth);
         bail!("isolated Git source snapshots currently require a Unix host");
     }
 
     #[cfg(unix)]
     {
-        build_isolated_git_snapshot_unix(host_workspace.as_ref())
+        build_isolated_git_snapshot_unix(host_workspace.as_ref(), max_depth)
     }
 }
 
 #[cfg(unix)]
-fn build_isolated_git_snapshot_unix(host_workspace: &Path) -> Result<IsolatedGitSnapshot> {
+fn build_isolated_git_snapshot_unix(
+    host_workspace: &Path,
+    max_submodule_depth: usize,
+) -> Result<IsolatedGitSnapshot> {
     let host_workspace = host_workspace
         .canonicalize()
         .with_context(|| format!("canonicalizing host workspace {}", host_workspace.display()))?;
@@ -247,6 +262,7 @@ fn build_isolated_git_snapshot_unix(host_workspace: &Path) -> Result<IsolatedGit
         &safe_fsmonitor_hook,
         BTreeSet::new(),
         0,
+        max_submodule_depth,
         Some(host_root_identity),
         &mut seen_repositories,
         &mut repositories,
@@ -286,13 +302,14 @@ fn materialize_repository(
     safe_fsmonitor_hook: &Path,
     mut required_commits: BTreeSet<String>,
     depth: usize,
+    max_submodule_depth: usize,
     expected_root_identity: Option<FileIdentity>,
     seen_repositories: &mut HashSet<PathBuf>,
     repositories: &mut Vec<SnapshotRepositoryStats>,
 ) -> Result<()> {
     ensure!(
-        depth <= MAX_SUBMODULE_DEPTH,
-        "submodule nesting exceeds the maximum depth of {MAX_SUBMODULE_DEPTH}: {}",
+        depth <= max_submodule_depth,
+        "submodule nesting exceeds the configured maximum depth of {max_submodule_depth}: {}",
         relative_path.display()
     );
     let host_path = host_path
@@ -374,6 +391,7 @@ fn materialize_repository(
             safe_fsmonitor_hook,
             child_required,
             depth + 1,
+            max_submodule_depth,
             Some(child_identity),
             seen_repositories,
             repositories,

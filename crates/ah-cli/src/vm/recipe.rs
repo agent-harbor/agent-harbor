@@ -38,7 +38,7 @@ use ah_vm::{VmError, VmOrchestrator};
 use ah_vm_recipe::{
     BaseKind, BuildOptions, BuildOutcome, BuildTarget, BuildVmCleanupWatchdogCommand, CacheInputs,
     CacheStageScope, ExprContext, HostFileCacheKeyMode, Recipe, RecipeDriver, Retention, Stage,
-    StageEnv, StageGroup, StageHostFile, StageIdempotence, compute_cache_key_for_scope,
+    StageEnv, StageGroup, StageHostFile, StageIdempotence, compute_coherent_cache_key_for_scope,
 };
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
@@ -1295,7 +1295,7 @@ fn layer3_project_cache_key_with_base_digest(
         backend,
         expr_context: &expr_context,
     };
-    compute_cache_key_for_scope(&cache_inputs, CacheStageScope::Layer3)
+    compute_coherent_cache_key_for_scope(&cache_inputs, CacheStageScope::Layer3)
         .context("compute Layer-3 project image cache key")
 }
 
@@ -3356,6 +3356,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
     sp_recipe.output.produce_running_variant = false;
     sp_recipe.layer3 = StageGroup::default();
     sp_recipe.layer4 = StageGroup::default();
+    sp_recipe.layer3_source = None;
     sp_recipe.stages = vec![derived_starting_point_stage_with_host_files(
         &recipe,
         mode,

@@ -34,8 +34,8 @@ disk_gb = 160
 min_ah_version = "1.6.0"
 
 [[stage]]
-name = "agent-harbor-linux-vm-bootstrap"
-script = "scripts/dev-vm/stages/agent-harbor-linux-vm-bootstrap.sh"
+name = "agent-harbor-dependency-warmup"
+script = "scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh"
 user = "agent"
 # Full CI devshell/dependency warmup can exceed a fixed one-hour
 # budget on cold live QEMU starting-point materialization. `0`
@@ -43,23 +43,79 @@ user = "agent"
 timeout_secs = 0
 
 cache_key_inputs = [
+  ".cargo/config.toml",
+  ".config/nextest.toml",
+  ".pre-commit-config.yaml",
+  ".yarnrc.yml",
+  "Cargo.lock",
+  "Cargo.toml",
+  "bins/**/Cargo.toml",
+  "crates/**/Cargo.toml",
+  "tests/**/Cargo.toml",
+  "third_party/**/Cargo.toml",
+  "vendor/**/Cargo.toml",
+  "platform/Cargo.lock",
+  "platform/Cargo.toml",
+  "platform/crates/**/Cargo.toml",
   "flake.lock",
   "flake.nix",
-  "nix/devshell.nix",
-  "nix/ah-linux-nixos-base.nix",
-  "nix/sc27-base-images.nix",
-  "nix/nixos-modules/ah-enrollment-daemon.nix",
-  "nix/nixos-modules/agentfs-daemon.nix",
+  "nix/**/*",
+  "tests/sc15-incus/nixos-configs/*.nix",
   "yarn.lock",
   "package.json",
-  "scripts/dev-vm/stages/agent-harbor-linux-vm-bootstrap.sh",
+  "apps/agent-harbor.com/package.json",
+  "apps/docs.agent-harbor.com/package.json",
+  "electron-app/package.json",
+  "fixtures/computer-use/electron/package.json",
+  "ide-plugins/vscode/package.json",
+  "js-libs/milestones-file/package.json",
+  "js-libs/platform-contract/package.json",
+  "js-libs/plugin-host/package.json",
+  "js-libs/rest-client/package.json",
+  "js-libs/sdk/package.json",
+  "js-libs/sse-client/package.json",
+  "packages/coding-agent-harness/package.json",
+  "packages/delegating-agent-harness/package.json",
+  "packages/loop-driver/package.json",
+  "packages/workflow-sdk/package.json",
+  "packages/workspace-manager-harness/package.json",
+  "platform/package.json",
+  "scripts/windows-devenv/node-tools/package.json",
+  "webui/admin/package.json",
+  "webui/app/package.json",
+  "webui/e2e-tests/package.json",
+  "webui/mock-server/package.json",
+  "webui/shared/package.json",
+  "scripts/webui-build-lock.sh",
+  "scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh",
   "scripts/dev-vm/stages/agent-harbor-project-common.sh",
 ]
 
 [stage.env]
 AH_PROJECT_SOURCE_ROOT = "/mnt/workspaces"
 AH_PROJECT_BUILD_ROOT = "/home/agent/agent-harbor"
-AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT = "1"
+AH_NIX_DEVSHELL = "ci"
+AH_AGENT_NIX_DEVELOP = "always"
+
+[[stage.share]]
+host = "."
+tag = "workspaces"
+mode = "ro"
+
+# Materialize the bounded checkout seed and then install branch-specific
+# binaries/services. Keeping host `ah` and agentfs carriers in this post-warmup
+# stage prevents their large bytes from invalidating dependency realization.
+[[stage]]
+name = "agent-harbor-linux-vm-bootstrap"
+script = "scripts/dev-vm/stages/agent-harbor-linux-vm-bootstrap.sh"
+user = "agent"
+timeout_secs = 0
+
+[stage.env]
+AH_PROJECT_SOURCE_ROOT = "/mnt/workspaces"
+AH_PROJECT_BUILD_ROOT = "/home/agent/agent-harbor"
+AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT = "0"
+AH_PROJECT_DEPENDENCIES_PRIMED = "1"
 AH_NIX_DEVSHELL = "ci"
 AH_AGENT_NIX_DEVELOP = "always"
 CARGO_BUILD_JOBS = "2"
@@ -85,6 +141,12 @@ dest = "/tmp/ah-vm-build/host-agentfs-daemon"
 mode = "0755"
 strip = true
 optional = true
+
+[layer3_source]
+strategy = "dependency-first"
+share = "workspaces"
+destination = "/home/agent/agent-harbor"
+warmup_through = "agent-harbor-dependency-warmup"
 
 [output]
 tags = ["latest"]
