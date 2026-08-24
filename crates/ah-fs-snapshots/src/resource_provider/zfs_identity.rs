@@ -440,6 +440,16 @@ impl ZfsResourceProvider {
         }
     }
 
+    #[cfg(test)]
+    fn recovery_with_runner(runner: Arc<dyn CommandRunner>) -> Self {
+        Self {
+            runner,
+            base_dataset: None,
+            allocation_enabled: false,
+            use_privileged_cleanup: false,
+        }
+    }
+
     /// Create an inventory-only provider for durable, property-tagged AH ZFS
     /// resources. This lets crash recovery find resources created under any
     /// allowed dataset without turning an AH-looking name into ownership.
@@ -469,7 +479,7 @@ impl ZfsResourceProvider {
         }
     }
 
-    fn local_identity(&self, name: &str) -> Result<Option<LocalZfsIdentity>> {
+    fn observe_local_identity(&self, name: &str) -> Result<LocalAuthority<LocalZfsIdentity>> {
         let out = self.runner.run(
             "zfs",
             &[
@@ -484,14 +494,25 @@ impl ZfsResourceProvider {
         );
         if !out.success {
             if is_zfs_target_absent_error(&out.stderr) {
-                return Ok(None);
+                return Ok(LocalAuthority::Absent);
             }
             return Err(Error::provider(format!(
                 "zfs get AH identity for {name} failed: {}",
                 out.stderr.trim()
             )));
         }
-        parse_local_zfs_identity(&out.stdout, name).map(Some)
+        Ok(match parse_local_zfs_identity(&out.stdout, name) {
+            Ok(identity) => LocalAuthority::Present(identity),
+            Err(error) => LocalAuthority::Rejected(error),
+        })
+    }
+
+    fn local_identity(&self, name: &str) -> Result<Option<LocalZfsIdentity>> {
+        match self.observe_local_identity(name)? {
+            LocalAuthority::Absent => Ok(None),
+            LocalAuthority::Present(identity) => Ok(Some(identity)),
+            LocalAuthority::Rejected(error) => Err(error),
+        }
     }
 
     fn require_local_identity(&self, name: &str, expected: &LocalZfsIdentity) -> Result<()> {
@@ -534,7 +555,7 @@ impl ZfsResourceProvider {
         Ok(Some(origin.to_string()))
     }
 
-    fn local_creation_epoch(&self, name: &str) -> Result<Option<u64>> {
+    fn observe_local_creation_epoch(&self, name: &str) -> Result<LocalAuthority<u64>> {
         let out = self.runner.run(
             "zfs",
             &[
@@ -549,14 +570,25 @@ impl ZfsResourceProvider {
         );
         if !out.success {
             if is_zfs_target_absent_error(&out.stderr) {
-                return Ok(None);
+                return Ok(LocalAuthority::Absent);
             }
             return Err(Error::provider(format!(
                 "zfs get creation for {name} failed: {}",
                 out.stderr.trim()
             )));
         }
-        parse_local_zfs_creation(&out.stdout, name).map(Some)
+        Ok(match parse_local_zfs_creation(&out.stdout, name) {
+            Ok(creation) => LocalAuthority::Present(creation),
+            Err(error) => LocalAuthority::Rejected(error),
+        })
+    }
+
+    fn local_creation_epoch(&self, name: &str) -> Result<Option<u64>> {
+        match self.observe_local_creation_epoch(name)? {
+            LocalAuthority::Absent => Ok(None),
+            LocalAuthority::Present(creation) => Ok(Some(creation)),
+            LocalAuthority::Rejected(error) => Err(error),
+        }
     }
 
     fn dataset_is_managed(&self, dataset: &str) -> bool {
@@ -585,6 +617,17 @@ struct LocalZfsIdentity {
     lease_id: String,
     lease_expires_epoch: u64,
     lifecycle: ZfsLifecycle,
+}
+
+/// Result of observing local ZFS authority separately from contacting ZFS.
+///
+/// Inventory may quarantine a row whose properties fail strict authority
+/// validation, but a failed `zfs get` still aborts the provider scan. Exact
+/// allocation and deletion paths convert `Rejected` back into an error.
+enum LocalAuthority<T> {
+    Absent,
+    Rejected(Error),
+    Present(T),
 }
 
 impl LocalZfsIdentity {
@@ -915,15 +958,6 @@ impl ResourceProvider for ZfsResourceProvider {
                 ],
             );
             if !out.success {
-                // A missing `zfs` or an empty pool is not fatal for inventory —
-                // it simply means nothing to reconcile on this substrate.
-                if out.stderr.to_ascii_lowercase().contains("no datasets available")
-                    || out.stderr.to_ascii_lowercase().contains("no pools available")
-                    || out.stderr.to_ascii_lowercase().contains("command not found")
-                    || out.stderr.to_ascii_lowercase().contains("no such file or directory")
-                {
-                    continue;
-                }
                 return Err(Error::provider(format!(
                     "zfs list -t {resource_type} failed: {}",
                     out.stderr.trim()
@@ -946,17 +980,35 @@ impl ResourceProvider for ZfsResourceProvider {
                 if !row.metadata_well_formed {
                     continue;
                 }
-                let Some(actual) = self.local_identity(&row.name)? else {
-                    continue;
+                let actual = match self.observe_local_identity(&row.name)? {
+                    LocalAuthority::Present(identity) => identity,
+                    LocalAuthority::Absent => continue,
+                    LocalAuthority::Rejected(_) => {
+                        tracing::warn!(
+                            resource = %row.name,
+                            "skipping ZFS inventory row without valid local AH authority"
+                        );
+                        continue;
+                    }
                 };
-                let local_creation = self.local_creation_epoch(&row.name)?;
+                let local_creation = match self.observe_local_creation_epoch(&row.name)? {
+                    LocalAuthority::Present(creation) => creation,
+                    LocalAuthority::Absent => continue,
+                    LocalAuthority::Rejected(_) => {
+                        tracing::warn!(
+                            resource = %row.name,
+                            "skipping ZFS inventory row without valid creation authority"
+                        );
+                        continue;
+                    }
+                };
                 let row_matches_local = row.owner_property.as_deref() == Some(&actual.owner)
                     && row.branch_property.as_deref() == Some(&actual.branch)
                     && row.lease_id_property.as_deref() == Some(&actual.lease_id)
                     && row.lease_expires_epoch == i64::try_from(actual.lease_expires_epoch).ok()
                     && row.lifecycle == Some(actual.lifecycle)
                     && row.creation_epoch.and_then(|value| u64::try_from(value).ok())
-                        == local_creation;
+                        == Some(local_creation);
                 if row_matches_local {
                     if let Some(res) = zfs_row_to_discovered(&row, deployment_id) {
                         discovered.push(res);
@@ -1414,14 +1466,24 @@ mod tests {
         calls: Mutex<Vec<Vec<String>>>,
         /// stdout returned for `zfs list …` inventory queries.
         list_stdout: String,
+        /// Optional inventory stdout keyed by the requested ZFS resource type.
+        list_stdout_by_type: std::collections::HashMap<String, String>,
+        /// Inventory command failures keyed by the requested ZFS resource type.
+        list_error_by_type: std::collections::HashMap<String, String>,
         /// stdout returned for exact `zfs get` identity validation.
         get_stdout: String,
         /// Optional per-target identity responses for mixed-closure tests.
         get_stdout_by_name: std::collections::HashMap<String, String>,
+        /// Exact identity-query failures keyed by target.
+        get_error_by_name: std::collections::HashMap<String, String>,
         /// stdout returned for exact clone-origin validation.
         origin_stdout: String,
         /// stdout returned for exact creation-time validation.
         creation_stdout: String,
+        /// Optional per-target creation responses for inventory tests.
+        creation_stdout_by_name: std::collections::HashMap<String, String>,
+        /// Exact creation-query failures keyed by target.
+        creation_error_by_name: std::collections::HashMap<String, String>,
         /// When set, exact existence probes succeed only for these names.
         existing_names: Option<HashSet<String>>,
         /// Exact existence probes that must fail with a control-plane error.
@@ -1438,10 +1500,15 @@ mod tests {
             Self {
                 calls: Mutex::new(Vec::new()),
                 list_stdout: String::new(),
+                list_stdout_by_type: std::collections::HashMap::new(),
+                list_error_by_type: std::collections::HashMap::new(),
                 get_stdout: String::new(),
                 get_stdout_by_name: std::collections::HashMap::new(),
+                get_error_by_name: std::collections::HashMap::new(),
                 origin_stdout: String::new(),
                 creation_stdout: "creation\t1700000000\t-\n".to_string(),
+                creation_stdout_by_name: std::collections::HashMap::new(),
+                creation_error_by_name: std::collections::HashMap::new(),
                 existing_names: None,
                 existence_errors: std::collections::HashMap::new(),
                 everything_absent: false,
@@ -1468,9 +1535,19 @@ mod tests {
             );
             let joined = args.join(" ");
             if joined.starts_with("list ") && args.contains(&"-t") {
+                let resource_type =
+                    args.iter().position(|arg| *arg == "-t").and_then(|index| args.get(index + 1));
+                if let Some(error) = resource_type
+                    .and_then(|resource_type| self.list_error_by_type.get(*resource_type))
+                {
+                    return CommandResult::failure(error.clone());
+                }
                 return CommandResult {
                     success: true,
-                    stdout: self.list_stdout.clone(),
+                    stdout: resource_type
+                        .and_then(|resource_type| self.list_stdout_by_type.get(*resource_type))
+                        .cloned()
+                        .unwrap_or_else(|| self.list_stdout.clone()),
                     stderr: String::new(),
                 };
             }
@@ -1484,12 +1561,26 @@ mod tests {
                         stderr: String::new(),
                     }
                 } else if args.contains(&"creation") {
+                    if let Some(error) =
+                        args.last().and_then(|name| self.creation_error_by_name.get(*name))
+                    {
+                        return CommandResult::failure(error.clone());
+                    }
                     CommandResult {
                         success: true,
-                        stdout: self.creation_stdout.clone(),
+                        stdout: args
+                            .last()
+                            .and_then(|name| self.creation_stdout_by_name.get(*name))
+                            .cloned()
+                            .unwrap_or_else(|| self.creation_stdout.clone()),
                         stderr: String::new(),
                     }
                 } else {
+                    if let Some(error) =
+                        args.last().and_then(|name| self.get_error_by_name.get(*name))
+                    {
+                        return CommandResult::failure(error.clone());
+                    }
                     CommandResult {
                         success: true,
                         stdout: args
@@ -2093,27 +2184,112 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconciler_inventory_rejects_inherited_authority_before_discovery() {
-        let log = test_log("inventory-inherited-authority");
+    async fn reconciler_inventory_quarantines_inherited_row_and_keeps_valid_resource() {
+        let log = test_log("inventory-mixed-inherited-and-valid");
+        let _failure_log = FailureLog(log.clone());
+        let unsafe_name = "rpool";
+        let valid_name = "rpool/agent-harbor/work-ah_branch_branch-1";
         let mut fake = FakeZfs::new();
-        fake.list_stdout = "tank/work-ah_branch_branch-1\tbranch-1\tah-local\tzfs:clone:tank/work:branch-1\t1700000200\tephemeral-workspace\t1700000000\n".to_string();
-        fake.get_stdout = local_identity_fixture("1700000200").replace(
-            "ah:owner\tah-local\tlocal",
-            "ah:owner\tah-local\tinherited from tank",
+        fake.list_stdout_by_type.insert(
+            "filesystem".to_string(),
+            format!(
+                "{unsafe_name}\tbranch-unsafe\tah-local\tunsafe-lease\t1700000200\tephemeral-workspace\t1700000000\n\
+                 {valid_name}\tbranch-1\tah-local\tzfs:clone:tank/work:branch-1\t1700000200\tephemeral-workspace\t1700000000\n"
+            ),
         );
+        fake.list_stdout_by_type.insert("snapshot".to_string(), String::new());
+        fake.get_stdout_by_name.insert(
+            unsafe_name.to_string(),
+            "ah:owner\tah-local\tinherited from rpool/ancestor\n\
+             ah:branch\tbranch-unsafe\tinherited from rpool/ancestor\n\
+             ah:lease-id\tunsafe-lease\tinherited from rpool/ancestor\n\
+             ah:lease-expires\t1700000200\tinherited from rpool/ancestor\n\
+             ah:lifecycle\tephemeral-workspace\tinherited from rpool/ancestor\n"
+                .to_string(),
+        );
+        fake.get_stdout_by_name
+            .insert(valid_name.to_string(), local_identity_fixture("1700000200"));
         let runner = Arc::new(fake);
-        let provider = ZfsResourceProvider::with_runner("tank/work", runner.clone());
+        let provider = ZfsResourceProvider::recovery_with_runner(runner.clone());
 
-        let error = provider
-            .inventory("ah-local")
-            .await
-            .expect_err("inherited deletion authority must not enter reconciler grouping");
-        assert!(error.to_string().contains("inherited"));
+        let inventory = provider.inventory("ah-local").await;
+        let calls = runner.recorded();
+        std::fs::write(
+            &log,
+            format!("inventory={inventory:#?}\ncalls={calls:#?}\n"),
+        )
+        .expect("write mixed inventory regression log");
+        let discovered = inventory.expect("one invalid row must not abort valid ZFS inventory");
+        assert_eq!(discovered.len(), 1, "log={}", log.display());
+        assert_eq!(discovered[0].identity, valid_name, "log={}", log.display());
+
+        let intent = crate::reconciler::IntentView {
+            intent_id: "intent-1".to_string(),
+            branch_id: "branch-1".to_string(),
+            identity: Some(valid_name.to_string()),
+            planned_name: valid_name.to_string(),
+            token: "zfs:clone:tank/work:branch-1".to_string(),
+            has_identity: true,
+            owner_last_seen: UNIX_EPOCH,
+            desired_terminated: false,
+        };
+        let plan = crate::reconciler::classify(&[intent], &discovered);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .and_then(|mut file| {
+                use std::io::Write as _;
+                writeln!(file, "reconcile_plan={plan:#?}")
+            })
+            .expect("append reconcile classification to regression log");
+        assert_eq!(plan.matched, vec![(0, 0)], "log={}", log.display());
+        assert!(plan.unmatched_intents.is_empty(), "log={}", log.display());
         assert!(
-            !runner.recorded().iter().any(|call| {
+            plan.unknown_resources.is_empty(),
+            "inherited row must not be reclassified as an AH-owned unknown; log={}",
+            log.display()
+        );
+        assert!(
+            !calls.iter().any(|call| {
                 matches!(call.get(1).map(String::as_str), Some("destroy" | "unmount"))
             }),
-            "inventory rejection must not mutate ZFS; log={}",
+            "inventory quarantine must not mutate ZFS; log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn inherited_inventory_row_cannot_authorize_forged_deletion() {
+        let log = test_log("inherited-row-forged-delete-rejected");
+        let _failure_log = FailureLog(log.clone());
+        let unsafe_name = "rpool";
+        let mut fake = FakeZfs::new();
+        fake.get_stdout_by_name.insert(
+            unsafe_name.to_string(),
+            local_identity_fixture("1700000200").replace(
+                "ah:lifecycle\tephemeral-workspace\tlocal",
+                "ah:lifecycle\tephemeral-workspace\tinherited from rpool/ancestor",
+            ),
+        );
+        let runner = Arc::new(fake);
+        let provider = ZfsResourceProvider::recovery_with_runner(runner.clone());
+        let forged = closure_member("clone", unsafe_name);
+
+        let deletion = provider.destroy(&forged).await;
+        let calls = runner.recorded();
+        std::fs::write(&log, format!("deletion={deletion:#?}\ncalls={calls:#?}\n"))
+            .expect("write forged deletion regression log");
+        let error = deletion.expect_err("inherited lifecycle must never authorize deletion");
+        assert!(
+            error.to_string().contains("inherited"),
+            "log={}",
+            log.display()
+        );
+        assert!(
+            !calls.iter().any(|call| {
+                matches!(call.get(1).map(String::as_str), Some("destroy" | "unmount"))
+            }),
+            "inherited authority must issue no mutating command; log={}",
             log.display()
         );
     }
