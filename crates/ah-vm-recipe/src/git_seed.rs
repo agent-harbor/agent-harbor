@@ -2670,7 +2670,17 @@ tags = ["latest"]
                 write_file(&root.join("source.txt"), b"must-not-enter-warmup\n")?;
                 write_file(
                     &root.join("scripts/dev-vm/stages/agent-harbor-project-common.sh"),
-                    b"ah_project_path_is_git_checkout() { return 1; }\n",
+                    br#"ah_project_path_is_git_checkout() {
+  if [[ "${AH_TEST_REQUIRE_CMP_ABSENT:-0}" == "1" ]]; then
+    if command -v cmp >/dev/null 2>&1; then
+      echo "FAIL: cmp unexpectedly available in dependency warmup regression" >&2
+      exit 91
+    fi
+    printf 'cmp-absent\n' >>"$AH_TEST_CMP_PROBE_LOG"
+  fi
+  return 1
+}
+"#,
                 )?;
                 commit_all(log, &root, "dependency fixture")?;
 
@@ -2718,6 +2728,37 @@ tags = ["latest"]
                     bail!("undeclared source file entered bounded dependency context");
                 }
 
+                let restricted_bin = temp.path().join("no-cmp-bin");
+                fs::create_dir_all(&restricted_bin)?;
+                let python = command(
+                    log,
+                    temp.path(),
+                    "bash",
+                    &["-c", "command -v python3"],
+                    None,
+                )?;
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&python, restricted_bin.join("python3"))?;
+                let bash_env = temp.path().join("restrict-warmup-path.sh");
+                write_file(
+                    &bash_env,
+                    br#"export() {
+  case "${1:-}" in
+    PATH=*) builtin export "PATH=${AH_TEST_RESTRICTED_PATH:?}" ;;
+    *) builtin export "$@" ;;
+  esac
+}
+builtin export "PATH=${AH_TEST_RESTRICTED_PATH:?}"
+"#,
+                )?;
+                let cmp_probe = temp.path().join("cmp-probe.log");
+                let restricted_environment = [
+                    ("BASH_ENV", bash_env.as_os_str()),
+                    ("AH_TEST_RESTRICTED_PATH", restricted_bin.as_os_str()),
+                    ("AH_TEST_CMP_PROBE_LOG", cmp_probe.as_os_str()),
+                    ("AH_TEST_REQUIRE_CMP_ABSENT", std::ffi::OsStr::new("1")),
+                ];
+
                 let warmup = Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../../scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh");
                 let positive = temp.path().join("positive");
@@ -2732,15 +2773,58 @@ tags = ["latest"]
                     ],
                     None,
                 )?;
-                let output = run_dependency_warmup_verifier(log, &warmup, &context, &positive)?;
+                let output = run_dependency_warmup_verifier_with_environment(
+                    log,
+                    &warmup,
+                    &context,
+                    &positive,
+                    &restricted_environment,
+                )?;
                 if !output.status.success() {
                     bail!(
-                        "Rust materializer context failed warmup verifier: {}",
+                        "equal Rust materializer manifests failed without cmp: {}",
                         String::from_utf8_lossy(&output.stderr)
                     );
                 }
                 if !positive.join(".ah-layer3-dependencies-primed").is_file() {
                     bail!("verified warmup did not publish the dependency-ready marker");
+                }
+
+                let mismatched = temp.path().join("mismatched-manifest");
+                command(
+                    log,
+                    temp.path(),
+                    "cp",
+                    &[
+                        "-R",
+                        context.to_str().context("bounded context path UTF-8")?,
+                        mismatched.to_str().context("mismatched path UTF-8")?,
+                    ],
+                    None,
+                )?;
+                let mismatched_manifest = mismatched.join(".ah-layer3-dependency-context.json");
+                let mut manifest_bytes = fs::read(&mismatched_manifest)?;
+                manifest_bytes.extend_from_slice(b"\n");
+                write_file(&mismatched_manifest, &manifest_bytes)?;
+                let output = run_dependency_warmup_verifier_with_environment(
+                    log,
+                    &warmup,
+                    &context,
+                    &mismatched,
+                    &restricted_environment,
+                )?;
+                if output.status.code() != Some(2)
+                    || !String::from_utf8_lossy(&output.stderr)
+                        .contains("copied manifest does not match its mounted source")
+                {
+                    bail!(
+                        "byte-mismatched manifests did not fail with status 2 without cmp: status={} stderr={}",
+                        output.status,
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
+                if fs::read_to_string(&cmp_probe)? != "cmp-absent\ncmp-absent\n" {
+                    bail!("warmup did not validate both manifest cases with cmp absent");
                 }
 
                 let tampered = temp.path().join("tampered");
@@ -3024,9 +3108,19 @@ tags = ["latest"]
         source_root: &Path,
         project_root: &Path,
     ) -> Result<std::process::Output> {
+        run_dependency_warmup_verifier_with_environment(log, warmup, source_root, project_root, &[])
+    }
+
+    fn run_dependency_warmup_verifier_with_environment(
+        log: &mut File,
+        warmup: &Path,
+        source_root: &Path,
+        project_root: &Path,
+        environment: &[(&str, &std::ffi::OsStr)],
+    ) -> Result<std::process::Output> {
         writeln!(
             log,
-            "warmup source_root={} project_root={}",
+            "warmup source_root={} project_root={} environment={environment:?}",
             source_root.display(),
             project_root.display()
         )?;
@@ -3035,6 +3129,7 @@ tags = ["latest"]
             .env("AH_PROJECT_SOURCE_ROOT", source_root)
             .env("AH_PROJECT_BUILD_ROOT", project_root)
             .env("AH_BASE_FLAVOR", "ubuntu")
+            .envs(environment.iter().copied())
             .output()
             .context("run dependency warmup verifier")?;
         writeln!(

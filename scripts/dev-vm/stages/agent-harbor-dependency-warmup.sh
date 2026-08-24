@@ -44,14 +44,42 @@ if [[ ! -r "$source_manifest" || ! -r "$project_manifest" ]]; then
   echo "FAIL: bounded dependency context manifest is missing from source or project destination" >&2
   exit 2
 fi
-if ! cmp -s "$source_manifest" "$project_manifest"; then
-  echo "FAIL: bounded dependency context manifest verification failed: copied manifest does not match its mounted source" >&2
-  exit 2
-fi
 if ! command -v python3 >/dev/null 2>&1; then
   echo "FAIL: python3 is required to verify the bounded dependency context" >&2
   exit 2
 fi
+manifest_comparison_status=0
+python3 - "$source_manifest" "$project_manifest" <<'PY' || manifest_comparison_status=$?
+import pathlib
+import sys
+
+source_path = pathlib.Path(sys.argv[1])
+project_path = pathlib.Path(sys.argv[2])
+byte_mismatch_status = 10
+try:
+    with source_path.open("rb") as source, project_path.open("rb") as project:
+        while True:
+            source_chunk = source.read(1024 * 1024)
+            project_chunk = project.read(1024 * 1024)
+            if source_chunk != project_chunk:
+                raise SystemExit(byte_mismatch_status)
+            if not source_chunk:
+                break
+except OSError as error:
+    print(f"unable to compare bounded dependency context manifests: {error}", file=sys.stderr)
+    raise SystemExit(2)
+PY
+case "$manifest_comparison_status" in
+0) ;;
+10)
+  echo "FAIL: bounded dependency context manifest verification failed: copied manifest does not match its mounted source" >&2
+  exit 2
+  ;;
+*)
+  echo "FAIL: bounded dependency context manifest verification failed: manifest comparison could not be completed" >&2
+  exit 2
+  ;;
+esac
 for dependency_root in "$SOURCE_ROOT" "$PROJECT_ROOT"; do
   if ! python3 - "$dependency_root" "$dependency_root/.ah-layer3-dependency-context.json" <<'PY'; then
 import hashlib
