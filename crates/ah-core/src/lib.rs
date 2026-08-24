@@ -268,7 +268,9 @@ pub use user_home::resolve_real_user_home;
 /// `SHGetKnownFolderPath(FOLDERID_Profile)` and ignores `HOME`/`USERPROFILE`
 /// entirely, so code that writes through it escapes test isolation on Windows
 /// while looking correct on Linux. See [`user_home`] for the full analysis.
-pub use user_home::{AH_TEST_HOME_ENV, resolve_effective_user_home};
+pub use user_home::{
+    AH_TEST_HOME_ENV, resolve_effective_local_data_dir, resolve_effective_user_home,
+};
 
 /// REST API server lifecycle management.
 ///

@@ -1290,8 +1290,13 @@ pub fn default_uds_path() -> PathBuf {
     }
     #[cfg(target_os = "windows")]
     {
-        dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from(r"C:\\tmp"))
+        // `%LOCALAPPDATA%`, falling back INSIDE the effective home rather than
+        // to a fixed literal: `data_local_dir()` returns `None` when
+        // `AppData\Local` is absent beneath the resolved profile — the shape of
+        // an isolated test home — and a literal fallback put this socket back in
+        // a shared location. See `ah_core::resolve_effective_local_data_dir`.
+        ah_core::resolve_effective_local_data_dir()
+            .expect("no resolvable local application-data directory for the ACP socket")
             .join("AgentHarbor")
             .join("acp.sock")
     }

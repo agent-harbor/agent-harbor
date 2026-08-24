@@ -97,7 +97,13 @@ fn platform_default_pid_path() -> PathBuf {
 
 #[cfg(target_os = "windows")]
 fn platform_default_pid_path() -> PathBuf {
-    let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(r"C:\\tmp"));
+    // `%LOCALAPPDATA%`, but falling back INSIDE the effective home rather than
+    // to a fixed literal. `data_local_dir()` returns `None` when `AppData\Local`
+    // is absent beneath the resolved profile — exactly the shape of an isolated
+    // test home — and a literal fallback put this file back in a shared
+    // location, escaping the isolation. See `resolve_effective_local_data_dir`.
+    let base = ah_core::resolve_effective_local_data_dir()
+        .expect("no resolvable local application-data directory for the daemon PID file");
     with_worktree_isolation(base.join("agent-harbor")).join("server.pid")
 }
 
@@ -129,7 +135,13 @@ fn legacy_platform_default_pid_path() -> PathBuf {
 
 #[cfg(target_os = "windows")]
 fn legacy_platform_default_pid_path() -> PathBuf {
-    let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(r"C:\\tmp"));
+    // `%LOCALAPPDATA%`, but falling back INSIDE the effective home rather than
+    // to a fixed literal. `data_local_dir()` returns `None` when `AppData\Local`
+    // is absent beneath the resolved profile — exactly the shape of an isolated
+    // test home — and a literal fallback put this file back in a shared
+    // location, escaping the isolation. See `resolve_effective_local_data_dir`.
+    let base = ah_core::resolve_effective_local_data_dir()
+        .expect("no resolvable local application-data directory for the daemon PID file");
     with_worktree_isolation(base.join("agent-harbor")).join("daemon.pid")
 }
 
@@ -165,8 +177,10 @@ pub fn default_control_socket_path() -> PathBuf {
     }
     #[cfg(target_os = "windows")]
     {
-        let app_dir = dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from(r"C:\\tmp"))
+        // See the PID-path arm: the fallback stays inside the effective home so
+        // an isolated run's control socket cannot escape to a shared location.
+        let app_dir = ah_core::resolve_effective_local_data_dir()
+            .expect("no resolvable local application-data directory for the daemon socket")
             .join("AgentHarbor");
         with_worktree_isolation(app_dir).join("daemon.sock")
     }

@@ -124,6 +124,38 @@ pub fn resolve_effective_user_home() -> Option<PathBuf> {
     dirs::home_dir()
 }
 
+/// Resolve the per-user local application-data directory, honoring isolation.
+///
+/// [`dirs::data_local_dir`] is the right primary source — unlike
+/// [`dirs::home_dir`] it DOES follow a `USERPROFILE` override on Windows — but
+/// it returns `None` when the composed `AppData\Local` does not exist beneath
+/// the resolved profile. That is exactly the shape of an isolated test home: a
+/// fresh temp directory pointed at by `HOME`/`USERPROFILE` has no `AppData`
+/// tree. Callers that fell back to a fixed literal therefore placed runtime
+/// artifacts — daemon PID files, control sockets — OUTSIDE the isolated home
+/// and back into a shared location, which is the same class of leak
+/// [`resolve_effective_user_home`] exists to prevent.
+///
+/// So the fallback derives what `dirs::data_local_dir()` WOULD have returned
+/// had the directory existed: `<effective home>/AppData/Local` on Windows, and
+/// the XDG default `<effective home>/.local/share` elsewhere. The artifact
+/// stays inside whatever home this process was told to use.
+///
+/// Returns `None` only when there is no resolvable home at all; callers must
+/// surface that as an error rather than substituting a guess.
+pub fn resolve_effective_local_data_dir() -> Option<PathBuf> {
+    if let Some(dir) = dirs::data_local_dir() {
+        return Some(dir);
+    }
+
+    let home = resolve_effective_user_home()?;
+    if cfg!(windows) {
+        Some(home.join("AppData").join("Local"))
+    } else {
+        Some(home.join(".local").join("share"))
+    }
+}
+
 /// Resolve the real user home directory from the OS passwd database.
 ///
 /// On Unix: uses `getpwuid_r(getuid())` to read `pw_dir` from `/etc/passwd`
@@ -499,5 +531,32 @@ mod tests {
                 "dirs::home_dir() on unix reads $HOME first (dirs-sys target_unix_not_redox)"
             );
         }
+    }
+
+    /// Runtime artifacts must not escape an isolated home.
+    ///
+    /// Regression. The daemon PID file, the daemon control socket and the ACP
+    /// socket all derived their directory from `dirs::data_local_dir()` with a
+    /// fixed-literal fallback (`C:\tmp` on Windows, `/tmp` elsewhere).
+    /// `data_local_dir()` returns `None` when `AppData\Local` is absent beneath
+    /// the resolved profile — which is exactly what a freshly-created isolated
+    /// home looks like — so an isolated run wrote its PID file and sockets into
+    /// a SHARED location instead. The literal is outside the temp home, so this
+    /// case fails against that fallback on every platform.
+    #[test]
+    fn effective_local_data_dir_stays_inside_the_isolated_home() {
+        let isolated = tempfile::TempDir::new().expect("create isolated home");
+        point_ambient_home_env_at(isolated.path());
+        std::env::set_var(AH_TEST_HOME_ENV, isolated.path());
+
+        let resolved =
+            resolve_effective_local_data_dir().expect("an isolated home must resolve a data dir");
+
+        assert!(
+            resolved.starts_with(isolated.path()),
+            "the local data dir must stay under the isolated home, got {} for home {}",
+            resolved.display(),
+            isolated.path().display()
+        );
     }
 }
