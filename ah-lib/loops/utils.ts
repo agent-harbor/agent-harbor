@@ -93,11 +93,47 @@ export async function runSession(
   return session;
 }
 
-/** Spawn every request concurrently and wait for all of them. */
+/**
+ * Spawn every request, at most `limit` of them active at a time.
+ *
+ * `limit` is REQUIRED to be meaningful rather than defaulted to "all", because
+ * how many of these may overlap is a property of the WORKING COPY they share,
+ * not of the call site. `ah implement`'s reviewers are the worked example: in a
+ * shared in-place checkout two of them racing on the same files and the same
+ * test run is the interference `Long-Horizon-Task-Execution.md` says the
+ * orchestrator must treat as a deliberate opt-in, and a fan-out helper whose
+ * only mode was "all at once" is what made that opt-in unexpressible. The
+ * default stays `Infinity` so the callers that genuinely have no shared
+ * resource (`rigid/design.ts`'s independent target renders) read unchanged.
+ *
+ * Results come back in REQUEST order, not completion order, so a caller can
+ * pair them with whatever it derived the requests from.
+ */
 export async function runSessionsConcurrently(
   requests: Array<{ label: string; request: SpawnSessionRequest }>,
+  limit = Number.POSITIVE_INFINITY,
 ): Promise<TaskSessionInfo[]> {
-  return Promise.all(requests.map(({ label, request }) => runSession(label, request)));
+  if (!(limit >= 1)) {
+    throw new Error(`session concurrency must be at least 1, got ${limit}`);
+  }
+  if (limit >= requests.length) {
+    return Promise.all(requests.map(({ label, request }) => runSession(label, request)));
+  }
+
+  const results: TaskSessionInfo[] = new Array(requests.length);
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const index = next++;
+      if (index >= requests.length) return;
+      const { label, request } = requests[index];
+      results[index] = await runSession(label, request);
+    }
+  };
+  // A rejected worker must not leave its siblings running unobserved, so every
+  // worker is awaited together and the first failure is what propagates.
+  await Promise.all(Array.from({ length: Math.floor(limit) }, () => worker()));
+  return results;
 }
 
 /**
@@ -229,6 +265,45 @@ export function renderWorkflowTemplate(relativePath: string, vars: Record<string
     );
   }
   return rendered;
+}
+
+/**
+ * Compose a reviewer prompt the way `ah review` composes one.
+ *
+ * `crates/ah-cli/src/review.rs`'s `build_reviewer_prompt_with_context` joins
+ * `Shared-Review-Harness.md` (with `${output_file}` substituted) to the
+ * per-reviewer ROLE prompt, and the harness ends with the heading
+ * "SPECIFIC INSTRUCTIONS FOR YOUR ROLE" that the role prompt fills in. This is
+ * the same join, from the loop side.
+ *
+ * It exists so that a milestone reviewer and an `ah review` reviewer read ONE
+ * contract. They used to read two: `workflows/milestone-execution/review.md`
+ * asked for a JSON verdict listing `blocking` findings and said nothing about
+ * fixing, while the harness on the same repository is an explicit "Fix-First"
+ * loop that verifies, fixes, tests and commits. Two prompts describing one job
+ * differently is the duplicated-rule defect this campaign keeps closing (M15,
+ * M16, M21, M25, M26, M30), and the visible cost was a review round whose
+ * findings nobody applied.
+ *
+ * The role prompt is passed in already rendered, because what a milestone
+ * reviewer is looking for — the lens, the plan, the deliverables — is the
+ * loop's to fill in; the protocol, the schema and the safety limits are the
+ * harness's and are not restated here.
+ *
+ * The document's YAML front matter is dropped, and that is load-bearing rather
+ * than tidy. A loop's prompt travels to the agent as an argv POSITIONAL, and a
+ * prompt whose first line is `---` is an argument that starts with `--`: every
+ * agent launcher rejected it at parse time and the reviewer session died before
+ * it ever spoke to a model. (`ah review` never hit this because it writes its
+ * prompts to a file.) `title:`/`status:`/`last_updated:` are metadata about the
+ * document anyway, and were never part of what a reviewer is being told.
+ */
+export function renderReviewHarness(outputFile: string, rolePrompt: string): string {
+  const harness = renderTemplate(readAhLibAsset('review-agents', 'Shared-Review-Harness.md'), {
+    output_file: outputFile,
+  });
+  const body = harness.replace(/^﻿?---\r?\n[\s\S]*?\r?\n---\r?\n/, '');
+  return `${body.trim()}\n\n${rolePrompt.trimStart()}`;
 }
 
 /**

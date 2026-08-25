@@ -332,13 +332,20 @@ describe('the two false imports', () => {
     // An abstract rule and a rule attached to code the author is about to copy
     // are different things, and the milestone asks for both. `milestone-execution.ts`
     // is one of the checked-out examples, and it is where both assumptions
-    // actually bite: its reviewers overlap in ONE working copy, and its closure
+    // actually bite: what its reviewers share is a WORKING COPY, and its closure
     // step acts on the world.
     const ws = prepareAuthoringWorkspace(tmp);
     const example = fs.readFileSync(path.join(ws.root, 'loops', 'milestone-execution.ts'), 'utf8');
     expect(example).toContain('A phase is not a pure function of its inputs');
     expect(example).toContain('A retry is not free');
-    expect(flow(example)).toContain('one shared working copy'.replace('one', 'ONE'));
+    // M33: the worked example used to justify the overlap by claiming the
+    // reviewers do not edit the tree. They do now — they fix what they find —
+    // so what the example has to teach is the SHARING, and that the answer to
+    // it is isolation rather than a promise not to write.
+    expect(flow(example)).toContain('what they share is the WORKING COPY');
+    expect(flow(example)).toContain(
+      'the absence of a data dependency is not the absence of interference',
+    );
   });
 });
 

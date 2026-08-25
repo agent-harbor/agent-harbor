@@ -3667,8 +3667,16 @@ SYNOPSIS
 DESCRIPTION
   Run the standard implementation loop for a milestones plan. Orchestrates:
   implementation -> review -> supervisor loop. Supports implementing the
-  full plan or specific milestones. Runs `ah review` automatically at
-  milestone boundaries.
+  full plan or specific milestones.
+
+  Review happens at two places, and they are different things. WITHIN an
+  iteration, independent reviewer SESSIONS read the working tree through
+  distinct lenses and each writes its own findings file for the supervisor.
+  AT the milestone boundary, the loop shells out to
+  `ah review milestone <ID> <FILE>`, which runs the integrity + completion gate
+  and closes the milestone only if every gate passes. All four `--loop` modes
+  use that one boundary command; a refusal sends the loop back to the
+  implementer and never flips `:status:`.
 
   The plan path may be an inline `.milestones.org` file, an indexed milestone
   wiki root, or a split-only milestone directory. For wiki inputs,
@@ -3717,12 +3725,44 @@ OPTIONS
   --agent <TYPE>        Agent software to use (default: claude)
   --dry-run             Show execution plan without executing
 
-                        NOT IMPLEMENTED: `--parallel` (run independent milestones
-                        in parallel). This block used to list it; the binary
-                        rejects it with `unexpected argument`, and documenting a
-                        flag that does not exist is worse than documenting its
-                        absence. Recorded as an open deliverable under M5 of
-                        `ah-workflow-commands.milestones.org`.
+                        NOT IMPLEMENTED — WITHDRAWN: `--parallel` (run independent
+                        milestones in parallel). This block used to list it while
+                        the binary rejected it with `unexpected argument`.
+                        WITHDRAWN by M32 rather than left open: `ah implement`
+                        runs every phase of a milestone in ONE working copy, and
+                        two milestone IMPLEMENTERS in one tree is the interference
+                        case `Task-Orchestration-SDK.md` warns about — a node is
+                        not a pure function of its inputs, so the absence of a
+                        data dependency is not the absence of interference. Making
+                        it safe means a workspace per milestone plus a merge, i.e.
+                        routing `ah implement` onto the M16/M18 graph pipeline;
+                        that is a port, not a flag. Reason recorded under M32 of
+                        `ah-workflow-commands.milestones.org`. This absence is
+                        asserted by `ah-cli`'s `cli_doc_flag_parity` test, so the
+                        flag cannot reappear in the binary while this note stands.
+  --pin-agent           Make `--agent` a HARD restriction rather than a soft
+                        default: exports `AH_FORCE_AGENT`, which overrides even an
+                        explicit `--agent` on a command the campaign spawns. Use
+                        when only one agent is available/authenticated.
+  --model <NAME>        Model override passed to the launched agent sessions.
+  --mode <MODE>         `opaque` (default) uses the installed loop driver;
+                        `transparent` copies that driver's source into a per-task
+                        workspace so it can be edited for the run. `transparent` is
+                        one of the two argument combinations that keep the native
+                        `packages/loop-driver` path (see DESCRIPTION).
+  --no-sandbox          Disable the sandbox (enabled by default). Threaded
+                        explicitly through to REST task creation so a no-sandbox
+                        run is stated by the operator rather than inherited as an
+                        accidental default.
+  --working-copy <MODE> Filesystem isolation for the campaign's workspace:
+                        `auto|cow-overlay|worktree|in-place` (the legacy alias
+                        `isolated` decodes to `auto`). Mapped to the loop driver's
+                        `--working-copy-mode`. (default: in-place)
+  --timeout <MS>        Per-session timeout in milliseconds, threaded to the loop
+                        driver's `--timeout`. The driver's own default is 10
+                        minutes, which is far too short for real milestone work, so
+                        `ah implement` defaults this to 2 hours.
+                        (default: 7200000)
   --max-retries <N>     Max implement->review iterations per milestone before the
                         loop gives up on it. Threaded to the loop driver's
                         `--max-iterations`. NO CLI DEFAULT: when omitted, the loop
@@ -3760,8 +3800,18 @@ OPTIONS
                         `ah implement --milestone-strategy agentic-backlog` is
                         refused by clap. Porting it to ah-lib is recorded as an
                         open item under M10 of `ah-workflow-commands.milestones.org`.
-  --task-executor <ENGINE>  native | agent-harbor (ah) | manager-harness (mh).
-                        Default: agent-harbor.
+
+                        NOT IMPLEMENTED: `--task-executor <ENGINE>`. This block
+                        used to list it as `native | agent-harbor | manager-harness`
+                        with an `agent-harbor` default; the binary answers
+                        `unexpected argument '--task-executor'`. It is not merely
+                        unwired — `ah implement` IS the orchestrated loop, and
+                        `ImplementArgs::effective_engine()` returns the
+                        `agent-harbor` engine unconditionally, so `native` and
+                        `manager-harness` name shapes this command has no meaning
+                        for. Corrected by M32 against the binary. The
+                        engine-derived `--auto-answer` default below is what the
+                        fixed engine buys you, and it is real.
   --auto-answer <CATEGORIES>  Categories AH may answer automatically (see `ah task`
                         and Configuration.md). Engine-derived default: `all` under
                         the default agent-harbor engine.
@@ -3790,12 +3840,16 @@ OUTPUT FILES
   selected detail page.
 
 CONFIGURATION
-  [implement]
-  agent = "claude"
-  max-retries = 3
-  parallel = false
-  loop = "rigid"                  # rigid | smart | agentic | program (Axis A)
-  milestone-strategy = "agentic-backlog"  # agentic-backlog | backlog | single | auto (Axis B)
+  NOT IMPLEMENTED: there is no `[implement]` config section. This block used to
+  show one (`agent`, `max-retries`, `parallel`, `loop`, `milestone-strategy`),
+  and nothing reads it: no `[implement]` table exists in `ah-config-types`,
+  `crates/ah-cli/src/config.rs` or `Configuration.md`, so every key in it was
+  silently ignored. Two of the five were also wrong on their own terms —
+  `parallel` names a flag that does not exist (see the `--parallel` note above),
+  and `milestone-strategy = "agentic-backlog"` named a default the binary does
+  not accept as a value at all (the real default is `auto`). Removed by M32
+  against the binary; `ah implement` is configured by its flags, plus the
+  `AH_AGENT` env fallback behind `--agent`.
 ```
 
 `ah implement` executes a **single milestone campaign** (all milestones in the
@@ -3806,8 +3860,9 @@ it is invoked either by the planning workflow's implementation phase or directly
 by a user. `--loop` selects a point on the rigid↔dynamic spectrum (Axis A) and
 `--milestone-strategy` selects the inner per-milestone strategy (Axis B).
 Milestone closure is performed by
-[`ah milestone complete`](#ah-milestone-complete), not by editing `:status:`
-directly.
+[`ah review milestone`](#ah-review-milestone) — which delegates to the same
+check-then-close logic as [`ah milestone complete`](#ah-milestone-complete) —
+not by editing `:status:` directly.
 
 ```bash
 # Execute all pending milestones
@@ -6592,6 +6647,15 @@ DESCRIPTION
 OPTIONS
   --fix                      Auto-fix issues where possible (passed to sub-linters)
   --check-tests              Only validate test name references (milestone files)
+  --status-gate              Run ONLY the evidence-derived milestone status gate:
+                             fail when a milestone whose `:status:` is `completed`
+                             has any linked verification test that is not passing.
+                             A status must be derived from evidence, not hand-set;
+                             this is the CI gate job's flag, kept separate from the
+                             structural lint so its report is not diluted by
+                             unrelated findings. (Durable-Execution-State-and-HA M8.)
+                             It was accepted by the binary and undocumented here
+                             until M32's flag-parity test found it.
   --format <text|json>       Output format (default: text)
 ```
 

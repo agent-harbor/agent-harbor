@@ -8,7 +8,7 @@
  * The one asserted hardest is that **only the closure gate closes a milestone**.
  * `ah-lib/specs/Milestones-Files.md` refuses a hand-edited `:status: completed`
  * because it is a claim nothing verified, and routes closure through
- * `ah milestone complete`, which runs `ah lint` plus the milestone-check gates
+ * `ah review milestone`, which runs `ah lint` plus the milestone-check gates
  * first. If a loop ever started writing `completed` itself — or treated the
  * gate's refusal as a formality — these tests fail.
  *
@@ -16,7 +16,7 @@
  * (lint, deliverable completeness, verification criteria) is tested against the
  * real binary in `tests/unified-e2e/tests/plan_implement_e2e.rs`. What is tested
  * here is that the loop drives the transition through it and never around it, so
- * `ah milestone complete` is stubbed to apply exactly the transition the real
+ * the boundary gate is stubbed to apply exactly the transition the real
  * command applies on success — and to refuse, the way the real one does, when
  * the milestone is not ready.
  */
@@ -34,7 +34,7 @@ const sessions: Array<{ role: string; prompt: string }> = [];
 /** Every typed entry the loop appended through the SDK. */
 const entries: Array<{ type: string; milestoneId: string }> = [];
 
-/** What the stubbed `ah milestone complete` does when it is called. */
+/** What the stubbed boundary gate does when it is called. */
 let gateAccepts = true;
 /** What each spawned session does when it runs, keyed by role. */
 let onSession: (role: string, prompt: string) => void = () => {};
@@ -42,7 +42,12 @@ let onSession: (role: string, prompt: string) => void = () => {};
 vi.mock('../loops/ask.js', () => ({
   runAh: async (args: string[]) => {
     ahCalls.push(args);
-    if (args[0] === 'milestone' && args[1] === 'complete') {
+    // The boundary gate, spelled the way the loop must spell it. The stub is
+    // deliberately NARROW: `ah milestone complete` is the OTHER spelling of the
+    // same transition, and if the loop regressed to it this stub would return
+    // `''` without touching `:status:` — so the closure tests would fail rather
+    // than silently accept either command.
+    if (args[0] === 'review' && args[1] === 'milestone') {
       if (!gateAccepts) {
         // The real command exits non-zero and leaves `:status:` untouched.
         throw new Error(`\`ah ${args.join(' ')}\` exited 1`);
@@ -193,7 +198,31 @@ describe('a milestone iteration', () => {
 
     expect(closed).toBe(true);
     expect(statusOf('M0')).toBe('completed');
-    expect(ahCalls).toContainEqual(['milestone', 'complete', 'M0', planPath]);
+    expect(ahCalls).toContainEqual(['review', 'milestone', 'M0', planPath]);
+  });
+
+  // M32. M5 promised "integrates with `ah review` … at milestone boundaries"
+  // and the fixed loops did not: they closed with `ah milestone complete` while
+  // the AGENTIC mode's own prompt
+  // (`ah-lib/workflows/subagent-milestone-execution.md`) closed with
+  // `ah review milestone`. One transition with two spellings is the
+  // duplicated-rule defect, and the failure mode is not cosmetic — the campaign
+  // cannot state what its boundary command IS, so a change to one spelling
+  // silently does not reach the other.
+  //
+  // The `not.toContainEqual` half is the load-bearing one: without it the loop
+  // could satisfy this test by calling BOTH, which is a milestone closed twice.
+  it('closes the boundary through `ah review milestone`, and only through it', async () => {
+    const ctx = await implementContextFromArgs(args());
+    await runMilestone(ctx, ctx.selected[0]);
+
+    const closures = ahCalls.filter(
+      call =>
+        (call[0] === 'review' && call[1] === 'milestone') ||
+        (call[0] === 'milestone' && call[1] === 'complete'),
+    );
+    expect(closures).toEqual([['review', 'milestone', 'M0', planPath]]);
+    expect(ahCalls).not.toContainEqual(['milestone', 'complete', 'M0', planPath]);
   });
 
   it('records the transition through the SDK, not by editing org text', async () => {
@@ -226,7 +255,7 @@ describe('a milestone iteration', () => {
     expect(sessions.filter(session => session.role === 'implementation')).toHaveLength(2);
   });
 
-  it('runs the fixed phases in order, with the reviewers in parallel', async () => {
+  it('runs the fixed phases in order, with a reviewer per lens', async () => {
     const ctx = await implementContextFromArgs(args({ reviewers: '3' }));
     await runMilestone(ctx, ctx.selected[0]);
 
@@ -240,12 +269,15 @@ describe('a milestone iteration', () => {
     ]);
     // Distinct lenses and distinct output paths, or three reviewers are one
     // reviewer run three times — and the third would overwrite the first's file.
+    //
+    // HOW MANY of them overlap is not asserted here: that is `--working-copy`'s
+    // decision and it has its own file
+    // (`tests/milestone-review-isolation.test.ts`). This case is about the fan
+    // being three distinct reviews, which is true in either mode.
     const reviewers = sessions.filter(session => session.role === 'reviewer');
-    const lenses = new Set(
-      reviewers.map(s => /through\s*\n?the lens of (.+?)\./s.exec(s.prompt)?.[1]),
-    );
+    const lenses = new Set(reviewers.map(s => /\*\*Your lens:\*\* (.+?)\./s.exec(s.prompt)?.[1]));
     expect(lenses.size).toBeGreaterThan(1);
-    const outputs = new Set(reviewers.map(s => /Write `([^`]+)`/.exec(s.prompt)?.[1]));
+    const outputs = new Set(reviewers.map(s => /prompt variable `([^`]+)`/.exec(s.prompt)?.[1]));
     expect(outputs.size).toBe(3);
   });
 
