@@ -322,7 +322,7 @@ export class LiveStore {
         agents: draft.agents,
         runtime: draft.runtime,
         delivery: draft.delivery,
-      } as any);
+      });
 
       this.drafts.set(created.id, created);
       this.draftSaveState.set(created.id, {
@@ -547,7 +547,7 @@ export class LiveStore {
         agents: draft.agents,
         runtime: draft.runtime,
         delivery: draft.delivery,
-      } as any);
+      });
 
       const current = this.draftSaveState.get(id);
       if (!current) return;

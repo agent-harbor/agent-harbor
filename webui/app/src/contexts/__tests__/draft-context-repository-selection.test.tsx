@@ -67,8 +67,8 @@ const nextGitRepository: DraftRepository = {
   branch: 'dev',
 };
 
-function createMockStore() {
-  const draftMap = new Map([[initialDraft.id, initialDraft]]);
+function createMockStore(initialDrafts: DraftTask[] = [initialDraft]) {
+  const draftMap = new Map(initialDrafts.map(draft => [draft.id, draft]));
   const draftListeners = new Set<() => void>();
 
   const notifyDraftsChanged = () => {
@@ -244,6 +244,28 @@ describe('DraftContext repository selection propagation', () => {
       runtime: { type: 'local' },
       agents: [{ type: 'codex', version: 'latest' }],
       output: { format: 'text', flavor: 'native' },
+    });
+  });
+
+  it('renders an empty-store fallback as a valid repository-free draft', async () => {
+    mockStore = createMockStore([]);
+    mocks.getLiveStore.mockResolvedValue(mockStore.store);
+
+    render(() => (
+      <FocusProvider>
+        <DraftProvider>
+          <ConnectedDrafts />
+        </DraftProvider>
+      </FocusProvider>
+    ));
+
+    await waitFor(() => {
+      const repositorySelector = screen.getByTestId('repo-selector');
+      expect(repositorySelector.getAttribute('aria-label')).toBe('Repository: No repository');
+      expect(
+        repositorySelector.querySelectorAll('.ts-control .item[data-value="__no_repository__"]'),
+      ).toHaveLength(1);
+      expect(screen.queryByTestId('branch-selector')).toBeNull();
     });
   });
 

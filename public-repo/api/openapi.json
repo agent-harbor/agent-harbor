@@ -2948,6 +2948,157 @@
           }
         }
       },
+      "DraftAgentConfig": {
+        "type": "object",
+        "description": "An agent selection saved in an incomplete WebUI draft.\n\nDrafts deliberately use a smaller wire shape than [`AgentChoice`]: selecting\nand configuring an executable agent is allowed to remain incomplete until\ntask launch.",
+        "required": [
+          "type",
+          "version",
+          "instances"
+        ],
+        "properties": {
+          "instances": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "type": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "DraftCreate": {
+        "type": "object",
+        "description": "Request body for creating a persisted, potentially incomplete task draft.\n\nUnlike [`CreateTaskRequest`], an empty prompt and no selected agents are\nvalid here: the WebUI persists a draft before the user has completed the\ntask form.",
+        "required": [
+          "prompt",
+          "repo",
+          "agents",
+          "runtime",
+          "delivery"
+        ],
+        "properties": {
+          "agents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DraftAgentConfig"
+            }
+          },
+          "delivery": {
+            "$ref": "#/components/schemas/DraftDeliveryConfig"
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "repo": {
+            "$ref": "#/components/schemas/DraftRepoConfig"
+          },
+          "runtime": {
+            "$ref": "#/components/schemas/DraftRuntimeConfig"
+          }
+        },
+        "additionalProperties": false
+      },
+      "DraftDeliveryConfig": {
+        "type": "object",
+        "description": "The exact delivery shape accepted by the draft API.",
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/DeliveryMode"
+          }
+        },
+        "additionalProperties": false
+      },
+      "DraftRepoConfig": {
+        "type": "object",
+        "description": "The exact repository shape accepted by the draft API.\n\nThis intentionally does not reuse [`RepoConfig`]: task creation also\naccepts a pinned `commit`, while the JavaScript `DraftCreate` contract does\nnot. Keeping a dedicated type prevents persisted drafts from growing a\nsecond, undocumented wire surface.",
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "branch": {
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/RepoMode"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "DraftRuntimeConfig": {
+        "type": "object",
+        "description": "The exact runtime shape accepted by the draft API.",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "type": {
+            "$ref": "#/components/schemas/RuntimeType"
+          }
+        },
+        "additionalProperties": false
+      },
+      "DraftTask": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/DraftCreate"
+          },
+          {
+            "type": "object",
+            "required": [
+              "id",
+              "createdAt",
+              "updatedAt"
+            ],
+            "properties": {
+              "createdAt": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "updatedAt": {
+                "type": "string"
+              }
+            }
+          }
+        ],
+        "description": "Complete persisted draft returned by the REST service."
+      },
+      "DraftUpdate": {
+        "type": "object",
+        "description": "Partial mutation accepted by `PUT /api/v1/drafts/{id}`.",
+        "properties": {
+          "agents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DraftAgentConfig"
+            }
+          },
+          "delivery": {
+            "$ref": "#/components/schemas/DraftDeliveryConfig"
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "repo": {
+            "$ref": "#/components/schemas/DraftRepoConfig"
+          },
+          "runtime": {
+            "$ref": "#/components/schemas/DraftRuntimeConfig"
+          }
+        },
+        "additionalProperties": false
+      },
       "EditorChangeKind": {
         "type": "string",
         "description": "File-level change kind returned by editor-support manifest endpoints.",
