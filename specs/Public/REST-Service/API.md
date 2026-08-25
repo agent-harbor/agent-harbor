@@ -3818,7 +3818,17 @@ include `success`, `layersApplied`, `untrackedFilesWritten`,
 
 Drafts allow users to save incomplete task configurations for later completion and persistence across browser sessions.
 
-> **Status: Stub.** These routes are registered for WebUI form persistence, but the current server does not persist draft records: list returns an empty `items` array, create returns a placeholder draft id string, and get/update/delete return `400 Bad Request` until draft storage lands.
+On the compatibility deployment line, drafts are durable records scoped to the
+authenticated legacy tenant. The pinned platform/schema revision does not yet
+provide the later `TeamContext`, signed organization-context, or drafts RLS
+policy; hosted requests therefore use the non-owner request pool, enter the
+pinned platform's transaction-local organization context, and retain explicit
+tenant predicates on every draft operation. Team scope and the signed/RLS
+cutover remain future platform work and are not claimed here.
+
+An empty prompt and an empty `agents` array are valid because the form is
+intentionally incomplete; task-launch validation happens only when the draft
+is launched.
 
 - `POST /api/v1/drafts` → Create a new draft task
 
@@ -3827,40 +3837,37 @@ Drafts allow users to save incomplete task configurations for later completion a
   ```json
   {
     "prompt": "Implement user authentication...",
-    "repo": {
-      "mode": "git",
-      "url": "https://github.com/user/repo.git",
-      "branch": "main"
-    },
-    "agents": [
-      {
-        "type": "claude-code",
-        "version": "latest",
-        "count": 1,
-        "settings": {
-          "model": "sonnet"
-        }
-      }
-    ],
+    "repo": { "mode": "none" },
+    "agents": [],
     "runtime": {
-      "type": "devcontainer"
+      "type": "local"
     },
     "delivery": {
-      "mode": "pr"
-    },
-    "output": {
-      "format": "text",
-      "flavor": "native",
-      "nonInteractive": false
+      "mode": "patch"
     }
   }
   ```
 
-  Current stub response `200 OK`:
+  Response `200 OK`:
 
   ```json
-  "draft-123"
+  {
+    "id": "0198e96a-6b4d-7a31-a091-c565868f8e39",
+    "prompt": "Implement user authentication...",
+    "repo": { "mode": "none" },
+    "agents": [],
+    "runtime": { "type": "local" },
+    "delivery": { "mode": "patch" },
+    "createdAt": "2026-08-25T09:00:00.000000Z",
+    "updatedAt": "2026-08-25T09:00:00.000000Z"
+  }
   ```
+
+  `repo.mode = "git"` requires a parseable non-empty `repo.url`.
+  `repo.mode = "none"` requires `url` and `branch` to be omitted. Draft
+  repository objects do not accept the task-creation-only `commit` field;
+  likewise draft runtime and delivery objects contain only `type` and `mode`,
+  respectively, matching the JavaScript `DraftCreate` contract exactly.
 
 - `GET /api/v1/drafts` → List user's draft tasks
 
@@ -3868,15 +3875,32 @@ Drafts allow users to save incomplete task configurations for later completion a
 
   ```json
   {
-    "items": []
+    "items": [
+      {
+        "id": "0198e96a-6b4d-7a31-a091-c565868f8e39",
+        "prompt": "Implement user authentication...",
+        "repo": { "mode": "none" },
+        "agents": [],
+        "runtime": { "type": "local" },
+        "delivery": { "mode": "patch" },
+        "createdAt": "2026-08-25T09:00:00.000000Z",
+        "updatedAt": "2026-08-25T09:00:00.000000Z"
+      }
+    ]
   }
   ```
 
-- `PUT /api/v1/drafts/{id}` → Update a draft task
+- `PUT /api/v1/drafts/{id}` → Atomically apply a partial draft update and
+  return the complete updated draft. `createdAt` is immutable.
 
-- `DELETE /api/v1/drafts/{id}` → Delete a draft task
+- `DELETE /api/v1/drafts/{id}` → Delete a draft task and return `204 No Content`.
 
-- `GET /api/v1/drafts/{id}` → Get a draft task. The current stub returns `400 Bad Request` until draft storage lands.
+- `GET /api/v1/drafts/{id}` → Get the complete persisted draft task.
+
+Get, update, and delete return `404 Not Found` when the draft is absent or
+outside the caller's tenant visibility scope. Malformed or unknown persisted
+payloads fail closed with a server error; they are never projected as
+empty-agent drafts.
 
 - Optional helper endpoints used by CLI completions and WebUI forms:
   - `GET /api/v1/projects` → List known projects per tenant for filtering.

@@ -20,7 +20,7 @@ use sqlx::{AnyPool, Row};
 use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 
-use crate::dialect::portable;
+use crate::dialect::{portable, portable_conn};
 
 async fn tenant_id_bind_expression(pool: &AnyPool) -> crate::Result<&'static str> {
     if crate::db_time::backend_is_postgres(pool).await? {
@@ -559,6 +559,7 @@ pub struct FsSnapshotRecord {
     pub metadata: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftRecord {
     pub id: String,
     pub description: String,
@@ -1777,9 +1778,31 @@ impl<'a> KvStore<'a> {
 }
 
 /// Database operations for drafts.
+///
+/// Hosted callers provide a [`DraftTenantTransactionContext`] so every logical
+/// operation is opened through the platform's non-owner, transaction-scoped
+/// tenant context. The persistence crate deliberately does not depend on the
+/// platform crate: the server supplies the exact context implementation for its
+/// pinned platform revision.
+pub trait DraftTenantTransactionContext: std::fmt::Debug + Send + Sync {
+    fn begin<'a>(
+        &'a self,
+        pool: &'a AnyPool,
+        tenant_id: &'a str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::result::Result<sqlx::Transaction<'a, sqlx::Any>, sqlx::Error>,
+                > + Send
+                + 'a,
+        >,
+    >;
+}
+
 pub struct DraftStore<'a> {
     pool: &'a AnyPool,
     tenant: &'a crate::tenant::TenantContext,
+    transaction_context: Option<&'a dyn DraftTenantTransactionContext>,
 }
 
 impl<'a> DraftStore<'a> {
@@ -1787,30 +1810,172 @@ impl<'a> DraftStore<'a> {
     ///
     /// All operations will be automatically scoped to the tenant in the context.
     pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
-        Self { pool, tenant }
+        Self {
+            pool,
+            tenant,
+            transaction_context: None,
+        }
+    }
+
+    /// Construct a store whose operations must begin through an explicit
+    /// request-role tenant transaction context.
+    pub fn for_tenant_transactions(
+        pool: &'a AnyPool,
+        tenant: &'a crate::tenant::TenantContext,
+        transaction_context: &'a dyn DraftTenantTransactionContext,
+    ) -> Self {
+        Self {
+            pool,
+            tenant,
+            transaction_context: Some(transaction_context),
+        }
+    }
+
+    async fn begin_operation(&self) -> crate::Result<sqlx::Transaction<'_, sqlx::Any>> {
+        match self.transaction_context {
+            Some(context) => Ok(context.begin(self.pool, self.tenant.tenant_id().as_str()).await?),
+            None => Ok(self.pool.begin().await?),
+        }
+    }
+
+    fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<DraftRecord> {
+        Ok(DraftRecord {
+            id: row.try_get(0)?,
+            description: row.try_get(1)?,
+            repository: row.try_get(2)?,
+            branch: row.try_get(3)?,
+            models: row.try_get(4)?,
+            created_at: row.try_get(5)?,
+            updated_at: row.try_get(6)?,
+            repository_id: row.try_get(7)?,
+        })
+    }
+
+    async fn get_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        id: &str,
+        for_update: bool,
+    ) -> crate::Result<Option<DraftRecord>> {
+        let is_postgres = crate::db_time::conn_is_postgres(conn);
+        let (created_at, updated_at, repository_id) = if is_postgres {
+            (
+                r#"to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')"#,
+                r#"to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')"#,
+                "CAST(NULL AS TEXT)",
+            )
+        } else {
+            ("created_at", "updated_at", "repository_id")
+        };
+        let lock_clause = if for_update && is_postgres {
+            " FOR UPDATE"
+        } else {
+            ""
+        };
+        let sql = portable_conn(
+            conn,
+            &format!(
+                r#"
+                SELECT id, description, repository, branch, models, {created_at}, {updated_at}, {repository_id}
+                FROM drafts
+                WHERE id = ? AND CAST(tenant_id AS TEXT) = ?{lock_clause}
+                "#
+            ),
+        );
+        sqlx::query(&sql)
+            .bind(id)
+            .bind(self.tenant.tenant_id().as_str())
+            .fetch_optional(&mut *conn)
+            .await?
+            .as_ref()
+            .map(Self::map_row)
+            .transpose()
+    }
+
+    async fn update_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        record: &DraftRecord,
+    ) -> crate::Result<u64> {
+        let is_postgres = crate::db_time::conn_is_postgres(conn);
+        let timestamp_expression = if is_postgres {
+            "CAST(? AS TIMESTAMPTZ)"
+        } else {
+            "?"
+        };
+        // The authoritative legacy PostgreSQL catalog has no
+        // `drafts.repository_id`. Preserve the SQLite-only link locally while
+        // avoiding serving-path DDL in the compatibility deployment.
+        let repository_id_assignment = if is_postgres {
+            ""
+        } else {
+            ", repository_id = ?"
+        };
+        let sql = portable_conn(
+            conn,
+            &format!(
+                r#"
+                UPDATE drafts
+                SET description = ?, repository = ?, branch = ?, models = ?,
+                    updated_at = {timestamp_expression}{repository_id_assignment}
+                WHERE id = ? AND CAST(tenant_id AS TEXT) = ?
+                "#
+            ),
+        );
+        let mut query = sqlx::query(&sql)
+            .bind(&record.description)
+            .bind(&record.repository)
+            .bind(&record.branch)
+            .bind(&record.models)
+            .bind(&record.updated_at);
+        if !is_postgres {
+            query = query.bind(&record.repository_id);
+        }
+        query = query.bind(&record.id).bind(self.tenant.tenant_id().as_str());
+        Ok(query.execute(&mut *conn).await?.rows_affected())
     }
 
     /// Insert a new draft record.
     ///
     /// The draft is automatically assigned to the tenant from the TenantContext.
     pub async fn insert(&self, record: &DraftRecord) -> crate::Result<()> {
-        sqlx::query(
-            r#"
-            INSERT INTO drafts (tenant_id, id, description, repository, branch, models, created_at, updated_at, repository_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            "#,
-        )
-        .bind(self.tenant.tenant_id().as_str())
-        .bind(&record.id)
-        .bind(&record.description)
-        .bind(&record.repository)
-        .bind(&record.branch)
-        .bind(&record.models)
-        .bind(&record.created_at)
-        .bind(&record.updated_at)
-        .bind(&record.repository_id)
-        .execute(self.pool)
-        .await?;
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let tenant_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let timestamp_expression = if is_postgres {
+            "CAST(? AS TIMESTAMPTZ)"
+        } else {
+            "?"
+        };
+        let repository_id_column = if is_postgres { "" } else { ", repository_id" };
+        let repository_id_value = if is_postgres { "" } else { ", ?" };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                r#"
+                INSERT INTO drafts
+                    (tenant_id, id, description, repository, branch, models,
+                     created_at, updated_at{repository_id_column})
+                VALUES
+                    ({tenant_expression}, ?, ?, ?, ?, ?, {timestamp_expression},
+                     {timestamp_expression}{repository_id_value})
+                "#
+            ),
+        );
+        let mut query = sqlx::query(&sql)
+            .bind(self.tenant.tenant_id().as_str())
+            .bind(&record.id)
+            .bind(&record.description)
+            .bind(&record.repository)
+            .bind(&record.branch)
+            .bind(&record.models)
+            .bind(&record.created_at)
+            .bind(&record.updated_at);
+        if !is_postgres {
+            query = query.bind(&record.repository_id);
+        }
+        query.execute(tx.as_mut()).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1818,57 +1983,42 @@ impl<'a> DraftStore<'a> {
     ///
     /// Only returns the draft if it belongs to the current tenant.
     pub async fn get_by_id(&self, id: &str) -> crate::Result<Option<DraftRecord>> {
-        let row = sqlx::query(
-            r#"
-            SELECT id, description, repository, branch, models, created_at, updated_at, repository_id
-            FROM drafts WHERE id = ? AND tenant_id = ?
-            "#,
-        )
-        .bind(id)
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_optional(self.pool)
-        .await?;
-
-        match row {
-            Some(row) => Ok(Some(DraftRecord {
-                id: row.try_get(0)?,
-                description: row.try_get(1)?,
-                repository: row.try_get(2)?,
-                branch: row.try_get(3)?,
-                models: row.try_get(4)?,
-                created_at: row.try_get(5)?,
-                updated_at: row.try_get(6)?,
-                repository_id: row.try_get(7)?,
-            })),
-            None => Ok(None),
-        }
+        let mut tx = self.begin_operation().await?;
+        let record = self.get_on(tx.as_mut(), id, false).await?;
+        tx.commit().await?;
+        Ok(record)
     }
 
     /// List all drafts for the current tenant.
     pub async fn list(&self) -> crate::Result<Vec<DraftRecord>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT id, description, repository, branch, models, created_at, updated_at, repository_id
-            FROM drafts WHERE tenant_id = ? ORDER BY updated_at DESC
-            "#,
-        )
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_all(self.pool)
-        .await?;
-
-        let mut drafts = Vec::new();
-        for row in rows {
-            drafts.push(DraftRecord {
-                id: row.try_get(0)?,
-                description: row.try_get(1)?,
-                repository: row.try_get(2)?,
-                branch: row.try_get(3)?,
-                models: row.try_get(4)?,
-                created_at: row.try_get(5)?,
-                updated_at: row.try_get(6)?,
-                repository_id: row.try_get(7)?,
-            });
-        }
+        let mut tx = self.begin_operation().await?;
+        let (created_at, updated_at, repository_id) =
+            if crate::db_time::conn_is_postgres(tx.as_mut()) {
+                (
+                    r#"to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')"#,
+                    r#"to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')"#,
+                    "CAST(NULL AS TEXT)",
+                )
+            } else {
+                ("created_at", "updated_at", "repository_id")
+            };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                r#"
+                SELECT id, description, repository, branch, models, {created_at}, {updated_at}, {repository_id}
+                FROM drafts
+                WHERE CAST(tenant_id AS TEXT) = ?
+                ORDER BY updated_at DESC
+                "#
+            ),
+        );
+        let rows = sqlx::query(&sql)
+            .bind(self.tenant.tenant_id().as_str())
+            .fetch_all(tx.as_mut())
+            .await?;
+        let drafts = rows.iter().map(Self::map_row).collect::<crate::Result<Vec<_>>>()?;
+        tx.commit().await?;
         Ok(drafts)
     }
 
@@ -1876,35 +2026,72 @@ impl<'a> DraftStore<'a> {
     ///
     /// Only updates the draft if it belongs to the current tenant.
     pub async fn update(&self, record: &DraftRecord) -> crate::Result<()> {
-        sqlx::query(
-            r#"
-            UPDATE drafts SET description = ?, repository = ?, branch = ?, models = ?, updated_at = ?, repository_id = ?
-            WHERE id = ? AND tenant_id = ?
-            "#,
-        )
-        .bind(&record.description)
-        .bind(&record.repository)
-        .bind(&record.branch)
-        .bind(&record.models)
-        .bind(&record.updated_at)
-        .bind(&record.repository_id)
-        .bind(&record.id)
-        .bind(self.tenant.tenant_id().as_str())
-        .execute(self.pool)
-        .await?;
+        let mut tx = self.begin_operation().await?;
+        let affected = self.update_on(tx.as_mut(), record).await?;
+        if affected != 1 {
+            return Err(crate::Error::generic(format!(
+                "draft update affected {affected} rows for id {}",
+                record.id
+            )));
+        }
+        tx.commit().await?;
         Ok(())
+    }
+
+    /// Atomically read, transform, and update a visible draft. PostgreSQL
+    /// serializes competing sparse updates with `FOR UPDATE`, so one field-only
+    /// update cannot overwrite another field from a stale envelope snapshot.
+    pub async fn update_with<F>(&self, id: &str, update: F) -> crate::Result<Option<DraftRecord>>
+    where
+        F: FnOnce(DraftRecord) -> crate::Result<DraftRecord>,
+    {
+        let mut tx = self.begin_operation().await?;
+        let Some(current) = self.get_on(tx.as_mut(), id, true).await? else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let updated = update(current)?;
+        let affected = self.update_on(tx.as_mut(), &updated).await?;
+        if affected != 1 {
+            return Err(crate::Error::generic(format!(
+                "draft update affected {affected} rows for id {id}"
+            )));
+        }
+        let persisted = self.get_on(tx.as_mut(), id, false).await?.ok_or_else(|| {
+            crate::Error::generic(format!("updated draft {id} could not be reloaded"))
+        })?;
+        tx.commit().await?;
+        Ok(Some(persisted))
     }
 
     /// Delete a draft by its ID.
     ///
     /// Only deletes the draft if it belongs to the current tenant.
     pub async fn delete(&self, id: &str) -> crate::Result<()> {
-        sqlx::query("DELETE FROM drafts WHERE id = ? AND tenant_id = ?")
+        self.delete_existing(id).await?;
+        Ok(())
+    }
+
+    /// Delete a visible draft, reporting whether exactly one row was removed.
+    pub async fn delete_existing(&self, id: &str) -> crate::Result<bool> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "DELETE FROM drafts WHERE id = ? AND CAST(tenant_id AS TEXT) = ?",
+        );
+        let affected = sqlx::query(&sql)
             .bind(id)
             .bind(self.tenant.tenant_id().as_str())
-            .execute(self.pool)
-            .await?;
-        Ok(())
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected();
+        if affected > 1 {
+            return Err(crate::Error::generic(format!(
+                "draft delete affected {affected} rows for id {id}"
+            )));
+        }
+        tx.commit().await?;
+        Ok(affected == 1)
     }
 }
 

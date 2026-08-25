@@ -622,27 +622,28 @@ remains outside this status milestone's completed surface.
 
 ## Milestone 12: Production Server - Draft and Repository Management
 
-**Status**: Not Started
+**Status**: In Progress — draft lifecycle complete on the compatibility line;
+repository/project/workspace catalog work remains
 
 ### Deliverables
 
-- [ ] Implement POST /api/v1/drafts
-- [ ] Implement GET /api/v1/drafts
-- [ ] Implement PUT /api/v1/drafts/{id}
-- [ ] Implement DELETE /api/v1/drafts/{id}
+- [x] Implement POST /api/v1/drafts
+- [x] Implement GET /api/v1/drafts and GET /api/v1/drafts/{id}
+- [x] Implement PUT /api/v1/drafts/{id}
+- [x] Implement DELETE /api/v1/drafts/{id}
 - [ ] Implement GET /api/v1/repos
 - [ ] Implement GET /api/v1/projects
 - [ ] Implement GET /api/v1/workspaces
 - [ ] Implement GET /api/v1/workspaces/{id}
-- [ ] Draft task persistence and retrieval
+- [x] Draft task persistence and retrieval
 - [ ] Repository catalog management
 
 ### Verification
 
-- [ ] Drafts created and persisted correctly
-- [ ] Drafts listed with complete metadata
-- [ ] Draft updates save incrementally
-- [ ] Draft deletion removes data completely
+- [x] Drafts created and persisted correctly
+- [x] Drafts listed with complete metadata
+- [x] Draft updates save incrementally without lost concurrent fields
+- [x] Draft deletion removes data completely
 - [ ] Repository listing returns indexed repositories
 - [ ] Project listing returns tenant-scoped projects
 - [ ] Workspace listing shows active workspaces
@@ -655,6 +656,11 @@ remains outside this status milestone's completed surface.
 - Workspace management tests
 - Data persistence tests ensuring durability
 - Concurrent draft editing tests
+
+Compatibility verification covers the authoritative legacy PostgreSQL catalog
+and non-owner request-role transaction context without serving-path DDL. That
+catalog has tenant scope only and no drafts RLS policy; the later team-scoped,
+signed-context/RLS cutover remains an explicitly unfinished platform milestone.
 
 ---
 

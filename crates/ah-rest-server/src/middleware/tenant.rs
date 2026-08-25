@@ -89,6 +89,16 @@ pub struct AuthenticatedTenantPrincipal {
 #[derive(Clone, Debug, Default)]
 pub struct RequestPrincipal(pub Option<Claims>);
 
+/// The real-hosted platform cell's non-owner request-role pool.
+///
+/// Product handlers that operate on legacy tenant tables extract this typed
+/// request extension instead of using `AppState::db`, which retains the
+/// migration-capable connection for old-base background services. Keeping this
+/// value typed prevents a hosted handler from silently falling back to the
+/// owner pool when the request-role wiring is absent.
+#[derive(Clone, Debug)]
+pub struct HostedRequestPool(pub sqlx::AnyPool);
+
 /// Configuration for the tenant middleware.
 #[derive(Clone)]
 pub struct TenantMiddlewareConfig {
@@ -141,6 +151,10 @@ pub async fn tenant_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
+    if let Some(pool) = config.hosted_request_pool.as_ref() {
+        req.extensions_mut().insert(HostedRequestPool(pool.clone()));
+    }
+
     // Skip tenant resolution for certain paths that don't require tenant context
     let path = req.uri().path();
     if is_tenant_exempt_path(path) {
@@ -777,7 +791,45 @@ impl IntoResponse for TenantError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::Router;
+    use axum::extract::Extension;
     use axum::http::Request as HttpRequest;
+    use axum::routing::get;
+    use tower::ServiceExt;
+
+    async fn require_hosted_request_pool(
+        Extension(_pool): Extension<HostedRequestPool>,
+    ) -> StatusCode {
+        StatusCode::NO_CONTENT
+    }
+
+    #[tokio::test]
+    async fn tenant_middleware_injects_the_typed_hosted_request_pool() {
+        let db = ah_local_db::Database::open_in_memory()
+            .await
+            .expect("open hosted-pool marker database");
+        let config = create_tenant_layer(TenantMiddlewareConfig {
+            deployment_mode: DeploymentMode::SingleUser,
+            auth_config: AuthConfig::default(),
+            hosted_platform: None,
+            hosted_request_pool: Some(db.pool().clone()),
+            sdk_tokens: None,
+        });
+        let app = Router::new().route("/api/v1/tasks", get(require_hosted_request_pool)).layer(
+            axum::middleware::from_fn_with_state(config, tenant_middleware),
+        );
+
+        let response = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/v1/tasks")
+                    .body(Body::empty())
+                    .expect("hosted pool probe request"),
+            )
+            .await
+            .expect("hosted pool probe response");
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
 
     // ==========================================================================
     // Unit Tests for Deployment Mode Detection

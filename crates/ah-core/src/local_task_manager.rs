@@ -14,6 +14,7 @@ use crate::db::DatabaseManager;
 use crate::task_manager::{
     PlanEntry, PlanEntryStatus, PreparedSession, SaveDraftResult, SessionEvent, TaskLaunchCommand,
     TaskLaunchParams, TaskLaunchResult, TaskManager, TaskStopResult,
+    agent_choices_from_persisted_draft,
 };
 use crate::task_manager_ipc::{BoxedIpcStream, IpcListener as TaskManagerListener};
 use crate::task_manager_wire::{TaskManagerMessage, portable_socket_path};
@@ -3173,16 +3174,11 @@ impl TaskManager for GenericLocalTaskManager {
         // Get draft tasks from the database
         match self.db_manager.list_drafts().await {
             Ok(draft_records) => {
-                let draft_tasks: Vec<TaskInfo> = draft_records
+                let draft_tasks = draft_records
                     .into_iter()
                     .map(|draft| {
-                        // Parse models JSON
-                        let models = serde_json::from_str::<Vec<ah_domain_types::AgentChoice>>(
-                            &draft.models,
-                        )
-                        .unwrap_or_default();
-
-                        TaskInfo {
+                        let models = agent_choices_from_persisted_draft(&draft.models)?;
+                        Ok::<_, String>(TaskInfo {
                             id: draft.id,
                             title: draft.description,
                             status: "draft".to_string(),
@@ -3191,11 +3187,17 @@ impl TaskManager for GenericLocalTaskManager {
                             created_at: draft.created_at,
                             models,
                             repository_id: draft.repository_id,
-                        }
+                        })
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>, _>>();
 
-                (draft_tasks, external_executions)
+                match draft_tasks {
+                    Ok(draft_tasks) => (draft_tasks, external_executions),
+                    Err(error) => {
+                        tracing::warn!(%error, "refusing malformed persisted draft list");
+                        (Vec::new(), external_executions)
+                    }
+                }
             }
             Err(e) => {
                 tracing::warn!("Failed to list drafts: {}", e);

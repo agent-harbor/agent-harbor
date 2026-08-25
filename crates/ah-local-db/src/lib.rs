@@ -353,6 +353,7 @@ pub use models::{
     // Draft types
     DraftRecord,
     DraftStore,
+    DraftTenantTransactionContext,
     FeedbackRequestFilter,
     FeedbackRequestId,
     FeedbackRequestRecord,
