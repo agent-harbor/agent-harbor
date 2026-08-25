@@ -17,6 +17,7 @@ use ah_lib_loader::AhLib;
 use ah_local_db::connection::Database;
 use ah_repo::VcsRepo;
 use ah_repo_providers::LocalProvider;
+use ah_starting_point::ShellPlatform;
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use crossterm::style::Stylize;
@@ -355,21 +356,68 @@ pub async fn run_repo_check(args: &RepoCheckArgs, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Detect common build systems and return an appropriate build command.
+/// Detect common build systems and return an appropriate build command for the
+/// **host** platform.
+///
+/// See [`detect_build_command_for`] for the platform-awareness contract; this
+/// wrapper simply targets the interpreter this binary will actually spawn.
+pub fn detect_build_command(repo_path: &std::path::Path) -> Option<String> {
+    detect_build_command_for(repo_path, ShellPlatform::host())
+}
+
+/// Detect common build systems and return a build command valid for
+/// `platform`'s command interpreter.
 ///
 /// Checks for the presence of well-known build system files in the given
-/// directory and returns a suitable shell command for building the project.
-/// Files are checked in order of specificity: more specialized build systems
-/// (Justfile) take priority over generic ones (Makefile).
+/// directory and returns a suitable command for building the project. Files are
+/// checked in order of specificity: more specialized build systems (Justfile)
+/// take priority over generic ones (Makefile).
 ///
-/// Returns `None` if no recognized build system is found.
-pub fn detect_build_command(repo_path: &std::path::Path) -> Option<String> {
+/// # Why this is platform-aware
+///
+/// The command produced here is written into the repository's
+/// `starting-point.build-command`, and is later executed by the platform's
+/// native command interpreter (`sh -c` on Unix, `%ComSpec% /C` on Windows —
+/// see [`ah_starting_point::build_shell`]). Emitting POSIX shell syntax
+/// unconditionally therefore produces a command that cannot run on the machine
+/// that just generated it:
+///
+/// - `make -j$(nproc)` — `$(...)` is POSIX command substitution and `nproc` is
+///   GNU coreutils. `cmd.exe` passes `$(nproc)` through **literally**, so make
+///   receives `-j$(nproc)` and fails with *"the '-j' option requires a positive
+///   integer argument"*. `%NUMBER_OF_PROCESSORS%` is the cmd-native equivalent
+///   and is always set by Windows.
+/// - `./gradlew build` — the POSIX launcher script. Windows uses the
+///   `gradlew.bat` sibling Gradle generates next to it, and `cmd.exe` does not
+///   accept a `./` prefix (`'.' is not recognized as an internal or external
+///   command`). The `.\` prefix is used rather than a bare name so the command
+///   also works where `NoDefaultCurrentDirectoryInExePath` is set, which
+///   removes the current directory from `cmd.exe`'s executable search.
+///
+/// `cargo build`, `npm ci && npm run build`, `just build`, and
+/// `cmake --build build` are already valid under both interpreters (`&&` is a
+/// `cmd.exe` operator too), so they are platform-independent.
+///
+/// A project that would rather write one POSIX command for every platform can
+/// point `command-execution-shell-windows` at a POSIX shell instead; the point
+/// of this function is that a freshly initialised repository works *without*
+/// that step.
+pub fn detect_build_command_for(
+    repo_path: &std::path::Path,
+    platform: ShellPlatform,
+) -> Option<String> {
+    let windows = platform == ShellPlatform::Windows;
+
     // Check in order of specificity -- more specialized build systems first.
     if repo_path.join("Justfile").exists() || repo_path.join("justfile").exists() {
         return Some("just build".to_string());
     }
     if repo_path.join("Makefile").exists() || repo_path.join("makefile").exists() {
-        return Some("make -j$(nproc)".to_string());
+        return Some(if windows {
+            "make -j%NUMBER_OF_PROCESSORS%".to_string()
+        } else {
+            "make -j$(nproc)".to_string()
+        });
     }
     if repo_path.join("Cargo.toml").exists() {
         return Some("cargo build".to_string());
@@ -381,7 +429,11 @@ pub fn detect_build_command(repo_path: &std::path::Path) -> Option<String> {
         return Some("cmake --build build".to_string());
     }
     if repo_path.join("build.gradle").exists() || repo_path.join("build.gradle.kts").exists() {
-        return Some("./gradlew build".to_string());
+        return Some(if windows {
+            r".\gradlew.bat build".to_string()
+        } else {
+            "./gradlew build".to_string()
+        });
     }
     None
 }
@@ -1432,5 +1484,122 @@ build={{DETECTED_BUILD_COMMAND}}
             "Justfile should take priority over Makefile, got: {:?}",
             cmd9
         );
+    }
+
+    /// Create a temp dir containing a single marker file, for detection tests.
+    fn repo_with(marker: &str) -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join(marker), "").unwrap();
+        dir
+    }
+
+    /// A detected Makefile command must be runnable by the interpreter that
+    /// will actually run it.
+    ///
+    /// `make -j$(nproc)` is POSIX-only twice over: `$(...)` is command
+    /// substitution and `nproc` is GNU coreutils. `cmd.exe` passes `$(nproc)`
+    /// through **literally** (verified on Windows: GNU Make replies *"the '-j'
+    /// option requires a positive integer argument"* and exits 2), while
+    /// `make -j%NUMBER_OF_PROCESSORS%` expands and succeeds. Before this fix the
+    /// same POSIX string was emitted on every platform, so `ah repo init` on
+    /// Windows wrote a `build-command` that could never build.
+    #[test]
+    fn makefile_detection_is_valid_for_the_interpreter_that_runs_it() {
+        let dir = repo_with("Makefile");
+
+        let posix = detect_build_command_for(dir.path(), ShellPlatform::Posix).unwrap();
+        assert_eq!(posix, "make -j$(nproc)");
+
+        let windows = detect_build_command_for(dir.path(), ShellPlatform::Windows).unwrap();
+        assert_eq!(windows, "make -j%NUMBER_OF_PROCESSORS%");
+        assert!(
+            !windows.contains("$("),
+            "cmd.exe has no command substitution, so `$(...)` would reach make literally: {windows}"
+        );
+        assert!(
+            !windows.contains("nproc"),
+            "`nproc` is GNU coreutils and is not present on a stock Windows host: {windows}"
+        );
+    }
+
+    /// A detected Gradle command must name the launcher that exists on the
+    /// platform and invoke it the way that platform's interpreter can.
+    ///
+    /// Gradle generates both `gradlew` (POSIX) and `gradlew.bat` (Windows).
+    /// `cmd.exe` cannot run `./gradlew`: verified on Windows, it reports
+    /// *"'.' is not recognized as an internal or external command"*. The `.\`
+    /// prefix is required rather than a bare `gradlew.bat`, because a host with
+    /// `NoDefaultCurrentDirectoryInExePath` set drops the current directory from
+    /// `cmd.exe`'s search path (also verified: bare `gradlew.bat` failed,
+    /// `.\gradlew.bat` succeeded).
+    #[test]
+    fn gradle_detection_names_the_launcher_that_exists_on_the_platform() {
+        for marker in ["build.gradle", "build.gradle.kts"] {
+            let dir = repo_with(marker);
+
+            let posix = detect_build_command_for(dir.path(), ShellPlatform::Posix).unwrap();
+            assert_eq!(posix, "./gradlew build", "{marker}");
+
+            let windows = detect_build_command_for(dir.path(), ShellPlatform::Windows).unwrap();
+            assert_eq!(windows, r".\gradlew.bat build", "{marker}");
+            assert!(
+                !windows.starts_with("./"),
+                "cmd.exe rejects a `./` prefix: {windows}"
+            );
+        }
+    }
+
+    /// Commands that are already valid under both interpreters must stay
+    /// byte-identical across platforms, so a repository's `build-command` does
+    /// not gratuitously differ between checkouts. `&&` is a `cmd.exe` operator
+    /// as well as a POSIX shell one, so the npm command needs no split.
+    #[test]
+    fn platform_independent_build_systems_produce_identical_commands() {
+        for (marker, expected) in [
+            ("Justfile", "just build"),
+            ("Cargo.toml", "cargo build"),
+            ("package.json", "npm ci && npm run build"),
+            ("CMakeLists.txt", "cmake --build build"),
+        ] {
+            let dir = repo_with(marker);
+            for platform in [ShellPlatform::Posix, ShellPlatform::Windows] {
+                assert_eq!(
+                    detect_build_command_for(dir.path(), platform).as_deref(),
+                    Some(expected),
+                    "{marker} on {platform:?}"
+                );
+            }
+        }
+    }
+
+    /// The host wrapper really does target the host, so `ah repo init` writes a
+    /// command the machine it ran on can execute.
+    #[test]
+    fn host_detection_matches_the_host_platform() {
+        let dir = repo_with("Makefile");
+        assert_eq!(
+            detect_build_command(dir.path()),
+            detect_build_command_for(dir.path(), ShellPlatform::host())
+        );
+        if cfg!(windows) {
+            assert_eq!(
+                detect_build_command(dir.path()).as_deref(),
+                Some("make -j%NUMBER_OF_PROCESSORS%")
+            );
+        } else {
+            assert_eq!(
+                detect_build_command(dir.path()).as_deref(),
+                Some("make -j$(nproc)")
+            );
+        }
+    }
+
+    /// No recognised build system stays `None` on every platform.
+    #[test]
+    fn unrecognised_repository_detects_nothing_on_any_platform() {
+        let dir = tempfile::TempDir::new().unwrap();
+        for platform in [ShellPlatform::Posix, ShellPlatform::Windows] {
+            assert!(detect_build_command_for(dir.path(), platform).is_none());
+        }
     }
 }
