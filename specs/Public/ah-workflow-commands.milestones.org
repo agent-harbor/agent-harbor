@@ -6042,16 +6042,34 @@ The reviewer prompt is now =review-agents/Shared-Review-Harness.md= with
 =workflows/milestone-execution/review.md= as its ROLE section — the same
 composition =build_reviewer_prompt_with_context= performs for =ah review=.
 
-**NAMED BLOCKER, not worked around:** the loop can PREPARE a reviewer's
-isolated workspace but cannot place the agent PROCESS in it.
-=POST /api/v1/tasks/{id}/sub-sessions= has no per-session workspace field —
-=crates/ah-rest-server/src/handlers/sdk.rs= derives every sub-session's
-workspace from =task.workspace_path= — so the loop tells the reviewer where its
-workspace and branch are (=reviewerWorkspaceBriefing=) rather than setting its
-cwd the way =ah review='s native launcher does. Closing this needs a
-=workspacePath= on the sub-session spawn contract; until then the isolated
-mode's separation rests on the reviewer obeying its briefing, and that is
-stated in the module header rather than assumed.
+**NAMED BLOCKER — CORRECTED.** The loop briefs a reviewer on where its
+workspace is rather than placing the process there, and M33 recorded the cause
+as "=POST /api/v1/tasks/{id}/sub-sessions= has no per-session workspace field".
+That reading of the contract is too narrow, and the correction was found by
+asking whether the REST API lets a caller name a parent session.
+
+It does, and =spawnSession= indeed cannot vary the workspace —
+=handlers/sdk.rs= resolves it as =task.workspace_path=, falling back to a
+TEMPLATE session's mount path, and =parent_session_ids= feeds only
+=register_parent_session=, i.e. the session DAG.
+
+But =POST /api/v1/sessions/{id}/branch= already does the whole job:
+
+: let snapshot = resolve_branch_snapshot(state, tenant_ctx, parent_session_id, &request)?;
+: let workspace_path = child_workspace_path(&parent.session.workspace.mount_path, &child_session_id)?;
+: state.agentfs_snapshots.materialize_snapshot(&snapshot.id, &workspace_path)?;
+: let branch = state.agentfs_snapshots.create_branch(CreateAgentFsBranch { from_snapshot: snapshot.id, .. });
+
+A snapshot resolved from the named parent, a DISTINCT child workspace path, the
+snapshot materialised into it, and an AgentFS branch — created together with the
+session, so the process lands there instead of being told about it. It is in
+=SDK_CAPABILITIES= (=handlers/sdk.rs:56=) and exposed as
+=sdk.branchSession(sessionId, request)= in =js-libs/sdk=.
+
+M33 built its isolation through the =ah= CLI instead and never reached for it,
+so what it hit was the limit of ONE endpoint rather than of the contract. No new
+field is needed. The remaining work is to create reviewer sessions through
+=branchSession= rather than =spawnSession=, which M34 carries.
 
 *** Deliverables
 - [X] =--working-copy= CHANGES behaviour rather than being printed. In-place ⇒ one active reviewer session at a time; isolated ⇒ snapshot once, branch per reviewer
@@ -6115,3 +6133,49 @@ the loop's header claim that reviewers do not edit, which is a description of
 this defect rather than of the design. The snapshot-and-branch machinery this
 milestone builds for reviewers is most of what a future =--parallel= would
 need, so the two are related — M33 first, then reconsider.
+
+** M34: a reviewer is branched, not briefed
+:PROPERTIES:
+:status: planned
+:depends_on: M33
+:END:
+
+M33 gave milestone reviewers their own workspaces and their own branches, but
+it prepares them through the =ah= CLI and then TELLS the reviewer where its
+workspace is. Isolation therefore rests on the reviewer reading its briefing
+and obeying it, which is advisory separation where the spec asks for enforced
+separation.
+
+M33 recorded the cause as a missing per-session workspace field on
+=POST /api/v1/tasks/{id}/sub-sessions=. That is true of =spawnSession= and
+false of the contract. =POST /api/v1/sessions/{id}/branch= already resolves a
+snapshot from a NAMED PARENT SESSION, computes a distinct child workspace path,
+materialises the snapshot into it and creates the branch — all while creating
+the session, so the agent process starts there rather than being asked to go
+there. It is already in =SDK_CAPABILITIES= and already exposed as
+=sdk.branchSession= in =js-libs/sdk=.
+
+So no contract change is needed. What is needed is for the reviewer fan-out to
+use the endpoint that was built for this.
+
+*** Deliverables
+- [ ] Reviewer sessions in the isolated mode are created with =branchSession=, so the agent process starts in its own workspace rather than being briefed about one
+- [ ] =reviewerWorkspaceBriefing= stops being the isolation mechanism. If it survives at all it is a convenience for the reviewer's own orientation, and the module header says so
+- [ ] The snapshot is still taken ONCE before any reviewer starts; =branchSession= resolves each child from that same snapshot rather than each reviewer snapshotting its own
+- [ ] The CLI path (=ah snapshot create= / =ah branch create=) is retired where =branchSession= now covers it, or the reason both exist is recorded. Two ways to branch a reviewer is the duplicated-rule defect this campaign has closed seven times
+- [ ] =ah review merge= still merges the resulting branches — the merge algorithm stays where it is, and this milestone changes only how the branches come to exist
+
+*** Verification
+- [ ] Test: a reviewer session created in isolated mode reports a workspace path DIFFERENT from the task's, read from the session record rather than from the prompt. It must fail before the fix — today every sub-session's workspace is =task.workspace_path=
+- [ ] Test: a reviewer that ignores its briefing entirely still cannot write into a sibling's workspace, because it was never in one. This is the assertion that distinguishes enforced from advisory isolation and is the milestone's point
+- [ ] Test: N reviewers branch from ONE snapshot, asserted on the snapshot id each branch records
+- [ ] Test: the interference case from M33 still holds — two reviewers fixing concurrently both land after the merge
+- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+
+*** Implementation Details
+The lesson worth keeping is why M33 missed this: it read =spawnSession='s
+contract, found no workspace field, and concluded the CONTRACT lacked one. The
+capability was one endpoint away and already allowlisted. A "the API cannot do
+X" finding should be checked against the whole surface before it becomes a
+blocker, because the cost of being wrong is building a second mechanism beside
+the one that already works — which is what happened here.
