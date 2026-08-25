@@ -8086,14 +8086,28 @@
       },
       "SessionBranchRequest": {
         "type": "object",
-        "description": "Request body for `POST /api/v1/sessions/{id}/branch`.\n\nAccepts stable persisted fork references. M12 adds the sibling\n`/session-branch` endpoint with timestamp and moment resolution while this\nM10 route remains supported for existing clients.",
+        "description": "Request body for `POST /api/v1/sessions/{id}/branch`.\n\nAccepts stable persisted fork references. M12 adds the sibling\n`/session-branch` endpoint with timestamp and moment resolution while this\nM10 route remains supported for existing clients.\n\n# Two callers, two obligations (M35)\n\nThis request is now sent by two kinds of caller and they are NOT the same\nrequest:\n\n- a HUMAN forking a session timeline, holding ordinary REST authority. That\n  is the job the endpoint was built for: `{snapshotId | momentId, name,\n  injectedMessage}` and nothing else. It names no role and consumes no\n  budget, because it is not admitting work into a task — it is opening a\n  fork of a timeline someone is inspecting.\n- a LOOP admitting work into a task's envelope, holding a task-scoped SDK\n  token. M34 routed reviewer creation here, and an endpoint that gains a\n  caller gains that caller's obligations: the envelope fields below are\n  REQUIRED of it, and the server admits it through the same per-task lock and\n  spend ceiling `spawnSession` uses.\n\nThe discriminator is the CREDENTIAL, not the body. Keying it on \"did the\ncaller fill in `role`\" would make the ceiling escapable by omitting a field,\nwhich is not a check.",
         "properties": {
+          "agent": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The agent this branched session runs.\n\nREQUIRED of an SDK caller (directly, through `tier`, or through the\ndeployment's `execution.default-agent`) and never inherited from the\nparent session. Inheriting is a default wearing a different name, and\nM22's rule is that a silent default must fail loudly."
+          },
           "injectedMessage": {
             "type": [
               "string",
               "null"
             ],
             "description": "Optional prompt/message injected into the child session."
+          },
+          "metadata": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Caller-owned bookkeeping recorded on the child session's labels, the\nsame field and the same handling as `spawnSession`'s."
           },
           "momentId": {
             "type": [
@@ -8109,12 +8123,42 @@
             ],
             "description": "Optional human-readable child session/branch name."
           },
+          "outputRepairAttempts": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "How many rejected submissions this session may make before it fails.",
+            "minimum": 0
+          },
+          "outputSchema": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The shape this session's result must have\n(`Task-Orchestration-SDK.md` §\"Structured results\")."
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What this branched session IS, in the task-graph vocabulary\n(`implementation`, `reviewer`, …).\n\nREQUIRED of an SDK caller and REFUSED from a human timeline fork. It is\nwhat the spend ceiling is checked against — `role_estimate_tokens` — so a\nbranch without one cannot be admitted, only guessed at."
+          },
           "snapshotId": {
             "type": [
               "string",
               "null"
             ],
             "description": "Persisted AgentFS snapshot ID or `ah1s:` content identifier to fork from."
+          },
+          "tier": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Which class of agent this work deserves, resolved through the task's\n`agents[]`. A caller names either this or `agent`, never both."
           }
         }
       },

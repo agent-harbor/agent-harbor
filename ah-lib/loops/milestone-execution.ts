@@ -524,6 +524,11 @@ async function runReviewRound(
   if (execution.isolated) {
     prepared = await prepareReviewRound({
       workspace: ctx.workspace,
+      // The SAME `--agent` the in-place branch below passes to `spawnSession`.
+      // A branched reviewer names its agent rather than inheriting the task's
+      // (M35), so the two paths now read from one source instead of one reading
+      // the flag and the other silently reading the task.
+      agent: ctx.agent,
       runDir,
       workingCopy: execution.workingCopy,
       label,

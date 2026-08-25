@@ -5699,12 +5699,36 @@ export interface CreateAgentFsBranchRequest {
   sessionId?: string;
 }
 
+/**
+ * `POST /api/v1/sessions/{id}/branch`.
+ *
+ * Two kinds of caller send this and they are not the same request (M35). A
+ * HUMAN forking a session timeline — ordinary REST authority — sends only the
+ * first five fields: it names no role and the spend ceiling cannot refuse it.
+ * A LOOP admitting work into a task's envelope — a task-scoped SDK token —
+ * MUST send `role` and must name its agent (directly or through `tier`), and is
+ * admitted through the same per-task lock and ceiling `spawnSession` uses. The
+ * server discriminates on the credential, not on which fields are present.
+ */
 export interface SessionBranchRequest {
   snapshotId?: string;
   momentId?: string;
   name?: string;
   injectedMessage?: string;
   prompt?: string;
+  /** Required of an SDK caller; refused from a human timeline fork. */
+  role?: string;
+  /**
+   * The agent this branch runs. Never inherited from the parent session: a
+   * branch that names none is REFUSED, because inheriting is a default wearing
+   * a different name.
+   */
+  agent?: string | Record<string, unknown>;
+  /** Resolved through the task's `agents[]`. Names either this or `agent`. */
+  tier?: string;
+  metadata?: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
+  outputRepairAttempts?: number;
 }
 
 export interface SessionBranchResponse {

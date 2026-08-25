@@ -76,6 +76,15 @@ interface SessionRecord {
   /** For a branched session, the snapshot the branch recorded. */
   snapshotId?: string;
   parentSessionId?: string;
+  /**
+   * The agent this session's record names.
+   *
+   * Recorded for a BRANCHED session because that is the whole of M35's second
+   * half: pre-M35 the server ran `parent.session.agent` and the request had
+   * nowhere to say otherwise, so a loop's `--agent` reached its spawned
+   * reviewers and silently did not reach its branched ones.
+   */
+  agent?: string;
 }
 
 /** Every session the loop created, through either endpoint, in order. */
@@ -84,7 +93,13 @@ const sessions: SessionRecord[] = [];
 const finished = new Set<string>();
 const failures = new Map<string, Error>();
 /** Every `branchSession` request body, so the snapshot each branch named is visible. */
-const branchRequests: Array<{ parentSessionId: string; snapshotId?: string; name?: string }> = [];
+const branchRequests: Array<{
+  parentSessionId: string;
+  snapshotId?: string;
+  name?: string;
+  role?: string;
+  agent?: string;
+}> = [];
 /** The high-water mark of simultaneously-active reviewer sessions. */
 let activeReviewers = 0;
 let peakReviewers = 0;
@@ -238,15 +253,37 @@ vi.mock('@agent-harbor/sdk', () => ({
     // record names, so the process starts there.
     branchSession: async (
       parentSessionId: string,
-      request: { snapshotId?: string; name?: string; injectedMessage?: string },
+      request: {
+        snapshotId?: string;
+        name?: string;
+        injectedMessage?: string;
+        role?: string;
+        agent?: string;
+      },
     ) => {
       branchRequests.push({
         parentSessionId,
         ...(request.snapshotId !== undefined ? { snapshotId: request.snapshotId } : {}),
         ...(request.name !== undefined ? { name: request.name } : {}),
+        ...(request.role !== undefined ? { role: request.role } : {}),
+        ...(request.agent !== undefined ? { agent: request.agent } : {}),
       });
       if (!request.snapshotId || !snapshots.has(request.snapshotId)) {
         throw new Error('snapshotId or momentId is required');
+      }
+      // M35: a caller holding a task-scoped SDK token is admitting WORK into
+      // the task's envelope, and owes what `spawnSession` owes. Scripted as the
+      // server's two refusals rather than as tolerance, because tolerance here
+      // is what let the pre-M35 loop branch reviewers that named neither and
+      // have every assertion in this file still pass.
+      if (!request.role) {
+        throw new Error('a branch that admits work into a task must name its `role`');
+      }
+      if (!request.agent) {
+        throw new Error(
+          'this branched session names no agent: refusing rather than resolving it to the ' +
+            "parent session's",
+        );
       }
       const id = `branch-session-${sessions.length + 1}`;
       // `materialize_snapshot` is a recursive copy into a fresh directory, so
@@ -259,11 +296,13 @@ vi.mock('@agent-harbor/sdk', () => ({
       git(workspacePath, ['reset', '--hard', snapshots.get(request.snapshotId)!]);
       const record: SessionRecord = {
         id,
-        role: 'reviewer',
+        role: request.role,
         prompt: request.injectedMessage ?? '',
         workspacePath,
         snapshotId: request.snapshotId,
         parentSessionId,
+        // The agent the REQUEST named — never the parent session's.
+        agent: request.agent,
       };
       sessions.push(record);
       // The child session is created ALREADY RUNNING — the executor picks a
@@ -616,6 +655,30 @@ describe('a reviewer is branched, not briefed', () => {
     const firstReviewerAt = trace.findIndex(line => line.startsWith('spawn reviewer'));
     expect(snapshotAt).toBeGreaterThanOrEqual(0);
     expect(snapshotAt).toBeLessThan(firstReviewerAt);
+  });
+
+  // M35. The round is run with `--agent codex` while the fixture's default
+  // (and, in a real deployment, the TASK's) is `claude`, so "ran what the loop
+  // named" and "ran what the parent session was running" are different
+  // observations. Pre-M35 `branchSession` had no `agent` field at all and the
+  // server ran `parent.session.agent`, so this case could not even be
+  // expressed — which is exactly why the defect survived M14's and M22's
+  // sweeps: on `ah implement` the two agents coincided.
+  it('runs branched reviewers as the agent the loop NAMED, not the parent session’s', async () => {
+    const ctx = await implementContextFromArgs(
+      args({ reviewers: '2', 'working-copy': 'worktree', agent: 'codex' }),
+    );
+
+    await runMilestone(ctx, ctx.selected[0]);
+
+    expect(branchRequests).toHaveLength(2);
+    for (const request of branchRequests) {
+      expect(request.role).toBe('reviewer');
+      expect(request.agent).toBe('codex');
+    }
+    // And the SESSION RECORDS say so, which is the only reading that could not
+    // have come from the prompt.
+    expect(new Set(reviewers().map(session => session.agent))).toEqual(new Set(['codex']));
   });
 
   it("puts a reviewer's fix on its own branch as a commit", async () => {

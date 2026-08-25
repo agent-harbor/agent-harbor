@@ -90,6 +90,30 @@
  * reviewer committed onto is the child's business; where those commits land in
  * the campaign repository is ours.
  *
+ * ## A branched reviewer is INSIDE the campaign's envelope (M35)
+ *
+ * M34 left a named blocker here: `SessionBranchRequest` was
+ * `{snapshotId, momentId, name, injectedMessage}` and the handler took no
+ * admission lock and consulted no budget, so a branched reviewer ran
+ * `parent.session.agent` and spent outside the task's ceiling. Both are closed,
+ * and closed at the SERVER rather than by convention here — the request now
+ * carries `role` and `agent`, and a caller holding a task-scoped SDK token is
+ * routed through the same per-task admission lock and spend check
+ * `spawnSession` uses (`handlers/sessions.rs`, `resolve_branch_envelope`).
+ *
+ * Two consequences for this module, both deliberate:
+ *
+ * 1. {@link PrepareReviewRoundOptions.agent} is REQUIRED. A branch that names
+ *    no agent is refused rather than inheriting its parent's, because
+ *    inheriting is a default wearing a different name — and a loop whose
+ *    `--agent` differed from its task's would otherwise have reviewed as the
+ *    TASK's agent with nothing in any report able to say so.
+ * 2. A round can now be REFUSED for want of budget, with `429`. That is not a
+ *    regression: it is the campaign's declared ceiling reaching the reviewers
+ *    it always covered on paper. The existing fallback handles it the same way
+ *    it handles any branch failure — reclaim what was prepared and review
+ *    sequentially in place.
+ *
  * ## Why the snapshot is still taken through the CLI
  *
  * `POST /sessions/{id}/branch` requires a `snapshotId` (or a `momentId` that
@@ -294,6 +318,18 @@ export function writeReviewManifest(round: PreparedReviewRound): string {
 export interface PrepareReviewRoundOptions {
   /** The campaign's working copy — the tree the reviewers branch FROM. */
   workspace: string;
+  /**
+   * The agent every reviewer of this round runs — `--agent`, as the operator
+   * spelled it.
+   *
+   * REQUIRED, and required for the same reason `spawnSession`'s reviewers name
+   * it (M14): a branch that names no agent is REFUSED by the server rather than
+   * resolved to its parent's (M35). Under M34 this argument did not exist and
+   * the branched reviewers silently ran the TASK's agent — which agreed with
+   * `--agent` for `ah implement` and would have disagreed the moment a loop
+   * passed a different one, with nothing in any report able to say so.
+   */
+  agent: string;
   /** Where the manifest, prompts and reports for this round live. */
   runDir: string;
   /** `--working-copy`, already resolved. */
@@ -336,7 +372,18 @@ export interface PrepareReviewRoundOptions {
 export async function prepareReviewRound(
   options: PrepareReviewRoundOptions,
 ): Promise<PreparedReviewRound | null> {
-  const { workspace, runDir, workingCopy, label, reportFiles, prompts } = options;
+  const { workspace, agent, runDir, workingCopy, label, reportFiles, prompts } = options;
+  if (!agent || !agent.trim()) {
+    // Refused HERE as well as at the server, because the server's refusal
+    // arrives after the round's one snapshot has already been taken and the
+    // caller's answer to a failed branch is to fall back to sequential in-place
+    // review — which would silently turn "nobody named an agent" into "the
+    // isolation feature does not work".
+    throw new Error(
+      'an isolated review round must name the agent its reviewers run: a branched session ' +
+        "that names none is refused rather than inheriting its parent's",
+    );
+  }
 
   let baseCommit: string;
   try {
@@ -405,10 +452,19 @@ export async function prepareReviewRound(
     const reviewer = `reviewer-${index + 1}`;
     const taskBranch = `${label}-${reviewer}`;
     try {
+      // `role` and `agent` are what make this a branch that ADMITS WORK rather
+      // than a human forking a timeline (M35). The server checks the round
+      // against the task's spend ceiling under its per-task admission lock —
+      // the same check `spawnSession` gets — so a reviewer that does not fit
+      // the campaign's budget is refused here rather than quietly spending
+      // outside it.
       const branched = (await sdk.branchSession(parentSessionId, {
         snapshotId,
         name: taskBranch,
         injectedMessage: prompts[index],
+        role: 'reviewer',
+        agent,
+        metadata: { reviewer: index + 1, label },
       })) as Record<string, unknown>;
       const execPath = branched.workspaceMount ?? branched.workspace_mount;
       if (typeof execPath !== 'string' || !execPath) {

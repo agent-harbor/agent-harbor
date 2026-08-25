@@ -883,11 +883,15 @@ pub async fn handle_session_command(
                 .rest_client()
                 .branch_session(
                     &args.session_id,
+                    // `ah session branch` is the HUMAN timeline fork: it holds
+                    // REST authority, not a task-scoped SDK token, so it names
+                    // no role and consumes no budget (M35).
                     &SessionBranchRequest {
                         snapshot_id: args.snapshot_id,
                         moment_id: args.moment_id,
                         name: args.name,
                         injected_message: args.injected_message,
+                        ..SessionBranchRequest::default()
                     },
                 )
                 .await?;

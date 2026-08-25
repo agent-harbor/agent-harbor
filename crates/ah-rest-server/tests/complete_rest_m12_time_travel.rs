@@ -571,6 +571,7 @@ async fn e2e_complete_rest_m12_time_travel_and_branch() -> anyhow::Result<()> {
                 moment_id: Some(midpoint_moment_id),
                 name: Some("m12-legacy-compatible-child".to_string()),
                 injected_message: None,
+                ..SessionBranchRequest::default()
             },
         )
         .await?;
