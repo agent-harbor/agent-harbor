@@ -9,6 +9,11 @@
 # The two tracks are generated CONCURRENTLY, which is what per-role playback
 # cursors are for: each role answers from its own position, so two requests in
 # flight at once cannot consume each other's turn.
+#
+# Each track plan is gated through `ah milestone check` on its own — the master
+# file is a coordination stub with no milestones and is not gated — so both
+# answers below carry the full `* Document` / `* Introduction` drawers and a
+# `description:` on every verification entry.
 
 name: plan-tracks
 description: One plan per parallel track plus the master file
@@ -35,8 +40,18 @@ timeline:
 
               * Document
                 :PROPERTIES:
+                :next_steps: Begin M0
+                :last_updated: 2026-08-15
                 :current_milestone: M0
                 :END:
+
+              * Introduction
+                :PROPERTIES:
+                :initiative_goals: Stand up the task manager's server side
+                :related_specs: None
+                :END:
+
+                The backend track owns the service, its storage and its API.
 
               * Milestones
 
@@ -50,6 +65,7 @@ timeline:
 
               *** Verification
                   - test_name: backend_builds
+                    description: the service skeleton builds and starts
                     status: pending
 
   - role: frontend
@@ -65,8 +81,18 @@ timeline:
 
               * Document
                 :PROPERTIES:
+                :next_steps: Begin M0
+                :last_updated: 2026-08-15
                 :current_milestone: M0
                 :END:
+
+              * Introduction
+                :PROPERTIES:
+                :initiative_goals: Stand up the task manager's client side
+                :related_specs: None
+                :END:
+
+                The frontend track owns the app shell, its views and its state.
 
               * Milestones
 
@@ -80,4 +106,5 @@ timeline:
 
               *** Verification
                   - test_name: frontend_builds
+                    description: the app shell builds and renders
                     status: pending

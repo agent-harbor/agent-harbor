@@ -285,6 +285,16 @@ pub struct PlanNewArgs {
     /// produced from not-yet-converged inputs.
     #[arg(long = "skip-gate")]
     pub skip_gate: bool,
+
+    /// Do not run `ah milestone check` on the generated plan.
+    ///
+    /// By default `ah plan` gates its own output through the same check every
+    /// consumer of a plan runs, and exits non-zero if the gate refuses — the
+    /// plan is still written, so it can be repaired, but the command does not
+    /// report success on a file its own tooling rejects. Use this only when the
+    /// `ah` on PATH is not the binary whose format the plan targets.
+    #[arg(long = "no-gate")]
+    pub no_gate: bool,
 }
 
 impl PlanNewArgs {
@@ -755,6 +765,9 @@ impl PlanNewArgs {
         }
         if self.skip_gate {
             args.push("--skip-gate".to_string());
+        }
+        if self.no_gate {
+            args.push("--no-gate".to_string());
         }
         for word in &self.description {
             args.push(word.clone());
@@ -1933,6 +1946,7 @@ mod tests {
             force: false,
             auto_answer: None,
             skip_gate: false,
+            no_gate: false,
         };
 
         let result = plan.prompt_goal_via_editor();
@@ -1993,6 +2007,7 @@ mod tests {
             force: false,
             auto_answer: None,
             skip_gate: false,
+            no_gate: false,
         };
 
         let result = plan.prompt_goal_via_editor();

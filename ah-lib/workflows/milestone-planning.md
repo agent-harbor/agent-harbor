@@ -114,18 +114,69 @@ the next. Every milestone must leave the project in a working, tested state.
 
 Generate {{MILESTONE_COUNT}} milestones as an org-mode `.milestones.org` file.
 
-Use the format from `ah-lib/specs/Milestones-Files.md`. Don't worry about
-getting every org-mode formatting detail perfect — a follow-up pass will
-clean up structural issues. Focus your effort on the testing strategy and
-milestone decomposition.
+Use the format from `ah-lib/specs/Milestones-Files.md`. Get the structural
+requirements listed below exactly right — they are checked by
+`ah milestone check`, which the generating command runs on your answer before
+it reports success. Everything else (prose style, indentation depth, ordering
+inside a section) can be cleaned up by a follow-up pass, so spend your effort
+on the testing strategy and the milestone decomposition.
 
-Key structural requirements:
+Key structural requirements. These are not stylistic — `ah milestone check`
+runs `ah lint` over what you produce and REFUSES a file that breaks any of
+them, so a plan that misses one is a plan no campaign can execute:
 
-- `#+TITLE:` at the top
-- `* Document` section with properties (next_steps, current_milestone, executive_summary)
+- `#+TITLE:` at the top, ending in the word `Milestones`
+- `* Document` section with a `:PROPERTIES:` drawer containing **all** of
+  `:next_steps:`, `:last_updated:` and `:current_milestone:`.
+  `:last_updated:` must be exactly `{{TODAY}}` in `YYYY-MM-DD` form —
+  an invented date is a hard lint error. `:executive_summary:` is optional.
+- `* Introduction` section with a `:PROPERTIES:` drawer containing **both**
+  `:initiative_goals:` and `:related_specs:`. This section is required; a plan
+  without it is refused even when every milestone in it is perfect.
 - `* Milestones` section with `** M0:`, `** M1:`, etc.
+- Each milestone carries a `:PROPERTIES:` drawer with `:status:`, whose value
+  must be one of `planned`, `in_progress`, `partially_completed`, `completed`,
+  `blocked`. A newly generated plan is `planned` throughout.
 - Each milestone has `*** Deliverables` (checkbox items) and `*** Verification`
 - Verification entries should name specific, greppable tests
+- Do **not** use the top-level headings `* Overview`, `* Approach`,
+  `* Timeline`, `* Dependencies` or `* Future Work`. They are natural to write
+  and every one of them is rejected by the linter. Put that content in the
+  milestone's own `*** Implementation Details` or `*** Notes` subsection.
+
+A minimal conforming skeleton:
+
+```org
+#+TITLE: <Project> Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Begin M0
+  :last_updated: {{TODAY}}
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: <what this plan is for>
+  :related_specs: <spec paths, or None>
+  :END:
+
+* Milestones
+
+** M0: <name>
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] <deliverable>
+
+*** Verification
+    - test_name: <greppable_test_name>
+      description: <what it proves>
+      status: pending
+```
 
 ### Deliverables must trace back to the catalog
 

@@ -47,6 +47,7 @@ planWorkflow.addOption('--related-spec <path>', 'Related spec (repeatable)', { r
 planWorkflow.addOption('--directory <dir>', 'Output directory');
 planWorkflow.addOption('--force', 'Force overwrite');
 planWorkflow.addOption('--skip-gate', 'Bypass the build-from-scratch phase gate');
+planWorkflow.addOption('--no-gate', 'Do not run `ah milestone check` on the generated plan');
 
 // The refinement lifecycle's surface, declared once for all three domains. The
 // three names skipped are ones the generation pipeline already owns.
@@ -106,6 +107,10 @@ for (const spec of (args.relatedSpec as string[] | undefined) ?? []) {
 if (args.directory) forwarded.push(`--directory=${args.directory}`);
 if (args.force) forwarded.push('--force');
 if (args.skipGate) forwarded.push('--skip-gate');
+// Declared only in its negative form, so commander defaults the key to true —
+// the same tri-state as `--no-final-review` above. Testing truthiness here
+// would forward the flag on every run.
+if (args.gate === false) forwarded.push('--no-gate');
 
 // Every flag in the shared table is forwarded by the shared forwarder — including
 // the four this router DECLARES itself. Skipping a declaration is about who owns

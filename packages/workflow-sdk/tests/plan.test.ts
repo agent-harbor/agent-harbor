@@ -73,14 +73,43 @@ describe('stripCodeFences', () => {
   });
 });
 
+// M31. These fixtures used to be six headings with no drawers at all, and
+// `validateMilestonesOutput` called that "structurally complete" — while
+// `ah milestone check`, the gate every consumer of a plan actually runs,
+// refused exactly that file for a missing `* Introduction`, a missing
+// `:last_updated:` and a missing pair of Introduction properties. The rule set
+// is now the gate's own (`crates/ah-cli/src/lint/rules.rs`), so a plan this
+// function calls clean is a plan the gate accepts.
 describe('validateMilestonesOutput', () => {
   const COMPLETE = [
-    '#+TITLE: Demo',
+    '#+TITLE: Demo Milestones',
+    '',
     '* Document',
+    '  :PROPERTIES:',
+    '  :next_steps: Begin M0',
+    '  :last_updated: 2026-08-24',
+    '  :current_milestone: M0',
+    '  :END:',
+    '',
+    '* Introduction',
+    '  :PROPERTIES:',
+    '  :initiative_goals: Demonstrate the format',
+    '  :related_specs: None',
+    '  :END:',
+    '',
     '* Milestones',
+    '',
     '** M0: Bootstrap',
+    '   :PROPERTIES:',
+    '   :status: planned',
+    '   :END:',
+    '',
     '*** Deliverables',
+    '    - [ ] Something',
+    '',
     '*** Verification',
+    '    - test_name: something_works',
+    '      status: pending',
   ].join('\n');
 
   it('accepts a structurally complete file', () => {
@@ -95,6 +124,7 @@ describe('validateMilestonesOutput', () => {
     expect(validateMilestonesOutput('nothing here')).toEqual([
       'Missing #+TITLE header',
       'Missing * Document section',
+      'Missing * Introduction section',
       'Missing * Milestones section',
       'Missing ** M0: milestone entry',
       'Missing *** Deliverables subsection',
@@ -106,6 +136,49 @@ describe('validateMilestonesOutput', () => {
     const withoutVerification = COMPLETE.replace('*** Verification', '');
     expect(validateMilestonesOutput(withoutVerification)).toEqual([
       'Missing *** Verification subsection',
+    ]);
+  });
+
+  // The four rules the six-substring probe had no opinion about, each of which
+  // is a hard `ah lint` error. Every one of them was reachable by a plan the
+  // old check called clean.
+  it('reports a Document drawer that is missing the gate-required properties', () => {
+    const withoutDate = COMPLETE.replace('  :last_updated: 2026-08-24\n', '');
+    expect(validateMilestonesOutput(withoutDate)).toEqual([
+      '* Document section missing required property :last_updated:',
+    ]);
+  });
+
+  it('reports an Introduction drawer that is missing its properties', () => {
+    const withoutGoals = COMPLETE.replace('  :initiative_goals: Demonstrate the format\n', '');
+    expect(validateMilestonesOutput(withoutGoals)).toEqual([
+      '* Introduction section missing required property :initiative_goals:',
+    ]);
+  });
+
+  it('reports a :last_updated: that is not a date', () => {
+    const badDate = COMPLETE.replace(':last_updated: 2026-08-24', ':last_updated: today');
+    expect(validateMilestonesOutput(badDate)).toEqual([
+      "Invalid :last_updated: 'today', expected YYYY-MM-DD",
+    ]);
+  });
+
+  it('reports the top-level sections ah lint prohibits', () => {
+    const withOverview = COMPLETE.replace(
+      '* Milestones',
+      '* Overview\n\nSome prose.\n\n* Timeline\n\nQ3.\n\n* Milestones',
+    );
+    expect(validateMilestonesOutput(withOverview)).toEqual([
+      'Prohibited section * Overview (ah lint rejects it)',
+      'Prohibited section * Timeline (ah lint rejects it)',
+    ]);
+  });
+
+  it('reports a milestone status outside the accepted vocabulary', () => {
+    const badStatus = COMPLETE.replace(':status: planned', ':status: todo');
+    expect(validateMilestonesOutput(badStatus)).toEqual([
+      "Milestone 'M0: Bootstrap' has invalid :status: 'todo' " +
+        '(one of: planned, in_progress, partially_completed, completed, blocked, done)',
     ]);
   });
 });

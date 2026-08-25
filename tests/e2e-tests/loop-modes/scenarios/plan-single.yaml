@@ -3,8 +3,17 @@
 #
 # `ah plan new`: one milestone file from `milestone-planning.md`, optionally
 # followed by a feasibility review. The plan response is deliberately a WELL
-# FORMED org file — the loop validates structure and a malformed one would be
-# written with a warning, which is a different assertion (plan-malformed).
+# FORMED org file — one that passes `ah milestone check`, the gate `ah plan`
+# runs on its own output before reporting success. A malformed answer is
+# written with a warning and fails that gate, which is a different assertion
+# (plan-malformed).
+#
+# "Well formed" here means what the gate means, not what looks tidy: the
+# `* Document` drawer carries all three of `:next_steps:`, `:last_updated:`
+# (`YYYY-MM-DD`) and `:current_milestone:`, `* Introduction` exists and carries
+# `:initiative_goals:` and `:related_specs:`, and every verification entry has
+# a `description:`. This scenario used to omit all of those and still claim the
+# label; nothing noticed until `ah plan` started running the gate.
 
 name: plan-single
 description: Single-file plan generation, with the optional review pass
@@ -27,12 +36,23 @@ timeline:
       - assistant:
           - relativeTime: 10
             content: |
-              #+TITLE: Task Manager Plan
+              #+TITLE: Task Manager Milestones
 
               * Document
                 :PROPERTIES:
+                :next_steps: Begin M0
+                :last_updated: 2026-08-15
                 :current_milestone: M0
                 :END:
+
+              * Introduction
+                :PROPERTIES:
+                :initiative_goals: Add offline-first sync to the task manager
+                :related_specs: None
+                :END:
+
+                Edits made while the device is offline must survive the outage
+                and reconcile once the network returns.
 
               * Milestones
 
@@ -46,6 +66,7 @@ timeline:
 
               *** Verification
                   - test_name: bootstrap_builds
+                    description: the skeleton builds from a clean checkout
                     status: pending
 
               ** M1: Offline sync
@@ -58,6 +79,7 @@ timeline:
 
               *** Verification
                   - test_name: offline_queue_drains
+                    description: queued offline edits drain to the server on reconnect
                     status: pending
 
   - role: plan_review

@@ -1,0 +1,66 @@
+#+TITLE: Task Manager Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Begin M0
+  :last_updated: 2026-08-24
+  :current_milestone: M0
+  :executive_summary: Offline-first task manager with an audit trail
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Ship an offline-first task manager whose edits survive a
+    dropped network and whose writes are auditable
+  :related_specs: specs/Public/task-manager-offline-first/Spec.md
+  :END:
+
+* Milestones
+
+** M0: Reproducible build, CI and a smoke test
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Pinned toolchain and lock files, so a clean checkout builds
+    - [ ] CI runs build and tests on every push
+    - [ ] One end-to-end smoke test proving the client and server boot together
+
+*** Verification
+    - test_name: bootstrap_smoke_boots_the_stack
+      description: Boots client and server from a clean checkout and exchanges one request
+      status: pending
+
+** M1: Offline sync
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Edits queue while the device is offline (Offline sync)
+    - [ ] The queue drains on reconnect (Offline sync)
+    - [ ] Conflicting edits are surfaced to the user (Offline sync)
+
+*** Verification
+    - test_name: offline_queue_drains_on_reconnect
+      description: Queued edits reach the server after a simulated reconnect
+      status: pending
+    - test_name: conflicting_offline_edits_are_surfaced
+      description: Two divergent offline edits produce a reported conflict
+      status: pending
+
+** M2: Audit log
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Every write is recorded with actor and timestamp (Audit log)
+    - [ ] The log is queryable by task (Audit log)
+    - [ ] The log is append-only (Audit log)
+
+*** Verification
+    - test_name: every_write_appends_one_audit_entry
+      description: A write produces exactly one entry naming the actor and time
+      status: pending

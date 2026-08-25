@@ -1,13 +1,19 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# A model that returns something structurally incomplete. The loop must WRITE
-# it and warn rather than discard it: throwing away a long generation run over
-# a missing heading costs more than a file a human can repair, and `ah lint`
-# gives the detail. This scenario exists to pin that choice.
+# A model that returns something structurally incomplete. The answer below is
+# DELIBERATELY malformed and must stay that way: this scenario exists to pin
+# what the loop does with a bad answer, so an answer that conformed would test
+# nothing.
+#
+# The loop must WRITE it and warn rather than discard it — throwing away a long
+# generation run over a missing heading costs more than a file a human can
+# repair, and `ah lint` gives the detail — and it must then FAIL, because
+# `ah plan` gates its own output through `ah milestone check` and this file does
+# not pass it. Written, reported, and not reported as a success: all three.
 
 name: plan-malformed
-description: A structurally incomplete plan is written with a warning
+description: A structurally incomplete plan is written, reported, and refused
 
 server:
   mode: mock

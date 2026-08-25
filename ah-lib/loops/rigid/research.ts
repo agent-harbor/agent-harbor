@@ -32,15 +32,22 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import {
+  assertFeatureCatalog,
   authoritativeProposals,
+  conformanceErrors,
   consolidateSweep,
+  deriveProjectName,
   developerFeatures,
   featureFilename,
   featuresFromValue,
   featureToOrg,
   FEATURE_CATALOG_SCHEMA,
+  FEATURE_INDEX_FILE,
+  formatConformanceIssues,
   generateFeatureIndex,
   parseFeatures,
+  validateFeatureCatalog,
+  type CatalogFile,
   type Feature,
   type ProviderAbsence,
   type ProviderFindings,
@@ -82,22 +89,30 @@ function existingFeaturesSummary(features: Feature[]): string {
     .join('\n');
 }
 
-/** Write the whole catalog, its index, and the sweep record behind them. */
+/**
+ * Write the whole catalog, its index, and the sweep record behind them.
+ *
+ * Returns the catalog as it was written, so the caller can hold it to
+ * `ah-lib/specs/Feature-Catalog.md` without reading it back off disk.
+ */
 function writeCatalog(
   outputDir: string,
   description: string,
   consolidated: SweepConsolidation,
-): void {
+): CatalogFile[] {
   fs.mkdirSync(outputDir, { recursive: true });
+  const written: CatalogFile[] = [];
   for (const feature of consolidated.features) {
-    fs.writeFileSync(path.join(outputDir, featureFilename(feature)), featureToOrg(feature), 'utf8');
+    const name = featureFilename(feature);
+    const content = featureToOrg(feature);
+    fs.writeFileSync(path.join(outputDir, name), content, 'utf8');
+    written.push({ name, content });
   }
   const { features, ...sweep } = consolidated;
-  fs.writeFileSync(
-    path.join(outputDir, 'Feature-Index.org'),
-    generateFeatureIndex(description, features, sweep),
-    'utf8',
-  );
+  const index = generateFeatureIndex(description, features, sweep);
+  fs.writeFileSync(path.join(outputDir, FEATURE_INDEX_FILE), index, 'utf8');
+  written.push({ name: FEATURE_INDEX_FILE, content: index });
+  return written;
 }
 
 /**
@@ -167,7 +182,20 @@ export async function executeLoop(deps: LoopDeps = defaultDeps, argv?: string[])
     );
   }
 
-  const outputDir = path.resolve(flagString(args, 'output-dir', path.join('specs', 'features')));
+  // `specs/Public/<Project>/features/` — the layout
+  // `ah-lib/specs/Feature-Catalog.md` §"Directory Structure" states in its first
+  // sentence, and which no command produced. The default used to be a flat
+  // `specs/features/` with no project segment at all, so two projects
+  // discovered in one tree wrote their catalogs into each other, and the Tier-1
+  // document — written at `specRootForFeaturesDir(outputDir)`, i.e. `specs/` —
+  // landed nowhere near the `specs/<Project>/` suite `ah spec` produced for the
+  // same project. Deriving the segment puts the two commands in the same
+  // directory, which is the precondition for `ah spec`'s "use the catalog if
+  // available" ever having somewhere to look.
+  const projectName = flagString(args, 'project-name', deriveProjectName(description));
+  const outputDir = path.resolve(
+    flagString(args, 'output-dir', path.join('specs', 'Public', projectName, 'features')),
+  );
   const iterations = Math.max(1, flagNumber(args, 'iterations', DEFAULT_ITERATIONS));
   // `--no-auto-halt` keeps every requested pass running even once a pass stops
   // finding anything new.
@@ -204,6 +232,7 @@ export async function executeLoop(deps: LoopDeps = defaultDeps, argv?: string[])
   const findings: ProviderFindings[] = [];
   const absences: ProviderAbsence[] = [];
   let consolidated: SweepConsolidation = consolidateSweep([], []);
+  let catalog: CatalogFile[] = [];
 
   for (let pass = 1; pass <= iterations; pass++) {
     const label = pass === 1 ? 'Initial discovery' : 'Expanding catalog';
@@ -283,7 +312,7 @@ export async function executeLoop(deps: LoopDeps = defaultDeps, argv?: string[])
     }
 
     // Written after every pass, so an interrupted run still leaves a catalog.
-    writeCatalog(outputDir, description, consolidated);
+    catalog = writeCatalog(outputDir, description, consolidated);
 
     if (pass > 1 && added === 0 && autoHalt) {
       console.log('  No new features found — halting early.');
@@ -332,6 +361,28 @@ export async function executeLoop(deps: LoopDeps = defaultDeps, argv?: string[])
       `  ${consolidated.disagreements.length} disagreement(s) recorded; see the Discovery Sweep section of Feature-Index.org`,
     );
   }
+
+  // The catalog is held to its own format spec before anything is allowed to
+  // depend on it. Nothing did this before: `featureToOrg` serialised whatever
+  // a provider answered with, so `"priority": "P0"` and `"complexity": "large"`
+  // — neither of which exists in `ah-lib/specs/Feature-Catalog.md` — reached
+  // disk as `:priority: P0` and `:complexity: large`, where `consolidateSweep`
+  // ranks them against values it has no order for and `ah plan` is told to
+  // order milestones by them.
+  //
+  // Reported at the END and after the write, not before it: the write is what
+  // makes a run interruptible, and a sweep worth several provider round trips
+  // must not be discarded over a field a human can correct in ten seconds. The
+  // command still fails, so no campaign proceeds on the assumption it passed.
+  const issues = validateFeatureCatalog(catalog);
+  const warnings = issues.filter(issue => issue.severity === 'warning');
+  if (warnings.length > 0) {
+    console.warn(`\nCatalog conformance notes:\n${formatConformanceIssues(warnings)}`);
+  }
+  if (conformanceErrors(issues).length > 0) {
+    assertFeatureCatalog(catalog);
+  }
+  console.log('Catalog conforms to ah-lib/specs/Feature-Catalog.md.');
 }
 
 // Auto-run only as a script; importing it for a test must not start discovery.
