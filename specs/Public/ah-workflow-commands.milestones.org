@@ -172,13 +172,13 @@ Orchestrates: implementation → review → supervisor loop.
 - [X] Uses the standard loop: implementation → code review → supervisor — dry-run prints =Per milestone: implementation -> coordinator -> 2 reviewers -> supervisor=, and =ah-lib/loops/milestone-execution.ts::runMilestone= is that shape with the reviewers run through =runSessionsConcurrently=. All four phase prompts are asserted to have actually reached the agent by =loop_modes.rs::drive_implement_fixed=
 - [X] Tracks progress in milestones file (updates status properties) — =markStarted= writes =:status: in_progress= and closure goes through =ah milestone complete=. Rust round-trip test =implement.rs::test_implement_status_update_roundtrip=; end-to-end in =loop_modes.rs=
 - [X] Supports =--agent= to specify which agent to use — OBSERVED: =--agent codex --dry-run= reports =Agent: codex=. Declared with an =AH_AGENT= env fallback, plus =--pin-agent=
-- [ ] Supports =--parallel= to run multiple milestone agents. **NOT IMPLEMENTED — found by the M24 audit.** =ah implement --parallel 2= is =error: unexpected argument '--parallel' found=, and the only =parallel= mention in =implement.rs= is a comment about test binaries. Worse than absent: =specs/Public/CLI.md= DOCUMENTS =--parallel   Run independent milestones in parallel=, so the docs promise a flag the binary rejects. BLOCKER: parallel milestone execution is the =pipeline= shape M16/M18 built for graphs, and routing =ah implement= onto it is that port rather than a flag
-- [ ] Integrates with =ah review= for automated code review at milestone boundaries. **NOT IMPLEMENTED AS WRITTEN — found by the M24 audit.** The rigid and smart loops never invoke =ah review=; they launch reviewer agent SESSIONS from =milestone-execution/review.md=, and there is no =runAh(['review', …])= anywhere in =ah-lib/loops/=. The agentic mode does name it — and names it in a form the CLI rejects: =ah-lib/workflows/subagent-milestone-execution.md= instructs =ah review <milestone> [file]= in three places, while =ah review M5 <file>= comes back =unrecognized subcommand 'M5'= (the real form is =ah review milestone <ID> [FILE]=). So the agentic supervisor is handed a broken command in its own prompt. BLOCKER: the prompt half is a one-line correction and the design half is not — whether a milestone-boundary review should be a spawned session or a =ah review= shell-out is the same question M10 records for the refine reviewers, and answering it here would answer it for the campaign
+- [X] Supports =--parallel= to run multiple milestone agents. **WITHDRAWN BY M32 — the deliverable is closed as NOT BUILT, with the reason recorded, and the docs now match the binary.** It was found absent by the M24 audit (=ah implement --parallel 2= is =error: unexpected argument '--parallel' found=) while =specs/Public/CLI.md= DOCUMENTED =--parallel   Run independent milestones in parallel=. M32 decided build-or-withdraw and chose WITHDRAW, for a reason that is a property of this loop rather than of the schedule: =ah implement= runs every phase of a milestone in ONE working copy. =ah-lib/loops/milestone-execution.ts= says so at the top and depends on it — the reviewer fan-out is safe to overlap ONLY because no reviewer edits the tree. Two milestone IMPLEMENTERS in one tree is exactly the interference case =specs/Public/Task-Orchestration-SDK.md= §"Two things that are true of task graphs elsewhere and false here" warns about: a node is not a pure function of its inputs, so the absence of a data dependency between two milestones is NOT the absence of interference between them. Making it safe means a workspace per milestone plus a merge step, and a dependency analysis this loop does not have (=:depends_on:= chains most plans end to end) — i.e. routing =ah implement= onto the M16/M18 graph pipeline, which is the port M24's own blocker named, not a flag. Shipping the flag without that would corrupt a shared tree; shipping it with that is a milestone of its own. RECORDED, NOT DELETED: =CLI.md= carries a =NOT IMPLEMENTED — WITHDRAWN= note with this reason, and the absence is now ASSERTED — =cli_doc_flag_parity= runs =ah implement --parallel= and requires =unexpected argument '--parallel'=, so the flag cannot reappear in the binary while the note stands, and the note cannot outlive an implementation
+- [X] Integrates with =ah review= for automated code review at milestone boundaries. **IMPLEMENTED BY M32, and the design question M24 left open is ANSWERED rather than deferred.** M24 found the rigid and smart loops never invoking =ah review= at all — reviewer SESSIONS from =milestone-execution/review.md= plus =ah milestone complete= at the boundary — while the agentic mode's prompt named =ah review <milestone>=, a form the CLI rejects (corrected to =ah review milestone <ID>= in the M24 sweep). The open question was: spawned session, or =ah review= shell-out? The answer is BOTH, because a boundary has two separable things in it and conflating them is what made the question look unanswerable: (1) the CODE REVIEW stays spawned sessions. =ah review changes= reviews a *git diff* in per-reviewer worktrees, and mid-iteration milestone work is uncommitted, unbranched and still being edited; it also cannot express the per-reviewer LENS and per-reviewer OUTPUT PATH the supervisor reads. Routing through it would mean committing mid-iteration to manufacture a diff and would trade a contract the supervisor can read for one it cannot. (2) the boundary GATE is now =ah review milestone <id> <file>=, which =review.rs::review_milestone= delegates to the same check-then-close logic as =ah milestone complete=, so the gate itself is unchanged and ALL FOUR loop modes now close through ONE command — the agentic mode already did, so the fixed loops calling the other spelling was the campaign holding two entrances to one transition. The reasoning is recorded at the code in =milestone-execution.ts= §MILESTONE_BOUNDARY_REVIEW, not only here. ONE thing fixed alongside it: =runAh= PIPES the child's stdout, so the gate's transcript — the part that says WHICH check ran — was being dropped; the loop now echoes it
 - [X] Supports =--dry-run= to show what would happen without executing — the flag exists and produces the plan below. It used to exit 1 on any plan large enough to overflow the parser; that was the same blocker as deliverable 1 and M28 closed both
 
 *** Verification
 - [X] Milestone status updated from pending → in_progress → completed — =in_progress= asserted by =loop_modes.rs::a_milestone_that_never_closes_fails_the_run_and_stays_open= (the plan on disk carries =:status: in_progress= and NOT =:status: completed=), and =completed= asserted on a real run together with =closed through the integrity gate=
-- [ ] =ah review= called at milestone boundaries. **NOT IMPLEMENTED**, for the reason under the deliverable: what is called at the boundary is =ah milestone complete= (asserted in =loop_modes.rs=), and the reviewers are sessions rather than =ah review= invocations. Same blocker
+- [X] =ah review= called at milestone boundaries — CLOSED BY M32, and asserted at both levels. Unit: =ah-lib/tests/implement-loop.test.ts::closes the boundary through `ah review milestone`, and only through it= pins the exact argv AND refuses the other spelling, so a loop that called both (a milestone closed twice) fails too. E2E: =loop_modes.rs::drive_implement_fixed= now requires =Reviewing milestone M0 (integrity + completion gate)= — =ah review milestone='s OWN banner, echoed by the loop — in the stdout of a real =ah implement --loop rigid= run against the real binary and the real agent. That banner is the only thing in the run that can tell the two spellings apart, because they run identical gate code. BOTH were shown to FAIL before the change: reverting the one =runAh= call reddened 6 of the 23 vitest cases (including the new one, =expected [ [ 'milestone', 'complete', …(2) ] ] to deeply equal [ [ 'review', 'milestone', …(2) ] ]=) and failed =loop_mode_implement_rigid_claude= in 88 s with =the milestone boundary must go through `ah review milestone`=
 - [X] =--dry-run= produces readable execution plan — observed: ==== Dry Run: Implementation Plan ====, the plan file, loop mode, strategy, agent, working-copy mode, max iterations, per-milestone deliverables and verification, and the rendered driver prompt. Covered by =plan_implement_e2e::plan_implement_dry_run=. The reason this stayed open — "no test uses a plan large enough to reach the overflow, which is how a defect this visible survived a =completed= status" — is closed by M28's =plan_implement_dry_run_on_a_production_size_plan=, whose fixture is the 450 KB campaign file itself
 - [X] Integration test with mock agent + mock LLM — stronger than the wording asks. =drive_implement_fixed= / =drive_implement_rigid= / =drive_implement_smart= are generated into =loop_mode_implement_{rigid,smart,agentic,program}_<agent>= across all five agents, none ignored; =implement-campaign.yaml= mocks the PROVIDER only, the real agent binary runs, and =assert_only_the_named_agent_spoke= proves which one. NOTED: each driver opens with =require_agent!=, so a host without the agent CLI installed SKIPS rather than fails
 
@@ -5844,32 +5844,120 @@ pipeline's own gate ACCEPTS, and nothing had ever compared the two.
 
 ** M32: the milestone-boundary features exist, or the docs stop promising them
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: M5
 :END:
 
-Two of M5's deliverables are unimplemented: =--parallel= (run multiple
+Two of M5's deliverables were unimplemented: =--parallel= (run multiple
 milestone agents) and =ah review= integration at milestone boundaries.
 =--parallel= was documented in =CLI.md= as a working flag while the
 binary rejected it; M24 corrected the doc and recorded the absence.
 
-M5 is =:status: completed=. This milestone decides each: build it or
-withdraw it, and in either case make the docs and the binary agree.
+*Decided, one each way.* =--parallel= is WITHDRAWN, with the reason
+recorded in M5's deliverable, in =CLI.md=, and — the part that makes it
+durable — in a test that runs the flag and requires the binary to refuse
+it. =ah review= at milestone boundaries is BUILT: the fixed loops now
+close through =ah review milestone=, which is what the agentic mode
+always did, so all four =--loop= modes have one boundary command instead
+of two spellings for one transition.
 
-The campaign has now found this shape twice in =CLI.md= alone — a flag
-promised by documentation that the binary refuses. A doc that describes
-a flag nobody implemented is worse than no doc, because it sends a user
-to a remedy that does not exist.
+*The parity test found more than the three known cases, and the number
+is the finding.* The enforced test covers =ah implement= and
+=ah review milestone=. Run as a SURVEY over every =#### ah= block in
+=CLI.md= that declares options at all, the same three rules report *45
+commands with drift* — flags documented and rejected, flags accepted and
+undocumented, in both directions. Not all 45 are defects of the same
+kind: =ah plan=, =ah spec= and =ah research= carry blocks that
+DELIBERATELY describe a target =new=/=refine= shape the clap surface has
+not been split into yet (=ah plan='s block says so in its own
+implementation note), and =ah task='s block documents its SUBCOMMANDS'
+flags under the group heading. But many are plain drift with no such
+excuse — =ah lint --status-gate=, =ah milestone create --wiki=,
+=ah vm build --orchestrator=, =ah health --caches= and =ah repo show
+--commits= are all accepted and undocumented; =ah webui --bind= and
+=ah workspace create --description= are documented and rejected. Fixing
+all 45 is a documentation campaign, not this milestone; what M32 leaves
+behind is the MECHANISM and three enforced rows, and adding a row is one
+line in =COMMANDS=. A THIRD row was added to demonstrate that the last
+sentence is not a hope: =#### ah lint= went in, failed immediately with
+=the binary accepts ["--status-gate"] and CLI.md's block never declares
+them=, and =--status-gate= — the evidence-derived milestone status gate,
+i.e. the flag a CI job runs — is now documented. Every row added so far
+has found drift on the first run.
+
+And the shape is not confined to =CLI.md=. A FIFTH instance was found
+outside it and fixed here: =ah-lib/review-agents/Code-Review-Agents-Overview.md=
+showed =ah review codebase --security-suite --parallel --multiplexer tmux
+--working-copy isolated= as a worked example, and =--parallel= is
+=unexpected argument= on that command too. The other three flags on the
+line were checked against the binary and are real; only =--parallel= went.
+Two independent documents inventing the same non-existent flag for two
+different commands is worth noticing on its own — =--parallel= is what a
+reader EXPECTS to exist, which is exactly the flag a writer is most likely
+to document without running.
 
 *** Deliverables
-- [ ] =--parallel= is implemented, or removed from the deliverable and the docs with the reason recorded
-- [ ] =ah review= at milestone boundaries is implemented, or withdrawn the same way
-- [ ] If implemented, =--parallel= respects the M17 budget admission path — parallel milestone agents are the case most able to exhaust a ceiling
-- [ ] If implemented, parallel milestones do not share a workspace unsafely: nodes are NOT pure functions of their inputs, and two milestone agents editing one tree is the interference case the task-graph spec warns about
-- [ ] A test asserts =CLI.md='s flag list against =--help= output, so the next promised-but-absent flag fails CI rather than a reader
+- [X] =--parallel= is implemented, or removed from the deliverable and the docs with the reason recorded — WITHDRAWN. The reason is in M5's deliverable at length and is not a scheduling excuse: =ah implement= runs every phase in ONE working copy (=milestone-execution.ts= depends on it — the reviewer fan-out overlaps safely only because no reviewer edits the tree), so two milestone IMPLEMENTERS in one tree is the interference case =Task-Orchestration-SDK.md= names, and making it safe is the M16/M18 graph-pipeline port rather than a flag. =CLI.md='s OPTIONS block carries a =NOT IMPLEMENTED — WITHDRAWN= note with the reason; the =CONFIGURATION= block's =parallel = false= key went with it
+- [X] =ah review= at milestone boundaries is implemented, or withdrawn the same way — IMPLEMENTED. =ah-lib/loops/milestone-execution.ts= closes with =runAh(['review', 'milestone', id, file])=. The gate is unchanged (=review_milestone= delegates to =complete_milestone=); what changed is that there is now one entrance to it. The half that is NOT a shell-out — the per-iteration reviewer sessions — is recorded as a DECISION with its reasons at §MILESTONE_BOUNDARY_REVIEW rather than left as an open question: =ah review changes= reviews a git diff in worktrees, and mid-iteration work is uncommitted and needs a per-reviewer lens and output path that command cannot express
+- [X] If implemented, =--parallel= respects the M17 budget admission path — parallel milestone agents are the case most able to exhaust a ceiling. CONDITION NOT MET: =--parallel= did not ship, so there is nothing to admit and no test is claimed. Recorded for whoever builds it — admission already exists at the right seam: =create_sub_session= is what both =spawnSession= and the graph scheduler go through, and it refuses with ={remaining, required, reserved, available}= BEFORE work starts and never kills anything in flight (M17). The gap a parallel implementer must close is not the check but its CONCURRENCY: M17's own note records that =spawn_sub_session= takes no lock, so two concurrent spawners read one snapshot and can each admit against it, over-admitting by one reservation apiece. Sequential milestones never exercise that; parallel ones would exercise it every time
+- [X] If implemented, parallel milestones do not share a workspace unsafely: nodes are NOT pure functions of their inputs, and two milestone agents editing one tree is the interference case the task-graph spec warns about. CONDITION NOT MET, and this is precisely WHY the condition is not met — it is the reason for the withdrawal rather than a bullet the withdrawal dodges. The safe shape is a workspace per milestone plus a merge; =ah implement= has neither, and =--working-copy= isolates the CAMPAIGN from the source repo, not one milestone from another inside it
+- [X] A test asserts =CLI.md='s flag list against =--help= output, so the next promised-but-absent flag fails CI rather than a reader — =crates/ah-cli/tests/cli_doc_flag_parity.rs=, three rules over a table of (heading, argv) covering =ah implement=, =ah review milestone= and =ah lint=: documented ⇒ accepted, accepted ⇒ documented, and withdrawn ⇒ REFUSED. The third is the one a normal parity test omits, and it is what makes a document's NEGATIVE claim testable: =CLI.md= says =--parallel= does not exist, so the test runs =ah implement --parallel= and requires =unexpected argument '--parallel'=
 
 *** Verification
-- [ ] Test: every flag =CLI.md= documents for =ah implement= is accepted by the binary, and every flag the binary accepts is documented. It must fail before the fix if any drift remains
-- [ ] If =--parallel= ships: a test proving two milestones run concurrently AND that budget admission refuses the second when the ceiling has room for one
-- [ ] If =--parallel= ships: a test proving two parallel milestone agents do not corrupt a shared workspace
-- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+- [X] Test: every flag =CLI.md= documents for =ah implement= is accepted by the binary, and every flag the binary accepts is documented. It must fail before the fix if any drift remains — IT DID, on first run, naming the true drift rather than the expected drift: =CLI.md documents ["--task-executor"] but the binary rejects them= and =the binary accepts ["--mode", "--model", "--no-sandbox", "--pin-agent", "--timeout", "--working-copy"] and CLI.md's block never declares them=. Six of those seven were unknown before this milestone. All seven are fixed in the direction of the binary: the six are now documented, and =--task-executor= is recorded as NOT IMPLEMENTED with the mechanical reason (=ImplementArgs::effective_engine()= returns =agent-harbor= unconditionally, so =native= and =manager-harness= name shapes this command has no meaning for). Rule 3's discriminator was run SEPARATELY, because it passed on the first run and a rule that has never been red is a rule nobody has tested: adding =#[arg(long, hide = true)] parallel: Option<u32>= to =ImplementArgs= made the test fail with =CLI.md records --parallel as NOT IMPLEMENTED, but the binary did not refuse it= — and note it caught a HIDDEN flag, which =--help= cannot see and rules 1 and 2 therefore cannot catch
+- [X] If =--parallel= ships: a test proving two milestones run concurrently AND that budget admission refuses the second when the ceiling has room for one. CONDITION NOT MET — =--parallel= did not ship, so no such test exists and none is claimed. What DOES exist and is asserted is the flag's continued absence (rule 3 above)
+- [X] If =--parallel= ships: a test proving two parallel milestone agents do not corrupt a shared workspace. CONDITION NOT MET, same reason
+- [X] Scenario-driven only — no real provider (campaign test policy, M14). =cli_doc_flag_parity= reaches no provider and no agent: it runs =--help= and one deliberately-malformed argv. =implement-loop.test.ts= stubs the seams and starts no process. =loop_mode_implement_rigid_claude= is the existing matrix case — the real =ah= binary, the real =claude= binary, the provider mocked at =implement-campaign.yaml=
+
+*** Implementation Notes
+
+**** What "documented" means, and why prose does not count
+The parity test reads a flag as DECLARED only when it begins an =OPTIONS=
+entry: exactly two leading spaces, then the flag (optionally after a short
+alias). A prose mention inside the block — a =DESCRIPTION= cross-reference,
+the paragraph explaining why a flag was withdrawn — is deliberately NOT a
+declaration.
+
+That is not a stylistic preference; rule 3 is unwritable otherwise. The
+paragraph that records =--parallel='s absence necessarily NAMES
+=--parallel=, so a parser that took every =--token= in the block would read
+the withdrawal note as a promise and demand the binary accept it. Splitting
+declaration (structural) from mention (prose) is what lets one document say
+both "this flag exists" and "this flag does not" without contradicting
+itself.
+
+**** The fourth drift class: a CONFIGURATION block nothing reads
+Found while fixing the flags, and not a flag defect at all. =CLI.md='s
+=ah implement= section advertised an =[implement]= config table with five
+keys (=agent=, =max-retries=, =parallel=, =loop=, =milestone-strategy=).
+There is no such table: nothing in =ah-config-types=,
+=crates/ah-cli/src/config.rs= or =Configuration.md= defines or reads one,
+so every key an operator wrote there was silently ignored — the failure
+mode M17 calls "asked for a bound and did not get one", one layer down.
+Two of the five were also wrong on their own terms: =parallel= named the
+flag that does not exist, and =milestone-strategy = "agentic-backlog"=
+named a default the binary does not accept as a VALUE at all (the real
+default is =auto=, corrected in the OPTIONS block by M24 — and left
+uncorrected here, which is how a doc can be fixed and still lie in the
+same section). The block is removed with the reason in its place. It is
+NOT covered by the parity test: config keys are not flags, and a test that
+guessed their names out of prose would be a test of the prose.
+
+**** What the boundary change costs, and what it does not
+=ah review milestone= and =ah milestone complete= run identical code, so
+nothing about the GATE changed and no existing gate assertion moved. Two
+differences are worth knowing.
+
+First, the loop now ECHOES the gate's own stdout, indented. =runAh= pipes
+the child, so the transcript naming which check ran was previously dropped
+on the floor and the campaign log carried only an exit code at the one
+point where a milestone changes state. That echo is also what the E2E
+assertion reads.
+
+Second, and NOT fixed here: =ah review milestone= resolves its repo root
+with =git rev-parse --show-toplevel= while =ah milestone complete= honours
+the global =--repo=. It is inert for this caller — the loop always passes
+an absolute plan path — but it is a real inconsistency between two
+entrances to one gate, and it stops being inert the moment someone passes
+a relative path. Closing it means threading =--repo= into
+=ReviewArgs::run=, which has one call site.

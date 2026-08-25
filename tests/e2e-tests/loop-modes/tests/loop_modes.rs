@@ -783,7 +783,18 @@ fn drive_implement_fixed(agent: &str, loop_mode: &str) -> String {
     );
     assert!(
         stdout.contains("closed through the integrity gate"),
-        "closure must run through `ah milestone complete`; stdout was:\n{stdout}"
+        "closure must run through the boundary gate; stdout was:\n{stdout}"
+    );
+    // M32: and the boundary command is `ah review milestone`, not
+    // `ah milestone complete`. The two run the same check-then-close logic, so
+    // nothing above can tell them apart — this banner is `ah review milestone`'s
+    // own, echoed by the loop, and it is the only thing in the run that says
+    // which of the two spellings the fixed loops actually use. The agentic mode
+    // has always used `ah review milestone` (its prompt says so); before M32 the
+    // fixed loops used the other one, which is one transition with two entrances.
+    assert!(
+        stdout.contains("Reviewing milestone M0 (integrity + completion gate)"),
+        "the milestone boundary must go through `ah review milestone`; stdout was:\n{stdout}"
     );
 
     // A workflow run IS a unit of work, so it gets a task — the thing every ask

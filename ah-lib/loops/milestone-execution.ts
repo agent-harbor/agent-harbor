@@ -15,9 +15,9 @@
  * Two rules travel with the body rather than with either mode, because a mode
  * that dropped one would be unsafe rather than merely different:
  *
- * 1. **Closure never trusts a hand-edited `:status:`.** A milestone is closed by
- *    `ah milestone complete`, which runs `ah lint` plus the `ah milestone check`
- *    gates first and only then flips the status
+ * 1. **Closure never trusts a hand-edited `:status:`.** A milestone is closed at
+ *    the boundary by `ah review milestone <id> <file>`, which runs `ah lint`
+ *    plus the `ah milestone check` gates first and only then flips the status
  *    (`ah-lib/specs/Milestones-Files.md`). A refusal is the loop's signal to
  *    keep working, never to force the flip.
  * 2. **Every transition is recorded through the SDK.** `milestone_started`,
@@ -42,12 +42,38 @@
  * between them even though neither reads the other's result. The absence of a
  * data dependency is not the absence of interference.
  *
- * **A retry is not free.** `ah milestone complete` acts on the world: it flips
+ * **A retry is not free.** The boundary command acts on the world: it flips
  * `:status:` in a git-tracked plan and, under `--delivery`, checkpoints. So the
  * refusal path here does NOT re-run it — it reports the refusal and goes back
  * round the loop, which is a decision with context the retry would not have had.
  * A `catch` that simply called it again would look like resilience and would be
  * a loop that closed a milestone the gate had refused.
+ *
+ * ## MILESTONE_BOUNDARY_REVIEW — why the boundary is `ah review`
+ *
+ * M5 promised "integrates with `ah review` for automated code review at
+ * milestone boundaries" and M32 had to decide what that means, because there are
+ * two separable things at a boundary and they were being conflated.
+ *
+ * **The code review is the reviewer SESSIONS, and it stays that way.** Each
+ * round fans `REVIEW_LENSES` out over the working tree and each reviewer writes
+ * its own `review-<n>.json` for the supervisor to read. Shelling out to
+ * `ah review changes` instead was considered and rejected: that command reviews
+ * a *git diff* (`HEAD~3..HEAD`, `main..feature`, …) in per-reviewer worktrees,
+ * and mid-iteration milestone work is uncommitted, unbranched and still being
+ * edited. It also has no way to express the two things this loop's supervisor
+ * depends on — a per-reviewer LENS and a per-reviewer OUTPUT PATH. Routing
+ * through it would mean committing mid-iteration to manufacture a diff, and
+ * would trade a contract the supervisor can read for one it cannot.
+ *
+ * **The boundary GATE is `ah review milestone`, and that is the shell-out.**
+ * `ah review milestone <id> [file]` delegates to the same check-then-close logic
+ * as `ah milestone complete`, so nothing about the gate changes; what changes is
+ * that all four loop modes now close through ONE command. The agentic mode
+ * already did — `ah-lib/workflows/subagent-milestone-execution.md` instructs its
+ * supervisor to close via `ah review milestone <milestone>` — so the fixed loops
+ * calling `ah milestone complete` was the campaign holding two spellings for one
+ * transition, which is the duplicated-rule defect this campaign keeps closing.
  */
 
 import * as fs from 'fs';
@@ -269,7 +295,7 @@ async function record(
  *
  * Note the asymmetry with closure, and that it is deliberate: starting work is
  * not a claim about work, so it needs no gate. `completed` is a claim, so it
- * only ever comes from `ah milestone complete`.
+ * only ever comes from the boundary gate (`ah review milestone`).
  */
 async function markStarted(ctx: ImplementContext, milestone: Milestone): Promise<void> {
   if (milestone.status !== 'in_progress') {
@@ -291,7 +317,8 @@ export interface ModeHooks {
   /**
    * Runs after each implement→review→supervise iteration that did not close the
    * milestone. Returning `stop` ends work on this milestone; the milestone is
-   * NOT closed by that — only `ah milestone complete` closes anything.
+   * NOT closed by that — only the boundary gate (`ah review milestone`)
+   * closes anything.
    */
   afterIteration?: (
     ctx: ImplementContext,
@@ -304,7 +331,7 @@ export interface ModeHooks {
 /**
  * Run one milestone to closure (or to the iteration cap).
  *
- * Returns whether `ah milestone complete` accepted it.
+ * Returns whether the boundary gate (`ah review milestone`) accepted it.
  */
 export async function runMilestone(
   ctx: ImplementContext,
@@ -404,9 +431,17 @@ export async function runMilestone(
       // Closure runs the integrity gate; it refuses if the gates fail, and
       // that refusal is the loop's signal to keep working, not to force it.
       try {
-        // `ah milestone complete <id> [file]` — the milestone file is a
-        // positional, not a flag.
-        await runAh(['milestone', 'complete', String(milestone.id), ctx.file]);
+        // `ah review milestone <id> [file]` — the milestone file is a
+        // positional, not a flag. See MILESTONE_BOUNDARY_REVIEW above for why
+        // the boundary is spelled `ah review` and not `ah milestone complete`.
+        const gateReport = await runAh(['review', 'milestone', String(milestone.id), ctx.file]);
+        // `runAh` PIPES the child's stdout, and the gate's transcript is where
+        // it says WHICH check it ran and passed. Dropping it would leave the
+        // campaign log with nothing but an exit code at the one point where a
+        // milestone changes state.
+        for (const line of gateReport.split('\n')) {
+          if (line.trim()) console.log(`  | ${line.trimEnd()}`);
+        }
         console.log(`  ${milestone.id} closed through the integrity gate.`);
         await record('milestone_completed', milestone.id, {
           loop: ctx.loopMode,
@@ -414,7 +449,7 @@ export async function runMilestone(
         });
         return true;
       } catch (err) {
-        console.warn(`  !! \`ah milestone complete\` refused: ${(err as Error).message}`);
+        console.warn(`  !! \`ah review milestone\` refused: ${(err as Error).message}`);
       }
     }
 

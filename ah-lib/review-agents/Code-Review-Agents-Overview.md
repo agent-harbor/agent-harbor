@@ -94,9 +94,15 @@ launchers. The command supports changed-code and codebase review modes:
 ```bash
 ah review changes HEAD~3..HEAD --reviewers security,test-integrity
 ah review codebase --security-suite --focus "authorization-sensitive APIs"
-ah review codebase --security-suite --parallel --multiplexer tmux --working-copy isolated
+ah review codebase --security-suite --multiplexer tmux --working-copy isolated
 ah review codebase --security-suite --working-copy isolated --merge-policy on-pass --push-policy on-pass
 ```
+
+`ah review codebase` has no `--parallel` flag. This block used to pass one, and
+the binary answers `unexpected argument '--parallel'` — the same
+promised-but-absent-flag defect M32 found four times in `CLI.md`, here in a fifth
+document. Corrected against the binary; the other three flags on that line
+(`--security-suite`, `--multiplexer`, `--working-copy`) were checked and are real.
 
 See [Long-Horizon-Task-Execution.md](../Long-Horizon-Task-Execution.md) for full integration details.
 
