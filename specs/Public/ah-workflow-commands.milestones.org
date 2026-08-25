@@ -5961,3 +5961,89 @@ an absolute plan path — but it is a real inconsistency between two
 entrances to one gate, and it stops being inert the moment someone passes
 a relative path. Closing it means threading =--repo= into
 =ReviewArgs::run=, which has one call site.
+
+** M33: milestone reviewers fix what they find, and respect the isolation mode
+:PROPERTIES:
+:status: planned
+:depends_on: M5
+:END:
+
+=ah implement='s reviewer fan-out diverges from BOTH the spec and the
+=ah review= agents, in three ways that compound.
+
+*** Implementation Details
+**** What the spec already says
+[[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]]:
+
+: In-place review defaults to one active reviewer session. A user may explicitly
+: set concurrency above one for in-place review, but the orchestrator must treat
+: that as a deliberate shared-checkout mode because reviewers can race on files
+: and tests.
+
+and, for the isolated case:
+
+: When a provider exposes cheap branching, take one snapshot and prepare one
+: reviewer workspace from that snapshot ... Each reviewer works in their own
+: branch or prepared workspace, and their changes are merged after completion.
+
+=CLI.md= agrees: "In-place reviews run sequentially by default so reviewers see
+fixes", =--jobs= "defaults to 1 for in-place review".
+
+**** What the review agents already say
+=ah-lib/review-agents/Shared-Review-Harness.md= is an explicit **"Fix-First"
+Loop**: "identifying issues, verifying them, and **fixing them immediately**";
+"**use your tools to fix it**"; prefer a regression test that fails before the
+fix and passes after; =git commit -m "review(<reviewer>): ..."=; "The supervisor
+merges per-reviewer commits from each reviewer's branch".
+
+**** What =milestone-execution.ts= actually does
+1. **It ignores the isolation mode.** =workingCopy= is read from
+   =--working-copy= (default =in-place=), printed to the console, and NEVER
+   used to change behaviour. =runSessionsConcurrently= fans every reviewer out
+   at once regardless — concurrent in-place review, which the spec says must be
+   a deliberate opt-in and is instead the only behaviour.
+2. **It never snapshots or branches.** The snapshot-once-then-branch-per-reviewer
+   path the spec describes does not exist in this loop, so the isolated mode has
+   no implementation to select even if the flag were honoured.
+3. **Its reviewers cannot fix anything.** It renders
+   =milestone-execution/review.md=, a REPORT-ONLY prompt that asks for a JSON
+   verdict listing =blocking= findings. So a milestone reviewer names a defect
+   and no one applies it, while an =ah review= reviewer on the same repository
+   fixes it, tests it and commits it.
+
+The loop's own header states the third as though it were a design choice —
+"none of them edits the tree ... a reviewer that also applied its findings would
+corrupt its sibling's". That is true ONLY because the loop put them in one
+shared checkout. Under the isolation the spec describes, each reviewer has its
+own branch and applying findings is the point.
+
+**** Why this matters beyond conformance
+A review round that produces findings nobody applies is the weakest form of the
+convergence gate this campaign spent five milestones strengthening. M15, M16,
+M21 and M25 each ensured an unread or absent verdict cannot advance the gate —
+but a verdict that is read, counted clean, and then dropped on the floor
+advances it just as surely, and costs a reviewer session to do so.
+
+*** Deliverables
+- [ ] =--working-copy= CHANGES behaviour rather than being printed. In-place ⇒ one active reviewer session at a time; isolated ⇒ snapshot once, branch per reviewer
+- [ ] The isolated path is implemented: one snapshot taken before the reviewers start, one branch per reviewer from it, merged after completion — the path =Long-Horizon-Task-Execution.md= already specifies
+- [ ] Milestone reviewers are asked to FIX what they find, on the =Shared-Review-Harness.md= contract, rather than only to report it
+- [ ] A reviewer's fixes are committed on its own branch and merged by the supervisor, so two reviewers fixing at once cannot corrupt each other
+- [ ] =milestone-execution/review.md= and =Shared-Review-Harness.md= state ONE contract. Two prompts describing the reviewer's job differently is the duplicated-rule defect this campaign has closed six times
+- [ ] The loop's header comment is corrected: reviewers not editing the tree is a CONSEQUENCE of the in-place default, not a property of review
+
+*** Verification
+- [ ] Test: with =--working-copy in-place=, at most one reviewer session is active at a time. It must FAIL before the fix — today the flag is inert and the fan-out is always concurrent
+- [ ] Test: with the isolated mode, N reviewers produce N branches from ONE snapshot, and the snapshot is taken before any reviewer starts
+- [ ] Test: a reviewer that finds a defect applies a fix, and the fix is present on its branch as a commit
+- [ ] Test: two reviewers fixing different defects concurrently both land after the merge, and neither loses the other's change — the interference case, asserted rather than argued
+- [ ] Test: a round whose reviewers fixed everything they found does not still report those findings as blocking
+- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+
+**** How this relates to M32
+M32 withdrew =--parallel= for milestone IMPLEMENTERS, and that reasoning stands:
+two implementers in one tree is genuine interference. But the argument quoted
+the loop's header claim that reviewers do not edit, which is a description of
+this defect rather than of the design. The snapshot-and-branch machinery this
+milestone builds for reviewers is most of what a future =--parallel= would
+need, so the two are related — M33 first, then reconsider.
