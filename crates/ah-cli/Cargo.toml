@@ -451,6 +451,7 @@ async-trait = "0.1"
 axum = { version = "0.7", features = ["tokio", "macros"] }
 bytes = "1"
 ci-skip-tracker = { workspace = true }
+dockerfile-parser = { workspace = true }
 # Mirrors the path canonicalization used by ah-repo-providers (avoids the
 # Windows \\?\ extended-length prefix) when asserting discovered repo paths.
 dunce = "1.0"

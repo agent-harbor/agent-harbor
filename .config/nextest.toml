@@ -264,6 +264,15 @@ filter = '''
 test-group = 'shared-pgcrypto-authority'
 
 [[profile.default.overrides]]
+# Building the shipped NixOS Layer-2 archive cold compiles the complete AH
+# closure before streaming a multi-gigabyte gzip/tar image for structural
+# inspection. Reserve the runner so unrelated tests cannot starve that build,
+# and retain a bounded 30-minute deadline for a genuinely stalled Nix build.
+filter = 'package(=ah-vm-recipe) & binary(=agent_harbor_recipe) & test(=nixos_layer2_shipped_archive_obeys_declared_oci_layer_budget)'
+threads-required = "num-test-threads"
+slow-timeout = { period = "300s", terminate-after = 6, grace-period = "30s" }
+
+[[profile.default.overrides]]
 # `design_fanout` runs the SAME campaign twice, at two different widths, because
 # one width cannot show where the fan-out came from — a fixture with a role per
 # style agrees with a 2-wide input whether or not the loop read the flag. So it
@@ -833,6 +842,12 @@ filter = '''
   | (package(ah-platform-api) & binary(/^(legacy_signed_context_pg|m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|ws15_share_backends_pg)$/))
 '''
 test-group = 'shared-pgcrypto-authority'
+
+[[profile.single.overrides]]
+# Keep focused cold-build verification bounded without inheriting the generic
+# ten-minute single-test ceiling.
+filter = 'package(=ah-vm-recipe) & binary(=agent_harbor_recipe) & test(=nixos_layer2_shipped_archive_obeys_declared_oci_layer_budget)'
+slow-timeout = { period = "300s", terminate-after = 6, grace-period = "30s" }
 
 [[profile.single.overrides]]
 filter = 'package(agentfs) & test(/case_[2345]_/)'

@@ -67,6 +67,29 @@
       fsSnapshotsDaemonPackage = config.legacyPackages.ah-fs-snapshot-daemon-binary or null;
       agentfsFusePackage = config.legacyPackages.agentfs-fuse-binary or null;
 
+      # Docker's overlay2 driver enforces 128 lower directories. Moby's layer
+      # store independently caps immutable image chains at 125 so graphdrivers
+      # with a 127-layer limit retain the two additional layers needed for a
+      # read-write mount. Relative to overlay2, that leaves three directories;
+      # 125 is therefore the portable runnable-image ceiling:
+      # https://github.com/moby/moby/blob/v27.5.1/daemon/graphdriver/overlay2/overlay.go
+      # https://github.com/moby/moby/blob/v27.5.1/layer/layer_store.go
+      #
+      # The production chain currently adds 17 filesystem layers in Layer-2.5,
+      # 14 in the generated project Layer-3, and 20 in the generated clean
+      # starting-point Layer-4. Capping Layer-2 at 48 therefore bounds the known
+      # chain at 99 and leaves 26 layers for future recipe/session growth. The
+      # 77-layer downstream reserve covers all 51 known downstream layers plus
+      # that headroom. Nixpkgs packs less-popular store paths into bulk layers
+      # when maxLayers is below the closure size, preserving the semantic image
+      # boundaries while retaining 47 independently cached store layers plus
+      # the customization layer:
+      # https://nixos.org/manual/nixpkgs/stable/#ssec-pkgs-dockerTools-buildLayeredImage
+      dockerOverlay2MaxDepth = 128;
+      dockerRunnableImageMaxLayers = 125;
+      nixosLayer2MaxLayers = 48;
+      startingPointDownstreamLayerReserve = dockerRunnableImageMaxLayers - nixosLayer2MaxLayers;
+
       # Static `/etc/passwd` + `/etc/group` describing the SC27-pinned
       # users so the rootfs has a real user table (matters when the
       # image runs without an `nss-files` overlay).
@@ -562,6 +585,7 @@
           name = "agent-harbor-nixos-devcontainer-base";
           tag = "latest";
           includeNixDB = true;
+          maxLayers = nixosLayer2MaxLayers;
 
           contents = lib.unique (
             [
@@ -650,6 +674,11 @@
               "org.opencontainers.image.description" =
                 "SC28 Family A — NixOS-based devcontainer Layer-2 base; ships pkgs.ah, ah-enroll/agent users, tini-wrapped ah-container-entrypoint.";
               "org.opencontainers.image.source" = "https://github.com/agent-harbor/agent-harbor";
+              "com.agent-harbor.layer-budget.layer2-max-layers" = toString nixosLayer2MaxLayers;
+              "com.agent-harbor.layer-budget.downstream-reserved-layers" =
+                toString startingPointDownstreamLayerReserve;
+              "com.agent-harbor.layer-budget.supported-image-max-layers" = toString dockerRunnableImageMaxLayers;
+              "com.agent-harbor.layer-budget.overlay2-max-depth" = toString dockerOverlay2MaxDepth;
             };
           };
 
