@@ -772,13 +772,18 @@ pub struct RepoStorageStats {
 pub struct BuildConfig {
     /// Shell command to execute for the build step (e.g. `"make -j$(nproc)"`).
     ///
-    /// The command is interpreted by the **platform's native command
+    /// By default the command is interpreted by the **platform's native command
     /// interpreter** — `sh -c` on Unix, `%ComSpec% /C` (i.e. `cmd.exe /C`) on
     /// Windows — chosen from the compile target alone, never from whichever
     /// shell happens to be installed on the host. `ah-starting-point`'s
-    /// `build_shell` module owns that decision and documents the
-    /// `AH_BUILD_COMMAND_SHELL` / `AH_BUILD_COMMAND_SHELL_FLAG` overrides for a
-    /// command that needs a POSIX shell on Windows.
+    /// `build_shell` module owns that decision and reads the
+    /// `command-execution-shell` / `command-execution-shell-<os>` configuration
+    /// keys for a command that needs a POSIX shell on Windows.
+    ///
+    /// The interpreter is deliberately **not** a field of this struct: it is a
+    /// property of the host and its deployment, not of a build request, so a
+    /// tenant-supplied REST payload must not be able to choose it. It is
+    /// supplied to the provider by whoever loaded the configuration.
     #[serde(default)]
     pub build_command: String,
 

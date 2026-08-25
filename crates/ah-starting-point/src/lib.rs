@@ -48,8 +48,8 @@ pub mod vm_provider;
 pub mod test_support;
 
 pub use build_shell::{
-    BUILD_SHELL_ENV, BUILD_SHELL_FLAG_ENV, BuildShell, BuildShellOrigin, ShellPlatform,
-    ShellQuoting,
+    BuildShell, BuildShellOrigin, COMMAND_EXECUTION_SHELL_ENV,
+    COMMAND_EXECUTION_SHELL_OS_ENV_PREFIX, ShellHost, ShellPlatform, ShellQuoting,
 };
 pub use cloud_image_adapter::{
     CLOUD_IMAGE_REPLICAS_METADATA_KEY, CloudImageAdapter, CloudImageAdapterOptions,

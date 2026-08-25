@@ -10,6 +10,7 @@
 use ah_config_types::ask::AskConfig;
 use ah_config_types::branch::BranchConfig;
 use ah_config_types::bundles::BundlesConfig;
+use ah_config_types::command_execution::CommandExecutionConfig;
 use ah_config_types::extras::ExtrasConfig;
 use ah_config_types::milestones::MilestonesConfig;
 use ah_config_types::network::NetworkAccessConfig;
@@ -333,6 +334,16 @@ pub struct ConfigResult {
     /// for a purely local/OSS run with no injected database layers. Consumed by
     /// the UI and `ah config <key> --explain`.
     pub conflicts: Vec<config_core::ConflictRecord>,
+    /// The `command-execution-shell*` key family (see
+    /// [`ah_config_types::command_execution`]).
+    ///
+    /// These are flat top-level keys rather than a section, so they are read
+    /// from the merged document instead of being deserialized into [`Config`] —
+    /// a `#[serde(flatten)]` catch-all at the root would swallow every other
+    /// key. Reading them here also means a malformed or misspelled key fails
+    /// **configuration loading**, not the build that would later have silently
+    /// run under the wrong interpreter.
+    pub command_execution: CommandExecutionConfig,
 }
 
 /// Load and merge configuration from all sources (system, user, repo, repo-user, env, CLI)
@@ -382,6 +393,11 @@ pub fn load_config_with_injected(
     // top-level `auto-answer` (when present) overrides `manager.auto-answer`.
     reconcile_auto_answer_key(&mut resolved.json);
 
+    // Read the flat `command-execution-shell*` family off the merged document.
+    // A misspelled OS suffix is fatal here rather than silently inert -- see
+    // `ConfigResult::command_execution`.
+    let command_execution = command_execution_from_resolved(&resolved.json)?;
+
     // Extract typed configuration from the merged JSON
     let config: Config = serde_json::from_value(resolved.json.clone())?;
 
@@ -391,7 +407,27 @@ pub fn load_config_with_injected(
         resolved_json: resolved.json,
         paths,
         conflicts: resolved.conflicts,
+        command_execution,
     })
+}
+
+/// Read the `command-execution-shell*` key family out of a merged
+/// configuration document.
+///
+/// Separated from [`load_config_with_injected`] so the extraction — including
+/// its loud rejection of an unrecognised OS suffix — can be exercised against a
+/// document assembled from real layered TOML files without the test having to
+/// touch the developer's actual config locations.
+pub fn command_execution_from_resolved(
+    resolved_json: &serde_json::Value,
+) -> Result<CommandExecutionConfig> {
+    match resolved_json.as_object() {
+        // `from_root_entries` is generic over the value type rather than tied to
+        // `serde_json`, so `ah-config-types` needs no format-crate dependency —
+        // see its doc comment for why that boundary matters.
+        Some(root) => Ok(CommandExecutionConfig::from_root_entries(root.clone())?),
+        None => Ok(CommandExecutionConfig::default()),
+    }
 }
 
 /// Fold a top-level `auto-answer` key (produced by the `AH_AUTO_ANSWER` env
@@ -2104,5 +2140,124 @@ editor = "vim"
         unsafe {
             std::env::remove_var("AH_AGENT_SESSION_USER");
         }
+    }
+
+    /// Build a `Paths` whose every layer is a file under `dir`.
+    ///
+    /// Keeps the `command-execution-shell` tests off the developer's real
+    /// config locations, which they must never read or write.
+    fn layered_paths(
+        dir: &std::path::Path,
+        system: &str,
+        user: &str,
+        repo: &str,
+        repo_user: &str,
+    ) -> config_core::paths::Paths {
+        use std::fs;
+        let write = |name: &str, body: &str| {
+            let path = dir.join(name);
+            fs::write(&path, body).unwrap();
+            path
+        };
+        config_core::paths::Paths {
+            system: write("system.toml", system),
+            user: write("user.toml", user),
+            repo: Some(write("repo.toml", repo)),
+            repo_user: Some(write("repo-user.toml", repo_user)),
+            cli_config: None,
+        }
+    }
+
+    /// The `command-execution-shell*` family composes with the ordinary scope
+    /// precedence: every layer merges per key first, and only then does the
+    /// OS-specific key beat the OS-agnostic one.
+    ///
+    /// This is the property that makes the feature usable at all — a project
+    /// commits `command-execution-shell-windows` to its repo config and it must
+    /// win over a user-scope `command-execution-shell` on Windows while leaving
+    /// Linux on the user-scope value.
+    #[test]
+    #[serial]
+    fn test_command_execution_shell_layering_and_os_precedence() {
+        use ah_config_types::command_execution::ShellSpec;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let paths = layered_paths(
+            dir.path(),
+            "command-execution-shell = \"sh -c\"",
+            "command-execution-shell = \"bash -lc\"",
+            // A TOML literal string ('...') so the Windows path's backslashes
+            // are not escape sequences.
+            "command-execution-shell-windows = ['C:\\Program Files\\Git\\bin\\sh.exe', '-c']",
+            "",
+        );
+
+        let resolved = load_all(&paths, None).unwrap();
+        let command_execution = command_execution_from_resolved(&resolved.json).unwrap();
+
+        // Higher-precedence user scope wins the OS-agnostic key.
+        assert_eq!(
+            command_execution.shell_for_os("linux").and_then(ShellSpec::argv),
+            Some(vec!["bash", "-lc"]),
+            "the user layer must override the system layer for the same key"
+        );
+        // The OS-specific key wins on its own OS.
+        assert_eq!(
+            command_execution.shell_for_os("windows").and_then(ShellSpec::argv),
+            Some(vec![r"C:\Program Files\Git\bin\sh.exe", "-c"]),
+            "command-execution-shell-windows must beat command-execution-shell on Windows"
+        );
+        assert_eq!(
+            command_execution.key_for_os("windows").as_deref(),
+            Some("command-execution-shell-windows")
+        );
+    }
+
+    /// A misspelled OS suffix must fail configuration loading rather than being
+    /// a key that silently never applies.
+    ///
+    /// `command-execution-shell-win` reads as if it configures Windows. Without
+    /// this check it is merged, ignored, and leaves the user debugging a build
+    /// that still ran under `cmd.exe`.
+    #[test]
+    #[serial]
+    fn test_command_execution_shell_rejects_unknown_os_suffix() {
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let paths = layered_paths(
+            dir.path(),
+            "",
+            "",
+            "command-execution-shell-win = \"sh -c\"",
+            "",
+        );
+
+        let resolved = load_all(&paths, None).unwrap();
+        let error = command_execution_from_resolved(&resolved.json)
+            .expect_err("a misspelled OS suffix must fail configuration loading");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("command-execution-shell-win"),
+            "the error must name the offending key: {rendered}"
+        );
+        assert!(
+            rendered.contains("windows"),
+            "the error must list the accepted OS identifiers: {rendered}"
+        );
+    }
+
+    /// A document with none of the keys resolves to an empty family, which is
+    /// what leaves the built-in platform default in place.
+    #[test]
+    #[serial]
+    fn test_command_execution_shell_absent_leaves_platform_default() {
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let paths = layered_paths(dir.path(), "ui = \"tui\"", "", "", "");
+        let resolved = load_all(&paths, None).unwrap();
+        assert!(command_execution_from_resolved(&resolved.json).unwrap().is_empty());
     }
 }

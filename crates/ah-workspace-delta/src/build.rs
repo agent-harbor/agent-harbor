@@ -237,9 +237,10 @@ pub fn run_post_delta_build(config: &BuildConfig) -> Result<BuildResult, BuildEr
 
     let start = Instant::now();
 
-    // Build the shell command. We use `sh -c` on Unix and `cmd /C` on
-    // Windows so that shell features (pipes, &&, variable expansion) work
-    // as the user expects.
+    // Build the shell command. The interpreter defaults to `sh -c` on Unix and
+    // `%ComSpec% /C` on Windows, so that shell features (pipes, `&&`, variable
+    // expansion) work as the user expects, and is overridable through the
+    // `command-execution-shell*` configuration keys.
     //
     // Reference: POSIX sh -c semantics
     // https://pubs.opengroup.org/onlinepubs/9699919799/utilities/sh.html
@@ -384,24 +385,18 @@ pub enum ApplyAndBuildError {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Construct the platform-appropriate shell command for executing a user
-/// command string.
+/// Construct the command that runs a user-supplied command string under the
+/// configured interpreter.
 ///
-/// On Unix, uses `sh -c <command>`. On Windows, uses `cmd /C <command>`.
+/// The choice is **not** made here: it belongs to the single
+/// `command-execution-shell*` contract owned by
+/// [`ah_starting_point::build_shell`], which defaults to `sh -c` on Unix and
+/// `%ComSpec% /C` on Windows and is overridable per operating system. Keeping a
+/// second copy of the rule here is how the two runners drifted apart before:
+/// this one spawned a bare `cmd` (rather than `%ComSpec%`) and applied
+/// `CommandLineToArgvW` escaping that `cmd.exe` does not understand.
 fn build_shell_command(command: &str) -> std::process::Command {
-    #[cfg(unix)]
-    {
-        let mut cmd = std::process::Command::new("sh");
-        cmd.args(["-c", command]);
-        cmd
-    }
-
-    #[cfg(windows)]
-    {
-        let mut cmd = std::process::Command::new("cmd");
-        cmd.args(["/C", command]);
-        cmd
-    }
+    ah_starting_point::BuildShell::resolve().command(command)
 }
 
 /// Wait for a child process to complete, enforcing an optional timeout.

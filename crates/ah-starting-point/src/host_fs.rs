@@ -446,6 +446,17 @@ pub struct HostFsStartingPointProvider {
     /// Monotonic counter for generating unique starting point IDs.
     /// Lives outside the Mutex to allow lock-free ID generation.
     next_id: AtomicU64,
+    /// Interpreter used for the `build-command` string, resolved from the
+    /// merged `command-execution-shell*` configuration by the caller that owns
+    /// that configuration (see [`Self::with_command_shell`]).
+    ///
+    /// `None` means "no caller supplied one", in which case the interpreter is
+    /// resolved per build from the environment layer of the same keys plus the
+    /// platform default. It is deliberately provider-scoped rather than part of
+    /// [`BuildConfig`]: the interpreter is a property of the host and its
+    /// deployment, not of a build request, so it must never be settable by a
+    /// tenant-supplied REST payload.
+    command_shell: Option<BuildShell>,
 }
 
 impl HostFsStartingPointProvider {
@@ -459,6 +470,7 @@ impl HostFsStartingPointProvider {
             fs_provider,
             metadata: HostFsMetadata::InMemory(Arc::new(Mutex::new(HostFsState::new()))),
             next_id: AtomicU64::new(1),
+            command_shell: None,
         }
     }
 
@@ -479,7 +491,29 @@ impl HostFsStartingPointProvider {
                 database, tenant,
             )),
             next_id: AtomicU64::new(1),
+            command_shell: None,
         }
+    }
+
+    /// Pin the interpreter used to run `build-command`, as resolved from the
+    /// merged `command-execution-shell*` configuration.
+    ///
+    /// Callers that load configuration (the CLI, the REST server) resolve the
+    /// key family once and hand the result here. Callers that do not leave it
+    /// unset and get the environment-plus-platform-default resolution.
+    #[must_use]
+    pub fn with_command_shell(mut self, shell: BuildShell) -> Self {
+        self.command_shell = Some(shell);
+        self
+    }
+
+    /// The interpreter to run `build-command` under.
+    ///
+    /// Falls back to [`BuildShell::resolve`] when no caller supplied one, so
+    /// the `AH_COMMAND_EXECUTION_SHELL*` environment layer still applies to
+    /// providers constructed without configuration.
+    fn command_shell(&self) -> BuildShell {
+        self.command_shell.clone().unwrap_or_else(BuildShell::resolve)
     }
 
     fn internal_branch_mode(&self) -> WorkingCopyMode {
@@ -987,14 +1021,15 @@ impl HostFsStartingPointProvider {
             let destination = workspace.exec_path.clone();
             let commit = commit.to_string();
             let build_config = build_config.clone();
+            // The interpreter is chosen by `BuildShell` from the
+            // `command-execution-shell*` configuration, never hardcoded here —
+            // see `crate::build_shell` for the contract.
+            let shell = self.command_shell();
             tokio::task::spawn_blocking(move || {
                 copy_workspace_contents(&source, &destination)?;
                 checkout_workspace_commit(&destination, &commit)
                     .with_context(|| format!("git checkout failed for commit {commit}"))?;
                 if !build_config.build_command.is_empty() {
-                    // The interpreter is chosen by `BuildShell`, never hardcoded
-                    // here — see `crate::build_shell` for the contract.
-                    let shell = BuildShell::resolve();
                     let mut command = shell.command(&build_config.build_command);
                     command
                         .current_dir(&destination)
@@ -1637,12 +1672,13 @@ impl StartingPointProvider for HostFsStartingPointProvider {
                 .with_context(|| format!("git checkout failed for commit {commit}"))?;
 
             if !build_config.build_command.is_empty() {
-                // The interpreter is chosen by `BuildShell`, never hardcoded
+                // The interpreter is chosen by `BuildShell` from the
+                // `command-execution-shell*` configuration, never hardcoded
                 // here — see `crate::build_shell` for the contract. Hardcoding
                 // `sh` made this path require an MSYS/Git-for-Windows shell on
                 // `PATH`, so it worked only on Windows machines that happened
                 // to have one installed.
-                let shell = BuildShell::resolve();
+                let shell = self.command_shell();
                 let mut cmd = shell.command(&build_config.build_command);
                 cmd.current_dir(&workspace.exec_path)
                     .stdout(std::process::Stdio::piped())

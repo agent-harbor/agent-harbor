@@ -271,17 +271,28 @@ developer box that has Git Bash. `%ComSpec%` always exists on Windows, so this
 interpreter can never fail with "program not found".
 
 A consequence worth planning for: a `build-command` written in POSIX shell
-(`make -j$(nproc)`, `[ -f x ] && …`) will **not** run under `cmd.exe`. Two
-environment variables select a different interpreter explicitly:
+(`make -j$(nproc)`, `[ -f x ] && …`) will **not** run under `cmd.exe`. The
+`command-execution-shell` configuration keys select a different interpreter
+explicitly — see
+[Configuration.md §"Command execution shell"](../specs/Public/Configuration.md#command-execution-shell)
+for the full contract:
 
-| Environment Variable          | Meaning                                                                                                 |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `AH_BUILD_COMMAND_SHELL`      | Interpreter program. Used verbatim, so it may contain spaces (`C:\Program Files\Git\bin\sh.exe`).       |
-| `AH_BUILD_COMMAND_SHELL_FLAG` | Flag that introduces the script. Defaults to `-c`; use `/C` for `cmd.exe` or `-Command` for PowerShell. |
+```toml
+# In .agents/config.toml: run this project's POSIX build command under a POSIX
+# shell on Windows, and leave every other platform on its native default.
+command-execution-shell-windows = ["C:\\Program Files\\Git\\bin\\sh.exe", "-c"]
+```
 
-Either may be set on its own. When a build command fails, the error names the
-interpreter that ran it and points at these variables, so a cross-platform
-mismatch is diagnosable rather than mysterious.
+Because these are ordinary top-level keys, they are also settable as
+`AH_COMMAND_EXECUTION_SHELL` / `AH_COMMAND_EXECUTION_SHELL_WINDOWS` through the
+standard environment layer.
+
+`ah repo init` already emits a detected `build-command` that is valid for the
+platform it ran on (`make -j%NUMBER_OF_PROCESSORS%` and `.\gradlew.bat build` on
+Windows), so this key is needed only when a project deliberately wants one
+command string interpreted the same way everywhere. When a build command fails,
+the error names the interpreter that ran it and the configuration key that
+selected it, so a cross-platform mismatch is diagnosable rather than mysterious.
 
 #### Cost Weights (`[starting-point.cost-weights]`)
 

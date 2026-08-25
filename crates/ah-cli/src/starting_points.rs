@@ -509,7 +509,12 @@ impl CreateArgs {
     pub async fn run(&self) -> Result<()> {
         let db = Database::open_default().await.context("Failed to open database")?;
         let tenant = TenantContext::default();
-        let provider = persistent_git_provider(&db, &tenant);
+        // This is the one starting-point command that runs the user's
+        // `build-command`, so it is the one that must resolve the interpreter
+        // from configuration. Scoped to `self.repo` so the repository's own
+        // `.agents/config.toml` participates in the merge.
+        let provider = persistent_git_provider(&db, &tenant)
+            .with_command_shell(command_shell_for_repo(&self.repo)?);
         self.run_with_provider(&provider).await?;
         Ok(())
     }
@@ -860,6 +865,23 @@ fn persistent_git_provider(
         database,
         tenant,
     )
+}
+
+/// Resolve the interpreter for `build-command` from the configuration layers
+/// visible at `repo_path`.
+///
+/// The `command-execution-shell*` keys are ordinary top-level configuration, so
+/// they merge through the standard precedence chain (CLI > env > repo-user >
+/// repo > user > system) before the OS-specific-beats-generic rule is applied.
+/// See `specs/Public/Configuration.md` §"Command execution shell".
+fn command_shell_for_repo(repo_path: &str) -> Result<ah_starting_point::BuildShell> {
+    let loaded = crate::config::load_config(Some(repo_path), None, None)
+        .context("Failed to load configuration for command-execution-shell resolution")?;
+    Ok(ah_starting_point::BuildShell::resolve_with_config(
+        ah_starting_point::ShellHost::current(),
+        &loaded.command_execution,
+        std::env::var_os("ComSpec").as_deref(),
+    ))
 }
 
 /// Estimate the total size (in bytes) of a directory by recursively walking

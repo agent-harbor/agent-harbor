@@ -492,6 +492,7 @@ Examples:
 - `tui-font-style`: string — TUI symbol style (values: `"nerdfont"` | `"unicode"` | `"ascii"`). Auto-detected based on terminal capabilities.
 - `tui-font`: string — TUI font name for advanced terminal font customization.
 - `agent-session-user`: string — the OS account agent sessions are spawned as. See [Agent session identity](#agent-session-identity). Security-critical.
+- `command-execution-shell` / `command-execution-shell-<os>`: string or array — the interpreter that runs configured command strings such as `starting-point.build-command`. See [Command execution shell](#command-execution-shell). Security-critical (names a program the machine spawns).
 - `acp.daemonize`: string — controls `ah acp` behavior when no server is running (`auto` = start daemon with idle timeout, default; `never` = run inline; `disabled` = fail if absent).
 - `acp.socket-path` / `acp.uds_path`: string — preferred Unix-domain socket path for ACP server discovery (overrides platform default). When set, the server listens on this socket in addition to WebSocket.
 - `acp.transport`: `websocket` (default) or `stdio`. Stdio is only used by embedded/inline launchers (e.g. `ah acp --daemonize=never`) and is not exposed by `ah server` CLI flags.
@@ -854,7 +855,7 @@ Starting-point selection and warm-cache policy
 | Key                                      | Type                              | Purpose                                                                                                      | Default                                |
 | ---------------------------------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------ | -------------------------------------- |
 | `starting-point.mode`                    | string (`auto`\|`clean`\|`dirty`) | Selection mode                                                                                               | `auto`                                 |
-| `starting-point.build-command`           | string                            | Clean-build shell command                                                                                    | auto-detect                            |
+| `starting-point.build-command`           | string                            | Clean-build command string, run by the interpreter from [Command execution shell](#command-execution-shell) | auto-detect (platform-aware)           |
 | `starting-point.max-age`                 | string (duration)                 | Stale threshold                                                                                              | `30d`                                  |
 | `starting-point.include-untracked`       | boolean                           | Include untracked in dirty captures                                                                          | false                                  |
 | `starting-point.exclude`                 | array (globs)                     | Exclude patterns                                                                                             | `.git,node_modules,target,__pycache__` |
@@ -946,6 +947,7 @@ Session-viewer and built-in-multiplexer behavior (`SessionViewer`,
 - The CLI can read, write, and explain config values via `ah config`.
 - Backend selection: if `remote-server` is set (by flag/env/config), AH uses the REST API; otherwise it uses the local SQLite database.
 - Repo detection: when `--repo` is not specified, AH walks parent directories to find a VCS root among supported systems; commands requiring a repo fail with a clear error when none is found.
+- Operating-system-specific key variants are **not** a general facility. A `<key>-<os>` spelling is meaningful only where a key's own section documents it — currently only [Command execution shell](#command-execution-shell). Making the suffix universal would require every layer of the merge, the [admin-enforced values](#admin-enforced-values), the [monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor), and the [non-overridable pins](#non-overridable-pins-generalized) to treat `<key>` and `<key>-<os>` as one pinnable unit — otherwise an admin pin on `<key>` would be trivially bypassed by setting `<key>-<os>` in a lower-trust scope. Any key adopting the suffix must state so explicitly, so an unrecognised `<key>-<os>` remains an error rather than a key that silently does nothing.
 
 ### Validation
 
@@ -1237,6 +1239,78 @@ env > repo-user > repo > user > system > default `supervisor`. After the merge,
 child environment, which both the in-process PTY launcher and the LLM-proxy
 subprocess read.
 
+### Command execution shell
+
+Several configuration keys hold a **command string** rather than an argv vector — `starting-point.build-command` (see [Session-Starting-Points.md](Session-Starting-Points.md)) is the canonical one. Something has to interpret such a string, and this key family is how a project chooses what.
+
+TOML keys (top‑level):
+
+```toml
+# Applies on every operating system.
+command-execution-shell = "sh -c"
+
+# Applies only where `std::env::consts::OS` equals the suffix.
+command-execution-shell-windows = ['C:\Program Files\Git\bin\sh.exe', '-c']
+command-execution-shell-macos   = "bash -lc"
+```
+
+#### Default
+
+When no key is set, a command string is run by the **platform's native command interpreter**, chosen from the target platform alone:
+
+| Host    | Interpreter                                  |
+| ------- | -------------------------------------------- |
+| Unix    | `sh -c <command>`                            |
+| Windows | `%ComSpec% /C <command>` (i.e. `cmd.exe /C`) |
+
+The default is deliberately **not** "use `sh` if it happens to be installed". Probing `PATH` would make the same committed configuration behave differently on two Windows machines depending on whether Git-for-Windows/MSYS is present, and differently again on `PATH` ordering. `%ComSpec%` always exists on Windows, so the Windows default can never fail with "program not found".
+
+#### Precedence
+
+Within one merged document, highest to lowest:
+
+1. `command-execution-shell-<os>` for the running OS
+2. `command-execution-shell`
+3. the built-in platform default
+
+This composes with — it does not replace — the ordinary scope chain in [Configuration Layers and Precedence](#configuration-layers-and-precedence). Every layer is merged **per key** first (CLI > ENV > repo-user > repo > user > system), and the OS-specific-beats-generic rule is then applied to the result. So a repo-scope `command-execution-shell-windows` wins on Windows over a user-scope `command-execution-shell`, exactly as an explicit key beats a fallback key, while the user-scope value still applies on Linux.
+
+#### Value forms
+
+A value is an **invocation prefix**: the interpreter program followed by the argument(s) that introduce an inline script. It is not itself a shell command and is never interpreted.
+
+- **String** — split on ASCII whitespace: `"sh -c"`, `"pwsh -NoProfile -Command"`. Nothing else is processed — no quoting, no backslash escaping — so a Windows path survives intact but a program path *containing a space* cannot be expressed this way.
+- **Array** — taken verbatim, one element per argument: `['C:\Program Files\Git\bin\sh.exe', '-c']`. This is the form for any program path with spaces. Prefer TOML literal strings (`'...'`) so backslashes are not escape sequences.
+
+Both the program and its flag are explicit, because the flag cannot be inferred from the program: `sh`/`bash`/`zsh`/`dash` take `-c`, `cmd.exe` takes `/C`, and `pwsh` takes `-Command` (usually preceded by `-NoProfile`). Inferring from the program name would silently produce a wrong command line for any interpreter not on the guess list.
+
+The command string is passed to the interpreter as a **single argument** and is never split or rewritten by Agent Harbor.
+
+#### Accepted OS suffixes
+
+The suffix is an operating-system identifier compared verbatim against `std::env::consts::OS`, so there is no mapping table to drift. The accepted set is:
+
+`android`, `dragonfly`, `freebsd`, `haiku`, `illumos`, `ios`, `linux`, `macos`, `netbsd`, `openbsd`, `redox`, `solaris`, `tvos`, `visionos`, `watchos`, `windows`
+
+A suffix outside this set is a **hard configuration-loading error**, not a silently ignored key: `command-execution-shell-win` reads as if it configures Windows, and ignoring it would leave the user debugging a command that still ran under `cmd.exe`. The error names the offending key and lists the accepted identifiers. An empty value (`""`, `[]`) is likewise rejected rather than treated as unset — remove the key to get the platform default back.
+
+Operating-system **families** (`-unix`, `-posix`) are deliberately not accepted. They would introduce a second precedence tier between the per-OS key and the bare key, and every case they would serve is already expressible by setting the bare key and overriding it on the platforms that differ.
+
+The per-OS suffix mechanism is **specific to this key family**; it is not a general property of every configuration key. See [Behavior](#behavior).
+
+#### Flag / ENV mapping
+
+There is no CLI flag. Because these are ordinary top-level keys, the standard environment overlay already exposes them under their `AH_` spellings with no bespoke mapping:
+
+- `AH_COMMAND_EXECUTION_SHELL` ↔ `command-execution-shell`
+- `AH_COMMAND_EXECUTION_SHELL_WINDOWS` ↔ `command-execution-shell-windows`
+
+Only the string (whitespace-separated) value form is expressible in an environment variable; the array form requires a config file.
+
+#### Security
+
+The interpreter names a program the machine will spawn, so it is resolved by the component that loaded the configuration and is **never** accepted from a request payload. A multi-tenant server therefore cannot be induced by a tenant to run an arbitrary program as the interpreter, in the same way it rejects a tenant-supplied `build-command`.
+
 ### Agent session identity
 
 Which **OS account** an agent session is spawned as.
@@ -1477,6 +1551,11 @@ log-level = "info"
 terminal-multiplexer = "tmux"
 
 editor = "nvim"
+
+# Interpreter for configured command strings such as `starting-point.build-command`
+# (see "Command execution shell"). Omit both keys to use the platform default:
+# `sh -c` on Unix, `%ComSpec% /C` on Windows.
+command-execution-shell-windows = ['C:\Program Files\Git\bin\sh.exe', '-c']
 
 # Click-to-open-file (see Click-To-Open-File.md). `open-command` is the single
 # template a user overrides to change what runs; `placement` decides where the

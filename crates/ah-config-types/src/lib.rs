@@ -13,6 +13,7 @@
 pub mod ask;
 pub mod branch;
 pub mod bundles;
+pub mod command_execution;
 pub mod experimental;
 pub mod extras;
 pub mod fleetctl;

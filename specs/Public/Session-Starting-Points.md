@@ -560,6 +560,37 @@ Build systems already handle incremental builds themselves when caches are warm 
 
 If no `build-command` is configured, only the delta is applied (no build step). Build failures are reported but do not discard the delta-applied workspace.
 
+### How `build-command` Is Interpreted
+
+`build-command` is a single **command string**, not an argv vector, so an interpreter must run it. Which one is a deliberate, configuration-driven decision:
+
+1. `command-execution-shell-<os>` for the operating system the build runs on, if set.
+2. `command-execution-shell`, if set.
+3. Otherwise the **platform's native command interpreter**: `sh -c` on Unix, `%ComSpec% /C` (i.e. `cmd.exe /C`) on Windows.
+
+See [Configuration.md §"Command execution shell"](Configuration.md#command-execution-shell) for the keys, their value forms, and the accepted OS identifiers.
+
+The built-in default is derived from the **target platform alone** and never from what happens to be installed. In particular, Windows does not fall back to an MSYS/Git-for-Windows `sh` when one is on `PATH`: that would make the same committed configuration behave differently on two Windows machines, and would hand a `cmd`-flavoured command to `sh` on a developer box that has Git Bash. A project that wants one POSIX command string interpreted the same way everywhere says so explicitly with `command-execution-shell-windows`.
+
+A consequence: a `build-command` written in POSIX shell (`make -j$(nproc)`, `[ -f x ] && …`) does **not** run under `cmd.exe`. When a build command fails, the diagnostic names the interpreter that ran it and the configuration key that selected it (or, for the default, the key that would change it).
+
+The interpreter is a property of the **host and its deployment**, not of a build request. It is therefore resolved by whichever component loaded the configuration and handed to the starting-point provider; it is never carried in a build request payload, so a tenant of a multi-tenant server cannot choose the program the server spawns.
+
+### Auto-Detected Build Commands
+
+`ah repo init` may populate `build-command` from well-known build-system files. Because the detected command is executed by the interpreter above, detection is **platform-aware** and must emit a command that is valid for the platform it ran on:
+
+| Detected file            | Unix                     | Windows                          |
+| ------------------------ | ------------------------ | -------------------------------- |
+| `Justfile` / `justfile`  | `just build`             | `just build`                     |
+| `Makefile` / `makefile`  | `make -j$(nproc)`        | `make -j%NUMBER_OF_PROCESSORS%`  |
+| `Cargo.toml`             | `cargo build`            | `cargo build`                    |
+| `package.json`           | `npm ci && npm run build` | `npm ci && npm run build`       |
+| `CMakeLists.txt`         | `cmake --build build`    | `cmake --build build`            |
+| `build.gradle[.kts]`     | `./gradlew build`        | `.\gradlew.bat build`            |
+
+More specialized build systems take priority over generic ones, in the order listed. `$(...)` is POSIX command substitution and `nproc` is GNU coreutils, so neither survives `cmd.exe`; Gradle generates a `gradlew.bat` alongside `gradlew` for exactly this reason, and `cmd.exe` does not accept a `./` prefix. A freshly initialised repository must build without the user having to discover the `command-execution-shell` key first.
+
 ## Cost-Based Selection Policy
 
 When both clean and dirty starting points are available, the system uses a configurable cost function to decide which to use (when the user hasn't explicitly specified).

@@ -620,9 +620,101 @@ async fn test_host_fs_provider_clean_build_failure_names_the_interpreter_git() {
         "the failure must show the interpreter invocation ({expected_flag}): {rendered}"
     );
     assert!(
-        rendered.contains(ah_starting_point::BUILD_SHELL_ENV),
-        "the failure must tell the user how to select a different interpreter: {rendered}"
+        rendered.contains(ah_config_types::command_execution::COMMAND_EXECUTION_SHELL_OS_PREFIX),
+        "the failure must tell the user which configuration key selects a different \
+         interpreter: {rendered}"
     );
+}
+
+/// The interpreter a provider was given by its owner is the one that runs the
+/// build — the whole point of routing `command-execution-shell*` through the
+/// provider rather than re-deriving it at the spawn site.
+///
+/// The probe is a command that only *one* of the two candidate interpreters can
+/// run, so a regression that ignored the configured shell (or silently fell back
+/// to the platform default) fails rather than passing by coincidence.
+#[tokio::test]
+async fn test_host_fs_provider_clean_build_honours_the_configured_command_shell_git() {
+    use ah_starting_point::{BuildShell, ShellHost};
+
+    let (repo_dir, commit) = create_test_repo();
+    let work_dir = TempDir::new().unwrap();
+    let git = create_git_provider(work_dir.path());
+
+    // Configure the *opposite* of what this host would pick by default, then
+    // assert the build really ran under it. On Windows that is impossible to
+    // arrange without depending on an MSYS `sh` being installed — which is the
+    // very thing this subsystem refuses to assume — so the Windows leg pins the
+    // inverse property: a `command-execution-shell` naming a program that does
+    // not exist must make the build fail, proving the value was honoured rather
+    // than ignored.
+    #[cfg(unix)]
+    {
+        let config = ah_config_types::command_execution::CommandExecutionConfig::from_root_entries(
+            serde_json::json!({ "command-execution-shell": "sh -c" })
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .expect("valid command-execution-shell");
+        let provider = HostFsStartingPointProvider::new(Box::new(git)).with_command_shell(
+            BuildShell::resolve_with_config(ShellHost::current(), &config, None),
+        );
+
+        let build_config = BuildConfig {
+            build_command: "echo configured>shell-probe.txt".to_string(),
+            env: Default::default(),
+            timeout: None,
+        };
+        let sp = provider
+            .create_clean_build(repo_dir.path().to_str().unwrap(), &commit, &build_config)
+            .await
+            .expect("clean build must succeed under the configured interpreter");
+        let workspace = provider
+            .prepare_workspace(&sp, WorkingCopyMode::Worktree)
+            .await
+            .expect("prepare workspace from the configured-shell clean build");
+        let probe = std::fs::read_to_string(workspace.exec_path.join("shell-probe.txt"))
+            .expect("the build command must have produced its output file");
+        assert!(probe.contains("configured"), "unexpected probe: {probe:?}");
+    }
+
+    #[cfg(not(unix))]
+    {
+        let config = ah_config_types::command_execution::CommandExecutionConfig::from_root_entries(
+            serde_json::json!({
+                "command-execution-shell-windows":
+                    ["ah-no-such-interpreter-exists.exe", "-c"],
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .expect("valid command-execution-shell");
+        let provider = HostFsStartingPointProvider::new(Box::new(git)).with_command_shell(
+            BuildShell::resolve_with_config(ShellHost::current(), &config, None),
+        );
+
+        let build_config = BuildConfig {
+            // Trivially valid for every interpreter: only the *spawn* can fail.
+            build_command: "echo hi".to_string(),
+            env: Default::default(),
+            timeout: None,
+        };
+        let error = provider
+            .create_clean_build(repo_dir.path().to_str().unwrap(), &commit, &build_config)
+            .await
+            .expect_err("a configured interpreter that does not exist must fail the build");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("ah-no-such-interpreter-exists.exe"),
+            "the configured interpreter must be the one that was spawned: {rendered}"
+        );
+        assert!(
+            rendered.contains("command-execution-shell-windows"),
+            "the diagnostic must name the key that selected it: {rendered}"
+        );
+    }
 }
 
 /// Advancing a clean build to a descendant commit should start from the
