@@ -25,44 +25,90 @@
  * is a consequence of the in-place default, and the moment isolation is
  * selected it stops holding and stops needing to.
  *
+ * ## Isolation is where the process STARTS, not what its prompt says
+ *
+ * M33 built the isolated path and left this half advisory: it prepared a
+ * workspace through `ah branch create` and then TOLD the reviewer where that
+ * workspace was. Separation therefore held only for a reviewer that read its
+ * briefing and obeyed it, which is not separation — a reviewer that ignored the
+ * paragraph, or was talked out of it, was still sitting in the campaign's own
+ * checkout beside its siblings.
+ *
+ * M33 recorded the cause as a missing per-session workspace field on
+ * `POST /api/v1/tasks/{id}/sub-sessions`. That is true of that ONE endpoint —
+ * `crates/ah-rest-server/src/handlers/sdk.rs` resolves a sub-session's
+ * workspace from `task.workspace_path` and nothing in the request can vary it —
+ * and false of the contract. `POST /api/v1/sessions/{id}/branch` already does
+ * the whole job (`handlers/sessions.rs`,
+ * `create_session_branch_from_request`):
+ *
+ * 1. `resolve_branch_snapshot` resolves the snapshot from a NAMED PARENT
+ *    session, refusing a snapshot that belongs to any other session;
+ * 2. `child_workspace_path` computes a DISTINCT workspace for the child;
+ * 3. `materialize_snapshot` restores the snapshot into it;
+ * 4. `create_branch` records the AgentFS branch —
+ *
+ * all while the child session record is being created, so the session's
+ * `workspace.mount_path` IS the child workspace and the executor launches the
+ * agent there (`executor.rs` starts a queued session in
+ * `session.workspace.mount_path`). The reviewer does not have to agree to be
+ * isolated.
+ *
+ * So {@link reviewerWorkspaceBriefing} survives only as ORIENTATION. It tells a
+ * reviewer what is true of the tree it already woke up in; it hands out no path
+ * to go to, because a path in a prompt is a path a reviewer can ignore.
+ *
  * ## Nothing here re-implements a snapshot, a branch or a merge
  *
- * Every step shells out to the command that already owns it:
- *
- * | step             | command                                             |
- * |------------------|-----------------------------------------------------|
- * | one snapshot     | `ah --json snapshot create --workspace-path …`      |
- * | one branch each  | `ah --json branch create --from-snapshot … --task-id …` |
- * | merge them all   | `ah review merge <run-dir>`                         |
- * | reclaim them     | `ah review cleanup <run-dir>`                       |
+ * | step               | owner                                                |
+ * |--------------------|------------------------------------------------------|
+ * | one snapshot       | `ah --json snapshot create --workspace-path … --session …` |
+ * | one workspace each | `sdk.branchSession(parentSessionId, { snapshotId })` |
+ * | collect the fixes  | `git fetch <reviewer workspace> HEAD:refs/heads/…`   |
+ * | merge them all     | `ah review merge <run-dir>`                          |
+ * | release the branch | `ah --json branch delete <branch-id>`                |
  *
  * `ah review merge` reads `parallel-reviewers.json` from the run directory and
  * merges every entry's `taskBranch` into `ah-review/<run-id>` off the single
  * recorded `baseCommit` (`crates/ah-cli/src/review.rs`
  * `merge_review_branches_from_manifest`). Writing that manifest is therefore
  * the whole of this module's merge implementation — a second `git merge` loop
- * here would be the seventh copy of a rule this campaign has spent six
+ * here would be the eighth copy of a rule this campaign has spent seven
  * milestones reducing to one.
  *
- * ## What this cannot do yet, named rather than faked
+ * ### Why the collect step exists, and why it is not a second merge
  *
- * The reviewer SESSION is spawned through the task-orchestration SDK
- * (`POST /api/v1/tasks/{id}/sub-sessions`), and that request has no
- * per-session workspace field: the server derives every sub-session's workspace
- * from the TASK (`crates/ah-rest-server/src/handlers/sdk.rs`, `workspace_path`
- * from `task.workspace_path`). So the loop can PREPARE a reviewer's isolated
- * workspace and tell the reviewer where it is — which is what
- * {@link reviewerWorkspaceBriefing} renders — but it cannot place the agent
- * process's cwd there the way `ah review`'s native launcher does. Closing that
- * needs a `workspacePath` on the sub-session spawn contract; until it exists,
- * the isolated mode's separation rests on the reviewer obeying its briefing,
- * and that is stated here rather than assumed anywhere.
+ * `materialize_snapshot` is a recursive COPY into a fresh directory, so a
+ * branched reviewer's workspace has its own git object store. Its fix commits
+ * are real commits in a real repository that the campaign's repository has
+ * never heard of, and `merge_review_branches` merges LOCAL branch names. One
+ * `git fetch <workspace> HEAD:refs/heads/<taskBranch>` makes the reviewer's
+ * branch EXIST in the campaign repository, which is exactly the scope of this
+ * milestone — how the branches come to exist — and leaves the merge algorithm
+ * where it is. It is `HEAD:` rather than a branch name because the child was
+ * materialised from a snapshot rather than checked out by us, so what the
+ * reviewer committed onto is the child's business; where those commits land in
+ * the campaign repository is ours.
+ *
+ * ## Why the snapshot is still taken through the CLI
+ *
+ * `POST /sessions/{id}/branch` requires a `snapshotId` (or a `momentId` that
+ * resolves to one) belonging to the parent session, and the SDK surface has no
+ * route that CREATES or LISTS a session's snapshots: `crates/ah-rest-server/
+ * src/sdk_auth.rs`'s session allowlist is `{/events, /result, /pause, /resume,
+ * /stop, /branch, DELETE}`. So `ah snapshot create --session <parent>` is not a
+ * second way to do what `branchSession` does — it is the only way to obtain the
+ * input `branchSession` demands, and it runs ONCE per round rather than once
+ * per reviewer. `ah branch create`, which WAS a second way to prepare a
+ * reviewer workspace, is retired from this loop.
  */
 
 import * as fs from 'fs';
 import * as path from 'path';
 import { spawnSync } from 'child_process';
+import { sdk } from '@agent-harbor/sdk';
 import { runAh } from './ask.js';
+import { waitForSession } from './utils.js';
 
 /** Working-copy modes that mean "give this reviewer its own workspace". */
 export const ISOLATED_WORKING_COPIES = ['auto', 'isolated', 'worktree', 'cow-overlay'];
@@ -127,18 +173,31 @@ export function resolveReviewExecution(
   };
 }
 
-/** One reviewer's prepared workspace. */
+/** One reviewer's own session, and the workspace its session record names. */
 export interface ReviewerWorkspace {
   /** 1-based reviewer index, and the name `ah review merge` reports it under. */
   reviewer: string;
-  /** Where this reviewer's copy of the tree is. */
+  /** The branched reviewer session. It is already running when this exists. */
+  sessionId: string;
+  /**
+   * Where this reviewer's copy of the tree is, AS ITS SESSION RECORD SAYS.
+   *
+   * Read from `branchSession`'s `workspaceMount` — the same string the server
+   * wrote into the child session's `workspace.mount_path` — and never from the
+   * prompt. The distinction is the milestone: a path the loop chose and told
+   * the reviewer about is advisory, and a path the server started the process
+   * in is not.
+   */
   execPath: string;
-  /** The git branch its fix commits land on. */
+  /** The git branch this reviewer's fix commits are collected onto. */
   taskBranch: string;
+  /** The snapshot THIS branch recorded. Every reviewer's must be the same one. */
+  snapshotId: string;
+  /** The AgentFS branch backing the child session. */
+  branchId?: string;
   workingCopy?: string;
   provider?: string;
   cleanupToken?: string;
-  branchId?: string;
   /** Where this reviewer writes its report. */
   reportFile: string;
 }
@@ -147,10 +206,12 @@ export interface ReviewerWorkspace {
 export interface PreparedReviewRound {
   /** The run directory `ah review merge` / `ah review cleanup` are given. */
   runDir: string;
-  /** The snapshot every workspace came from, or `null` when none was taken. */
+  /** The snapshot every workspace came from. */
   snapshotId: string | null;
   /** The commit all reviewer branches share, recorded in the manifest. */
   baseCommit: string;
+  /** The campaign checkout the reviewers were branched from. */
+  workspace: string;
   workspaces: ReviewerWorkspace[];
 }
 
@@ -175,12 +236,43 @@ function git(cwd: string, args: string[]): string {
 }
 
 /**
+ * The parent session every reviewer of this round is branched from.
+ *
+ * `POST /sessions/{id}/branch` needs a session id, and the one that is correct
+ * rather than merely available is the task's ROOT session: it is the session
+ * whose workspace IS the task's workspace, so the snapshot taken from the
+ * campaign checkout belongs to it and `resolve_branch_snapshot` will accept it.
+ * `GET /tasks/{id}/sessions` labels it `startup`
+ * (`handlers/tasks.rs`, `task_session_response_role`).
+ *
+ * Falls back to the first session the task reports, because a task created
+ * before the `startup` label existed still has a root session and it is still
+ * first. Returns `null` rather than throwing when there is none — the caller's
+ * answer to "no isolation" is sequential in-place review, not a dead campaign.
+ */
+async function parentSessionForBranching(): Promise<string | null> {
+  const listed = (await sdk.readTaskSessions()) as {
+    sessions?: Array<{ id?: string; role?: string }>;
+  };
+  const sessions = Array.isArray(listed?.sessions) ? listed.sessions : [];
+  const startup = sessions.find(session => session.role === 'startup' && session.id);
+  const candidate = startup ?? sessions.find(session => session.id);
+  return candidate?.id ?? null;
+}
+
+/**
  * The manifest `ah review merge` and `ah review cleanup` read.
  *
  * Field names are the ones `write_parallel_manifest` emits in
  * `crates/ah-cli/src/review.rs`; this is a cross-language contract, so it is
  * written from the shape that side parses rather than from a shape invented
  * here.
+ *
+ * `cleanupToken` is `null` for a branched workspace and that is honest rather
+ * than lazy: nothing in the LOCAL provider ledger owns that directory — the
+ * server materialised it and the AgentFS branch record owns it — so
+ * `cleanup_review_workspaces` correctly skips it and {@link cleanupReviewRound}
+ * releases the branch instead.
  */
 export function writeReviewManifest(round: PreparedReviewRound): string {
   const manifest = round.workspaces.map(workspace => ({
@@ -206,19 +298,34 @@ export interface PrepareReviewRoundOptions {
   runDir: string;
   /** `--working-copy`, already resolved. */
   workingCopy: string;
-  /** A human-readable label for the snapshot (`pre-review-M3-i1-r1`). */
+  /** A human-readable label for the snapshot (`review-M3-i1-r1`). */
   label: string;
   /** Where each reviewer writes its report, in reviewer order. */
   reportFiles: string[];
+  /**
+   * The prompt each reviewer runs, in reviewer order.
+   *
+   * Required HERE rather than after preparation because `branchSession` creates
+   * the session and its prompt together — there is no second call that starts
+   * an already-branched session, and there must not be: a workspace prepared in
+   * one call and entered in another is the briefing shape all over again.
+   */
+  prompts: string[];
 }
 
 /**
- * Take ONE snapshot, then prepare one reviewer workspace per reviewer from it.
+ * Take ONE snapshot, then branch one reviewer SESSION per reviewer from it.
  *
  * The snapshot is taken BEFORE any reviewer starts and is taken exactly once,
  * which is the property that makes the round comparable: N reviewers reviewing
- * N different trees are not N reviews of one milestone. `ah branch create
- * --from-snapshot` is what turns that one snapshot into N workspaces.
+ * N different trees are not N reviews of one milestone. Every `branchSession`
+ * names that same snapshot id, and the id each child records is asserted rather
+ * than assumed — a server that resolved a different snapshot per child would
+ * produce exactly the round this rule exists to prevent.
+ *
+ * The reviewers are RUNNING when this returns. `branchSession` creates the
+ * child session queued, and the executor starts it in its own workspace; the
+ * caller's job is to wait ({@link awaitBranchedReviewers}), not to launch.
  *
  * Returns `null` when isolation could not be arranged. That is a deliberate
  * signal rather than an exception: the caller's answer to "no isolation" is to
@@ -229,7 +336,7 @@ export interface PrepareReviewRoundOptions {
 export async function prepareReviewRound(
   options: PrepareReviewRoundOptions,
 ): Promise<PreparedReviewRound | null> {
-  const { workspace, runDir, workingCopy, label, reportFiles } = options;
+  const { workspace, runDir, workingCopy, label, reportFiles, prompts } = options;
 
   let baseCommit: string;
   try {
@@ -241,81 +348,146 @@ export async function prepareReviewRound(
     return null;
   }
 
-  // ONE snapshot for the whole round. A provider that cannot give us one is
-  // not a failure — `Long-Horizon-Task-Execution.md` says to "call the normal
-  // workspace preparation path once per reviewer" in that case — so the
-  // snapshot id stays null and each `branch create` below snapshots for itself.
+  let parentSessionId: string | null = null;
+  try {
+    parentSessionId = await parentSessionForBranching();
+  } catch (err) {
+    console.warn(`  !! could not read the task's sessions: ${(err as Error).message}`);
+  }
+  if (!parentSessionId) {
+    console.warn('  !! no parent session to branch reviewers from; reviewing in place instead');
+    return null;
+  }
+
+  // ONE snapshot for the whole round, and it must belong to the parent session:
+  // `resolve_branch_snapshot` refuses a snapshot whose `session_id` is anything
+  // else, which is the server's own statement that a branch is a fork of a
+  // session rather than of a directory.
   let snapshotId: string | null = null;
   try {
     const created = parseJson(
       'ah snapshot create',
-      await runAh(['--json', 'snapshot', 'create', '--workspace-path', workspace, '--name', label]),
+      await runAh([
+        '--json',
+        'snapshot',
+        'create',
+        '--workspace-path',
+        workspace,
+        '--session',
+        parentSessionId,
+        '--name',
+        label,
+      ]),
     );
     const id = created.id ?? created.snapshotId ?? created.snapshot_id;
     snapshotId = typeof id === 'string' && id ? id : null;
-    if (!snapshotId) {
-      console.warn('  !! `ah snapshot create` returned no snapshot id; branching per reviewer');
-    }
   } catch (err) {
-    console.warn(
-      `  !! no shared base snapshot (${(err as Error).message}); branching per reviewer instead`,
-    );
+    console.warn(`  !! no shared base snapshot (${(err as Error).message})`);
+  }
+  if (!snapshotId) {
+    // Unlike M33's CLI path there is no per-reviewer fallback to fall to:
+    // `branchSession` requires a snapshot, so a round without one is a round
+    // that reviews in place, sequentially.
+    console.warn('  !! `ah snapshot create` returned no snapshot id; reviewing in place instead');
+    return null;
   }
 
   const workspaces: ReviewerWorkspace[] = [];
+  const round = (): PreparedReviewRound => ({
+    runDir,
+    snapshotId,
+    baseCommit,
+    workspace,
+    workspaces,
+  });
+
   for (const [index, reportFile] of reportFiles.entries()) {
     const reviewer = `reviewer-${index + 1}`;
     const taskBranch = `${label}-${reviewer}`;
     try {
-      const created = parseJson(
-        'ah branch create',
-        await runAh([
-          '--json',
-          'branch',
-          'create',
-          '--cwd',
-          workspace,
-          '--working-copy',
-          workingCopy,
-          '--task-id',
-          taskBranch,
-          ...(snapshotId ? ['--from-snapshot', snapshotId] : []),
-        ]),
-      );
-      const execPath = created.exec_path ?? created.execPath;
+      const branched = (await sdk.branchSession(parentSessionId, {
+        snapshotId,
+        name: taskBranch,
+        injectedMessage: prompts[index],
+      })) as Record<string, unknown>;
+      const execPath = branched.workspaceMount ?? branched.workspace_mount;
       if (typeof execPath !== 'string' || !execPath) {
-        throw new Error('`ah branch create` returned no exec_path');
+        throw new Error('`branchSession` returned no workspaceMount');
+      }
+      const recordedSnapshot = branched.snapshotId ?? branched.snapshot_id;
+      if (typeof recordedSnapshot !== 'string' || recordedSnapshot !== snapshotId) {
+        throw new Error(
+          `${reviewer} was branched from ${String(recordedSnapshot)}, not from the round's ` +
+            `snapshot ${snapshotId}`,
+        );
+      }
+      const sessionId = branched.id;
+      if (typeof sessionId !== 'string' || !sessionId) {
+        throw new Error('`branchSession` returned no session id');
       }
       workspaces.push({
         reviewer,
+        sessionId,
         execPath,
-        // `--task-id` is what asks for the branch, so the branch the command
-        // reports is authoritative; falling back to the requested name keeps a
-        // provider that does not echo it from silently dropping out of the
-        // merge manifest.
-        taskBranch: (created.task_branch as string) ?? (created.taskBranch as string) ?? taskBranch,
-        ...(typeof created.working_copy === 'string' ? { workingCopy: created.working_copy } : {}),
-        ...(typeof created.provider === 'string' ? { provider: created.provider } : {}),
-        ...(typeof created.cleanup_token === 'string'
-          ? { cleanupToken: created.cleanup_token }
-          : {}),
-        ...(typeof created.branch_id === 'string' ? { branchId: created.branch_id } : {}),
+        taskBranch,
+        snapshotId: recordedSnapshot,
+        ...(typeof branched.branchId === 'string' ? { branchId: branched.branchId } : {}),
+        workingCopy,
+        provider: 'agentfs',
         reportFile,
       });
     } catch (err) {
-      console.warn(`  !! could not prepare ${reviewer}'s workspace: ${(err as Error).message}`);
+      console.warn(`  !! could not branch ${reviewer}'s session: ${(err as Error).message}`);
       // A round with SOME reviewers isolated and others sharing the campaign
       // checkout is the worst of both: the sharing ones still race, and nothing
       // in the report says which were which. Reclaim what was prepared and let
       // the caller run the whole round sequentially in place.
-      await cleanupReviewRound({ runDir, snapshotId, baseCommit, workspaces });
+      await cleanupReviewRound(round());
       return null;
     }
   }
 
-  const round: PreparedReviewRound = { runDir, snapshotId, baseCommit, workspaces };
-  writeReviewManifest(round);
-  return round;
+  const prepared = round();
+  writeReviewManifest(prepared);
+  return prepared;
+}
+
+/** Wait for every branched reviewer session to finish. */
+export async function awaitBranchedReviewers(round: PreparedReviewRound): Promise<void> {
+  await Promise.all(round.workspaces.map(workspace => waitForSession(workspace.sessionId)));
+}
+
+/**
+ * Bring each reviewer's commits into the campaign repository as its branch.
+ *
+ * A branched workspace is a materialised COPY with its own object store, so the
+ * reviewer's fixes are commits the campaign repository has never seen. This is
+ * the one `git` call that changes that, and it is deliberately the narrowest
+ * one that can: it creates `refs/heads/<taskBranch>` at the reviewer's HEAD and
+ * merges nothing. `ah review merge` still owns merging.
+ *
+ * A reviewer that committed nothing fetches its own base commit, so its branch
+ * exists and merges as a no-op. That is better than omitting the entry: a
+ * manifest that lists only the reviewers who happened to commit makes "no fixes"
+ * and "the fetch failed" the same observation.
+ */
+export async function collectReviewerBranches(round: PreparedReviewRound): Promise<void> {
+  for (const workspace of round.workspaces) {
+    try {
+      git(round.workspace, [
+        'fetch',
+        '--no-tags',
+        '--force',
+        workspace.execPath,
+        `HEAD:refs/heads/${workspace.taskBranch}`,
+      ]);
+    } catch (err) {
+      console.warn(
+        `  !! could not collect ${workspace.reviewer}'s branch from ${workspace.execPath}: ` +
+          `${(err as Error).message}`,
+      );
+    }
+  }
 }
 
 /**
@@ -397,7 +569,15 @@ export async function landCoordinatorBranch(
   }
 }
 
-/** Reclaim the round's prepared workspaces, through `ah review cleanup`. */
+/**
+ * Reclaim the round's reviewer workspaces.
+ *
+ * Two commands because two things own resources here, and neither owns the
+ * other's. `ah review cleanup` reads the manifest and reclaims anything the
+ * LOCAL provider ledger owns (nothing, for a branched workspace) plus the
+ * temporary review branches; `ah branch delete` releases the AgentFS branch the
+ * server created, which is what owns a materialised child workspace.
+ */
 export async function cleanupReviewRound(round: PreparedReviewRound): Promise<void> {
   if (round.workspaces.length === 0) return;
   writeReviewManifest(round);
@@ -409,29 +589,48 @@ export async function cleanupReviewRound(round: PreparedReviewRound): Promise<vo
     // would be trading real work for bookkeeping.
     console.warn(`  !! could not reclaim reviewer workspaces: ${(err as Error).message}`);
   }
+  for (const workspace of round.workspaces) {
+    if (!workspace.branchId) continue;
+    try {
+      await runAh(['--json', 'branch', 'delete', workspace.branchId]);
+    } catch (err) {
+      console.warn(
+        `  !! could not release ${workspace.reviewer}'s branch ${workspace.branchId}: ` +
+          `${(err as Error).message}`,
+      );
+    }
+  }
 }
 
 /**
- * The paragraph that tells a reviewer which tree is its own.
+ * The paragraph that orients a reviewer inside the tree it woke up in.
  *
- * Rendered into the reviewer's prompt for the isolated mode only. In-place
- * reviewers get nothing extra, because the harness's "your isolated workspace"
- * is then the campaign's checkout and a second, contradictory statement of
- * where to work is precisely the duplication this milestone is removing.
+ * NOT the isolation mechanism, and it names no path on purpose. Under M33 this
+ * function rendered "your isolated workspace is `<path>` … you must not edit
+ * any tree but this one", which made separation a request; the reviewer was in
+ * fact started in the campaign's checkout beside its siblings, and the sentence
+ * was the only thing standing between them. `branchSession` starts the process
+ * in its own workspace, so what is left to say is what is TRUE of where the
+ * reviewer already is — and a path here would only be a second, weaker source
+ * of truth about it.
  *
- * See the module header for why this is a briefing rather than a cwd.
+ * Rendered for the isolated mode only. In-place reviewers get nothing extra,
+ * because the harness's "your isolated workspace" is then the campaign's
+ * checkout and a second, contradictory statement of where to work is precisely
+ * the duplication this campaign keeps removing.
  */
-export function reviewerWorkspaceBriefing(workspace: ReviewerWorkspace): string {
+export function reviewerWorkspaceBriefing(taskBranch: string): string {
   return [
     '## Your workspace',
     '',
-    `Your isolated workspace for this review is \`${workspace.execPath}\`, checked out on the`,
-    `branch \`${workspace.taskBranch}\`. Every other reviewer in this round has their own`,
-    'workspace branched from the same snapshot, so your fixes cannot collide with theirs and',
-    'you must not edit any tree but this one.',
+    'You are ALREADY in your own workspace: this session was branched into a private copy of',
+    'the tree and started there, so the checkout you are looking at is yours alone. Every',
+    'other reviewer in this round was branched from the SAME snapshot into a workspace of its',
+    'own, and none of you can reach another one. You do not need to go anywhere, and there is',
+    'nowhere else to go.',
     '',
-    `Work there: read, edit, test and \`git commit\` inside \`${workspace.execPath}\`. The`,
-    'supervisor merges every reviewer branch afterwards, and a `fixes_applied` entry with no',
-    'commit on your branch is lost work, not a fix.',
+    'Work where you are: read, edit, test and `git commit` in this checkout. Your commits are',
+    `collected onto the branch \`${taskBranch}\` and merged with every other reviewer's`,
+    'afterwards, so a `fixes_applied` entry with no commit is lost work, not a fix.',
   ].join('\n');
 }

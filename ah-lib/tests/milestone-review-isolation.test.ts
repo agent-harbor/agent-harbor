@@ -2,8 +2,8 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: Apache-2.0
  *
- * What `ah implement`'s review round is allowed to do to the working copy, and
- * what its reviewers are asked to do with what they find.
+ * Where a milestone reviewer RUNS, and what it is asked to do with what it
+ * finds.
  *
  * The two are ONE property, which is why they are in one file. M33's finding
  * was that `--working-copy` was read, printed and never consulted, so every
@@ -13,26 +13,46 @@
  * defect. Together they are a trap: turning the reviewers into fixers without
  * first honouring the isolation is how two of them corrupt each other.
  *
+ * M34's finding is the half M33 left advisory. M33 prepared a workspace and
+ * then TOLD the reviewer where it was, so separation held only for a reviewer
+ * that read its briefing and obeyed it. The discriminating case is
+ * `a reviewer that never reads its briefing cannot reach a sibling's tree`,
+ * and it is the reason the two session-creating endpoints are modelled
+ * separately below.
+ *
  * ## What is real here and what is scripted
  *
- * `git` is real. The campaign workspace is a real repository, reviewer
- * workspaces are real worktrees on real branches, and the merge is a real
- * `git merge --no-ff` — so "two reviewers fixing different defects both land
- * and neither loses the other's change" is asserted by git rather than argued.
+ * `git` is real. The campaign workspace is a real repository, each reviewer
+ * workspace is a real independent COPY of it, the branch each reviewer's work
+ * arrives on is a real `git fetch`, and the merge is a real `git merge --no-ff`
+ * — so "two reviewers fixing different defects both land and neither loses the
+ * other's change" is asserted by git rather than argued.
  *
- * `ah` is scripted, and the fake mirrors the commands it stands in for
- * (`ah snapshot create`, `ah branch create`, `ah review merge`,
+ * `ah` is scripted, and the fake mirrors the commands the loop still shells out
+ * to (`ah snapshot create`, `ah branch delete`, `ah review merge`,
  * `ah review cleanup`). What lives on the Rust side and is pinned there is the
  * merge ALGORITHM — `merge_review_branches_from_manifest` in
- * `crates/ah-cli/src/review.rs`, exercised by that crate's own tests. What is
- * pinned here is the loop's half: one snapshot taken before any reviewer, one
- * branch per reviewer off it, and a `parallel-reviewers.json` manifest that
- * names every reviewer branch and the single base commit they share — because
- * a manifest the merge cannot read is a round whose fixes are silently lost.
+ * `crates/ah-cli/src/review.rs`, exercised by that crate's own tests.
  *
- * The agent seam is scripted too: `spawnSession` records the role and the
- * prompt and hands control back, so a reviewer "session" is a callback that
- * really does edit and commit in the workspace its prompt named.
+ * The SDK seam is scripted too, and it is scripted as TWO endpoints because
+ * that is the distinction this milestone turns on:
+ *
+ * - `spawnSession` (`POST /tasks/{id}/sub-sessions`) records the session's
+ *   workspace as the TASK's workspace. That is literally what
+ *   `crates/ah-rest-server/src/handlers/sdk.rs` does — `workspace_path` comes
+ *   from `task.workspace_path`, falling back to a template session's mount
+ *   path — and it is why a sub-session cannot be placed anywhere else.
+ * - `branchSession` (`POST /sessions/{id}/branch`) materialises the named
+ *   snapshot into a DISTINCT child workspace and records THAT as the child
+ *   session's workspace, mirroring `create_session_branch_from_request` in
+ *   `handlers/sessions.rs`. The materialisation is modelled as a recursive
+ *   directory copy because that is what `materialize_snapshot` performs — an
+ *   independent tree with its own git object store, not a worktree sharing the
+ *   campaign's.
+ *
+ * A "session" then runs with the CWD its own record names, so a reviewer that
+ * ignores every word of its prompt still cannot write outside the tree the
+ * server put it in.
  */
 
 import { spawnSync } from 'child_process';
@@ -45,21 +65,41 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const trace: string[] = [];
 /** Every `ah` invocation, argv by argv. */
 const ahCalls: string[][] = [];
-/** Every session the loop spawned. */
-const sessions: Array<{ role: string; prompt: string }> = [];
+
+/** A session as the SERVER would hold it: who it is, and WHERE it runs. */
+interface SessionRecord {
+  id: string;
+  role: string;
+  prompt: string;
+  /** The session's workspace, as its record names it. Never read from a prompt. */
+  workspacePath: string;
+  /** For a branched session, the snapshot the branch recorded. */
+  snapshotId?: string;
+  parentSessionId?: string;
+}
+
+/** Every session the loop created, through either endpoint, in order. */
+const sessions: SessionRecord[] = [];
+/** Branched sessions that have run to completion, and how any of them failed. */
+const finished = new Set<string>();
+const failures = new Map<string, Error>();
+/** Every `branchSession` request body, so the snapshot each branch named is visible. */
+const branchRequests: Array<{ parentSessionId: string; snapshotId?: string; name?: string }> = [];
 /** The high-water mark of simultaneously-active reviewer sessions. */
 let activeReviewers = 0;
 let peakReviewers = 0;
-/** What each spawned session does when it runs. */
-let onSession: (role: string, prompt: string) => void = () => {};
+/** What each session does when it runs; `cwd` is the session record's workspace. */
+let onSession: (role: string, prompt: string, cwd: string) => void = () => {};
 
-/** The campaign's own git repository. */
+/** The campaign's own git repository, and the task's workspace. */
 let repo: string;
 let tmp: string;
 let planPath: string;
 let snapshotCounter = 0;
-/** `--from-snapshot <id>` → the commit that snapshot stands for. */
+/** `snapshotId` → the commit that snapshot stands for. */
 const snapshots = new Map<string, string>();
+/** The task's root session — the parent every reviewer branches from. */
+const STARTUP_SESSION = 'startup-session';
 
 function git(cwd: string, args: string[]): string {
   const result = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8' });
@@ -76,44 +116,29 @@ function flagOf(args: string[], name: string): string | undefined {
 }
 
 /**
- * The `ah` commands this loop composes, standing in for the real ones.
+ * The `ah` commands this loop still composes, standing in for the real ones.
  *
  * Deliberately NARROW: an argv the loop should not be sending falls through to
  * an empty string rather than being quietly accepted, and the ordering trace
- * records exactly what was sent.
+ * records exactly what was sent. `ah branch create` is deliberately absent —
+ * M34 retired it from this loop, and a fake that still answered it would let
+ * the retired path pass unnoticed.
  */
 vi.mock('../loops/ask.js', () => ({
   runAh: async (args: string[]) => {
     ahCalls.push(args);
     trace.push(`ah ${args.join(' ')}`);
 
-    // `ah --json snapshot create --workspace-path <ws> --name <label>`
+    // `ah --json snapshot create --workspace-path <ws> --session <id> --name <label>`
     if (args.includes('snapshot') && args.includes('create')) {
       const workspace = flagOf(args, '--workspace-path')!;
       const id = `snap-${++snapshotCounter}`;
       snapshots.set(id, git(workspace, ['rev-parse', 'HEAD']));
-      return JSON.stringify({ id, contentId: `ah1s:${id}` });
+      return JSON.stringify({ id, contentId: `ah1s:${id}`, sessionId: flagOf(args, '--session') });
     }
 
-    // `ah --json branch create --cwd <ws> --working-copy <m> --task-id <b>
-    //  [--from-snapshot <id>]` — a real worktree on a real branch, which is what
-    // the git snapshot provider's `worktree` mode prepares.
-    if (args.includes('branch') && args.includes('create')) {
-      const workspace = flagOf(args, '--cwd')!;
-      const taskBranch = flagOf(args, '--task-id')!;
-      const from = flagOf(args, '--from-snapshot');
-      const base = from ? snapshots.get(from)! : git(workspace, ['rev-parse', 'HEAD']);
-      const execPath = path.join(tmp, 'branches', taskBranch);
-      fs.mkdirSync(path.dirname(execPath), { recursive: true });
-      git(workspace, ['worktree', 'add', '-b', taskBranch, execPath, base]);
-      return JSON.stringify({
-        branch_id: `br_${taskBranch}`,
-        exec_path: execPath,
-        working_copy: flagOf(args, '--working-copy') ?? 'worktree',
-        provider: 'git',
-        cleanup_token: `git:${execPath}`,
-        task_branch: taskBranch,
-      });
+    if (args.includes('branch') && args.includes('delete')) {
+      return JSON.stringify({ id: args[args.length - 1], deleted: true });
     }
 
     // `ah review merge <run-dir>` — the coordinator merge, mirroring
@@ -145,9 +170,11 @@ vi.mock('../loops/ask.js', () => ({
       const runDir = args[2];
       const manifest = JSON.parse(
         fs.readFileSync(path.join(runDir, 'parallel-reviewers.json'), 'utf8'),
-      ) as Array<{ workspace: string }>;
+      ) as Array<{ workspace: string; cleanupToken: string | null }>;
+      // Mirrors `cleanup_review_workspaces`: an entry with no cleanup token is
+      // skipped, because nothing local owns that workspace.
       for (const entry of manifest) {
-        git(repo, ['worktree', 'remove', '--force', entry.workspace]);
+        if (entry.cleanupToken) fs.rmSync(entry.workspace, { recursive: true, force: true });
       }
       return '';
     }
@@ -164,28 +191,118 @@ vi.mock('../loops/ask.js', () => ({
   askOne: async () => ({ provider: 'mock', content: '' }),
 }));
 
+/** Run one recorded session: yield, then let the case's callback act in its CWD. */
+async function runRecordedSession(record: SessionRecord): Promise<void> {
+  if (record.role === 'reviewer') {
+    activeReviewers += 1;
+    peakReviewers = Math.max(peakReviewers, activeReviewers);
+  }
+  trace.push(`spawn ${record.role} ${record.id}`);
+  // A real spawn yields to the event loop, and it has to yield here too:
+  // without a suspension point nothing could ever overlap and "at most one at
+  // a time" would pass for a fan-out that never actually fanned out.
+  await new Promise(resolve => setTimeout(resolve, 1));
+  onSession(record.role, record.prompt, record.workspacePath);
+}
+
 vi.mock('@agent-harbor/sdk', () => ({
   sdk: {
     appendMilestoneEntry: async () => ({}),
+
+    // `GET /tasks/{id}/sessions`. The task's root session carries role
+    // `startup` (`task_session_response_role`), and it is the session whose
+    // workspace IS the task's — so it is the parent a reviewer branches from.
+    readTaskSessions: async () => ({
+      taskId: 'task-1',
+      sessions: [{ id: STARTUP_SESSION, role: 'startup', status: 'running' }],
+      total: 1,
+    }),
+
+    // `POST /tasks/{id}/sub-sessions`. The workspace is the TASK's, always —
+    // there is no per-session workspace field on this request, and that is the
+    // limit M33 hit.
     spawnSession: async (request: { role: string; prompt: string }) => {
-      sessions.push({ role: request.role, prompt: request.prompt });
-      const id = `session-${sessions.length}`;
-      if (request.role === 'reviewer') {
-        activeReviewers += 1;
-        peakReviewers = Math.max(peakReviewers, activeReviewers);
-      }
-      trace.push(`spawn ${request.role} ${id}`);
-      // A real spawn yields to the event loop, and it has to yield here too:
-      // without a suspension point nothing could ever overlap and "at most one
-      // at a time" would pass for a fan-out that never actually fanned out.
-      await new Promise(resolve => setTimeout(resolve, 1));
-      onSession(request.role, request.prompt);
-      return { id, role: request.role };
+      const record: SessionRecord = {
+        id: `session-${sessions.length + 1}`,
+        role: request.role,
+        prompt: request.prompt,
+        workspacePath: repo,
+      };
+      sessions.push(record);
+      await runRecordedSession(record);
+      return { id: record.id, role: record.role };
     },
+
+    // `POST /sessions/{id}/branch`. The snapshot is materialised into a
+    // DISTINCT child workspace and that path is what the child session's
+    // record names, so the process starts there.
+    branchSession: async (
+      parentSessionId: string,
+      request: { snapshotId?: string; name?: string; injectedMessage?: string },
+    ) => {
+      branchRequests.push({
+        parentSessionId,
+        ...(request.snapshotId !== undefined ? { snapshotId: request.snapshotId } : {}),
+        ...(request.name !== undefined ? { name: request.name } : {}),
+      });
+      if (!request.snapshotId || !snapshots.has(request.snapshotId)) {
+        throw new Error('snapshotId or momentId is required');
+      }
+      const id = `branch-session-${sessions.length + 1}`;
+      // `materialize_snapshot` is a recursive copy into a fresh directory, so
+      // the child gets its OWN git object store. Modelled as such rather than
+      // as a worktree: a worktree would share the campaign's objects and would
+      // hide the step that brings a reviewer's commits back.
+      const workspacePath = path.join(tmp, '.ah-session-branches', id);
+      fs.mkdirSync(path.dirname(workspacePath), { recursive: true });
+      fs.cpSync(repo, workspacePath, { recursive: true });
+      git(workspacePath, ['reset', '--hard', snapshots.get(request.snapshotId)!]);
+      const record: SessionRecord = {
+        id,
+        role: 'reviewer',
+        prompt: request.injectedMessage ?? '',
+        workspacePath,
+        snapshotId: request.snapshotId,
+        parentSessionId,
+      };
+      sessions.push(record);
+      // The child session is created ALREADY RUNNING — the executor picks a
+      // queued session up on its own — so the fake starts it here and the loop
+      // only waits. Not awaited: `branchSession` returns as soon as the record
+      // exists, which is what lets N reviewers overlap.
+      void runRecordedSession(record)
+        .catch((err: Error) => {
+          failures.set(id, err);
+        })
+        .finally(() => {
+          finished.add(id);
+        });
+      return {
+        id,
+        name: request.name ?? null,
+        parentSessionId,
+        snapshotId: request.snapshotId,
+        branchId: `br_${id}`,
+        baseSnapshot: request.snapshotId,
+        headSnapshot: request.snapshotId,
+        workspaceMount: workspacePath,
+        status: 'queued',
+      };
+    },
+
     subscribeEvents: async function* (sessionId: string) {
-      await new Promise(resolve => setTimeout(resolve, 1));
-      const index = Number(String(sessionId).replace('session-', '')) - 1;
-      if (sessions[index]?.role === 'reviewer') activeReviewers -= 1;
+      for (;;) {
+        await new Promise(resolve => setTimeout(resolve, 1));
+        const record = sessions.find(session => session.id === sessionId);
+        if (!record) break;
+        // A spawned session has already finished by the time the loop
+        // subscribes; a branched one is still running, so wait for it.
+        if (!record.id.startsWith('branch-session-') || finished.has(sessionId)) break;
+      }
+      const record = sessions.find(session => session.id === sessionId);
+      if (record?.role === 'reviewer') activeReviewers -= 1;
+      const failure = failures.get(sessionId);
+      if (failure) throw failure;
       yield { type: 'turn_complete', final: true };
     },
   },
@@ -231,11 +348,9 @@ function args(extra: Record<string, string | true> = {}) {
   };
 }
 
-/** The workspace and branch a reviewer's prompt told it to work in. */
-function briefingIn(prompt: string): { execPath: string; branch: string } | null {
-  const workspace = /Your isolated workspace for this review is `([^`]+)`/.exec(prompt);
-  const branch = /branch `([^`]+)`/.exec(prompt);
-  return workspace && branch ? { execPath: workspace[1], branch: branch[1] } : null;
+/** Every reviewer session of the run, in the order they were created. */
+function reviewers(): SessionRecord[] {
+  return sessions.filter(session => session.role === 'reviewer');
 }
 
 /**
@@ -243,10 +358,10 @@ function briefingIn(prompt: string): { execPath: string; branch: string } | null
  *
  * Two spellings are accepted on purpose, and NOT because either is acceptable:
  * the harness names the file as `${output_file}` ("the prompt variable `…`")
- * and the report-only prompt this milestone replaced named it as "Write `…`".
- * A scripted reviewer that could only read the new spelling would make every
- * case in this file fail for the same reason — "the prompt changed" — and hide
- * the failures that are actually about concurrency, snapshots and merges.
+ * and the report-only prompt M33 replaced named it as "Write `…`". A scripted
+ * reviewer that could only read the new spelling would make every case in this
+ * file fail for the same reason — "the prompt changed" — and hide the failures
+ * that are actually about isolation, snapshots and merges.
  */
 function reportPathIn(prompt: string): string {
   const match = /prompt variable `([^`]+)`/.exec(prompt) ?? /Write `([^`]+)`/.exec(prompt);
@@ -254,31 +369,32 @@ function reportPathIn(prompt: string): string {
   return match[1];
 }
 
-/** A reviewer that finds a defect, fixes it, commits it, and reports. */
-function fixingReviewer(prompt: string, file: string, description: string): void {
-  const briefing = briefingIn(prompt);
+/**
+ * A reviewer that finds a defect, fixes it, commits it, and reports.
+ *
+ * It works in `cwd` — the workspace its SESSION RECORD names — and never looks
+ * for a path in its prompt. That is the point: under enforced isolation the
+ * prompt is orientation, not the mechanism.
+ */
+function fixingReviewer(prompt: string, cwd: string, file: string, description: string): void {
   const report = reportPathIn(prompt);
-  const fixes: Array<Record<string, string>> = [];
-  if (briefing) {
-    fs.writeFileSync(path.join(briefing.execPath, file), `${description}\n`);
-    git(briefing.execPath, ['add', file]);
-    git(briefing.execPath, [
-      '-c',
-      'user.email=r@example.com',
-      '-c',
-      'user.name=Reviewer',
-      'commit',
-      '-m',
-      `review(${briefing.branch}): ${description}`,
-    ]);
-    fixes.push({ path: file, description, verification: 'ran the scoped test' });
-  }
+  fs.writeFileSync(path.join(cwd, file), `${description}\n`);
+  git(cwd, ['add', file]);
+  git(cwd, [
+    '-c',
+    'user.email=r@example.com',
+    '-c',
+    'user.name=Reviewer',
+    'commit',
+    '-m',
+    `review(${path.basename(cwd)}): ${description}`,
+  ]);
   fs.mkdirSync(path.dirname(report), { recursive: true });
   fs.writeFileSync(
     report,
     JSON.stringify({
       summary: description,
-      fixes_applied: fixes,
+      fixes_applied: [{ path: file, description, verification: 'ran the scoped test' }],
       blocking_issues: [],
       warnings: [],
       verdict: 'pass',
@@ -331,6 +447,9 @@ beforeEach(() => {
   trace.length = 0;
   ahCalls.length = 0;
   sessions.length = 0;
+  branchRequests.length = 0;
+  finished.clear();
+  failures.clear();
   activeReviewers = 0;
   peakReviewers = 0;
   snapshotCounter = 0;
@@ -347,7 +466,7 @@ afterEach(() => {
 
 describe('`--working-copy` decides how many reviewers may touch the tree', () => {
   // The flag used to be read, printed and never consulted, so this is the
-  // discriminating case: before the fix `runSessionsConcurrently` started all
+  // discriminating case: before M33's fix `runSessionsConcurrently` started all
   // three at once and the peak was 3.
   it('runs one reviewer at a time in place, because they now fix what they find', async () => {
     const ctx = await implementContextFromArgs(args({ reviewers: '3' }));
@@ -355,10 +474,11 @@ describe('`--working-copy` decides how many reviewers may touch the tree', () =>
 
     await runMilestone(ctx, ctx.selected[0]);
 
-    expect(sessions.filter(session => session.role === 'reviewer')).toHaveLength(3);
+    expect(reviewers()).toHaveLength(3);
     expect(peakReviewers).toBe(1);
     // ... and no snapshot or branch was taken for a mode that does not use one.
     expect(ahCalls.some(call => call.includes('snapshot'))).toBe(false);
+    expect(branchRequests).toHaveLength(0);
   });
 
   it('fans them out when each has its own workspace', async () => {
@@ -399,8 +519,69 @@ describe('`--working-copy` decides how many reviewers may touch the tree', () =>
   });
 });
 
-describe('the isolated path', () => {
-  it('takes ONE snapshot, before any reviewer starts, and branches each off it', async () => {
+describe('a reviewer is branched, not briefed', () => {
+  // M34's first verification bullet. The workspace is read from the SESSION
+  // RECORD the endpoint returned, never from the prompt — under M33 every
+  // reviewer's record named `task.workspace_path`, because `spawnSession` is
+  // the only endpoint that had been reached for.
+  it('gives each reviewer session a workspace of its own, in its record', async () => {
+    const ctx = await implementContextFromArgs(
+      args({ reviewers: '2', 'working-copy': 'worktree' }),
+    );
+
+    await runMilestone(ctx, ctx.selected[0]);
+
+    const reviewerSessions = reviewers();
+    expect(reviewerSessions).toHaveLength(2);
+    for (const session of reviewerSessions) {
+      expect(session.workspacePath).not.toBe(repo);
+      expect(fs.existsSync(session.workspacePath)).toBe(true);
+    }
+    // Two reviewers, two DIFFERENT trees.
+    expect(new Set(reviewerSessions.map(session => session.workspacePath)).size).toBe(2);
+    // And the implementer, which is not isolated, is still in the task's own
+    // workspace — so the assertion above is about the reviewers rather than
+    // about every session being moved somewhere.
+    const implementer = sessions.find(session => session.role === 'implementation')!;
+    expect(implementer.workspacePath).toBe(repo);
+  });
+
+  // THE discriminating case. A reviewer that reads nothing of its prompt and
+  // simply writes where it was started must not be able to reach a sibling.
+  // Under M33 every reviewer was started in the campaign's checkout, so this
+  // reviewer's file landed in the tree its sibling was also working in.
+  it('keeps a reviewer that ignores its briefing out of a sibling’s workspace', async () => {
+    const ctx = await implementContextFromArgs(
+      args({ reviewers: '2', 'working-copy': 'worktree' }),
+    );
+    let n = 0;
+    onSession = (role, prompt, cwd) => {
+      if (role === 'reviewer') {
+        // Reads NOTHING from the prompt except where to report. Writes where
+        // the process was started.
+        const mark = `trespass-${++n}.txt`;
+        fs.writeFileSync(path.join(cwd, mark), `${mark}\n`);
+        cleanReviewer(prompt);
+      }
+      if (role === 'supervisor') completingSupervisor(prompt);
+    };
+
+    await runMilestone(ctx, ctx.selected[0]);
+
+    const [first, second] = reviewers();
+    expect(first.workspacePath).not.toBe(second.workspacePath);
+    // Each reviewer's mark is in ITS tree and in no other. Two marks in one
+    // tree is the shared-checkout failure this milestone removes.
+    const marksIn = (dir: string) =>
+      fs.readdirSync(dir).filter(entry => entry.startsWith('trespass-'));
+    expect(marksIn(first.workspacePath)).toHaveLength(1);
+    expect(marksIn(second.workspacePath)).toHaveLength(1);
+    expect(marksIn(first.workspacePath)).not.toEqual(marksIn(second.workspacePath));
+    // ... and neither reached the campaign's own checkout.
+    expect(marksIn(repo)).toHaveLength(0);
+  });
+
+  it('branches every reviewer from the ONE snapshot, and each branch records it', async () => {
     const ctx = await implementContextFromArgs(
       args({ reviewers: '3', 'working-copy': 'worktree' }),
     );
@@ -412,52 +593,54 @@ describe('the isolated path', () => {
     );
     expect(snapshotCalls).toHaveLength(1);
 
-    // Three branches, all off the SAME snapshot. Three snapshots would be three
-    // different trees, and three reviews of three trees are not three reviews
-    // of one milestone.
-    const branchCalls = ahCalls.filter(call => call.includes('branch') && call.includes('create'));
-    expect(branchCalls).toHaveLength(3);
-    const sources = new Set(branchCalls.map(call => flagOf(call, '--from-snapshot')));
-    expect(sources.size).toBe(1);
-    expect([...sources][0]).toBeTruthy();
+    // Three branches, all naming the SAME snapshot, and all three child
+    // sessions recording it. Three snapshots would be three different trees,
+    // and three reviews of three trees are not three reviews of one milestone.
+    expect(branchRequests).toHaveLength(3);
+    const asked = new Set(branchRequests.map(request => request.snapshotId));
+    expect(asked.size).toBe(1);
+    expect([...asked][0]).toBeTruthy();
+    const recorded = new Set(reviewers().map(session => session.snapshotId));
+    expect(recorded).toEqual(asked);
+
+    // Every branch names the task's root session as its parent — the session
+    // whose workspace the snapshot was taken from.
+    expect(new Set(branchRequests.map(request => request.parentSessionId))).toEqual(
+      new Set([STARTUP_SESSION]),
+    );
 
     // ORDER: the snapshot precedes every branch, and every branch precedes the
     // first reviewer session. A snapshot taken later is a snapshot of another
     // reviewer's fixes.
     const snapshotAt = trace.findIndex(line => line.includes('snapshot create'));
-    const lastBranchAt = trace.map(l => l.includes('branch create')).lastIndexOf(true);
     const firstReviewerAt = trace.findIndex(line => line.startsWith('spawn reviewer'));
     expect(snapshotAt).toBeGreaterThanOrEqual(0);
-    expect(snapshotAt).toBeLessThan(lastBranchAt);
-    expect(lastBranchAt).toBeLessThan(firstReviewerAt);
-
-    // The branches really exist, one per reviewer.
-    const branches = git(repo, ['branch', '--list', 'review-M0-*', '--format=%(refname:short)']);
-    expect(branches.split('\n').filter(Boolean)).toHaveLength(3);
+    expect(snapshotAt).toBeLessThan(firstReviewerAt);
   });
 
   it("puts a reviewer's fix on its own branch as a commit", async () => {
     const ctx = await implementContextFromArgs(
       args({ reviewers: '1', 'working-copy': 'worktree' }),
     );
-    onSession = (role, prompt) => {
-      if (role === 'reviewer') fixingReviewer(prompt, 'fix-one.txt', 'null check on the parser');
+    onSession = (role, prompt, cwd) => {
+      if (role === 'reviewer') {
+        fixingReviewer(prompt, cwd, 'fix-one.txt', 'null check on the parser');
+      }
       if (role === 'supervisor') completingSupervisor(prompt);
     };
 
     await runMilestone(ctx, ctx.selected[0]);
 
-    const reviewer = sessions.find(session => session.role === 'reviewer')!;
-    const briefing = briefingIn(reviewer.prompt);
-    expect(briefing).not.toBeNull();
-
-    // The fix is a COMMIT on the reviewer's branch, not a dirty file in a
-    // workspace that cleanup then threw away.
-    const log = git(repo, ['log', '--format=%s', briefing!.branch]);
+    // The fix is a COMMIT on the reviewer's branch in the CAMPAIGN repository —
+    // collected out of a workspace with its own object store, which is the step
+    // that makes `ah review merge` able to see it at all.
+    const branches = git(repo, ['branch', '--list', 'review-M0-*', '--format=%(refname:short)'])
+      .split('\n')
+      .filter(Boolean);
+    expect(branches).toHaveLength(1);
+    const log = git(repo, ['log', '--format=%s', branches[0]]);
     expect(log).toContain('null check on the parser');
-    expect(git(repo, ['show', `${briefing!.branch}:fix-one.txt`])).toContain(
-      'null check on the parser',
-    );
+    expect(git(repo, ['show', `${branches[0]}:fix-one.txt`])).toContain('null check on the parser');
   });
 
   // The interference case, asserted rather than argued: two reviewers fixing
@@ -467,13 +650,13 @@ describe('the isolated path', () => {
     const ctx = await implementContextFromArgs(
       args({ reviewers: '2', 'working-copy': 'worktree' }),
     );
-    onSession = (role, prompt) => {
+    onSession = (role, prompt, cwd) => {
       if (role === 'reviewer') {
         const lens = /\*\*Your lens:\*\* (.+?)\./.exec(prompt)?.[1] ?? '';
         if (lens === REVIEW_LENSES[0]) {
-          fixingReviewer(prompt, 'correctness.txt', 'fixed the off-by-one');
+          fixingReviewer(prompt, cwd, 'correctness.txt', 'fixed the off-by-one');
         } else {
-          fixingReviewer(prompt, 'design.txt', 'removed the duplicated rule');
+          fixingReviewer(prompt, cwd, 'design.txt', 'removed the duplicated rule');
         }
       }
       if (role === 'supervisor') completingSupervisor(prompt);
@@ -502,7 +685,7 @@ describe('what a reviewer is asked to do with what it finds', () => {
     const ctx = await implementContextFromArgs(args({ reviewers: '1' }));
     await runMilestone(ctx, ctx.selected[0]);
 
-    const prompt = sessions.find(session => session.role === 'reviewer')!.prompt;
+    const prompt = reviewers()[0].prompt;
 
     // The harness itself, verbatim — the same prompt every `ah review` reviewer
     // gets. Two prompts describing one job differently is the duplicated-rule
@@ -530,6 +713,23 @@ describe('what a reviewer is asked to do with what it finds', () => {
     expect(prompt).not.toContain('"blocking": [');
   });
 
+  // The briefing is no longer the mechanism, so it must not read like one. It
+  // orients a reviewer that is ALREADY in its own tree; it never hands out a
+  // path for the reviewer to go to, because a path in a prompt is a path a
+  // reviewer can ignore.
+  it('orients an isolated reviewer without asking it to go anywhere', async () => {
+    const ctx = await implementContextFromArgs(
+      args({ reviewers: '1', 'working-copy': 'worktree' }),
+    );
+    await runMilestone(ctx, ctx.selected[0]);
+
+    const reviewer = reviewers()[0];
+    expect(reviewer.prompt).toContain('You are ALREADY in your own workspace');
+    // The workspace path is NOT in the prompt: it is in the session record.
+    expect(reviewer.prompt).not.toContain(reviewer.workspacePath);
+    expect(reviewer.prompt).not.toContain(repo);
+  });
+
   // A round that repaired everything it found must not read as a round full of
   // blocking work. Under the old report-only prompt there was no channel to say
   // otherwise: a reviewer's only list was `blocking`.
@@ -537,11 +737,12 @@ describe('what a reviewer is asked to do with what it finds', () => {
     const ctx = await implementContextFromArgs(
       args({ reviewers: '2', 'working-copy': 'worktree' }),
     );
-    onSession = (role, prompt) => {
+    onSession = (role, prompt, cwd) => {
       if (role === 'reviewer') {
         const lens = /\*\*Your lens:\*\* (.+?)\./.exec(prompt)?.[1] ?? '';
         fixingReviewer(
           prompt,
+          cwd,
           lens === REVIEW_LENSES[0] ? 'a.txt' : 'b.txt',
           `fixed what ${lens} found`,
         );
@@ -551,9 +752,7 @@ describe('what a reviewer is asked to do with what it finds', () => {
 
     await runMilestone(ctx, ctx.selected[0]);
 
-    const reports = sessions
-      .filter(session => session.role === 'reviewer')
-      .map(session => reportPathIn(session.prompt));
+    const reports = reviewers().map(session => reportPathIn(session.prompt));
     const summary = summarizeReviewRound(reports);
     expect(summary.fixes).toBe(2);
     expect(summary.blocking).toBe(0);

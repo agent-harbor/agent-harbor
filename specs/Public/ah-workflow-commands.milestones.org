@@ -6136,7 +6136,7 @@ need, so the two are related — M33 first, then reconsider.
 
 ** M34: a reviewer is branched, not briefed
 :PROPERTIES:
-:status: planned
+:status: partially_completed
 :depends_on: M33
 :END:
 
@@ -6159,18 +6159,18 @@ So no contract change is needed. What is needed is for the reviewer fan-out to
 use the endpoint that was built for this.
 
 *** Deliverables
-- [ ] Reviewer sessions in the isolated mode are created with =branchSession=, so the agent process starts in its own workspace rather than being briefed about one
-- [ ] =reviewerWorkspaceBriefing= stops being the isolation mechanism. If it survives at all it is a convenience for the reviewer's own orientation, and the module header says so
-- [ ] The snapshot is still taken ONCE before any reviewer starts; =branchSession= resolves each child from that same snapshot rather than each reviewer snapshotting its own
-- [ ] The CLI path (=ah snapshot create= / =ah branch create=) is retired where =branchSession= now covers it, or the reason both exist is recorded. Two ways to branch a reviewer is the duplicated-rule defect this campaign has closed seven times
-- [ ] =ah review merge= still merges the resulting branches — the merge algorithm stays where it is, and this milestone changes only how the branches come to exist
+- [X] Reviewer sessions in the isolated mode are created with =branchSession=, so the agent process starts in its own workspace rather than being briefed about one
+- [X] =reviewerWorkspaceBriefing= stops being the isolation mechanism. If it survives at all it is a convenience for the reviewer's own orientation, and the module header says so
+- [X] The snapshot is still taken ONCE before any reviewer starts; =branchSession= resolves each child from that same snapshot rather than each reviewer snapshotting its own
+- [X] The CLI path (=ah snapshot create= / =ah branch create=) is retired where =branchSession= now covers it, or the reason both exist is recorded. Two ways to branch a reviewer is the duplicated-rule defect this campaign has closed seven times
+- [X] =ah review merge= still merges the resulting branches — the merge algorithm stays where it is, and this milestone changes only how the branches come to exist
 
 *** Verification
-- [ ] Test: a reviewer session created in isolated mode reports a workspace path DIFFERENT from the task's, read from the session record rather than from the prompt. It must fail before the fix — today every sub-session's workspace is =task.workspace_path=
-- [ ] Test: a reviewer that ignores its briefing entirely still cannot write into a sibling's workspace, because it was never in one. This is the assertion that distinguishes enforced from advisory isolation and is the milestone's point
-- [ ] Test: N reviewers branch from ONE snapshot, asserted on the snapshot id each branch records
-- [ ] Test: the interference case from M33 still holds — two reviewers fixing concurrently both land after the merge
-- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+- [X] Test: a reviewer session created in isolated mode reports a workspace path DIFFERENT from the task's, read from the session record rather than from the prompt. It must fail before the fix — today every sub-session's workspace is =task.workspace_path=
+- [X] Test: a reviewer that ignores its briefing entirely still cannot write into a sibling's workspace, because it was never in one. This is the assertion that distinguishes enforced from advisory isolation and is the milestone's point
+- [X] Test: N reviewers branch from ONE snapshot, asserted on the snapshot id each branch records
+- [X] Test: the interference case from M33 still holds — two reviewers fixing concurrently both land after the merge
+- [X] Scenario-driven only — no real provider (campaign test policy, M14)
 
 *** Implementation Details
 The lesson worth keeping is why M33 missed this: it read =spawnSession='s
@@ -6179,3 +6179,150 @@ capability was one endpoint away and already allowlisted. A "the API cannot do
 X" finding should be checked against the whole surface before it becomes a
 blocker, because the cost of being wrong is building a second mechanism beside
 the one that already works — which is what happened here.
+
+**** What the switch actually took, checked rather than assumed
+The endpoint was reachable, and every link in the chain was checked before the
+switch rather than after:
+
+1. **Authorization.** =sdk_auth.rs='s session allowlist already answers
+   =POST /sessions/{id}/branch=, for any session belonging to the token's task.
+   The loop holds a task-scoped SDK token and needs nothing more.
+2. **A parent session id.** =GET /tasks/{id}/sessions= is allowlisted and labels
+   the task's root session =startup= (=task_session_response_role=). That is the
+   session whose workspace IS the task's, so it is the correct parent.
+3. **A snapshot the parent owns.** =resolve_branch_snapshot= REFUSES a snapshot
+   whose =session_id= is anything but the named parent, so the round's one
+   snapshot is now taken with =ah snapshot create --session <parent>=.
+4. **The process really lands there.** =executor.rs='s =process_queued_tasks=
+   starts any queued session in =session.workspace.mount_path=, and the branch
+   handler writes the CHILD workspace into that field. Nothing asks the reviewer
+   to go anywhere.
+
+**** Why =ah snapshot create= stays and =ah branch create= goes
+The deliverable allows either retirement or a recorded reason, and the answer
+differs per command because they are not two spellings of one thing.
+
+=ah branch create= IS retired from this loop: it was a second way to prepare a
+reviewer workspace and =branchSession= now covers it completely.
+
+=ah snapshot create= stays, and the reason is a checked property of the SDK
+surface rather than a preference. =branchSession= REQUIRES a =snapshotId= (or a
+=momentId= resolving to one), and =sdk_auth.rs='s session allowlist is
+={/events, /result, /pause, /resume, /stop, /branch, DELETE}= — there is no SDK
+route that creates or lists a session's snapshots. So the CLI call is not a
+rival mechanism, it is the only way to obtain the input the endpoint demands,
+and it runs ONCE per round rather than once per reviewer.
+
+**** The one thing the switch added, and why it is not a second merge
+=materialize_snapshot= is =copy_dir_all= into a fresh directory, so a branched
+reviewer's workspace has its OWN git object store. Its fix commits are real
+commits in a repository the campaign's has never heard of, and
+=merge_review_branches= merges LOCAL branch names — so a pure switch would have
+traded advisory isolation for fixes that could never land. One
+=git fetch <workspace> HEAD:refs/heads/<taskBranch>= per reviewer makes the
+branch EXIST in the campaign repository. That is exactly the scope this
+milestone claims — how the branches come to exist — and =ah review merge= is
+untouched. M33's CLI path never hit this because it never reached the server:
+=ah branch create --from-snapshot= without =--remote-server= reads its argument
+as a STARTING-POINT selector, not an AgentFS snapshot id.
+
+**** NAMED BLOCKER — what =branchSession= does not carry
+=SessionBranchRequest= is ={snapshotId, momentId, name, injectedMessage}=. It
+has no =role=, no =agent=, no =metadata= and no =outputSchema=, and
+=create_session_branch_from_request= takes no admission lock and consults no
+budget. Two consequences follow and neither is fixed here:
+
+1. **The agent is inherited, not named.** A branched reviewer runs
+   =parent.session.agent=. For =ah implement= that is the agent the task was
+   created with, so today it agrees with =--agent=; a loop whose =--agent=
+   differs from its task's would silently review as the task's agent. That is
+   the M14/M22 mechanism — a silent default — reappearing on a path neither
+   milestone swept.
+2. **Isolated reviewers are not admitted against the spend ceiling.**
+   =spawnSession= reserves =role_estimate_tokens= under the per-task admission
+   lock (M17, M27); the branch path does neither, so an isolated round's
+   reviewers spend outside the ceiling.
+
+Both are the same shape of gap — =branchSession= was built to fork a session for
+a HUMAN inspecting a timeline, not to admit work into a task's envelope — and
+closing them means giving the branch request the fields =spawnSession= already
+validates and routing it through =create_sub_session='s admission lock. Named
+rather than half-added: adding =agent= without the budget lock would make the
+ceiling look enforced on a path where it is not.
+
+**** Where the tests live, and what each one failed on before the fix
+=ah-lib/tests/milestone-review-isolation.test.ts=. The SDK seam is now scripted
+as TWO endpoints, because that is the distinction the milestone turns on:
+=spawnSession= records the TASK's workspace on every session it creates (what
+=handlers/sdk.rs= does), and =branchSession= materialises the snapshot into a
+distinct directory — modelled as a recursive COPY, not a worktree, so the child
+really does have its own object store — and records THAT. A scripted session
+then runs with the CWD its own record names, so a reviewer that reads nothing of
+its prompt still cannot leave the tree the server put it in.
+
+Against pre-fix behaviour, 7 of 12 cases failed and each for its own reason: the
+workspace-of-its-own case found both reviewers' records naming the campaign
+checkout; the trespass case found both reviewers in ONE tree; the one-snapshot
+case found zero =branchSession= calls; the fix-on-a-branch case found no
+=review-M0-*= branch in the campaign repository; the interference case found one
+reviewer where it wanted two; =fans them out= saw a peak of 1; and the
+orientation case found the harness text where the new paragraph should be.
+
+** M35: a branched session enters the task's envelope like any other
+:PROPERTIES:
+:status: planned
+:depends_on: M34
+:END:
+
+M34 moved reviewer creation onto =POST /api/v1/sessions/{id}/branch=, which is
+the right endpoint: it materialises a distinct workspace and starts the process
+there rather than briefing it. In doing so it found that the endpoint admits
+work into a task WITHOUT the two checks =spawnSession= applies.
+
+=SessionBranchRequest= is ={snapshotId, momentId, name, injectedMessage}= — no
+=role=, no =agent=, no =metadata=, no =outputSchema= — and
+=create_session_branch_from_request= takes **no admission lock and consults no
+budget**. Two consequences, both re-opening doors this campaign closed:
+
+1. **A branched session runs =parent.session.agent=.** That agrees with
+   =--agent= for =ah implement= today, so nothing is visibly wrong; but a loop
+   whose =--agent= differs from its task's would silently review as the TASK's
+   agent. That is exactly the silent-default mechanism M14 closed eight
+   instances of and M22 closed five more of — on a path neither swept, because
+   neither looked at the branch endpoint.
+2. **A branched session is not admitted against the spend ceiling.** M17 checks
+   admission before work starts and M27 made the ceiling's entry fatal when
+   unreadable, both under the per-task lock in =create_sub_session=. A reviewer
+   created by branching bypasses both, so the ceiling is enforced for
+   =spawnSession= work and silently not enforced for branched work.
+
+Both have one cause: =branchSession= was built to fork a session for a HUMAN
+inspecting a timeline, not to admit work into a task's envelope. M34 made it
+carry the second job without it having been given the second job's checks.
+
+*** Deliverables
+- [ ] A branched session is admitted through the same path =spawnSession= uses — =create_sub_session='s admission lock and budget check — or is refused
+- [ ] =SessionBranchRequest= carries the fields the envelope needs: =role=, =agent= or =tier=, =metadata=, =outputSchema=
+- [ ] A branch that names no agent is REFUSED rather than inheriting the parent's, on M22's rule: a silent default is the mechanism, and inheriting is a default wearing a different name
+- [ ] The M22 sweep is extended to the branch endpoint, which it never covered
+- [ ] Human timeline-forking — the endpoint's original job — still works without a role or a budget, or its own route is separated from the work-admitting one. Do not break the case the endpoint was built for
+
+*** Verification
+- [ ] SECURITY test: a branched session is refused when the task's ceiling has no room. It must FAIL before the fix — today branching bypasses admission entirely
+- [ ] SECURITY test: a branch naming no agent is refused rather than resolving to the parent's. Must fail before the fix
+- [ ] Test: a branched reviewer's spend appears in =GET /tasks/{tid}/budget=, so a campaign's reported spend includes work it actually did
+- [ ] Test: two concurrent branch requests against a ceiling with room for one admit at most one — the same assertion M27 makes for =spawnSession=, which branching currently escapes
+- [ ] Test: a human forking a session timeline still succeeds without naming a role or consuming budget
+- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+
+*** Implementation Details
+The lesson repeats M34's own: an endpoint that gains a second caller gains that
+caller's obligations. =branchSession= was correct for its original job and
+became a hole the moment a loop used it to admit work. Check what a path
+enforces before routing new traffic through it, not after.
+
+Note the interaction with M34's git finding: =materialize_snapshot= is
+=copy_dir_all=, so a branched workspace has its own object store and M34 added
+=git fetch <workspace> HEAD:refs/heads/<taskBranch>= per reviewer to make the
+branch exist in the campaign repo. Any admission change must keep that path
+working, or reviewer fixes stop landing.
