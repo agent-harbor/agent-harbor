@@ -35,6 +35,7 @@
 
 pub mod auto_select;
 pub mod branch_maintenance;
+pub mod build_shell;
 pub mod cloud_image_adapter;
 pub mod cost;
 pub mod host_fs;
@@ -46,6 +47,10 @@ pub mod vm_provider;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
+pub use build_shell::{
+    BUILD_SHELL_ENV, BUILD_SHELL_FLAG_ENV, BuildShell, BuildShellOrigin, ShellPlatform,
+    ShellQuoting,
+};
 pub use cloud_image_adapter::{
     CLOUD_IMAGE_REPLICAS_METADATA_KEY, CloudImageAdapter, CloudImageAdapterOptions,
     CloudImageArtifact, CloudImageConsistencyPolicy, CloudImageCostMetadata,

@@ -772,7 +772,13 @@ pub struct RepoStorageStats {
 pub struct BuildConfig {
     /// Shell command to execute for the build step (e.g. `"make -j$(nproc)"`).
     ///
-    /// The command is run via the system shell (`/bin/sh -c`).
+    /// The command is interpreted by the **platform's native command
+    /// interpreter** — `sh -c` on Unix, `%ComSpec% /C` (i.e. `cmd.exe /C`) on
+    /// Windows — chosen from the compile target alone, never from whichever
+    /// shell happens to be installed on the host. `ah-starting-point`'s
+    /// `build_shell` module owns that decision and documents the
+    /// `AH_BUILD_COMMAND_SHELL` / `AH_BUILD_COMMAND_SHELL_FLAG` overrides for a
+    /// command that needs a POSIX shell on Windows.
     #[serde(default)]
     pub build_command: String,
 

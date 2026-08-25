@@ -252,6 +252,37 @@ qemu-base-dir = "/var/lib/agent-harbor/qemu"
 | `include-untracked` | bool     | `false`                                             | Whether to include untracked files when capturing dirty starting points                 |
 | `exclude`           | string[] | `[".git", "node_modules", "target", "__pycache__"]` | Glob patterns for paths to exclude from capture                                         |
 
+#### Which shell interprets `build-command`
+
+`build-command` is a single string, so an interpreter has to run it. Agent
+Harbor uses **the platform's native command interpreter**, chosen from the
+target alone:
+
+| Host    | Interpreter                                  |
+| ------- | -------------------------------------------- |
+| Unix    | `sh -c <command>`                            |
+| Windows | `%ComSpec% /C <command>` (i.e. `cmd.exe /C`) |
+
+The choice never depends on what happens to be installed. In particular,
+Windows does **not** fall back to an MSYS/Git-for-Windows `sh` when one is on
+`PATH`: that would make the same repository configuration behave differently on
+two Windows machines, and would hand a `cmd`-flavoured command to `sh` on a
+developer box that has Git Bash. `%ComSpec%` always exists on Windows, so this
+interpreter can never fail with "program not found".
+
+A consequence worth planning for: a `build-command` written in POSIX shell
+(`make -j$(nproc)`, `[ -f x ] && …`) will **not** run under `cmd.exe`. Two
+environment variables select a different interpreter explicitly:
+
+| Environment Variable          | Meaning                                                                                                 |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `AH_BUILD_COMMAND_SHELL`      | Interpreter program. Used verbatim, so it may contain spaces (`C:\Program Files\Git\bin\sh.exe`).       |
+| `AH_BUILD_COMMAND_SHELL_FLAG` | Flag that introduces the script. Defaults to `-c`; use `/C` for `cmd.exe` or `-Command` for PowerShell. |
+
+Either may be set on its own. When a build command fails, the error names the
+interpreter that ran it and points at these variables, so a cross-platform
+mismatch is diagnosable rather than mysterious.
+
 #### Cost Weights (`[starting-point.cost-weights]`)
 
 These weights control the auto-selection cost function. Only the ratios between weights

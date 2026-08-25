@@ -91,6 +91,25 @@ fn create_git_provider(temp_base: &Path) -> GitProvider {
     )
 }
 
+/// A `build-command` that behaves like the POSIX
+/// `if [ -f marker ]; then ...; else ...; fi` the incremental-build test needs,
+/// spelled for the interpreter Agent Harbor actually uses on this platform
+/// (`sh -c` on Unix, `%ComSpec% /C` on Windows — see
+/// `ah_starting_point::build_shell`).
+///
+/// The POSIX spelling used to be hardcoded, which meant the test only passed on
+/// a Windows box that happened to have an MSYS `sh` on `PATH`.
+fn incremental_cache_build_command() -> String {
+    if cfg!(windows) {
+        "if exist cache-marker.txt (echo warm>cache-reused.txt) else (echo cold>cache-marker.txt)"
+            .to_string()
+    } else {
+        "if [ -f cache-marker.txt ]; then echo warm > cache-reused.txt; \
+         else echo cold > cache-marker.txt; fi"
+            .to_string()
+    }
+}
+
 fn persistent_test_log(name: &str) -> std::path::PathBuf {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -513,6 +532,99 @@ async fn test_host_fs_provider_create_clean_build_git() {
     assert_eq!(sp.base_commit, commit);
 }
 
+/// A configured `build-command` must run under the **platform's native**
+/// command interpreter, with no dependency on a POSIX shell being installed.
+///
+/// The build command here is a *builtin of exactly one* of the two
+/// interpreters, so it can only succeed if the promised one ran:
+///
+/// - Windows: `ver` is a `cmd.exe` builtin. Under `sh` it is
+///   `sh: ver: command not found` (exit 127) and the build fails. That is
+///   precisely what the pre-fix code did when an MSYS `sh` happened to be on
+///   `PATH` — and on a Windows box without MSYS the spawn failed outright with
+///   `program not found`.
+/// - Unix: `test` is a shell builtin that `cmd.exe` does not have.
+///
+/// See `ah_starting_point::build_shell` for the contract this pins.
+#[tokio::test]
+async fn test_host_fs_provider_clean_build_uses_platform_native_shell_git() {
+    let (repo_dir, commit) = create_test_repo();
+    let work_dir = TempDir::new().unwrap();
+    let git = create_git_provider(work_dir.path());
+    let provider = HostFsStartingPointProvider::new(Box::new(git));
+
+    // `ver` / `test` are builtins, not programs, so neither can be satisfied by
+    // something that happens to be installed on the developer's `PATH`.
+    let (build_command, expected_substring) = if cfg!(windows) {
+        ("ver>shell-probe.txt", "Windows")
+    } else {
+        ("test -f README.md && echo posix>shell-probe.txt", "posix")
+    };
+
+    let build_config = BuildConfig {
+        build_command: build_command.to_string(),
+        env: Default::default(),
+        timeout: None,
+    };
+
+    let sp = provider
+        .create_clean_build(repo_dir.path().to_str().unwrap(), &commit, &build_config)
+        .await
+        .expect("clean build must succeed using the platform's native interpreter");
+
+    let workspace = provider
+        .prepare_workspace(&sp, WorkingCopyMode::Worktree)
+        .await
+        .expect("prepare workspace from the platform-native clean build");
+
+    let probe = std::fs::read_to_string(workspace.exec_path.join("shell-probe.txt"))
+        .expect("the build command must have produced its output file");
+    assert!(
+        probe.contains(expected_substring),
+        "build ran under the wrong interpreter: expected output containing \
+         {expected_substring:?}, got {probe:?}"
+    );
+}
+
+/// A failing `build-command` must report *which* interpreter ran it and how to
+/// change that. Without this, a POSIX-flavoured command failing under
+/// `cmd.exe` on Windows produces a bare, mystifying syntax error.
+#[tokio::test]
+async fn test_host_fs_provider_clean_build_failure_names_the_interpreter_git() {
+    let (repo_dir, commit) = create_test_repo();
+    let work_dir = TempDir::new().unwrap();
+    let git = create_git_provider(work_dir.path());
+    let provider = HostFsStartingPointProvider::new(Box::new(git));
+
+    let build_config = BuildConfig {
+        // `exit 1` is spelled identically in `sh` and `cmd.exe`, so this test
+        // exercises the diagnostic and not a syntax difference.
+        build_command: "exit 1".to_string(),
+        env: Default::default(),
+        timeout: None,
+    };
+
+    let error = provider
+        .create_clean_build(repo_dir.path().to_str().unwrap(), &commit, &build_config)
+        .await
+        .expect_err("a build command exiting non-zero must fail the clean build");
+    let rendered = format!("{error:#}");
+
+    assert!(
+        rendered.contains("build command failed under"),
+        "the failure must name the interpreter it used: {rendered}"
+    );
+    let expected_flag = if cfg!(windows) { "/C" } else { "-c" };
+    assert!(
+        rendered.contains(expected_flag),
+        "the failure must show the interpreter invocation ({expected_flag}): {rendered}"
+    );
+    assert!(
+        rendered.contains(ah_starting_point::BUILD_SHELL_ENV),
+        "the failure must tell the user how to select a different interpreter: {rendered}"
+    );
+}
+
 /// Advancing a clean build to a descendant commit should start from the
 /// previous clean build snapshot so build caches/artifacts remain warm.
 #[tokio::test]
@@ -523,7 +635,7 @@ async fn test_host_fs_provider_incremental_clean_build_reuses_previous_build_git
     let provider = HostFsStartingPointProvider::new(Box::new(git));
 
     let build_config = BuildConfig {
-        build_command: r#"if [ -f cache-marker.txt ]; then echo warm > cache-reused.txt; else echo cold > cache-marker.txt; fi"#.to_string(),
+        build_command: incremental_cache_build_command(),
         env: Default::default(),
         timeout: None,
     };

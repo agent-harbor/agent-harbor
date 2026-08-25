@@ -47,6 +47,7 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use wait_timeout::ChildExt;
 
+use crate::build_shell::BuildShell;
 use crate::provider::StartingPointProvider;
 
 const DEFAULT_GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -991,20 +992,30 @@ impl HostFsStartingPointProvider {
                 checkout_workspace_commit(&destination, &commit)
                     .with_context(|| format!("git checkout failed for commit {commit}"))?;
                 if !build_config.build_command.is_empty() {
-                    let mut command = std::process::Command::new("sh");
+                    // The interpreter is chosen by `BuildShell`, never hardcoded
+                    // here — see `crate::build_shell` for the contract.
+                    let shell = BuildShell::resolve();
+                    let mut command = shell.command(&build_config.build_command);
                     command
-                        .args(["-c", &build_config.build_command])
                         .current_dir(&destination)
                         .stdout(std::process::Stdio::piped())
                         .stderr(std::process::Stdio::piped());
                     for (key, value) in &build_config.env {
                         command.env(key, value);
                     }
-                    let output = command.output().context("failed to run build command")?;
+                    let output = command.output().with_context(|| {
+                        format!(
+                            "failed to run build command via {}. {}",
+                            shell.describe(),
+                            shell.hint()
+                        )
+                    })?;
                     if !output.status.success() {
                         bail!(
-                            "build command failed: {}",
-                            String::from_utf8_lossy(&output.stderr)
+                            "build command failed under {}: {}\n{}",
+                            shell.describe(),
+                            String::from_utf8_lossy(&output.stderr),
+                            shell.hint()
                         );
                     }
                 }
@@ -1626,19 +1637,32 @@ impl StartingPointProvider for HostFsStartingPointProvider {
                 .with_context(|| format!("git checkout failed for commit {commit}"))?;
 
             if !build_config.build_command.is_empty() {
-                let mut cmd = std::process::Command::new("sh");
-                cmd.args(["-c", &build_config.build_command])
-                    .current_dir(&workspace.exec_path)
+                // The interpreter is chosen by `BuildShell`, never hardcoded
+                // here — see `crate::build_shell` for the contract. Hardcoding
+                // `sh` made this path require an MSYS/Git-for-Windows shell on
+                // `PATH`, so it worked only on Windows machines that happened
+                // to have one installed.
+                let shell = BuildShell::resolve();
+                let mut cmd = shell.command(&build_config.build_command);
+                cmd.current_dir(&workspace.exec_path)
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped());
                 for (key, value) in &build_config.env {
                     cmd.env(key, value);
                 }
-                let build_output = cmd.output().context("failed to run build command")?;
+                let build_output = cmd.output().with_context(|| {
+                    format!(
+                        "failed to run build command via {}. {}",
+                        shell.describe(),
+                        shell.hint()
+                    )
+                })?;
                 if !build_output.status.success() {
                     bail!(
-                        "build command failed: {}",
-                        String::from_utf8_lossy(&build_output.stderr)
+                        "build command failed under {}: {}\n{}",
+                        shell.describe(),
+                        String::from_utf8_lossy(&build_output.stderr),
+                        shell.hint()
                     );
                 }
             }

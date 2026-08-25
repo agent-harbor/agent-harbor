@@ -113,6 +113,15 @@ fn create_provider(temp_base: &Path) -> HostFsStartingPointProvider {
     HostFsStartingPointProvider::new(Box::new(git))
 }
 
+/// Split an append-per-execution tally file into its recorded entries.
+///
+/// Blank lines and trailing whitespace are dropped so the result is
+/// independent of the interpreter's line ending (`\n` from `sh`, `\r\n` from
+/// `cmd.exe`) and of whether it emitted a trailing newline.
+fn tally_lines(contents: &str) -> Vec<&str> {
+    contents.lines().map(str::trim).filter(|line| !line.is_empty()).collect()
+}
+
 /// Set up the per-test log file according to the project convention.
 ///
 /// Returns the path to the log file. On success the caller should print
@@ -301,41 +310,43 @@ async fn e2e_multi_agent_starting_point_sharing() {
     let provider = create_provider(work_dir.path());
     let repo_url = repo_dir.path().to_str().unwrap();
 
-    // The external counter file lives in the OS temp dir, outside any
-    // workspace or snapshot, so it persists across build invocations and is
-    // NOT captured in the git snapshot. If the build command ran more than
-    // once, the counter would exceed 1.
+    // The external tally file lives in the OS temp dir, outside any workspace
+    // or snapshot, so it persists across build invocations and is NOT captured
+    // in the git snapshot. Every execution of the build command appends one
+    // line to it, so the line count IS the number of times the build ran.
     //
-    // We embed the path into a `sh -c` command string (the build provider
-    // shells out via `sh -c`, which on Windows is MSYS bash). MSYS bash
-    // accepts native Windows paths with forward slashes, so normalise the
-    // separators before splicing the path in. Wrap the path in
-    // double-quotes so spaces in user names (`C:\Users\First Last\...`)
-    // don't break the shell parse.
+    // The command below is spelled so that BOTH interpreters Agent Harbor uses
+    // for `build-command` accept it verbatim: `sh -c` on Unix and
+    // `%ComSpec% /C` on Windows (see `ah_starting_point::build_shell`).
+    // `echo`, `>>` and `&&` mean the same thing in each; POSIX-only arithmetic
+    // (`$(( ))`, `$(cat …)`, `2>/dev/null`) would silently make this test a
+    // check of "is MSYS installed on this developer's box", which is exactly
+    // the portability defect the interpreter contract exists to prevent. The
+    // path is wrapped in double quotes so spaces in user names
+    // (`C:\Users\First Last\…`) do not break the parse; the native separators
+    // are kept, since both interpreters take the path verbatim.
     let counter_path = std::env::temp_dir().join(format!(
         "ah-e2e-build-counter-{}-multi-agent-sharing",
         std::process::id()
     ));
     let counter_file = counter_path.to_string_lossy().to_string();
-    let counter_file_for_shell = counter_file.replace('\\', "/");
-    // Clean up any stale counter from a previous test run.
+    // Clean up any stale tally from a previous test run.
     let _ = std::fs::remove_file(&counter_file);
 
     // Step 1: Create a starting point with a build command that:
-    //   (a) Reads an external counter (defaulting to 0 if the file doesn't exist).
-    //   (b) Increments it and writes it back to the external counter file.
-    //   (c) Writes a marker inside the workspace containing "marker-<count>".
-    // Because the counter file is external to the workspace, it survives
-    // across any hypothetical re-invocations of the build command, making
-    // the "exactly once" assertion robust even if the build command were
-    // deterministic per-process.
+    //   (a) Appends one `ran` line to the external tally file.
+    //   (b) Appends one `marker` line to `build-marker.txt` inside the workspace.
+    // Because the tally file is external to the workspace, it survives across
+    // any hypothetical re-invocations of the build command, making the
+    // "exactly once" assertion robust even if the build command were
+    // deterministic per-process. `build-marker.txt` is captured IN the
+    // snapshot, so its line count independently records how many times the
+    // build ran while producing this starting point.
     log_to_file(
         &log_path,
-        "Step 1: creating clean build with marker and external counter",
+        "Step 1: creating clean build with marker and external run tally",
     );
-    let build_command = format!(
-        r#"COUNTER_FILE="{counter_file_for_shell}"; COUNT=$(($(cat "$COUNTER_FILE" 2>/dev/null || echo 0) + 1)); echo $COUNT > "$COUNTER_FILE"; echo "marker-$COUNT" > build-marker.txt"#
-    );
+    let build_command = format!(r#"echo ran>>"{counter_file}" && echo marker>>build-marker.txt"#);
     let build_config = BuildConfig {
         build_command,
         env: Default::default(),
@@ -360,42 +371,40 @@ async fn e2e_multi_agent_starting_point_sharing() {
         .await
         .expect("prepare workspace B should succeed");
 
-    // Step 4: Assert the build ran exactly once by checking the external
-    // counter. This is the key improvement over the previous approach: the
-    // old test used `format!("marker-{}", std::process::id())` which would
-    // produce the same value on every invocation within the same process,
-    // making it impossible to distinguish one execution from two.
+    // Step 4: Assert the build ran exactly once by counting the lines the
+    // build appended to the external tally. This is the key property over a
+    // naive marker: `format!("marker-{}", std::process::id())` would produce
+    // the same value on every invocation within the same process, making it
+    // impossible to distinguish one execution from two.
     log_to_file(
         &log_path,
-        "Step 4: asserting build ran exactly once via external counter",
+        "Step 4: asserting build ran exactly once via external tally",
     );
-    let counter_value = std::fs::read_to_string(&counter_file)
-        .expect("external counter file should exist after build");
+    let tally = std::fs::read_to_string(&counter_file)
+        .expect("external run-tally file should exist after build");
+    let runs = tally_lines(&tally);
     assert_eq!(
-        counter_value.trim(),
-        "1",
-        "the build command should have executed exactly once, but the external counter is {}",
-        counter_value.trim()
+        runs,
+        vec!["ran"],
+        "the build command should have executed exactly once, but the external tally is {tally:?}"
     );
 
-    // Step 5: Verify both workspaces have the marker file with the same
-    // content. Since the build ran exactly once with counter=1, the marker
-    // should be "marker-1" in both workspaces.
+    // Step 5: Verify both workspaces have the marker file with identical
+    // content. Since the build ran exactly once, the snapshot's marker must
+    // hold exactly one line, and both workspaces must see the same bytes.
     log_to_file(&log_path, "Step 5: verifying shared build artifacts");
-    let expected_marker = "marker-1";
     let marker_a = std::fs::read_to_string(ws_a.exec_path.join("build-marker.txt"))
         .expect("read marker from workspace A");
     let marker_b = std::fs::read_to_string(ws_b.exec_path.join("build-marker.txt"))
         .expect("read marker from workspace B");
     assert_eq!(
-        marker_a.trim(),
-        expected_marker,
-        "workspace A should have the build marker"
+        tally_lines(&marker_a),
+        vec!["marker"],
+        "workspace A's marker must record exactly one build execution, got {marker_a:?}"
     );
     assert_eq!(
-        marker_b.trim(),
-        expected_marker,
-        "workspace B should have the build marker"
+        marker_a, marker_b,
+        "both workspaces must see byte-identical build artifacts from the one shared build"
     );
 
     // Both should also have the original tracked files.
@@ -448,18 +457,19 @@ async fn e2e_multi_agent_starting_point_sharing() {
         "workspace C's README should be the original"
     );
 
-    // Step 9: Verify the external counter is STILL 1 even after preparing
-    // workspace C (i.e., `prepare_workspace` never re-runs the build).
+    // Step 9: Verify the external tally STILL records one run even after
+    // preparing workspace C (i.e., `prepare_workspace` never re-runs the build).
     log_to_file(
         &log_path,
-        "Step 9: re-checking external counter after workspace C",
+        "Step 9: re-checking external run tally after workspace C",
     );
-    let counter_final =
-        std::fs::read_to_string(&counter_file).expect("external counter file should still exist");
+    let tally_final =
+        std::fs::read_to_string(&counter_file).expect("external run-tally file should still exist");
     assert_eq!(
-        counter_final.trim(),
-        "1",
-        "the build command should still have executed exactly once after preparing workspace C"
+        tally_lines(&tally_final),
+        vec!["ran"],
+        "the build command should still have executed exactly once after preparing workspace C, \
+         but the external tally is {tally_final:?}"
     );
 
     // Clean up the external counter file.

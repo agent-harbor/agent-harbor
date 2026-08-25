@@ -63,6 +63,15 @@
 //! AH_STARTING_POINT_LOCAL_VM_IMAGE_LAUNCHER_QEMU_BASE_DIR -> starting-point.local-vm-image-launcher.qemu-base-dir
 //! ```
 //!
+//! Two further variables are read directly by the build runner rather than
+//! mapped from this config, because they select the *interpreter* for
+//! `build-command` rather than any of its values:
+//!
+//! ```text
+//! AH_BUILD_COMMAND_SHELL       interpreter program (default: `sh` / `%ComSpec%`)
+//! AH_BUILD_COMMAND_SHELL_FLAG  flag introducing the script (default: `-c`)
+//! ```
+//!
 //! ## Precedence (highest to lowest)
 //!
 //! 1. CLI flags (`--cost-weights`)
@@ -96,6 +105,15 @@ pub struct StartingPointConfig {
     /// Shell command to run for the build step when creating clean-build starting points.
     ///
     /// Examples: `"make -j$(nproc)"`, `"cargo build"`, `"npm ci && npm run build"`
+    ///
+    /// The command is interpreted by the **platform's native command
+    /// interpreter** — `sh -c` on Unix, `%ComSpec% /C` (i.e. `cmd.exe /C`) on
+    /// Windows — chosen from the compile target alone, never by probing `PATH`
+    /// for a POSIX shell. A command written in POSIX shell therefore will not
+    /// run under `cmd.exe`; set `AH_BUILD_COMMAND_SHELL` (and optionally
+    /// `AH_BUILD_COMMAND_SHELL_FLAG`, default `-c`) to name a different
+    /// interpreter. See `ah-starting-point`'s `build_shell` module and
+    /// `docs/starting-points.md`.
     ///
     /// When not set, the `ah repo init` command can auto-detect a build command
     /// from common build system files (Makefile, Cargo.toml, package.json, etc.).
