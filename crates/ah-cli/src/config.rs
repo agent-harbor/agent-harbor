@@ -430,6 +430,27 @@ pub fn command_execution_from_resolved(
     }
 }
 
+/// Resolve the interpreter for a user-supplied **command string** from an
+/// already-merged [`CommandExecutionConfig`].
+///
+/// Every command-string site in the CLI funnels through here so the running
+/// host, the `%ComSpec%` lookup, and the `command-execution-shell*` precedence
+/// are decided in exactly one place — the drift this replaces is documented on
+/// [`ah_starting_point::build_shell`]. Callers that do not already hold a merged
+/// configuration (library entry points, helper binaries) use
+/// [`ah_starting_point::BuildShell::resolve`], which reads the same keys from
+/// the environment overlay.
+pub fn command_shell(command_execution: &CommandExecutionConfig) -> ah_starting_point::BuildShell {
+    ah_starting_point::BuildShell::resolve_with_config(
+        ah_starting_point::ShellHost::current(),
+        command_execution,
+        // Read at resolution time rather than captured at startup: `%ComSpec%`
+        // is the system's own name for `cmd.exe` and a scrubbed environment
+        // falls back to the well-known name inside `BuildShell`.
+        std::env::var_os("ComSpec").as_deref(),
+    )
+}
+
 /// Fold a top-level `auto-answer` key (produced by the `AH_AUTO_ANSWER` env
 /// var / the CLI overlay) into `manager.auto-answer`, so the single
 /// `--auto-answer` knob resolves through one nested config path regardless of

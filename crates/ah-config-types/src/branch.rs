@@ -30,8 +30,16 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum CommandHook {
-    /// Single string form: interpreted by the platform shell (`sh -c` /
-    /// `cmd /C`).
+    /// Single string form: interpreted by the platform's native command
+    /// interpreter — `sh -c` on Unix, `%ComSpec% /C` (i.e. `cmd /C`) on
+    /// Windows.
+    ///
+    /// The interpreter is **not** the user's login shell (`$SHELL`): a hook
+    /// lives in shared configuration, so its meaning must not depend on the
+    /// personal shell of whoever happens to run it. Override it explicitly with
+    /// the [`crate::command_execution`] `command-execution-shell` /
+    /// `command-execution-shell-<os>` keys, which apply to every configured
+    /// command string uniformly.
     Shell(String),
     /// Argv form: executed directly with no shell interpretation.
     Argv(Vec<String>),

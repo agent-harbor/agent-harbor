@@ -38,6 +38,7 @@ use crate::rest_cli::{
 use crate::tui::FsSnapshotsType;
 use ah_domain_types::WorkspacePrepareOutput;
 use ah_fs_snapshots::WorkingCopyMode;
+use ah_starting_point::BuildShell;
 
 #[derive(Debug, Clone, Args)]
 pub struct RestBranchArgs {
@@ -457,6 +458,13 @@ impl RestBranchCreateArgs {
         )
         .await?;
 
+        // Resolve the interpreter for `Shell`-form hooks once, from the SAME
+        // merged configuration the hooks themselves came from, so both hooks
+        // agree and the `command-execution-shell*` precedence is applied in one
+        // place. Resolution is pure and cannot fail; a missing interpreter
+        // surfaces at spawn time with `BuildShell::hint()` attached.
+        let hook_shell = crate::config::command_shell(&config_result.command_execution);
+
         // Mint the provider-agnostic ownership-root id up front so it is
         // available to both hooks and the JSON contract.
         let branch_id = crate::agent::branch::new_branch_owner_id();
@@ -489,7 +497,7 @@ impl RestBranchCreateArgs {
                 provider: "pending",
                 task_id: self.task_id.as_deref(),
             };
-            run_branch_hook("pre-create", &resolved.hook, &source_dir, &ctx)
+            run_branch_hook("pre-create", &resolved.hook, &source_dir, &ctx, &hook_shell)
                 .context("branch pre-create hook failed; nothing allocated")?;
         }
 
@@ -543,9 +551,21 @@ impl RestBranchCreateArgs {
             // §"[branch] Section").
             let confine = resolved.untrusted && session_sandbox_active();
             let result = if confine {
-                run_branch_hook_confined("post-create", &resolved.hook, &output.exec_path, &ctx)
+                run_branch_hook_confined(
+                    "post-create",
+                    &resolved.hook,
+                    &output.exec_path,
+                    &ctx,
+                    &hook_shell,
+                )
             } else {
-                run_branch_hook("post-create", &resolved.hook, &output.exec_path, &ctx)
+                run_branch_hook(
+                    "post-create",
+                    &resolved.hook,
+                    &output.exec_path,
+                    &ctx,
+                    &hook_shell,
+                )
             };
             if let Err(err) = result {
                 // A failed bootstrap must not leave a half-prepared branch behind:
@@ -886,12 +906,21 @@ async fn resolve_branch_hook(
 /// **Other platforms:** namespace/branch-policy confinement of a single hook
 /// command is not yet wired here; the hook runs with `cwd = exec_path` and a
 /// warning notes the confinement is deferred to the platform sandbox.
+///
+/// **Interpreter:** the confined run deliberately pins `/bin/sh` rather than the
+/// configured [`crate::config::command_shell`], because the Seatbelt profile
+/// below carries a fixed exec allowlist and an arbitrary configured interpreter
+/// (a Nix-store path, a Homebrew `bash`) would not be covered by it. `/bin/sh`
+/// is the same POSIX family the unconfined default resolves to, so the two
+/// agree for every unconfigured host; a `command-execution-shell*` override does
+/// not apply under confinement.
 #[cfg(target_os = "macos")]
 fn run_branch_hook_confined(
     label: &str,
     hook: &CommandHook,
     exec_path: &Path,
     ctx: &BranchHookEnv<'_>,
+    shell: &BuildShell,
 ) -> Result<()> {
     use ah_sandbox_macos::SbplBuilder;
 
@@ -903,7 +932,7 @@ fn run_branch_hook_confined(
             target: "ah::branch::hooks",
             "sandbox-exec unavailable; running untrusted post-create hook UNCONFINED"
         );
-        return run_branch_hook(label, hook, exec_path, ctx);
+        return run_branch_hook(label, hook, exec_path, ctx, shell);
     }
 
     // Confine writes to the branch exec_path (canonicalized for Seatbelt) plus
@@ -968,28 +997,66 @@ fn run_branch_hook_confined(
     hook: &CommandHook,
     exec_path: &Path,
     ctx: &BranchHookEnv<'_>,
+    shell: &BuildShell,
 ) -> Result<()> {
     tracing::warn!(
         target: "ah::branch::hooks",
         "sandbox confinement of untrusted post-create is deferred on this platform; \
          running with cwd = exec_path only"
     );
-    run_branch_hook(label, hook, exec_path, ctx)
+    run_branch_hook(label, hook, exec_path, ctx, shell)
 }
 
 /// Run a `[branch]` lifecycle hook, exporting the `AH_BRANCH_*` environment.
+///
+/// `shell` is the resolved interpreter for the `Shell` hook form — see
+/// [`crate::config::command_shell`]. Passing it in (rather than resolving here)
+/// keeps the decision with the code that holds the merged configuration, and
+/// makes the contract unit-testable without a config file on disk.
+///
+/// # Why `sh` and not `$SHELL`
+///
+/// This path previously ran `Shell` hooks under `$SHELL`, falling back to
+/// `/bin/sh`. `$SHELL` names the user's *login* shell, which is a personal,
+/// per-machine preference — so the same hook, committed to a repository's
+/// `[branch]` configuration, was interpreted by `fish` on one developer's
+/// machine, `zsh` on another's, `bash` in CI, and `/bin/sh` under any launcher
+/// that does not export `SHELL` (cron, systemd, a GUI-spawned daemon). A hook
+/// using POSIX syntax that fish rejects, or fish syntax that `sh` rejects,
+/// therefore failed for *some* of the people sharing the configuration. That is
+/// the exact "correct on one machine, not everywhere" class this contract
+/// exists to remove, and it is not something the user chose: nobody sets
+/// `$SHELL` intending to select a script interpreter.
+///
+/// `sh` is also what the surface already promised —
+/// [`ah_config_types::branch::CommandHook::Shell`] documents the form as
+/// "interpreted by the platform shell (`sh -c` / `cmd /C`)" — what
+/// [`run_branch_hook_confined`] has always used on macOS, and what every other
+/// command-string site in the repository does. A user who genuinely wants a
+/// different interpreter now says so in configuration
+/// (`command-execution-shell = "fish -c"`, or `-<os>` for one platform), where
+/// the choice is explicit, reviewable, and identical for everyone who checks
+/// the repository out.
 fn run_branch_hook(
     label: &str,
     hook: &CommandHook,
     cwd: &Path,
     ctx: &BranchHookEnv<'_>,
+    shell: &BuildShell,
 ) -> Result<()> {
-    let mut command = build_hook_command(hook);
+    let mut command = build_hook_command(hook, shell);
     command.current_dir(cwd);
     apply_branch_env(&mut command, ctx);
-    let status = command
-        .status()
-        .with_context(|| format!("failed to spawn branch {label} hook"))?;
+    let status = command.status().with_context(|| {
+        // Name the interpreter and how to change it: a failure to spawn is most
+        // often "the configured shell is not installed", which is invisible
+        // otherwise.
+        format!(
+            "failed to spawn branch {label} hook under {}. {}",
+            shell.describe(),
+            shell.hint()
+        )
+    })?;
     if !status.success() {
         bail!("branch {label} hook exited with status {status}");
     }
@@ -1014,20 +1081,29 @@ fn run_exec_in_branch(
     })
 }
 
-fn build_hook_command(hook: &CommandHook) -> Command {
+/// Build the process that runs a `[branch]` lifecycle hook.
+///
+/// The `Argv` form is spawned directly — no interpreter is involved, which is
+/// the whole point of that form. The `Shell` form is a *command string*, and
+/// choosing its interpreter is **not** decided here: it is the single
+/// `command-execution-shell*` contract owned by
+/// [`ah_starting_point::build_shell`], resolved by the caller from merged
+/// configuration.
+///
+/// This used to be a fourth private copy of the interpreter rule, and it had
+/// drifted from all three others in two ways that mattered:
+///
+/// - On Windows it spawned a bare `cmd` and passed the script through
+///   `Command::arg`, which applies `CommandLineToArgvW` escaping that `cmd.exe`
+///   does not understand — so a hook such as `echo done>>"C:\out dir\log.txt"`
+///   reached `cmd.exe` with backslash-escaped quotes and failed. `BuildShell`
+///   uses `%ComSpec%` and `ShellQuoting::CmdRaw` precisely to avoid that.
+/// - On Unix it used `$SHELL`, the user's *login* shell, so a hook committed to
+///   a repository ran under `fish`/`zsh`/`nu` on one developer's machine and
+///   `bash` on another's. See [`run_branch_hook`] for that decision.
+fn build_hook_command(hook: &CommandHook, shell: &BuildShell) -> Command {
     match hook {
-        CommandHook::Shell(script) => {
-            if cfg!(windows) {
-                let mut c = Command::new("cmd");
-                c.arg("/C").arg(script);
-                c
-            } else {
-                let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-                let mut c = Command::new(shell);
-                c.arg("-c").arg(script);
-                c
-            }
-        }
+        CommandHook::Shell(script) => shell.command(script),
         CommandHook::Argv(argv) => {
             let mut c = Command::new(&argv[0]);
             c.args(&argv[1..]);
@@ -1570,6 +1646,271 @@ mod tests {
                 intents.len(),
                 allocations.load(Ordering::SeqCst)
             ),
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // `[branch]` hook interpreter (`command-execution-shell*` contract)
+    // -------------------------------------------------------------------------
+
+    /// REGRESSION: a `Shell` hook runs under the interpreter the shared
+    /// `command-execution-shell*` resolver selected, **not** under a private
+    /// per-platform rule.
+    ///
+    /// The replaced implementation ignored configuration entirely: it spawned
+    /// `$SHELL` (falling back to `/bin/sh`) on Unix and a bare `cmd` on Windows.
+    /// Both branches fail this assertion — the Unix one because a developer
+    /// whose login shell is `fish` got `fish`, the Windows one because it never
+    /// produced `sh` no matter what was configured. Asserted for a simulated
+    /// POSIX host on every platform, so a Windows-only CI run still checks it.
+    #[test]
+    fn shell_hook_runs_under_the_resolved_interpreter_not_the_login_shell() {
+        use ah_starting_point::ShellHost;
+
+        let log = test_log("shell-hook-uses-resolved-interpreter");
+        let _failure_log = FailureLog(&log);
+
+        let script = "make bootstrap";
+        let shell = BuildShell::resolve_with_config(
+            ShellHost::LINUX,
+            &Default::default(),
+            // A `%ComSpec%` in the ambient environment must not leak into a
+            // POSIX host's decision.
+            Some(std::ffi::OsStr::new(r"C:\Windows\System32\cmd.exe")),
+        );
+        let command = build_hook_command(&CommandHook::Shell(script.to_string()), &shell);
+
+        append_test_log(
+            &log,
+            format!(
+                "program={:?} args={:?}",
+                command.get_program(),
+                command.get_args().collect::<Vec<_>>()
+            ),
+        );
+        assert_eq!(
+            command.get_program(),
+            std::ffi::OsStr::new("sh"),
+            "a POSIX host must interpret hooks with `sh`, never with $SHELL; log={}",
+            log.display()
+        );
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            vec![std::ffi::OsStr::new("-c"), std::ffi::OsStr::new(script)],
+            "the script must be passed whole, after the interpreter's own flag; log={}",
+            log.display()
+        );
+    }
+
+    /// REGRESSION: on Windows the interpreter is `%ComSpec% /C`, not a bare
+    /// `cmd`, and a configured interpreter replaces it.
+    ///
+    /// `cmd` (unqualified) is resolved through `PATH`, so a `cmd.exe` planted
+    /// earlier on `PATH` would be preferred over the system one; `%ComSpec%` is
+    /// the system's own absolute name for it.
+    #[test]
+    fn windows_hook_uses_com_spec_and_honours_configuration() {
+        use ah_config_types::command_execution::CommandExecutionConfig;
+        use ah_starting_point::ShellHost;
+
+        let log = test_log("windows-hook-uses-com-spec");
+        let _failure_log = FailureLog(&log);
+
+        let shell = BuildShell::resolve_with_config(
+            ShellHost::WINDOWS,
+            &Default::default(),
+            Some(std::ffi::OsStr::new(r"C:\Windows\System32\cmd.exe")),
+        );
+        let command = build_hook_command(&CommandHook::Shell("echo hi".to_string()), &shell);
+        append_test_log(&log, format!("default_program={:?}", command.get_program()));
+        assert_eq!(
+            command.get_program(),
+            std::ffi::OsStr::new(r"C:\Windows\System32\cmd.exe"),
+            "the Windows default must come from %ComSpec%, not a bare `cmd`; log={}",
+            log.display()
+        );
+
+        let configured = CommandExecutionConfig::from_root_entries(
+            serde_json::json!({ "command-execution-shell-windows": ["bash", "-lc"] })
+                .as_object()
+                .expect("object")
+                .clone(),
+        )
+        .expect("valid config");
+        let shell = BuildShell::resolve_with_config(ShellHost::WINDOWS, &configured, None);
+        let command = build_hook_command(&CommandHook::Shell("echo hi".to_string()), &shell);
+        append_test_log(
+            &log,
+            format!("configured_program={:?}", command.get_program()),
+        );
+        assert_eq!(
+            command.get_program(),
+            std::ffi::OsStr::new("bash"),
+            "`command-execution-shell-windows` must select the hook interpreter; log={}",
+            log.display()
+        );
+    }
+
+    /// The `Argv` form is spawned directly and must never acquire an
+    /// interpreter, whatever is configured — that is the entire reason the form
+    /// exists (no word splitting, no metacharacter interpretation).
+    #[test]
+    fn argv_hook_is_never_handed_to_an_interpreter() {
+        use ah_config_types::command_execution::CommandExecutionConfig;
+        use ah_starting_point::ShellHost;
+
+        let log = test_log("argv-hook-bypasses-the-interpreter");
+        let _failure_log = FailureLog(&log);
+
+        let configured = CommandExecutionConfig::from_root_entries(
+            serde_json::json!({ "command-execution-shell": ["bash", "-lc"] })
+                .as_object()
+                .expect("object")
+                .clone(),
+        )
+        .expect("valid config");
+        let shell = BuildShell::resolve_with_config(ShellHost::current(), &configured, None);
+        let hook = CommandHook::Argv(vec!["git".to_string(), "status; rm -rf /".to_string()]);
+        let command = build_hook_command(&hook, &shell);
+
+        append_test_log(
+            &log,
+            format!(
+                "program={:?} args={:?}",
+                command.get_program(),
+                command.get_args().collect::<Vec<_>>()
+            ),
+        );
+        assert_eq!(
+            command.get_program(),
+            std::ffi::OsStr::new("git"),
+            "argv hooks must spawn their own program; log={}",
+            log.display()
+        );
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            vec![std::ffi::OsStr::new("status; rm -rf /")],
+            "argv arguments must reach the child uninterpreted; log={}",
+            log.display()
+        );
+    }
+
+    /// REGRESSION (end to end): a hook whose command string quotes a path
+    /// containing a space must actually work on the running host.
+    ///
+    /// This is the quote-corruption bug `ShellQuoting::CmdRaw` exists to
+    /// prevent. `Command::arg` escapes an embedded `"` as `\"` per
+    /// `CommandLineToArgvW`; `cmd.exe` does not use those rules and sees a
+    /// literal backslash, so the old Windows branch turned
+    /// `echo hi>"C:\dir with space\out.txt"` into a redirection target starting
+    /// with `\` and failed with *"The filename, directory name, or volume label
+    /// syntax is incorrect"*. Running the hook for real is the only way to
+    /// catch that: the corruption happens when the command line is rendered at
+    /// spawn time, not when the argument is stored.
+    #[test]
+    fn shell_hook_with_a_quoted_spaced_path_runs_on_this_host() {
+        let log = test_log("shell-hook-quoted-spaced-path");
+        let _failure_log = FailureLog(&log);
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        // A space in the directory name is what forces the quoting.
+        let dir = temp.path().join("dir with space");
+        std::fs::create_dir_all(&dir).expect("create spaced dir");
+        let out = dir.join("out.txt");
+
+        // Each interpreter family gets its own idiomatic spelling; both quote a
+        // path containing a space, which is the point under test.
+        let script = if cfg!(windows) {
+            format!("echo hook-ran>\"{}\"", out.display())
+        } else {
+            format!("echo hook-ran > \"{}\"", out.display())
+        };
+        append_test_log(&log, format!("script={script}"));
+
+        let shell = crate::config::command_shell(&Default::default());
+        append_test_log(&log, format!("shell={}", shell.describe()));
+
+        let ctx = BranchHookEnv {
+            branch_id: "branch-quoting",
+            exec_path: None,
+            provider: "test",
+            task_id: None,
+        };
+        run_branch_hook(
+            "pre-create",
+            &CommandHook::Shell(script),
+            temp.path(),
+            &ctx,
+            &shell,
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "hook must run under {}: {error:#}; log={}",
+                shell.describe(),
+                log.display()
+            )
+        });
+
+        let contents = std::fs::read_to_string(&out).unwrap_or_else(|error| {
+            panic!(
+                "hook must have written {}: {error}; log={}",
+                out.display(),
+                log.display()
+            )
+        });
+        append_test_log(&log, format!("contents={contents:?}"));
+        assert!(
+            contents.contains("hook-ran"),
+            "hook output must reach the quoted path; got {contents:?}; log={}",
+            log.display()
+        );
+    }
+
+    /// The `AH_BRANCH_*` contract is exported to the hook regardless of which
+    /// interpreter runs it — unifying the interpreter must not drop it.
+    #[test]
+    fn branch_environment_is_exported_to_hooks() {
+        let log = test_log("branch-env-exported-to-hooks");
+        let _failure_log = FailureLog(&log);
+
+        let exec_path = PathBuf::from("/tmp/branch-exec");
+        let ctx = BranchHookEnv {
+            branch_id: "branch-env",
+            exec_path: Some(&exec_path),
+            provider: "agentfs",
+            task_id: Some("task-7"),
+        };
+        let mut command = Command::new("true");
+        apply_branch_env(&mut command, &ctx);
+
+        let envs: std::collections::BTreeMap<_, _> = command
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        append_test_log(&log, format!("envs={envs:?}"));
+
+        assert_eq!(
+            envs.get("AH_BRANCH_ID"),
+            Some(&Some("branch-env".to_string()))
+        );
+        assert_eq!(
+            envs.get("AH_BRANCH_PROVIDER"),
+            Some(&Some("agentfs".to_string()))
+        );
+        assert_eq!(
+            envs.get("AH_BRANCH_TASK_ID"),
+            Some(&Some("task-7".to_string()))
+        );
+        assert_eq!(
+            envs.get("AH_BRANCH_EXEC_PATH"),
+            Some(&Some(exec_path.to_string_lossy().into_owned())),
+            "log={}",
+            log.display()
         );
     }
 }

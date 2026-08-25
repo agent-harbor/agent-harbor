@@ -877,11 +877,7 @@ fn persistent_git_provider(
 fn command_shell_for_repo(repo_path: &str) -> Result<ah_starting_point::BuildShell> {
     let loaded = crate::config::load_config(Some(repo_path), None, None)
         .context("Failed to load configuration for command-execution-shell resolution")?;
-    Ok(ah_starting_point::BuildShell::resolve_with_config(
-        ah_starting_point::ShellHost::current(),
-        &loaded.command_execution,
-        std::env::var_os("ComSpec").as_deref(),
-    ))
+    Ok(crate::config::command_shell(&loaded.command_execution))
 }
 
 /// Estimate the total size (in bytes) of a directory by recursively walking
