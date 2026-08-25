@@ -27,7 +27,7 @@ server:
     coordination:
       promptContains: 'Coordinate milestone M0'
     review:
-      promptContains: 'Review the implementation of milestone M0'
+      promptContains: '**Review target:** milestone M0'
     supervision:
       promptContains: 'You are the supervisor for milestone M0'
 
@@ -56,15 +56,19 @@ timeline:
               The deliverable is not done and the verification criterion did not run. Nothing here
               is ready to close.
 
+  # The reviewer is a Shared Review Harness reviewer (M33): it FIXES what it can
+  # and reports what it could not. This one could not — the criterion cannot be
+  # made to pass from a review — so the finding stays in `blocking_issues` with
+  # a `why_unfixed`, which is exactly the case that must still hold a milestone.
   - role: review
     userInputs:
       - relativeTime: 0
-        input: 'Review the implementation of milestone M0'
+        input: 'Review target'
   - role: review
     agentEdits:
       files:
-        - path: '${prompt_between:Write `|`}'
-          content: '{ "blocking": ["The milestone''s verification criterion has not been run."], "notes": [] }'
+        - path: '${prompt_between:prompt variable `|`}'
+          content: '{ "summary": "M0 is not ready.", "fixes_applied": [], "blocking_issues": [{ "path": "plan.milestones.org", "line": null, "description": "The milestone''s verification criterion has not been run.", "evidence": "no test run is recorded", "why_unfixed": "running the criterion is implementation work, not review" }], "warnings": [], "verdict": "fail" }'
           mode: create
           linesAdded: 1
           linesRemoved: 0

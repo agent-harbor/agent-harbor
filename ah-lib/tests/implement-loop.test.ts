@@ -255,7 +255,7 @@ describe('a milestone iteration', () => {
     expect(sessions.filter(session => session.role === 'implementation')).toHaveLength(2);
   });
 
-  it('runs the fixed phases in order, with the reviewers in parallel', async () => {
+  it('runs the fixed phases in order, with a reviewer per lens', async () => {
     const ctx = await implementContextFromArgs(args({ reviewers: '3' }));
     await runMilestone(ctx, ctx.selected[0]);
 
@@ -269,12 +269,15 @@ describe('a milestone iteration', () => {
     ]);
     // Distinct lenses and distinct output paths, or three reviewers are one
     // reviewer run three times — and the third would overwrite the first's file.
+    //
+    // HOW MANY of them overlap is not asserted here: that is `--working-copy`'s
+    // decision and it has its own file
+    // (`tests/milestone-review-isolation.test.ts`). This case is about the fan
+    // being three distinct reviews, which is true in either mode.
     const reviewers = sessions.filter(session => session.role === 'reviewer');
-    const lenses = new Set(
-      reviewers.map(s => /through\s*\n?the lens of (.+?)\./s.exec(s.prompt)?.[1]),
-    );
+    const lenses = new Set(reviewers.map(s => /\*\*Your lens:\*\* (.+?)\./s.exec(s.prompt)?.[1]));
     expect(lenses.size).toBeGreaterThan(1);
-    const outputs = new Set(reviewers.map(s => /Write `([^`]+)`/.exec(s.prompt)?.[1]));
+    const outputs = new Set(reviewers.map(s => /prompt variable `([^`]+)`/.exec(s.prompt)?.[1]));
     expect(outputs.size).toBe(3);
   });
 

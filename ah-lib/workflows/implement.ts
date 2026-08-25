@@ -33,7 +33,14 @@ implementWorkflow.addOption(
 );
 implementWorkflow.addOption('--agent <name>', 'Specific agent to use');
 implementWorkflow.addOption('--model <name>', 'Model override');
-implementWorkflow.addOption('--working-copy <mode>', 'Working copy mode (in-place|branch|share)');
+implementWorkflow.addOption(
+  '--working-copy <mode>',
+  'Working copy mode (in-place|worktree|cow-overlay|auto)',
+);
+// Absent means "let --working-copy decide": one active reviewer in place, all of
+// them when each has its own workspace. Naming it on an in-place run is the
+// deliberate shared-checkout opt-in `Long-Horizon-Task-Execution.md` describes.
+implementWorkflow.addOption('--review-jobs <n>', 'Reviewer sessions to run at once');
 implementWorkflow.addOption('--pin-agent', 'Force the agent for all roles');
 implementWorkflow.addOption('--dry-run', 'Render prompt and exit');
 implementWorkflow.addOption('--no-sandbox', 'Disable sandbox');
@@ -66,6 +73,7 @@ if (args.guidance) forwarded.push(`--guidance=${args.guidance}`);
 if (args.agent) forwarded.push(`--agent=${args.agent}`);
 if (args.model) forwarded.push(`--model=${args.model}`);
 if (args.workingCopy) forwarded.push(`--working-copy=${args.workingCopy}`);
+if (args.reviewJobs) forwarded.push(`--review-jobs=${args.reviewJobs}`);
 if (args.milestoneStrategy) forwarded.push(`--milestone-strategy=${args.milestoneStrategy}`);
 if (args.pinAgent) forwarded.push('--pin-agent');
 if (args.dryRun) forwarded.push('--dry-run');

@@ -25,7 +25,7 @@
 # Each phase is a ROLE with its own playback cursor, matched by a marker unique
 # to that phase's prompt. Roles are scanned in unspecified order, so the markers
 # have to be mutually exclusive: "Implement milestone M0" does not appear in
-# "Review the implementation of milestone M0", and the two reviewer lenses are
+# "**Review target:** milestone M0", and the two reviewer lenses are
 # separated by the lens wording rather than by the shared header.
 
 name: implement-campaign
@@ -91,11 +91,26 @@ timeline:
               Every deliverable for M0 is done and ticked. I ran the milestone's verification
               criteria and they pass. Nothing is outstanding.
 
-  # Two reviewers run CONCURRENTLY, one per lens, each writing its own report to
-  # a path the LOOP chose — read back off the live prompt, because it lives in a
-  # per-round directory inside a temporary workspace that no scenario can name
-  # in advance. Splitting by lens is what proves both lenses were dispatched
-  # rather than one prompt sent twice.
+  # Two reviewers, one per lens, each writing its own report to a path the LOOP
+  # chose — read back off the live prompt, because it lives in a per-round
+  # directory inside a temporary workspace that no scenario can name in advance.
+  # Splitting by lens is what proves both lenses were dispatched rather than one
+  # prompt sent twice.
+  #
+  # HOW MANY run at once is `--working-copy`'s decision, not this scenario's
+  # (M33): the default `in-place` runs them one at a time because a milestone
+  # reviewer now FIXES what it finds, and two of them fixing in one checkout
+  # would corrupt each other's work.
+  #
+  # The report path is captured from the harness's own sentence rather than from
+  # a milestone-specific one. `milestone-execution/review.md` is now the ROLE
+  # section of `review-agents/Shared-Review-Harness.md` — the same prompt every
+  # `ah review` reviewer gets — and the harness is where the output file is
+  # named, so this is the one contract both entrances state.
+  #
+  # The report shape is the harness's too: a finding the reviewer FIXED belongs
+  # in `fixes_applied`, and `blocking_issues` is what it confirmed and could not
+  # fix. These reviewers found nothing to fix, so both lists are empty.
   - role: review_correctness
     userInputs:
       - relativeTime: 0
@@ -103,8 +118,8 @@ timeline:
   - role: review_correctness
     agentEdits:
       files:
-        - path: '${prompt_between:Write `|`}'
-          content: '{ "blocking": [], "notes": ["The deliverable is met and the verification criterion passes."] }'
+        - path: '${prompt_between:prompt variable `|`}'
+          content: '{ "summary": "Checked M0 for correctness and completeness.", "fixes_applied": [], "blocking_issues": [], "warnings": [], "verdict": "pass" }'
           mode: create
           linesAdded: 1
           linesRemoved: 0
@@ -122,8 +137,8 @@ timeline:
   - role: review_design
     agentEdits:
       files:
-        - path: '${prompt_between:Write `|`}'
-          content: '{ "blocking": [], "notes": ["Nothing here carries design risk worth holding the milestone for."] }'
+        - path: '${prompt_between:prompt variable `|`}'
+          content: '{ "summary": "Checked M0 for design risk and maintainability.", "fixes_applied": [], "blocking_issues": [], "warnings": [], "verdict": "pass" }'
           mode: create
           linesAdded: 1
           linesRemoved: 0

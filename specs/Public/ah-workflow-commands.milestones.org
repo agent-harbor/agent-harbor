@@ -5964,7 +5964,7 @@ a relative path. Closing it means threading =--repo= into
 
 ** M33: milestone reviewers fix what they find, and respect the isolation mode
 :PROPERTIES:
-:status: planned
+:status: partially_completed
 :depends_on: M5
 :END:
 
@@ -6024,21 +6024,89 @@ M21 and M25 each ensured an unread or absent verdict cannot advance the gate —
 but a verdict that is read, counted clean, and then dropped on the floor
 advances it just as surely, and costs a reviewer session to do so.
 
+**** What was built, and the one thing that is still missing
+=ah-lib/loops/review-isolation.ts= is the new home of the rule, and it
+re-implements nothing: =ah --json snapshot create= takes the ONE snapshot,
+=ah --json branch create --from-snapshot ... --task-id= turns it into one
+workspace per reviewer, =ah review merge <run-dir>= merges every reviewer
+branch onto =ah-review/<run-id>= off the single recorded base commit, and
+=ah review cleanup= reclaims them. The loop's contribution is the
+=parallel-reviewers.json= manifest those two commands read, plus the one
+further merge that brings the coordinator branch into the campaign's own
+checkout — the step =ah review='s =--merge-policy on-pass= performs.
+=resolveReviewExecution= is a direct port of =resolve_review_execution= in
+=crates/ah-cli/src/review.rs=, so the two entrances answer "how many reviewers
+may touch this checkout at once" identically.
+
+The reviewer prompt is now =review-agents/Shared-Review-Harness.md= with
+=workflows/milestone-execution/review.md= as its ROLE section — the same
+composition =build_reviewer_prompt_with_context= performs for =ah review=.
+
+**NAMED BLOCKER, not worked around:** the loop can PREPARE a reviewer's
+isolated workspace but cannot place the agent PROCESS in it.
+=POST /api/v1/tasks/{id}/sub-sessions= has no per-session workspace field —
+=crates/ah-rest-server/src/handlers/sdk.rs= derives every sub-session's
+workspace from =task.workspace_path= — so the loop tells the reviewer where its
+workspace and branch are (=reviewerWorkspaceBriefing=) rather than setting its
+cwd the way =ah review='s native launcher does. Closing this needs a
+=workspacePath= on the sub-session spawn contract; until then the isolated
+mode's separation rests on the reviewer obeying its briefing, and that is
+stated in the module header rather than assumed.
+
 *** Deliverables
-- [ ] =--working-copy= CHANGES behaviour rather than being printed. In-place ⇒ one active reviewer session at a time; isolated ⇒ snapshot once, branch per reviewer
-- [ ] The isolated path is implemented: one snapshot taken before the reviewers start, one branch per reviewer from it, merged after completion — the path =Long-Horizon-Task-Execution.md= already specifies
-- [ ] Milestone reviewers are asked to FIX what they find, on the =Shared-Review-Harness.md= contract, rather than only to report it
-- [ ] A reviewer's fixes are committed on its own branch and merged by the supervisor, so two reviewers fixing at once cannot corrupt each other
-- [ ] =milestone-execution/review.md= and =Shared-Review-Harness.md= state ONE contract. Two prompts describing the reviewer's job differently is the duplicated-rule defect this campaign has closed six times
-- [ ] The loop's header comment is corrected: reviewers not editing the tree is a CONSEQUENCE of the in-place default, not a property of review
+- [X] =--working-copy= CHANGES behaviour rather than being printed. In-place ⇒ one active reviewer session at a time; isolated ⇒ snapshot once, branch per reviewer
+- [X] The isolated path is implemented: one snapshot taken before the reviewers start, one branch per reviewer from it, merged after completion — the path =Long-Horizon-Task-Execution.md= already specifies
+- [X] Milestone reviewers are asked to FIX what they find, on the =Shared-Review-Harness.md= contract, rather than only to report it
+- [X] A reviewer's fixes are committed on its own branch and merged by the supervisor, so two reviewers fixing at once cannot corrupt each other
+- [X] =milestone-execution/review.md= and =Shared-Review-Harness.md= state ONE contract. Two prompts describing the reviewer's job differently is the duplicated-rule defect this campaign has closed six times
+- [X] The loop's header comment is corrected: reviewers not editing the tree is a CONSEQUENCE of the in-place default, not a property of review
 
 *** Verification
-- [ ] Test: with =--working-copy in-place=, at most one reviewer session is active at a time. It must FAIL before the fix — today the flag is inert and the fan-out is always concurrent
-- [ ] Test: with the isolated mode, N reviewers produce N branches from ONE snapshot, and the snapshot is taken before any reviewer starts
-- [ ] Test: a reviewer that finds a defect applies a fix, and the fix is present on its branch as a commit
-- [ ] Test: two reviewers fixing different defects concurrently both land after the merge, and neither loses the other's change — the interference case, asserted rather than argued
-- [ ] Test: a round whose reviewers fixed everything they found does not still report those findings as blocking
-- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+- [X] Test: with =--working-copy in-place=, at most one reviewer session is active at a time. It must FAIL before the fix — today the flag is inert and the fan-out is always concurrent
+- [X] Test: with the isolated mode, N reviewers produce N branches from ONE snapshot, and the snapshot is taken before any reviewer starts
+- [X] Test: a reviewer that finds a defect applies a fix, and the fix is present on its branch as a commit
+- [X] Test: two reviewers fixing different defects concurrently both land after the merge, and neither loses the other's change — the interference case, asserted rather than argued
+- [X] Test: a round whose reviewers fixed everything they found does not still report those findings as blocking
+- [X] Scenario-driven only — no real provider (campaign test policy, M14)
+
+**** Where the tests live, and what each one failed on before the fix
+=ah-lib/tests/milestone-review-isolation.test.ts=. =git= is real — the campaign
+workspace is a real repository, reviewer workspaces are real worktrees on real
+branches, and the merge is a real =git merge --no-ff=, so the interference case
+is asserted by git rather than argued. =ah= is scripted, and the fake mirrors
+the four commands it stands in for; the merge ALGORITHM itself stays pinned on
+the Rust side.
+
+Against pre-fix behaviour every case failed for its own reason: the in-place
+case saw 3 concurrent reviewers where it wanted 1; the snapshot case found zero
+=snapshot create= calls; the fix-on-a-branch case found no workspace briefing;
+the interference case found no merge; the one-contract case found the
+report-only prompt instead of the Fix-First protocol; and the fixed-not-blocking
+case counted 0 fixes because the old schema had no channel to report one. The
+"isolated modes fan out" case PASSES pre-fix — that half of the flag was
+already (accidentally) the only behaviour, which is the defect restated.
+
+**** What was actually run, and what was not
+Run and green: the whole =ah-lib= vitest suite (155/155) and the loop-mode
+=implement= matrix through the real binary (=cargo nextest run -p
+loop-modes-e2e -E 'test(implement)'=, 20/20 across all five agents and all four
+loop modes). =python3 scripts/hooks/check-cargo-lock.py= and =check-crlf.py=
+are clean.
+
+NOT run to a trustworthy result: the FULL 113-case loop-mode matrix. One
+attempt collapsed into Windows resource exhaustion
+(=0xc0000142= DLL-initialisation failures across unrelated =spec=/=plan=/
+=research= cases) and cannot be attributed either way; the =implement= subset
+above is the part this milestone touches and it was re-run clean afterwards.
+
+**** A knob that is real but not reachable from =ah implement=
+=--review-jobs= — the deliberate shared-checkout opt-in — is declared on the
+=ah exec implement= router and honoured by the loop, but =crates/ah-cli/src/
+implement.rs= does not forward it, so =ah implement --review-jobs 3= is not a
+thing yet. This mirrors =--reviewers=, which the loop has always accepted and
+=ah implement= has never forwarded either; adding one without the other would
+let an operator raise concurrency without being able to say how many reviewers
+there are. Naming it rather than half-adding it.
 
 **** How this relates to M32
 M32 withdrew =--parallel= for milestone IMPLEMENTERS, and that reasoning stands:

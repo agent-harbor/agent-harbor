@@ -745,7 +745,10 @@ fn drive_implement_fixed(agent: &str, loop_mode: &str) -> String {
     for phase in [
         "Implement milestone M0",
         "Coordinate milestone M0",
-        "Review the implementation of milestone M0",
+        // M33: the reviewer prompt is now the Shared Review Harness with the
+        // milestone lens as its role section, so what identifies the review
+        // phase is its target line rather than a milestone-only header.
+        "**Review target:** milestone M0",
         "You are the supervisor for milestone M0",
     ] {
         assert!(
