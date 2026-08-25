@@ -41,7 +41,7 @@
 //! cleanup::prune_networks(&runtime)?;
 //! ```
 
-use crate::{ContainerState, Runtime, RuntimeKind};
+use crate::{ContainerState, Runtime, RuntimeKind, binary_for};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::process::Command;
@@ -923,25 +923,17 @@ fn cleanup_all_containers_force(runtime: &Runtime, prefix: &str) -> Result<Clean
 // Helper Functions
 // ============================================================================
 
-/// Get the binary name for a runtime kind.
-fn binary_for(kind: RuntimeKind) -> &'static str {
-    match kind {
-        RuntimeKind::Docker => "docker",
-        RuntimeKind::Podman => "podman",
-        RuntimeKind::Incus => "incus",
-    }
-}
-
 /// Ensure the runtime binary is available.
-fn ensure_available(kind: RuntimeKind) -> Result<()> {
+///
+/// Resolution goes through [`crate::runtime_binary_available`] — the single
+/// portable `PATH` lookup — rather than a second, differently-worded copy of the
+/// rule. This module previously carried its own `sh -c "command -v <bin>"`
+/// probe, which reports every runtime absent on a host without a POSIX shell;
+/// see [`crate::locate_program`] for why that is a silent false negative rather
+/// than a harmless one.
+pub(crate) fn ensure_available(kind: RuntimeKind) -> Result<()> {
     let bin = binary_for(kind);
-    let ok = Command::new("sh")
-        .arg("-c")
-        .arg(format!("command -v {bin}"))
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !ok {
+    if !crate::runtime_binary_available(kind) {
         bail!("runtime {} is not available on this host", bin)
     }
     Ok(())

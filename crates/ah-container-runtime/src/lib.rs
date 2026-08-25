@@ -64,6 +64,7 @@ pub mod lifecycle;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use thiserror::Error;
@@ -503,15 +504,54 @@ pub(crate) fn binary_for(kind: RuntimeKind) -> &'static str {
     }
 }
 
+/// Locate `program` on an explicit search path.
+///
+/// Factored out of [`locate_program`] solely so the resolution rule can be
+/// exercised against a hermetic, single-directory search path — one that
+/// deliberately contains no shell — which is what pins the regression below.
+///
+/// `cwd` matters because a `program` that already contains a path separator is
+/// resolved relative to it rather than searched for; the probe callers always
+/// pass a bare binary name, so it only ever acts as the "not found" anchor.
+fn locate_program_in(program: &str, search_path: Option<&OsStr>, cwd: &Path) -> Option<PathBuf> {
+    which::which_in(program, search_path, cwd).ok()
+}
+
+/// Locate an executable on this process's `PATH`, without spawning anything.
+///
+/// # Why not `sh -c "command -v <bin>"`
+///
+/// This probe used to shell out to `sh -c "command -v <bin>"`, ungated by
+/// platform. On Windows `sh` exists only when MSYS / Git-for-Windows happens to
+/// be installed, so on a stock host the spawn simply fails and the probe reports
+/// the runtime **absent** — even with Docker Desktop installed and running. That
+/// is a silent false negative: the user is told their working Docker is not
+/// there and goes looking for a fault in Docker rather than in this probe.
+///
+/// `which` performs the same `PATH` walk a shell would, in-process, and on
+/// Windows additionally honours `%PATHEXT%` — so a bare `docker` matches
+/// `docker.exe`, which no amount of literal `PATH`-joining would. It is already
+/// the repository's convention for executable lookup (see
+/// `ah_agents::binary_resolver`).
+pub(crate) fn locate_program(program: &str) -> Option<PathBuf> {
+    // Spelled out in terms of `locate_program_in` (rather than calling
+    // `which::which`, which is the same thing) so that the product path and the
+    // path the regression test exercises are one function. `cwd` only matters
+    // for a `program` that already contains a path separator, which no caller
+    // passes, so an unreadable working directory falls back to `.` rather than
+    // turning into a spurious "not found".
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    locate_program_in(program, std::env::var_os("PATH").as_deref(), &cwd)
+}
+
+/// Whether the CLI for `kind` can be found on this host.
+pub(crate) fn runtime_binary_available(kind: RuntimeKind) -> bool {
+    locate_program(binary_for(kind)).is_some()
+}
+
 fn ensure_available(kind: RuntimeKind) -> Result<&'static str> {
     let bin = binary_for(kind);
-    let ok = Command::new("sh")
-        .arg("-c")
-        .arg(format!("command -v {bin}"))
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !ok {
+    if !runtime_binary_available(kind) {
         bail!(ContainerError::RuntimeUnavailable(kind))
     }
     Ok(bin)
@@ -1568,6 +1608,95 @@ mod tests {
     use super::*;
 
     // -------------------------------------------------------------------------
+    // Runtime availability probe
+    // -------------------------------------------------------------------------
+
+    /// The directory holding the running test binary, plus the name it should be
+    /// found under when searching that directory. On Windows the file on disk is
+    /// `<stem>.exe` while the searched-for name is the bare `<stem>`, which is
+    /// exactly the `%PATHEXT%` case a naive `PATH` join gets wrong.
+    fn own_binary_dir_and_stem() -> (PathBuf, String) {
+        let exe = std::env::current_exe().expect("test binary path");
+        let dir = exe.parent().expect("test binary has a parent directory").to_path_buf();
+        let stem = exe
+            .file_stem()
+            .expect("test binary has a file stem")
+            .to_str()
+            .expect("test binary name is UTF-8")
+            .to_string();
+        (dir, stem)
+    }
+
+    /// REGRESSION: the availability probe must resolve executables **without a
+    /// POSIX shell**.
+    ///
+    /// The search path handed in here holds exactly one directory — the one
+    /// containing this test binary — and demonstrably no `sh` (asserted below).
+    /// The previous implementation spawned `sh -c "command -v <bin>"`, so with
+    /// no shell reachable it answered "not available" for a program that is
+    /// plainly right there. That is the Windows failure mode verbatim: a stock
+    /// Windows host has no `sh`, so `ensure_available` reported "runtime docker
+    /// is not available" even with Docker Desktop installed and running.
+    #[test]
+    fn program_resolution_needs_no_shell_on_the_search_path() {
+        let (dir, stem) = own_binary_dir_and_stem();
+        let search_path = OsStr::new(dir.as_os_str());
+
+        assert!(
+            locate_program_in("sh", Some(search_path), &dir).is_none(),
+            "the hermetic search path {} must not contain a shell, or this test \
+             proves nothing",
+            dir.display()
+        );
+
+        let found = locate_program_in(&stem, Some(search_path), &dir).unwrap_or_else(|| {
+            panic!(
+                "`{stem}` must resolve from {} without a shell (this is the \
+                 Windows false-negative regression)",
+                dir.display()
+            )
+        });
+        assert!(
+            found.is_file(),
+            "resolution must yield the real file, got {}",
+            found.display()
+        );
+    }
+
+    /// A name that exists nowhere resolves to `None` rather than to a spawn
+    /// error swallowed into a wrong answer.
+    #[test]
+    fn absent_program_resolves_to_none() {
+        assert!(
+            locate_program("ah-no-such-container-runtime-binary-4a1f").is_none(),
+            "a nonexistent program must not resolve"
+        );
+    }
+
+    /// The runtime probe and the cleanup probe must answer identically: they are
+    /// the same question, and the two modules previously carried two separate
+    /// copies of the rule that could (and did) drift.
+    #[test]
+    fn runtime_and_cleanup_availability_probes_agree() {
+        for kind in [RuntimeKind::Docker, RuntimeKind::Podman, RuntimeKind::Incus] {
+            let runtime_says = ensure_available(kind).is_ok();
+            let cleanup_says = crate::cleanup::ensure_available(kind).is_ok();
+            assert_eq!(
+                runtime_says,
+                cleanup_says,
+                "{} availability must not depend on which module asked",
+                binary_for(kind)
+            );
+            assert_eq!(
+                runtime_says,
+                runtime_binary_available(kind),
+                "{} availability must come from the shared PATH lookup",
+                binary_for(kind)
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Image alias generation tests
     // -------------------------------------------------------------------------
 
@@ -1858,12 +1987,10 @@ mod tests {
     // -------------------------------------------------------------------------
 
     fn has_incus() -> bool {
-        Command::new("sh")
-            .arg("-c")
-            .arg("command -v incus")
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        // Same portable resolution the product code uses: a `sh -c "command -v
+        // incus"` probe here would report "no incus" on any host without a
+        // POSIX shell, which is a property of the probe rather than of the host.
+        runtime_binary_available(RuntimeKind::Incus)
     }
 
     fn incus_daemon_available() -> bool {
