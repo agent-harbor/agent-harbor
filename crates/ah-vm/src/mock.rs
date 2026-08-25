@@ -85,6 +85,12 @@ struct MockVm {
     snapshots: HashMap<String, String>,
 }
 
+#[derive(Clone)]
+enum MockVmImageLookup {
+    Unknown,
+    Error(String),
+}
+
 type MockDiagnosticFiles = Vec<(String, Vec<u8>)>;
 
 /// Record of a single method invocation on [`MockVmOrchestrator`].
@@ -138,6 +144,14 @@ pub struct MockVmOrchestrator {
     exec_responses: Arc<Mutex<Vec<ExecResult>>>,
     /// Optional start failure injected by tests.
     start_error: Arc<Mutex<Option<String>>>,
+    /// Optional VM inventory failure injected by tests.
+    list_vms_error: Arc<Mutex<Option<String>>>,
+    /// Per-VM image lookup behavior injected by tests.
+    vm_image_lookups: Arc<Mutex<HashMap<VmId, MockVmImageLookup>>>,
+    /// Per-VM deletion failures injected by tests.
+    delete_vm_errors: Arc<Mutex<HashMap<VmId, String>>>,
+    /// Per-image deletion failures injected by tests.
+    delete_image_errors: Arc<Mutex<HashMap<String, String>>>,
     /// Optional diagnostic files copied by [`VmOrchestrator::collect_diagnostics`].
     diagnostic_files: Arc<Mutex<MockDiagnosticFiles>>,
     /// Whether atomic import replacement is available for this mock backend.
@@ -167,6 +181,10 @@ impl MockVmOrchestrator {
             calls: Arc::new(Mutex::new(Vec::new())),
             exec_responses: Arc::new(Mutex::new(Vec::new())),
             start_error: Arc::new(Mutex::new(None)),
+            list_vms_error: Arc::new(Mutex::new(None)),
+            vm_image_lookups: Arc::new(Mutex::new(HashMap::new())),
+            delete_vm_errors: Arc::new(Mutex::new(HashMap::new())),
+            delete_image_errors: Arc::new(Mutex::new(HashMap::new())),
             diagnostic_files: Arc::new(Mutex::new(Vec::new())),
             import_replacement_supported: true,
             import_replacement_durability_failure: false,
@@ -263,6 +281,61 @@ impl MockVmOrchestrator {
     pub fn with_start_error(self, message: &str) -> Self {
         *self.start_error.lock().expect("lock poisoned") = Some(message.to_owned());
         self
+    }
+
+    /// Configure VM inventory lookup to fail with the given message.
+    pub fn set_list_vms_error(&self, message: &str) {
+        *self.list_vms_error.lock().expect("lock poisoned") = Some(message.to_owned());
+    }
+
+    /// Set a VM's lifecycle state directly for state-sensitive tests.
+    pub fn set_vm_state(&self, vm: &VmId, state: VmState) -> Result<(), VmError> {
+        self.with_vm(vm, |mock_vm| {
+            mock_vm.info.state = state;
+            Ok(())
+        })
+    }
+
+    /// Configure a VM image lookup to return no image metadata.
+    pub fn set_vm_image_unknown(&self, vm: &VmId) -> Result<(), VmError> {
+        self.with_vm(vm, |_| Ok(()))?;
+        self.vm_image_lookups
+            .lock()
+            .expect("lock poisoned")
+            .insert(vm.clone(), MockVmImageLookup::Unknown);
+        Ok(())
+    }
+
+    /// Configure a VM image lookup to fail with the given message.
+    pub fn set_vm_image_error(&self, vm: &VmId, message: &str) -> Result<(), VmError> {
+        self.with_vm(vm, |_| Ok(()))?;
+        self.vm_image_lookups
+            .lock()
+            .expect("lock poisoned")
+            .insert(vm.clone(), MockVmImageLookup::Error(message.to_owned()));
+        Ok(())
+    }
+
+    /// Configure deletion of a VM to fail with the given message.
+    pub fn set_delete_vm_error(&self, vm: &VmId, message: &str) -> Result<(), VmError> {
+        self.with_vm(vm, |_| Ok(()))?;
+        self.delete_vm_errors
+            .lock()
+            .expect("lock poisoned")
+            .insert(vm.clone(), message.to_owned());
+        Ok(())
+    }
+
+    /// Configure deletion of an existing image to fail with the given message.
+    pub fn set_delete_image_error(&self, image: &str, message: &str) -> Result<(), VmError> {
+        if !self.images.lock().expect("lock poisoned").iter().any(|entry| entry == image) {
+            return Err(VmError::NotFound(image.to_owned()));
+        }
+        self.delete_image_errors
+            .lock()
+            .expect("lock poisoned")
+            .insert(image.to_owned(), message.to_owned());
+        Ok(())
     }
 
     /// Add a file that [`VmOrchestrator::collect_diagnostics`] should copy.
@@ -471,6 +544,11 @@ impl VmOrchestrator for MockVmOrchestrator {
 
     fn delete_image(&self, image: &str) -> Result<(), VmError> {
         self.record("delete_image", vec![image.to_owned()]);
+        if let Some(message) =
+            self.delete_image_errors.lock().expect("lock poisoned").get(image).cloned()
+        {
+            return Err(VmError::OperationFailed(message));
+        }
         let mut images = self.images.lock().expect("lock poisoned");
         let Some(index) = images.iter().position(|entry| entry == image) else {
             return Err(VmError::NotFound(image.to_owned()));
@@ -623,6 +701,11 @@ impl VmOrchestrator for MockVmOrchestrator {
     fn delete_vm(&self, vm: &VmId, force: bool) -> Result<(), VmError> {
         self.record("delete_vm", vec![vm.clone(), format!("force={force}")]);
 
+        if let Some(message) = self.delete_vm_errors.lock().expect("lock poisoned").get(vm).cloned()
+        {
+            return Err(VmError::OperationFailed(message));
+        }
+
         let mut vms = self.vms.lock().expect("lock poisoned");
         let mock_vm = vms.get(vm).ok_or_else(|| VmError::NotFound(vm.clone()))?;
 
@@ -670,12 +753,24 @@ impl VmOrchestrator for MockVmOrchestrator {
     fn list_vms(&self) -> Result<Vec<VmInfo>, VmError> {
         self.record("list_vms", vec![]);
 
+        if let Some(message) = self.list_vms_error.lock().expect("lock poisoned").clone() {
+            return Err(VmError::OperationFailed(message));
+        }
+
         let vms = self.vms.lock().expect("lock poisoned");
         Ok(vms.values().map(|m| m.info.clone()).collect())
     }
 
     fn vm_image(&self, vm: &VmId) -> Result<Option<String>, VmError> {
         self.record("vm_image", vec![vm.clone()]);
+
+        if let Some(lookup) = self.vm_image_lookups.lock().expect("lock poisoned").get(vm).cloned()
+        {
+            return match lookup {
+                MockVmImageLookup::Unknown => Ok(None),
+                MockVmImageLookup::Error(message) => Err(VmError::OperationFailed(message)),
+            };
+        }
 
         let vms = self.vms.lock().expect("lock poisoned");
         vms.get(vm)

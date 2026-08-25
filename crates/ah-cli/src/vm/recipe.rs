@@ -3509,11 +3509,36 @@ struct StartingPointRetentionEntry {
     is_current: bool,
 }
 
+struct StartingPointRetentionResource {
+    vm_id: String,
+    name: String,
+    image: String,
+    kind: &'static str,
+}
+
 fn apply_starting_point_retention<O: VmOrchestrator + ?Sized>(
     orch: &O,
     current_image: &str,
     tag_suffix: &str,
     retention: Option<&Retention>,
+) -> Result<StartingPointRetentionOutcome> {
+    // Only Docker-family images can be pinned by stopped devcontainer
+    // resources. Hypervisor backends keep image and VM retention independent.
+    apply_starting_point_retention_with_resource_reconciliation(
+        orch,
+        current_image,
+        tag_suffix,
+        retention,
+        orch.id() == "docker",
+    )
+}
+
+fn apply_starting_point_retention_with_resource_reconciliation<O: VmOrchestrator + ?Sized>(
+    orch: &O,
+    current_image: &str,
+    tag_suffix: &str,
+    retention: Option<&Retention>,
+    reconcile_stopped_devcontainer_resources: bool,
 ) -> Result<StartingPointRetentionOutcome> {
     let Some(retention) = retention else {
         return Ok(StartingPointRetentionOutcome::default());
@@ -3559,8 +3584,11 @@ fn apply_starting_point_retention<O: VmOrchestrator + ?Sized>(
         (None, Some(_)) => std::cmp::Ordering::Less,
         (None, None) => a.label.cmp(&b.label),
     });
+    let mut unique_images = BTreeSet::new();
+    entries.retain(|entry| unique_images.insert(entry.image.clone()));
 
     let keep_start = retention.keep_count.map(|keep| entries.len().saturating_sub(keep));
+    let mut entries_to_delete = Vec::new();
     for (idx, entry) in entries.iter().enumerate() {
         if entry.is_current {
             continue;
@@ -3581,6 +3609,39 @@ fn apply_starting_point_retention<O: VmOrchestrator + ?Sized>(
             continue;
         }
 
+        entries_to_delete.push(entry);
+    }
+
+    let stopped_resources =
+        if entries_to_delete.is_empty() || !reconcile_stopped_devcontainer_resources {
+            Vec::new()
+        } else {
+            stopped_devcontainer_resources_for_starting_point_retention(orch, &mut outcome)
+        };
+    let mut attempted_resource_deletions = BTreeSet::new();
+    for entry in entries_to_delete {
+        // Docker preserves the exact image reference supplied at container
+        // creation. Basename-based aliases are unsafe because registry paths
+        // can contain identical repository names and tags.
+        for resource in stopped_resources.iter().filter(|resource| resource.image == entry.image) {
+            if !attempted_resource_deletions.insert(resource.vm_id.clone()) {
+                continue;
+            }
+            // The discovery state can race with another process starting the
+            // container. A non-forced delete lets the backend preserve it if
+            // it is no longer stopped by the time deletion executes.
+            if let Err(error) = orch.delete_vm(&resource.vm_id, false) {
+                outcome.failures.push(format!(
+                    "delete stopped {} {} ({}) on {} before deleting {}: {error}",
+                    resource.kind,
+                    resource.name,
+                    resource.vm_id,
+                    orch.id(),
+                    entry.label
+                ));
+            }
+        }
+
         match orch.delete_image(&entry.image) {
             Ok(()) => outcome.deleted.push(entry.label.clone()),
             Err(error) => {
@@ -3592,6 +3653,49 @@ fn apply_starting_point_retention<O: VmOrchestrator + ?Sized>(
     }
 
     Ok(outcome)
+}
+
+fn stopped_devcontainer_resources_for_starting_point_retention<O: VmOrchestrator + ?Sized>(
+    orch: &O,
+    outcome: &mut StartingPointRetentionOutcome,
+) -> Vec<StartingPointRetentionResource> {
+    let vms = match orch.list_vms() {
+        Ok(vms) => vms,
+        Err(error) => {
+            outcome.failures.push(format!(
+                "list stopped devcontainer resources on {}: {error}",
+                orch.id()
+            ));
+            return Vec::new();
+        }
+    };
+
+    vms.into_iter()
+        .filter_map(|vm| {
+            if vm.state != ah_vm::VmState::Stopped {
+                return None;
+            }
+            let kind = prunable_stopped_devcontainer_resource_kind(&vm.name)?;
+            match orch.vm_image(&vm.id) {
+                Ok(Some(image)) => Some(StartingPointRetentionResource {
+                    vm_id: vm.id,
+                    name: vm.name,
+                    image,
+                    kind,
+                }),
+                Ok(None) => None,
+                Err(error) => {
+                    outcome.failures.push(format!(
+                        "inspect stopped {kind} {} ({}) on {}: {error}",
+                        vm.name,
+                        vm.id,
+                        orch.id()
+                    ));
+                    None
+                }
+            }
+        })
+        .collect()
 }
 
 fn starting_point_image_prefix(current_image: &str, tag_suffix: &str) -> Option<String> {
@@ -4964,6 +5068,14 @@ tags = ["latest"]
     fn m66_log_context(log_path: &Path) -> String {
         let bytes = std::fs::metadata(log_path).map(|metadata| metadata.len()).unwrap_or(0);
         format!("log={} ({bytes} bytes)", log_path.display())
+    }
+
+    fn expect_m66_result<T, E: std::fmt::Display>(
+        result: std::result::Result<T, E>,
+        action: &str,
+        log_path: &Path,
+    ) -> T {
+        result.unwrap_or_else(|error| panic!("{action}: {error}; {}", m66_log_context(log_path)))
     }
 
     fn lineage_test_record(
@@ -10799,6 +10911,367 @@ mod tests { fn actual_test() {} }
             mock.calls_for("delete_image").len(),
             2,
             "retention should delete exactly the two old matching images"
+        );
+    }
+
+    #[test]
+    fn starting_point_retention_prunes_only_stopped_owned_resources_for_expired_image() {
+        use ah_vm::mock::MockVmOrchestrator;
+        use ah_vm::{VmCreateOptions, VmOrchestrator as _, VmState};
+
+        fn create_vm(
+            mock: &MockVmOrchestrator,
+            name: &str,
+            image: &str,
+            log_path: &Path,
+        ) -> String {
+            expect_m66_result(
+                mock.create_vm(&VmCreateOptions {
+                    name: Some(name),
+                    image,
+                    cpus: None,
+                    memory_mb: None,
+                    disk_gb: None,
+                    mounts: Vec::new(),
+                    ssh_user: None,
+                    cloud_init: None,
+                }),
+                &format!("create mock VM {name}"),
+                log_path,
+            )
+        }
+
+        let log_path = write_m66_log(
+            "starting-point-retention-stopped-resource-cleanup",
+            "checking crash-leftover resource cleanup before image retention\n",
+        );
+        let failed_delete_ts = chrono::Utc::now() - chrono::Duration::days(4);
+        let old_ts = chrono::Utc::now() - chrono::Duration::days(3);
+        let retained_ts = chrono::Utc::now() - chrono::Duration::days(1);
+        let current_ts = chrono::Utc::now();
+        let old_image = "ah-project:startingpoint-old";
+        let failed_delete_image = "ah-project:startingpoint-delete-failure";
+        let retained_image = "ah-project:startingpoint-retained";
+        let current_image = "ah-project:startingpoint-current";
+        let different_image = "ah-other:startingpoint-old";
+        let colliding_image = "registry.example/team/ah-project:startingpoint-old";
+        let mock = MockVmOrchestrator::new()
+            .with_image_at(failed_delete_image, failed_delete_ts)
+            .with_image_at(old_image, old_ts)
+            .with_image_at(old_image, old_ts)
+            .with_image_at(retained_image, retained_ts)
+            .with_image_at(current_image, current_ts);
+
+        let stale_executor = create_vm(&mock, "ah-dc-stale-executor", old_image, &log_path);
+        let stale_helper = create_vm(&mock, "ah-flatten-stale-helper", old_image, &log_path);
+        let raced_running = create_vm(&mock, "ah-dc-raced-running", old_image, &log_path);
+        let running = create_vm(&mock, "ah-dc-running", old_image, &log_path);
+        expect_m66_result(mock.start_vm(&running), "start running executor", &log_path);
+        let paused = create_vm(&mock, "ah-flatten-paused", old_image, &log_path);
+        expect_m66_result(
+            mock.set_vm_state(&paused, VmState::Paused),
+            "pause flatten helper",
+            &log_path,
+        );
+        let non_ah = create_vm(&mock, "user-container", old_image, &log_path);
+        let current = create_vm(&mock, "ah-dc-current", current_image, &log_path);
+        let retained = create_vm(&mock, "ah-flatten-retained", retained_image, &log_path);
+        let different = create_vm(&mock, "ah-dc-different", different_image, &log_path);
+        let registry_collision = create_vm(
+            &mock,
+            "ah-dc-registry-collision",
+            colliding_image,
+            &log_path,
+        );
+        let unknown = create_vm(&mock, "ah-dc-unknown-image", old_image, &log_path);
+        expect_m66_result(
+            mock.set_vm_image_unknown(&unknown),
+            "hide VM image metadata",
+            &log_path,
+        );
+        let lookup_failure = create_vm(&mock, "ah-flatten-lookup-failure", old_image, &log_path);
+        expect_m66_result(
+            mock.set_vm_image_error(&lookup_failure, "synthetic image lookup failure"),
+            "inject image lookup failure",
+            &log_path,
+        );
+        expect_m66_result(
+            mock.set_delete_vm_error(
+                &raced_running,
+                "container became running before non-forced deletion",
+            ),
+            "inject stopped-to-running deletion race",
+            &log_path,
+        );
+        expect_m66_result(
+            mock.set_delete_image_error(failed_delete_image, "synthetic image deletion failure"),
+            "inject image deletion failure",
+            &log_path,
+        );
+        mock.clear_calls();
+
+        let outcome = expect_m66_result(
+            apply_starting_point_retention_with_resource_reconciliation(
+                &mock,
+                current_image,
+                "startingpoint-current",
+                Some(&Retention {
+                    keep_count: Some(2),
+                    keep_for: None,
+                }),
+                true,
+            ),
+            "run starting-point retention",
+            &log_path,
+        );
+        let calls = mock.calls();
+        append_m66_log(
+            &log_path,
+            format!(
+                "deleted={:?}\nfailures={:?}\ncalls={calls:?}",
+                outcome.deleted, outcome.failures
+            ),
+        );
+
+        assert_eq!(
+            outcome.deleted,
+            vec![old_image.to_string()],
+            "the image deletion result must still be reported after a resource deletion failure; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            outcome.failures.len(),
+            3,
+            "lookup, resource deletion, and image deletion failures must each be reported; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            outcome
+                .failures
+                .iter()
+                .any(|failure| failure.contains("synthetic image lookup failure")),
+            "image lookup failure must be retained in the outcome; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            outcome
+                .failures
+                .iter()
+                .any(|failure| failure.contains("became running before non-forced deletion")),
+            "the stopped-to-running race must be preserved and reported; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            outcome
+                .failures
+                .iter()
+                .any(|failure| failure.contains("synthetic image deletion failure")),
+            "image deletion failure must be retained in the outcome; {}",
+            m66_log_context(&log_path)
+        );
+
+        for deleted_vm in [&stale_executor, &stale_helper] {
+            assert!(
+                matches!(mock.get_vm(deleted_vm), Err(ah_vm::VmError::NotFound(_))),
+                "matched stopped AH resource {deleted_vm} should be deleted; {}",
+                m66_log_context(&log_path)
+            );
+        }
+        for preserved_vm in [
+            &raced_running,
+            &running,
+            &paused,
+            &non_ah,
+            &current,
+            &retained,
+            &different,
+            &registry_collision,
+            &unknown,
+            &lookup_failure,
+        ] {
+            assert!(
+                mock.get_vm(preserved_vm).is_ok(),
+                "resource {preserved_vm} must be preserved; {}",
+                m66_log_context(&log_path)
+            );
+        }
+
+        let mut actual_vm_deletions = calls
+            .iter()
+            .filter(|call| call.method == "delete_vm")
+            .map(|call| (call.args[0].clone(), call.args[1].clone()))
+            .collect::<Vec<_>>();
+        actual_vm_deletions.sort();
+        let mut expected_vm_deletions = vec![
+            (stale_executor.clone(), "force=false".to_string()),
+            (stale_helper.clone(), "force=false".to_string()),
+            (raced_running.clone(), "force=false".to_string()),
+        ];
+        expected_vm_deletions.sort();
+        assert_eq!(
+            actual_vm_deletions,
+            expected_vm_deletions,
+            "only stopped owned resources with an exact expired-image match may be deleted; {}",
+            m66_log_context(&log_path)
+        );
+
+        let image_delete_index = calls
+            .iter()
+            .position(|call| call.method == "delete_image" && call.args == [old_image])
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing expired image deletion call; {}",
+                    m66_log_context(&log_path)
+                )
+            });
+        assert!(
+            calls
+                .iter()
+                .enumerate()
+                .filter(|(_, call)| call.method == "delete_vm")
+                .all(|(index, _)| index < image_delete_index),
+            "all matched resources must be pruned before deleting the expired image; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            calls.iter().filter(|call| call.method == "delete_image").count(),
+            2,
+            "each distinct expired image should be attempted exactly once; {}",
+            m66_log_context(&log_path)
+        );
+        for image in [old_image, failed_delete_image] {
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|call| call.method == "delete_image" && call.args == [image])
+                    .count(),
+                1,
+                "duplicate image inventory rows must not duplicate cleanup for {image}; {}",
+                m66_log_context(&log_path)
+            );
+        }
+
+        let looked_up_ids = calls
+            .iter()
+            .filter(|call| call.method == "vm_image")
+            .map(|call| call.args[0].as_str())
+            .collect::<BTreeSet<_>>();
+        assert!(
+            !looked_up_ids.contains(running.as_str())
+                && !looked_up_ids.contains(paused.as_str())
+                && !looked_up_ids.contains(non_ah.as_str()),
+            "non-stopped and non-owned resources must not even have image metadata inspected; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            looked_up_ids.contains(unknown.as_str())
+                && looked_up_ids.contains(lookup_failure.as_str())
+                && looked_up_ids.contains(registry_collision.as_str()),
+            "unknown, failed, and colliding image lookup paths must be exercised conservatively; {}",
+            m66_log_context(&log_path)
+        );
+    }
+
+    #[test]
+    fn starting_point_retention_isolates_container_inventory_failures_to_docker() {
+        use ah_vm::mock::MockVmOrchestrator;
+
+        fn retention_mock() -> MockVmOrchestrator {
+            let old_ts = chrono::Utc::now() - chrono::Duration::days(2);
+            MockVmOrchestrator::new()
+                .with_image_at("ah-project:startingpoint-old", old_ts)
+                .with_image_at("ah-project:startingpoint-current", chrono::Utc::now())
+        }
+
+        let log_path = write_m66_log(
+            "starting-point-retention-container-inventory-failure",
+            "checking backend-specific stopped-container reconciliation\n",
+        );
+        let retention = Retention {
+            keep_count: Some(1),
+            keep_for: None,
+        };
+
+        let non_container = retention_mock();
+        non_container.set_list_vms_error("irrelevant non-container inventory failure");
+        let non_container_outcome = expect_m66_result(
+            apply_starting_point_retention(
+                &non_container,
+                "ah-project:startingpoint-current",
+                "startingpoint-current",
+                Some(&retention),
+            ),
+            "run non-container starting-point retention",
+            &log_path,
+        );
+
+        let docker = retention_mock();
+        docker.set_list_vms_error("synthetic Docker inventory failure");
+        let docker_outcome = expect_m66_result(
+            apply_starting_point_retention_with_resource_reconciliation(
+                &docker,
+                "ah-project:startingpoint-current",
+                "startingpoint-current",
+                Some(&retention),
+                true,
+            ),
+            "run Docker starting-point retention",
+            &log_path,
+        );
+        append_m66_log(
+            &log_path,
+            format!(
+                "non_container_deleted={:?}\nnon_container_failures={:?}\n\
+                 non_container_calls={:?}\ndocker_deleted={:?}\ndocker_failures={:?}\n\
+                 docker_calls={:?}",
+                non_container_outcome.deleted,
+                non_container_outcome.failures,
+                non_container.calls(),
+                docker_outcome.deleted,
+                docker_outcome.failures,
+                docker.calls(),
+            ),
+        );
+
+        assert_eq!(
+            non_container_outcome.deleted,
+            vec!["ah-project:startingpoint-old"],
+            "non-container image retention should remain functional; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            non_container_outcome.failures.is_empty(),
+            "an unrelated VM inventory failure must not affect non-container retention; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            non_container.calls_for("list_vms").is_empty(),
+            "non-container retention must not inspect VM inventory; {}",
+            m66_log_context(&log_path)
+        );
+
+        assert_eq!(
+            docker_outcome.deleted,
+            vec!["ah-project:startingpoint-old"],
+            "Docker retention should still attempt unforced image deletion; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            docker_outcome.failures.len(),
+            1,
+            "Docker inventory failure should be reported exactly once; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            docker_outcome.failures[0].contains("synthetic Docker inventory failure"),
+            "Docker inventory diagnostic should be preserved; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            docker.calls_for("list_vms").len(),
+            1,
+            "Docker retention should inspect stopped crash residue once; {}",
+            m66_log_context(&log_path)
         );
     }
 
