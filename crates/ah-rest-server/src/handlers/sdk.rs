@@ -13,8 +13,8 @@ use ah_domain_types::executor_features::RequiredFeature;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::{TaskId, TaskLaunchParamsRecord, TaskStore, TeamId, TenantContext};
 use ah_rest_api_contract::{
-    FilterQuery, RuntimeConfig, RuntimeType, Session, SessionLinks, SessionStatus, TaskInfo,
-    TaskSessionInfo, VcsInfo, WorkspaceInfo,
+    FilterQuery, RuntimeConfig, RuntimeType, Session, SessionLinks, SessionStatus, SubSessionAgent,
+    TaskInfo, TaskSessionInfo, VcsInfo, WorkspaceInfo,
 };
 use axum::{
     Extension, Json,
@@ -106,45 +106,6 @@ pub struct SdkLimits {
     memory_total_bytes: u64,
     graph_nodes: usize,
     graph_depth: usize,
-}
-
-/// How a caller names the agent a sub-session should run.
-///
-/// A NAME is accepted beside the full choice because that is all a loop has.
-/// `ah implement --agent codex` knows one word, and requiring it to assemble a
-/// version, a model, a display name and a settings map to pass that word on is
-/// what made the field unused in practice — every phase silently ran the
-/// default agent whatever the operator asked for.
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum SubSessionAgent {
-    Name(String),
-    Choice(Box<AgentChoice>),
-}
-
-impl SubSessionAgent {
-    /// The full choice this names, or `None` when the name is not a supported
-    /// agent — which is a request error rather than a silent fallback to the
-    /// default, since a caller that asked for `codex` and got Claude has been
-    /// answered by something it did not ask for.
-    ///
-    /// `base` supplies everything a bare NAME cannot: the version, the model
-    /// and the settings map. It is the deployment's own default rather than a
-    /// constant, because a name-only sub-session that inherited a hardcoded
-    /// `sonnet` would launch `gemini --model sonnet` — an agent the operator
-    /// asked for, running a model from a different vendor.
-    fn resolve(&self, base: &AgentChoice) -> Option<AgentChoice> {
-        match self {
-            Self::Choice(choice) => Some((**choice).clone()),
-            Self::Name(name) => {
-                let software = AgentSoftware::from_str_flexible(name)?;
-                let mut choice = base.clone();
-                choice.agent.software = software;
-                choice.display_name = Some(name.clone());
-                Some(choice)
-            }
-        }
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -611,35 +572,13 @@ pub(crate) async fn create_sub_session(
         }
     }
 
-    // Admission is SERIALIZED PER TASK, and by a lock the budget owns (M27).
-    //
-    // The unsafe interleaving is read-snapshot / create-session: two concurrent
-    // spawns that both read before either writes each see the same headroom and
-    // each admit against it. Held from here through the session insert below,
-    // so the second caller's snapshot contains the first caller's reservation.
-    //
-    // M17 got this property for free on the graph path — `advance_graph` runs
-    // under `loop_state_lock` — and not at all on `spawnSession`. Inheriting it
-    // from loop-state meant nothing would have noticed if that lock moved. See
-    // [`admission_lock`] for what this still does not close and its bound.
-    let admission = admission_lock(&task_id)?;
-    let _admitted = admission.lock().await;
-
-    let existing = task_sessions(&state, &tenant_ctx, &task_id).await?;
-
-    // ADMISSION IS CHECKED BEFORE WORK STARTS, not after. A session that gets
-    // past this line is admitted for its whole reservation and runs to
-    // completion — the failure mode is "the next thing did not start", never
-    // "the thing that was running got killed halfway", because a half-finished
-    // implementation session is worse than none: someone has to work out which
-    // half. `Task-Orchestration-SDK.md` §"Spend budget".
-    let budget = task_budget_snapshot_for(&state, &existing).await?;
-    let required = crate::budget::role_estimate_tokens(&request.role);
-    if !budget.admits(required) {
-        return Err(ServerError::BudgetExhausted(
-            budget.refuse(required, &format!("a '{}' sub-session", request.role)),
-        ));
-    }
+    // Admission — the per-task lock and the spend ceiling, in ONE place that
+    // every route admitting work into this task goes through. See
+    // [`admit_into_task_envelope`].
+    let admitted =
+        admit_into_task_envelope(&state, &tenant_ctx, &task_id, &request.role, "sub-session")
+            .await?;
+    let existing = &admitted.existing;
 
     let template = existing.first();
     let session_id = uuid::Uuid::new_v4().to_string();
@@ -702,94 +641,22 @@ pub(crate) async fn create_sub_session(
         .as_ref()
         .map(|compaction| format!("{compaction}\n\n{}", request.prompt))
         .unwrap_or_else(|| request.prompt.clone());
-    let fallback_agent = configured_default_agent(&state.config.execution);
-    // A caller may name a tier OR an agent, never both: they are two answers to
-    // one question, and picking a winner would mean one of the two callers
-    // silently got something else. The tier is the safe form and the direct
-    // name is the legacy one, so the collision is refused rather than ranked.
-    if request.tier.is_some() && request.agent.is_some() {
-        return Err(ServerError::BadRequest(
-            "a sub-session names either a tier or an agent, not both: a tier is resolved \
-             through the task's agents[] and naming an agent beside it would decide which \
-             of the two the server ignored"
-                .to_string(),
-        ));
-    }
-    let tier = request
-        .tier
-        .as_ref()
-        .map(|tier| tier.trim().to_string())
-        .filter(|tier| !tier.is_empty());
-    let tier_agent = match tier.as_deref() {
-        None => None,
-        Some(tier) => match state.placements.resolve_tier(&task_id, tier) {
-            crate::placement::TierResolution::Resolved(choice) => Some(*choice),
-            // The task declared no tiers, so every tier resolves to its own
-            // agent — which is what keeps a task written before M19 working
-            // unchanged, and why the API shape does not change the day a
-            // second agent is added.
-            crate::placement::TierResolution::NoTiersDeclared => None,
-            // NOT a fallback to the most capable agent. That would be a
-            // privilege escalation with a friendly name: a prompt-injected
-            // Manager would only have to misspell a tier to be handed the best
-            // model the task can reach.
-            crate::placement::TierResolution::Unknown { declared } => {
-                return Err(ServerError::BadRequest(format!(
-                    "this task declares no tier '{tier}'. Declared tiers: [{}]. An unknown \
-                     tier is refused rather than resolved to the most capable agent",
-                    declared.join(", ")
-                )));
-            }
-        },
-    };
-    let agent = match request.agent.as_ref() {
-        Some(named) => named.resolve(&fallback_agent).ok_or_else(|| {
-            ServerError::BadRequest(format!(
-                "sub-session names an unknown agent: {}",
-                match named {
-                    SubSessionAgent::Name(name) => name.clone(),
-                    SubSessionAgent::Choice(choice) => choice.agent.software.to_string(),
-                }
-            ))
-        })?,
-        None if tier_agent.is_some() => tier_agent.clone().expect("checked above"),
-        None => match template {
-            Some(session) => session.agent.clone(),
-            // Nothing named an agent — not the request, not a tier, not the
-            // task. This is the mechanism M14 and M22 are both about, and it is
-            // REFUSED here rather than warned about.
-            //
-            // A warning was the previous answer, and a warning is what a silent
-            // default looks like from the inside: the campaign ran, every
-            // assertion about the documents passed, and the only trace that it
-            // had run an agent nobody named was a line in the daemon's log that
-            // no test reads. Correcting the call sites is what M14 did, and the
-            // class came back within one milestone in a path M14 had not swept.
-            // So the answer moves from the call sites to the mechanism.
-            //
-            // The DEPLOYMENT's default is still honoured, because it is not a
-            // silent one: `execution.default-agent` is a name an operator wrote
-            // down, documented in `specs/Public/Configuration.md` as "the
-            // default agent to use when not specified in the task creation
-            // request". What is removed is the invented fallback beneath it —
-            // the hardcoded Claude of [`default_agent`], which no operator ever
-            // chose and which four of five `spec_new_deep_*` matrix cases were
-            // silently running.
-            None => match explicitly_configured_default_agent(&state.config.execution) {
-                Some(configured) => configured,
-                None => {
-                    return Err(ServerError::BadRequest(format!(
-                        "this sub-session names no agent: not in the request (`agent`), not \
-                         through a tier, and its task '{task_id}' has no session to inherit one \
-                         from. Name the agent in the spawnSession request, or configure \
-                         `execution.default-agent` for this deployment. Refusing is deliberate: \
-                         resolving an unnamed agent to a built-in default runs a whole campaign \
-                         as an agent nobody chose, which is the defect this refusal replaces"
-                    )));
-                }
-            },
-        },
-    };
+    // WHICH AGENT — one rule, in one place, for every route that admits work
+    // into a task's envelope. See [`resolve_envelope_agent`].
+    //
+    // A sub-session MAY inherit the task's own agent, because the task named it
+    // at creation; a branched session may not inherit its PARENT's, because a
+    // parent session is not a statement about what the branch should run. That
+    // difference is the `inherit` argument and nothing else.
+    let AgentResolution { agent, tier } = resolve_envelope_agent(
+        &state,
+        &task_id,
+        request.agent.as_ref(),
+        request.tier.as_deref(),
+        template.map(|session| &session.agent),
+        "sub-session",
+        "spawnSession",
+    )?;
     if let Some(tier) = tier.as_ref() {
         // Recorded because the TIER is the caller's own word and is safe to
         // read back; the agent behind it is not, and this label is what makes
@@ -2639,6 +2506,200 @@ fn admission_lock(task_id: &str) -> ServerResult<Arc<AsyncMutex<()>>> {
             .entry(task_id.to_string())
             .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
     ))
+}
+
+/// One admission into a task's spend envelope, still held.
+///
+/// The guard is the point. Admission reads a budget snapshot and then creates
+/// the session that snapshot admitted, and those two steps must not interleave
+/// with another caller's — so the lock is taken here and released when this
+/// value is dropped, which the caller arranges by keeping it alive until the
+/// session row exists.
+pub(crate) struct TaskAdmission {
+    /// Dropped when the caller drops the admission. Never read.
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    /// The task's sessions as admission read them, under the lock.
+    ///
+    /// Handed back rather than re-fetched because the caller needs the same
+    /// list to pick a template from, and a second read outside the lock would
+    /// be a different list.
+    pub(crate) existing: Vec<Session>,
+}
+
+/// Admit work into a task's envelope: the per-task lock, then the ceiling.
+///
+/// **Every route that starts work inside a task goes through here.** M17 and
+/// M27 built this for `create_sub_session`, and `spawnSession` and the graph
+/// scheduler both entered through it — but `POST /sessions/{id}/branch` did
+/// not, so from the moment M34 routed reviewer creation onto that endpoint the
+/// ceiling was enforced for spawned work and silently not enforced for branched
+/// work. M35 makes the check a function two callers share rather than a block
+/// one caller happens to contain: a third route that starts work is then a
+/// missing call anyone can see, not an absent property nobody can.
+///
+/// ADMISSION IS CHECKED BEFORE WORK STARTS, not after. A session that gets past
+/// this is admitted for its whole reservation and runs to completion — the
+/// failure mode is "the next thing did not start", never "the thing that was
+/// running got killed halfway", because a half-finished implementation session
+/// is worse than none: someone has to work out which half.
+/// `Task-Orchestration-SDK.md` §"Spend budget".
+pub(crate) async fn admit_into_task_envelope(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    role: &str,
+    what: &str,
+) -> ServerResult<TaskAdmission> {
+    validate_sub_session_role(role)?;
+
+    // Admission is SERIALIZED PER TASK, and by a lock the budget owns (M27).
+    //
+    // The unsafe interleaving is read-snapshot / create-session: two concurrent
+    // admissions that both read before either writes each see the same headroom
+    // and each admit against it. Held from here until the caller drops the
+    // returned guard, so the second caller's snapshot contains the first
+    // caller's reservation.
+    //
+    // M17 got this property for free on the graph path — `advance_graph` runs
+    // under `loop_state_lock` — and not at all on `spawnSession`. Inheriting it
+    // from loop-state meant nothing would have noticed if that lock moved. See
+    // [`admission_lock`] for what this still does not close and its bound.
+    let guard = admission_lock(task_id)?.lock_owned().await;
+
+    let existing = task_sessions(state, tenant_ctx, task_id).await?;
+    let budget = task_budget_snapshot_for(state, &existing).await?;
+    let required = crate::budget::role_estimate_tokens(role);
+    if !budget.admits(required) {
+        return Err(ServerError::BudgetExhausted(
+            budget.refuse(required, &format!("a '{role}' {what}")),
+        ));
+    }
+
+    Ok(TaskAdmission {
+        _guard: guard,
+        existing,
+    })
+}
+
+/// The agent a session will run, and the tier that chose it (if any).
+pub(crate) struct AgentResolution {
+    pub(crate) agent: AgentChoice,
+    /// The caller's own word, normalized. Recorded as a label so the SDK's
+    /// session views can withhold the agent behind it.
+    pub(crate) tier: Option<String>,
+}
+
+/// Decide which agent a session admitted into a task's envelope runs.
+///
+/// **The M22 mechanism, extended to every admitting route (M35).** The rule is
+/// that a site which resolves an agent by falling back must fail loudly, and
+/// there is exactly one way this can answer without someone having named
+/// something: `inherit`.
+///
+/// `inherit` is therefore a decision the CALLER makes and states:
+///
+/// - `spawnSession` passes the task's own first session, because the task named
+///   its agent at creation and a sub-session of that task is that task's work.
+/// - `branchSession` passes `None`. A branch's parent is a session that happens
+///   to be a valid fork point; it is not a statement about what the branched
+///   work should run. Inheriting there is a default wearing a different name —
+///   a loop whose `--agent` differed from its task's would silently review as
+///   the TASK's agent, with nothing in any assertion able to see it.
+///
+/// When nothing names an agent and nothing may be inherited, the DEPLOYMENT's
+/// `execution.default-agent` answers if an operator configured one (that is a
+/// name someone wrote down, not a silent default) and otherwise this REFUSES.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_envelope_agent(
+    state: &AppState,
+    task_id: &str,
+    named: Option<&SubSessionAgent>,
+    tier: Option<&str>,
+    inherit: Option<&AgentChoice>,
+    what: &str,
+    route: &str,
+) -> ServerResult<AgentResolution> {
+    let fallback_agent = configured_default_agent(&state.config.execution);
+    // A caller may name a tier OR an agent, never both: they are two answers to
+    // one question, and picking a winner would mean one of the two callers
+    // silently got something else. The tier is the safe form and the direct
+    // name is the legacy one, so the collision is refused rather than ranked.
+    if tier.is_some() && named.is_some() {
+        return Err(ServerError::BadRequest(format!(
+            "a {what} names either a tier or an agent, not both: a tier is resolved \
+             through the task's agents[] and naming an agent beside it would decide which \
+             of the two the server ignored"
+        )));
+    }
+    let tier = tier.map(|tier| tier.trim().to_string()).filter(|tier| !tier.is_empty());
+    let tier_agent = match tier.as_deref() {
+        None => None,
+        Some(tier) => match state.placements.resolve_tier(task_id, tier) {
+            crate::placement::TierResolution::Resolved(choice) => Some(*choice),
+            // The task declared no tiers, so every tier resolves to its own
+            // agent — which is what keeps a task written before M19 working
+            // unchanged, and why the API shape does not change the day a
+            // second agent is added.
+            crate::placement::TierResolution::NoTiersDeclared => None,
+            // NOT a fallback to the most capable agent. That would be a
+            // privilege escalation with a friendly name: a prompt-injected
+            // Manager would only have to misspell a tier to be handed the best
+            // model the task can reach.
+            crate::placement::TierResolution::Unknown { declared } => {
+                return Err(ServerError::BadRequest(format!(
+                    "this task declares no tier '{tier}'. Declared tiers: [{}]. An unknown \
+                     tier is refused rather than resolved to the most capable agent",
+                    declared.join(", ")
+                )));
+            }
+        },
+    };
+    let agent = match named {
+        Some(named) => named.resolve(&fallback_agent).ok_or_else(|| {
+            ServerError::BadRequest(format!(
+                "{what} names an unknown agent: {}",
+                named.as_written()
+            ))
+        })?,
+        None if tier_agent.is_some() => tier_agent.clone().expect("checked above"),
+        None => match inherit {
+            Some(inherited) => inherited.clone(),
+            // Nothing named an agent — not the request, not a tier, not the
+            // task. This is the mechanism M14 and M22 are both about, and it is
+            // REFUSED here rather than warned about.
+            //
+            // A warning was the previous answer, and a warning is what a silent
+            // default looks like from the inside: the campaign ran, every
+            // assertion about the documents passed, and the only trace that it
+            // had run an agent nobody named was a line in the daemon's log that
+            // no test reads. Correcting the call sites is what M14 did, and the
+            // class came back within one milestone in a path M14 had not swept.
+            // So the answer moves from the call sites to the mechanism.
+            //
+            // The DEPLOYMENT's default is still honoured, because it is not a
+            // silent one: `execution.default-agent` is a name an operator wrote
+            // down, documented in `specs/Public/Configuration.md` as "the
+            // default agent to use when not specified in the task creation
+            // request". What is removed is the invented fallback beneath it —
+            // the hardcoded Claude of [`default_agent`], which no operator ever
+            // chose and which four of five `spec_new_deep_*` matrix cases were
+            // silently running.
+            None => match explicitly_configured_default_agent(&state.config.execution) {
+                Some(configured) => configured,
+                None => {
+                    return Err(ServerError::BadRequest(format!(
+                        "this {what} names no agent: not in the request (`agent`), not \
+                         through a tier, and nothing may be inherited for it in task \
+                         '{task_id}'. Name the agent in the {route} request, or configure \
+                         `execution.default-agent` for this deployment. Refusing is deliberate: \
+                         resolving an unnamed agent to a built-in default runs a whole campaign \
+                         as an agent nobody chose, which is the defect this refusal replaces"
+                    )));
+                }
+            },
+        },
+    };
+    Ok(AgentResolution { agent, tier })
 }
 
 fn loop_state_lock(path: &FsPath) -> ServerResult<Arc<AsyncMutex<()>>> {

@@ -237,6 +237,7 @@ async fn test_session_branch_from_midpoint_uses_expected_snapshot() -> anyhow::R
                 moment_id: Some("moment-iteration-two".to_string()),
                 name: Some("midpoint-child".to_string()),
                 injected_message: Some("continue from iteration two".to_string()),
+                ..SessionBranchRequest::default()
             },
         )
         .await?;
@@ -356,6 +357,7 @@ async fn e2e_complete_rest_m10_session_forking() -> anyhow::Result<()> {
                 moment_id: Some("scripted-moment-two".to_string()),
                 name: Some("scripted-child".to_string()),
                 injected_message: Some("try alternate ending".to_string()),
+                ..SessionBranchRequest::default()
             },
         )
         .await?;

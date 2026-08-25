@@ -3587,13 +3587,24 @@ fn apply_starting_point_retention_with_resource_reconciliation<O: VmOrchestrator
     let mut unique_images = BTreeSet::new();
     entries.retain(|entry| unique_images.insert(entry.image.clone()));
 
-    let keep_start = retention.keep_count.map(|keep| entries.len().saturating_sub(keep));
+    // The just-built revision is a safety invariant, but it still consumes one
+    // keep_count slot. Its backend inventory representation can be absent or
+    // appear under multiple equivalent references, so rank only non-current
+    // entries after reserving exactly one slot for the known current revision.
+    let non_current_count = entries.iter().filter(|entry| !entry.is_current).count();
+    let non_current_keep_start = retention.keep_count.map(|keep| {
+        let non_current_to_keep = keep.saturating_sub(1);
+        non_current_count.saturating_sub(non_current_to_keep)
+    });
     let mut entries_to_delete = Vec::new();
-    for (idx, entry) in entries.iter().enumerate() {
+    let mut non_current_idx = 0;
+    for entry in &entries {
         if entry.is_current {
             continue;
         }
-        let outside_count_retention = keep_start.map(|start| idx < start).unwrap_or(true);
+        let outside_count_retention =
+            non_current_keep_start.map(|start| non_current_idx < start).unwrap_or(true);
+        non_current_idx += 1;
         let outside_age_retention = match (cutoff, entry.created_at) {
             (Some(cutoff), Some(created_at)) => created_at <= cutoff,
             (Some(_), None) => false,
@@ -10827,21 +10838,34 @@ mod tests { fn actual_test() {} }
 
     #[test]
     fn starting_point_image_prefix_handles_vm_filenames_and_oci_tags() {
+        let log_path = write_m66_log(
+            "starting-point-image-prefix-reference-variants",
+            "checking VM filename and OCI tag prefix derivation\n",
+        );
+        let vm_prefix = starting_point_image_prefix(
+            "ah-linux-nixos-24.11-agent-harbor-startingpoint-abc123-deadbeef",
+            "startingpoint-abc123-deadbeef",
+        );
+        let oci_prefix = starting_point_image_prefix(
+            "ah-linux-nixos-agent-harbor:startingpoint-abc123-deadbeef",
+            "startingpoint-abc123-deadbeef",
+        );
+        append_m66_log(
+            &log_path,
+            format!("vm_prefix={vm_prefix:?}\noci_prefix={oci_prefix:?}"),
+        );
+
         assert_eq!(
-            starting_point_image_prefix(
-                "ah-linux-nixos-24.11-agent-harbor-startingpoint-abc123-deadbeef",
-                "startingpoint-abc123-deadbeef"
-            )
-            .as_deref(),
-            Some("ah-linux-nixos-24.11-agent-harbor-startingpoint-")
+            vm_prefix.as_deref(),
+            Some("ah-linux-nixos-24.11-agent-harbor-startingpoint-"),
+            "{}",
+            m66_log_context(&log_path)
         );
         assert_eq!(
-            starting_point_image_prefix(
-                "ah-linux-nixos-agent-harbor:startingpoint-abc123-deadbeef",
-                "startingpoint-abc123-deadbeef"
-            )
-            .as_deref(),
-            Some("ah-linux-nixos-agent-harbor:startingpoint-")
+            oci_prefix.as_deref(),
+            Some("ah-linux-nixos-agent-harbor:startingpoint-"),
+            "{}",
+            m66_log_context(&log_path)
         );
     }
 
@@ -10850,6 +10874,10 @@ mod tests { fn actual_test() {} }
         use ah_vm::VmOrchestrator as _;
         use ah_vm::mock::MockVmOrchestrator;
 
+        let log_path = write_m66_log(
+            "starting-point-retention-recipe-scope",
+            "checking recipe-scoped count retention\n",
+        );
         let prefix = "/store/ah-linux-nixos-24.11-agent-harbor-startingpoint-";
         let old_ts = chrono::Utc::now() - chrono::Duration::days(5);
         let mid_ts = chrono::Utc::now() - chrono::Duration::days(4);
@@ -10869,13 +10897,30 @@ mod tests { fn actual_test() {} }
             keep_for: None,
         };
 
-        let outcome = apply_starting_point_retention(
-            &mock,
-            current_image,
-            "startingpoint-current",
-            Some(&retention),
-        )
-        .expect("starting-point retention should run");
+        let outcome = expect_m66_result(
+            apply_starting_point_retention(
+                &mock,
+                current_image,
+                "startingpoint-current",
+                Some(&retention),
+            ),
+            "apply recipe-scoped starting-point retention",
+            &log_path,
+        );
+        let images = expect_m66_result(
+            mock.list_images(),
+            "list images after recipe-scoped retention",
+            &log_path,
+        );
+        append_m66_log(
+            &log_path,
+            format!(
+                "deleted={:?}\nfailures={:?}\nimages={images:?}\ncalls={:?}",
+                outcome.deleted,
+                outcome.failures,
+                mock.calls(),
+            ),
+        );
 
         assert_eq!(
             outcome.deleted,
@@ -10883,34 +10928,422 @@ mod tests { fn actual_test() {} }
                 "ah-linux-nixos-24.11-agent-harbor-startingpoint-old.qcow2".to_string(),
                 "ah-linux-nixos-24.11-agent-harbor-startingpoint-mid.qcow2".to_string()
             ],
-            "only old Layer-4 images for this recipe should be pruned"
+            "only old Layer-4 images for this recipe should be pruned; {}",
+            m66_log_context(&log_path)
         );
         assert!(
             outcome.failures.is_empty(),
-            "unexpected failures: {:?}",
-            outcome.failures
+            "unexpected failures: {:?}; {}",
+            outcome.failures,
+            m66_log_context(&log_path)
         );
-        let images = mock.list_images().expect("list images after retention");
         assert!(
             images.contains(&"/store/ah-linux-nixos-24.11-agent-harbor.qcow2".to_string()),
-            "Layer-3 project image must not be matched by Layer-4 retention"
+            "Layer-3 project image must not be matched by Layer-4 retention; {}",
+            m66_log_context(&log_path)
         );
         assert!(
             images.contains(&"/store/ah-linux-nixos-base.qcow2".to_string()),
-            "base image must not be matched by Layer-4 retention"
+            "base image must not be matched by Layer-4 retention; {}",
+            m66_log_context(&log_path)
         );
         assert!(
             images.contains(&"/store/ah-other-project-startingpoint-old.qcow2".to_string()),
-            "other recipes' starting-point images must not be pruned"
+            "other recipes' starting-point images must not be pruned; {}",
+            m66_log_context(&log_path)
         );
         assert!(
             images.contains(&format!("/store/{current_image}.qcow2")),
-            "the just-built starting-point image must always be preserved"
+            "the just-built starting-point image must always be preserved; {}",
+            m66_log_context(&log_path)
         );
         assert_eq!(
             mock.calls_for("delete_image").len(),
             2,
-            "retention should delete exactly the two old matching images"
+            "retention should delete exactly the two old matching images; {}",
+            m66_log_context(&log_path)
+        );
+    }
+
+    #[test]
+    fn starting_point_retention_count_includes_current_in_total_after_exact_deduplication() {
+        use ah_vm::VmOrchestrator as _;
+        use ah_vm::mock::MockVmOrchestrator;
+
+        let log_path = write_m66_log(
+            "starting-point-retention-current-count-deduplication",
+            "checking total keep_count accounting with a tied-old current image and duplicate rows\n",
+        );
+        let current_image = "ah-project:startingpoint-current";
+        let expired_old = "ah-project:startingpoint-expired-old";
+        let expired_mid = "ah-project:startingpoint-expired-mid";
+        let retained_mid = "ah-project:startingpoint-retained-mid";
+        let retained_new = "ah-project:startingpoint-retained-new";
+        let now = chrono::Utc::now();
+        let mock = MockVmOrchestrator::new()
+            .with_image_at(current_image, now - chrono::Duration::days(5))
+            .with_image_at(current_image, now - chrono::Duration::days(5))
+            .with_image_at(expired_old, now - chrono::Duration::days(5))
+            .with_image_at(expired_mid, now - chrono::Duration::days(4))
+            .with_image_at(retained_mid, now - chrono::Duration::days(2))
+            .with_image_at(retained_new, now - chrono::Duration::days(1))
+            .with_image_at(retained_new, now - chrono::Duration::days(1));
+
+        let outcome = expect_m66_result(
+            apply_starting_point_retention(
+                &mock,
+                current_image,
+                "startingpoint-current",
+                Some(&Retention {
+                    keep_count: Some(3),
+                    keep_for: None,
+                }),
+            ),
+            "apply count-only starting-point retention",
+            &log_path,
+        );
+        let images = expect_m66_result(
+            mock.list_images(),
+            "list images after count-only retention",
+            &log_path,
+        );
+        let unique_matching_images = images
+            .iter()
+            .filter(|image| image.starts_with("ah-project:startingpoint-"))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        append_m66_log(
+            &log_path,
+            format!(
+                "deleted={:?}\nfailures={:?}\nimages={images:?}\nunique_matching={unique_matching_images:?}\ncalls={:?}",
+                outcome.deleted,
+                outcome.failures,
+                mock.calls(),
+            ),
+        );
+
+        assert_eq!(
+            outcome.deleted,
+            vec![expired_old.to_string(), expired_mid.to_string()],
+            "current must consume one of three retained slots even when it sorts oldest; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            outcome.failures.is_empty(),
+            "count-only retention must complete without failures; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            unique_matching_images,
+            BTreeSet::from([
+                current_image.to_string(),
+                retained_mid.to_string(),
+                retained_new.to_string(),
+            ]),
+            "keep_count=3 must leave exactly three unique matching references; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            mock.calls_for("delete_image").len(),
+            2,
+            "duplicate inventory rows must not distort the count or duplicate deletion; {}",
+            m66_log_context(&log_path)
+        );
+    }
+
+    #[test]
+    fn starting_point_retention_current_equivalent_references_share_one_revision_slot() {
+        use ah_vm::VmOrchestrator as _;
+        use ah_vm::mock::MockVmOrchestrator;
+
+        let log_path = write_m66_log(
+            "starting-point-retention-current-equivalent-references",
+            "checking that backend spellings of the current revision share one count slot\n",
+        );
+        let current_image = "ah-project:startingpoint-current";
+        let current_store_path = "/store/ah-project:startingpoint-current.qcow2";
+        let old_image = "ah-project:startingpoint-old";
+        let mid_image = "ah-project:startingpoint-mid";
+        let new_image = "ah-project:startingpoint-new";
+        let now = chrono::Utc::now();
+        let mock = MockVmOrchestrator::new()
+            .with_image_at(current_image, now)
+            .with_image_at(current_store_path, now)
+            .with_image_at(old_image, now - chrono::Duration::days(3))
+            .with_image_at(mid_image, now - chrono::Duration::days(2))
+            .with_image_at(new_image, now - chrono::Duration::days(1));
+
+        let outcome = expect_m66_result(
+            apply_starting_point_retention(
+                &mock,
+                current_image,
+                "startingpoint-current",
+                Some(&Retention {
+                    keep_count: Some(3),
+                    keep_for: None,
+                }),
+            ),
+            "apply retention with equivalent current references",
+            &log_path,
+        );
+        let images = expect_m66_result(
+            mock.list_images(),
+            "list images after equivalent-current retention",
+            &log_path,
+        );
+        append_m66_log(
+            &log_path,
+            format!(
+                "deleted={:?}\nfailures={:?}\nimages={images:?}\ncalls={:?}",
+                outcome.deleted,
+                outcome.failures,
+                mock.calls(),
+            ),
+        );
+
+        assert_eq!(
+            outcome.deleted,
+            vec![old_image.to_string()],
+            "three retained revisions are current, mid, and new even when current has two references; {}",
+            m66_log_context(&log_path)
+        );
+        for current_reference in [current_image, current_store_path] {
+            assert!(
+                images.contains(&current_reference.to_string()),
+                "every reference equivalent to the current revision must remain protected; {}",
+                m66_log_context(&log_path)
+            );
+        }
+        for retained_revision in [mid_image, new_image] {
+            assert!(
+                images.contains(&retained_revision.to_string()),
+                "the two newest non-current revisions must fill the remaining count slots; {}",
+                m66_log_context(&log_path)
+            );
+        }
+        assert!(
+            outcome.failures.is_empty(),
+            "equivalent-current retention must complete without failures; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            mock.calls_for("delete_image").len(),
+            1,
+            "only the oldest non-current revision should be deleted; {}",
+            m66_log_context(&log_path)
+        );
+    }
+
+    #[test]
+    fn starting_point_retention_zero_count_preserves_only_current_safety_floor() {
+        use ah_vm::VmOrchestrator as _;
+        use ah_vm::mock::MockVmOrchestrator;
+
+        let log_path = write_m66_log(
+            "starting-point-retention-zero-count-current-floor",
+            "checking keep_count=0 current-image safety floor\n",
+        );
+        let current_image = "ah-project:startingpoint-current";
+        let old_image = "ah-project:startingpoint-old";
+        let new_image = "ah-project:startingpoint-new";
+        let now = chrono::Utc::now();
+        let mock = MockVmOrchestrator::new()
+            .with_image_at(current_image, now - chrono::Duration::days(2))
+            .with_image_at(old_image, now - chrono::Duration::days(3))
+            .with_image_at(new_image, now - chrono::Duration::days(1));
+
+        let outcome = expect_m66_result(
+            apply_starting_point_retention(
+                &mock,
+                current_image,
+                "startingpoint-current",
+                Some(&Retention {
+                    keep_count: Some(0),
+                    keep_for: None,
+                }),
+            ),
+            "apply zero-count starting-point retention",
+            &log_path,
+        );
+        let images = expect_m66_result(
+            mock.list_images(),
+            "list images after zero-count retention",
+            &log_path,
+        );
+        append_m66_log(
+            &log_path,
+            format!(
+                "deleted={:?}\nfailures={:?}\nimages={images:?}\ncalls={:?}",
+                outcome.deleted,
+                outcome.failures,
+                mock.calls(),
+            ),
+        );
+
+        assert_eq!(
+            outcome.deleted,
+            vec![old_image.to_string(), new_image.to_string()],
+            "zero count must prune every non-current matching image; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            images,
+            vec![current_image.to_string()],
+            "the current image is the one-image safety floor for keep_count=0; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            outcome.failures.is_empty(),
+            "zero-count retention must complete without failures; {}",
+            m66_log_context(&log_path)
+        );
+    }
+
+    #[test]
+    fn starting_point_retention_combines_count_and_age_permissively_with_current_counted() {
+        use ah_vm::VmOrchestrator as _;
+        use ah_vm::mock::MockVmOrchestrator;
+
+        let log_path = write_m66_log(
+            "starting-point-retention-count-age-permissive",
+            "checking that either count or age retention is sufficient\n",
+        );
+        let current_image = "ah-project:startingpoint-current";
+        let expired_image = "ah-project:startingpoint-expired";
+        let recent_image = "ah-project:startingpoint-recent";
+        let now = chrono::Utc::now();
+        let mock = MockVmOrchestrator::new()
+            .with_image_at(current_image, now - chrono::Duration::days(20))
+            .with_image_at(expired_image, now - chrono::Duration::days(10))
+            .with_image_at(recent_image, now - chrono::Duration::hours(1));
+
+        let outcome = expect_m66_result(
+            apply_starting_point_retention(
+                &mock,
+                current_image,
+                "startingpoint-current",
+                Some(&Retention {
+                    keep_count: Some(1),
+                    keep_for: Some("2d".to_string()),
+                }),
+            ),
+            "apply combined starting-point retention",
+            &log_path,
+        );
+        let images = expect_m66_result(
+            mock.list_images(),
+            "list images after combined retention",
+            &log_path,
+        );
+        append_m66_log(
+            &log_path,
+            format!(
+                "deleted={:?}\nfailures={:?}\nimages={images:?}\ncalls={:?}",
+                outcome.deleted,
+                outcome.failures,
+                mock.calls(),
+            ),
+        );
+
+        assert_eq!(
+            outcome.deleted,
+            vec![expired_image.to_string()],
+            "only an image outside both retention windows may be deleted; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            images,
+            vec![current_image.to_string(), recent_image.to_string()],
+            "current is retained by count and recent is retained by age; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            outcome.failures.is_empty(),
+            "combined retention must complete without failures; {}",
+            m66_log_context(&log_path)
+        );
+    }
+
+    #[test]
+    fn starting_point_retention_age_only_protects_unknown_timestamps() {
+        use ah_vm::VmOrchestrator as _;
+        use ah_vm::mock::MockVmOrchestrator;
+
+        let log_path = write_m66_log(
+            "starting-point-retention-age-only-unknown-timestamp",
+            "checking conservative age-only handling for unknown timestamps\n",
+        );
+        let current_image = "ah-project:startingpoint-current";
+        let expired_image = "ah-project:startingpoint-expired";
+        let recent_image = "ah-project:startingpoint-recent";
+        let unknown_image = "ah-project:startingpoint-unknown";
+        let now = chrono::Utc::now();
+        let mock = MockVmOrchestrator::new()
+            .with_image_at(current_image, now - chrono::Duration::days(20))
+            .with_image_at(expired_image, now - chrono::Duration::days(10))
+            .with_image_at(recent_image, now - chrono::Duration::hours(1))
+            .with_image_at(unknown_image, now - chrono::Duration::days(30))
+            .with_image_at(unknown_image, now - chrono::Duration::days(30));
+        // Leave one inventory row but remove its timestamp metadata, modeling
+        // a backend that can enumerate an image without reporting its age.
+        expect_m66_result(
+            mock.delete_image(unknown_image),
+            "prepare unknown-timestamp inventory row",
+            &log_path,
+        );
+        mock.clear_calls();
+
+        let outcome = expect_m66_result(
+            apply_starting_point_retention(
+                &mock,
+                current_image,
+                "startingpoint-current",
+                Some(&Retention {
+                    keep_count: None,
+                    keep_for: Some("2d".to_string()),
+                }),
+            ),
+            "apply age-only starting-point retention",
+            &log_path,
+        );
+        let images = expect_m66_result(
+            mock.list_images(),
+            "list images after age-only retention",
+            &log_path,
+        );
+        append_m66_log(
+            &log_path,
+            format!(
+                "deleted={:?}\nfailures={:?}\nimages={images:?}\ncalls={:?}",
+                outcome.deleted,
+                outcome.failures,
+                mock.calls(),
+            ),
+        );
+
+        assert_eq!(
+            outcome.deleted,
+            vec![expired_image.to_string()],
+            "age-only retention may delete only the known-expired non-current image; {}",
+            m66_log_context(&log_path)
+        );
+        for protected_image in [current_image, recent_image, unknown_image] {
+            assert!(
+                images.contains(&protected_image.to_string()),
+                "current, recent, and unknown-age images must remain protected; {}",
+                m66_log_context(&log_path)
+            );
+        }
+        assert!(
+            outcome.failures.is_empty(),
+            "unknown timestamp is conservative metadata, not a retention failure; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            mock.calls_for("delete_image").len(),
+            1,
+            "age-only retention should attempt only the known-expired image; {}",
+            m66_log_context(&log_path)
         );
     }
 

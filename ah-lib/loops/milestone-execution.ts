@@ -114,7 +114,9 @@ import {
 } from './utils.js';
 import { guidanceSection, runAh } from './refinement.js';
 import {
+  awaitBranchedReviewers,
   cleanupReviewRound,
+  collectReviewerBranches,
   landCoordinatorBranch,
   mergeReviewerBranches,
   prepareReviewRound,
@@ -466,13 +468,26 @@ interface ReviewRoundContext {
  * than three call sites:
  *
  * 1. Resolve `--working-copy` into a concurrency and an isolation decision.
- * 2. If isolated, take ONE snapshot and branch every reviewer workspace off it,
- *    BEFORE any reviewer session starts. A snapshot taken later would be a
- *    snapshot of another reviewer's fixes.
- * 3. Run the reviewers, at most `concurrency` at a time.
- * 4. If isolated, merge every reviewer's fix branch and land the result.
+ * 2. Render every reviewer's prompt, because the endpoint that creates an
+ *    isolated reviewer creates it WITH its prompt.
+ * 3. If isolated, take ONE snapshot and branch every reviewer SESSION off it,
+ *    BEFORE any reviewer starts. A snapshot taken later would be a snapshot of
+ *    another reviewer's fixes.
+ * 4. Wait for the reviewers — branched ones are already running in their own
+ *    workspaces; in-place ones are spawned here, at most `concurrency` at a
+ *    time.
+ * 5. If isolated, collect every reviewer's fix branch, merge them, and land the
+ *    result.
  *
- * Returns the paragraph the supervisor is shown about step 4, because the
+ * Which endpoint creates a reviewer is the whole of the isolation. `spawnSession`
+ * cannot vary the workspace — `handlers/sdk.rs` resolves every sub-session's to
+ * `task.workspace_path` — so it is the right call for a reviewer that is
+ * SUPPOSED to be in the campaign's checkout and the wrong one for a reviewer
+ * that is not. `branchSession` materialises the round's snapshot into a child
+ * workspace and records it on the child session, so the process starts there.
+ * See `./review-isolation.ts`.
+ *
+ * Returns the paragraph the supervisor is shown about step 5, because the
  * supervisor's `CONTINUE`/`COMPLETE` call is about a tree, and whether the
  * reviewers' fixes reached that tree is something it cannot see from the
  * reports alone.
@@ -486,14 +501,39 @@ async function runReviewRound(
   const label = `review-${milestone.id}-i${round.iteration}-r${round.reviewRound}`;
   const runDir = path.join(round.iterationDir, `round-${round.reviewRound}`);
 
+  // The prompts are rendered BEFORE the workspaces exist, and they can be:
+  // nothing in them names a path any more. The orientation section names the
+  // branch this reviewer's commits are collected onto, which is derived from
+  // the round's label and is therefore known in advance — see
+  // `reviewerWorkspaceBriefing` for why naming the workspace would be a step
+  // backwards rather than a convenience.
+  const renderPrompts = (isolated: boolean): string[] =>
+    round.reviewPaths.map((outPath, i) =>
+      renderReviewHarness(
+        outPath,
+        renderWorkflowTemplate('milestone-execution/review.md', {
+          MILESTONE_ID: String(milestone.id),
+          MILESTONE_FILE: ctx.file,
+          REVIEW_LENS: REVIEW_LENSES[i % REVIEW_LENSES.length],
+          WORKSPACE: isolated ? reviewerWorkspaceBriefing(`${label}-reviewer-${i + 1}`) : '',
+        }),
+      ),
+    );
+
   let prepared: PreparedReviewRound | null = null;
   if (execution.isolated) {
     prepared = await prepareReviewRound({
       workspace: ctx.workspace,
+      // The SAME `--agent` the in-place branch below passes to `spawnSession`.
+      // A branched reviewer names its agent rather than inheriting the task's
+      // (M35), so the two paths now read from one source instead of one reading
+      // the flag and the other silently reading the task.
+      agent: ctx.agent,
       runDir,
       workingCopy: execution.workingCopy,
       label,
       reportFiles: round.reviewPaths.map(p => path.resolve(p)),
+      prompts: renderPrompts(true),
     });
   }
 
@@ -516,36 +556,39 @@ async function runReviewRound(
   }
   console.log(
     `  review round ${round.reviewRound}: ${ctx.reviewerCount} reviewer(s), ` +
-      `${concurrency} at a time, ${prepared ? `isolated from snapshot ${prepared.snapshotId ?? '(per reviewer)'}` : `in place (${execution.workingCopy})`}`,
+      `${concurrency} at a time, ${prepared ? `branched from snapshot ${prepared.snapshotId}` : `in place (${execution.workingCopy})`}`,
   );
 
-  await runSessionsConcurrently(
-    round.reviewPaths.map((outPath, i) => ({
-      label: `review ${milestone.id} (${i + 1}/${ctx.reviewerCount})`,
-      request: {
-        role: 'reviewer' as const,
-        agent: ctx.agent,
-        // ONE contract: the Shared Review Harness protocol and schema, plus the
-        // milestone lens as its role section. See `renderReviewHarness`.
-        prompt: renderReviewHarness(
-          outPath,
-          renderWorkflowTemplate('milestone-execution/review.md', {
-            MILESTONE_ID: String(milestone.id),
-            MILESTONE_FILE: ctx.file,
-            REVIEW_LENS: REVIEW_LENSES[i % REVIEW_LENSES.length],
-            WORKSPACE: prepared ? reviewerWorkspaceBriefing(prepared.workspaces[i]) : '',
-          }),
-        ),
-        metadata: {
-          milestoneId: milestone.id,
-          phase: 'review',
-          iteration: round.iteration,
-          reviewer: i + 1,
+  if (prepared) {
+    // Already running, each in the workspace its own session record names.
+    // There is nothing to throttle: they share nothing.
+    for (const workspace of prepared.workspaces) {
+      console.log(
+        `  -> review ${milestone.id} (${workspace.reviewer}) session ${workspace.sessionId}`,
+      );
+    }
+    await awaitBranchedReviewers(prepared);
+  } else {
+    await runSessionsConcurrently(
+      renderPrompts(false).map((prompt, i) => ({
+        label: `review ${milestone.id} (${i + 1}/${ctx.reviewerCount})`,
+        request: {
+          role: 'reviewer' as const,
+          agent: ctx.agent,
+          // ONE contract: the Shared Review Harness protocol and schema, plus
+          // the milestone lens as its role section. See `renderReviewHarness`.
+          prompt,
+          metadata: {
+            milestoneId: milestone.id,
+            phase: 'review',
+            iteration: round.iteration,
+            reviewer: i + 1,
+          },
         },
-      },
-    })),
-    concurrency,
-  );
+      })),
+      concurrency,
+    );
+  }
 
   const counted = summarizeReviewRound(round.reviewPaths.map(p => path.resolve(p)));
   console.log(
@@ -560,6 +603,10 @@ async function runReviewRound(
 
   let mergeReport: string;
   try {
+    // The reviewers' commits live in workspaces with their own object stores,
+    // so they have to become branches in the campaign repository before the
+    // command that merges branches can see them.
+    await collectReviewerBranches(prepared);
     await mergeReviewerBranches(prepared);
     const landed = await landCoordinatorBranch(prepared, ctx.workspace);
     mergeReport = `Reviewer fix branches were merged: ${landed.detail}`;

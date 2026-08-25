@@ -8657,12 +8657,87 @@ pub struct CreateAgentFsBranchRequest {
     pub session_id: Option<String>,
 }
 
+/// How a caller names the agent a spawned or branched session should run.
+///
+/// A NAME is accepted beside the full choice because that is all a loop has.
+/// `ah implement --agent codex` knows one word, and requiring it to assemble a
+/// version, a model, a display name and a settings map to pass that word on is
+/// what made the field unused in practice — every phase silently ran the
+/// default agent whatever the operator asked for.
+///
+/// Lives in the CONTRACT rather than beside one handler because two routes now
+/// admit work into a task's envelope — `POST /tasks/{id}/sub-sessions` and
+/// `POST /sessions/{id}/branch` (M35) — and "how a caller names an agent" is a
+/// rule, not a handler detail. A second copy of it would eventually answer
+/// differently, which is the duplicated-rule defect this campaign keeps closing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SubSessionAgent {
+    /// A bare agent name, e.g. `"codex"`.
+    Name(String),
+    /// The fully-specified choice.
+    Choice(Box<AgentChoice>),
+}
+
+impl SubSessionAgent {
+    /// The full choice this names, or `None` when the name is not a supported
+    /// agent — which is a request error rather than a silent fallback to the
+    /// default, since a caller that asked for `codex` and got Claude has been
+    /// answered by something it did not ask for.
+    ///
+    /// `base` supplies everything a bare NAME cannot: the version, the model
+    /// and the settings map. It is the deployment's own default rather than a
+    /// constant, because a name-only session that inherited a hardcoded
+    /// `sonnet` would launch `gemini --model sonnet` — an agent the operator
+    /// asked for, running a model from a different vendor.
+    pub fn resolve(&self, base: &AgentChoice) -> Option<AgentChoice> {
+        match self {
+            Self::Choice(choice) => Some((**choice).clone()),
+            Self::Name(name) => {
+                let software = ah_domain_types::AgentSoftware::from_str_flexible(name)?;
+                let mut choice = base.clone();
+                choice.agent.software = software;
+                choice.display_name = Some(name.clone());
+                Some(choice)
+            }
+        }
+    }
+
+    /// What the caller wrote, for a refusal that can name it.
+    pub fn as_written(&self) -> String {
+        match self {
+            Self::Name(name) => name.clone(),
+            Self::Choice(choice) => choice.agent.software.to_string(),
+        }
+    }
+}
+
 /// Request body for `POST /api/v1/sessions/{id}/branch`.
 ///
 /// Accepts stable persisted fork references. M12 adds the sibling
 /// `/session-branch` endpoint with timestamp and moment resolution while this
 /// M10 route remains supported for existing clients.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// # Two callers, two obligations (M35)
+///
+/// This request is now sent by two kinds of caller and they are NOT the same
+/// request:
+///
+/// - a HUMAN forking a session timeline, holding ordinary REST authority. That
+///   is the job the endpoint was built for: `{snapshotId | momentId, name,
+///   injectedMessage}` and nothing else. It names no role and consumes no
+///   budget, because it is not admitting work into a task — it is opening a
+///   fork of a timeline someone is inspecting.
+/// - a LOOP admitting work into a task's envelope, holding a task-scoped SDK
+///   token. M34 routed reviewer creation here, and an endpoint that gains a
+///   caller gains that caller's obligations: the envelope fields below are
+///   REQUIRED of it, and the server admits it through the same per-task lock and
+///   spend ceiling `spawnSession` uses.
+///
+/// The discriminator is the CREDENTIAL, not the body. Keying it on "did the
+/// caller fill in `role`" would make the ceiling escapable by omitting a field,
+/// which is not a check.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBranchRequest {
@@ -8683,6 +8758,72 @@ pub struct SessionBranchRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub injected_message: Option<String>,
+    /// What this branched session IS, in the task-graph vocabulary
+    /// (`implementation`, `reviewer`, …).
+    ///
+    /// REQUIRED of an SDK caller and REFUSED from a human timeline fork. It is
+    /// what the spend ceiling is checked against — `role_estimate_tokens` — so a
+    /// branch without one cannot be admitted, only guessed at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// The agent this branched session runs.
+    ///
+    /// REQUIRED of an SDK caller (directly, through `tier`, or through the
+    /// deployment's `execution.default-agent`) and never inherited from the
+    /// parent session. Inheriting is a default wearing a different name, and
+    /// M22's rule is that a silent default must fail loudly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<Object>))]
+    pub agent: Option<SubSessionAgent>,
+    /// Which class of agent this work deserves, resolved through the task's
+    /// `agents[]`. A caller names either this or `agent`, never both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    /// Caller-owned bookkeeping recorded on the child session's labels, the
+    /// same field and the same handling as `spawnSession`'s.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<Object>))]
+    pub metadata: serde_json::Value,
+    /// The shape this session's result must have
+    /// (`Task-Orchestration-SDK.md` §"Structured results").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<Object>))]
+    pub output_schema: Option<serde_json::Value>,
+    /// How many rejected submissions this session may make before it fails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_repair_attempts: Option<u32>,
+}
+
+impl SessionBranchRequest {
+    /// Whether this request names anything that only means something when the
+    /// branch is admitting WORK into a task's envelope.
+    ///
+    /// A human timeline fork that filled these in is refused rather than having
+    /// them dropped: silently ignoring a named `agent` would run the parent's
+    /// agent while the caller asked for another, which is the exact defect M35
+    /// closes one line above.
+    pub fn names_envelope_fields(&self) -> Vec<&'static str> {
+        let mut named = Vec::new();
+        if self.role.is_some() {
+            named.push("role");
+        }
+        if self.agent.is_some() {
+            named.push("agent");
+        }
+        if self.tier.is_some() {
+            named.push("tier");
+        }
+        if !self.metadata.is_null() {
+            named.push("metadata");
+        }
+        if self.output_schema.is_some() {
+            named.push("outputSchema");
+        }
+        if self.output_repair_attempts.is_some() {
+            named.push("outputRepairAttempts");
+        }
+        named
+    }
 }
 
 /// Response body for `POST /api/v1/sessions/{id}/branch`.

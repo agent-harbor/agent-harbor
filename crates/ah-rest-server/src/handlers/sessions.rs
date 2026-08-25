@@ -3570,11 +3570,214 @@ pub async fn get_session(
     Ok(Json(SessionView::new(internal_session.session)))
 }
 
+/// Why a branch is being created, and therefore what it owes (M35).
+///
+/// `POST /sessions/{id}/branch` was built to fork a session for a HUMAN
+/// inspecting a timeline. M34 gave it a second caller — the milestone loop,
+/// creating an isolated reviewer — without giving it that caller's obligations,
+/// so the spend ceiling was enforced for `spawnSession` work and silently not
+/// enforced for branched work, and a branched reviewer ran whatever agent its
+/// PARENT happened to be running.
+///
+/// The two jobs share one route because they share the whole of what the route
+/// does: resolve a snapshot from a named parent, materialise it into a distinct
+/// workspace, create the AgentFS branch, and start the child session there.
+/// Splitting the route would have duplicated all of that to attach two checks
+/// to one of the copies. What differs is only the ENVELOPE, and that is this
+/// enum.
+///
+/// **The discriminator is the credential, not the body.** A request carrying a
+/// task-scoped SDK token is a loop admitting work; anything else is a human
+/// (or an operator tool) forking a timeline. Keying it on "did the caller fill
+/// in `role`" would let any SDK caller escape the ceiling by omitting a field,
+/// which is not a check.
+pub(crate) enum BranchIntent {
+    /// A human forking a session timeline — the endpoint's original job.
+    ///
+    /// Names no role, resolves no agent of its own and consumes no budget. It
+    /// is not admitting work into a task: it is opening a fork of a timeline
+    /// someone is looking at, and the agent it continues with is the agent whose
+    /// timeline it is. That is not a default, silent or otherwise — it is the
+    /// definition of the operation.
+    TimelineFork,
+    /// A loop admitting work into the task's envelope.
+    ///
+    /// Owes everything `spawnSession` owes: a role, an agent nobody had to
+    /// guess at, and admission through the per-task lock against the spend
+    /// ceiling.
+    WorkInTask { task_id: String },
+}
+
+/// What a branch admitted as WORK carries, and the admission still held.
+struct BranchEnvelope {
+    role: String,
+    agent: AgentChoice,
+    labels: HashMap<String, String>,
+    /// Dropped once the child session row exists, which is what makes two
+    /// concurrent branches against one ceiling admit at most one.
+    _admission: crate::handlers::sdk::TaskAdmission,
+}
+
+/// Apply the obligations of the branch's [`BranchIntent`], before any work
+/// starts.
+///
+/// Ordered deliberately: this runs BEFORE `materialize_snapshot`, which is a
+/// recursive copy of the parent's whole workspace. Admitting after that would
+/// mean a refused branch had already done the expensive half of the job, and
+/// "checked before work starts" is the property M17 states and M27 serialized.
+async fn resolve_branch_envelope(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    parent: &InternalSession,
+    parent_session_id: &str,
+    parent_task_id: Option<&str>,
+    request: &SessionBranchRequest,
+    intent: &BranchIntent,
+) -> ServerResult<Option<BranchEnvelope>> {
+    let task_id = match intent {
+        BranchIntent::TimelineFork => {
+            // A field that only means something for admitted work is REFUSED
+            // rather than dropped. Silently ignoring a named `agent` would run
+            // the parent's agent while the caller asked for another — the exact
+            // shape M22 closed, one line from where M35 closes it.
+            let named = request.names_envelope_fields();
+            if !named.is_empty() {
+                return Err(ServerError::BadRequest(format!(
+                    "a session-timeline fork names [{}], which only mean something for a \
+                     branch that ADMITS WORK into a task's envelope. Those fields are honoured \
+                     for a caller holding a task-scoped SDK token, where they are checked \
+                     against the task's spend ceiling; ignoring them here would run this fork \
+                     as something other than what was asked for",
+                    named.join(", ")
+                )));
+            }
+            return Ok(None);
+        }
+        BranchIntent::WorkInTask { task_id } => task_id,
+    };
+
+    // Belt and braces on the middleware's own path check: a branch admitted
+    // into task A must fork a session that belongs to task A, or its spend
+    // would be charged to a task it is not part of.
+    if parent_task_id != Some(task_id.as_str()) {
+        return Err(ServerError::Forbidden(format!(
+            "session {parent_session_id} does not belong to task {task_id}"
+        )));
+    }
+
+    // A role is REQUIRED, because the ceiling is checked against it: there is no
+    // estimate for a branch that declined to say what it is, and guessing one
+    // would be the ceiling enforcing itself against a number nobody chose.
+    let role = request
+        .role
+        .as_deref()
+        .map(str::trim)
+        .filter(|role| !role.is_empty())
+        .ok_or_else(|| {
+            ServerError::BadRequest(
+                "a branch that admits work into a task must name its `role`. The spend \
+                 ceiling is checked against the role's estimate, so a branch without one \
+                 cannot be admitted, only guessed at"
+                    .to_string(),
+            )
+        })?
+        .to_string();
+
+    // WHICH AGENT — through the same rule `spawnSession` uses, with `inherit`
+    // set to NOTHING. A branch that names no agent is refused rather than
+    // resolving to its parent's: inheriting is a default wearing a different
+    // name, and a loop whose `--agent` differs from its task's would otherwise
+    // silently review as the TASK's agent (M22, extended here).
+    let crate::handlers::sdk::AgentResolution { agent, tier } =
+        crate::handlers::sdk::resolve_envelope_agent(
+            state,
+            task_id,
+            request.agent.as_ref(),
+            request.tier.as_deref(),
+            None,
+            "branched session",
+            "branchSession",
+        )?;
+
+    // A declared schema is compiled HERE, where the caller declared it — the
+    // same rule and the same reason as `create_sub_session`.
+    if let Some(schema) = request.output_schema.as_ref() {
+        crate::output_schema::compile(schema).map_err(|err| {
+            ServerError::BadRequest(format!("outputSchema is not a valid JSON Schema: {err}"))
+        })?;
+    }
+    if request.output_repair_attempts.is_some() && request.output_schema.is_none() {
+        return Err(ServerError::BadRequest(
+            "outputRepairAttempts has no meaning without an outputSchema".to_string(),
+        ));
+    }
+
+    // The child's labels start from the parent's — that is how the task's own
+    // labels reach it — with everything the SERVER owns and everything the
+    // PARENT declared about ITSELF removed. A branched reviewer that inherited
+    // its parent's `sdk.result` would look like it had already reported, and one
+    // that inherited its parent's `sdk.outputSchema` would be held to a shape
+    // nobody asked this session for.
+    let mut labels = parent.session.task.labels.clone();
+    labels.retain(|key, _| {
+        !crate::output_schema::is_server_owned_label(key)
+            && key != crate::output_schema::OUTPUT_SCHEMA_LABEL
+            && key != crate::output_schema::OUTPUT_REPAIR_ATTEMPTS_LABEL
+            && key != "sdk.role"
+            && key != "sdk.metadata"
+            && key != "sdk.timeoutMinutes"
+    });
+    labels.insert("sdk.role".to_string(), role.clone());
+    if let Some(tier) = tier.as_ref() {
+        labels.insert(crate::placement::TIER_LABEL.to_string(), tier.clone());
+    }
+    if !request.metadata.is_null() {
+        labels.insert(
+            "sdk.metadata".to_string(),
+            serde_json::to_string(&request.metadata).unwrap_or_else(|_| "{}".to_string()),
+        );
+    }
+    if let Some(schema) = request.output_schema.as_ref() {
+        labels.insert(
+            crate::output_schema::OUTPUT_SCHEMA_LABEL.to_string(),
+            schema.to_string(),
+        );
+        labels.insert(
+            crate::output_schema::OUTPUT_REPAIR_ATTEMPTS_LABEL.to_string(),
+            request
+                .output_repair_attempts
+                .unwrap_or(crate::output_schema::DEFAULT_OUTPUT_REPAIR_ATTEMPTS)
+                .to_string(),
+        );
+    }
+
+    // ADMISSION: the per-task lock and the ceiling, through the one function
+    // `spawnSession` and the graph scheduler already go through. Held until this
+    // envelope is dropped, which the caller arranges for after the child session
+    // row exists.
+    let admission = crate::handlers::sdk::admit_into_task_envelope(
+        state,
+        tenant_ctx,
+        task_id,
+        &role,
+        "branched session",
+    )
+    .await?;
+
+    Ok(Some(BranchEnvelope {
+        role,
+        agent,
+        labels,
+        _admission: admission,
+    }))
+}
+
 async fn create_session_branch_from_request(
     state: &AppState,
     tenant_ctx: &TenantContext,
     parent_session_id: &str,
     request: SessionBranchRequest,
+    intent: BranchIntent,
 ) -> ServerResult<SessionBranchResponse> {
     use ah_local_db::models::SessionStore as DbSessionStore;
 
@@ -3598,6 +3801,27 @@ async fn create_session_branch_from_request(
                 "parent session has invalid team ownership: {error}"
             ))
         })?;
+
+    // The parent's DB row is read UP FRONT rather than just before the insert:
+    // admitting a branch needs the task it belongs to, and admission has to
+    // happen before the snapshot is materialised.
+    let db_session_store = DbSessionStore::for_database(state.db.as_ref(), tenant_ctx);
+    let parent_record = db_session_store
+        .get(parent_session_id)
+        .await?
+        .ok_or_else(|| ServerError::SessionNotFound(parent_session_id.to_string()))?;
+
+    // M35 — what this branch owes, applied before any work starts.
+    let envelope = resolve_branch_envelope(
+        state,
+        tenant_ctx,
+        &parent,
+        parent_session_id,
+        parent_record.task_id.as_deref(),
+        &request,
+        &intent,
+    )
+    .await?;
 
     let snapshot = resolve_branch_snapshot(state, tenant_ctx, parent_session_id, &request).await?;
     let child_session_id = uuid::Uuid::new_v4().to_string();
@@ -3644,6 +3868,18 @@ async fn create_session_branch_from_request(
         );
     }
 
+    // The ENVELOPE decides these two, and only for a branch admitted as work.
+    // A human timeline fork continues the timeline it forked — its parent's
+    // labels and its parent's agent — which is what forking a timeline means.
+    let child_labels = envelope
+        .as_ref()
+        .map(|envelope| envelope.labels.clone())
+        .unwrap_or_else(|| parent.session.task.labels.clone());
+    let child_agent = envelope
+        .as_ref()
+        .map(|envelope| envelope.agent.clone())
+        .unwrap_or_else(|| parent.session.agent.clone());
+
     let child_session = Session {
         id: child_session_id.clone(),
         org_id: parent.session.org_id.clone(),
@@ -3651,9 +3887,9 @@ async fn create_session_branch_from_request(
         task: TaskInfo {
             prompt: prompt.clone(),
             attachments: parent.session.task.attachments.clone(),
-            labels: parent.session.task.labels.clone(),
+            labels: child_labels.clone(),
         },
-        agent: parent.session.agent.clone(),
+        agent: child_agent,
         runtime: parent.session.runtime.clone(),
         workspace: WorkspaceInfo {
             snapshot_provider: parent.session.workspace.snapshot_provider.clone(),
@@ -3698,15 +3934,10 @@ async fn create_session_branch_from_request(
         fleet_assignment: None,
     };
 
-    let db_session_store = DbSessionStore::for_database(state.db.as_ref(), tenant_ctx);
-    let parent_record = db_session_store
-        .get(parent_session_id)
-        .await?
-        .ok_or_else(|| ServerError::SessionNotFound(parent_session_id.to_string()))?;
-    let labels = if parent.session.task.labels.is_empty() {
+    let labels = if child_labels.is_empty() {
         None
     } else {
-        Some(serde_json::to_string(&parent.session.task.labels).unwrap_or_default())
+        Some(serde_json::to_string(&child_labels).unwrap_or_default())
     };
     let launch_params = TaskLaunchParamsRecord {
         id: 0,
@@ -3744,6 +3975,19 @@ async fn create_session_branch_from_request(
             ServerError::Internal(format!("failed to register session DAG parent: {err}"))
         })?;
 
+    if let Some(envelope) = envelope.as_ref() {
+        // The admission is released when `envelope` drops at the end of this
+        // function — i.e. after the row above exists, which is the whole point
+        // of holding it: the next branch's budget snapshot sees this one.
+        tracing::info!(
+            parent_session_id = %parent_session_id,
+            child_session_id = %child_session_id,
+            role = %envelope.role,
+            agent = %envelope.agent.agent.software,
+            "branched session admitted into its task's spend envelope"
+        );
+    }
+
     Ok(SessionBranchResponse {
         id: child_session_id,
         name: Some(branch_name),
@@ -3766,15 +4010,36 @@ async fn create_session_branch_from_request(
 ///
 /// The child workspace is restored from that snapshot before an AgentFS branch
 /// is created, so later parent workspace changes cannot leak into the fork.
+///
+/// **Two callers, one route (M35).** `sdk` is `Option` because that extension is
+/// inserted only by [`crate::sdk_auth::sdk_auth_middleware`], i.e. only when the
+/// caller presented a task-scoped SDK token. Its presence is what distinguishes
+/// a LOOP admitting work into a task's envelope — which owes a role, a named
+/// agent and admission against the task's spend ceiling — from a HUMAN forking a
+/// session timeline, which owes none of that and is the job this endpoint was
+/// built for. See [`BranchIntent`] for why the credential and not the body is
+/// the discriminator.
 pub async fn branch_session(
     Extension(tenant_ctx): Extension<TenantContext>,
+    sdk: Option<Extension<crate::sdk_auth::SdkAuthContext>>,
     State(state): State<AppState>,
     Path(parent_session_id): Path<String>,
     Json(request): Json<SessionBranchRequest>,
 ) -> ServerResult<(StatusCode, Json<SessionBranchResponse>)> {
-    let response =
-        create_session_branch_from_request(&state, &tenant_ctx, &parent_session_id, request)
-            .await?;
+    let intent = match sdk {
+        Some(Extension(sdk)) => BranchIntent::WorkInTask {
+            task_id: sdk.task_id,
+        },
+        None => BranchIntent::TimelineFork,
+    };
+    let response = create_session_branch_from_request(
+        &state,
+        &tenant_ctx,
+        &parent_session_id,
+        request,
+        intent,
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(response)))
 }
 
@@ -4161,10 +4426,19 @@ pub async fn branch_session_from_moment(
         }),
         name: request.name,
         injected_message: request.injected_message,
+        ..SessionBranchRequest::default()
     };
-    let branch =
-        create_session_branch_from_request(&state, &tenant_ctx, &parent_session_id, branch_request)
-            .await?;
+    // M12's time-travel route is a HUMAN inspecting a timeline by definition —
+    // it forks at a timestamp someone scrubbed to — and it carries no envelope
+    // fields to admit with.
+    let branch = create_session_branch_from_request(
+        &state,
+        &tenant_ctx,
+        &parent_session_id,
+        branch_request,
+        BranchIntent::TimelineFork,
+    )
+    .await?;
     Ok((
         StatusCode::CREATED,
         Json(SessionBranchFromMomentResponse {
@@ -9467,7 +9741,9 @@ mod tests {
                 moment_id: None,
                 name: Some("team-a-child".to_string()),
                 injected_message: None,
+                ..SessionBranchRequest::default()
             },
+            BranchIntent::TimelineFork,
         )
         .await
         .expect("branch a team-owned parent");
