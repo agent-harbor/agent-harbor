@@ -53,10 +53,10 @@ import { Effect } from 'effect';
 const createFallbackDraft = (): DraftTask => ({
   id: 'local-draft-new',
   prompt: '',
-  repo: { mode: 'git', url: '', branch: 'main' },
+  repo: { mode: 'none' },
   agents: [],
-  runtime: { type: 'devcontainer' },
-  delivery: { mode: 'pr' },
+  runtime: { type: 'local' },
+  delivery: { mode: 'patch' },
   createdAt: new Date().toISOString(),
   updatedAt: new Date().toISOString(),
 });
@@ -117,6 +117,14 @@ interface DraftProviderProps {
 
 export const DraftProvider: Component<DraftProviderProps> = props => {
   const [error, setError] = createSignal<string | null>(null);
+  // Route loaders already have the durable draft collection during SSR. Keep
+  // that collection outside LiveStore as well: LiveStore is intentionally
+  // client-only, so making it the only source would replace real server data
+  // with the synthetic fallback until hydration (and in no-JS clients,
+  // forever).
+  const [initialDraftsForRender, setInitialDraftsForRender] = createSignal<
+    DraftTask[] | undefined
+  >();
   // Initialize LiveStore (client-only - skip during SSR)
   const [store] = createResource(async () => {
     if (isServer) {
@@ -159,7 +167,10 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
 
   const drafts = createMemo<DraftTask[]>(() => {
     draftVersion();
-    if (!store()) return [createFallbackDraft()];
+    if (!store()) {
+      const initialDrafts = initialDraftsForRender();
+      return initialDrafts && initialDrafts.length > 0 ? initialDrafts : [createFallbackDraft()];
+    }
     const items = store()!.listDrafts();
     if (items.length === 0) {
       return [createFallbackDraft()];
@@ -168,9 +179,21 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
   });
 
   const setInitialDrafts = (initialDrafts: DraftTask[] | undefined) => {
-    if (!store()) return;
-    store()!.initialize({ drafts: initialDrafts ?? [] });
+    const draftsToApply = initialDrafts ?? [];
+    setInitialDraftsForRender(draftsToApply);
+    store()?.initialize({ drafts: draftsToApply });
   };
+
+  // `setInitialDrafts` can run synchronously during SSR/client render before
+  // the asynchronous LiveStore resource resolves. Hydrate the store as soon as
+  // it becomes available so the first interactive frame retains the same
+  // server-provided objects and ids.
+  createEffect(() => {
+    const storeInstance = store();
+    const initialDrafts = initialDraftsForRender();
+    if (!storeInstance || initialDrafts === undefined) return;
+    storeInstance.initialize({ drafts: initialDrafts });
+  });
 
   const requestDraftsRefresh = () => {
     setRefreshTrigger(prev => prev + 1);

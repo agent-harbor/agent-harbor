@@ -194,10 +194,10 @@ describe('Dashboard route', () => {
       {
         id: 'draft-1',
         prompt: 'New task',
-        repo: { mode: 'git', url: '', branch: 'main' },
+        repo: { mode: 'none' },
         agents: [],
-        runtime: { type: 'devcontainer' },
-        delivery: { mode: 'pr' },
+        runtime: { type: 'local' },
+        delivery: { mode: 'patch' },
         createdAt: '2026-07-05T01:55:00Z',
         updatedAt: '2026-07-05T01:55:00Z',
       },

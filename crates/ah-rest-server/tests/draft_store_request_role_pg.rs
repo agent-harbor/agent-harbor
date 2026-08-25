@@ -1,0 +1,269 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Mandatory PostgreSQL proof for durable draft CRUD and Org-Team OT4 scope.
+//!
+//! This fixture connects through the platform-created non-owner request login.
+//! Every store operation must therefore establish the same signed tenant
+//! transaction context used by the production REST server. It deliberately
+//! panics without the canonical ephemeral PostgreSQL instead of turning the
+//! production-constructor proof into an optional test.
+
+use ah_local_db::{
+    Database, DraftRecord, DraftStore, PoolConfig, TeamId, TenantContext, TenantId,
+    TenantTransactionContext,
+};
+use ah_migrate::{MigrationConfig, MigrationPhase, run_migration};
+use ah_platform_api::schema::PgNames;
+use ah_platform_api::security::OrgContextSigner;
+use async_trait::async_trait;
+use sqlx::any::AnyPoolOptions;
+use sqlx::postgres::PgPoolOptions;
+use std::sync::Arc;
+
+#[derive(Debug)]
+struct PlatformTenantTransactionContext {
+    signer: OrgContextSigner,
+}
+
+#[async_trait]
+impl TenantTransactionContext for PlatformTenantTransactionContext {
+    async fn establish(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        org_id: &str,
+    ) -> Result<(), sqlx::Error> {
+        ah_platform_api::security::set_org_context(tx, &self.signer, org_id).await
+    }
+}
+
+fn required_postgres_url() -> String {
+    std::env::var("DATABASE_URL")
+        .ok()
+        .filter(|url| url.starts_with("postgres://") || url.starts_with("postgresql://"))
+        .unwrap_or_else(|| {
+            panic!(
+                "DATABASE_URL must name the real ephemeral PostgreSQL used by the canonical \
+                 hosted REST target; refusing a skipped request-role draft proof"
+            )
+        })
+}
+
+fn database_url(admin_url: &str, database: &str) -> String {
+    let mut url = url::Url::parse(admin_url).expect("valid PostgreSQL admin URL");
+    url.set_path(&format!("/{database}"));
+    url.set_query(None);
+    url.to_string()
+}
+
+fn shared_public_names(suffix: &str) -> PgNames {
+    PgNames {
+        schema: "public".to_string(),
+        sec_schema: format!("draft_sec_{suffix}"),
+        crypto_schema: "ah_crypto".to_string(),
+        crypto_executor: "ah_crypto_executor".to_string(),
+        owner: format!("draft_owner_{suffix}"),
+        request: format!("draft_request_{suffix}"),
+        worker: format!("draft_worker_{suffix}"),
+        maintenance: format!("draft_maint_{suffix}"),
+    }
+}
+
+async fn seed_org(pool: &sqlx::AnyPool, org_id: &str, slug: &str) {
+    sqlx::query(
+        "INSERT INTO orgs (id, name, slug, status, plan) \
+         VALUES ($1::uuid, $2, $3, 'active', 'team')",
+    )
+    .bind(org_id)
+    .bind(format!("Draft request role {slug}"))
+    .bind(slug)
+    .execute(pool)
+    .await
+    .expect("seed organization through migration identity");
+}
+
+fn record(id: &str, description: &str) -> DraftRecord {
+    DraftRecord {
+        id: id.to_string(),
+        description: description.to_string(),
+        repository: String::new(),
+        branch: None,
+        models: r#"{"format":"agent-harbor-rest-draft-v1","draft":{"prompt":"","repo":{"mode":"none"},"agents":[],"runtime":{"type":"local"},"delivery":{"mode":"patch"}}}"#.to_string(),
+        created_at: "2026-08-25T09:00:00.123456Z".to_string(),
+        updated_at: "2026-08-25T09:00:00.123456Z".to_string(),
+        repository_id: None,
+    }
+}
+
+#[tokio::test]
+async fn draft_crud_and_ot4_scope_use_signed_request_role_transactions() {
+    sqlx::any::install_default_drivers();
+    let admin_url = required_postgres_url();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let database_name = format!("ahdraft_request_{suffix}");
+    let url = database_url(&admin_url, &database_name);
+    let names = shared_public_names(&suffix);
+
+    let cluster_admin = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&admin_url)
+        .await
+        .expect("connect PostgreSQL cluster admin");
+    sqlx::raw_sql(&format!("CREATE DATABASE {database_name}"))
+        .execute(&cluster_admin)
+        .await
+        .expect("create isolated request-role database");
+
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        legacy_bridge_rollout: None,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("prepare product catalog and exact platform security layer");
+
+    let owner = AnyPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .expect("connect migration identity for test seeding");
+    let repository_id_columns: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.columns \
+         WHERE table_schema = 'public' AND table_name = 'drafts' \
+           AND column_name = 'repository_id'",
+    )
+    .fetch_one(&owner)
+    .await
+    .expect("inspect authoritative PostgreSQL draft catalog");
+    assert_eq!(
+        repository_id_columns, 0,
+        "hosted compatibility proof must exercise the catalog without the SQLite-only column"
+    );
+    let org_a_id = uuid::Uuid::new_v4().to_string();
+    let org_b_id = uuid::Uuid::new_v4().to_string();
+    seed_org(&owner, &org_a_id, &format!("draft-a-{suffix}")).await;
+    seed_org(&owner, &org_b_id, &format!("draft-b-{suffix}")).await;
+
+    let request_url =
+        ah_platform_api::test_support::prepare_request_login(&owner, &url, &names).await;
+    let signer = ah_platform_api::test_support::org_context_signer_for_names(&names);
+    let request_db = Database::connect_existing_postgres(&request_url, &PoolConfig::default())
+        .await
+        .expect("connect as prepared request login")
+        .with_tenant_transaction_context(Arc::new(PlatformTenantTransactionContext { signer }));
+
+    let identity: String = sqlx::query_scalar("SELECT session_user::text")
+        .fetch_one(request_db.pool())
+        .await
+        .expect("read serving identity");
+    assert_eq!(identity, names.request);
+    assert_ne!(identity, names.owner);
+
+    let org_a = TenantContext::new(TenantId::new(org_a_id).expect("valid org A"));
+    let org_b = TenantContext::new(TenantId::new(org_b_id).expect("valid org B"));
+    let team_a = TeamId::new(uuid::Uuid::new_v4().to_string()).expect("valid team A");
+    let team_b = TeamId::new(uuid::Uuid::new_v4().to_string()).expect("valid team B");
+    let org_store = DraftStore::for_database(&request_db, &org_a);
+    let team_a_store =
+        DraftStore::for_database(&request_db, &org_a).with_team(Some(team_a.clone()));
+    let team_b_store =
+        DraftStore::for_database(&request_db, &org_a).with_team(Some(team_b.clone()));
+    let foreign_store = DraftStore::for_database(&request_db, &org_b);
+
+    let org_id = uuid::Uuid::new_v4().to_string();
+    let team_a_id = uuid::Uuid::new_v4().to_string();
+    let team_b_id = uuid::Uuid::new_v4().to_string();
+    let foreign_id = uuid::Uuid::new_v4().to_string();
+    org_store.insert(&record(&org_id, "org-level")).await.expect("create org draft");
+    team_a_store
+        .insert(&record(&team_a_id, "team-a"))
+        .await
+        .expect("create team A draft");
+    team_b_store
+        .insert(&record(&team_b_id, "team-b"))
+        .await
+        .expect("create team B draft");
+    foreign_store
+        .insert(&record(&foreign_id, "foreign"))
+        .await
+        .expect("create foreign draft");
+
+    let own = team_a_store.get_by_id(&team_a_id).await.expect("get own").expect("own draft");
+    assert_eq!(own.repository_id, None);
+    assert_eq!(own.created_at, "2026-08-25T09:00:00.123456Z");
+    assert_eq!(own.updated_at, "2026-08-25T09:00:00.123456Z");
+    assert!(team_a_store.get_by_id(&org_id).await.expect("get org-level").is_some());
+    assert!(team_b_store.get_by_id(&team_a_id).await.expect("hide other team").is_none());
+    assert!(foreign_store.get_by_id(&team_a_id).await.expect("hide other org").is_none());
+
+    let team_a_ids = team_a_store
+        .list()
+        .await
+        .expect("list team A")
+        .into_iter()
+        .map(|draft| draft.id)
+        .collect::<Vec<_>>();
+    assert!(team_a_ids.contains(&org_id));
+    assert!(team_a_ids.contains(&team_a_id));
+    assert!(!team_a_ids.contains(&team_b_id));
+    assert!(!team_a_ids.contains(&foreign_id));
+
+    let org_ids = org_store
+        .list()
+        .await
+        .expect("list org")
+        .into_iter()
+        .map(|draft| draft.id)
+        .collect::<Vec<_>>();
+    assert!(org_ids.contains(&org_id));
+    assert!(org_ids.contains(&team_a_id));
+    assert!(org_ids.contains(&team_b_id));
+    assert!(!org_ids.contains(&foreign_id));
+
+    let updated = team_a_store
+        .update_with(&team_a_id, |mut draft| {
+            assert_eq!(draft.created_at, "2026-08-25T09:00:00.123456Z");
+            draft.description = "team-a-updated".to_string();
+            draft.updated_at = "2026-08-25T09:01:00.654321Z".to_string();
+            Ok(draft)
+        })
+        .await
+        .expect("update own")
+        .expect("visible draft");
+    assert_eq!(updated.description, "team-a-updated");
+    assert_eq!(updated.created_at, "2026-08-25T09:00:00.123456Z");
+    assert_eq!(updated.updated_at, "2026-08-25T09:01:00.654321Z");
+    assert!(team_b_store.update_with(&team_a_id, Ok).await.expect("hide update").is_none());
+    assert!(!team_b_store.delete_existing(&team_a_id).await.expect("hide delete"));
+    assert!(team_a_store.delete_existing(&team_a_id).await.expect("delete own"));
+    assert!(team_a_store.get_by_id(&team_a_id).await.expect("get deleted").is_none());
+
+    assert!(org_store.delete_existing(&org_id).await.expect("cleanup org"));
+    assert!(org_store.delete_existing(&team_b_id).await.expect("cleanup team B"));
+    assert!(foreign_store.delete_existing(&foreign_id).await.expect("cleanup foreign"));
+
+    request_db.pool().close().await;
+    owner.close().await;
+    sqlx::query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+         WHERE datname = $1 AND pid <> pg_backend_pid()",
+    )
+    .bind(&database_name)
+    .execute(&cluster_admin)
+    .await
+    .expect("terminate isolated request-role database sessions");
+    sqlx::raw_sql(&format!("DROP DATABASE {database_name}"))
+        .execute(&cluster_admin)
+        .await
+        .expect("drop isolated request-role database");
+    sqlx::raw_sql(&format!(
+        "DROP ROLE IF EXISTS {}, {}, {}, {}",
+        names.request, names.worker, names.maintenance, names.owner
+    ))
+    .execute(&cluster_admin)
+    .await
+    .expect("drop isolated platform roles");
+    cluster_admin.close().await;
+}

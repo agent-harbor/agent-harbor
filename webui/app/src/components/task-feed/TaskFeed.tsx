@@ -36,6 +36,11 @@ function initialSessionsKey(data: SessionsResponse | undefined): string | undefi
   ].join('|');
 }
 
+function initialDraftsKey(data: DraftTask[] | undefined): string | undefined {
+  if (!data) return undefined;
+  return data.map(draft => `${draft.id}:${draft.updatedAt}`).join('|');
+}
+
 export const TaskFeed = (props: TaskFeedProps) => {
   const navigate = useNavigate();
   const {
@@ -68,9 +73,23 @@ export const TaskFeed = (props: TaskFeedProps) => {
   // This must be outside onMount because onMount only runs on the client.
   applyInitialSessions(props.initialSessions);
 
+  let appliedInitialDraftsKey: string | undefined;
+  const applyInitialDrafts = (drafts: DraftTask[] | undefined) => {
+    const nextKey = initialDraftsKey(drafts);
+    if (!drafts || nextKey === appliedInitialDraftsKey) return;
+    appliedInitialDraftsKey = nextKey;
+    setInitialDrafts(drafts);
+  };
+
+  // Drafts have the same SSR contract as sessions: route-loader values must be
+  // installed while rendering, not deferred to onMount (which never runs for
+  // no-JavaScript clients).
+  applyInitialDrafts(props.initialDrafts ?? props.draftTasks);
+
   // Track prop changes to handle async data arrival during hydration
   createEffect(() => {
     applyInitialSessions(props.initialSessions);
+    applyInitialDrafts(props.initialDrafts ?? props.draftTasks);
   });
 
   // ARIA live region announcement text for screen readers
@@ -93,9 +112,6 @@ export const TaskFeed = (props: TaskFeedProps) => {
   };
 
   onMount(() => {
-    if (props.initialDrafts || props.draftTasks) {
-      setInitialDrafts(props.initialDrafts ?? props.draftTasks);
-    }
     // Note: setInitialSessions is called immediately above (outside onMount)
     // to ensure sessions are available during SSR rendering.
     requestSessionsRefresh();

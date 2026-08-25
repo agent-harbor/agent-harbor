@@ -717,8 +717,9 @@ Based on the major design redesign, the current state requires significant work 
 - [x] **COMPLETED**: "New Task" button adds empty draft task cards (multiple supported)
 - [x] **COMPLETED**: Draft task cards have remove buttons and form validation
 - [x] **COMPLETED**: Implement server-side draft persistence REST endpoints (`POST /api/v1/drafts`, `GET /api/v1/drafts`, `PUT /api/v1/drafts/{id}`, `DELETE /api/v1/drafts/{id}`)
-- [ ] **PENDING**: Update DraftProvider to persist drafts to server instead of local state
-- [ ] **PENDING**: Load existing drafts from server on page load
+- [x] **COMPLETED**: DraftProvider persists draft create/update/delete operations through LiveStore to the REST service
+- [x] **COMPLETED**: Existing drafts reload from the server into LiveStore after client hydration/page refresh; route-loaded drafts are handed to DraftProvider synchronously while LiveStore initializes
+- [ ] **PENDING**: Resolve platform capabilities and the authenticated user from the incoming request during SSR before claiming persisted drafts render for no-JavaScript clients (`PlatformProvider` currently performs that access check in `onMount`)
 - [ ] **PENDING**: E2E tests need updates for new UI structure and dual-server setup
 
 #### **Test Infrastructure** 🟡 **INFRASTRUCTURE UPDATED**

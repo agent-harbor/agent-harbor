@@ -449,6 +449,52 @@ describe('LiveStore', () => {
     });
   });
 
+  describe('test_live_store_repo_free_draft_create_and_reload', () => {
+    it('consumes the complete server DraftTask object and reloads it from listDrafts', async () => {
+      const createdDraft: DraftTask = {
+        id: 'draft-repo-free',
+        prompt: '',
+        repo: { mode: 'none' },
+        agents: [],
+        runtime: { type: 'local' },
+        delivery: { mode: 'patch' },
+        createdAt: '2026-08-25T09:00:00.000000Z',
+        updatedAt: '2026-08-25T09:00:00.000000Z',
+      };
+      const createDraft = vi.fn().mockResolvedValue(createdDraft);
+      const listDrafts = vi.fn().mockResolvedValue({ items: [createdDraft] });
+      const services = await createTestRuntime({
+        mockApiClient: { createDraft, listDrafts },
+      });
+      const store = new LiveStore(services);
+
+      const created = await Effect.runPromise(
+        store.createDraft({
+          prompt: '',
+          repo: { mode: 'none' },
+          agents: [],
+          runtime: { type: 'local' },
+          delivery: { mode: 'patch' },
+        }),
+      );
+
+      expect(createDraft).toHaveBeenCalledWith({
+        prompt: '',
+        repo: { mode: 'none' },
+        agents: [],
+        runtime: { type: 'local' },
+        delivery: { mode: 'patch' },
+      });
+      expect(created).toEqual(createdDraft);
+      expect(store.getDraft('draft-repo-free')).toEqual(createdDraft);
+
+      const reloadedStore = new LiveStore(services);
+      await Effect.runPromise(reloadedStore.refreshDrafts());
+      expect(listDrafts).toHaveBeenCalledTimes(1);
+      expect(reloadedStore.listDrafts()).toEqual([createdDraft]);
+    });
+  });
+
   describe('test_live_store_draft_change_subscription', () => {
     it('notifies each draft collection mutation exactly once until unsubscribed', async () => {
       const upstreamDraft: DraftTask = {

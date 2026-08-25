@@ -626,23 +626,23 @@ remains outside this status milestone's completed surface.
 
 ### Deliverables
 
-- [ ] Implement POST /api/v1/drafts
-- [ ] Implement GET /api/v1/drafts
-- [ ] Implement PUT /api/v1/drafts/{id}
-- [ ] Implement DELETE /api/v1/drafts/{id}
+- [x] Implement POST /api/v1/drafts
+- [x] Implement GET /api/v1/drafts and GET /api/v1/drafts/{id}
+- [x] Implement PUT /api/v1/drafts/{id}
+- [x] Implement DELETE /api/v1/drafts/{id}
 - [ ] Implement GET /api/v1/repos
 - [ ] Implement GET /api/v1/projects
 - [ ] Implement GET /api/v1/workspaces
 - [ ] Implement GET /api/v1/workspaces/{id}
-- [ ] Draft task persistence and retrieval
+- [x] Draft task persistence and retrieval
 - [ ] Repository catalog management
 
 ### Verification
 
-- [ ] Drafts created and persisted correctly
-- [ ] Drafts listed with complete metadata
-- [ ] Draft updates save incrementally
-- [ ] Draft deletion removes data completely
+- [x] Drafts created and persisted correctly
+- [x] Drafts listed with complete metadata
+- [x] Draft updates save incrementally
+- [x] Draft deletion removes data completely
 - [ ] Repository listing returns indexed repositories
 - [ ] Project listing returns tenant-scoped projects
 - [ ] Workspace listing shows active workspaces

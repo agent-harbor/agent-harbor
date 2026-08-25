@@ -1423,6 +1423,270 @@ pub struct DeliveryConfig {
     pub target_branch: Option<String>,
 }
 
+/// An agent selection saved in an incomplete WebUI draft.
+///
+/// Drafts deliberately use a smaller wire shape than [`AgentChoice`]: selecting
+/// and configuring an executable agent is allowed to remain incomplete until
+/// task launch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DraftAgentConfig {
+    #[serde(rename = "type")]
+    pub agent_type: String,
+    pub version: String,
+    #[cfg_attr(feature = "utoipa", schema(minimum = 1))]
+    pub instances: usize,
+}
+
+/// Deserialize an optional wire field while distinguishing omission from an
+/// explicit JSON `null`. The JavaScript draft contract uses optional,
+/// non-null fields, so `null` must not be silently treated as "not supplied".
+fn deserialize_optional_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+/// The exact repository shape accepted by the draft API.
+///
+/// This intentionally does not reuse [`RepoConfig`]: task creation also
+/// accepts a pinned `commit`, while the JavaScript `DraftCreate` contract does
+/// not. Keeping a dedicated type prevents persisted drafts from growing a
+/// second, undocumented wire surface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DraftRepoConfig {
+    pub mode: RepoMode,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(
+        feature = "utoipa",
+        schema(value_type = Option<String>, nullable = false)
+    )]
+    pub url: Option<Url>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(nullable = false))]
+    pub branch: Option<String>,
+}
+
+/// The exact runtime shape accepted by the draft API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DraftRuntimeConfig {
+    #[serde(rename = "type")]
+    pub runtime_type: RuntimeType,
+}
+
+/// The exact delivery shape accepted by the draft API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DraftDeliveryConfig {
+    pub mode: DeliveryMode,
+}
+
+/// Request body for creating a persisted, potentially incomplete task draft.
+///
+/// Unlike [`CreateTaskRequest`], an empty prompt and no selected agents are
+/// valid here: the WebUI persists a draft before the user has completed the
+/// task form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DraftCreate {
+    pub prompt: String,
+    pub repo: DraftRepoConfig,
+    pub agents: Vec<DraftAgentConfig>,
+    pub runtime: DraftRuntimeConfig,
+    pub delivery: DraftDeliveryConfig,
+}
+
+impl DraftCreate {
+    /// Validate the invariants that depend on more than one JSON field.
+    pub fn validate_for_persistence(&self) -> Result<(), String> {
+        match self.repo.mode {
+            RepoMode::Git if self.repo.url.is_none() => {
+                return Err("repo.url is required when repo.mode is git".to_string());
+            }
+            RepoMode::None if self.repo.url.is_some() || self.repo.branch.is_some() => {
+                return Err(
+                    "repo.url and repo.branch must be omitted when repo.mode is none".to_string(),
+                );
+            }
+            _ => {}
+        }
+
+        if self.agents.iter().any(|agent| agent.instances == 0) {
+            return Err("draft agent instances must be at least 1".to_string());
+        }
+
+        Ok(())
+    }
+}
+
+/// Complete persisted draft returned by the REST service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct DraftTask {
+    #[serde(flatten)]
+    pub draft: DraftCreate,
+    pub id: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Partial mutation accepted by `PUT /api/v1/drafts/{id}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DraftUpdate {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(nullable = false))]
+    pub prompt: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(nullable = false))]
+    pub repo: Option<DraftRepoConfig>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(nullable = false))]
+    pub agents: Option<Vec<DraftAgentConfig>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(nullable = false))]
+    pub runtime: Option<DraftRuntimeConfig>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(nullable = false))]
+    pub delivery: Option<DraftDeliveryConfig>,
+}
+
+impl DraftUpdate {
+    pub fn validate_for_persistence(&self) -> Result<(), String> {
+        if let Some(repo) = self.repo.as_ref() {
+            match repo.mode {
+                RepoMode::Git if repo.url.is_none() => {
+                    return Err("repo.url is required when repo.mode is git".to_string());
+                }
+                RepoMode::None if repo.url.is_some() || repo.branch.is_some() => {
+                    return Err(
+                        "repo.url and repo.branch must be omitted when repo.mode is none"
+                            .to_string(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        if self
+            .agents
+            .as_ref()
+            .is_some_and(|agents| agents.iter().any(|agent| agent.instances == 0))
+        {
+            return Err("draft agent instances must be at least 1".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn apply_to(self, draft: &mut DraftCreate) {
+        if let Some(prompt) = self.prompt {
+            draft.prompt = prompt;
+        }
+        if let Some(repo) = self.repo {
+            draft.repo = repo;
+        }
+        if let Some(agents) = self.agents {
+            draft.agents = agents;
+        }
+        if let Some(runtime) = self.runtime {
+            draft.runtime = runtime;
+        }
+        if let Some(delivery) = self.delivery {
+            draft.delivery = delivery;
+        }
+    }
+}
+
+/// Versioned value stored in the legacy `drafts.models` JSON column.
+///
+/// The existing table already has every row-lifecycle and tenant/team column
+/// needed by hosted deployments. Keeping the complete draft wire value in this
+/// JSON column avoids DDL during compatibility rollout while the legacy scalar
+/// columns remain query/display projections.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistedDraftPayload {
+    pub format: String,
+    pub draft: DraftCreate,
+}
+
+pub const PERSISTED_DRAFT_FORMAT_V1: &str = "agent-harbor-rest-draft-v1";
+
+/// A decoded `drafts.models` value. Array-form values are legacy model lists;
+/// object-form values must be a valid, recognized versioned draft envelope.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PersistedDraftModels {
+    Legacy(Vec<AgentChoice>),
+    Draft(DraftCreate),
+}
+
+pub fn encode_persisted_draft(draft: &DraftCreate) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&PersistedDraftPayload {
+        format: PERSISTED_DRAFT_FORMAT_V1.to_string(),
+        draft: draft.clone(),
+    })
+}
+
+pub fn decode_persisted_draft(raw: &str) -> Result<PersistedDraftModels, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|err| format!("invalid draft JSON: {err}"))?;
+
+    if value.is_array() {
+        return serde_json::from_value(value)
+            .map(PersistedDraftModels::Legacy)
+            .map_err(|err| format!("invalid legacy draft agents JSON: {err}"));
+    }
+
+    let payload: PersistedDraftPayload = serde_json::from_value(value)
+        .map_err(|err| format!("invalid persisted draft envelope: {err}"))?;
+    if payload.format != PERSISTED_DRAFT_FORMAT_V1 {
+        return Err(format!(
+            "unsupported persisted draft format: {}",
+            payload.format
+        ));
+    }
+    payload.draft.validate_for_persistence()?;
+    Ok(PersistedDraftModels::Draft(payload.draft))
+}
+
 /// Output format for agent execution
 ///
 /// Controls the serialization format of agent output.
@@ -10355,6 +10619,160 @@ mod participant_tests {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn repo_free_draft() -> DraftCreate {
+        DraftCreate {
+            prompt: String::new(),
+            repo: DraftRepoConfig {
+                mode: RepoMode::None,
+                url: None,
+                branch: None,
+            },
+            agents: Vec::new(),
+            runtime: DraftRuntimeConfig {
+                runtime_type: RuntimeType::Local,
+            },
+            delivery: DraftDeliveryConfig {
+                mode: DeliveryMode::Patch,
+            },
+        }
+    }
+
+    #[test]
+    fn draft_wire_exactly_matches_the_javascript_contract_and_rejects_task_only_fields() {
+        let draft = repo_free_draft();
+        assert_eq!(
+            serde_json::to_value(&draft).expect("serialize exact draft"),
+            json!({
+                "prompt": "",
+                "repo": { "mode": "none" },
+                "agents": [],
+                "runtime": { "type": "local" },
+                "delivery": { "mode": "patch" }
+            })
+        );
+
+        let task = DraftTask {
+            draft,
+            id: "draft-exact".to_string(),
+            created_at: "2026-08-25T09:00:00.000000Z".to_string(),
+            updated_at: "2026-08-25T09:01:00.000000Z".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_value(task).expect("serialize exact draft task"),
+            json!({
+                "id": "draft-exact",
+                "prompt": "",
+                "repo": { "mode": "none" },
+                "agents": [],
+                "runtime": { "type": "local" },
+                "delivery": { "mode": "patch" },
+                "createdAt": "2026-08-25T09:00:00.000000Z",
+                "updatedAt": "2026-08-25T09:01:00.000000Z"
+            })
+        );
+
+        for extra_field in [
+            json!({
+                "prompt": "", "repo": { "mode": "none", "commit": "deadbeef" },
+                "agents": [], "runtime": { "type": "local" },
+                "delivery": { "mode": "patch" }
+            }),
+            json!({
+                "prompt": "", "repo": { "mode": "none" }, "agents": [],
+                "runtime": { "type": "local", "devcontainer_path": ".devcontainer/devcontainer.json" },
+                "delivery": { "mode": "patch" }
+            }),
+            json!({
+                "prompt": "", "repo": { "mode": "none" }, "agents": [],
+                "runtime": { "type": "local", "resources": { "cpu": 2, "memoryMiB": 4096 } },
+                "delivery": { "mode": "patch" }
+            }),
+            json!({
+                "prompt": "", "repo": { "mode": "none" }, "agents": [],
+                "runtime": { "type": "local" },
+                "delivery": { "mode": "patch", "targetBranch": "main" }
+            }),
+        ] {
+            assert!(
+                serde_json::from_value::<DraftCreate>(extra_field).is_err(),
+                "task-only nested fields must not widen the draft wire contract"
+            );
+        }
+
+        for explicit_null in [
+            json!({
+                "prompt": "", "repo": { "mode": "none", "url": null },
+                "agents": [], "runtime": { "type": "local" },
+                "delivery": { "mode": "patch" }
+            }),
+            json!({
+                "prompt": "", "repo": { "mode": "none", "branch": null },
+                "agents": [], "runtime": { "type": "local" },
+                "delivery": { "mode": "patch" }
+            }),
+        ] {
+            assert!(
+                serde_json::from_value::<DraftCreate>(explicit_null).is_err(),
+                "optional draft fields must reject explicit null"
+            );
+        }
+
+        for field in ["prompt", "repo", "agents", "runtime", "delivery"] {
+            assert!(
+                serde_json::from_value::<DraftUpdate>(json!({ field: null })).is_err(),
+                "optional update field {field} must reject explicit null"
+            );
+        }
+
+        let schema = serde_json::to_value(crate::openapi_schema()).expect("serialize OpenAPI");
+        let draft_schemas = &schema["components"]["schemas"];
+        assert_eq!(
+            draft_schemas["DraftAgentConfig"]["properties"]["instances"]["minimum"],
+            json!(1),
+            "OpenAPI must expose the runtime instances invariant"
+        );
+        for field in ["prompt", "repo", "agents", "runtime", "delivery"] {
+            let property = &draft_schemas["DraftUpdate"]["properties"][field];
+            assert!(
+                !property.to_string().contains("\"null\""),
+                "OpenAPI update field {field} must be optional but non-null: {property}"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_free_draft_envelope_round_trips_and_legacy_arrays_remain_readable() {
+        let draft = repo_free_draft();
+        let encoded = encode_persisted_draft(&draft).expect("encode draft envelope");
+        assert_eq!(
+            decode_persisted_draft(&encoded).expect("decode draft envelope"),
+            PersistedDraftModels::Draft(draft)
+        );
+        assert_eq!(
+            decode_persisted_draft("[]").expect("decode legacy agents"),
+            PersistedDraftModels::Legacy(Vec::new())
+        );
+    }
+
+    #[test]
+    fn draft_validation_rejects_invalid_cross_field_combinations_and_malformed_storage() {
+        let mut draft = repo_free_draft();
+        draft.repo.mode = RepoMode::Git;
+        assert_eq!(
+            draft.validate_for_persistence().expect_err("URL-less Git must fail"),
+            "repo.url is required when repo.mode is git"
+        );
+
+        assert!(decode_persisted_draft("not-json").is_err());
+        assert!(decode_persisted_draft(r#"{"format":"unknown","draft":{}}"#).is_err());
+        assert!(
+            decode_persisted_draft(
+                r#"{"format":"agent-harbor-rest-draft-v1","draft":{"prompt":""}}"#
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn llm_provider_placeholder_provenance_is_backward_compatible_and_not_wire_forgeable() {

@@ -1044,10 +1044,10 @@ describe('M5: Keyboard Navigation & Focus Tests', () => {
       const newDraft = await Effect.runPromise(
         store.createDraft({
           prompt: '',
-          repo: { mode: 'git', url: '', branch: 'main' },
+          repo: { mode: 'none' },
           agents: [],
-          runtime: { type: 'devcontainer' },
-          delivery: { mode: 'pr' },
+          runtime: { type: 'local' },
+          delivery: { mode: 'patch' },
         }),
       );
 
@@ -1116,10 +1116,10 @@ describe('M5: Keyboard Navigation & Focus Tests', () => {
       const newDraft = await Effect.runPromise(
         store.createDraft({
           prompt: '',
-          repo: { mode: 'git', url: '', branch: 'main' },
+          repo: { mode: 'none' },
           agents: [],
-          runtime: { type: 'devcontainer' },
-          delivery: { mode: 'pr' },
+          runtime: { type: 'local' },
+          delivery: { mode: 'patch' },
         }),
       );
 

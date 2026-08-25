@@ -580,13 +580,14 @@ describe('ApiClient', () => {
         cookie: '__Host-ah_csrf=csrf%2Ftoken%2Bfor%20owner; unrelated=value',
       });
 
-      await client.createDraft({
+      const createdDraft = await client.createDraft({
         prompt: draft.prompt,
         repo: draft.repo,
         agents: draft.agents,
         runtime: draft.runtime,
         delivery: draft.delivery,
       });
+      expect(createdDraft).toEqual(draft);
       await client.updateDraft(draft.id, { prompt: 'Launch the production rollout' });
       await client.deleteDraft(draft.id);
       await client.createTask({

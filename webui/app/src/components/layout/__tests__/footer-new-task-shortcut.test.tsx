@@ -119,6 +119,13 @@ describe('Footer keyboard shortcuts', () => {
     fireEvent.keyDown(window, { key: 'n', ctrlKey: true });
 
     expect(createDraft).toHaveBeenCalledTimes(1);
+    expect(createDraft).toHaveBeenCalledWith({
+      prompt: '',
+      repo: { mode: 'none' },
+      agents: [],
+      runtime: { type: 'local' },
+      delivery: { mode: 'patch' },
+    });
   });
 
   it('test_footer_new_task_keyboard_shortcut_cmd_n_mac', async () => {
