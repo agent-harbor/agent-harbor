@@ -46,6 +46,44 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 use crate::rest_cli::{RestTargetArgs, print_json};
 
+/// Resolve a local repository path into the canonical `repo_url` key used to
+/// store and look up starting points, and to identify the repository in
+/// user-facing output.
+///
+/// **Use this instead of `std::fs::canonicalize` for anything that becomes a
+/// `repo_url`.** On Windows `std::fs::canonicalize` returns the *verbatim*
+/// (extended-length) spelling `\\?\C:\…`. That prefix is a Win32 API escape
+/// hatch, not part of the path, and it leaks in two damaging ways:
+///
+/// 1. **It is a database key.** `repo_url` is compared with `=` by
+///    [`ah_local_db::StartingPointStore::list_by_repo`], so two spellings of
+///    the same directory are two different repositories. That was a live
+///    defect: `ah starting-points capture` with no `--repo` derives the key
+///    from [`std::env::current_dir`], which Windows reports *without* the
+///    prefix, while `--repo <path>` and `ah agent start --from-snapshot`
+///    canonicalized *with* it — so a capture made one way could never be found
+///    the other way.
+/// 2. **It is printed.** `Repository: \\?\C:\Users\…` is noise no user should
+///    see.
+///
+/// [`dunce::canonicalize`] performs the identical resolution (it calls
+/// `std::fs::canonicalize` internally) and then strips the `\\?\` prefix
+/// whenever the result is still a valid ordinary Win32 path — true for every
+/// path Agent Harbor manages. On non-Windows targets it is a re-export of
+/// `std::fs::canonicalize`, so behaviour there is byte-for-byte unchanged.
+///
+/// This matches the repository-identity spelling used by `ah-core`'s
+/// repository catalog and `agent_paths`, and by `ah-fs-snapshots`' Git
+/// helpers, so those surfaces agree with this one.
+pub fn canonical_repo_key(path: &Path) -> Result<String> {
+    let canonical = dunce::canonicalize(path)
+        .with_context(|| format!("Failed to resolve repository path: {}", path.display()))?;
+    canonical
+        .to_str()
+        .map(str::to_string)
+        .context("Repository path is not valid UTF-8")
+}
+
 /// Parse cost weights from a "time:space:predictability" string.
 ///
 /// The format is three colon-separated floating-point numbers representing
@@ -485,9 +523,9 @@ impl CreateArgs {
         &self,
         provider: &dyn StartingPointProvider,
     ) -> Result<Vec<StartingPoint>> {
-        let repo_path = std::fs::canonicalize(&self.repo)
-            .with_context(|| format!("Failed to resolve repository path: {}", self.repo))?;
-        let repo_str = repo_path.to_str().context("Repository path is not valid UTF-8")?;
+        let repo_key = canonical_repo_key(Path::new(&self.repo))?;
+        let repo_path = std::path::PathBuf::from(&repo_key);
+        let repo_str = repo_key.as_str();
 
         // Resolve the commit hash. If --commit is not specified, resolve HEAD
         // of the repository via `git rev-parse HEAD`.
@@ -585,10 +623,20 @@ impl CaptureArgs {
         provider: &dyn StartingPointProvider,
     ) -> Result<StartingPoint> {
         // Step 1: Resolve the workspace path.
+        //
+        // `capture_dirty` derives the starting point's `repo_url` from this
+        // path, so BOTH branches must produce the same spelling for the same
+        // directory or a capture made one way cannot be found the other way.
+        // `canonical_repo_key` is applied to the current directory too, not
+        // just to `--repo`: `current_dir()` is neither symlink-resolved nor
+        // guaranteed to match `canonicalize`'s casing.
         let repo_path = match &self.repo {
-            Some(p) => std::fs::canonicalize(p)
-                .with_context(|| format!("Failed to resolve workspace path: {p}"))?,
-            None => std::env::current_dir().context("Failed to determine current directory")?,
+            Some(p) => std::path::PathBuf::from(canonical_repo_key(Path::new(p))?),
+            None => {
+                let cwd =
+                    std::env::current_dir().context("Failed to determine current directory")?;
+                std::path::PathBuf::from(canonical_repo_key(&cwd)?)
+            }
         };
 
         // If --label is provided, note it in progress output.

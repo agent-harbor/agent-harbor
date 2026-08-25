@@ -349,6 +349,14 @@ config-core = { workspace = true }
 crossbeam-channel = "0.5"
 crossterm = { workspace = true }
 dirs = { workspace = true }
+# Repository identity: `starting_points::canonical_repo_key` resolves a local
+# repo path into the `repo_url` database key and the user-visible repository
+# name. `std::fs::canonicalize` would return the Windows verbatim `\\?\C:\…`
+# spelling, which leaks into both. `dunce::canonicalize` performs the identical
+# resolution and strips the prefix when the result is still a valid ordinary
+# Win32 path; on non-Windows it re-exports `std::fs::canonicalize`. Matches the
+# convention in ah-core, ah-fs-snapshots and ah-repo-providers.
+dunce = "1.0"
 # EX4 D2: the launch-time Extras keychain injector stores `inject_as =
 # { keychain = … }` secrets in the OS keystore when a default store is reachable,
 # reusing the same pure `keyring-core` API `ah-vault` uses for its OS-keystore
@@ -451,9 +459,9 @@ async-trait = "0.1"
 axum = { version = "0.7", features = ["tokio", "macros"] }
 bytes = "1"
 ci-skip-tracker = { workspace = true }
-# Mirrors the path canonicalization used by ah-repo-providers (avoids the
-# Windows \\?\ extended-length prefix) when asserting discovered repo paths.
-dunce = "1.0"
+# `dunce` (used by tests to compute the expected repo path spelling, avoiding
+# the Windows \\?\ extended-length prefix) now lives in [dependencies], which
+# test targets inherit — see the comment there.
 # T15.3 Schema validation tests - agentfs-proto already in main dependencies
 ethereum_ssz = { workspace = true }
 futures-core = "0.3"

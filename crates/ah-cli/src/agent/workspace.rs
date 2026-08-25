@@ -1225,13 +1225,14 @@ async fn resolve_starting_point_record(
     }
 }
 
+/// Resolve the `repo_url` key used to look up persisted starting points.
+///
+/// Delegates to [`crate::starting_points::canonical_repo_key`] so the lookup
+/// spelling is identical to the one `ah starting-points create` / `capture`
+/// wrote — see that function for why `std::fs::canonicalize` must not be used
+/// here on Windows.
 fn canonical_repo_url(repo_path: &Path) -> anyhow::Result<String> {
-    let repo_path = std::fs::canonicalize(repo_path)
-        .with_context(|| format!("Failed to resolve repository path: {}", repo_path.display()))?;
-    repo_path
-        .to_str()
-        .map(str::to_string)
-        .context("Repository path is not valid UTF-8")
+    crate::starting_points::canonical_repo_key(repo_path)
 }
 
 fn resolve_head_commit(repo_path: &Path) -> anyhow::Result<String> {

@@ -130,6 +130,25 @@ fn create_provider_with_untracked(temp_base: &Path) -> HostFsStartingPointProvid
     HostFsStartingPointProvider::new(Box::new(git))
 }
 
+/// The `repo_url` key `ah starting-points capture` is expected to record for
+/// `path`.
+///
+/// `dunce::canonicalize` is used as an INDEPENDENT ORACLE rather than calling
+/// the product's own `canonical_repo_key`: it performs the same resolution as
+/// `std::fs::canonicalize` and then strips the Windows `\\?\` verbatim prefix,
+/// so the assertion still pins an exact string and is not tautological. On
+/// non-Windows targets it is a re-export of `std::fs::canonicalize`, so this
+/// is byte-identical to what the tests asserted before.
+fn canonical_repo_key(path: &Path) -> String {
+    let canonical = dunce::canonicalize(path).expect("canonicalize repo path");
+    assert!(
+        !canonical.to_string_lossy().starts_with(r"\\?\"),
+        "the repo_url key must never carry a Windows verbatim prefix, got {}",
+        canonical.display()
+    );
+    canonical.to_str().expect("repo path is valid UTF-8").to_string()
+}
+
 // ---------------------------------------------------------------------------
 // Test 1: Capture current workspace as a dirty starting point
 // ---------------------------------------------------------------------------
@@ -145,8 +164,7 @@ async fn test_cli_starting_points_capture() {
     let work_dir = TempDir::new().unwrap();
     let provider = create_provider(work_dir.path());
 
-    let repo_path = std::fs::canonicalize(repo_dir.path()).unwrap();
-    let repo_str = repo_path.to_str().unwrap().to_string();
+    let repo_str = canonical_repo_key(repo_dir.path());
 
     let args = CaptureArgs {
         repo: Some(repo_str.clone()),
@@ -193,8 +211,7 @@ async fn test_cli_starting_points_capture_includes_uncommitted() {
     // Use a provider that includes untracked files so the new file is captured.
     let provider = create_provider_with_untracked(work_dir.path());
 
-    let repo_path = std::fs::canonicalize(repo_dir.path()).unwrap();
-    let repo_str = repo_path.to_str().unwrap().to_string();
+    let repo_str = canonical_repo_key(repo_dir.path());
 
     // Add uncommitted changes:
     // 1. Modify an existing tracked file.
@@ -270,8 +287,7 @@ async fn test_cli_starting_points_capture_excludes_configured_paths() {
     // exclude gitignored paths from the snapshot.
     let provider = create_provider(work_dir.path());
 
-    let repo_path = std::fs::canonicalize(repo_dir.path()).unwrap();
-    let repo_str = repo_path.to_str().unwrap().to_string();
+    let repo_str = canonical_repo_key(repo_dir.path());
 
     // Add a .gitignore that excludes `target/` and `*.log` files.
     std::fs::write(repo_dir.path().join(".gitignore"), "target/\n*.log\n").unwrap();
@@ -332,5 +348,106 @@ async fn test_cli_starting_points_capture_excludes_configured_paths() {
     assert!(
         !workspace.exec_path.join("build.log").exists(),
         "build.log should be excluded by .gitignore"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: The repo_url key does not depend on how the repository was named
+// ---------------------------------------------------------------------------
+
+/// Restores the process working directory when dropped, so a test that has to
+/// exercise the "no `--repo`" branch cannot leak its `cd` into anything else.
+struct CurrentDirGuard {
+    previous: std::path::PathBuf,
+}
+
+impl CurrentDirGuard {
+    fn enter(path: &Path) -> Self {
+        let previous = std::env::current_dir().expect("read current dir");
+        std::env::set_current_dir(path).expect("set current dir");
+        Self { previous }
+    }
+}
+
+impl Drop for CurrentDirGuard {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.previous);
+    }
+}
+
+/// `ah starting-points capture` must record the SAME `repo_url` key whether
+/// the workspace was named with `--repo <path>` or inherited from the current
+/// directory.
+///
+/// This is the Windows regression. `--repo` went through
+/// `std::fs::canonicalize`, which returns the *verbatim* extended-length
+/// spelling `\\?\C:\…`, while the no-argument branch used
+/// `std::env::current_dir()`, which does not. `repo_url` is compared with `=`
+/// by the starting-point store, so the two spellings named two different
+/// repositories: a capture made one way could never be listed — or resolved by
+/// `ah agent start --from-snapshot dirty` — the other way.
+///
+/// On Unix both spellings were already identical (`dunce::canonicalize` is
+/// `std::fs::canonicalize` there), so this is a cheap invariant guard on Linux
+/// and macOS and a real regression guard on Windows. The `--repo` argument is
+/// deliberately the RAW temp-dir path rather than a pre-canonicalized one, so
+/// the command has to do the resolution itself.
+#[tokio::test]
+async fn test_cli_starting_points_capture_key_is_independent_of_how_repo_is_named() {
+    let (repo_dir, _commit) = create_test_repo();
+    let work_dir = TempDir::new().unwrap();
+    let provider = create_provider(work_dir.path());
+
+    let expected_key = canonical_repo_key(repo_dir.path());
+
+    // (a) Name the repository explicitly, with the un-canonicalized path.
+    let explicit = CaptureArgs {
+        repo: Some(repo_dir.path().to_str().unwrap().to_string()),
+        label: Some("explicit-path".to_string()),
+        json: false,
+    };
+    let sp_explicit = explicit
+        .run_with_provider(&provider)
+        .await
+        .expect("capture with an explicit --repo should succeed");
+
+    // (b) Name it implicitly, by being inside it.
+    let sp_cwd = {
+        let _cwd = CurrentDirGuard::enter(repo_dir.path());
+        let implicit = CaptureArgs {
+            repo: None,
+            label: Some("current-dir".to_string()),
+            json: false,
+        };
+        implicit
+            .run_with_provider(&provider)
+            .await
+            .expect("capture from the current directory should succeed")
+    };
+
+    assert_eq!(
+        sp_explicit.repo_url, sp_cwd.repo_url,
+        "`--repo <path>` and the current directory must produce the same repo_url key"
+    );
+    assert_eq!(
+        sp_explicit.repo_url, expected_key,
+        "the recorded repo_url must be the canonical, non-verbatim repository path"
+    );
+
+    // And the key must actually resolve both records back out of the store.
+    let listed = provider.list(&expected_key).await.expect("list by repo key");
+    assert!(
+        !listed.is_empty(),
+        "captures must be findable under the canonical repo_url key"
+    );
+    for sp in &listed {
+        assert_eq!(
+            sp.repo_url, expected_key,
+            "every record listed under the canonical key must carry that key"
+        );
+    }
+    assert!(
+        listed.iter().any(|sp| sp.id == sp_cwd.id),
+        "the capture made from the current directory must be findable under the canonical key"
     );
 }

@@ -112,6 +112,25 @@ fn create_provider(temp_base: &Path) -> HostFsStartingPointProvider {
     HostFsStartingPointProvider::new(Box::new(git))
 }
 
+/// The `repo_url` key `ah starting-points create` is expected to record for
+/// `path`.
+///
+/// `dunce::canonicalize` is used as an INDEPENDENT ORACLE rather than calling
+/// the product's own `canonical_repo_key`: it performs the same resolution as
+/// `std::fs::canonicalize` and then strips the Windows `\\?\` verbatim prefix,
+/// so the assertion still pins an exact string and is not tautological. On
+/// non-Windows targets it is a re-export of `std::fs::canonicalize`, so this
+/// is byte-identical to what the tests asserted before.
+fn canonical_repo_key(path: &Path) -> String {
+    let canonical = dunce::canonicalize(path).expect("canonicalize repo path");
+    assert!(
+        !canonical.to_string_lossy().starts_with(r"\\?\"),
+        "the repo_url key must never carry a Windows verbatim prefix, got {}",
+        canonical.display()
+    );
+    canonical.to_str().expect("repo path is valid UTF-8").to_string()
+}
+
 // ---------------------------------------------------------------------------
 // Test 1: Create starting point from HEAD
 // ---------------------------------------------------------------------------
@@ -137,7 +156,7 @@ async fn test_cli_starting_points_create_head() {
     args.run_with_provider(&provider).await.unwrap();
 
     // The provider should have both a CleanClone and a CleanBuild.
-    let repo_str = std::fs::canonicalize(repo_dir.path()).unwrap().to_str().unwrap().to_string();
+    let repo_str = canonical_repo_key(repo_dir.path());
     let all = provider.list(&repo_str).await.unwrap();
     assert_eq!(all.len(), 2, "should have CleanClone + CleanBuild");
 
@@ -180,7 +199,7 @@ async fn test_cli_starting_points_create_specific_commit() {
 
     args.run_with_provider(&provider).await.unwrap();
 
-    let repo_str = std::fs::canonicalize(repo_dir.path()).unwrap().to_str().unwrap().to_string();
+    let repo_str = canonical_repo_key(repo_dir.path());
     let all = provider.list(&repo_str).await.unwrap();
     assert_eq!(all.len(), 1);
     assert_eq!(
@@ -213,7 +232,7 @@ async fn test_cli_starting_points_create_clone_only() {
 
     args.run_with_provider(&provider).await.unwrap();
 
-    let repo_str = std::fs::canonicalize(repo_dir.path()).unwrap().to_str().unwrap().to_string();
+    let repo_str = canonical_repo_key(repo_dir.path());
     let all = provider.list(&repo_str).await.unwrap();
     assert_eq!(
         all.len(),
@@ -261,7 +280,7 @@ async fn test_cli_starting_points_create_rebuild() {
 
     args.run_with_provider(&provider).await.unwrap();
 
-    let repo_str = std::fs::canonicalize(repo_dir.path()).unwrap().to_str().unwrap().to_string();
+    let repo_str = canonical_repo_key(repo_dir.path());
     let all = provider.list(&repo_str).await.unwrap();
     assert_eq!(
         all.len(),
@@ -309,7 +328,7 @@ async fn test_cli_starting_points_create_with_build() {
 
     args.run_with_provider(&provider).await.unwrap();
 
-    let repo_str = std::fs::canonicalize(repo_dir.path()).unwrap().to_str().unwrap().to_string();
+    let repo_str = canonical_repo_key(repo_dir.path());
 
     // Find both starting points. The pristine baseline must not gain the
     // ignored artifact merely because clean builds require a complete
@@ -371,7 +390,7 @@ async fn test_cli_starting_points_create_advance_incremental() {
     let (repo_dir, commit_a) = create_test_repo();
     let work_dir = TempDir::new().unwrap();
     let provider = create_provider(work_dir.path());
-    let repo_str = std::fs::canonicalize(repo_dir.path()).unwrap().to_str().unwrap().to_string();
+    let repo_str = canonical_repo_key(repo_dir.path());
 
     // Create starting point for commit A (clone only to keep it fast).
     let args_a = CreateArgs {
@@ -434,7 +453,7 @@ async fn test_cli_starting_points_create_advance_clean_rebuild() {
     let (repo_dir, commit_a) = create_test_repo();
     let work_dir = TempDir::new().unwrap();
     let provider = create_provider(work_dir.path());
-    let repo_str = std::fs::canonicalize(repo_dir.path()).unwrap().to_str().unwrap().to_string();
+    let repo_str = canonical_repo_key(repo_dir.path());
 
     // Create starting point for commit A with --rebuild.
     let args_a = CreateArgs {
@@ -521,7 +540,7 @@ async fn test_cli_starting_points_create_build_failure() {
 
     // The clean clone may have been created before the build failure, but
     // no CleanBuild starting point should exist.
-    let repo_str = std::fs::canonicalize(repo_dir.path()).unwrap().to_str().unwrap().to_string();
+    let repo_str = canonical_repo_key(repo_dir.path());
     let all = provider.list(&repo_str).await.unwrap();
 
     // The CleanClone was created before the build step, so it should still exist.

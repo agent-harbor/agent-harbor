@@ -110,6 +110,25 @@ fn create_provider(temp_base: &Path) -> HostFsStartingPointProvider {
     HostFsStartingPointProvider::new(Box::new(git))
 }
 
+/// The `repo_url` key the starting-point commands are expected to record for
+/// `path`.
+///
+/// `dunce::canonicalize` is used as an INDEPENDENT ORACLE rather than calling
+/// the product's own `canonical_repo_key`: it performs the same resolution as
+/// `std::fs::canonicalize` and then strips the Windows `\\?\` verbatim prefix,
+/// so the assertion still pins an exact string and is not tautological. On
+/// non-Windows targets it is a re-export of `std::fs::canonicalize`, so this
+/// is byte-identical to what the tests asserted before.
+fn canonical_repo_key(path: &Path) -> String {
+    let canonical = dunce::canonicalize(path).expect("canonicalize repo path");
+    assert!(
+        !canonical.to_string_lossy().starts_with(r"\\?\"),
+        "the repo_url key must never carry a Windows verbatim prefix, got {}",
+        canonical.display()
+    );
+    canonical.to_str().expect("repo path is valid UTF-8").to_string()
+}
+
 // ---------------------------------------------------------------------------
 // Test 1: Delete an existing starting point
 // ---------------------------------------------------------------------------
@@ -122,7 +141,7 @@ async fn test_cli_starting_points_delete() {
     let (repo_dir, commit) = create_test_repo();
     let work_dir = TempDir::new().unwrap();
     let provider = create_provider(work_dir.path());
-    let repo_str = std::fs::canonicalize(repo_dir.path()).unwrap().to_str().unwrap().to_string();
+    let repo_str = canonical_repo_key(repo_dir.path());
 
     // Create a clean clone starting point.
     let sp = provider
@@ -175,7 +194,7 @@ async fn test_cli_starting_points_delete_json_output() {
     let (repo_dir, commit) = create_test_repo();
     let work_dir = TempDir::new().unwrap();
     let provider = create_provider(work_dir.path());
-    let repo_str = std::fs::canonicalize(repo_dir.path()).unwrap().to_str().unwrap().to_string();
+    let repo_str = canonical_repo_key(repo_dir.path());
 
     // Create a clean clone starting point.
     let sp = provider
@@ -269,7 +288,7 @@ async fn test_cli_starting_points_delete_selective() {
     let (repo_dir, commit) = create_test_repo();
     let work_dir = TempDir::new().unwrap();
     let provider = create_provider(work_dir.path());
-    let repo_str = std::fs::canonicalize(repo_dir.path()).unwrap().to_str().unwrap().to_string();
+    let repo_str = canonical_repo_key(repo_dir.path());
 
     // Create two starting points: clone and build.
     let clone_sp = provider
