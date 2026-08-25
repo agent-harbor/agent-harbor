@@ -75,10 +75,10 @@ export const Footer = () => {
 
     const created = await createDraft({
       prompt: '',
-      repo: { mode: 'git', url: '', branch: 'main' },
+      repo: { mode: 'none' },
       agents: [],
-      runtime: { type: 'devcontainer' },
-      delivery: { mode: 'pr' },
+      runtime: { type: 'local' },
+      delivery: { mode: 'patch' },
     });
 
     if (!import.meta.env.PROD) {

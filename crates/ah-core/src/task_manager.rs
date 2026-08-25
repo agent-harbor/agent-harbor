@@ -55,12 +55,12 @@
 //! execution details and returns a result that the ViewModel can translate
 //! into domain messages for the Model.
 
-use ah_domain_types::AgentSoftware;
 use ah_domain_types::McpServerConfig;
 use ah_domain_types::SplitMode;
 use ah_domain_types::{
     AgentChoice, AgentOutputConfig, LogLevel, TaskExecution, TaskInfo, TaskState, ToolStatus,
 };
+use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::models::DraftRecord;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -69,6 +69,37 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
 use tracing::debug;
+
+pub(crate) fn agent_choices_from_persisted_draft(raw: &str) -> Result<Vec<AgentChoice>, String> {
+    match ah_rest_api_contract::decode_persisted_draft(raw)? {
+        ah_rest_api_contract::PersistedDraftModels::Legacy(agents) => Ok(agents),
+        ah_rest_api_contract::PersistedDraftModels::Draft(draft) => draft
+            .agents
+            .into_iter()
+            .map(|agent| {
+                let software =
+                    AgentSoftware::from_str_flexible(&agent.agent_type).ok_or_else(|| {
+                        format!(
+                            "unknown agent type in persisted draft: {}",
+                            agent.agent_type
+                        )
+                    })?;
+                Ok(AgentChoice {
+                    agent: AgentSoftwareBuild {
+                        software,
+                        version: agent.version,
+                    },
+                    model: String::new(),
+                    count: agent.instances,
+                    settings: Default::default(),
+                    display_name: None,
+                    acp_stdio_launch_command: None,
+                    tier: None,
+                })
+            })
+            .collect(),
+    }
+}
 
 /// Result of a draft task save operation
 // WHY: Serialize/Deserialize required so the daemon control-plane RPC
@@ -380,8 +411,7 @@ impl TaskLaunchParams {
     ///
     /// This is useful for resuming draft tasks.
     pub fn from_draft(draft: &DraftRecord) -> Result<Self, String> {
-        let models: Vec<AgentChoice> = serde_json::from_str(&draft.models)
-            .map_err(|e| format!("Invalid models JSON in draft: {}", e))?;
+        let models = agent_choices_from_persisted_draft(&draft.models)?;
 
         // Use the first model as the primary model
         let _model = models.first().ok_or_else(|| "No models found in draft".to_string())?;
@@ -1828,5 +1858,41 @@ pub trait TaskManager: Send + Sync {
     /// task managers typically return an empty list.
     fn launch_commands(&self, _params: &TaskLaunchParams) -> Vec<TaskLaunchCommand> {
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod persisted_draft_tests {
+    use super::*;
+
+    #[test]
+    fn persisted_draft_decoder_accepts_legacy_and_maps_versioned_agents() {
+        assert!(
+            agent_choices_from_persisted_draft("[]")
+                .expect("legacy empty agent list")
+                .is_empty()
+        );
+
+        let agents = agent_choices_from_persisted_draft(
+            r#"{"format":"agent-harbor-rest-draft-v1","draft":{"prompt":"ship it","repo":{"mode":"git","url":"https://github.com/agent-harbor/main.git","branch":"main"},"agents":[{"type":"codex","version":"latest","instances":2}],"runtime":{"type":"devcontainer"},"delivery":{"mode":"pr"}}}"#,
+        )
+        .expect("versioned draft agents");
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].agent.software, AgentSoftware::Codex);
+        assert_eq!(agents[0].agent.version, "latest");
+        assert_eq!(agents[0].count, 2);
+    }
+
+    #[test]
+    fn persisted_draft_decoder_fails_closed_for_unknown_agents_and_malformed_values() {
+        assert!(
+            agent_choices_from_persisted_draft(
+                r#"{"format":"agent-harbor-rest-draft-v1","draft":{"prompt":"","repo":{"mode":"none"},"agents":[{"type":"not-a-real-agent","version":"latest","instances":1}],"runtime":{"type":"local"},"delivery":{"mode":"patch"}}}"#,
+            )
+            .expect_err("unknown agent type must fail")
+            .contains("unknown agent type")
+        );
+        assert!(agent_choices_from_persisted_draft("{}").is_err());
+        assert!(agent_choices_from_persisted_draft("not-json").is_err());
     }
 }
