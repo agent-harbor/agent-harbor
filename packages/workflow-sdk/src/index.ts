@@ -6,6 +6,7 @@
 import { Command, Option } from 'commander';
 
 export * from './args.js';
+export * from './conformance.js';
 export * from './features.js';
 export * from './guardrails.js';
 export * from './ledger.js';

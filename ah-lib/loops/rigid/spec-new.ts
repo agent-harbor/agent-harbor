@@ -18,7 +18,13 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { deriveProjectName, ledgerDirForDomain } from '@agent-harbor/workflow-sdk';
+import {
+  assertGeneratedSpec,
+  deriveProjectName,
+  ledgerDirForDomain,
+  validateGeneratedSpec,
+  formatConformanceIssues,
+} from '@agent-harbor/workflow-sdk';
 import {
   emitDryRunPrompt,
   emitRunScript,
@@ -138,7 +144,25 @@ function generateSpecIndex(
   ].join('\n');
 }
 
-/** Generate one document and write it, returning its content. */
+/** The suffix a refused document is parked under, beside where it would have gone. */
+export const REJECTED_SUFFIX = '.rejected';
+
+/**
+ * Generate one document, check it conforms, and write it.
+ *
+ * The conformance check happens BEFORE the write, and that ordering is the
+ * whole point. `generateDocument` used to write `result.content` verbatim with
+ * zero structural checks of any kind, so a provider refusal, a truncated
+ * stream, an answer that echoed the prompt back, or a whole document wrapped in
+ * a code fence all landed on disk as `PRD.md` — and the first thing that
+ * noticed was whoever read it next, or the refinement campaign that spent a
+ * round trying to review a file containing the word "Sorry".
+ *
+ * A refused document is parked at `<file>.rejected` rather than discarded. The
+ * evidence is what an operator needs to decide whether to re-run or reword, and
+ * a failure that leaves nothing behind teaches nobody anything. What must not
+ * happen is that it lands under the name the rest of the suite refers to.
+ */
 async function generateDocument(
   file: string,
   prompt: string,
@@ -152,6 +176,19 @@ async function generateDocument(
 
   const target = path.join(projectDir, file);
   fs.mkdirSync(path.dirname(target), { recursive: true });
+
+  const issues = validateGeneratedSpec(file, result.content);
+  const warnings = issues.filter(issue => issue.severity === 'warning');
+  if (issues.some(issue => issue.severity === 'error')) {
+    const parked = `${target}${REJECTED_SUFFIX}`;
+    fs.writeFileSync(parked, result.content, 'utf8');
+    console.error(`  REFUSED: ${file} does not conform; the answer is parked at ${parked}`);
+    assertGeneratedSpec(file, result.content);
+  }
+  if (warnings.length > 0) {
+    console.warn(`  ${file} conforms, with notes:\n${formatConformanceIssues(warnings)}`);
+  }
+
   fs.writeFileSync(target, result.content, 'utf8');
   console.log(`  Created: ${target}`);
   return result.content;
@@ -170,7 +207,13 @@ export async function executeLoop(deps: LoopDeps = defaultDeps, argv?: string[])
   }
 
   const projectName = flagString(args, 'project-name', deriveProjectName(description));
-  const outputDir = flagString(args, 'output-dir', 'specs');
+  // `specs/Public/<Project>/`, the layout `specs/Public/CLI.md`,
+  // `ah-lib/specs/Feature-Catalog.md` and `ah plan`'s own `--directory` default
+  // all describe. It used to be `specs/`, so three specs described a layout no
+  // command produced; M2 and M3 both recorded the gap and neither closed it
+  // because the two halves are one decision. This is that decision, applied to
+  // `ah research` in the same change.
+  const outputDir = flagString(args, 'output-dir', path.join('specs', 'Public'));
   const projectDir = path.resolve(outputDir, projectName);
   const featuresDir = flagOptional(args, 'from-features');
   const featureContext = readContextDir(featuresDir, { extensions: ['.org', '.md'] });

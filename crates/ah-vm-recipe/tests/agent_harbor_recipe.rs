@@ -21,17 +21,31 @@
 
 use std::{
     any::Any,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
-    io::Write,
+    fs::File,
+    io::{Read, Write},
     os::unix::{fs::PermissionsExt, net::UnixListener},
     panic::{AssertUnwindSafe, catch_unwind},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use ah_vm_recipe::{BaseKind, CacheInputs, ExprContext, Recipe, compute_cache_key};
+use flate2::read::MultiGzDecoder;
+use tar::Archive;
+
+const OVERLAY2_MAX_DEPTH: u64 = 128;
+const DOCKER_RUNNABLE_IMAGE_MAX_LAYERS: u64 = 125;
+const NIXOS_LAYER2_MAX_LAYERS: u64 = 48;
+const NIXOS_DOWNSTREAM_LAYER_RESERVE: u64 =
+    DOCKER_RUNNABLE_IMAGE_MAX_LAYERS - NIXOS_LAYER2_MAX_LAYERS;
+const LAYER2_MAX_LABEL: &str = "com.agent-harbor.layer-budget.layer2-max-layers";
+const DOWNSTREAM_RESERVE_LABEL: &str = "com.agent-harbor.layer-budget.downstream-reserved-layers";
+const SUPPORTED_DEPTH_LABEL: &str = "com.agent-harbor.layer-budget.supported-image-max-layers";
+const OVERLAY2_DEPTH_LABEL: &str = "com.agent-harbor.layer-budget.overlay2-max-depth";
+const MAX_ARCHIVE_JSON_BYTES: u64 = 16 * 1024 * 1024;
 
 const REQUIRED_REVIEW_DEVSHELL_TOOLS: &[&str] = &[
     "codex",
@@ -147,6 +161,106 @@ fn docker_run_block_containing(dockerfile: &str, needle: &str, source: &Path) ->
             )
         })
         .to_owned()
+}
+
+fn append_command_output(
+    log: &mut Vec<u8>,
+    label: &str,
+    command: &mut Command,
+) -> anyhow::Result<std::process::Output> {
+    writeln!(log, "\ncommand[{label}]={command:?}")?;
+    let output = command
+        .output()
+        .map_err(|error| anyhow::anyhow!("failed to execute {label}: {error}"))?;
+    writeln!(log, "status[{label}]={}", output.status)?;
+    writeln!(log, "stdout[{label}]:")?;
+    log.extend_from_slice(&output.stdout);
+    writeln!(log, "stderr[{label}]:")?;
+    log.extend_from_slice(&output.stderr);
+    anyhow::ensure!(
+        output.status.success(),
+        "{label} failed with {}",
+        output.status
+    );
+    Ok(output)
+}
+
+#[derive(Debug)]
+struct LayeredArchiveMember {
+    size: u64,
+    is_regular_file: bool,
+}
+
+struct LayeredArchiveIndex {
+    members: BTreeMap<String, LayeredArchiveMember>,
+    top_level_json: BTreeMap<String, Vec<u8>>,
+}
+
+fn validated_archive_member_name(path: &Path) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        !path.as_os_str().is_empty(),
+        "archive member name was empty"
+    );
+    anyhow::ensure!(
+        !path.is_absolute(),
+        "archive member path was absolute: {path:?}"
+    );
+    anyhow::ensure!(
+        path.components().all(|component| matches!(component, Component::Normal(_))),
+        "archive member path was not a normalized relative path: {path:?}"
+    );
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("archive member name was not UTF-8: {path:?}"))
+}
+
+fn read_layered_archive_index(
+    archive_path: &Path,
+    log: &mut Vec<u8>,
+) -> anyhow::Result<LayeredArchiveIndex> {
+    let file = File::open(archive_path)?;
+    let decoder = MultiGzDecoder::new(file);
+    let mut archive = Archive::new(decoder);
+    let mut members = BTreeMap::new();
+    let mut top_level_json = BTreeMap::new();
+    let mut entries_seen = 0_u64;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        entries_seen += 1;
+        let path = entry.path()?.into_owned();
+        let member_name = validated_archive_member_name(&path)?;
+        let member = LayeredArchiveMember {
+            size: entry.size(),
+            is_regular_file: entry.header().entry_type().is_file(),
+        };
+        anyhow::ensure!(
+            members.insert(member_name.clone(), member).is_none(),
+            "archive contained duplicate member {member_name}"
+        );
+        if path.components().count() == 1 && path.extension().is_some_and(|ext| ext == "json") {
+            anyhow::ensure!(
+                entry.size() <= MAX_ARCHIVE_JSON_BYTES,
+                "archive JSON member {member_name} exceeded the {MAX_ARCHIVE_JSON_BYTES}-byte limit"
+            );
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes)?;
+            top_level_json.insert(member_name, bytes);
+        }
+    }
+    // tar terminates at its zero blocks; explicitly drain the gzip stream so
+    // its trailer and any concatenated members are checksum-validated too.
+    let mut decoder = archive.into_inner();
+    std::io::copy(&mut decoder, &mut std::io::sink())?;
+    writeln!(log, "archive-entries={entries_seen}")?;
+    writeln!(
+        log,
+        "archive-top-level-json={:?}",
+        top_level_json.keys().collect::<Vec<_>>()
+    )?;
+    Ok(LayeredArchiveIndex {
+        members,
+        top_level_json,
+    })
 }
 
 struct AhTestGuestResourceProfile {
@@ -5863,6 +5977,140 @@ fn production_devcontainer_and_ubuntu_images_normalize_fuse_allow_other() {
             log.display()
         );
     }
+}
+
+#[test]
+fn nixos_layer2_shipped_archive_obeys_declared_oci_layer_budget() {
+    run_logged_dependency_recipe_test("nixos-layer2-shipped-archive-budget", |log| {
+        let repo = repo_root();
+        let system = match std::env::consts::ARCH {
+            "x86_64" => "x86_64-linux",
+            "aarch64" => "aarch64-linux",
+            architecture => {
+                anyhow::bail!("unsupported SC28 Layer-2 test architecture: {architecture}")
+            }
+        };
+        let output = append_command_output(
+            log,
+            "build shipped Layer-2 archive",
+            Command::new("nix")
+                .args([
+                    "build",
+                    "--accept-flake-config",
+                    "--no-link",
+                    "--print-out-paths",
+                    &format!(".#packages.{system}.ah-devcontainer-nixos-base"),
+                ])
+                .current_dir(&repo),
+        )?;
+        let archive_path = PathBuf::from(String::from_utf8(output.stdout)?.trim());
+        anyhow::ensure!(
+            archive_path.is_absolute() && archive_path.is_file(),
+            "Nix returned an invalid Layer-2 archive path: {}",
+            archive_path.display()
+        );
+        let archive_size = fs::metadata(&archive_path)?.len();
+        writeln!(
+            log,
+            "archive-path={} archive-size={archive_size}",
+            archive_path.display()
+        )?;
+
+        let archive = read_layered_archive_index(&archive_path, log)?;
+        let manifest_member = archive
+            .members
+            .get("manifest.json")
+            .ok_or_else(|| anyhow::anyhow!("Layer-2 archive omitted manifest.json"))?;
+        anyhow::ensure!(
+            manifest_member.is_regular_file,
+            "Layer-2 archive manifest.json was not a regular file"
+        );
+        let manifest_bytes = archive
+            .top_level_json
+            .get("manifest.json")
+            .ok_or_else(|| anyhow::anyhow!("Layer-2 archive omitted manifest.json"))?;
+        let manifest: serde_json::Value = serde_json::from_slice(manifest_bytes)?;
+        let image = manifest
+            .as_array()
+            .and_then(|images| (images.len() == 1).then(|| &images[0]))
+            .ok_or_else(|| anyhow::anyhow!("Layer-2 archive must contain exactly one image"))?;
+        let layers = image["Layers"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("Layer-2 manifest Layers was not an array"))?;
+        let config_name = image["Config"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Layer-2 manifest Config was not a string"))?;
+        let validated_config_name = validated_archive_member_name(Path::new(config_name))?;
+        anyhow::ensure!(
+            validated_config_name == config_name
+                && Path::new(config_name).components().count() == 1,
+            "Layer-2 manifest Config was not a normalized top-level member: {config_name}"
+        );
+        let config_member = archive.members.get(config_name).ok_or_else(|| {
+            anyhow::anyhow!("Layer-2 archive omitted manifest config {config_name}")
+        })?;
+        anyhow::ensure!(
+            config_member.is_regular_file && config_member.size > 0,
+            "Layer-2 manifest config {config_name} was not a non-empty regular file"
+        );
+        let config_bytes = archive.top_level_json.get(config_name).ok_or_else(|| {
+            anyhow::anyhow!("Layer-2 archive did not parse manifest config {config_name} as JSON")
+        })?;
+        let config: serde_json::Value = serde_json::from_slice(config_bytes)?;
+        let labels = config["config"]["Labels"]
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("Layer-2 image config Labels was not an object"))?;
+        writeln!(log, "manifest-layer-count={}", layers.len())?;
+        writeln!(log, "image-config={config_name}")?;
+        writeln!(
+            log,
+            "layer-budget-labels={}",
+            serde_json::to_string(labels)?
+        )?;
+
+        let mut unique_layers = BTreeSet::new();
+        for layer in layers {
+            let layer_name = layer
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("Layer-2 manifest layer was not a string"))?;
+            let validated_layer_name = validated_archive_member_name(Path::new(layer_name))?;
+            anyhow::ensure!(
+                validated_layer_name == layer_name,
+                "Layer-2 manifest layer was not a normalized archive member: {layer_name}"
+            );
+            anyhow::ensure!(
+                unique_layers.insert(layer_name),
+                "Layer-2 manifest referenced duplicate layer {layer_name}"
+            );
+            let member = archive.members.get(layer_name).ok_or_else(|| {
+                anyhow::anyhow!("Layer-2 archive omitted manifest layer {layer_name}")
+            })?;
+            anyhow::ensure!(
+                member.is_regular_file && member.size > 0,
+                "Layer-2 manifest layer {layer_name} was not a non-empty regular file"
+            );
+        }
+
+        anyhow::ensure!(
+            layers.len() as u64 <= NIXOS_LAYER2_MAX_LAYERS,
+            "shipped Layer-2 archive has {} layers, exceeding its {NIXOS_LAYER2_MAX_LAYERS}-layer budget",
+            layers.len()
+        );
+        for (name, expected) in [
+            (LAYER2_MAX_LABEL, NIXOS_LAYER2_MAX_LAYERS),
+            (DOWNSTREAM_RESERVE_LABEL, NIXOS_DOWNSTREAM_LAYER_RESERVE),
+            (SUPPORTED_DEPTH_LABEL, DOCKER_RUNNABLE_IMAGE_MAX_LAYERS),
+            (OVERLAY2_DEPTH_LABEL, OVERLAY2_MAX_DEPTH),
+        ] {
+            let expected = expected.to_string();
+            anyhow::ensure!(
+                labels.get(name).and_then(serde_json::Value::as_str) == Some(expected.as_str()),
+                "shipped Layer-2 archive label {name} must declare {expected}, got {:?}",
+                labels.get(name)
+            );
+        }
+        Ok(())
+    });
 }
 
 #[test]

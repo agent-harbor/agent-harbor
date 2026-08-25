@@ -41,6 +41,12 @@ Each feature is a small Emacs Org-mode file with the following structure:
   - `:depends_on:` -- space-separated feature file basenames (without `.org`)
   - `:milestone:` -- milestone ID this feature is assigned to (optional)
   - `:estimated_effort:` -- rough effort estimate (optional)
+  - `:reported_by:` -- space-separated provider names that surfaced this feature
+    during the discovery sweep (optional; written by `ah research`, absent on a
+    hand-written file). A feature one provider of four found is a different
+    finding from one all four found, and by the time a planner reads the file
+    the sweep is over — so the attribution has to live in the file. See
+    §"How a catalog is produced" below.
 - A **short description** paragraph after the properties drawer (**max 280 characters** — one concise paragraph summarizing what the feature does and why)
 - `* Acceptance Criteria` section with checklist items (**5-10 items**, each **max 120 characters**)
 - `* Technical Description` section (optional) — free-form technical content with no length limit.
@@ -146,6 +152,11 @@ The index contains:
 1. A summary table of all features with columns for name, status, priority, complexity, and dependencies
 2. A text representation of the dependency graph showing the topological ordering
 3. Statistics (total features, features by status, features by priority)
+4. A `* Discovery Sweep` section when the catalog came from `ah research`: how
+   many providers were asked, which of them the catalog is built on, which were
+   absent and why, and every cross-provider contradiction with the value carried
+   and the rule that chose it. When there were none it says so — "checked and
+   found none" must not read the same as "never checked".
 
 Agents and tooling should never manually edit `Feature-Index.org`; it is always derived from the individual feature files.
 
@@ -155,18 +166,37 @@ A Feature Catalog is the output of the discovery phase, and `ah research` is the
 command that produces it. Nothing in this format is meant to be typed by hand
 first — the workflow is discover, then refine, then plan against it.
 
-| Step        | Command                             | What it does to the catalog                                                          |
-| ----------- | ----------------------------------- | ------------------------------------------------------------------------------------ |
-| Discover    | `ah research "<project idea>"`      | Writes one `.org` file per discovered feature, plus `Feature-Index.org`                |
-| Expand      | `ah research --iterations N`        | Re-asks for what the previous pass missed; `mergeFeatures` keeps the earlier entry     |
-| Refine      | `ah research refine`                | Runs the completeness campaign over the catalog to its coverage gate                   |
-| Consolidate | `ah research consolidate`           | Dedup / merge / split, and resolve contradictions across feature files                 |
-| Inspect     | `ah research status`                | Renders the coverage ledger — how far the completeness campaign has got                |
-| Consume     | `ah spec --from-features <DIR>`     | Feeds the catalog into specification generation                                        |
-|             | `ah plan --from-features <DIR>`     | Feeds it into milestone planning, gated on the completeness verdict                    |
+| Step        | Command                         | What it does to the catalog                                                           |
+| ----------- | ------------------------------- | ------------------------------------------------------------------------------------- |
+| Discover    | `ah research "<project idea>"`  | Writes one `.org` file per discovered feature, plus `Feature-Index.org`               |
+| Expand      | `ah research --iterations N`    | Re-asks for what the previous pass missed; `consolidateSweep` keeps the earlier entry |
+| Refine      | `ah research refine`            | Runs the completeness campaign over the catalog to its coverage gate                  |
+| Consolidate | `ah research consolidate`       | Dedup / merge / split, and resolve contradictions across feature files                |
+| Inspect     | `ah research status`            | Renders the coverage ledger — how far the completeness campaign has got               |
+| Consume     | `ah spec --from-features <DIR>` | Feeds the catalog into specification generation                                       |
+|             | `ah plan --from-features <DIR>` | Feeds it into milestone planning, gated on the completeness verdict                   |
 
-Two properties of that pipeline matter to anyone reading a generated catalog:
+Three properties of that pipeline matter to anyone reading a generated catalog:
 
+- **A discovery pass is a SWEEP, and every provider's answer is in the
+  catalog.** Discovery fans out to every configured provider and consolidates
+  all of the answers: the union of the features found, deduped on the
+  kebab-cased name, each one carrying `:reported_by:`. It does not take the
+  first answer and discard the rest — the multi-modal sweep exists because each
+  provider is blind to what the others surface, so a run that used one of four
+  answers would be reporting breadth it does not have. Two consequences are
+  visible in the output:
+  - **Contradictions are recorded, not resolved silently.** When providers
+    disagree about a feature's `:priority:`, `:complexity:`, `:origin:` or
+    proposal marker, `Feature-Index.org` §"Discovery Sweep" names every position,
+    the providers that held it, the value the catalog carries and the rule that
+    chose it. Differing descriptions are kept side by side under the feature's
+    `* Also described as` heading rather than collapsed. A contested `:origin:`
+    resolves to `agent`: a disputed claim that the developer asked for something
+    does not become binding on a majority vote.
+  - **A provider that failed is named.** A three-of-four sweep is a success, and
+    §"Discovery Sweep" says which one is missing and why. A catalog built on
+    three opinions must not be indistinguishable from one built on four.
 - **`:origin:` is set by the pipeline, not chosen by the writer.** Features the
   developer stated in the project description come back `developer`; everything
   the discovery pass inferred comes back `agent`. That is what makes the

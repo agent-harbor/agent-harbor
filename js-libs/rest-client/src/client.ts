@@ -920,7 +920,53 @@ export class ApiClient {
   // ===========================================================================
 
   /**
-   * Makes an HTTP request to the API.
+   * Applies the authentication transport shared by JSON and raw API calls.
+   *
+   * Browser callers authenticate with the ambient `__Host-ah_session` cookie,
+   * so every request explicitly includes credentials. Mutations also echo the
+   * URL-decoded `__Host-ah_csrf` mirror cookie. In SSR, Node, and CLI contexts
+   * there is no `document.cookie`, so no CSRF header is fabricated and caller-
+   * supplied bearer authentication continues to pass through unchanged.
+   */
+  private async fetchUrl(
+    url: string,
+    options: RequestInit = {},
+    jsonContentType = false,
+  ): Promise<Response> {
+    const method = (options.method ?? 'GET').toUpperCase();
+    const isMutating = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
+    const csrfHeader: Record<string, string> = {};
+    if (isMutating) {
+      const token = readCookie(CSRF_COOKIE_NAME);
+      if (token) {
+        csrfHeader[CSRF_HEADER] = token;
+      }
+    }
+
+    return this.fetchFn(url, {
+      ...options,
+      credentials: 'include',
+      headers: {
+        ...(jsonContentType ? { 'Content-Type': 'application/json' } : {}),
+        ...this.headers,
+        ...options.headers,
+        ...csrfHeader,
+        ...this.activeTeamHeaders(),
+      },
+    });
+  }
+
+  /** Applies the shared transport to one API-relative endpoint. */
+  private async fetchResponse(
+    endpoint: string,
+    options: RequestInit = {},
+    jsonContentType = false,
+  ): Promise<Response> {
+    return this.fetchUrl(`${this.baseUrl}${endpoint}`, options, jsonContentType);
+  }
+
+  /**
+   * Makes an HTTP request to the API and parses a successful JSON response.
    *
    * @param endpoint - API endpoint (e.g., '/tasks')
    * @param options - Fetch options
@@ -928,17 +974,7 @@ export class ApiClient {
    * @throws ApiClientError if the request fails
    */
   private async request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
-    const url = `${this.baseUrl}${endpoint}`;
-
-    const response = await this.fetchFn(url, {
-      ...options,
-      headers: {
-        'Content-Type': 'application/json',
-        ...this.headers,
-        ...this.activeTeamHeaders(),
-        ...options.headers,
-      },
-    });
+    const response = await this.fetchResponse(endpoint, options, true);
 
     if (!response.ok) {
       throw await ApiClientError.fromResponse(response);
@@ -965,16 +1001,7 @@ export class ApiClient {
    * `text/html` and `application/pdf`.
    */
   private async requestRaw(endpoint: string, options: RequestInit = {}): Promise<Response> {
-    const url = `${this.baseUrl}${endpoint}`;
-
-    const response = await this.fetchFn(url, {
-      ...options,
-      headers: {
-        ...this.headers,
-        ...this.activeTeamHeaders(),
-        ...options.headers,
-      },
-    });
+    const response = await this.fetchResponse(endpoint, options);
 
     if (!response.ok) {
       throw await ApiClientError.fromResponse(response);
@@ -984,64 +1011,14 @@ export class ApiClient {
   }
 
   /**
-   * Makes a request as part of the browser cookie-session flow.
+   * Makes an explicitly cookie-session-oriented JSON request.
    *
-   * Differs from {@link request} in two security-relevant ways:
-   *   1. `credentials: 'include'` — so the browser attaches the `__Host-`
-   *      session cookie (and sends the response `Set-Cookie` for login). Without
-   *      this the ambient cookie is never sent/stored cross-fetch.
-   *   2. On mutating verbs it attaches the CSRF token (read from the JS-readable
-   *      `__Host-ah_csrf` mirror cookie) in the `X-CSRF-Token` header so the
-   *      server's synchronizer-token check passes. A cross-site attacker can
-   *      cause the cookie to ride along but cannot read the mirror to forge the
-   *      header (same-origin policy) — which is the whole point of the pattern.
-   *
-   * This is the ONLY auth path the web dashboard uses, ensuring browser JS never
-   * holds a long-lived bearer token.
+   * Kept as a semantic marker for hosted platform methods. The core dashboard
+   * now uses the same transport through {@link request}; maintaining two fetch
+   * implementations previously let core mutations omit the CSRF header.
    */
   private async requestWithCookies<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
-    const url = `${this.baseUrl}${endpoint}`;
-
-    const method = (options.method ?? 'GET').toUpperCase();
-    const isMutating = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
-
-    const csrfHeader: Record<string, string> = {};
-    if (isMutating) {
-      const token = readCookie(CSRF_COOKIE_NAME);
-      if (token) {
-        csrfHeader[CSRF_HEADER] = token;
-      }
-    }
-
-    const response = await this.fetchFn(url, {
-      ...options,
-      // Send + accept the `__Host-` session/CSRF cookies for the cookie-session
-      // model. Same-origin in production (the SPA is served from the same
-      // origin as the API), so this carries the ambient session safely.
-      credentials: 'include',
-      headers: {
-        'Content-Type': 'application/json',
-        ...this.headers,
-        ...csrfHeader,
-        ...this.activeTeamHeaders(),
-        ...options.headers,
-      },
-    });
-
-    if (!response.ok) {
-      throw await ApiClientError.fromResponse(response);
-    }
-
-    if (response.status === 204) {
-      return undefined as T;
-    }
-
-    const text = await response.text();
-    if (text.length === 0) {
-      return undefined as T;
-    }
-
-    return JSON.parse(text) as T;
+    return this.request(endpoint, options);
   }
 
   // ===========================================================================
@@ -2473,13 +2450,7 @@ export class ApiClient {
 
     // Cookie-session raw fetch: include credentials so the session cookie rides
     // along; the CSV endpoint is a safe GET so no CSRF header is required.
-    const response = await this.fetchFn(url, {
-      credentials: 'include',
-      headers: {
-        ...this.headers,
-        ...this.activeTeamHeaders(),
-      },
-    });
+    const response = await this.fetchUrl(url);
 
     if (!response.ok) {
       throw await ApiClientError.fromResponse(response);
@@ -3191,9 +3162,8 @@ export class ApiClient {
       params.set('token', token);
     }
     const suffix = params.toString();
-    const response = await this.fetchFn(
-      `${this.baseUrl}/agentfs/blobs/${encodeURIComponent(algorithm)}/${encodeURIComponent(hash)}${suffix ? `?${suffix}` : ''}`,
-      { headers: { ...this.headers, ...this.activeTeamHeaders() } },
+    const response = await this.fetchResponse(
+      `/agentfs/blobs/${encodeURIComponent(algorithm)}/${encodeURIComponent(hash)}${suffix ? `?${suffix}` : ''}`,
     );
     if (!response.ok) {
       throw await ApiClientError.fromResponse(response);
@@ -3272,8 +3242,8 @@ export class ApiClient {
   }
 
   private async downloadAgentFsAhr(path: string): Promise<AgentFsAhrDocument> {
-    const response = await this.fetchFn(`${this.baseUrl}${path}`, {
-      headers: { ...this.headers, ...this.activeTeamHeaders(), Accept: AHR_CONTENT_TYPE },
+    const response = await this.fetchResponse(path, {
+      headers: { Accept: AHR_CONTENT_TYPE },
     });
     if (!response.ok) {
       throw await ApiClientError.fromResponse(response);
@@ -3430,15 +3400,11 @@ export class ApiClient {
       editor_pid: editorPid.toString(),
       path,
     });
-    const response = await this.fetchFn(
-      `${this.baseUrl}/sessions/${encodeURIComponent(id)}/stash?${params.toString()}`,
+    const response = await this.fetchResponse(
+      `/sessions/${encodeURIComponent(id)}/stash?${params.toString()}`,
       {
         method: 'POST',
-        headers: {
-          ...this.headers,
-          ...this.activeTeamHeaders(),
-          'Content-Type': 'application/octet-stream',
-        },
+        headers: { 'Content-Type': 'application/octet-stream' },
         body: bytes,
       },
     );
@@ -3461,12 +3427,12 @@ export class ApiClient {
       editor_pid: editorPid.toString(),
       path,
     });
-    const headers: Record<string, string> = { ...this.headers, ...this.activeTeamHeaders() };
+    const headers: Record<string, string> = {};
     if (range) {
       headers['Range'] = range;
     }
-    const response = await this.fetchFn(
-      `${this.baseUrl}/sessions/${encodeURIComponent(id)}/stash?${params.toString()}`,
+    const response = await this.fetchResponse(
+      `/sessions/${encodeURIComponent(id)}/stash?${params.toString()}`,
       { headers },
     );
     if (!response.ok && response.status !== 416) {
@@ -3845,12 +3811,12 @@ export class ApiClient {
     path: string,
     range?: string,
   ): Promise<AgentFsBranchFileDocument> {
-    const headers: Record<string, string> = { ...this.headers, ...this.activeTeamHeaders() };
+    const headers: Record<string, string> = {};
     if (range) {
       headers['Range'] = range;
     }
-    const response = await this.fetchFn(
-      `${this.baseUrl}/branches/${encodeURIComponent(id)}/files/${encodeBranchFilePath(path)}`,
+    const response = await this.fetchResponse(
+      `/branches/${encodeURIComponent(id)}/files/${encodeBranchFilePath(path)}`,
       { headers },
     );
     if (!response.ok && response.status !== 416) {
@@ -3965,7 +3931,7 @@ export class ApiClient {
     path: string,
     options?: { range?: string; snapshotId?: string },
   ): Promise<SessionFileDocument> {
-    const headers: Record<string, string> = { ...this.headers, ...this.activeTeamHeaders() };
+    const headers: Record<string, string> = {};
     if (options?.range) {
       headers['Range'] = options.range;
     }
@@ -3974,8 +3940,8 @@ export class ApiClient {
       params.set('snapshotId', options.snapshotId);
     }
     const suffix = params.toString();
-    const response = await this.fetchFn(
-      `${this.baseUrl}/sessions/${encodeURIComponent(id)}/files/content/${encodeBranchFilePath(path)}${suffix ? `?${suffix}` : ''}`,
+    const response = await this.fetchResponse(
+      `/sessions/${encodeURIComponent(id)}/files/content/${encodeBranchFilePath(path)}${suffix ? `?${suffix}` : ''}`,
       { headers },
     );
     if (!response.ok && response.status !== 416) {
@@ -4287,11 +4253,8 @@ export class ApiClient {
    * @returns Screenshot as a Blob
    */
   async getDesktopScreenshot(desktopSessionId: string): Promise<Blob> {
-    const response = await this.fetchFn(
-      `${this.baseUrl}/desktop-sessions/${encodeURIComponent(desktopSessionId)}/screenshot`,
-      {
-        headers: { ...this.headers, ...this.activeTeamHeaders() },
-      },
+    const response = await this.fetchResponse(
+      `/desktop-sessions/${encodeURIComponent(desktopSessionId)}/screenshot`,
     );
     if (!response.ok) {
       throw new ApiClientError(`Failed to get screenshot: ${response.statusText}`, response.status);

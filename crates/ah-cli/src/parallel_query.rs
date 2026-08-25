@@ -261,12 +261,28 @@ fn agent_cli_invocation(
             Some(("codex", args))
         }
         "copilot" => {
+            // `--output-format json` is not a preference, it is the only
+            // channel that returns the model's answer unaltered. Copilot's
+            // default `text` output is MARKDOWN-RENDERED for a human reader:
+            // it rewrites `* Document` (a top-level org heading) into
+            // ` - Document`, joins the lines of a paragraph, and hard-wraps
+            // prose. Every `ah plan --include copilot` therefore wrote a
+            // `.milestones.org` whose three top-level sections had been turned
+            // into list items — a file `ah lint` rejects and no campaign can
+            // execute — and a fenced answer fares no better, because the
+            // renderer indents fenced blocks by one column, which is equally
+            // fatal to org headings. Wrapping the answer is the right thing for
+            // a terminal to do and the wrong thing for a channel the caller
+            // parses; JSONL is the channel GitHub provides for the latter.
+            // `copilot_answer` below reads the `assistant.message` events back.
             let mut args = vec![
                 "--prompt".to_string(),
                 q,
                 "--allow-all-tools".to_string(),
                 "--stream".to_string(),
                 "off".to_string(),
+                "--output-format".to_string(),
+                "json".to_string(),
             ];
             // BYOK mode refuses to start without one; see
             // `AgentLlmEndpoint::model`. The flag is only added when the
@@ -513,7 +529,9 @@ async fn query_agent_cli(question: &str, agent_name: &str, config: &QueryConfig)
         match agent_cli_invocation(agent_name, question, config.agent_llm_endpoint.as_ref()) {
             Some((command, args)) => {
                 let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                run_agent_command(command, &arg_refs, &env, config.timeout_secs).await
+                run_agent_command(command, &arg_refs, &env, config.timeout_secs)
+                    .await
+                    .map(|output| agent_answer(agent_name, output))
             }
             None => {
                 return ProviderResult {
@@ -547,6 +565,55 @@ async fn query_agent_cli(question: &str, agent_name: &str, config: &QueryConfig)
             conversation_id: None,
         },
     }
+}
+
+/// The agent's ANSWER, recovered from whatever its CLI printed.
+///
+/// Every other supported CLI prints the answer and nothing else, so this is the
+/// identity for them. Copilot is asked for JSONL (see `agent_cli_invocation`),
+/// which has to be read back.
+fn agent_answer(agent_name: &str, output: String) -> String {
+    match agent_name {
+        "copilot" => copilot_answer(&output).unwrap_or(output),
+        _ => output,
+    }
+}
+
+/// The assistant text inside copilot's `--output-format json` stream.
+///
+/// The stream is one JSON object per line describing the whole session — MCP
+/// servers loaded, the user message, tool calls, a final `result` with usage.
+/// The answer is the concatenation of the `assistant.message` events' `content`,
+/// and nothing else in the stream belongs in a file the caller is about to
+/// write.
+///
+/// Returns `None` when the stream carries no assistant message at all, so the
+/// caller falls back to the raw output rather than substituting an empty answer:
+/// a format that changed under us must surface as a puzzling answer, not as a
+/// silent, confident empty string.
+fn copilot_answer(output: &str) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for line in output.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if event.get("type").and_then(|value| value.as_str()) != Some("assistant.message") {
+            continue;
+        }
+        if let Some(content) = event.pointer("/data/content").and_then(|value| value.as_str()) {
+            if !content.is_empty() {
+                parts.push(content.to_string());
+            }
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("\n"))
 }
 
 /// Run an agent CLI command and capture its output.
@@ -679,6 +746,54 @@ mod tests {
             args.windows(2).any(|w| w[0] == "--stream" && w[1] == "off"),
             "stream off: {args:?}"
         );
+        // …and the answer is asked for as JSONL. Copilot's `text` output is
+        // rendered markdown, which rewrites a top-level org heading (`* X`)
+        // into a list item and hard-wraps prose — fatal to every generated
+        // `.milestones.org`, and invisible in prose answers, which is how it
+        // survived.
+        assert!(
+            args.windows(2).any(|w| w[0] == "--output-format" && w[1] == "json"),
+            "the machine-readable channel is the only unrendered one: {args:?}"
+        );
+    }
+
+    /// The answer is recovered from copilot's JSONL, and only the answer.
+    ///
+    /// The stream describes the whole session; a caller that wrote it verbatim
+    /// would put the loaded MCP server list and the token usage into the file
+    /// it was generating.
+    #[test]
+    fn the_copilot_answer_is_read_out_of_its_json_stream() {
+        let stream = concat!(
+            r#"{"type":"session.mcp_servers_loaded","data":{"servers":[]}}"#,
+            "\n",
+            r##"{"type":"assistant.message","data":{"content":"#+TITLE: X\n\n* Document\n"}}"##,
+            "\n",
+            r#"{"type":"result","exitCode":0,"usage":{"premiumRequests":0}}"#,
+            "\n",
+        );
+        assert_eq!(
+            agent_answer("copilot", stream.to_string()),
+            "#+TITLE: X\n\n* Document\n"
+        );
+    }
+
+    /// A stream with no assistant message falls back to the raw output.
+    ///
+    /// Substituting an empty string would turn "copilot changed its event
+    /// names" into "the provider answered nothing", which is the same failure
+    /// M30 named: a recoverable format surprise reported as an absent provider.
+    #[test]
+    fn an_unreadable_copilot_stream_is_returned_rather_than_emptied() {
+        let raw = "not json at all\n";
+        assert_eq!(agent_answer("copilot", raw.to_string()), raw);
+    }
+
+    /// Every other agent's stdout IS its answer and must not be touched.
+    #[test]
+    fn a_non_copilot_answer_is_passed_through_unchanged() {
+        let raw = r#"{"type":"assistant.message","data":{"content":"x"}}"#;
+        assert_eq!(agent_answer("claude", raw.to_string()), raw);
     }
 
     // The production credential path: every agent is pinned at the

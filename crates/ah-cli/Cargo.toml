@@ -459,6 +459,7 @@ async-trait = "0.1"
 axum = { version = "0.7", features = ["tokio", "macros"] }
 bytes = "1"
 ci-skip-tracker = { workspace = true }
+dockerfile-parser = { workspace = true }
 # `dunce` (used by tests to compute the expected repo path spelling, avoiding
 # the Windows \\?\ extended-length prefix) now lives in [dependencies], which
 # test targets inherit — see the comment there.

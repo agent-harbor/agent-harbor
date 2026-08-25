@@ -13,6 +13,11 @@
 # template, and each role's timeline entries are its successive turns. Roles
 # hold independent playback cursors, so two phases that run concurrently do not
 # consume each other's answers.
+#
+# The answer below is held to `validateGeneratedSpec('Spec.md', …)` before it is
+# written: `spec-generation.md` asks for requirements, architecture AND API
+# contracts as numbered sections, and a document missing one of them is refused
+# rather than written. It used to stop after "## Requirements".
 
 name: spec-new-quick
 description: Quick mode generates Spec.md and stops
@@ -35,11 +40,42 @@ timeline:
             content: |
               # Task Manager Specification
 
-              ## Overview
+              ## 1. Overview
 
-              A task manager with offline-first sync.
+              A task manager whose edits are made locally first and reconciled
+              with the server whenever the device has a network again.
 
-              ## Requirements
+              ## 2. Product Requirements
 
               - Tasks have a title, a state and an owner.
               - Edits made offline reconcile on reconnect.
+              - A conflicting edit is surfaced to the owner rather than dropped.
+
+              ## 3. Architecture
+
+              A local store is the source of truth for the client; a sync engine
+              replays its journal against the server and resolves conflicts.
+
+              ### Data Model
+
+              `Task(id, title, state, owner, updated_at)` plus a per-device
+              `SyncJournal(entry_id, task_id, op, lamport)`.
+
+              ### Technology Stack
+
+              TypeScript client over SQLite, Rust sync service, PostgreSQL.
+
+              ## 4. API Contracts
+
+              REST over HTTPS, versioned under `/v1`, bearer-token authenticated.
+
+              ### Endpoints
+
+              - `GET /v1/tasks` — list the caller's tasks.
+              - `POST /v1/tasks` — create a task.
+              - `POST /v1/sync` — submit a journal batch and receive the merge.
+
+              ### Error Handling
+
+              Errors are `{ "code": string, "message": string }`; a conflict is
+              `409 sync_conflict` and carries both sides.

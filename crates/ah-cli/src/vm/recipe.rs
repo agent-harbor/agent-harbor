@@ -3344,25 +3344,14 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
     // Layer-3 image. A tag override on the original recipe is not enough:
     // the starting-point stage must run on top of the already-primed
     // project image.
-    let mut sp_recipe = recipe.clone();
-    sp_recipe.base.image = parent_layer.provider_reference.clone();
-    if sp_recipe.base.kind == BaseKind::Vm
-        && !sp_recipe.recipe.output_image_pattern.contains("{tag}")
-    {
-        sp_recipe.recipe.output_image_pattern =
-            format!("{}-{{tag}}", sp_recipe.recipe.output_image_pattern);
-    }
-    sp_recipe.output.tags = vec![tag_suffix.clone()];
-    sp_recipe.output.produce_running_variant = false;
-    sp_recipe.layer3 = StageGroup::default();
-    sp_recipe.layer4 = StageGroup::default();
-    sp_recipe.layer3_source = None;
-    sp_recipe.stages = vec![derived_starting_point_stage_with_host_files(
+    let sp_recipe = derived_starting_point_recipe(
         &recipe,
+        &parent_layer.provider_reference,
+        &tag_suffix,
         mode,
         &resolved_commit,
         starting_point_host_files,
-    )];
+    );
     let sp_recipe_bytes = toml::to_string(&sp_recipe)
         .context("serialize derived starting-point recipe")?
         .into_bytes();
@@ -4656,6 +4645,34 @@ fn starting_point_materialization_key(input: StartingPointMaterializationKeyInpu
     out
 }
 
+fn derived_starting_point_recipe(
+    recipe: &Recipe,
+    parent_image: &str,
+    tag: &str,
+    mode: &str,
+    target_ref: &str,
+    additional_host_files: Vec<StageHostFile>,
+) -> Recipe {
+    let mut derived = recipe.clone();
+    derived.base.image = parent_image.to_string();
+    if derived.base.kind == BaseKind::Vm && !derived.recipe.output_image_pattern.contains("{tag}") {
+        derived.recipe.output_image_pattern =
+            format!("{}-{{tag}}", derived.recipe.output_image_pattern);
+    }
+    derived.output.tags = vec![tag.to_string()];
+    derived.output.produce_running_variant = false;
+    derived.layer3 = StageGroup::default();
+    derived.layer4 = StageGroup::default();
+    derived.layer3_source = None;
+    derived.stages = vec![derived_starting_point_stage_with_host_files(
+        recipe,
+        mode,
+        target_ref,
+        additional_host_files,
+    )];
+    derived
+}
+
 fn derived_starting_point_stage_with_host_files(
     recipe: &Recipe,
     mode: &str,
@@ -4748,6 +4765,7 @@ mod tests {
     use ah_vm::backends::qemu_kvm::QemuKvmOrchestrator;
     use ah_vm::{ExecOptions, VmCreateOptions, VmError, VmOrchestrator};
     use ah_vm_recipe::MockOrchestrator;
+    use dockerfile_parser::{Dockerfile, Instruction, StageParent};
     use std::ffi::OsString;
     use std::io::Write;
     use std::time::Duration;
@@ -4905,6 +4923,42 @@ tags = ["latest"]
             .unwrap_or_else(|error| panic!("open {} for append: {error}", log_path.display()));
         writeln!(file, "{}", line.as_ref())
             .unwrap_or_else(|error| panic!("append {}: {error}", log_path.display()));
+    }
+
+    fn generated_dockerfile_final_stage_filesystem_layers(dockerfile: &str) -> anyhow::Result<u64> {
+        let parsed = Dockerfile::parse(dockerfile)
+            .map_err(|error| anyhow::anyhow!("parse generated Dockerfile: {error}"))?;
+        let mut stage_depths = Vec::<u64>::new();
+        for stage in parsed.iter_stages() {
+            let inherited_depth = match &stage.parent {
+                StageParent::Stage(index) => *stage_depths.get(*index).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Dockerfile stage {} references missing parent {index}",
+                        stage.index
+                    )
+                })?,
+                StageParent::Image(_) | StageParent::Scratch => 0,
+            };
+            let local_layers = stage
+                .instructions
+                .iter()
+                .filter(|instruction| match instruction {
+                    Instruction::Run(_) | Instruction::Copy(_) => true,
+                    // dockerfile-parser 0.9 predates BuildKit RUN --mount and
+                    // reports it as Misc. Count by the parsed token so valid
+                    // BuildKit syntax cannot disappear from the depth budget.
+                    Instruction::Misc(misc) => ["RUN", "COPY", "ADD", "WORKDIR"]
+                        .iter()
+                        .any(|name| misc.instruction.content.eq_ignore_ascii_case(name)),
+                    _ => false,
+                })
+                .count() as u64;
+            stage_depths.push(inherited_depth + local_layers);
+        }
+        stage_depths
+            .last()
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("generated Dockerfile has no build stages"))
     }
 
     fn m66_log_context(log_path: &Path) -> String {
@@ -6607,6 +6661,313 @@ tags = ["latest"]
         assert!(
             !Path::new(&stage.host_files[0].source).is_absolute(),
             "derived starting-point recipes must not bake absolute source paths into cache-keyed TOML"
+        );
+    }
+
+    #[test]
+    fn production_derived_layer4_dockerfile_obeys_starting_point_layer_budget() {
+        const EXPECTED_LAYER2_MAX_LAYERS: u64 = 48;
+        const EXPECTED_DOWNSTREAM_RESERVE: u64 = 77;
+        const EXPECTED_SUPPORTED_IMAGE_LAYERS: u64 = 125;
+        const EXPECTED_OVERLAY2_MAX_DEPTH: u64 = 128;
+        const EXPECTED_LAYER2_5_FILESYSTEM_LAYERS: u64 = 17;
+        const EXPECTED_LAYER3_FILESYSTEM_LAYERS: u64 = 14;
+        const EXPECTED_LAYER4_FILESYSTEM_LAYERS: u64 = 20;
+        const EXPECTED_LAYER4_HOST_FILES: usize = 5;
+        const MINIMUM_FUTURE_HEADROOM: u64 = 24;
+
+        struct MeasuredBudget {
+            layer2_max: u64,
+            downstream_reserve: u64,
+            supported_image_layers: u64,
+            overlay2_max_depth: u64,
+            layer2_5: u64,
+            layer3: u64,
+            layer4: u64,
+            layer4_host_files: usize,
+            known_chain_depth: u64,
+            future_headroom: u64,
+        }
+
+        let mut evidence = String::new();
+        let result = (|| -> anyhow::Result<MeasuredBudget> {
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .canonicalize()
+                .context("canonicalize Agent Harbor workspace root")?;
+            let system = match std::env::consts::ARCH {
+                "x86_64" => "x86_64-linux",
+                "aarch64" => "aarch64-linux",
+                architecture => {
+                    anyhow::bail!("unsupported production Layer-2 architecture: {architecture}")
+                }
+            };
+            let nix_expression = format!(
+                r#"
+let
+  system = "{system}";
+  flake = builtins.getFlake ("git+file://" + toString ./.);
+  upstreamPkgs = import flake.inputs.nixpkgs {{ inherit system; }};
+  pkgs = upstreamPkgs // {{
+    dockerTools = upstreamPkgs.dockerTools // {{
+      buildLayeredImage = args: args;
+    }};
+  }};
+  module = import ./nix/sc28-devcontainer-images.nix {{ lib = upstreamPkgs.lib; }};
+  image = (module.perSystem {{
+    inherit pkgs;
+    config = {{
+      legacyPackages = flake.legacyPackages.${{system}};
+      devShells = flake.devShells.${{system}};
+    }};
+  }}).packages.ah-devcontainer-nixos-base;
+in
+{{
+  maxLayers = image.maxLayers or null;
+  labels = image.config.Labels or {{}};
+}}
+"#
+            );
+            let nix_output = std::process::Command::new("nix")
+                .args(["eval", "--json", "--impure", "--expr", &nix_expression])
+                .current_dir(&root)
+                .output()
+                .context("evaluate production Layer-2 budget")?;
+            evidence.push_str(&format!(
+                "nix-status={}\nnix-stdout={}\nnix-stderr={}\n",
+                nix_output.status,
+                String::from_utf8_lossy(&nix_output.stdout),
+                String::from_utf8_lossy(&nix_output.stderr)
+            ));
+            anyhow::ensure!(nix_output.status.success(), "Nix Layer-2 evaluation failed");
+            let layer2: serde_json::Value = serde_json::from_slice(&nix_output.stdout)
+                .context("parse production Layer-2 budget JSON")?;
+            let layer2_max = layer2["maxLayers"]
+                .as_u64()
+                .context("production Layer-2 maxLayers was not an unsigned integer")?;
+            let labels = layer2["labels"]
+                .as_object()
+                .context("production Layer-2 labels were not an object")?;
+            let label_u64 = |name: &str| -> anyhow::Result<u64> {
+                labels
+                    .get(name)
+                    .and_then(serde_json::Value::as_str)
+                    .with_context(|| format!("production Layer-2 label {name} was absent"))?
+                    .parse::<u64>()
+                    .with_context(|| format!("production Layer-2 label {name} was not numeric"))
+            };
+            let downstream_reserve =
+                label_u64("com.agent-harbor.layer-budget.downstream-reserved-layers")?;
+            let supported_image_layers =
+                label_u64("com.agent-harbor.layer-budget.supported-image-max-layers")?;
+            let overlay2_max_depth = label_u64("com.agent-harbor.layer-budget.overlay2-max-depth")?;
+
+            let mut render_recipe_layers =
+                |label: &str, recipe_path: &Path, recipe_root: &Path| -> anyhow::Result<u64> {
+                    let recipe_text = std::fs::read_to_string(recipe_path)
+                        .with_context(|| format!("read {}", recipe_path.display()))?;
+                    let recipe = Recipe::from_str(&recipe_text)
+                        .with_context(|| format!("parse {}", recipe_path.display()))?;
+                    let context = tempfile::tempdir()
+                        .with_context(|| format!("create {label} render context"))?;
+                    let outcome = ah_vm_recipe::build_devcontainer_image(
+                        &recipe,
+                        recipe_root,
+                        &format!("ah-{label}-budget-test:latest"),
+                        &ah_vm_recipe::DockerBuildOptions {
+                            build_context_dir: Some(context.path().join("context")),
+                            render_only: true,
+                            ..ah_vm_recipe::DockerBuildOptions::default()
+                        },
+                    )
+                    .with_context(|| format!("render production {label} Dockerfile"))?;
+                    let layers =
+                        generated_dockerfile_final_stage_filesystem_layers(&outcome.dockerfile)?;
+                    evidence.push_str(&format!(
+                        "\n{label}-filesystem-layers={layers}\n{label}-dockerfile:\n{}\n",
+                        outcome.dockerfile
+                    ));
+                    Ok(layers)
+                };
+            let agents_root = root.join("packaging/devcontainers/agents-base");
+            let layer2_5 = render_recipe_layers(
+                "layer2-5",
+                &agents_root.join("vm-recipe.toml"),
+                &agents_root,
+            )?;
+            let recipe_path = root.join(".ah/devcontainer-recipe.toml");
+            let recipe_text = std::fs::read_to_string(&recipe_path)
+                .with_context(|| format!("read {}", recipe_path.display()))?;
+            let recipe = Recipe::from_str(&recipe_text)
+                .with_context(|| format!("parse {}", recipe_path.display()))?;
+            anyhow::ensure!(
+                recipe.base.kind == BaseKind::Devcontainer,
+                "production project recipe must remain a devcontainer recipe"
+            );
+            let layer3 = render_recipe_layers("layer3", &recipe_path, &root)?;
+
+            let git_output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["rev-parse", "--verify", "HEAD^{commit}"])
+                .output()
+                .context("resolve production starting-point commit")?;
+            evidence.push_str(&format!(
+                "git-status={}\ngit-stdout={}git-stderr={}\n",
+                git_output.status,
+                String::from_utf8_lossy(&git_output.stdout),
+                String::from_utf8_lossy(&git_output.stderr)
+            ));
+            anyhow::ensure!(git_output.status.success(), "git rev-parse failed");
+            let commit = String::from_utf8(git_output.stdout)?.trim().to_string();
+            anyhow::ensure!(commit.len() >= 12, "resolved commit is unexpectedly short");
+
+            let additional_host_files =
+                prepare_starting_point_git_bundles(&root, &commit, &commit[..12])?;
+            let layer4_recipe = derived_starting_point_recipe(
+                &recipe,
+                "ah-layer3-budget-parent:latest",
+                "layer4-budget-test",
+                "clean",
+                &commit,
+                additional_host_files,
+            );
+            let host_file_count = layer4_recipe.stages[0].host_files.len();
+
+            let context = tempfile::tempdir().context("create Layer-4 render context")?;
+            let outcome = ah_vm_recipe::build_devcontainer_image(
+                &layer4_recipe,
+                &root,
+                "ah-layer4-budget-test:latest",
+                &ah_vm_recipe::DockerBuildOptions {
+                    build_context_dir: Some(context.path().join("context")),
+                    render_only: true,
+                    ..ah_vm_recipe::DockerBuildOptions::default()
+                },
+            )
+            .context("render production-derived Layer-4 Dockerfile")?;
+            let filesystem_layers =
+                generated_dockerfile_final_stage_filesystem_layers(&outcome.dockerfile)?;
+            evidence.push_str(&format!(
+                "workspace={}\ncommit={commit}\nhost-file-count={host_file_count}\nfilesystem-layer-count={filesystem_layers}\n\ngenerated-dockerfile:\n{}",
+                root.display(),
+                outcome.dockerfile
+            ));
+            let known_downstream_depth = layer2_5 + layer3 + filesystem_layers;
+            let known_chain_depth = layer2_max + known_downstream_depth;
+            let future_headroom = supported_image_layers
+                .checked_sub(known_chain_depth)
+                .with_context(|| {
+                    format!(
+                        "rendered production chain depth {known_chain_depth} exceeds supported image depth {supported_image_layers}"
+                    )
+                })?;
+            evidence.push_str(&format!(
+                "\nmeasured-budget: layer2={layer2_max} layer2.5={layer2_5} layer3={layer3} layer4={filesystem_layers} downstream-reserve={downstream_reserve} known-chain={known_chain_depth} supported={supported_image_layers} overlay2-max={overlay2_max_depth} future-headroom={future_headroom}\n"
+            ));
+            Ok(MeasuredBudget {
+                layer2_max,
+                downstream_reserve,
+                supported_image_layers,
+                overlay2_max_depth,
+                layer2_5,
+                layer3,
+                layer4: filesystem_layers,
+                layer4_host_files: host_file_count,
+                known_chain_depth,
+                future_headroom,
+            })
+        })();
+
+        if let Err(error) = &result {
+            evidence.push_str(&format!("error={error:#}\n"));
+        }
+        let log_path = write_m66_log("production-derived-layer4-dockerfile-budget", evidence);
+        let measured = result.unwrap_or_else(|error| {
+            panic!(
+                "failed to measure the complete production starting-point layer budget: {error:#}; {}",
+                m66_log_context(&log_path)
+            )
+        });
+        assert_eq!(
+            measured.layer2_max,
+            EXPECTED_LAYER2_MAX_LAYERS,
+            "the production Layer-2 cap drifted; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            measured.downstream_reserve,
+            EXPECTED_DOWNSTREAM_RESERVE,
+            "the production downstream reserve drifted; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            measured.supported_image_layers,
+            EXPECTED_SUPPORTED_IMAGE_LAYERS,
+            "the production supported image depth drifted; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            measured.overlay2_max_depth,
+            EXPECTED_OVERLAY2_MAX_DEPTH,
+            "the production overlay2 maximum depth drifted; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            measured.overlay2_max_depth - measured.supported_image_layers,
+            3,
+            "the production runnable-image ceiling must retain overlay2's three-directory reserve; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            measured.layer2_5,
+            EXPECTED_LAYER2_5_FILESYSTEM_LAYERS,
+            "the production Layer-2.5 Dockerfile changed; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            measured.layer3,
+            EXPECTED_LAYER3_FILESYSTEM_LAYERS,
+            "the production Layer-3 Dockerfile changed; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            measured.layer4_host_files,
+            EXPECTED_LAYER4_HOST_FILES,
+            "the production Layer-4 host-file plan changed and its COPY budget must be reviewed; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            measured.layer4,
+            EXPECTED_LAYER4_FILESYSTEM_LAYERS,
+            "the production-derived Layer-4 Dockerfile changed from its 20-layer drift sentinel; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            measured.layer2_max + measured.downstream_reserve,
+            measured.supported_image_layers,
+            "the Layer-2 cap and downstream reserve must consume the declared supported image depth exactly; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            measured.layer2_5 + measured.layer3 + measured.layer4 <= measured.downstream_reserve,
+            "the rendered downstream production stages exceed their declared reserve; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            measured.known_chain_depth,
+            EXPECTED_LAYER2_MAX_LAYERS
+                + EXPECTED_LAYER2_5_FILESYSTEM_LAYERS
+                + EXPECTED_LAYER3_FILESYSTEM_LAYERS
+                + EXPECTED_LAYER4_FILESYSTEM_LAYERS,
+            "the measured complete production chain depth drifted; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            measured.future_headroom >= MINIMUM_FUTURE_HEADROOM,
+            "the measured complete production chain leaves only {} layers of future headroom, below the required {MINIMUM_FUTURE_HEADROOM}; {}",
+            measured.future_headroom,
+            m66_log_context(&log_path)
         );
     }
 

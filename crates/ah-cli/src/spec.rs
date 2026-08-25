@@ -149,8 +149,13 @@ pub struct SpecNewArgs {
     #[arg(long, conflicts_with = "quick")]
     pub deep: bool,
 
-    /// Output directory for spec files.
-    #[arg(long, default_value = "specs")]
+    /// Projects root the suite is written under.
+    ///
+    /// The suite lands in `<output-dir>/<project-name>/`, so the default
+    /// produces `specs/Public/<Project>/` — the layout `specs/Public/CLI.md`
+    /// and `ah-lib/specs/Feature-Catalog.md` both describe and which this
+    /// command did not produce until M31.
+    #[arg(long, default_value = "specs/Public")]
     pub output_dir: PathBuf,
 
     /// Project name (auto-generated from description if omitted).
@@ -279,7 +284,7 @@ pub struct SpecRefineArgs {
     pub dry_run: bool,
 
     /// Output directory where spec suites live.
-    #[arg(long, default_value = "specs")]
+    #[arg(long, default_value = "specs/Public")]
     pub output_dir: PathBuf,
 
     /// Project name whose refinement ledger should be started or resumed.
@@ -427,7 +432,7 @@ pub struct SpecConsolidateArgs {
     pub loop_mode: SpecRefineLoopMode,
 
     /// Output directory where spec suites live.
-    #[arg(long, default_value = "specs")]
+    #[arg(long, default_value = "specs/Public")]
     pub output_dir: PathBuf,
 
     /// Project name whose subsystem(s) should be consolidated.
@@ -665,7 +670,7 @@ pub struct SpecStatusArgs {
     pub bundle_glob: Option<String>,
 
     /// Output directory where spec suites live.
-    #[arg(long, default_value = "specs")]
+    #[arg(long, default_value = "specs/Public")]
     pub output_dir: PathBuf,
 
     /// Project name whose refinement ledger should be rendered.

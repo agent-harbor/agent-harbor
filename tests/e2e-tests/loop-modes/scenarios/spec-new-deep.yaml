@@ -11,6 +11,13 @@
 # exclusive on purpose: role selection scans the declared roles in unspecified
 # order, so a marker that could match two phases would make the answer a coin
 # toss.
+#
+# Each answer is held to `validateGeneratedSpec(<file>, …)` before it is
+# written, so each one carries its template's load-bearing sections: a PRD with
+# no Overview, an Architecture with no Component Breakdown or an API with no
+# Overview is refused rather than written. The three answers used to be two
+# headings each, which is under the floor that separates a document from a
+# provider refusal.
 
 name: spec-new-deep
 description: Deep mode generates the document set and hands off to refinement
@@ -37,9 +44,42 @@ timeline:
             content: |
               # Product Requirements Document
 
-              ## Problem
+              ## 1. Overview
 
-              Task state is lost when the network drops.
+              Task state is lost when the network drops. This product keeps the
+              device authoritative until it can reconcile with the server.
+
+              ## 2. User Personas
+
+              - Priya, a field technician who works out of signal for hours.
+              - Sam, a team lead who reviews what the field changed.
+
+              ## 3. User Stories
+
+              - As Priya, I want to edit tasks offline so that a dead zone does
+                not stop my day.
+              - As Sam, I want conflicting edits surfaced so that nothing is
+                silently overwritten.
+
+              ## 4. Feature Requirements
+
+              - P1: edits queue locally and drain on reconnect.
+              - P1: conflicts are presented to the owner, never auto-dropped.
+              - P2: a per-device sync history is inspectable.
+
+              ## 5. Non-Functional Requirements
+
+              A reconnect of 1,000 queued edits drains in under 5 seconds; the
+              local store survives process kill without corruption.
+
+              ## 6. Constraints and Assumptions
+
+              Devices may be offline for up to 30 days. Clocks are not trusted.
+
+              ## 7. Success Metrics
+
+              Fewer than 0.1% of edits require manual conflict resolution, and
+              90% of reconnects complete without user-visible delay.
 
   - role: architecture
     userInputs:
@@ -52,9 +92,46 @@ timeline:
             content: |
               # Architecture
 
-              ## Reliability
+              ## 1. System Overview
+
+              A local-first client owns its own store; a sync service merges the
+              journals it uploads and fans the result back out.
+
+              ## 2. Component Breakdown
+
+              - Local store: durable task state and an append-only journal.
+              - Sync engine: batches the journal, applies the server's merge.
+              - Merge service: orders entries and detects conflicts.
+
+              ## 3. Data Model
+
+              `Task(id, title, state, owner, updated_at)` and
+              `JournalEntry(entry_id, task_id, op, lamport, device_id)`.
+
+              ## 4. Technology Stack
+
+              TypeScript and SQLite on the client, Rust and PostgreSQL on the
+              server, chosen so the merge rules exist in exactly one place.
+
+              ## 5. Design Decisions
+
+              Lamport counters rather than wall clocks, because devices offline
+              for weeks cannot be assumed to agree about the time.
+
+              ## 6. Security Architecture
+
+              Bearer tokens scoped to one device; journals are rejected if their
+              device_id does not match the token.
+
+              ## 7. Deployment Architecture
+
+              One stateless merge service behind a load balancer, with the
+              database as the only stateful component.
+
+              ## 8. Reliability
 
               - Keep the first release simple.
+              - A failed batch is retried whole; entries are idempotent by id.
 
   - role: api
     userInputs:
@@ -67,6 +144,36 @@ timeline:
             content: |
               # API
 
-              ## Endpoints
+              ## 1. API Overview
 
-              - `GET /tasks`
+              REST over HTTPS, versioned under `/v1`. Every response is JSON and
+              every mutating call is idempotent by client-supplied id.
+
+              ## 2. Authentication
+
+              A bearer token per device, sent as `Authorization: Bearer <token>`.
+
+              ## 3. Endpoints
+
+              - `GET /tasks` — list the caller's tasks.
+              - `POST /tasks` — create a task; the body carries a client id.
+              - `POST /sync` — submit a journal batch, receive the merge result.
+
+              ## 4. Common Types
+
+              `Task`, `JournalEntry` and `MergeResult`, shared by every route.
+
+              ## 5. Error Handling
+
+              Errors are `{ "code": string, "message": string }`. A conflicting
+              journal entry is `409 sync_conflict` and carries both sides.
+
+              ## 6. Rate Limiting
+
+              60 sync batches per device per minute, reported in
+              `X-RateLimit-Remaining`.
+
+              ## 7. Pagination
+
+              Cursor-based: `?cursor=<opaque>&limit=<n>`, with `next_cursor` in
+              the response body.

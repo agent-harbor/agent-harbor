@@ -8,6 +8,14 @@
 # The catalog carries both provenances: a developer-stated feature (binding)
 # and an agent proposal (not binding until confirmed). The Tier-1 document must
 # reflect that split.
+#
+# Every `priority` and `complexity` below is drawn from the vocabularies
+# `ah-lib/specs/Feature-Catalog.md` defines — priorities are P1 (highest)
+# through P10, with no P0, and complexity is trivial | low | medium | high |
+# very_high. The written catalog is held to them, because `consolidateSweep`
+# ranks priorities against each other and carries the largest contested
+# complexity, neither of which it can do for a value it has no order for. This
+# scenario used to script `"P0"` and `"large"`/`"small"`, none of which exist.
 
 name: research-discovery
 description: Breadth pass, expansion pass, auto-halt, and the provenance split
@@ -37,8 +45,8 @@ timeline:
                 {
                   "name": "Offline-first sync",
                   "description": "Edits sync when the device reconnects.",
-                  "priority": "P0",
-                  "complexity": "large",
+                  "priority": "P1",
+                  "complexity": "high",
                   "acceptance_criteria": ["Edits queue offline", "Queue drains on reconnect"],
                   "origin": "developer"
                 },
@@ -69,7 +77,7 @@ timeline:
                   "name": "Bulk import",
                   "description": "Import tasks from CSV.",
                   "priority": "P3",
-                  "complexity": "small",
+                  "complexity": "low",
                   "origin": "agent"
                 }
               ]
@@ -90,7 +98,8 @@ timeline:
                 {
                   "name": "Offline-first sync",
                   "description": "Already known.",
-                  "priority": "P0",
+                  "priority": "P1",
+                  "complexity": "high",
                   "origin": "developer"
                 }
               ]

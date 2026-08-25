@@ -3384,8 +3384,13 @@ DESCRIPTION
   new          Broad feature discovery (rigid): fan research queries across
                facets and services into a feature catalog of small org-mode
                files (ah-lib/specs/Feature-Catalog.md format) + Feature-Index.org.
-               Defaults to deep-research modality. (Old deep-research behavior
-               moved to `ah ask --deep-research`.)
+               EVERY provider's answer is consolidated into the catalog, not
+               just the first: the union of the features found, each carrying
+               `:reported_by:`. Cross-provider contradictions and any provider
+               that failed are recorded in Feature-Index.org's "Discovery
+               Sweep" section, so a three-of-four sweep says which one is
+               missing. Defaults to deep-research modality. (Old deep-research
+               behavior moved to `ah ask --deep-research`.)
   refine       Drive the catalog to the convergence gate (completeness is the
                research convergence criterion; agentic by default): bundle ->
                >=2 independent isolated facet angles -> completeness critic ->
@@ -3429,7 +3434,10 @@ SHARED
 
 OUTPUT FILES
   specs/Public/<Project>/features/*.org       Individual feature files
-  specs/Public/<Project>/Feature-Index.org    Dependency graph summary
+  specs/Public/<Project>/Feature-Index.org    Dependency graph summary +
+                                              discovery-sweep record (which
+                                              providers answered, which did
+                                              not and why, what they disputed)
   .feature-discovery/<project>.milestones.org Durable coverage ledger, milestone-file format (refine)
 
 CONFIGURATION

@@ -191,13 +191,70 @@ function writePlan(target: string, content: string): void {
   const issues = validateMilestonesOutput(content);
   if (issues.length > 0) {
     // Reported, not rejected: a partial plan a human can repair beats
-    // discarding a long generation run. `ah lint` gives the detail.
+    // discarding a long generation run. `ah lint` gives the detail, and
+    // `gatePlans` below refuses to report success on a plan the gate rejects.
     console.warn(`Generated plan has structural issues:\n  - ${issues.join('\n  - ')}`);
     console.warn('The file has been written but may need manual corrections.');
   }
   fs.mkdirSync(path.dirname(target), { recursive: true });
   fs.writeFileSync(target, stripCodeFences(content), 'utf8');
   console.log(`  Created: ${target}`);
+}
+
+/** Announced before the gate runs, so a reader can see it was reached. */
+export const PLAN_GATE_LINE = 'Gating the generated plan through `ah milestone check`';
+
+/**
+ * Run the generated plan through `ah milestone check` — the same gate every
+ * consumer of a plan runs — and fail the command if it refuses.
+ *
+ * This is the loop closed. `ah plan` used to validate its own output against a
+ * six-substring probe of its own devising and report success; the plan then met
+ * the real gate for the first time when a campaign tried to execute it, days
+ * later, having already been read and approved by a human who had no reason to
+ * doubt it. Every plan the pipeline produced was in fact refused by
+ * `ah milestone check`, because the generation template never mentioned
+ * `* Introduction` or `:last_updated:` and nothing in between compared the two.
+ *
+ * The file is written FIRST and stays on disk when the gate refuses. That is
+ * deliberate and it is the same judgement `writePlan` makes: a generation run
+ * is expensive, a rejected plan is repairable, and the operator needs to see
+ * what was produced in order to repair it. What is NOT preserved is the false
+ * report of success — the command exits non-zero and names the gate.
+ *
+ * `--no-gate` skips it, for the one case that is legitimate: generating a plan
+ * in a tree where the `ah` binary on PATH is not the one being developed.
+ */
+async function gatePlans(targets: string[], args: ParsedArgs, deps: LoopDeps): Promise<void> {
+  if (flagBool(args, 'no-gate')) {
+    console.warn('Skipping `ah milestone check` on the generated plan (--no-gate).');
+    return;
+  }
+
+  const refused: Array<{ target: string; reason: string }> = [];
+  for (const target of targets) {
+    console.log(`${PLAN_GATE_LINE}: ${target}`);
+    try {
+      const output = await deps.runAh(['milestone', 'check', target]);
+      if (output.trim().length > 0) console.log(output.trimEnd());
+    } catch (err) {
+      refused.push({ target, reason: (err as Error).message });
+    }
+  }
+
+  if (refused.length === 0) {
+    console.log('Generated plan passes `ah milestone check`.');
+    return;
+  }
+
+  throw new Error(
+    'The generated plan does not pass `ah milestone check`, the gate every consumer of a ' +
+      'plan runs before executing it:\n' +
+      refused.map(({ target, reason }) => `  - ${target}: ${reason}`).join('\n') +
+      '\n\nThe file has been written so it can be repaired — run `ah lint <file>` for the ' +
+      'per-rule detail, or `ah plan --fix-format <file>` for a formatting-only pass. ' +
+      'Pass --no-gate to generate without the gate.',
+  );
 }
 
 /** `--fix-format`: repair org formatting without changing plan substance. */
@@ -334,6 +391,11 @@ export async function executeLoop(deps: LoopDeps = defaultDeps, argv?: string[])
     FEATURE_CONTEXT: readContextDir(fromFeatures) || '(no feature catalog supplied)',
     SPEC_CONTEXT: readContextDir(fromSpec) || '(no specification suite supplied)',
     MILESTONE_COUNT: String(milestoneCount),
+    // `:last_updated:` must be a real date in `YYYY-MM-DD` form or `ah lint`
+    // rejects the file. A model has no reliable idea what today is, so it is
+    // told rather than asked — the alternative is a generator that produces a
+    // plausible date and a gate that refuses it.
+    TODAY: new Date().toISOString().slice(0, 10),
   });
 
   if (!flagBool(args, 'parallel-tracks')) {
@@ -345,6 +407,7 @@ export async function executeLoop(deps: LoopDeps = defaultDeps, argv?: string[])
     if (flagBool(args, 'review')) {
       await runReview(outputPath, description, ask, deps);
     }
+    await gatePlans([outputPath], args, deps);
     console.log('Plan generation complete.');
     return;
   }
@@ -380,7 +443,12 @@ export async function executeLoop(deps: LoopDeps = defaultDeps, argv?: string[])
     console.log(`  Created: ${masterPath}`);
   }
 
+  // Every track plan goes through the same gate. The master file is a
+  // coordination stub with no milestones of its own, so it is not gated.
+  const trackPaths = succeeded.map(({ filename }) => path.join(outputDir, filename));
+
   if (failed.length === 0) {
+    await gatePlans(trackPaths, args, deps);
     console.log(`Plan generation complete. ${succeeded.length} tracks generated successfully.`);
     return;
   }
@@ -394,6 +462,7 @@ export async function executeLoop(deps: LoopDeps = defaultDeps, argv?: string[])
   if (succeeded.length === 0) {
     throw new Error('All tracks failed to generate plans.');
   }
+  await gatePlans(trackPaths, args, deps);
 }
 
 // Auto-run only as a script; importing it for a test must not start a campaign.

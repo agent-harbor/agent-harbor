@@ -75,8 +75,8 @@ a feature catalog (collection of small org-mode files).
 - [X] Each feature file follows ah-lib/specs/Feature-Catalog.md org-mode format — =packages/workflow-sdk/src/features.ts::featureToOrg= emits =#+TITLE:=, =* Feature= with =:status: :origin: :priority: :complexity: :depends_on:= and =* Acceptance Criteria=, matching the required-property list in the format spec. Tests: =features.test.ts::'writes the properties drawer and acceptance criteria'= and the Rust mirror =research_cmd.rs::test_feature_to_org=. The spec's OPTIONAL properties and sections are not emitted, which is conformant
 - [X] Auto-generates =Feature-Index.org= with dependency graph summary — WAS NOT MET; =generateFeatureIndex= grouped on =priority= and never read =feature.dependsOn=, so the one question an index exists to answer could only be answered by opening every feature file. FIXED IN THE M24 SWEEP: the index now carries a =* Dependency Graph= section reporting the ROOTS (where work can start), the EDGES one line per dependent feature, and DANGLING references — a =:depends_on:= naming a feature the catalog does not contain, reported rather than dropped because that is a discovery gap and omitting it is how it stays invisible. Cycles are deliberately reported as edges rather than linearised: a cyclic catalog is a finding for the completeness campaign, not something an index should quietly resolve
 - [X] Supports =--output-dir= to override output location — =research.ts= reads =flagString(args, 'output-dir', …)=, plumbed from =research_cmd.rs=; exercised by every case in =ah-lib/tests/generation-pipelines.test.ts='s =describe('ah research')= block
-- [ ] Uses =ah ask --deep-research --all= internally for broad discovery. **NOT IMPLEMENTED AS WRITTEN — found by the M24 audit.** The MODALITY is right (=askOptionsFromFlags= defaults =modality= to ='deep-research'=) and the breadth is not: =all= is =flagBool('all')=, false unless the operator passes it, and =research.ts= calls =askOne=, which is =firstSuccessful= — it takes the first non-empty provider answer and DISCARDS the rest, so even with =--all= the fan-out is redundancy rather than breadth. BLOCKER: making discovery genuinely broad means consuming every provider's answer, which is deliverable 7's synthesis step; the two are one piece of work
-- [ ] Consolidation step: synthesizes multiple research responses into features. **NOT IMPLEMENTED — found by the M24 audit.** There is no cross-provider synthesis in =ah research new=: =askOne= keeps one answer, and the only merge is =mergeFeatures= across ITERATION passes, which keeps the first occurrence and drops later restatements. A consolidation COMMAND exists (=ah research consolidate= → =SpecConsolidateArgs=) but it is a manual second step over an already-written catalog, not the pipeline synthesising the responses it just received. BLOCKER: same piece of work as deliverable 6
+- [ ] Uses =ah ask --deep-research --all= internally for broad discovery. **PARTIAL — found by the M24 audit; HALF OF IT CLOSED BY M30.** The MODALITY was already right (=askOptionsFromFlags= defaults =modality= to ='deep-research'=). The half M24 called the blocker — "even with =--all= the fan-out is redundancy rather than breadth", because =askOne= discarded every answer but the first — is FIXED: M30 consumes every provider's answer, so =--all= now buys breadth instead of buying nothing. WHAT IS LEFT is only the DEFAULT: =all= is still =flagBool('all')=, false unless the operator passes it, while =CLI.md= documents =--all  Fan out to all online services (default)= for =ah research new=. NAMED BLOCKER: turning it on by default multiplies the cost of every discovery run by the number of configured providers, and M30's cost deliverable is satisfied either way ("N answers are used, OR the command does not ask N") — so the choice is a product decision about spend, not a defect, and it must be made by someone who owns that budget rather than taken silently by an implementer. Whoever takes it also owns reconciling =CLI.md=, which currently promises the on-by-default behaviour
+- [X] Consolidation step: synthesizes multiple research responses into features. **WAS NOT MET — found by the M24 audit, CLOSED BY M30.** The audit's finding stood exactly as written: =askOne= kept one answer and the only merge was =mergeFeatures= across ITERATION passes. =consolidateSweep= (=packages/workflow-sdk/src/features.ts=) is the missing step — it takes every provider's findings, unions the features, attributes each one with =:reported_by:=, records contested fields as disagreements rather than resolving them silently, and carries the providers that failed as named absences. =research.ts= now reads EVERY =ProviderResult=. See M30 for the full account and its tests
 
 *** Verification
 - [X] Feature files are valid org-mode with required properties — =ah-lib/tests/generation-pipelines.test.ts= asserts the written =.org= files exist and carry =:origin:= / =:authoritative_proposal:=, over the real =executeLoop= with a scripted provider; plus the =featureToOrg= unit cases. Re-run in the M24 sweep: **18 passed**
@@ -5667,7 +5667,7 @@ the default — is =server= when a server is NAMED by
 
 ** M30: discovery is breadth, not redundancy
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: M2
 :END:
 
@@ -5684,21 +5684,88 @@ The multi-modal sweep is the point of asking several providers: each is
 blind to what the others surface, which is exactly why one answer is
 not a substitute for four.
 
+*Status. Done.* The mechanism was confirmed from the inside before it was
+changed. =ah-lib/loops/rigid/research.ts= called
+=askOne(prompt, …)= → =firstSuccessful()=, which is a =results.find()= for
+the first result with no =error= and non-empty =content=; every other
+=ProviderResult= in the array was then unreachable — never parsed, never
+merged, never mentioned. The loop then called =parseFeatures= on that one
+answer and =mergeFeatures= on the result. OBSERVED: a four-provider run
+whose providers returned four DIFFERENT features wrote exactly ONE feature
+file (=offline-sync.org=); the other three basenames did not exist on disk.
+A second, quieter half of the same defect: =parseFeatures= THREW inside the
+pass, so a single provider answering in prose aborted a pass three other
+providers had answered correctly.
+
+WHAT REPLACED IT. Three pieces, deliberately split by what each one owns:
+
+1. =consolidateSweep(findings, absences)= in
+   =packages/workflow-sdk/src/features.ts= — the merge, as a pure function
+   over per-provider findings. Union by kebab-cased name; a feature ONE
+   provider of four found is kept (a majority rule would delete exactly the
+   findings that justify asking a fourth); =dependsOn= and
+   =acceptanceCriteria= union; the first reporter's description is the body
+   and every DIFFERENT one is kept beside it, attributed, under the
+   feature's =* Also described as= heading. Scalars cannot union, so a
+   contested one is recorded as a =FeatureDisagreement= carrying every
+   position, the providers that held it, the value carried and the RULE that
+   chose it. The rules: priority → most urgent; complexity → largest;
+   =origin= → =agent=, because a contested claim that the developer asked
+   for something must not become binding on a vote; =authoritative_proposal=
+   → =true=, because a proposal binds nothing.
+2. The loop reads EVERY result. =readProvider()= turns one =ProviderResult=
+   into features or a NAMED absence, and every way of contributing nothing
+   lands in the same place — an =error= from the server, an empty body, an
+   answer no parser could read. A pass fails only when NO provider answered.
+3. The record is durable. =Feature-Index.org= gained a =* Discovery Sweep=
+   section (providers asked, providers the catalog is built on, absent
+   providers with reasons, every disagreement) and each feature file carries
+   =:reported_by:=. The console says =k of N providers answered= at the time;
+   the index is what answers the same question weeks later.
+
+A SCHEMA IS USED, and the judgement is worth stating because M15's =ask=
+option was offered rather than mandated. =FEATURE_CATALOG_SCHEMA= is passed
+on every discovery ask, and it earns its place for a reason that is about
+the MERGE rather than about parsing: consolidation compares a priority
+against a priority, so a structural read is the difference between merging
+data and merging text. Two further consequences decided it. First, the
+server's =enforce_ask_schema= reports a provider that cannot comply through
+that provider's own =error= — i.e. non-compliance becomes exactly the named
+absence this milestone already needed, on the contract =ask= already had,
+instead of a second convention. Second, =result.value= arrives already
+parsed and already validated, so =featuresFromValue= reads it directly and
+the prose scanner is a FALLBACK rather than the only path. The schema is
+deliberately permissive — only =name= is required — because a stricter one
+would turn a usable answer with a missing complexity estimate into a missing
+provider, which is the failure mode this milestone exists to remove.
+
+RETIRED, NOT LEFT BESIDE IT: =mergeFeatures= is deleted. It had no caller
+left once =consolidateSweep= existed, and it was the discarding merge —
+keeping it as a second implementation of "merge features" is precisely how
+the discarding one comes back (the M15 → M21 lesson).
+
 *** Deliverables
-- [ ] Discovery keeps EVERY provider's answer rather than the first non-empty one
-- [ ] A consolidation step merges them, and states what it did with disagreements rather than silently preferring one
-- [ ] A provider that fails is reported as a named absence, not silently dropped — a 3-of-4 sweep is a success that must say which one is missing
-- [ ] The cost is honest: if N providers are asked, N answers are used, or the command does not ask N
+- [X] Discovery keeps EVERY provider's answer rather than the first non-empty one — =executeLoop= calls =deps.ask()= directly and maps EVERY =ProviderResult= through =readProvider=; =askOne= is no longer imported by =research.ts=. Proven by =discovery-sweep.test.ts::yields all four providers findings, not the first= (four disjoint findings → four feature files)
+- [X] A consolidation step merges them, and states what it did with disagreements rather than silently preferring one — =consolidateSweep= records a =FeatureDisagreement= per contested field with every position, its holders, the carried value and the rule; rendered into =Feature-Index.org= §*Discovery Sweep*. Differing descriptions are not resolved at all, they are kept side by side under =* Also described as=
+- [X] A provider that fails is reported as a named absence, not silently dropped — a 3-of-4 sweep is a success that must say which one is missing. =ProviderAbsence= carries the provider and the reason, prefixed with the pass it happened in; printed at the time and written to the index. This follows =AskProviderResult.error= rather than inventing a second convention, so a server-side schema refusal and a timeout arrive the same way
+- [X] The cost is honest: if N providers are asked, N answers are used, or the command does not ask N — every answered provider is a =ProviderFindings= entry in the consolidation; the pass prints =k of N providers answered= and the closing line names the contributors and lists the absences
 
 *** Verification
-- [ ] Test: a four-provider discovery run whose providers return DIFFERENT features yields all of them. It must FAIL before the fix — today it yields the first
-- [ ] Test: one provider failing leaves the other three's findings intact and names the failure
-- [ ] Test: two providers reporting contradictory findings produce a consolidation that records the contradiction rather than dropping either
-- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+- [X] Test: a four-provider discovery run whose providers return DIFFERENT features yields all of them. It must FAIL before the fix — today it yields the first. =ah-lib/tests/discovery-sweep.test.ts::yields all four providers findings, not the first=. DISCRIMINATING FAILURE OBSERVED pre-fix: =audit-log.org must be in the catalog: expected false to be true= — only the FIRST provider's =offline-sync.org= was written
+- [X] Test: one provider failing leaves the other three's findings intact and names the failure — =keeps the other three findings and names the one that is missing= (three feature files present, =3 of 4 providers answered= on stdout, =delta= and =timed out after 600s= in the index). Pre-fix failure: =audit-log: expected false to be true=. A second case covers the OTHER way of contributing nothing: =names a provider whose answer could not be read, rather than dropping the pass= — pre-fix the prose answer was never reached at all, and the index named no provider
+- [X] Test: two providers reporting contradictory findings produce a consolidation that records the contradiction rather than dropping either — =keeps both positions when two providers disagree about the same feature= asserts both priorities, both complexities, both provider names in the index AND both descriptions in the feature file. Pre-fix failure: =expected '#+TITLE: Feature Index…' to contain 'priority'= — the index had no disagreement record at all. Beside it, =says so plainly when nothing was contradicted= keeps "checked and found none" distinguishable from "never checked"
+- [X] Scenario-driven only — no real provider (campaign test policy, M14). The eight =discovery-sweep.test.ts= cases and the thirteen new =workflow-sdk= cases reach no network at all — an in-process scripted =LoopDeps= and a pure function. The E2E leg is =loop-modes-e2e=, which runs the real =ah= binary and the real agent CLIs against the =llm-api-proxy= mock
+
+*** Supplementary verification
+- [X] The E2E proves the SHIPPED path, not just the loop in isolation: =tests/e2e-tests/loop-modes/tests/loop_modes.rs::drive_research_discovery= now asserts =:reported_by: <agent>= on the feature file and =* Discovery Sweep= / =Providers asked: 1= / =No cross-provider contradictions were recorded.= in the index. **10 passed** (=loop_mode_research_discovery_*= and =loop_mode_research_halt_*= across amp, claude, codex, copilot, gemini). DISCRIMINATING: with =research.ts= and =features.ts= reverted and both =ah-lib/dist= and the =ah= binary rebuilt, =loop_mode_research_discovery_claude= FAILS with =the feature must name the provider that reported it=
+- [X] The declared schema survives the real server path. The same 10 E2E cases exercise =enforce_ask_schema= for real: the schema is compiled, =structured_output_instruction= is appended to the prompt, =extract_json= reads the agents' fenced JSON array and it validates — no repair re-ask fires, and auto-halt still fires on pass 3. This is the answer to "does declaring a schema break the scripted scenarios", and it is observed rather than assumed
+- [X] Suites run: =ah-lib= (**145 passed**, 14 files), =workflow-sdk= (**170 passed**, 10 files), =loop-modes-e2e -E 'test(/research/)'= (**10 passed**), =ah-cli --test spec_authoritative --test workflow_engine= (**17 passed**). =packages/loop-driver= has ONE failure, =CuratedBacklogStrategy.buildContextFiles=, which is a Windows path-separator expectation (=\tmp\ws\…= vs =/tmp/ws/…=) in a file that imports nothing from =workflow-sdk= — pre-existing and not this milestone's
+- [X] The new =:reported_by:= property is additive and safe for every existing reader: =ah-lib/loops/authoritative.ts='s =orgProperty= and =ah-manager-agent='s =is_developer_origin= both scan line prefixes and ignore unknown drawer entries, and =orgDescription= reads between =:END:= and the next heading, which the new =* Also described as= section (placed after =* Acceptance Criteria=) does not disturb
+- [X] Docs corrected in the direction of the binary: =ah-lib/specs/Feature-Catalog.md= documents =:reported_by:=, the =* Discovery Sweep= index section and the three sweep properties, and its pipeline table no longer names the deleted =mergeFeatures=; =CLI.md= §*ah research* says discovery consolidates every provider's answer and names the index section where absences and contradictions live
 
 ** M31: a generated artifact is validated before anything depends on it
 :PROPERTIES:
-:status: planned
+:status: partially_completed
 :depends_on: M3 M4
 :END:
 
@@ -5716,18 +5783,64 @@ a production-size plan because every test used a small fixture. A
 generator with no conformance gate is a generator whose output is
 checked only by whoever reads it next.
 
+*Status. Substantially done; the CI wiring and the E2E scenario fixtures
+are the two open items, both named below.*
+
+WHAT CONFORMANCE MEANS, decided before any test asserted it, and written
+down in =packages/workflow-sdk/src/conformance.ts=. One line runs
+through all three validators, and it is not a matter of taste: a rule is
+an *error* (it refuses) when a downstream consumer BRANCHES on the
+field, and a *warning* (it is reported) when breaking it degrades
+presentation rather than meaning. So =:priority: P0= refuses —
+=consolidateSweep= ranks priorities against each other and
+=milestone-planning.md= orders milestones by them, and there is no P0 in
+=Feature-Catalog.md= — while a 300-character description warns, because
+every length in §"Size Guidelines" makes a table column ugly and none of
+them makes a feature unreadable. Refusing a usable answer over a long
+field is the failure mode M30 named: it turns a good answer into a
+missing provider.
+
+THE DEFECT WAS REAL AND IT WAS IN THE FIXTURES TOO. The campaign's own
+=research-discovery.yaml= scripted =priority: "P0"= and =complexity:
+"large"= — neither exists in the format spec — and both reached disk
+verbatim. =plan-single.yaml= describes its answer as "deliberately a
+WELL FORMED org file"; =ah lint= rejects it three times over (no
+=* Introduction=, no =:last_updated:=, and the Introduction properties
+it never had). And the generation template =milestone-planning.md= never
+mentioned either requirement, so a plan generated *exactly as
+instructed* was refused by =ah milestone check=. That is the loop this
+milestone closes: the thing the pipeline ASKS FOR was not the thing the
+pipeline's own gate ACCEPTS, and nothing had ever compared the two.
+
 *** Deliverables
-- [ ] A validator for generated spec files, defining what conformance means before a test asserts it
-- [ ] A validator for feature-catalog files
-- [ ] A GENERATED plan is gated through =ah milestone check= in a test, so the pipeline cannot emit a plan its own tooling refuses
-- [ ] =specs/Public/<Project>/= is derived by both =ah research= and =ah spec=, or the convention is withdrawn from the specs — one decision, applied to both
-- [ ] The validators run in CI, not only on request
+- [X] A validator for generated spec files, defining what conformance means before a test asserts it — =validateGeneratedSpec= / =assertGeneratedSpec= in =packages/workflow-sdk/src/conformance.ts=, wired into =generateDocument= in =ah-lib/loops/rigid/spec-new.ts= BEFORE the write. Six universal rules (=spec/empty= under 120 non-whitespace characters, =spec/no-title=, =spec/no-sections=, =spec/unrendered-template=, =spec/unbalanced-fence=, =spec/whole-document-fenced=) plus per-document required headings taken from each document's OWN template in =ah-lib/workflows/= (=SPEC_DOCUMENT_RULES=), so the validator checks what the generator asked for rather than a second opinion about specs. A refused document is parked at =<file>.rejected= rather than discarded — the evidence is what an operator repairs from — but it never lands under the name the suite index and every refinement round refer to
+- [X] A validator for feature-catalog files — =validateFeatureFile= / =validateFeatureCatalog= / =assertFeatureCatalog=, built on =ah-lib/specs/Feature-Catalog.md= (the format M30 documented) rather than on a second description of it. Errors: the four vocabularies (=:status:=, =:origin:=, =:priority:= P1–P10, =:complexity:=), a missing drawer, a missing description, a missing =* Acceptance Criteria= heading, a =:depends_on:= naming a file that is not in the catalog, and a dependency cycle. Warnings: every §"Size Guidelines" length, and an EMPTY criteria list — the section's presence is structural, but how full it is is a completeness question, and =ah research refine= is the pass that closes it; refusing a breadth pass for not yet being complete would refuse the pass whose job is breadth. =FEATURE_CATALOG_SCHEMA= stays permissive, deliberately: the schema's job is to make an answer machine-readable without turning a missing estimate into a missing provider, and the WRITTEN artifact is where the vocabulary is enforced
+- [X] A GENERATED plan is gated through =ah milestone check= in a test, so the pipeline cannot emit a plan its own tooling refuses — and gated in the PRODUCT, not only in a test: =gatePlans= in =ah-lib/loops/rigid/plan.ts= runs =ah milestone check= on what it wrote, via =deps.runAh=, and exits non-zero when the gate refuses. The plan is written first and stays on disk (a generation run is expensive and a rejected plan is repairable); what does not survive is the false report of success. =--no-gate= opts out. =validateMilestonesOutput= was also re-based on the gate's own rules — it probed six substrings and had no opinion about =* Introduction=, =:last_updated:=, the prohibited top-level sections or the milestone status vocabulary, all of which are hard =ah lint= errors
+- [X] =specs/Public/<Project>/= is derived by both =ah research= and =ah spec= — DERIVED rather than withdrawn, and the reason is that three of the five places that had an opinion already said =specs/Public=: =specs/Public/CLI.md=, =ah-lib/specs/Feature-Catalog.md= §"Directory Structure", and =ah plan='s own =--directory= default. Withdrawing would have meant editing three specs to match two commands. =ah spec= now defaults =--output-dir= to =specs/Public= (project dir =specs/Public/<Project>/=) and =ah research= to =specs/Public/<Project>/features/=, with =<Project>= from =--project-name= or =deriveProjectName=. Applied on both sides of each command: =spec-new.ts= / =research.ts= and =spec.rs= / =research_cmd.rs= (all four =--output-dir= defaults in each, so =new=, =refine=, =consolidate= and =status= still agree about where a suite lives and where its ledger is). A consequence worth stating: the Tier-1 document, written at =specRootForFeaturesDir(outputDir)=, used to land at =specs/Authoritative-Requirements.md= — nowhere near the =specs/<Project>/= suite =ah spec= produced for the same project. It now lands in the same directory, which is the precondition for M3's unimplemented "use the catalog if available" ever having somewhere to look
+- [ ] The validators run in CI, not only on request. **PARTIAL.** The Rust suite =crates/ah-cli/tests/generated_artifact_conformance.rs= runs under =cargo nextest=, which IS what CI runs (=just test-rust-unit-shard=), and it exercises all three validators end to end — so the validators do run in CI. What does NOT run in CI is the TypeScript half: =.github/workflows/ci.yml= has no job that invokes =just test-ah-lib=, =just test-workflow-sdk=, =just test-milestones-file= or =just test-loop-driver=, so every vitest suite in this repository is request-only, and that predates this milestone. BLOCKER: closing it is adding a CI job for the four TypeScript suites, which is a repository-wide change affecting four packages' pre-existing failures (=curated-backlog.test.ts='s Windows path-separator case among them) and is not this milestone's to make silently
 
 *** Verification
-- [ ] Test: a deliberately malformed generated spec is REFUSED. It must fail before the fix, since no validator exists today
-- [ ] Test: an end-to-end =research → spec → plan= run produces a plan that passes =ah milestone check=, asserted on the gate's own exit status
-- [ ] Test: the project segment is derived, proven by two projects producing distinct paths
-- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+- [X] Test: a deliberately malformed generated spec is REFUSED — =generated_artifact_conformance::a_malformed_generated_spec_is_refused_and_never_lands_under_its_own_name= (a provider refusal), plus =each_way_of_not_being_a_document_is_refused_by_its_own_rule=, which runs one case per rule (=whole-document-fenced=, =unrendered-template=, =missing-section=) because a validator that fires for the wrong reason cannot be trusted the next time it stays quiet. DISCRIMINATING FAILURE OBSERVED with the fix stashed: =a provider refusal must not be accepted as a specification document= — the loop printed =Created: …/Spec.md= and =Spec generation complete=. The complement =a_conforming_generated_spec_is_accepted= is there too: a validator nobody can pass has stopped being about conformance
+- [X] Test: an end-to-end =research → spec → plan= run produces a plan that passes =ah milestone check=, asserted on the gate's own exit status — =research_then_spec_then_plan_produces_a_plan_that_passes_milestone_check=. All three loops run in one working tree; the catalog and the suite land in the same derived project directory; the plan is gated by the loop AND independently by the test, which spawns =ah milestone check= as a process and asserts on =output.status.success()=. OBSERVED: =[1/3] Structural lint... PASS / [2/3] Deliverable completeness... PASS / [3/3] Verification criteria... PASS / All gates passed.= DISCRIMINATING: pre-fix the run never reached the plan at all (=every stage of the pipeline must have run: left: 2, right: 3=) because the spec stage could not find the catalog — research wrote it to a flat =specs/features/= while the spec suite went to =specs/<Project>/=
+- [X] Test: the project segment is derived, proven by two projects producing distinct paths — =two_projects_produce_two_distinct_project_directories= runs =ah research= and =ah spec= for two descriptions in ONE tree and requires =specs/Public/task-manager-offline-first/= and =specs/Public/photo-gallery-shared/= to each hold their own catalog, suite and Tier-1 document, and requires the old flat locations to be absent. This is not cosmetic: with no project segment the second run's =Feature-Index.org= replaced the first's outright. Pre-fix failure: =the first project's catalog must be at …/specs/Public/task-manager-offline-first/features/=
+- [X] Scenario-driven only — no real provider (campaign test policy, M14) — =drive-pipelines.cjs= imports the real =executeLoop= out of =ah-lib/dist= and hands it a =LoopDeps= whose =ask= is scripted and whose =runAh= is the REAL one. Nothing reaches a network. Everything below the provider seam is shipped code: the real templates, the real writers, the real gates, and an =ah milestone check= that really spawns =ah=
+
+*** Supplementary verification
+- [X] The fixture problem M4 recorded is answered rather than worked around. M4 left this test unwritten because "a scripted provider returns whatever the fixture says, so the test would pin the fixture's conformance, not the generator's". =plan_skeleton_the_template_publishes_passes_the_gate= answers it: the scripted provider returns the ```org block lifted out of the PROMPT it was sent, so the answer is the rendered =milestone-planning.md='s own published skeleton with its own ={{TODAY}}= already substituted. The test therefore asks whether what the pipeline asks for is what the pipeline's gate accepts. DISCRIMINATING, and it is the sharpest of the nine: pre-fix it fails with =the rendered prompt publishes no ```org skeleton, so there is nothing for a conforming provider to answer with= — the template published no contract at all
+- [X] The converse is pinned too: =a_plan_the_gate_refuses_fails_the_command_and_stays_on_disk= feeds the shape the template asked for BEFORE this milestone (which is =plan-single.yaml='s "well formed" answer verbatim) and requires the command to FAIL, the file to remain, and the in-pipeline validator to have said =Missing * Introduction section= at generation time rather than leaving the gate to be the first to notice. Pre-fix: =`ah plan` must not report success on a plan `ah milestone check` refuses=, with =Plan generation complete.= on stdout
+- [X] Catalog validator, both directions: =a_catalog_outside_the_formats_vocabulary_is_refused= (=:priority: P0= and =:complexity: large=, i.e. exactly what =research-discovery.yaml= scripted) and =a_catalog_with_a_dependency_on_nothing_is_refused=. Both assert the catalog is still on disk: the sweep cost several provider round trips and the defect is a two-token repair. Pre-fix both reported a successful discovery
+- [X] ALL NINE new tests were observed to FAIL before the fix, each with its own diagnosis — =9 tests run: 0 passed, 9 failed= with the TypeScript reverted and =ah-lib/dist= rebuilt. Post-fix: =9 tests run: 9 passed, 0 skipped=. One of the nine, =a_conforming_generated_spec_is_accepted=, failed pre-fix only on the PATH (=specs/= vs =specs/Public/=) rather than on the validator, and is recorded that way rather than counted as validator evidence
+- [X] Suites run: =ah-cli --test generated_artifact_conformance --test cli_help_snapshots= (**10 passed**), =ah-cli --lib= filtered to =spec/plan/research/milestone= (**235 passed**, 1711 skipped), =packages/workflow-sdk= (**175 passed**, 10 files), =ah-lib= (**145 passed**, 14 files). =python3 scripts/hooks/check-cargo-lock.py= clean
+- [X] Fixtures corrected in the direction of the format, and the corrections are themselves the finding. =generation-pipelines.test.ts= scripted =# Spec= and =# Document= — three and two words — as the project's specification, and =discovery-sweep.test.ts='s catalogs carried =priority: P0=. =packages/workflow-sdk/tests/plan.test.ts= called a file with no =* Introduction= and no drawers "structurally complete". All are now documents and catalogs
+- [ ] The loop-mode E2E scenario files are NOT updated. =plan-single.yaml=, =spec-new-quick.yaml=, =spec-new-deep.yaml= and =research-discovery.yaml= all script answers the new gates refuse (see *Status* above), so the five =drive_plan_*= / =drive_spec_new_*= / =drive_research_*= drivers will fail against this change. BLOCKER: =loop-modes-e2e= needs the =ah= binary, =llm-api-proxy= and five real agent CLIs, and this implementer could not run the matrix to verify a fixture edit — editing five scenarios blind and reporting them green is precisely the "asserted rather than observed" failure M28 exists for. The edit itself is small (make each scripted answer conform); what is missing is a run
+- [ ] =CLI.md= and =ah-lib/specs/Feature-Catalog.md= are not updated for the new =--no-gate= flag, the refusal behaviour or the changed =--output-dir= defaults. BLOCKER: none — this is unfinished work, not a blocked decision
+
+*** Key Source Files
+- =packages/workflow-sdk/src/conformance.ts= (new — the three validators)
+- =packages/workflow-sdk/src/plan.ts= (=validateMilestonesOutput= re-based on the gate's rules)
+- =ah-lib/loops/rigid/spec-new.ts=, =research.ts=, =plan.ts= (the gates, and the derived paths)
+- =ah-lib/workflows/milestone-planning.md= (the structural requirements and the skeleton the gate accepts)
+- =crates/ah-cli/tests/generated_artifact_conformance.rs= (+ =drive-pipelines.cjs=, =plan-answer.org=)
 
 ** M32: the milestone-boundary features exist, or the docs stop promising them
 :PROPERTIES:

@@ -77,6 +77,7 @@ export function stripCodeFences(content: string): string {
 const REQUIRED_SECTIONS: Array<{ probe: string; issue: string }> = [
   { probe: '#+TITLE:', issue: 'Missing #+TITLE header' },
   { probe: '* Document', issue: 'Missing * Document section' },
+  { probe: '* Introduction', issue: 'Missing * Introduction section' },
   { probe: '* Milestones', issue: 'Missing * Milestones section' },
   { probe: '** M0:', issue: 'Missing ** M0: milestone entry' },
   { probe: '*** Deliverables', issue: 'Missing *** Deliverables subsection' },
@@ -84,17 +85,158 @@ const REQUIRED_SECTIONS: Array<{ probe: string; issue: string }> = [
 ];
 
 /**
+ * Drawer properties the `ah lint` gate behind `ah milestone check` requires.
+ *
+ * These are not a second opinion about the format — they are exactly
+ * `crates/ah-cli/src/lint/rules.rs`'s `check_document_properties` and
+ * `check_introduction_properties`, restated here so the generator learns about
+ * a violation at generation time rather than from the gate that refuses the
+ * file afterwards. `ah milestone check` remains the authority; this is the
+ * early warning.
+ */
+const REQUIRED_DRAWER_PROPERTIES: Array<{ section: string; property: string }> = [
+  { section: 'Document', property: 'next_steps' },
+  { section: 'Document', property: 'last_updated' },
+  { section: 'Document', property: 'current_milestone' },
+  { section: 'Introduction', property: 'initiative_goals' },
+  { section: 'Introduction', property: 'related_specs' },
+];
+
+/**
+ * Top-level sections `ah lint` refuses outright (`check_no_prohibited_sections`).
+ *
+ * A planner asked for an org document reaches for these headings constantly —
+ * "Overview", "Timeline", "Dependencies" are how a human would write a plan —
+ * and each one is a hard lint error, so a plan that reads perfectly well to a
+ * person is refused by the toolchain that has to run it.
+ */
+const PROHIBITED_SECTIONS = ['Overview', 'Approach', 'Timeline', 'Dependencies', 'Future Work'];
+
+/** Milestone `:status:` values `ah lint` accepts. */
+const MILESTONE_STATUSES = [
+  'planned',
+  'in_progress',
+  'partially_completed',
+  'completed',
+  'blocked',
+  'done',
+];
+
+/**
  * Structural problems in generated milestone output.
  *
- * This reports rather than rejects: a partial plan a human can repair beats
- * discarding a long generation run, and `ah lint` gives the detailed
- * diagnostics. The caller writes the file either way.
+ * This reports rather than rejects, and the caller writes the file either way:
+ * a partial plan a human can repair beats discarding a long generation run.
+ * What CHANGED is the rule set. It used to probe for six substrings, which is
+ * why `ah plan` could report a clean generation and then hand `ah milestone
+ * check` a file the gate refuses — every plan the pipeline produced was missing
+ * `* Introduction` and `:last_updated:`, and nothing between the generator and
+ * the gate said so. The checks below are the gate's own requirements, so the
+ * two agree about what a milestone file is.
  */
 export function validateMilestonesOutput(content: string): string[] {
   const body = stripCodeFences(content);
-  return REQUIRED_SECTIONS.filter(section => !body.includes(section.probe)).map(
-    section => section.issue,
-  );
+  const issues: string[] = REQUIRED_SECTIONS.filter(
+    section => !body.includes(section.probe),
+  ).map(section => section.issue);
+
+  for (const { section, property } of REQUIRED_DRAWER_PROPERTIES) {
+    if (!body.includes(`* ${section}`)) continue; // already reported above
+    if (!sectionDrawerHas(body, section, property)) {
+      issues.push(`* ${section} section missing required property :${property}:`);
+    }
+  }
+
+  const lastUpdated = sectionDrawerValue(body, 'Document', 'last_updated');
+  if (lastUpdated !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(lastUpdated)) {
+    issues.push(`Invalid :last_updated: '${lastUpdated}', expected YYYY-MM-DD`);
+  }
+
+  for (const heading of topLevelHeadings(body)) {
+    for (const prohibited of PROHIBITED_SECTIONS) {
+      if (heading.startsWith(prohibited)) {
+        issues.push(`Prohibited section * ${heading} (ah lint rejects it)`);
+      }
+    }
+  }
+
+  for (const { title, status } of milestoneStatuses(body)) {
+    if (status === undefined) {
+      issues.push(`Milestone '${title}' missing :status: property`);
+    } else if (!MILESTONE_STATUSES.includes(status)) {
+      issues.push(
+        `Milestone '${title}' has invalid :status: '${status}' ` +
+          `(one of: ${MILESTONE_STATUSES.join(', ')})`,
+      );
+    }
+  }
+
+  return issues;
+}
+
+/** Top-level (`* `) headings, excluding org keyword lines. */
+function topLevelHeadings(body: string): string[] {
+  return body
+    .split(/\r?\n/)
+    .filter(line => /^\*\s+\S/.test(line))
+    .map(line => line.replace(/^\*\s+/, '').trim());
+}
+
+/** The lines of a top-level section's PROPERTIES drawer. */
+function sectionDrawer(body: string, section: string): string[] {
+  const lines = body.split(/\r?\n/);
+  const start = lines.findIndex(line => line.trim() === `* ${section}`);
+  if (start < 0) return [];
+  const drawer: string[] = [];
+  let inDrawer = false;
+  for (const line of lines.slice(start + 1)) {
+    if (/^\*\s+\S/.test(line)) break;
+    const trimmed = line.trim();
+    if (trimmed === ':PROPERTIES:') {
+      inDrawer = true;
+      continue;
+    }
+    if (trimmed === ':END:') break;
+    if (inDrawer) drawer.push(trimmed);
+  }
+  return drawer;
+}
+
+function sectionDrawerHas(body: string, section: string, property: string): boolean {
+  return sectionDrawer(body, section).some(line => line.startsWith(`:${property}:`));
+}
+
+function sectionDrawerValue(
+  body: string,
+  section: string,
+  property: string,
+): string | undefined {
+  const line = sectionDrawer(body, section).find(entry => entry.startsWith(`:${property}:`));
+  return line === undefined ? undefined : line.slice(property.length + 2).trim();
+}
+
+/** Each `** <id>: <title>` milestone and the `:status:` in its drawer. */
+function milestoneStatuses(body: string): Array<{ title: string; status: string | undefined }> {
+  const lines = body.split(/\r?\n/);
+  const found: Array<{ title: string; status: string | undefined }> = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!/^\*\*\s+\S/.test(lines[i])) continue;
+    const title = lines[i].replace(/^\*\*\s+/, '').trim();
+    let status: string | undefined;
+    let inDrawer = false;
+    for (const line of lines.slice(i + 1)) {
+      if (/^\*{1,3}\s+\S/.test(line)) break;
+      const trimmed = line.trim();
+      if (trimmed === ':PROPERTIES:') {
+        inDrawer = true;
+        continue;
+      }
+      if (trimmed === ':END:') break;
+      if (inDrawer && trimmed.startsWith(':status:')) status = trimmed.slice(8).trim();
+    }
+    found.push({ title, status });
+  }
+  return found;
 }
 
 /** Capitalize the first character of a track name. */
