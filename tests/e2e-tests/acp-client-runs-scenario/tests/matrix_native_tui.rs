@@ -146,12 +146,25 @@ async fn run_native_tui_smoke_agent(
     // Cleanup is unconditional after ownership exists. If its absolute deadline
     // expires, dropping the harness invokes process-tree-aware fallbacks for the
     // recorder/proxy and synchronously terminates any direct PTY child.
+    // Capture the OpenCode child's own account BEFORE cleanup drops the harness;
+    // it is the only evidence this non-PTY launch path leaves behind.
+    let opencode_evidence = if matches!(agent_type, AgentType::OpenCode) {
+        format!(" {}", harness.opencode_run_output_report())
+    } else {
+        String::new()
+    };
     let cleanup_result = tokio::time::timeout_at(lifecycle_deadline, harness.cleanup()).await;
     let lifecycle_elapsed = lifecycle_started.elapsed();
 
     let result = match (prompt_result, cleanup_result) {
         (Ok(Ok(events)), Ok(Ok(()))) if events.is_empty() => {
-            Err("prompt completed without producing session events".to_string())
+            // OpenCode drives a piped-stdio `opencode run` child rather than a
+            // PTY, so there is no recorder `.ahr` to read back. Its durable
+            // stdout/stderr logs are the equivalent evidence — name them here
+            // instead of reporting a bare "no events".
+            Err(format!(
+                "prompt completed without producing session events.{opencode_evidence}"
+            ))
         }
         (Ok(Ok(events)), Ok(Ok(()))) => Ok(events.len()),
         (Ok(Err(prompt_error)), Ok(Err(cleanup_error))) => Err(format!(
@@ -307,8 +320,32 @@ async fn test_native_tui_simple_scenario() -> Result<()> {
         info!("  Event[{}]: {}", i, event.event_type());
     }
 
+    // The OpenCode child is a piped-stdio `opencode run`, not a PTY, so its own
+    // stdout/stderr is the evidence a failing assertion has to carry. Read it
+    // before cleanup tears the harness down.
+    let opencode_evidence = harness.opencode_run_output_report();
+
     // Cleanup
     harness.cleanup().await?;
+
+    // This cell used to log the event count and pass unconditionally, so a run
+    // that produced ZERO session events was reported green — which is exactly
+    // how OpenCode's broken native-TUI turn survived while the strict all-nine
+    // smoke (`test_native_tui_multi_agent`) failed on the same defect. Assert
+    // the scenario's contract instead: `simple_text_short.yaml` scripts the
+    // assistant reply "The answer is 4.", and the session watcher must project
+    // it, the same way the Grok cell (`matrix_native_tui_simple_text`) asserts.
+    assert!(
+        !events.is_empty(),
+        "OpenCode NativeTuiHarness returned no session watcher events. {opencode_evidence}"
+    );
+    assert!(
+        events.iter().any(|event| {
+            matches!(event, TestEvent::Text { content, .. } if content.contains("The answer is 4."))
+        }),
+        "OpenCode session watcher did not project the scenario's scripted assistant reply \
+         \"The answer is 4.\"; events: {events:#?}. {opencode_evidence}"
+    );
 
     info!("Test completed successfully");
     Ok(())

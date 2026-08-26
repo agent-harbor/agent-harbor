@@ -88,7 +88,7 @@
 //! - OpenCode project: https://github.com/sst/opencode
 //! - Storage format based on analysis of OpenCode 1.1.x source code
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -99,7 +99,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use tokio::fs;
 use tokio::sync::mpsc;
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
 use super::{
@@ -413,15 +413,30 @@ impl WatchProgress {
     }
 
     /// Record the outcome of one completed scan pass. `emitted` is how many
-    /// events that pass sent downstream.
+    /// events that pass sent downstream; `deferred` is how many records it saw
+    /// but deliberately left unprojected because they are still being written.
     ///
     /// Call this only after a pass that actually read the source: a pass that
     /// bailed out early (file missing, read error) has learned nothing about
     /// whether we are caught up and must leave the flag alone rather than
     /// claim we are.
-    fn scan_completed(&self, emitted: usize) {
-        self.caught_up.store(emitted == 0, Ordering::Relaxed);
+    ///
+    /// A pass that emitted nothing but deferred something is NOT caught up —
+    /// more of that record is still coming. Reporting caught-up there would let
+    /// a drain waiter (`ah-rest-server`'s session-file drain) stop while the
+    /// assistant message it is waiting for is still mid-stream.
+    fn scan_completed(&self, emitted: usize, deferred: usize) {
+        self.caught_up.store(emitted == 0 && deferred == 0, Ordering::Relaxed);
     }
+}
+
+/// The outcome of one scan of the OpenCode SQLite store.
+struct SqliteScan {
+    /// Events to forward downstream, in store order.
+    events: Vec<SessionFileEvent>,
+    /// Rows seen but deliberately not projected because they are still being
+    /// written. A scan that defers has not caught up.
+    deferred: usize,
 }
 
 impl OpenCodeSessionWatcher {
@@ -850,7 +865,7 @@ impl OpenCodeSessionWatcher {
 
             // This pass walked the whole message/part tree, so its emit count
             // is a complete answer to "is there anything left to forward?".
-            progress.scan_completed(emitted_this_pass);
+            progress.scan_completed(emitted_this_pass, 0);
 
             tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
         }
@@ -1049,13 +1064,45 @@ impl OpenCodeSessionWatcher {
         ))
     }
 
+    /// Is this `part` row still being written?
+    ///
+    /// OpenCode's SQLite `part` rows are **mutable**: the assistant's text part
+    /// is inserted empty when the stream opens and UPDATED in place as tokens
+    /// arrive. Captured first-hand from opencode 1.15.4 (a 193 ms window here):
+    ///
+    /// ```text
+    /// t=2.832  {"type":"text","text":"","time":{"start":1787742570798}}
+    /// t=3.025  {"type":"text","text":"The answer is 4.","time":{"start":...,"end":1787742570993}}
+    /// ```
+    ///
+    /// `time.end` is opencode's own completion marker, so a `text`/`reasoning`
+    /// part carrying a `time` object without an `end` is still in flight and
+    /// must not be projected yet. Records with no `time` object at all — user
+    /// text parts and the pre-`time` formats the 1.1.x fixtures use — are
+    /// written once and are complete on sight.
+    ///
+    /// Deliberately scoped to the two streamed prose types. `tool` parts carry
+    /// their own lifecycle in `state.status` (which
+    /// [`Self::sqlite_part_json_to_event`] already projects as ToolUse then
+    /// ToolResult), and the bookkeeping types (`step-*`, `snapshot`, `patch`, …)
+    /// project to no event at all — deferring one of those on an unrelated
+    /// `time` shape would leave the watcher permanently "not caught up" and
+    /// stall every drain waiting on it.
+    fn sqlite_part_is_still_streaming(part_json: &serde_json::Value) -> bool {
+        if !matches!(part_json["type"].as_str(), Some("text") | Some("reasoning")) {
+            return false;
+        }
+        let time = &part_json["time"];
+        time.is_object() && time["end"].is_null()
+    }
+
     fn read_latest_sqlite_events(
         db_path: &Path,
         pinned_session_id: Option<&str>,
-        seen_parts: &mut HashSet<String>,
+        seen_parts: &mut HashMap<String, String>,
         start_from_end: bool,
         event_index: &mut u64,
-    ) -> SessionWatcherResult<Vec<SessionFileEvent>> {
+    ) -> SessionWatcherResult<SqliteScan> {
         let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
 
@@ -1067,7 +1114,12 @@ impl OpenCodeSessionWatcher {
                 |row| row.get::<_, String>(0),
             ) {
                 Ok(session_id) => session_id,
-                Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(Vec::new()),
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    return Ok(SqliteScan {
+                        events: Vec::new(),
+                        deferred: 0,
+                    });
+                }
                 Err(e) => return Err(SessionWatcherError::Io(std::io::Error::other(e))),
             },
         };
@@ -1083,6 +1135,7 @@ impl OpenCodeSessionWatcher {
             .query([&session_id])
             .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
         let mut events = Vec::new();
+        let mut deferred = 0_usize;
 
         while let Some(message_row) = message_rows
             .next()
@@ -1125,33 +1178,63 @@ impl OpenCodeSessionWatcher {
                     .get(1)
                     .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
 
-                if !seen_parts.insert(part_id.clone()) {
+                // Dedupe on the row's CONTENT, not merely its id. OpenCode
+                // rewrites a `part` row in place while the assistant message
+                // streams, so an id-keyed "have I seen this part?" consumes the
+                // row in whatever half-written state the poll happened to catch
+                // and never looks at it again. See
+                // `sqlite_part_is_still_streaming` for the captured evidence.
+                if seen_parts.get(&part_id).is_some_and(|seen| seen == &part_data) {
                     continue;
                 }
 
                 if start_from_end {
+                    // Baseline pass: record the state we are choosing to ignore
+                    // so later passes only report what changed after it.
+                    seen_parts.insert(part_id, part_data);
                     continue;
                 }
 
-                let part_json: serde_json::Value =
-                    serde_json::from_str(&part_data).map_err(|e| {
-                        SessionWatcherError::JsonParse {
-                            offset: *event_index,
-                            message: format!("Failed to parse OpenCode SQLite part {part_id}: {e}"),
-                        }
-                    })?;
+                let part_json: serde_json::Value = match serde_json::from_str(&part_data) {
+                    Ok(part_json) => part_json,
+                    Err(error) => {
+                        // A row we cannot parse must not discard the events this
+                        // pass already gathered, and must not be recorded as
+                        // seen — a torn read of a row mid-update is exactly the
+                        // case that resolves itself on the next poll.
+                        warn!(
+                            part_id = %part_id,
+                            %error,
+                            "Skipping unparsable OpenCode SQLite part; will retry on the next scan"
+                        );
+                        deferred += 1;
+                        continue;
+                    }
+                };
+
+                if Self::sqlite_part_is_still_streaming(&part_json) {
+                    // Leave it unrecorded so the completed state is projected
+                    // once opencode stamps `time.end`.
+                    trace!(
+                        part_id = %part_id,
+                        "Deferring OpenCode SQLite part that is still streaming"
+                    );
+                    deferred += 1;
+                    continue;
+                }
 
                 if let Some(mut event) =
                     Self::sqlite_part_json_to_event(role, &part_json, *event_index)
                 {
-                    event.raw_json = Some(part_data);
+                    event.raw_json = Some(part_data.clone());
                     events.push(event);
                     *event_index += 1;
                 }
+                seen_parts.insert(part_id, part_data);
             }
         }
 
-        Ok(events)
+        Ok(SqliteScan { events, deferred })
     }
 
     async fn watch_loop_sqlite(
@@ -1163,9 +1246,11 @@ impl OpenCodeSessionWatcher {
         mut shutdown_rx: mpsc::Receiver<()>,
         start_from_end: bool,
     ) {
-        let mut seen_parts: HashSet<String> = HashSet::new();
+        // part id -> the exact `data` payload we last projected for it.
+        let mut seen_parts: HashMap<String, String> = HashMap::new();
         let mut event_index = progress.events_seen();
         let mut first_read = true;
+        let mut consecutive_read_failures = 0_u32;
 
         loop {
             if !running.load(Ordering::Relaxed) {
@@ -1194,13 +1279,14 @@ impl OpenCodeSessionWatcher {
                 skip_existing,
                 &mut event_index,
             ) {
-                Ok(events) => {
+                Ok(scan) => {
                     first_read = false;
-                    // `read_latest_sqlite_events` returns everything not yet
-                    // seen, so an empty result means the database holds nothing
-                    // we have not already forwarded.
-                    let emitted = events.len();
-                    for event in events {
+                    consecutive_read_failures = 0;
+                    // The scan returns every part whose stored state differs
+                    // from what we last projected, so an empty result means the
+                    // database holds nothing we have not already forwarded.
+                    let emitted = scan.events.len();
+                    for event in scan.events {
                         if event_tx.send(event).await.is_err() {
                             debug!("OpenCodeSessionWatcher: SQLite event channel closed");
                             running.store(false, Ordering::Relaxed);
@@ -1208,14 +1294,29 @@ impl OpenCodeSessionWatcher {
                         }
                         progress.set_events_seen(event_index);
                     }
-                    progress.scan_completed(emitted);
+                    progress.scan_completed(emitted, scan.deferred);
                 }
                 Err(e) => {
-                    trace!(
-                        "OpenCodeSessionWatcher: SQLite read failed for {}: {}",
-                        db_path.display(),
-                        e
-                    );
+                    // A single failed read is normal (the store is written
+                    // concurrently), but a read that keeps failing produces a
+                    // watcher that is silently blind. Surface that instead of
+                    // leaving the only evidence at trace level.
+                    consecutive_read_failures += 1;
+                    if consecutive_read_failures == 1
+                        || consecutive_read_failures.is_multiple_of(100)
+                    {
+                        warn!(
+                            path = %db_path.display(),
+                            attempts = consecutive_read_failures,
+                            "OpenCodeSessionWatcher: SQLite read failed: {e}"
+                        );
+                    } else {
+                        trace!(
+                            "OpenCodeSessionWatcher: SQLite read failed for {}: {}",
+                            db_path.display(),
+                            e
+                        );
+                    }
                 }
             }
 
@@ -1269,7 +1370,7 @@ impl OpenCodeSessionWatcher {
                                 // Just count messages to skip them
                                 messages_seen = session.messages.len();
                                 progress.set_events_seen(messages_seen as u64);
-                                progress.scan_completed(0);
+                                progress.scan_completed(0, 0);
                                 debug!(
                                     "OpenCodeSessionWatcher: Starting from end, {} messages seen",
                                     messages_seen
@@ -1290,7 +1391,7 @@ impl OpenCodeSessionWatcher {
                                         }
                                         messages_seen = new_count;
                                         progress.set_events_seen(messages_seen as u64);
-                                        progress.scan_completed(new_count);
+                                        progress.scan_completed(new_count, 0);
                                         debug!(
                                             "OpenCodeSessionWatcher: Initial parse emitted {} events",
                                             new_count
@@ -1374,7 +1475,7 @@ impl OpenCodeSessionWatcher {
                         }
                         messages_seen += new_event_count;
                         progress.set_events_seen(messages_seen as u64);
-                        progress.scan_completed(new_event_count);
+                        progress.scan_completed(new_event_count, 0);
                         debug!(
                             "OpenCodeSessionWatcher: Emitted {} new events, total seen: {}",
                             new_event_count, messages_seen
@@ -1387,7 +1488,7 @@ impl OpenCodeSessionWatcher {
             } else {
                 // The file is byte-identical to the last pass, so everything it
                 // holds has already been forwarded.
-                progress.scan_completed(0);
+                progress.scan_completed(0, 0);
             }
 
             tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
@@ -2135,6 +2236,119 @@ mod tests {
                 .any(|event| matches!(event.entry_type, SessionEntryType::ToolResult { .. })),
             "SQLite watcher must emit native tool evidence"
         );
+
+        watcher.stop().await.expect("Failed to stop");
+    }
+
+    /// Insert the session/message scaffolding a streaming assistant part needs,
+    /// and return the db path plus the part id the test will mutate.
+    fn setup_streaming_assistant_part(temp_dir: &TempDir) -> (PathBuf, String) {
+        let db_path = temp_dir.path().join("opencode.db");
+        let conn = Connection::open(&db_path).expect("open sqlite db");
+        conn.execute_batch(
+            r#"
+            CREATE TABLE session (
+                id TEXT PRIMARY KEY,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL
+            );
+            CREATE TABLE message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                data TEXT NOT NULL,
+                time_created INTEGER NOT NULL
+            );
+            CREATE TABLE part (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                data TEXT NOT NULL,
+                time_created INTEGER NOT NULL
+            );
+            INSERT INTO session (id, time_created, time_updated) VALUES ('ses_stream', 1, 1);
+            INSERT INTO message (id, session_id, data, time_created)
+                VALUES ('msg_assistant', 'ses_stream', '{"role":"assistant"}', 1);
+            "#,
+        )
+        .expect("create sqlite schema");
+
+        // The exact first state opencode 1.15.4 writes when the stream opens:
+        // the row exists, the text is empty, and `time` carries only `start`.
+        let part_id = "prt_streaming".to_string();
+        conn.execute(
+            "INSERT INTO part (id, session_id, message_id, data, time_created) \
+             VALUES (?1, 'ses_stream', 'msg_assistant', ?2, 1)",
+            rusqlite::params![
+                &part_id,
+                r#"{"type":"text","text":"","time":{"start":1787742570798}}"#
+            ],
+        )
+        .expect("insert streaming part");
+        (db_path, part_id)
+    }
+
+    /// Regression: an assistant text part that the watcher first sees MID-STREAM
+    /// must still be projected once it completes.
+    ///
+    /// OpenCode's `part` rows are mutable — the assistant text part is inserted
+    /// empty and UPDATED in place as tokens arrive (measured window on this
+    /// host: 193 ms). The watcher used to dedupe on the part id alone and mark a
+    /// part consumed on first sight, so a poll landing inside that window
+    /// consumed the row while `text` was still `""` (which projects to no event
+    /// at all) and skipped it on every later scan. The completed assistant
+    /// message was then lost permanently: the session produced ZERO events even
+    /// though the store held the full reply and opencode exited 0.
+    ///
+    /// That is what made the strict all-nine native-TUI smoke fail on OpenCode
+    /// intermittently — 2 of 6 runs before this fix, always with
+    /// "prompt completed without producing session events".
+    #[tokio::test]
+    async fn test_sqlite_watcher_projects_a_part_first_seen_mid_stream() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let (db_path, part_id) = setup_streaming_assistant_part(&temp_dir);
+        write_test_log(
+            "test_sqlite_watcher_projects_a_part_first_seen_mid_stream",
+            &format!("db_path={} part_id={part_id}", db_path.display()),
+        );
+
+        let mut watcher = OpenCodeSessionWatcher::new(db_path.clone());
+        let mut rx = watcher.start(false).await.expect("Failed to start watcher");
+
+        // Let the watcher scan the half-written row several times over. The old
+        // code consumed it here, permanently.
+        tokio::time::sleep(DEFAULT_POLL_INTERVAL * 8).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "an assistant part with no text yet must not be projected as an event"
+        );
+
+        // opencode completes the stream: same row, text filled in, `time.end`
+        // stamped.
+        let conn = Connection::open(&db_path).expect("reopen sqlite db");
+        conn.execute(
+            "UPDATE part SET data = ?1 WHERE id = ?2",
+            rusqlite::params![
+                r#"{"type":"text","text":"The answer is 4.","time":{"start":1787742570798,"end":1787742570993}}"#,
+                &part_id
+            ],
+        )
+        .expect("complete streaming part");
+        drop(conn);
+
+        let event = timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("watcher never projected the completed assistant message")
+            .expect("Channel closed");
+        match event.entry_type {
+            SessionEntryType::AgentMessage {
+                ref content,
+                is_thinking,
+            } => {
+                assert_eq!(content, "The answer is 4.");
+                assert!(!is_thinking);
+            }
+            ref other => panic!("expected the completed assistant message, got {other:?}"),
+        }
 
         watcher.stop().await.expect("Failed to stop");
     }

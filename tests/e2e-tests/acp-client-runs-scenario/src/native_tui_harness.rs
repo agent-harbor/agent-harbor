@@ -132,6 +132,76 @@ impl portable_pty::ChildKiller for NoOpKiller {
     }
 }
 
+/// Launch a child into `working_dir` — as the OS cwd **and** as the logical
+/// working directory advertised through `PWD`.
+///
+/// `Command::current_dir` only changes the OS-level cwd. It does not touch the
+/// inherited `PWD`, which still names whatever directory the *test runner* was
+/// started from — for this suite, the agent-harbor checkout itself. Agents that
+/// resolve their project root from `PWD` therefore ignore the isolated
+/// workspace entirely.
+///
+/// That is not hypothetical: `opencode run` bootstraps an instance for
+/// `process.cwd()` and then creates a **second** instance for `$PWD` and runs
+/// the turn there. With the inherited `PWD` it opened its session against the
+/// monorepo checkout (`service=session directory=D:\...\agent-harbor`,
+/// `service=vcs branch=dev initialized`, `service=snapshot initialized`), where
+/// taking a project snapshot of the whole worktree never finished inside the
+/// harness's collect window — so the assistant message was never written, the
+/// session watcher only ever saw the user message, and the turn reported zero
+/// events. A single-variable control (identical run, only `PWD` changed) is
+/// decisive: `PWD`=checkout hangs past 60s with zero session rows; `PWD`=the
+/// child's own working dir completes in ~2s with the scripted answer persisted.
+///
+/// Production already holds this invariant — `ah-cli`'s sandbox and agent-start
+/// paths both push `PWD = working_dir` alongside the launcher cwd — so keeping
+/// `PWD` and `current_dir` together here aligns the harness with the product
+/// rather than special-casing one agent.
+fn apply_isolated_working_dir(cmd: &mut std::process::Command, working_dir: &Path) {
+    cmd.current_dir(working_dir);
+    cmd.env("PWD", working_dir);
+}
+
+/// Durable stdout/stderr log paths for the single-turn `opencode run` child.
+///
+/// The OpenCode native-TUI path never opens a PTY: `send_opencode_run_command`
+/// spawns `opencode run <prompt>` over ordinary stdio. Those streams used to be
+/// `Stdio::piped()` and then never read, which cost the suite twice:
+///
+/// 1. **No diagnosis.** When the run produced no session events, the only
+///    evidence the test could report was "prompt completed without producing
+///    session events" — opencode's own account of what it did (provider
+///    resolution, request errors, permission prompts) was written into a pipe
+///    nobody drained and discarded on exit.
+/// 2. **A real wedge risk.** An unread pipe stops the writer once the OS buffer
+///    fills (8 KiB for Rust's Windows anonymous pipes), which stalls the agent
+///    mid-turn and reproduces as exactly the same silent "no events" failure.
+///
+/// Writing both streams straight to files removes the buffer limit and keeps a
+/// durable record, mirroring [`recorder_handle::recorder_output_log_paths`] so
+/// the two native-TUI launch paths report failures the same way.
+fn opencode_run_output_log_paths() -> Result<(PathBuf, PathBuf)> {
+    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-logs/opencode-run");
+    std::fs::create_dir_all(&directory).with_context(|| {
+        format!(
+            "create opencode run output log directory {}",
+            directory.display()
+        )
+    })?;
+    let id = uuid::Uuid::new_v4();
+    Ok((
+        directory.join(format!("opencode-run-{id}.stdout.log")),
+        directory.join(format!("opencode-run-{id}.stderr.log")),
+    ))
+}
+
+/// `path (N bytes)` for a captured-output file, so failures name the artifact
+/// and its size instead of inlining an unbounded log into the assertion.
+fn native_tui_output_log_hint(path: &Path) -> String {
+    let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+    format!("{} ({size} bytes)", path.display())
+}
+
 fn spawn_pipe_reader<R>(mut pipe: R, label: &'static str) -> std::thread::JoinHandle<String>
 where
     R: Read + Send + 'static,
@@ -1657,6 +1727,12 @@ pub struct NativeTuiHarness {
     /// Path to the generated OpenCode config file (for `opencode run` mode)
     opencode_config_path: Mutex<Option<PathBuf>>,
 
+    /// Durable `(stdout, stderr)` logs of the single-turn `opencode run` child,
+    /// set once the child is spawned. Tests surface these in failures so an
+    /// OpenCode turn that produces no session events can be diagnosed from
+    /// opencode's own account rather than re-derived from scratch.
+    opencode_run_logs: Mutex<Option<(PathBuf, PathBuf)>>,
+
     /// The first prompt the test will send, captured BEFORE the agent is spawned.
     ///
     /// Some agents can only accept their initial turn as a LAUNCH argument rather
@@ -1854,6 +1930,7 @@ impl NativeTuiHarness {
             output_matcher,
             agent_spawned_at: Mutex::new(None),
             opencode_config_path: Mutex::new(None),
+            opencode_run_logs: Mutex::new(None),
             initial_prompt: Mutex::new(None),
             use_recorder,
             ahr_output_file,
@@ -2109,6 +2186,53 @@ impl NativeTuiHarness {
         self.captured_output.lock().unwrap().clone()
     }
 
+    /// Human-readable pointer at the single-turn `opencode run` child's durable
+    /// stdout/stderr logs, plus the tail of whichever stream carried output.
+    ///
+    /// OpenCode's native-TUI path is a piped-stdio CLI child, not a PTY, so a
+    /// turn that produces no session events leaves no recorder `.ahr` and no
+    /// terminal capture to inspect. This is the equivalent evidence for it, and
+    /// belongs in any assertion that fails on OpenCode's event stream.
+    pub fn opencode_run_output_report(&self) -> String {
+        let Some((stdout_path, stderr_path)) = self.opencode_run_logs.lock().unwrap().clone()
+        else {
+            return "opencode run output: <child never spawned>".to_string();
+        };
+        let tail = |path: &Path| -> String {
+            match std::fs::read_to_string(path) {
+                // Keep the inline excerpt bounded; the full file stays on disk.
+                Ok(text) => {
+                    text.chars().rev().take(4000).collect::<Vec<_>>().into_iter().rev().collect()
+                }
+                Err(error) => format!("<unreadable: {error}>"),
+            }
+        };
+        let request_log = self.proxy_request_log_path();
+        // The request log is JSONL with full bodies; a raw tail would be one
+        // giant system prompt. A per-line head is what actually answers "which
+        // requests did opencode make, and in what order".
+        let request_digest = match std::fs::read_to_string(&request_log) {
+            Ok(text) => text
+                .lines()
+                .enumerate()
+                .map(|(index, line)| {
+                    format!("  [{index}] {}", line.chars().take(400).collect::<String>())
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Err(error) => format!("  <unreadable: {error}>"),
+        };
+        format!(
+            "opencode run stdout log={}\n--- stdout tail ---\n{}\nopencode run stderr log={}\n--- stderr tail ---\n{}\nproxy request log={}\n--- request log tail ---\n{}",
+            native_tui_output_log_hint(&stdout_path),
+            tail(&stdout_path),
+            native_tui_output_log_hint(&stderr_path),
+            tail(&stderr_path),
+            native_tui_output_log_hint(&request_log),
+            request_digest,
+        )
+    }
+
     /// Project a finalized recorder-backed PTY stream into the same line buffer
     /// consumed by [`Self::get_output_matcher_events`].
     ///
@@ -2322,6 +2446,13 @@ impl NativeTuiHarness {
                     | AgentType::Gemini
                     | AgentType::Qwen
                     | AgentType::AntiGravity
+                    // OpenCode drives a piped-stdio `opencode run` child instead of
+                    // a PTY, so it leaves no recorder `.ahr` and no terminal
+                    // capture. Without the request trace a stalled turn is
+                    // indistinguishable from a turn that never asked the provider
+                    // anything, which is exactly how its "no session events"
+                    // failure stayed undiagnosed.
+                    | AgentType::OpenCode
             )
         {
             std_cmd
@@ -6041,15 +6172,13 @@ impl NativeTuiHarness {
         Ok(recognize_from_bytes(question_agent, &terminal_bytes, size))
     }
 
-    /// Send a prompt to OpenCode using the `run` command.
+    /// Build the single-turn `opencode run <prompt>` command.
     ///
-    /// This spawns `opencode run <prompt>` as a subprocess, which is more reliable
-    /// than trying to send input through the TUI's PTY interface. The `run` command
-    /// still creates session files that we can watch for events.
-    fn send_opencode_run_command(&self, prompt: &str) -> Result<()> {
+    /// Kept separate from [`Self::send_opencode_run_command`] so the launch
+    /// contract — isolated workspace, hermetic config/XDG roots — is assertable
+    /// without spawning a real agent.
+    fn build_opencode_run_command(&self, prompt: &str) -> Result<std::process::Command> {
         use std::process::Command;
-
-        info!("Sending prompt via opencode run: {}", prompt);
 
         // Get the config file path that was generated in spawn_agent_pty
         let config_path = self
@@ -6066,7 +6195,24 @@ impl NativeTuiHarness {
             .resolve_binary()
             .context("opencode-local not on PATH")?;
         let mut cmd = Command::new(opencode_path);
-        cmd.arg("run").arg(prompt).current_dir(&self.working_dir);
+        // `--print-logs` makes opencode emit its own service log (config
+        // resolution, instance/project directory, provider selection, session
+        // and snapshot lifecycle) onto stderr, which the harness persists. This
+        // path has no PTY and therefore no recorder `.ahr`, so that log is the
+        // only first-hand account of what the agent did; the ACP launch command
+        // (`config_gen::opencode_acp_launch_command`) passes it for the same
+        // reason.
+        cmd.arg("run").arg("--print-logs").arg(prompt);
+        apply_isolated_working_dir(&mut cmd, &self.working_dir);
+        // `opencode run` reads stdin to EOF whenever stdin is not a TTY, to
+        // support `echo prompt | opencode run`. Inheriting the harness's stdin
+        // hands it a non-TTY pipe whose write end never closes, so the read
+        // never sees EOF and opencode wedges right after `init` — verified
+        // first-hand against the real 1.15.4 binary. Give it an immediate-EOF
+        // stdin instead, mirroring the production launcher (which sets stdin
+        // explicitly rather than inheriting) and the same fix already applied to
+        // the resume-from-AHR OpenCode cells.
+        cmd.stdin(std::process::Stdio::null());
         cmd.env("HOME", &self.working_dir);
         for (key, value) in config_gen::opencode_test_env(&config_path) {
             cmd.env(key, value);
@@ -6074,20 +6220,60 @@ impl NativeTuiHarness {
         for (key, value) in self.opencode_xdg_env() {
             cmd.env(key, value);
         }
+        Ok(cmd)
+    }
+
+    /// Send a prompt to OpenCode using the `run` command.
+    ///
+    /// This spawns `opencode run <prompt>` as a subprocess, which is more reliable
+    /// than trying to send input through the TUI's PTY interface. The `run` command
+    /// still creates session files that we can watch for events.
+    fn send_opencode_run_command(&self, prompt: &str) -> Result<()> {
+        info!("Sending prompt via opencode run: {}", prompt);
+
+        let config_path = self
+            .opencode_config_path
+            .lock()
+            .unwrap()
+            .clone()
+            .context("OpenCode config path not set - was spawn_agent_pty called?")?;
+        let mut cmd = self.build_opencode_run_command(prompt)?;
+
+        // Persist opencode's own stdout/stderr instead of dropping them into
+        // pipes nobody drains. See `opencode_run_output_log_paths` for why both
+        // halves of that matter (diagnosability, and not wedging the child on a
+        // full pipe buffer).
+        let (stdout_log_path, stderr_log_path) = opencode_run_output_log_paths()?;
+        let stdout_log = std::fs::File::create(&stdout_log_path).with_context(|| {
+            format!(
+                "create opencode run stdout log {}",
+                stdout_log_path.display()
+            )
+        })?;
+        let stderr_log = std::fs::File::create(&stderr_log_path).with_context(|| {
+            format!(
+                "create opencode run stderr log {}",
+                stderr_log_path.display()
+            )
+        })?;
 
         info!(
-            "Spawning: opencode-local run '{}' with config {}",
+            "Spawning: opencode-local run '{}' with config {} (stdout log {}; stderr log {})",
             prompt,
-            config_path.display()
+            config_path.display(),
+            stdout_log_path.display(),
+            stderr_log_path.display()
         );
 
         // Spawn and wait for completion in the background
         // The session file watcher will capture events
         let child = cmd
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::from(stdout_log))
+            .stderr(std::process::Stdio::from(stderr_log))
             .spawn()
             .context("Failed to spawn opencode run")?;
+
+        *self.opencode_run_logs.lock().unwrap() = Some((stdout_log_path, stderr_log_path));
 
         let pid = child.id();
 
@@ -7126,7 +7312,6 @@ impl NativeTuiHarness {
             .arg("--output-format")
             .arg("plain")
             .arg("--always-approve")
-            .current_dir(&self.working_dir)
             .env("GROK_CLI_CHAT_PROXY_BASE_URL", &proxy_base_url)
             .env("GROK_MODELS_BASE_URL", &proxy_base_url)
             .env("GROK_HOME", &grok_home)
@@ -7135,6 +7320,11 @@ impl NativeTuiHarness {
             .env("AH_AGENT_WORKING_DIR", &self.working_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // The other non-PTY single-turn launch: same isolation invariant as the
+        // `opencode run` child. Grok already pins its workspace with `--cwd`, so
+        // this only removes the latent disagreement between the OS cwd and the
+        // inherited `PWD` (see `apply_isolated_working_dir`).
+        apply_isolated_working_dir(&mut cmd, &self.working_dir);
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -9844,6 +10034,73 @@ mod tests {
                 .is_err_and(|error| error.to_string().contains("not valid UTF-8"))
                 && !state_created,
             "non-UTF-8 Codex workspace was mutated or not rejected early; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Regression: the single-turn `opencode run` child must be pinned to the
+    /// isolated workspace by BOTH the OS cwd and `PWD`.
+    ///
+    /// `opencode run` bootstraps an instance for `process.cwd()` and then creates
+    /// a second instance for `$PWD`, and runs the turn in the latter. Before this
+    /// was fixed the command set only `current_dir`, so the inherited `PWD` —
+    /// the agent-harbor checkout the test runner was launched from — won: real
+    /// opencode opened its session against the monorepo, initialized VCS on the
+    /// developer's branch, and started a whole-worktree snapshot that never
+    /// finished inside the collect window. The turn produced only a user message,
+    /// so `test_native_tui_multi_agent` reported "prompt completed without
+    /// producing session events" for OpenCode alone.
+    ///
+    /// This asserts the launch contract directly, so the regression cannot come
+    /// back without a live agent, a proxy, or a 15-second round trip.
+    #[tokio::test]
+    async fn opencode_run_command_pins_workspace_through_cwd_and_pwd() -> Result<()> {
+        let log = NativeTuiTestLog::new("opencode_run_command_pins_workspace_through_cwd_and_pwd")?;
+        let temp_dir = TempDir::new()?;
+        let workspace = temp_dir.path().join("opencode-workspace");
+        fs::create_dir_all(&workspace)?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::OpenCode)
+            .working_dir(workspace.clone())
+            .proxy_port(12_361)
+            .build()
+            .await?;
+        // Generates and stores the hermetic config the run command carries.
+        harness.build_agent_command()?;
+
+        let command = match harness.build_opencode_run_command("What is 2+2?") {
+            Ok(command) => command,
+            // The command builder resolves the real binary; without it there is
+            // nothing to assert about, and that is an environment gap rather
+            // than a contract violation.
+            Err(error) if AgentType::OpenCode.resolve_binary().is_none() => {
+                log.append(format!("opencode-local unavailable: {error:#}"))?;
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let current_dir = command.get_current_dir().map(Path::to_path_buf);
+        let pwd = command.get_envs().find_map(|(key, value)| {
+            (key == std::ffi::OsStr::new("PWD")).then(|| value.map(PathBuf::from))
+        });
+        log.append(format!(
+            "workspace={}\ncurrent_dir={current_dir:?}\npwd={pwd:?}",
+            workspace.display()
+        ))?;
+
+        anyhow::ensure!(
+            current_dir.as_deref() == Some(workspace.as_path()),
+            "opencode run must be launched into the isolated workspace; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            pwd == Some(Some(workspace.clone())),
+            "opencode run must advertise the isolated workspace through PWD (an inherited PWD \
+             sends real opencode to the launcher's directory instead); {}",
             log.failure_hint()
         );
         log.append("result=ok")?;
