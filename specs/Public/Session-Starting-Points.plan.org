@@ -5123,6 +5123,17 @@
        - Partial: the AH-bearing NixOS QEMU base image now evaluates through the
          enrollment-daemon/AgentFS service composition; live QCOW2 build and
          launch validation remain outstanding.
+       - Partial: a 2026-08-25 full production QEMU run at
+         =073310168a282267fc1035e1b9e474acf72f5a07= booted the real Layer-3
+         build VM, then failed closed before project-flake evaluation because
+         the bounded dependency-context verifier could not find =python3= in
+         the Layer-2 system path. The watchdog deleted the failed VM and left
+         the scoped QEMU inventory empty. The QEMU NixOS Layer-2 module now
+         carries exactly one direct =pkgs.python3= bootstrap package, matching
+         the devcontainer boundary; a real Nix-evaluation regression proves
+         that exact trusted output is present once in both
+         =environment.systemPackages= and the generated system path, with
+         =/bin= linked. A full live production recipe rerun remains required.
      - [-] E2E test: cloud mock adapter Layer-4 image build, task launch, and cleanup
        - Partial: the package test covers cloud-image GC/reconcile behavior
          against mock cloud APIs. Live cloud task launch from a Layer-4 image

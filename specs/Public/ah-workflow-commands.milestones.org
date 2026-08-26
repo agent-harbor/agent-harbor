@@ -2,7 +2,7 @@
 
 * Document
 :PROPERTIES:
-:next_steps: M24's closing sweep has run. It closed 64 of 111 open boxes with evidence and did NOT reach zero: 47 remain, each with a named blocker, and seven milestones are still partially_completed (M10, M13, M20, M22, M23, M24, M26). The sweep's largest finding is that M1-M7 — `:status: completed` since before this campaign's checkbox discipline — carry ELEVEN deliverables that are not implemented, audited against the running binary. The severe one — `ah implement` dying with `Maximum call stack size exceeded` on any plan over ~95 KB, so it could not run the plan file this campaign is written in — became M28 and is CLOSED: the third-party org parser's per-token recursion is gone, the two milestone parsers are now held to the same answer on every plan in `specs/Public/` (which found a second, opposite defect — fourteen plans the RUST parser could not see at all), and M5's first deliverable is re-verified against the 450 KB file and re-ticked. Everything else that remains is enumerated under M24 *Deferred work*, grouped by whether it is blocked on an environment (a Linux host, a real PostgreSQL), on a full loop-mode matrix run, or on work that is honestly its own milestone.
+:next_steps: DEVELOPMENT MOVES TO A macOS HOST. Read *Working agreements* in the Introduction before launching any sub-agent — it records what was learned by getting it wrong, and a fresh session cannot re-derive it cheaply. Then: (1) M36 FIRST — 28 test call sites across 86 `spec::` tests still assert against the Rust refinement engine that M26 retired from the shipped binary, so a third of that suite guards code which no longer runs while the TypeScript engine that does run is guarded by less. Do this before the orgq campaign, because orgq collapses two org parsers into one and starting that with a third of the spec suite pointed at the retiring engine means moving a target mid-flight. (2) Then `specs/Public/orgq.milestones.org`, prepared and waiting. (3) Then the 40 remaining open boxes, enumerated under M24 *Deferred work* and grouped by blocker. Several were blocked on "a Linux host" and may simply pass on macOS — re-measure rather than assume. The Windows-only entries in *Working agreements* are marked as such and should NOT be carried over.
 :last_updated: 2026-08-24
 :current_milestone: M24
 :executive_summary: M1-M7 delivered the phase-oriented commands (research, spec, plan, implement) — but read their boxes, not their status: the M24 audit found eleven of their deliverables unimplemented, including `ah implement` being unable to parse a large plan file at all. M8-M11 moved their loop bodies out of Rust into overridable ah-lib TypeScript: generation routes through the workflow engine and asks providers via POST /api/v1/ask, `ah exec` runs as a task holding that endpoint's task-scoped SDK token (M8), every `ah spec refine` loop mode plus consolidate and status run the ah-lib loop (M9), `ah implement` runs all four documented loop modes on the engine (M10), and the loop-mode matrix carries no ignored tests (M11). M14 then corrected how that matrix tests: only the LLM PROVIDER is mocked, never the agent, so all five agent CLIs run for real against `llm-api-proxy test-server` and each case proves which agent actually spoke. M12 installs Agent Harbor as an OS service — SCM, systemd and launchd, previously TODO stubs on every platform. M13 makes a service-hosted daemon spawn sessions as the requesting user rather than LocalSystem, resolving identity by configuration, then the local requester, then an inference from the workspace that is logged as a guess and fails closed.
@@ -28,6 +28,134 @@ The phase-oriented commands provide a structured pipeline from feature
 discovery through specification, planning, and implementation. Each command
 corresponds to an execution phase and produces durable output files that feed
 the next phase, enabling reproducible long-horizon task execution.
+
+** Working agreements for this campaign
+:PROPERTIES:
+:audience: Any session — human or agent — picking this campaign up
+:END:
+
+Everything here was learned by getting it wrong at least once during M8-M36.
+Each entry cost a wasted run, a false green, or a wrong report to the user.
+They are recorded because a fresh session cannot re-derive them cheaply.
+
+*** How to run the sub-agent process
+
+The campaign runs implement → verify → commit, one milestone at a time.
+
+- **Implementation agents make NO git commits.** They leave work uncommitted.
+  A verification agent reviews it and commits. This is what makes a rejected
+  claim cheap to unwind.
+- **Never run two sub-agents at once.** Only one may edit the working copy.
+  Violating this once destroyed an entire uncommitted change set and produced
+  five overlapping matrix runs that were misread as a regression.
+- **Tell every agent to report even if incomplete.** Six implementers in this
+  campaign were killed mid-run — host process exits, session limits — and the
+  ones that had been told to prioritise reporting lost nothing. A partial
+  milestone reported accurately is worth more than a complete one that never
+  gets reported.
+- **Give the agent the known-pre-existing failure list.** Otherwise it spends
+  hours attributing them to itself, or worse, "fixes" them.
+- **Check the tree yourself on every notification.** Do not trust the summary.
+  Three times an agent reported a failure as pre-existing when it had caused
+  it; once the cause was a one-character copy-paste error in the agent's own
+  edit (asserting alpha exists AND alpha does not exist).
+
+*** Rules that produce false results if broken
+
+- **Never pipe a test run through =tail= or =head=.** The shell reports the
+  PIPE's exit code, not the runner's. This produced a phantom "8/8 passing"
+  that was recorded in a milestone as evidence of flakiness; the real exit was
+  100. Redirect to a file and grep the file.
+- **Never run =just build-loop-driver= concurrently with a test run.**
+  =ah-lib/dist= is gitignored but LOAD-BEARING, and rewriting it mid-run
+  produces phantom failures. This cost 8 false ah-lib failures and one false
+  build failure.
+- **A =git stash= alone is not a baseline.** =ah-lib/dist= is gitignored, so a
+  stash leaves it stale. Rebuild BOTH =ah= (=cargo build -p ah-cli --bin ah=)
+  and =ah-lib/dist= (=just build-loop-driver=) before attributing any failure
+  to HEAD.
+- **Every new test must be shown to FAIL before its fix.** M21's security test
+  passed under the PRE-fix rule and therefore proved nothing, which its own
+  verification pass caught. Demonstrate the discriminating failure, and say so
+  plainly when a test passes pre-fix — several legitimately do, as controls.
+- **Run the gates as their own step, not in the same command as the push.**
+  Twice a push ran despite =check-cargo-lock.py= already reporting non-zero,
+  because both were in one shell line.
+
+*** The two defect shapes this campaign kept finding
+
+Look for these first; they accounted for most of what was found.
+
+**** A gate input stated rather than observed
+An unreadable reviewer verdict counted as clean (M15). A skipped node counted
+toward convergence (M16). The gate that WRITES the durable ledger was not the
+gate that was fixed (M21). Consolidation passes counted as review rounds
+(M25). A misspelled budget label produced an uncapped task (M27). A branched
+session escaped budget admission entirely (M35).
+
+The tell is a value that is asserted where it could be measured. Ask of every
+gate input: did something OBSERVE this, or did something declare it?
+
+**** Two implementations of one rule
+Closed eight times: two convergence gates (M15), a third home for the reviewer
+floor (M16), three homes (M21), two consolidation routes (M25), three routers
+(M26), two merge functions (M30), two reviewer prompts (M33), two ways to
+branch a reviewer (M34).
+
+Before adding a mechanism, grep for the one that already exists. Before
+declaring "the API cannot do X", check the WHOLE surface — M33 read one
+endpoint's contract, concluded the contract lacked a field, and built a second
+mechanism beside =branchSession=, which already did the job.
+
+*** Environment facts
+
+**** Universal
+- Tests run ONLY as =bash scripts/run-test-suite.sh cargo nextest run <args>=.
+  Direct =cargo test= is refused by a guard, and =cargo nextest= without the
+  wrapper fails a setup script.
+- =ah-lib/dist= is gitignored and load-bearing. Rebuild it after any TypeScript
+  change or the E2E runs stale code while reporting on new sources.
+- =python3 scripts/hooks/check-cargo-lock.py= and
+  =python3 scripts/hooks/check-crlf.py <files>= exist and must pass. The lock
+  gate prints the exact drift as a diff, because cargo's own error names
+  neither package nor edge — which is what caused the original misdiagnosis.
+- The =detours-rs= → =cc= lock edge is HAND-WRITTEN, not a cargo
+  re-resolution: the pinned rev declares no build-dependencies and cargo
+  cannot produce it. It was introduced in =fc4b2a330= and propagates by merge.
+  Removed eight times. Remove it again if =--locked= exits 101.
+- Never =git worktree remove --force= near the junctioned =platform=
+  submodule; it follows the junction and empties the real checkout.
+- 8 =hosted_boot_pg= / =hosted_rls_boot= tests need
+  =just test-hosted-serving-split-pg= and fail on =DATABASE_URL= otherwise.
+
+**** Windows-only — likely IRRELEVANT on macOS, do not cargo-cult
+These cost real time on the Windows host and should be re-measured rather than
+assumed on a new platform:
+- =cargo fmt --all= failed on CreateProcess's 32767-char limit across ~220
+  members; =just fmt-rust-check= now batches per package ON WINDOWS ONLY and
+  leaves the Unix path as a single =--all= call.
+- =packages/loop-driver='s =curated-backlog.test.ts= fails on =path.join=
+  returning =\=. Green on Linux; expected green on macOS.
+- Three =antigravity= tests failed on =Path::is_absolute()= being false for
+  =/tmp/x=. Fixed in the fixtures; the product code was right.
+- A host crash truncated 13 rustup shims to 0 bytes and cargo segfaulted on
+  everything while =cargo --version= still worked. =env.ps1 -Sync= repaired it.
+- Timings on that host were not trustworthy — identical code measured 14 s and
+  then 62 s. Benchmark anything performance-related on the new machine before
+  believing a number recorded here.
+
+*** Verification standards to hold agents to
+
+- Reject =#[ignore]=d, skipped or feature-gated-off tests, and tests that pass
+  when their subject is absent.
+- Reject assertions on scripted transcript prose. The scenario file supplies
+  the agent's cognition, so asserting the transcript contains a phrase only
+  proves the scenario file contains it. Assert on server state — the graph's
+  edges, the session's terminal reason, the gate's clean-round count, the
+  durable ledger's =:status:=.
+- A verification pass overturning a claim is a SUCCESS. Every milestone in this
+  campaign that was verified had at least one claim corrected, and the honest
+  =partially_completed= outcomes were consistently better than the overclaims.
 
 * Milestones
 
@@ -6423,3 +6551,75 @@ session that is going to run and spend tokens would be asserting something false
 so what the human case asserts instead is the property M35 actually owes it:
 admission cannot refuse it, and a second fork at the same exhausted ceiling is
 still created.
+
+** M36: the retiring Rust engine stops being the tested one
+:PROPERTIES:
+:status: planned
+:depends_on: M26
+:END:
+
+M26 retired the native Rust refinement paths from the SHIPPED binary and
+stopped there, correctly — it said so: "deleting body and tests together is
+the honest end state and is a milestone's worth of re-homing onto the
+TypeScript engine". This is that milestone.
+
+*** Implementation Details
+**** The debt, counted
+Six native paths are gated out of the binary with =#[cfg(test)]= +
+=#[allow(dead_code)]= — both =run_native=, =run_consolidation_pass=,
+=run_consolidate_with_query=, =render_status_dashboard=,
+=render_refinement_status=, =bundle_matches=. Their doc comments say why they
+survive: "The tests that drive it still guard the durable ledger's semantics,
+and deleting them outright is the remaining half of the retirement."
+
+=run_rigid_round_with_query= is NOT gated. It is still live in the shipped
+binary.
+
+**Twenty-eight call sites across 86 =spec::= tests still reach the Rust
+implementation:**
+
+| path                        | call sites |
+|-----------------------------+------------|
+| =run_rigid_round_with_query=  |         15 |
+| =run_consolidate_with_query=  |          4 |
+| =render_status_dashboard=     |          4 |
+| =run_native=                  |          2 |
+| =render_refinement_status=    |          2 |
+| =run_consolidation_pass=      |          1 |
+
+**** Why this is load-bearing, not tidying
+Roughly a third of the =spec::= suite asserts against code that NO LONGER
+SHIPS, while the TypeScript engine that DOES ship is guarded by fewer tests
+than the Rust one that does not. The tests in question are not peripheral —
+they are the ones guarding M21's read-reviewers-only rule, M25's
+malformed-block rule, the gutting floor, the design-voice lint, the off-topic
+filter, the modality passthrough and the three delivery modes.
+
+So a regression in the shipped TypeScript path can pass CI while its Rust
+twin's tests stay green. That is the same shape as every defect this campaign
+closed: a check that appears to hold and does not apply to the thing that runs.
+
+*** Deliverables
+- [ ] Each of the 28 call sites is re-homed onto the TypeScript engine, asserting the same property against the code that ships
+- [ ] The six =#[cfg(test)]= bodies are DELETED, not left gated — a gated body with tests is the state this milestone exists to end
+- [ ] =run_rigid_round_with_query= is deleted or, if something still needs it, the reason is recorded and it is gated like the others
+- [ ] =parse_triaged_findings=, =enforce_round_eligibility=, =measure_frame_challenge= and =render_review_prompt= are NOT retired — =--review-only= is a documented native sub-tool and uses all four. Confirm that is still true before touching them
+- [ ] After deletion, =ah-cli= builds with no =#[allow(dead_code)]= covering a retired refinement path
+
+*** Verification
+- [ ] Each re-homed test is shown to FAIL against a deliberately broken TypeScript engine, so it guards the shipped path rather than merely passing beside it
+- [ ] The durable-ledger properties still have a test after the move: M21's read-reviewers-only rule, M25's malformed-block rule, the gutting floor, the design-voice lint, the off-topic filter, the modality passthrough, the three delivery modes. Enumerate them and show where each one now lives
+- [ ] =grep= for the six retired symbols returns nothing outside a changelog
+- [ ] The loop-mode matrix and =unified-e2e= still pass — they exercise the TypeScript engine end to end and are the check that the re-homing did not quietly narrow coverage
+- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+
+**** Sequencing and the failure mode to avoid
+Do this BEFORE the orgq campaign. orgq is about collapsing two org parsers into
+one, and starting that while a third of the spec suite still asserts against
+the retiring engine means moving a target mid-flight. It is also the cheapest
+it will ever be: M26 already proved the paths dead, so the work is re-homing
+assertions, not rediscovering what they assert.
+
+The honest failure mode to avoid is deleting a Rust test whose property has no
+TypeScript equivalent and calling that a migration. Enumerate the properties
+first, place each one, then delete.
