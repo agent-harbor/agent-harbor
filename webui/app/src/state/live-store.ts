@@ -632,7 +632,57 @@ export class LiveStore {
   }
 }
 
-let defaultStore: LiveStore | undefined;
+/**
+ * Creates a single-flight provider for a LiveStore initializer.
+ *
+ * Concurrent callers share the same initialization promise. A successful
+ * store is cached permanently, while a failed attempt is cleared so a later
+ * application mount can recover.
+ */
+export function createLiveStoreProvider(
+  initialize: (options?: LiveStoreOptions) => Promise<LiveStore>,
+): (options?: LiveStoreOptions) => Promise<LiveStore> {
+  let store: LiveStore | undefined;
+  let initialization: Promise<LiveStore> | undefined;
+
+  return async options => {
+    if (store) {
+      return store;
+    }
+
+    if (!initialization) {
+      initialization = initialize(options)
+        .then(initialized => {
+          store = initialized;
+          return initialized;
+        })
+        .catch(error => {
+          // Initialization performed no user mutation. Clear only this failed
+          // single-flight attempt so a future application mount can recover.
+          initialization = undefined;
+          throw error;
+        });
+    }
+
+    return initialization;
+  };
+}
+
+const getDefaultLiveStore = createLiveStoreProvider(async options => {
+  // Dynamically import to avoid circular dependencies
+  const { getLiveRuntime } = await import('~/services/runtime');
+  const runtime = await getLiveRuntime();
+
+  // Extract services from runtime
+  const extractProgram = Effect.gen(function* () {
+    const clock = yield* Clock;
+    const apiClient = yield* ApiClient;
+    return { clock, apiClient };
+  });
+
+  const services = await Effect.runPromise(Effect.provide(extractProgram, runtime));
+  return new LiveStore(services, options);
+});
 
 /**
  * Gets or creates the singleton LiveStore instance for production use.
@@ -646,20 +696,5 @@ let defaultStore: LiveStore | undefined;
  * @returns Promise resolving to the LiveStore instance
  */
 export async function getLiveStore(options?: LiveStoreOptions): Promise<LiveStore> {
-  if (!defaultStore) {
-    // Dynamically import to avoid circular dependencies
-    const { getLiveRuntime } = await import('~/services/runtime');
-    const runtime = await getLiveRuntime();
-
-    // Extract services from runtime
-    const extractProgram = Effect.gen(function* () {
-      const clock = yield* Clock;
-      const apiClient = yield* ApiClient;
-      return { clock, apiClient };
-    });
-
-    const services = await Effect.runPromise(Effect.provide(extractProgram, runtime));
-    defaultStore = new LiveStore(services, options);
-  }
-  return defaultStore;
+  return getDefaultLiveStore(options);
 }

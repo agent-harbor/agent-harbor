@@ -5,7 +5,7 @@
 
 import { describe, it, expect, vi } from 'vitest';
 import { Effect } from 'effect';
-import { LiveStore } from '../live-store';
+import { createLiveStoreProvider, LiveStore } from '../live-store';
 import { createTestRuntime } from '~/test/TestRuntime';
 import type { Session, DraftTask, SessionEvent } from '~/lib/api';
 
@@ -39,6 +39,45 @@ function emitSSEEvent(sessionId: string, event: SessionEvent) {
 const utf8Bytes = (value: string) => Array.from(new TextEncoder().encode(value));
 
 describe('LiveStore', () => {
+  describe('test_live_store_singleton_initialization', () => {
+    it('coalesces concurrent callers onto exactly one in-flight initialization', async () => {
+      const initializedStore = {} as LiveStore;
+      let resolveInitialization!: (store: LiveStore) => void;
+      const initialize = vi.fn(
+        () =>
+          new Promise<LiveStore>(resolve => {
+            resolveInitialization = resolve;
+          }),
+      );
+      const getStore = createLiveStoreProvider(initialize);
+
+      const pendingStores = Array.from({ length: 8 }, () => getStore());
+
+      expect(initialize).toHaveBeenCalledTimes(1);
+      resolveInitialization(initializedStore);
+      const stores = await Promise.all(pendingStores);
+
+      expect(new Set(stores)).toEqual(new Set([initializedStore]));
+      expect(await getStore()).toBe(initializedStore);
+      expect(initialize).toHaveBeenCalledTimes(1);
+    });
+
+    it('clears only a failed attempt and permits a later initialization to recover', async () => {
+      const initializationError = new Error('runtime unavailable during first mount');
+      const recoveredStore = {} as LiveStore;
+      const initialize = vi
+        .fn()
+        .mockRejectedValueOnce(initializationError)
+        .mockResolvedValue(recoveredStore);
+      const getStore = createLiveStoreProvider(initialize);
+
+      await expect(getStore()).rejects.toBe(initializationError);
+      expect(await getStore()).toBe(recoveredStore);
+      expect(await getStore()).toBe(recoveredStore);
+      expect(initialize).toHaveBeenCalledTimes(2);
+    });
+  });
+
   describe('test_live_store_initialization', () => {
     it('should initialize with sessions and drafts', async () => {
       const services = await createTestRuntime();

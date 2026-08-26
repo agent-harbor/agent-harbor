@@ -58,6 +58,10 @@ describe('FocusContext initialization', () => {
       </FocusProvider>
     ));
 
+    await waitFor(() => {
+      expect(mocks.getLiveStore).toHaveBeenCalledTimes(1);
+    });
+
     fireEvent.click(screen.getByRole('button'));
     const logPath = writeTestLog(`visible_state=${screen.getByRole('button').textContent}`);
     expect(screen.getByRole('button'), `log: ${logPath}`).toHaveTextContent(

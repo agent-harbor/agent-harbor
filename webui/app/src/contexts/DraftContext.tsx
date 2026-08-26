@@ -125,12 +125,39 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
   const [initialDraftsForRender, setInitialDraftsForRender] = createSignal<
     DraftTask[] | undefined
   >();
-  // Initialize LiveStore (client-only - skip during SSR)
-  const [store] = createResource(async () => {
-    if (isServer) {
-      return undefined;
+  // Initialize LiveStore after hydration. A createResource fetcher that returns
+  // undefined during SSR is serialized with that value, so the client can reuse
+  // it without ever running the client-only initializer.
+  type DraftLiveStore = Awaited<ReturnType<typeof getLiveStore>>;
+  const [store, setStore] = createSignal<DraftLiveStore>();
+  let storeInitialization: Promise<DraftLiveStore | undefined> | undefined;
+
+  const initializeStore = (): Promise<DraftLiveStore | undefined> => {
+    const current = store();
+    if (current) {
+      return Promise.resolve(current);
     }
-    return await getLiveStore();
+
+    if (!storeInitialization) {
+      storeInitialization = getLiveStore()
+        .then(initialized => {
+          setStore(initialized);
+          return initialized;
+        })
+        .catch(err => {
+          const errorMessage =
+            err instanceof Error ? err.message : 'Failed to initialize draft store';
+          setError(errorMessage);
+          console.error('[DraftContext] LiveStore initialization failed:', err);
+          return undefined;
+        });
+    }
+
+    return storeInitialization;
+  };
+
+  onMount(() => {
+    void initializeStore();
   });
   const [draftVersion, setDraftVersion] = createSignal(0);
   createEffect(() => {
@@ -237,14 +264,15 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
   });
 
   const createDraft = async (draft: DraftCreate): Promise<DraftTask | null> => {
-    if (!store()) return null;
+    const storeInstance = await initializeStore();
+    if (!storeInstance) return null;
 
     try {
       setError(null);
       if (!import.meta.env.PROD) {
         console.log('[DraftContext] Creating draft...', draft);
       }
-      const fullDraft = await Effect.runPromise(store()!.createDraft(draft));
+      const fullDraft = await Effect.runPromise(storeInstance.createDraft(draft));
       if (!import.meta.env.PROD) {
         console.log('[DraftContext] Draft created:', fullDraft);
       }
@@ -269,11 +297,12 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
   };
 
   const removeDraft = async (id: string): Promise<boolean> => {
-    if (!store()) return false;
+    const storeInstance = await initializeStore();
+    if (!storeInstance) return false;
 
     try {
       setError(null);
-      await Effect.runPromise(store()!.removeDraft(id));
+      await Effect.runPromise(storeInstance.removeDraft(id));
       notifyDraftChanged();
       draftCallbacks.onDraftRemoved?.(id);
       return true;
@@ -286,12 +315,13 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
   };
 
   const updateDraft = async (id: string, updates: Partial<DraftUpdate>): Promise<boolean> => {
-    if (!store()) return false;
+    const storeInstance = await initializeStore();
+    if (!storeInstance) return false;
 
     try {
       setError(null);
       // Use LiveStore's updateDraftLocal which handles optimistic updates and debounced saves
-      store()!.updateDraftLocal(id, updates);
+      storeInstance.updateDraftLocal(id, updates);
       notifyDraftChanged();
       return true;
     } catch (err) {
@@ -306,11 +336,12 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
     draftId: string,
     taskData: CreateTaskRequest,
   ): Promise<{ session_ids: string[] } | null> => {
-    if (!store()) return null;
+    const storeInstance = await initializeStore();
+    if (!storeInstance) return null;
 
     try {
       setError(null);
-      const response = await Effect.runPromise(store()!.createTask(draftId, taskData));
+      const response = await Effect.runPromise(storeInstance.createTask(draftId, taskData));
       notifyDraftChanged();
       return response;
     } catch (err) {
