@@ -29,6 +29,7 @@
 //! - `qemu-img` for disk image manipulation
 //! - One of `cloud-localds`, `genisoimage`, or `mkisofs` for cloud-init ISO
 //!   generation (only needed if `cloud_init` is used in [`VmCreateOptions`])
+//! - A POSIX `tar` in the guest for symlink-preserving file uploads
 //!
 //! # SSH Access
 //!
@@ -65,6 +66,7 @@
 //! | Stop VM (graceful) | QEMU monitor `system_powerdown`, then SSH recovery if needed |
 //! | Stop VM (force) | `kill -KILL <pid>` after VM PID validation |
 //! | Check alive | `/proc/<pid>/cmdline` ownership check plus `kill -0 <pid>` |
+//! | Upload | In-process tar archive piped to guest `tar` over SSH |
 //!
 //! # References
 //!
@@ -89,6 +91,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
+use super::ssh_archive::PreservingUploadArchive;
 use crate::orchestrator::{durable_rename, open_alias_lock_file, sync_staged_artifact};
 // Probing for `qemu-system-*`, `qemu-img`, `cloud-localds`, `genisoimage` and
 // `mkisofs` goes through the crate-wide portable lookup. This module used to
@@ -126,6 +129,14 @@ const DEFAULT_DISK_GB: u32 = 20;
 /// provides their own cloud-init, they are responsible for creating a user
 /// and configuring SSH access.
 const DEFAULT_SSH_USER: &str = "ah";
+
+/// Keep the prerequisite check in the same SSH process as extraction so a
+/// generic imported image fails before tar interprets any archive bytes.
+const QEMU_UPLOAD_SCRIPT: &str = r#"if ! command -v tar >/dev/null 2>&1; then
+    printf '%s\n' 'Agent Harbor QEMU uploads require POSIX tar in the guest PATH' >&2
+    exit 127
+fi
+exec tar -xpf - -C "$1""#;
 
 /// Environment variable for overriding the SSH readiness timeout.
 const SSH_READY_TIMEOUT_ENV: &str = "AH_QEMU_SSH_READY_TIMEOUT_SECS";
@@ -1836,55 +1847,46 @@ impl VmOrchestrator for QemuKvmOrchestrator {
             )));
         }
 
-        let ssh_port = config.ssh_port.ok_or_else(|| {
-            VmError::SshFailed(format!("VM '{vm}' has no SSH port (is it running?)"))
-        })?;
-
-        let key_path = self.ssh_key_path(vm);
-
-        if let Some(parent) = guest_parent_dir(guest_path) {
-            let mkdir = self.exec(
+        let upload = PreservingUploadArchive::create(host_path, guest_path)?;
+        let parent = upload.destination_parent();
+        let mkdir = self.exec(vm, &["mkdir", "-p", "--", parent], &ExecOptions::default())?;
+        if mkdir.exit_code != 0 {
+            return Err(VmError::SshFailed(format!(
+                "failed to create parent directory '{}' in VM '{}': {}",
+                parent,
                 vm,
-                &["mkdir", "-p", parent.as_str()],
-                &ExecOptions::default(),
-            )?;
-            if mkdir.exit_code != 0 {
-                return Err(VmError::SshFailed(format!(
-                    "failed to create parent directory '{}' in VM '{}': {}",
-                    parent,
-                    vm,
-                    String::from_utf8_lossy(&mkdir.stderr).trim()
-                )));
-            }
+                String::from_utf8_lossy(&mkdir.stderr).trim()
+            )));
         }
 
-        // Use scp to copy the file/directory to the VM.
-        // The -r flag handles both files and directories.
-        let dest = format!("{}@127.0.0.1:{guest_path}", config.ssh_user);
-
-        let output = host_tool_command("scp")
-            .args([
-                "-o",
-                "StrictHostKeyChecking=no",
-                "-o",
-                "UserKnownHostsFile=/dev/null",
-                "-o",
-                "LogLevel=ERROR",
-                "-i",
-                &key_path.to_string_lossy(),
-                "-P",
-                &ssh_port.to_string(),
-                "-r", // Recursive for directories.
-                &host_path.to_string_lossy(),
-                &dest,
-            ])
+        // OpenSSH's recursive SCP follows links by design. Stream a tar archive
+        // over the authenticated SSH channel instead so links and modes remain
+        // filesystem metadata rather than becoming host path operands.
+        let base_args = self.ssh_base_args(vm, &config)?;
+        let remote_command = build_remote_command(
+            &[
+                "/bin/sh",
+                "-c",
+                QEMU_UPLOAD_SCRIPT,
+                "ah-qemu-upload",
+                parent,
+            ],
+            &ExecOptions::default(),
+        );
+        let archive = upload.reopen()?;
+        let output = host_tool_command("ssh")
+            .args(base_args)
+            .arg(remote_command)
+            .stdin(Stdio::from(archive))
             .output()
-            .map_err(|e| VmError::SshFailed(format!("failed to execute scp: {e}")))?;
+            .map_err(|error| {
+                VmError::SshFailed(format!("failed to execute SSH archive upload: {error}"))
+            })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(VmError::SshFailed(format!(
-                "scp to VM '{vm}' failed: {}",
+                "archive upload to VM '{vm}' failed: {}",
                 stderr.trim()
             )));
         }
@@ -2573,19 +2575,6 @@ fn send_monitor_command_to_socket(_socket_path: &Path, _command: &str) -> std::i
         std::io::ErrorKind::Unsupported,
         "QEMU monitor Unix sockets are only supported on Unix hosts",
     ))
-}
-
-fn guest_parent_dir(guest_path: &str) -> Option<String> {
-    let normalized = guest_path.trim_end_matches('/');
-    if normalized.is_empty() {
-        return None;
-    }
-    let (parent, _) = normalized.rsplit_once('/')?;
-    if parent.is_empty() {
-        Some("/".to_owned())
-    } else {
-        Some(parent.to_owned())
-    }
 }
 
 fn default_linux_cloud_init_user_data(orchestrator: &str, user: &str, ssh_pub_key: &str) -> String {
@@ -5491,27 +5480,364 @@ esac
         );
     }
 
+    /// The live starting-point failure reported each tracked symlink's raw
+    /// numeric payload as a missing local SCP operand. Root checkout indexes
+    /// were 54 (`.github/copilot-instructions.md`), 131 (`CLAUDE.md`), 434 and
+    /// 532 (opengraph links), 5995 (`packaging/devcontainers/nix-base`),
+    /// 6676-6689 (review-agent specs), 6761 (`Feature-Catalog`), 6776
+    /// (`Implementation-Agent`), 6813 (`Milestones-Files`), and 8569
+    /// (`favicon`). Platform index 6 was `CLAUDE.md`; agent-harbor-public index
+    /// 152 was its opengraph link. Index 54 makes that exact failure class a
+    /// compact fixture while the remaining assertions cover link and path
+    /// shapes independently.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn test_guest_parent_dir_handles_nested_absolute_paths() {
+    #[serial]
+    fn qemu_copy_to_vm_preserves_numeric_symlinks_and_special_paths() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt as _;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::process::CommandExt as _;
+
+        let log_path = qemu_test_log_path("qemu-copy-to-vm-preserves-symlinks");
+        let temp = tempfile::tempdir().expect("temp QEMU copy fixture");
+        let fake_bin = temp.path().join("fake bin");
+        fs::create_dir(&fake_bin).expect("create fake tool directory");
+
+        let fake_ssh = fake_bin.join("ssh");
+        fs::write(
+            &fake_ssh,
+            r#"#!/bin/sh
+: "${AH_FAKE_SSH_LOG:?}"
+for argument do
+  remote_command=$argument
+done
+printf '%s\n' "$remote_command" >> "$AH_FAKE_SSH_LOG"
+cd "${AH_FAKE_GUEST_CWD:?}"
+case "$remote_command" in
+  *'Agent Harbor QEMU uploads require POSIX tar'*)
+    if [ "${AH_FAKE_GUEST_WITHOUT_TAR:-0}" = 1 ]; then
+      PATH=/guest-path-without-tar
+      export PATH
+    fi
+    ;;
+esac
+exec /bin/sh -c "$remote_command"
+"#,
+        )
+        .expect("write fake ssh");
+        let fake_scp = fake_bin.join("scp");
+        fs::write(
+            &fake_scp,
+            r#"#!/bin/sh
+: "${AH_FAKE_SCP_SOURCE:?}"
+target=$(readlink "$AH_FAKE_SCP_SOURCE/numeric payload")
+printf 'scp: local stat "%s": No such file or directory\n' "$target" >&2
+exit 1
+"#,
+        )
+        .expect("write fake scp");
+        for tool in [&fake_ssh, &fake_scp] {
+            let mut permissions = fs::metadata(tool).expect("fake tool metadata").permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(tool, permissions).expect("make fake tool executable");
+        }
+
+        let vm_id = "vm-copy-symlink-fixture".to_owned();
+        let orchestrator = QemuKvmOrchestrator {
+            base_dir: temp.path().join("store"),
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+        let vm_dir = orchestrator.vm_dir(&vm_id);
+        fs::create_dir_all(&vm_dir).expect("create fake VM directory");
+        let pid_file = orchestrator.pid_file_path(&vm_id);
+        let mut fake_qemu = Command::new("bash");
+        fake_qemu.arg0("qemu-system-x86_64");
+        let child = fake_qemu
+            .args([
+                "-c",
+                "read -r _",
+                "--",
+                "-pidfile",
+                &pid_file.to_string_lossy(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("start fake QEMU process");
+        let pid = child.id();
+        let _child_guard = scopeguard::guard(child, |mut child| {
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        fs::write(&pid_file, pid.to_string()).expect("write fake QEMU pidfile");
+        for _ in 0..100 {
+            if orchestrator.is_vm_process_alive(&vm_id) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            orchestrator.is_vm_process_alive(&vm_id),
+            "fake QEMU process must satisfy the production ownership check"
+        );
+        orchestrator
+            .save_vm_config(&QemuVmConfig {
+                id: vm_id.clone(),
+                name: vm_id.clone(),
+                base_image: "base.qcow2".to_owned(),
+                cpus: 2,
+                memory_mb: 2048,
+                disk_gb: 20,
+                ssh_port: Some(2222),
+                ssh_user: "agent".to_owned(),
+                has_cloud_init: true,
+                arch: "x86_64".to_owned(),
+                mounts: Vec::new(),
+                owned_cleanup_paths: Vec::new(),
+            })
+            .expect("write fake VM config");
+
+        // The repository can live on a UTF-8-only ZFS dataset. Use Linux
+        // tmpfs for the carrier and fake guest tree so this test can exercise
+        // arbitrary Unix filename bytes without weakening that assertion.
+        let carrier_temp = tempfile::Builder::new()
+            .prefix("ah-qemu-byte-paths-")
+            .tempdir_in("/dev/shm")
+            .expect("create byte-preserving carrier filesystem");
+        let source = carrier_temp.path().join("source carrier");
+        let nested = source.join("nested directory");
+        fs::create_dir_all(&nested).expect("create source tree");
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o751))
+            .expect("set source directory mode");
+        let executable = nested.join("run me; literally");
+        fs::write(&executable, b"preserved bytes\n").expect("write executable fixture");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o751))
+            .expect("set executable fixture mode");
+        symlink("54", source.join("numeric payload")).expect("create numeric symlink payload");
+        symlink("nested directory", source.join("directory link"))
+            .expect("create directory symlink");
+        symlink("../outside payload", source.join("relative outside link"))
+            .expect("create relative outside symlink");
+        let hard_link = nested.join("hard-linked regular file");
+        fs::hard_link(&executable, &hard_link).expect("create hard-linked regular file");
+        let non_utf8_name = OsString::from_vec(b"non-utf8-\xff".to_vec());
+        fs::write(nested.join(&non_utf8_name), b"non-UTF-8 path bytes\n")
+            .expect("write non-UTF-8 path fixture");
+
+        let destination_parent = carrier_temp.path().join("guest tree's parent");
+        let destination = destination_parent.join("carrier; touch AH_INJECTED");
+        let injection_sentinel = carrier_temp.path().join("AH_INJECTED");
+        let mut path_entries = vec![fake_bin];
+        if let Some(original_path) = env::var_os("PATH") {
+            path_entries.extend(env::split_paths(&original_path));
+        }
+        let joined_path = env::join_paths(path_entries).expect("join fake tool PATH");
+        let _path_guard = EnvVarGuard::set("PATH", joined_path);
+        let _ssh_log_guard = EnvVarGuard::set("AH_FAKE_SSH_LOG", &log_path);
+        let _scp_source_guard = EnvVarGuard::set("AH_FAKE_SCP_SOURCE", &source);
+        let _guest_cwd_guard = EnvVarGuard::set("AH_FAKE_GUEST_CWD", carrier_temp.path());
+
+        fs::create_dir_all(&destination).expect("create existing guest destination");
+        fs::write(destination.join("pre-existing file"), b"must remain\n")
+            .expect("write pre-existing guest file");
+
+        {
+            let _missing_tar_guard = EnvVarGuard::set("AH_FAKE_GUEST_WITHOUT_TAR", "1");
+            let error = orchestrator
+                .copy_to_vm(&vm_id, &source, &destination.to_string_lossy())
+                .expect_err("an imported QEMU image without guest tar must fail clearly");
+            assert!(
+                error
+                    .to_string()
+                    .contains("Agent Harbor QEMU uploads require POSIX tar in the guest PATH"),
+                "missing guest tar must produce an actionable prerequisite error: {error}; log={}",
+                log_path.display()
+            );
+        }
+
+        orchestrator
+            .copy_to_vm(&vm_id, &source, &destination.to_string_lossy())
+            .unwrap_or_else(|error| {
+                append_qemu_test_log(&log_path, format!("copy_error={error}"));
+                panic!(
+                    "directory transfer must preserve numeric symlinks instead of dereferencing their payloads: {error}; log={}",
+                    log_path.display()
+                );
+            });
+
         assert_eq!(
-            guest_parent_dir("/tmp/ah-vm-build/host-ah").as_deref(),
-            Some("/tmp/ah-vm-build"),
-            "copy_to_vm must create nested destination parents before scp"
+            fs::read_link(destination.join("numeric payload")).expect("numeric symlink preserved"),
+            PathBuf::from("54"),
+            "the raw numeric target must remain a symlink payload; log={}",
+            log_path.display()
         );
         assert_eq!(
-            guest_parent_dir("/tmp/file").as_deref(),
-            Some("/tmp"),
-            "copy_to_vm must create one-level absolute destination parents"
+            fs::read_link(destination.join("directory link")).expect("directory symlink preserved"),
+            PathBuf::from("nested directory"),
+            "directory symlinks must not be followed; log={}",
+            log_path.display()
         );
         assert_eq!(
-            guest_parent_dir("/file").as_deref(),
-            Some("/"),
-            "root-level files should preserve / as the parent"
+            fs::read_link(destination.join("relative outside link"))
+                .expect("relative outside symlink preserved"),
+            PathBuf::from("../outside payload"),
+            "raw link targets must not be normalized or dereferenced; log={}",
+            log_path.display()
         );
         assert_eq!(
-            guest_parent_dir("relative-file"),
-            None,
-            "relative copy destinations have no parent directory to create"
+            fs::metadata(&destination)
+                .expect("copied directory metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o751,
+            "top-level directory mode must survive transfer; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            fs::metadata(destination.join("nested directory/run me; literally"))
+                .expect("copied executable metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o751,
+            "file mode must survive transfer; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            fs::read(destination.join("nested directory/run me; literally"))
+                .expect("read copied executable"),
+            b"preserved bytes\n",
+            "directory structure and file bytes must survive transfer; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            fs::read(destination.join("nested directory/hard-linked regular file"))
+                .expect("read copied hard-linked source"),
+            b"preserved bytes\n",
+            "hard-linked source files must retain their bytes under SCP-compatible copy semantics; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            fs::read(destination.join("nested directory").join(&non_utf8_name))
+                .expect("read copied non-UTF-8 path"),
+            b"non-UTF-8 path bytes\n",
+            "non-UTF-8 host paths must survive the in-process archive; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            fs::read(destination.join("pre-existing file")).expect("read pre-existing guest file"),
+            b"must remain\n",
+            "directory uploads must merge at the exact guest destination without nesting under the host basename; log={}",
+            log_path.display()
+        );
+
+        let single_source = carrier_temp.path().join("single source's file");
+        fs::write(&single_source, b"single file bytes\n").expect("write single-file fixture");
+        fs::set_permissions(&single_source, fs::Permissions::from_mode(0o640))
+            .expect("set single-file mode");
+        let single_destination = destination_parent.join("single destination; literal");
+        orchestrator
+            .copy_to_vm(
+                &vm_id,
+                &single_source,
+                &single_destination.to_string_lossy(),
+            )
+            .unwrap_or_else(|error| {
+                panic!(
+                    "single-file transfer must preserve its exact destination and mode: {error}; log={}",
+                    log_path.display()
+                )
+            });
+        assert_eq!(
+            fs::read(&single_destination).expect("read copied single file"),
+            b"single file bytes\n"
+        );
+        assert_eq!(
+            fs::metadata(&single_destination)
+                .expect("single destination metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640,
+            "single-file mode must survive transfer; log={}",
+            log_path.display()
+        );
+
+        let top_level_link = carrier_temp.path().join("top-level numeric link");
+        symlink("54", &top_level_link).expect("create top-level numeric symlink");
+        let relative_link_destination = "-relative guest parent/link destination";
+        orchestrator
+            .copy_to_vm(&vm_id, &top_level_link, relative_link_destination)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "top-level symlink and option-like relative destination must remain path data: {error}; log={}",
+                    log_path.display()
+                )
+            });
+        assert_eq!(
+            fs::read_link(carrier_temp.path().join(relative_link_destination))
+                .expect("top-level numeric symlink preserved"),
+            PathBuf::from("54"),
+            "top-level link payload and option-like destination must survive transfer; log={}",
+            log_path.display()
+        );
+
+        let ssh_log_len = fs::metadata(&log_path).expect("SSH log metadata").len();
+        for invalid_destination in [
+            "",
+            "/",
+            "../escape",
+            "a/../escape",
+            "a/./file",
+            "a//file",
+            "nul\0byte",
+        ] {
+            let error = orchestrator
+                .copy_to_vm(&vm_id, &single_source, invalid_destination)
+                .expect_err("unsafe lexical destination must be rejected");
+            assert!(
+                matches!(error, VmError::Io(ref source) if source.kind() == io::ErrorKind::InvalidInput),
+                "invalid destination {invalid_destination:?} must produce a clear invalid-input error: {error}"
+            );
+        }
+        let missing_source_error = orchestrator
+            .copy_to_vm(
+                &vm_id,
+                &carrier_temp.path().join("missing source"),
+                "/safe/destination",
+            )
+            .expect_err("missing upload sources must fail locally");
+        assert!(
+            matches!(missing_source_error, VmError::Io(ref source) if source.kind() == io::ErrorKind::NotFound),
+            "missing source must preserve the local not-found error: {missing_source_error}"
+        );
+
+        let fifo = source.join("unsupported fifo");
+        let mkfifo = Command::new("mkfifo")
+            .arg(&fifo)
+            .output()
+            .expect("invoke mkfifo for special-file fixture");
+        assert!(mkfifo.status.success(), "mkfifo fixture failed: {mkfifo:?}");
+        let fifo_error = orchestrator
+            .copy_to_vm(&vm_id, &source, "/safe/fifo-destination")
+            .expect_err("special files must be rejected before guest extraction");
+        assert!(
+            matches!(fifo_error, VmError::Io(ref source) if source.kind() == io::ErrorKind::InvalidInput),
+            "FIFO upload must fail with invalid input: {fifo_error}"
+        );
+        assert_eq!(
+            fs::metadata(&log_path).expect("SSH log after rejection").len(),
+            ssh_log_len,
+            "invalid destinations, missing sources, and special files must be rejected before any guest command; log={}",
+            log_path.display()
+        );
+        assert!(
+            !injection_sentinel.exists(),
+            "guest destination punctuation must remain path data; log={}",
+            log_path.display()
         );
     }
 

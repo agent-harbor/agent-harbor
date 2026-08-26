@@ -6880,17 +6880,27 @@ fn nixos_layer2_qemu_exposes_python3_before_devshell_bootstrap() {
             r#"nixos:
 let
   trustedPython = nixos.pkgs.python3;
+  trustedTar = nixos.pkgs.gnutar;
   directPython = builtins.filter
     (package: package.outPath == trustedPython.outPath)
     nixos.config.environment.systemPackages;
   exposedPython = builtins.filter
     (package: package.outPath == trustedPython.outPath)
     nixos.config.system.path.paths;
+  directTar = builtins.filter
+    (package: package.outPath == trustedTar.outPath)
+    nixos.config.environment.systemPackages;
+  exposedTar = builtins.filter
+    (package: package.outPath == trustedTar.outPath)
+    nixos.config.system.path.paths;
 in
 {
   trustedPythonOutPath = trustedPython.outPath;
   directPythonOutPaths = map (package: package.outPath) directPython;
   exposedPythonOutPaths = map (package: package.outPath) exposedPython;
+  trustedTarOutPath = trustedTar.outPath;
+  directTarOutPaths = map (package: package.outPath) directTar;
+  exposedTarOutPaths = map (package: package.outPath) exposedTar;
   pathsToLink = nixos.config.system.path.pathsToLink;
 }"#,
         )
@@ -6929,6 +6939,22 @@ in
         evaluated["exposedPythonOutPaths"],
         expected_python,
         "the QEMU Layer-2 system path must expose exactly its trusted pkgs.python3 output before project devshell execution; see {}",
+        log.display()
+    );
+    let trusted_tar = evaluated["trustedTarOutPath"]
+        .as_str()
+        .expect("trusted tar output path is a string");
+    let expected_tar = serde_json::json!([trusted_tar]);
+    assert_eq!(
+        evaluated["directTarOutPaths"],
+        expected_tar,
+        "the QEMU Layer-2 systemPackages must contain exactly its trusted pkgs.gnutar output before the first upload; see {}",
+        log.display()
+    );
+    assert_eq!(
+        evaluated["exposedTarOutPaths"],
+        expected_tar,
+        "the QEMU Layer-2 system path must expose exactly its trusted pkgs.gnutar output before the first upload; see {}",
         log.display()
     );
     assert!(
