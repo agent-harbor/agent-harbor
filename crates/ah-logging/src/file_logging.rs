@@ -644,8 +644,8 @@ impl ManagedDirectory {
         if !SFlag::from_bits_truncate(current.st_mode).contains(SFlag::S_IFREG)
             || opened.nlink() != 1
             || current.st_nlink != 1
-            || opened.dev() != current.st_dev
-            || opened.ino() != current.st_ino
+            || opened.dev() != stat_id(current.st_dev)
+            || opened.ino() != stat_id(current.st_ino)
         {
             let path = self.display_path(name);
             return Err(io::Error::new(
@@ -829,6 +829,20 @@ fn nix_error(error: nix::errno::Errno) -> io::Error {
     io::Error::from_raw_os_error(error as i32)
 }
 
+/// Normalize a raw `stat` device or inode field to the width `std` reports.
+///
+/// `libc::dev_t` and `libc::ino_t` are not the same type on every Unix (macOS
+/// uses a signed 32-bit `dev_t`, Linux an unsigned 64-bit one), while
+/// `MetadataExt::dev`/`ino` always yield `u64` by applying the same `as u64`
+/// widening. Routing both sides of an identity check through this helper keeps
+/// the comparison exact on every platform instead of relying on the local
+/// definitions happening to line up.
+#[cfg(unix)]
+fn stat_id(value: impl Into<i128>) -> u64 {
+    let value: i128 = value.into();
+    value as u64
+}
+
 #[cfg(unix)]
 fn walk_directory(anchor: &File, components: &[OsString], create: bool) -> io::Result<File> {
     let mut current = anchor.try_clone()?;
@@ -864,8 +878,8 @@ fn open_directory_component(parent: &File, name: &OsStr, create: bool) -> io::Re
     let current = fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(nix_error)?;
     if !opened.file_type().is_dir()
         || !SFlag::from_bits_truncate(current.st_mode).contains(SFlag::S_IFDIR)
-        || opened.dev() != current.st_dev
-        || opened.ino() != current.st_ino
+        || opened.dev() != stat_id(current.st_dev)
+        || opened.ino() != stat_id(current.st_ino)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
