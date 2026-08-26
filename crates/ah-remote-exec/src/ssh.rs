@@ -984,8 +984,8 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
-    /// Restores an environment variable when dropped, so a test that has to
-    /// rewrite `PATH` cannot leak that into any test that follows.
+    /// Restores an environment variable when dropped, so process-global test
+    /// state cannot leak into any test that follows.
     struct EnvVarGuard {
         key: &'static str,
         original: Option<std::ffi::OsString>,
@@ -1139,31 +1139,6 @@ mod tests {
                 .status()
                 .is_ok_and(|status| status.success())
         })
-    }
-
-    #[cfg(unix)]
-    struct EnvVarGuard {
-        key: &'static str,
-        previous: Option<std::ffi::OsString>,
-    }
-
-    #[cfg(unix)]
-    impl EnvVarGuard {
-        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
-            let previous = std::env::var_os(key);
-            std::env::set_var(key, value);
-            Self { key, previous }
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            match &self.previous {
-                Some(value) => std::env::set_var(self.key, value),
-                None => std::env::remove_var(self.key),
-            }
-        }
     }
 
     #[test]
