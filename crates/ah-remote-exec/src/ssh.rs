@@ -984,6 +984,15 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    /// How long a planted fixture binary is allowed to take to start.
+    ///
+    /// Every use is a wait that ends as soon as the fixture responds, so this
+    /// bounds a hang rather than asserting a latency. It is sized for the
+    /// worst case of *launching* a process, which on a busy host is far slower
+    /// than anything these fixtures actually do.
+    #[cfg(unix)]
+    const FIXTURE_STARTUP_BUDGET: Duration = Duration::from_secs(90);
+
     /// Restores an environment variable when dropped, so process-global test
     /// state cannot leak into any test that follows.
     struct EnvVarGuard {
@@ -1141,6 +1150,39 @@ mod tests {
         })
     }
 
+    /// Runs a planted fixture binary once so its first-launch cost is paid
+    /// before any timed measurement, then leaves the filesystem as it found it.
+    ///
+    /// `marker` is the path the fixture writes as its first statement; waiting
+    /// for it is what proves the process actually reached its own code rather
+    /// than merely being spawned. The wait is bounded only so a fixture that
+    /// never starts fails with a clear message instead of hanging the suite.
+    #[cfg(unix)]
+    async fn warm_up_fixture_binary(binary: &Path, marker: &Path) {
+        let mut child = std::process::Command::new(binary)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn fixture for warm-up");
+
+        let deadline = Instant::now() + FIXTURE_STARTUP_BUDGET;
+        while !marker.exists() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let started = marker.exists();
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(marker);
+
+        assert!(
+            started,
+            "fixture {} did not reach its first statement within {:?}",
+            binary.display(),
+            FIXTURE_STARTUP_BUDGET
+        );
+    }
+
     #[test]
     fn test_shell_escape() {
         assert_eq!(shell_escape("hello"), "'hello'");
@@ -1264,7 +1306,15 @@ printf 'ok\n'
         let executor =
             SshRemoteExecutor::without_control_master(host, SshConfig::for_testing()).unwrap();
 
-        let output = executor.exec_once("echo remote", Duration::from_secs(5)).await.unwrap();
+        // `exec_once` returns the moment the fixture exits, so this budget only
+        // bounds a hang; it is not a latency assertion. It is generous because
+        // the cost being covered is process startup, not the fixture's work:
+        // macOS validates an executable on its first exec from a new path
+        // through a shared, machine-wide service, and while anything else on
+        // the host is exec'ing heavily that first launch can take tens of
+        // seconds. A five-second budget failed here with the fixture healthy
+        // and merely late.
+        let output = executor.exec_once("echo remote", FIXTURE_STARTUP_BUDGET).await.unwrap();
         assert_eq!(output.exit_code, 0);
         assert_eq!(output.stdout, "ok\n");
 
@@ -1311,6 +1361,22 @@ printf 'ok\n'
         std::fs::set_permissions(&ssh_path, perms).unwrap();
 
         let _ssh_binary_guard = EnvVarGuard::set(SSH_BINARY_ENV, &ssh_path);
+
+        // Unlike the other fixture tests, this one deliberately waits out its
+        // own timeout, so the timeout cannot simply be made generous — every
+        // second spent there is a second of test runtime. That leaves the
+        // fixture with a one-second window to reach its first statement, which
+        // a cold first exec does not fit: macOS validates an executable on its
+        // first launch from a new path through a shared machine-wide service,
+        // and while anything else on the host is exec'ing heavily that can take
+        // tens of seconds. The timeout would then fire and reap the fixture
+        // before it ever ran, leaving no pid to check.
+        //
+        // So pay that cost once, up front and untimed. After this the fixture
+        // starts in milliseconds and the one-second budget below measures what
+        // the test is actually about: that a timed-out command kills and reaps
+        // the process it spawned.
+        warm_up_fixture_binary(&ssh_path, &pid_file).await;
 
         let host = RemoteHost::with_agent("example.com", "admin", OperatingSystem::Linux);
         let executor =

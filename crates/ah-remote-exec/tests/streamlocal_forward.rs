@@ -135,7 +135,17 @@ while True:
     }
 
     let host = key_host();
-    let config = SshConfig::for_testing();
+    // `open` polls for the local socket and returns the moment it appears, so
+    // `connect_timeout` here only bounds a hang. It is raised well above the
+    // shared testing default because the fixture has to launch twice over —
+    // the bash wrapper, then the `python3` it execs — and a cold first launch
+    // on macOS goes through a machine-wide validation service that can stall
+    // for tens of seconds when anything else on the host is exec'ing heavily.
+    // The ten-second default failed here with the fixture healthy and late.
+    let config = SshConfig {
+        connect_timeout: Duration::from_secs(90),
+        ..SshConfig::for_testing()
+    };
     let control_path = dir.path().join("cm.sock");
     std::fs::write(&control_path, b"").unwrap(); // control path just needs to exist for argv
     let local_sock = dir.path().join("local.sock");
