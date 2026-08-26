@@ -4,7 +4,8 @@
 //! Regression tests for the per-run temp root that
 //! `scripts/run-test-suite.sh` hands to every test process.
 //!
-//! The wrapper builds `<base>/.aht-<worktree-hash>/run-<pid>` and redirects the
+//! The wrapper builds `<volume>/ah-temp/<worktree-hash>/run-<pid>` on Windows
+//! (`$HOME/.aht-<hash>/run-<pid>` elsewhere) and redirects the
 //! platform temp directory at it, so that (a) the gigabytes of recordings,
 //! snapshots and databases a full suite creates land on a volume with room for
 //! them, and (b) the wrapper's own age-based prune can reclaim them later.
@@ -57,7 +58,8 @@ fn resolved(path: &Path) -> PathBuf {
 /// The platform temp directory must resolve inside the wrapper's per-run root.
 ///
 /// This is the assertion that fails on the pre-fix wrapper under Windows:
-/// `AH_TEST_TMPDIR` pointed at `C:/Users/<user>/.aht-<hash>/run-<pid>` while
+/// `AH_TEST_TMPDIR` pointed at `C:/Users/<user>/.aht-<hash>/run-<pid>` (the
+/// pre-fix shape) while
 /// `env::temp_dir()` still answered `C:\Users\<user>\AppData\Local\Temp`,
 /// because only `TMPDIR` had been exported. On Unix `TMPDIR` *is* the operative
 /// variable, so the same assertion pins the equivalent contract there.

@@ -64,10 +64,12 @@
 #                           Minimum age, in minutes, for Agent Harbor-owned
 #                           stale temp directories removed during startup
 #                           cleanup (default: 120).
-#   AH_TEST_TMPDIR_BASE     Explicit parent directory for the per-worktree
-#                           `.aht-<hash>` temp root. Overrides the per-platform
-#                           default chosen below. Accepts a Windows-native or an
-#                           MSYS-style path on Windows; it is normalized.
+#   AH_TEST_TMPDIR_BASE     Explicit parent directory for the per-worktree temp
+#                           root. Overrides the per-platform default chosen
+#                           below: `<volume>/ah-temp/<hash>` on Windows,
+#                           `$HOME/.aht-<hash>` elsewhere. Accepts a
+#                           Windows-native or an MSYS-style path on Windows; it
+#                           is normalized.
 #   TMPDIR / TEMP / TMP     Exported to the per-run temp root. All three are
 #                           needed on Windows — see the block that sets them.
 
@@ -285,7 +287,7 @@ if [[ -n "${_wt_root:-}" ]]; then
       # The volume ROOT is preferred over the worktree's parent directory
       # because of path length. Windows' default MAX_PATH is 260 characters,
       # and a tempfile path plus a nested fixture tree plus a long test name
-      # burns through that quickly; `D:/.aht-<hash>/run-<pid>/…` leaves the
+      # burns through that quickly; `D:/ah-temp/<hash>/run-<pid>/…` leaves the
       # most headroom and, unlike the worktree's parent, does not grow with how
       # deeply the checkout itself is nested. This follows the same reasoning
       # as the macOS branch below, which picks a short root because of the
@@ -294,14 +296,27 @@ if [[ -n "${_wt_root:-}" ]]; then
       # Deriving the volume from the worktree keeps this host-agnostic: no
       # drive letter is hardcoded, and the temp tree always lands on the same
       # volume as the checkout and its `target/` directory.
+      #
+      # One named `ah-temp/` container holds every worktree's tree, rather than
+      # scattering a `.aht-<hash>` directory per worktree across the volume
+      # root: a hidden dot-directory is a unix convention that reads as clutter
+      # at the root of a Windows drive, and a single well-known parent is what
+      # makes the whole footprint obvious to a human and trivial to reclaim.
       _test_tmp_base="$(windows_volume_root "$_wt_root")"
+      if [[ -n "$_test_tmp_base" ]]; then
+        _test_tmp_base="${_test_tmp_base%/}/ah-temp"
+      fi
       if [[ -z "$_test_tmp_base" ]] ||
-        ! mkdir -p "$_test_tmp_base/.aht-${_wt_hash}" 2>/dev/null; then
+        ! mkdir -p "$_test_tmp_base/${_wt_hash}" 2>/dev/null; then
         # No usable volume root (a UNC worktree, or a restrictive ACL on the
         # drive root). The worktree's parent is still on the dev volume and
         # still outside the repository, so it is the right fallback.
-        _test_tmp_base="$(dirname "$_wt_root")"
+        _test_tmp_base="$(dirname "$_wt_root")/ah-temp"
       fi
+      # The leaf is the bare hash: the `.aht-` prefix exists to keep the
+      # directory recognisable and hidden when it sits directly in `$HOME`,
+      # which is not where it lives here.
+      _test_tmp_leaf="${_wt_hash}"
     elif [[ "$(uname -s)" == "Darwin" ]]; then
       # macOS sockaddr_un paths are limited to roughly 104 bytes. Persistent
       # runners commonly have a long HOME path, so tempfile-created sockets
@@ -315,7 +330,10 @@ if [[ -n "${_wt_root:-}" ]]; then
       _test_tmp_base="${HOME:-$(dirname "$_wt_root")}"
     fi
     _test_tmp_base="${_test_tmp_base%/}"
-    _test_tmp_root="$_test_tmp_base/.aht-${_wt_hash}"
+    # `.aht-<hash>` everywhere the root sits in a shared home directory; the
+    # Windows branch above overrides this with the bare hash because it already
+    # nests under a named `ah-temp/` container.
+    _test_tmp_root="$_test_tmp_base/${_test_tmp_leaf:-.aht-${_wt_hash}}"
     # Normalize once, so an operator-supplied AH_TEST_TMPDIR_BASE in MSYS
     # (`/d/scratch`) or backslash (`D:\scratch`) form still yields a root that
     # Windows-native children can resolve. Identity off Windows.
