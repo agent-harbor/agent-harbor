@@ -10,7 +10,83 @@ Refactor the WebUI to follow the TUI's proven MVVM architecture pattern:
 - All async operations use Effect.ts for deterministic testing with fake time
 - Consolidated state management with single source of truth
 
-* Current Status: IN PROGRESS - Milestone 2
+* Current Status: MV03 VERIFIED; broader MVVM plan remains in progress
+
+* Product-readiness update: MV03 model-selection propagation
+  CLOSED: [2026-08-26]
+
+** DONE Model selection reaches the task request exactly once
+   - Dropdown increment/decrement operations now publish the complete selection
+     to =DraftCardState=, including removal when an instance count reaches zero.
+   - Duplicate equivalent publications are suppressed by the component boundary.
+   - Component tests cover one callback per effective change, exact
+     cardinality, repeated increments, decrement, and removal at zero.
+
+** DONE Client LiveStore hydration is single-flight
+   - =DraftContext= and =FocusContext= initialize on the hydrated client rather
+     than serializing an SSR =undefined= resource result.
+   - Draft actions issued before initialization await the same in-flight store
+     initialization; one initialization failure is reported once and a later
+     application mount can retry.
+   - Concurrent =getLiveStore= callers share one runtime/store construction.
+   - Pending focus selected before initialization is applied to the initialized
+     singleton rather than being lost.
+
+** DONE Public WebUI journey proves the production request boundary
+   - The browser test creates and hydrates a real durable draft through
+     =POST /api/v1/drafts=, edits the prompt through the public textbox and real
+     =PUT=, selects no repository through the public named toggle, and selects
+     =Codex latest ×1= through the public model controls.
+   - The final task boundary accepts exactly one =POST /api/v1/tasks= with no
+     query string and the exact production body. The Playwright route returns a
+     schema-valid =201= so no durable test task pollutes later tests; the app must
+     consume that response by performing the real draft =DELETE= (=204=) and
+     removing the hydrated draft card.
+   - The test asserts that neither the submitted prompt nor a prompt-bearing
+     listbox remains. It uses no sleeps, forced actions, private TomSelect
+     selectors, browser-state injection, or skipped assertions.
+
+** Verification record
+   - =just webui-lint=: PASS.
+   - =just webui-type-check=: PASS.
+   - =just webui-build=: PASS.
+   - =just webui-test-unit=: PASS (238 files, 6504 tests).
+   - Focused Vitest coverage: PASS (5 files, 27 tests).
+   - Focused Playwright, =--retries=0=: PASS (1/1).
+   - Ordered same-server Playwright, MV03 followed by the full TomSelect spec,
+     =--retries=0=: MV03 PASS; Escape close PASS; outside/backdrop close PASS;
+     Tab close PASS; the submitted prompt is absent from all ordered-run
+     artifacts. Overall result remains non-green with the same baseline
+     TomSelect issues: 3 failures (repository placeholder, branch placeholder,
+     screen-reader selected value), 3 branch-test timeouts, and 17 configured
+     skips (35 total, 12 passed).
+   - Full =just webui-test= on WebUI-equivalent parent =6461861= (zero
+     =webui/= diff through final exact parent =f2218f6=): the attempt reporter
+     recorded 362 attempts (224 passed, 62 failed, 9 timed out, 67 skipped).
+     Normalized JUnit recorded 282 logical cases (218 passed, 20 failed, 3
+     timeout-errors, 41 skipped). MV03 passed in 10.804 seconds. The 23 durable
+     non-passing titles were the independently attributed baseline set: M1
+     task-details (1), M13 open-IDE (1), TomSelect (3 failures and 3 timeouts),
+     visual snapshots (14), and LCP (1). M17 custom-form feedback and portal
+     usage cross-tenant comparison each failed one attempt and passed on retry.
+     MV03 does not claim to repair or waive those broader failures.
+   - Pristine WebUI-equivalent base (=8d709f3=, platform =dea67a1=; zero
+     =webui/= diff through final exact parent =f2218f6=) no-retry attribution for
+     =visual-regression.spec.ts= plus =performance-tests.spec.ts=: 24 total, 1
+     passed, 15 failed, 8 configured skips. All 14 visual titles failed their
+     existing snapshot comparisons and the LCP threshold title failed on the
+     pristine base; no snapshot or performance threshold was updated.
+   - Single-title open-IDE attribution on pristine exact base, =--retries=0=:
+     0/1 passed. It failed on the same missing =task-details= assertion after
+     five seconds with the page still in the hosted-access
+     =Checking access...= gate, matching the changed-tree failure exactly.
+     The paired changed-tree revoked-key title passed without retries. This
+     rules out the MV03 Draft/Focus/LiveStore hydration changes as the source of
+     the open-IDE failure.
+   - Fresh remote =dev=, =main=, and =agents= all resolved to final exact parent
+     =f2218f6789270690e17a322933660f7e7cde012d= before acceptance.
+   - No infrastructure deployment or production activation was performed or is
+     claimed by this WebUI milestone.
 
 * Progress Summary
 - [X] MILESTONE 1: Consolidate Duplicate ViewModel Logic (COMPLETED 2026-01-26)
