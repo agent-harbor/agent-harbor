@@ -226,6 +226,10 @@ in
     pkgs.git
     pkgs.jq
     pkgs.iputils
+    # The dependency warmup verifies its bounded host-provided context with
+    # Python before it may evaluate the project flake. Keep this minimal trusted
+    # bootstrap interpreter in Layer 2; the CI devshell still owns test tooling.
+    pkgs.python3
     # Browser + computer-use stack. On NixOS these are first-class packages on
     # every arch (unlike Debian/Ubuntu, where chromium is snap-only) — so the
     # image is browser-capable by construction. Mirrors the nfpm hard deps.

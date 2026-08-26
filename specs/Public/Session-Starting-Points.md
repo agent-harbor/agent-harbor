@@ -580,14 +580,14 @@ The interpreter is a property of the **host and its deployment**, not of a build
 
 `ah repo init` may populate `build-command` from well-known build-system files. Because the detected command is executed by the interpreter above, detection is **platform-aware** and must emit a command that is valid for the platform it ran on:
 
-| Detected file            | Unix                     | Windows                          |
-| ------------------------ | ------------------------ | -------------------------------- |
-| `Justfile` / `justfile`  | `just build`             | `just build`                     |
-| `Makefile` / `makefile`  | `make -j$(nproc)`        | `make -j%NUMBER_OF_PROCESSORS%`  |
-| `Cargo.toml`             | `cargo build`            | `cargo build`                    |
-| `package.json`           | `npm ci && npm run build` | `npm ci && npm run build`       |
-| `CMakeLists.txt`         | `cmake --build build`    | `cmake --build build`            |
-| `build.gradle[.kts]`     | `./gradlew build`        | `.\gradlew.bat build`            |
+| Detected file           | Unix                      | Windows                         |
+| ----------------------- | ------------------------- | ------------------------------- |
+| `Justfile` / `justfile` | `just build`              | `just build`                    |
+| `Makefile` / `makefile` | `make -j$(nproc)`         | `make -j%NUMBER_OF_PROCESSORS%` |
+| `Cargo.toml`            | `cargo build`             | `cargo build`                   |
+| `package.json`          | `npm ci && npm run build` | `npm ci && npm run build`       |
+| `CMakeLists.txt`        | `cmake --build build`     | `cmake --build build`           |
+| `build.gradle[.kts]`    | `./gradlew build`         | `.\gradlew.bat build`           |
 
 More specialized build systems take priority over generic ones, in the order listed. `$(...)` is POSIX command substitution and `nproc` is GNU coreutils, so neither survives `cmd.exe`; Gradle generates a `gradlew.bat` alongside `gradlew` for exactly this reason, and `cmd.exe` does not accept a `./` prefix. A freshly initialised repository must build without the user having to discover the `command-execution-shell` key first.
 
@@ -1111,6 +1111,16 @@ Current implementation notes:
   recipe is now sized to the documented AH test guest resource profile
   (8 vCPU, 16384 MiB RAM, 160 GiB disk); live QEMU materialization after that
   resize remains unproven.
+- A 2026-08-25 full production QEMU run at
+  `073310168a282267fc1035e1b9e474acf72f5a07` booted the real Layer-3 build VM,
+  then failed closed before evaluating the project flake because the bounded
+  dependency-context verifier could not find `python3` in the Layer-2 system
+  path. The watchdog deleted the VM and left the scoped QEMU inventory empty.
+  The QEMU NixOS Layer-2 module now includes one direct trusted `pkgs.python3`
+  bootstrap package, matching the devcontainer boundary, and a real Nix
+  evaluation proves that exact output is present once in both
+  `environment.systemPackages` and the generated system path with `/bin`
+  linked. The full live production recipe still requires a rerun.
 - Generated clean starting-point Git bundle carriers are marked
   `cache_key = "metadata"` in the derived recipe. Their semantic identity is
   the resolved commit, submodule manifest, helper scripts, Layer-3 cache key,

@@ -6870,6 +6870,79 @@ in
 }
 
 #[test]
+fn nixos_layer2_qemu_exposes_python3_before_devshell_bootstrap() {
+    let repo = repo_root();
+    let output = Command::new("nix")
+        .arg("eval")
+        .arg("--json")
+        .arg("--apply")
+        .arg(
+            r#"nixos:
+let
+  trustedPython = nixos.pkgs.python3;
+  directPython = builtins.filter
+    (package: package.outPath == trustedPython.outPath)
+    nixos.config.environment.systemPackages;
+  exposedPython = builtins.filter
+    (package: package.outPath == trustedPython.outPath)
+    nixos.config.system.path.paths;
+in
+{
+  trustedPythonOutPath = trustedPython.outPath;
+  directPythonOutPaths = map (package: package.outPath) directPython;
+  exposedPythonOutPaths = map (package: package.outPath) exposedPython;
+  pathsToLink = nixos.config.system.path.pathsToLink;
+}"#,
+        )
+        .arg(".#nixosConfigurations.ah-linux-nixos-base-qemu-x86_64-linux")
+        .current_dir(&repo)
+        .output()
+        .expect("evaluate production QEMU NixOS Layer-2 Python bootstrap configuration");
+    let log = write_test_log(
+        "nixos_layer2_qemu_exposes_python3_before_devshell_bootstrap",
+        &output,
+    );
+    assert!(
+        output.status.success(),
+        "production QEMU NixOS Layer-2 Python bootstrap configuration failed to evaluate; full output written to {}",
+        log.display()
+    );
+
+    let evaluated: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "evaluated QEMU NixOS Layer-2 Python bootstrap configuration was not JSON ({error}); see {}",
+                log.display()
+            )
+        });
+    let trusted_python = evaluated["trustedPythonOutPath"]
+        .as_str()
+        .expect("trusted Python output path is a string");
+    let expected_python = serde_json::json!([trusted_python]);
+    assert_eq!(
+        evaluated["directPythonOutPaths"],
+        expected_python,
+        "the QEMU Layer-2 systemPackages must contain exactly its trusted pkgs.python3 output before project devshell execution; see {}",
+        log.display()
+    );
+    assert_eq!(
+        evaluated["exposedPythonOutPaths"],
+        expected_python,
+        "the QEMU Layer-2 system path must expose exactly its trusted pkgs.python3 output before project devshell execution; see {}",
+        log.display()
+    );
+    assert!(
+        evaluated["pathsToLink"]
+            .as_array()
+            .expect("evaluated system path links are an array")
+            .iter()
+            .any(|path| path.as_str() == Some("/bin")),
+        "the QEMU Layer-2 system path must link Python's bin directory; see {}",
+        log.display()
+    );
+}
+
+#[test]
 fn nixos_qemu_base_evaluates_enrollment_daemon_runtime_path() {
     let repo = repo_root();
     let output = Command::new("nix")
