@@ -1086,9 +1086,15 @@ prepare-dev-vm *args:
 test-in-vm-dry-run *args:
     cargo run -q -p ah-harness-vm --bin ah-harness-vm-test -- test-in-vm --dry-run "$@"
 
+# `just test` is what people type. Point it at the aggregate rather than
+# leaving it an "unknown recipe" error, so the obvious command runs the
+# workspace suite instead of nothing.
+alias test := test-all
+
 # Broad compatibility alias. Prefer invoking the concrete suite target
-# directly during development (`just test-rust`, `just webui-test-all`,
-# `just electron-test-all`, etc.) so the command's scope is explicit.
+# directly during development (`just test-rust`, `just test-typescript`,
+# `just webui-test-all`, `just electron-test-all`, etc.) so the command's
+# scope is explicit.
 test-all *args:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -1112,6 +1118,11 @@ test-all *args:
     =======================================================================
     WARN
     if [ "${AH_TEST_ALL_ACK:-0}" != "1" ]; then sleep 5; fi
+    # TypeScript first. It is the cheap half (minutes, no FUSE, no linker), so
+    # a broken TS suite surfaces before the Rust leg rather than an hour after
+    # it. This recipe's arguments are a nextest filter expression and mean
+    # nothing to vitest, so they go only to test-rust.
+    just test-typescript
     just test-rust {{args}}
 
 # Run the local Linux-verifiable nFPM activation contract tests for M3.
@@ -5046,9 +5057,14 @@ build-loop-driver:
     cd ah-lib && node ../node_modules/typescript/bin/tsc
     cd packages/loop-driver && node ../../node_modules/typescript/bin/tsc
 
-# Run loop driver tests
+# Run loop driver tests.
+#
+# `test:run`, not `test`. The package's `test` script is bare `vitest`, which
+# is WATCH mode everywhere `CI` is unset — so this recipe used to exit only in
+# CI and hang on a developer's terminal. A recipe an aggregate or a CI job
+# calls must terminate on its own, not because of an environment variable.
 test-loop-driver:
-    yarn workspace @agent-harbor/loop-driver run test
+    yarn workspace @agent-harbor/loop-driver run test:run
 
 # Run the workflow SDK tests (arg parsing, prompt templates, refinement ledger)
 test-workflow-sdk:
@@ -5100,6 +5116,43 @@ test-ah-lib:
 # has to run both implementations; this recipe covers the TypeScript one alone.
 test-milestones-file:
     cd js-libs/milestones-file && node ../../node_modules/vitest/vitest.mjs run
+
+# Every TypeScript suite in the workspace, in one command.
+#
+# This is the TypeScript half of `just test-all`, factored out so it can be run
+# on its own. Two reasons it is a separate recipe rather than five more lines
+# inside `test-all`:
+#
+#  - `test-all` opens with a five-second "this can lock up your machine"
+#    warning that exists for the Rust/AgentFS/electron load. These suites are
+#    minutes of Node at most, and nothing here mounts a filesystem or spawns a
+#    linker, so `just test-typescript` gives you the cheap half with no warning
+#    and no sleep. The guard on the Rust path is untouched.
+#  - CI runs the five suites as separate parallel jobs (the `typescript`
+#    matrix in .github/workflows/ci.yml, gated by `typescript-tests`), so the
+#    aggregate must not be the only way to invoke them.
+#
+# `build-loop-driver` is a dependency, not a suggestion: `ah-lib/tests` import
+# `@agent-harbor/{sdk,workflow-sdk,milestones-file}` and `packages/loop-driver`
+# imports `@agent-harbor/milestones-file`, all of which resolve through each
+# package's `dist/`. On a clean checkout there is no `dist/` and every one of
+# those files fails to collect. It runs ONCE, here, before any suite starts —
+# rewriting `dist/` underneath a running vitest produces phantom failures, so
+# never put the build inside the individual suite recipes.
+#
+# The WebUI and Electron TypeScript suites are NOT here; they need browsers and
+# a display server and have their own targets (`just webui-test-all`,
+# `just electron-test-all`) and their own workflows.
+#
+# Ordered cheapest-first, so the aggregate reports a broken suite in seconds
+# where it can. Measured wall-clock on one developer machine: workflow-sdk <1s,
+# sdk ~13s, loop-driver ~1min, ah-lib ~8min, milestones-file ~20min.
+test-typescript: build-loop-driver
+    just test-workflow-sdk
+    just test-sdk
+    just test-loop-driver
+    just test-ah-lib
+    just test-milestones-file
 
 # Run loop driver CLI
 # Usage: just run-loop-driver --help

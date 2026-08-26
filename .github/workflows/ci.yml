@@ -11,6 +11,9 @@
 #   just check             # Check compilation
 #   just build-cgroup-tests # Build test binaries
 #   just test-rust-verbose # Run tests with verbose output
+#   just test-typescript   # Run every TypeScript library suite (or one of
+#                          # test-ah-lib / test-workflow-sdk / test-sdk /
+#                          # test-milestones-file / test-loop-driver)
 #   just build-sbx-helper-release # Build release binary
 #   just build-agentfs-rust-libs # Build AgentFS Rust libraries (macOS only)
 #   just test-agent-harbor   # Build and validate macOS AgentHarbor app (macOS only)
@@ -349,6 +352,99 @@ jobs:
           fi
           if [ "${{ needs.commercial-platform-pg.result }}" != "success" ]; then
             echo "::error::commercial-platform-pg failed (result: ${{ needs.commercial-platform-pg.result }})"
+            exit 1
+          fi
+
+  # --------------------------------------------------------------------------
+  # TypeScript library suites.
+  #
+  # These live in ci.yml, not in a path-filtered workflow of their own, because
+  # nothing about them is optional or capability-gated. `webui-tests.yml`,
+  # `electron-tests.yml` and `fs-tests.yml` are separate files because each
+  # needs something a generic PR worker may not have — a browser, a display
+  # server, FUSE — and each is scoped by `paths:` to the tree it covers. The
+  # suites below need Node and nothing else, and the tree they cover is not
+  # confined to one directory: `ah-lib/` is EMBEDDED in the `ah` binary, and
+  # `js-libs/milestones-file`'s campaign-plans test reads every
+  # `*.milestones.org` under `specs/Public/`, so a PR that touches neither
+  # directory can still break them. A `paths:` filter would skip exactly the
+  # changes worth catching. ci.yml also carries `merge_group`, which the
+  # path-filtered workflows do not.
+  #
+  # One job per suite rather than one job running `just test-typescript`: the
+  # five are independent, and the two slow ones (ah-lib's scripted-provider
+  # loops, milestones-file's 450 KB real-plan parses) dominate a serial run.
+  # A matrix also names the failing suite in the check list instead of burying
+  # it in a combined log.
+  #
+  # `just build-loop-driver` is a required step, not a nicety — see the comment
+  # on `test-typescript` in the justfile. It runs once per job, before the
+  # suite, and no two steps in a job overlap.
+  # --------------------------------------------------------------------------
+  typescript:
+    name: TypeScript tests | ${{ matrix.name }}
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 30
+
+    strategy:
+      fail-fast: false
+      # Slowest first: when the runner pool is smaller than the matrix, the
+      # long legs should be the ones already running while the rest queue.
+      matrix:
+        include:
+          - name: milestones-file
+            target: test-milestones-file
+          - name: ah-lib
+            target: test-ah-lib
+          - name: loop-driver
+            target: test-loop-driver
+          - name: sdk
+            target: test-sdk
+          - name: workflow-sdk
+            target: test-workflow-sdk
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
+
+      # None of these suites touch the commercial platform, so this job takes
+      # the cheap submodule-less checkout above. `yarn.lock` still lists the
+      # optional `platform` workspace, and Yarn's immutable mode (the default
+      # once CI is set) refuses to drop it — the same reason
+      # webui-tests.yml's "platform absent" leg spells this out.
+      - name: Install JS deps
+        run: YARN_ENABLE_IMMUTABLE_INSTALLS=false yarn install
+
+      # Every suite's imports resolve through a sibling package's `dist/`; a
+      # clean checkout has none. See the `test-typescript` comment in the
+      # justfile for why this is a step of its own and never a per-suite one.
+      - name: Build TypeScript packages
+        run: just build-loop-driver
+
+      - name: Run ${{ matrix.name }} tests
+        run: just ${{ matrix.target }}
+
+  # Gate job: single stable check name for branch protection, mirroring the
+  # `rust-tests` gate above. Adding or removing a suite from the matrix does
+  # not require a branch-protection update.
+  typescript-tests:
+    name: TypeScript tests
+    needs: [typescript]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Check suite results
+        run: |
+          if [ "${{ needs.typescript.result }}" != "success" ]; then
+            echo "::error::One or more TypeScript suites failed (result: ${{ needs.typescript.result }})"
             exit 1
           fi
 
