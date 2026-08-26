@@ -64,6 +64,12 @@
 #                           Minimum age, in minutes, for Agent Harbor-owned
 #                           stale temp directories removed during startup
 #                           cleanup (default: 120).
+#   AH_TEST_TMPDIR_BASE     Explicit parent directory for the per-worktree
+#                           `.aht-<hash>` temp root. Overrides the per-platform
+#                           default chosen below. Accepts a Windows-native or an
+#                           MSYS-style path on Windows; it is normalized.
+#   TMPDIR / TEMP / TMP     Exported to the per-run temp root. All three are
+#                           needed on Windows — see the block that sets them.
 
 set -euo pipefail
 
@@ -77,6 +83,44 @@ if [[ -n "$_wt_root" ]]; then
   _wt_hash=$(printf '%s' "$_wt_root" | md5sum | cut -c1-8)
   _wt_name=$(basename "$_wt_root")
 fi
+
+# Windows hosts run this script under MSYS / Git Bash. Detect that once: the
+# temp-root handling below has to export the Windows-native TEMP/TMP variables
+# in addition to POSIX TMPDIR, and has to hand out Windows-native paths.
+case "$(uname -s 2>/dev/null || echo unknown)" in
+MINGW* | MSYS* | CYGWIN* | Windows_NT) _is_windows=1 ;;
+*) _is_windows=0 ;;
+esac
+
+# Normalize a path into the form the host's *native* tooling understands.
+#
+# On Windows that is the drive-qualified, forward-slash "mixed" form
+# (`D:/ah/dev`). Win32, rustc and Rust's `std::path` all accept it verbatim,
+# and so do the MSYS tools (`find`, `mktemp`, `rm`) this script and its
+# children use — so one value can serve TMPDIR, TEMP and TMP alike. The
+# MSYS-only form (`/d/ah/dev`) must NOT be handed to a Windows-native process:
+# it is not absolute to Win32, so it silently resolves against the current
+# drive root. Everywhere else this is the identity function.
+native_path() {
+  if ((_is_windows)) && command -v cygpath >/dev/null 2>&1; then
+    cygpath -m "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+# Volume prefix (`D:`) of a path, or the empty string when it has none (a UNC
+# share, or a non-Windows host). Callers always append `/<name>` to it, so the
+# drive-relative meaning of a bare `D:` is never exercised.
+windows_volume_root() {
+  local path
+  path="$(native_path "$1")"
+  case "$path" in
+  [A-Za-z]:*) printf '%s\n' "${path:0:2}" ;;
+  *) printf '%s\n' "" ;;
+  esac
+}
+
 TARGET_ROOT="${CARGO_TARGET_DIR:-${_wt_root:-$PWD}/target}"
 _inherited_suite_run_id="${AH_TEST_SUITE_RUN_ID:-}"
 _inherited_test_tmpdir="${AH_TEST_TMPDIR:-}"
@@ -219,15 +263,45 @@ fi
 # Several e2e suites create large recordings, imported snapshots, databases,
 # and dev-server state through tempfile APIs. On Linux, the default /tmp is
 # often rootfs-sized and can fill during a full nextest run even when the
-# worktree filesystem has ample space. Keep test temp files outside the
-# repository and short enough for Unix-domain socket tests by default;
-# repository discovery tests intentionally assert that temp dirs are not inside
-# the current repo.
+# worktree filesystem has ample space. On Windows the equivalent hazard is the
+# system volume: the OS temp dir lives on it, it is usually the smallest volume
+# on a dev box, and a full-suite run writes gigabytes. Keep test temp files
+# outside the repository and short enough for Unix-domain socket tests by
+# default; repository discovery tests intentionally assert that temp dirs are
+# not inside the current repo.
 if [[ -n "${_wt_root:-}" ]]; then
   _default_test_tmpdir=""
   if [[ -z "${AH_TEST_TMPDIR:-}" || -n "$_inherited_suite_run_id" ]]; then
     if [[ -n "${AH_TEST_TMPDIR_BASE:-}" ]]; then
       _test_tmp_base="$AH_TEST_TMPDIR_BASE"
+    elif ((_is_windows)); then
+      # Windows: root the temp tree on the volume that holds the worktree —
+      # the dev drive — instead of on $HOME. $HOME is `C:/Users/<user>` here,
+      # so the "keep test temp off the crowded volume" intent of this block was
+      # inverted on Windows: every run piled onto the system drive, which is
+      # also where the un-redirected OS temp dir lives and is the volume that
+      # actually runs out of space.
+      #
+      # The volume ROOT is preferred over the worktree's parent directory
+      # because of path length. Windows' default MAX_PATH is 260 characters,
+      # and a tempfile path plus a nested fixture tree plus a long test name
+      # burns through that quickly; `D:/.aht-<hash>/run-<pid>/…` leaves the
+      # most headroom and, unlike the worktree's parent, does not grow with how
+      # deeply the checkout itself is nested. This follows the same reasoning
+      # as the macOS branch below, which picks a short root because of the
+      # ~104-byte `sockaddr_un` limit.
+      #
+      # Deriving the volume from the worktree keeps this host-agnostic: no
+      # drive letter is hardcoded, and the temp tree always lands on the same
+      # volume as the checkout and its `target/` directory.
+      _test_tmp_base="$(windows_volume_root "$_wt_root")"
+      if [[ -z "$_test_tmp_base" ]] ||
+        ! mkdir -p "$_test_tmp_base/.aht-${_wt_hash}" 2>/dev/null; then
+        # No usable volume root (a UNC worktree, or a restrictive ACL on the
+        # drive root). The worktree's parent is still on the dev volume and
+        # still outside the repository, so it is the right fallback.
+        _test_tmp_base="$(dirname "$_wt_root")"
+      fi
     elif [[ "$(uname -s)" == "Darwin" ]]; then
       # macOS sockaddr_un paths are limited to roughly 104 bytes. Persistent
       # runners commonly have a long HOME path, so tempfile-created sockets
@@ -242,6 +316,10 @@ if [[ -n "${_wt_root:-}" ]]; then
     fi
     _test_tmp_base="${_test_tmp_base%/}"
     _test_tmp_root="$_test_tmp_base/.aht-${_wt_hash}"
+    # Normalize once, so an operator-supplied AH_TEST_TMPDIR_BASE in MSYS
+    # (`/d/scratch`) or backslash (`D:\scratch`) form still yields a root that
+    # Windows-native children can resolve. Identity off Windows.
+    _test_tmp_root="$(native_path "$_test_tmp_root")"
     mkdir -p "$_test_tmp_root"
     find "$_test_tmp_root" -mindepth 1 -maxdepth 1 -type d -mmin +240 -exec rm -rf {} + \
       2>/dev/null || true
@@ -256,6 +334,25 @@ if [[ -n "${_wt_root:-}" ]]; then
 
   export TMPDIR="$AH_TEST_TMPDIR"
   echo "TMPDIR=$TMPDIR"
+  if ((_is_windows)); then
+    # TMPDIR alone is a no-op for every Windows-native process in the suite.
+    # Rust's `std::env::temp_dir()` consults TMP, then TEMP, then USERPROFILE,
+    # then `GetTempPath()` — never TMPDIR (see library/std/src/sys/pal/windows/
+    # os.rs). So with only TMPDIR exported, every `tempfile::TempDir`, every
+    # `ah` child process and rustc's own scratch files silently landed in
+    # `C:\Users\<user>\AppData\Local\Temp` instead of the per-run root: the
+    # redirection above looked correct and reclaimed nothing, because the
+    # age-based prune only ever walks the root we chose.
+    #
+    # All three are needed, not one instead of the other: MSYS tools invoked
+    # further down the wrapper chain (`mktemp` in
+    # scripts/with-ephemeral-postgres.sh, the xvfb wrapper's runtime dir) read
+    # TMPDIR, while Windows-native children read TMP/TEMP.
+    export TEMP="$AH_TEST_TMPDIR"
+    export TMP="$AH_TEST_TMPDIR"
+    echo "TEMP=$TEMP"
+    echo "TMP=$TMP"
+  fi
 
   # Keep daemon auto-start/discovery tests away from the developer's real
   # Agent Harbor daemon. Individual tests can still override these paths on

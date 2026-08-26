@@ -520,6 +520,38 @@ activate_env() {
   export PATH="$path_prefix:$PATH"
   mkdir -p "$playwright_browsers_dir"
   export PLAYWRIGHT_BROWSERS_PATH="$playwright_browsers_dir"
+
+  # Keep build scratch off the system volume.
+  #
+  # rustc, link.exe and the MSVC toolchain write their intermediates through
+  # the Windows-native TEMP/TMP variables, which default to
+  # `%LOCALAPPDATA%\Temp` on C:. A cold workspace build moves gigabytes through
+  # there. On a dev box whose checkout, toolchain and `target/` all live on the
+  # dev drive that is both surprising and the reason a build can die with
+  # `error 112: There is not enough space on the disk` while the dev drive
+  # still has hundreds of gigabytes free.
+  #
+  # `.windows-diy` is this dev env's sanctioned home for worktree-local,
+  # recreatable state — it already holds the python/node tool venvs and the
+  # Playwright browsers — it is gitignored, and it is on the same volume as the
+  # checkout by construction.
+  #
+  # TMPDIR is deliberately NOT set here. MSYS `/tmp` is a fixed mount that does
+  # not follow TMP/TEMP, so leaving TMPDIR unset keeps
+  # `scripts/cleanup-agent-harbor-test-tempdirs.sh` sweeping the system temp
+  # dir for historic Agent Harbor leftovers. Test processes are a separate
+  # case: `scripts/run-test-suite.sh` runs later in the recipe chain and points
+  # all three variables at a per-run root of its own.
+  local build_tmp_dir="$worktree_env_dir/tmp"
+  mkdir -p "$build_tmp_dir"
+  # Reclaim scratch left behind by crashed or killed builds. Age-gated so a
+  # build running concurrently in another shell cannot lose files still in use.
+  find "$build_tmp_dir" -mindepth 1 -maxdepth 1 -mmin +240 -exec rm -rf {} + \
+    2>/dev/null || true
+  local build_tmp_native
+  build_tmp_native="$(to_windows_path "$build_tmp_dir")"
+  export TEMP="$build_tmp_native"
+  export TMP="$build_tmp_native"
   if ! run_powershell_file "$(to_windows_path "$script_dir/windows-diy-mark-used.ps1")" -InstallRoot "$(to_windows_path "$install_root")" >/dev/null 2>&1; then
     echo "Skipping windows-diy usage marker: PowerShell runtime unavailable" >&2
   fi
