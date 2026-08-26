@@ -37,6 +37,10 @@ use std::process::Command;
 
 use serde::Deserialize;
 
+// Runtime detection shares the crate-wide portable lookup so every backend
+// answers "is this tool installed?" by exactly one rule; see
+// [`crate::path_lookup`].
+use crate::path_lookup::program_exists;
 use crate::{
     ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmImageSize, VmInfo,
     VmOrchestrator, VmState,
@@ -58,7 +62,7 @@ impl DockerOrchestrator {
     /// the three is installed.
     pub fn detect() -> Option<Self> {
         for candidate in ["docker", "podman", "nerdctl"] {
-            if which::which(candidate).is_ok() {
+            if program_exists(candidate) {
                 return Some(Self {
                     runtime_bin: candidate.to_string(),
                 });

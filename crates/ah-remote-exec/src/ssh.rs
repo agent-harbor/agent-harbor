@@ -163,15 +163,11 @@ impl SshRemoteExecutor {
                 Ok(())
             }
             AuthMethod::Password { .. } => {
-                // Check if sshpass is available.
-                let output = Command::new("which").arg("sshpass").output().await.map_err(|e| {
-                    RemoteExecError::Other(anyhow::anyhow!("Failed to check for sshpass: {}", e))
-                })?;
-
-                if !output.status.success() {
-                    return Err(RemoteExecError::SshpassNotFound);
+                if sshpass_available() {
+                    Ok(())
+                } else {
+                    Err(RemoteExecError::SshpassNotFound)
                 }
-                Ok(())
             }
             AuthMethod::Agent => {
                 // Agent auth uses SSH_AUTH_SOCK, which is checked at runtime.
@@ -958,6 +954,26 @@ fn powershell_escape(s: &str) -> String {
     format!("\"{}\"", escaped)
 }
 
+/// Whether `sshpass` — required for [`AuthMethod::Password`] — is installed.
+///
+/// # Why not `which sshpass`
+///
+/// This probe used to spawn the external `which(1)` binary. That made the
+/// answer depend on a tool that is not part of the question: Windows ships no
+/// `which`, and minimal Nix shells frequently omit it, so the spawn failed and
+/// `validate_auth` returned `RemoteExecError::Other("Failed to check for
+/// sshpass: program not found")` — a report about the *probe* dressed up as a
+/// report about the user's SSH configuration. Worse, it was indistinguishable
+/// from a genuinely missing `sshpass`, so `SshpassNotFound` (which names the
+/// real remedy) could never be produced on those hosts.
+///
+/// [`which::which`] performs the same `PATH` walk in-process, and on Windows
+/// additionally honours `%PATHEXT%`, so a bare `sshpass` matches a
+/// `sshpass.exe` install.
+fn sshpass_available() -> bool {
+    which::which("sshpass").is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -967,6 +983,93 @@ mod tests {
     use serial_test::serial;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    /// Restores an environment variable when dropped, so a test that has to
+    /// rewrite `PATH` cannot leak that into any test that follows.
+    struct EnvVarGuard {
+        key: &'static str,
+        original: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let original = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, original }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.original {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    /// REGRESSION: password auth must be validated by a `PATH` lookup, not by
+    /// spawning the external `which(1)`.
+    ///
+    /// `PATH` is narrowed to a single scratch directory holding a planted,
+    /// executable `sshpass` and nothing else — in particular no `which`, which
+    /// is asserted so the test cannot quietly stop proving anything. Copying
+    /// the running test binary is what makes the fixture cross-platform:
+    /// `fs::copy` carries the Unix mode bits, and on Windows the planted file
+    /// is `sshpass.exe` while the probe asks for the bare `sshpass`, which is
+    /// the `%PATHEXT%` case.
+    ///
+    /// The old implementation cannot pass this: with no `which` binary
+    /// reachable the spawn fails and `validate_auth` returns
+    /// `RemoteExecError::Other("Failed to check for sshpass: …")` about an
+    /// `sshpass` that is plainly installed. That is the Windows behaviour
+    /// verbatim — Windows ships no `which` — and it also means the accurate
+    /// `SshpassNotFound` diagnostic was unreachable on such a host.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn password_auth_validation_does_not_shell_out_to_which() {
+        let tmp = tempfile::tempdir().expect("temp hermetic PATH dir");
+        let planted = tmp.path().join(format!("sshpass{}", std::env::consts::EXE_SUFFIX));
+        std::fs::copy(std::env::current_exe().expect("test binary path"), &planted)
+            .expect("plant fake sshpass on the hermetic PATH");
+
+        let _path = EnvVarGuard::set("PATH", tmp.path());
+
+        assert!(
+            which::which("which").is_err(),
+            "the hermetic PATH {} must not contain a `which` binary, or this \
+             test proves nothing",
+            tmp.path().display()
+        );
+
+        let auth = AuthMethod::Password {
+            password: "unused-by-this-assertion".to_owned(),
+        };
+        SshRemoteExecutor::validate_auth(&auth)
+            .await
+            .expect("planted sshpass must be detected without spawning `which`");
+    }
+
+    /// The complementary half: a genuinely absent `sshpass` must yield the
+    /// specific `SshpassNotFound` diagnostic that names the remedy, never the
+    /// generic `Other` that a failed probe spawn used to produce.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn absent_sshpass_reports_sshpass_not_found_not_a_probe_failure() {
+        let tmp = tempfile::tempdir().expect("temp empty PATH dir");
+        let _path = EnvVarGuard::set("PATH", tmp.path());
+
+        let auth = AuthMethod::Password {
+            password: "unused-by-this-assertion".to_owned(),
+        };
+        let error = SshRemoteExecutor::validate_auth(&auth)
+            .await
+            .expect_err("an empty PATH has no sshpass");
+        assert!(
+            matches!(error, RemoteExecError::SshpassNotFound),
+            "missing sshpass must report SshpassNotFound, got: {error:?}"
+        );
+    }
 
     fn write_command_inspection_log(label: &str, body: &str) -> std::path::PathBuf {
         let dir = std::path::Path::new("target").join("test-logs").join("ah-remote-exec");

@@ -40,14 +40,14 @@ impl BtrfsProvider {
             return false;
         }
 
-        // Check if btrfs command exists
-        std::process::Command::new("which")
-            .arg("btrfs")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        // Check if the btrfs command exists.
+        //
+        // This is an in-process `PATH` walk, not a spawn of the external
+        // `which(1)`: that binary is not part of the question being asked and
+        // is absent from minimal Nix shells (and from Windows entirely), where
+        // its failure to spawn was indistinguishable from "btrfs is not
+        // installed" and quietly disabled the provider.
+        which::which("btrfs").is_ok()
     }
 
     /// Get the filesystem type for a given path.

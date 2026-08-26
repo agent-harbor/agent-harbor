@@ -1251,13 +1251,17 @@ mod tests {
     use super::*;
     use ah_domain_types::Tag;
 
-    fn has_binary(bin: &str) -> bool {
-        std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!("command -v {bin}"))
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+    /// Whether a container runtime CLI is installed, asked the same way the
+    /// product asks it.
+    ///
+    /// This gate used to be its own `sh -c "command -v <bin>"` probe. On a host
+    /// without a POSIX shell that reports every runtime absent, so these tests
+    /// took their "docker not available; skipping" branch on a machine with
+    /// Docker installed and running — a silent loss of coverage that looked
+    /// like a green run. Delegating to `ah_container_runtime` also removes the
+    /// possibility of the gate and the code under test disagreeing.
+    fn has_runtime(kind: ah_container_runtime::RuntimeKind) -> bool {
+        ah_container_runtime::runtime_binary_available(kind)
     }
 
     /// Verifies that a full container scenario (launch, enroll, inventory, exec) completes successfully.
@@ -1267,7 +1271,7 @@ mod tests {
             tracing::warn!("AH_CONTAINER_TESTS not set; skipping container scenario");
             return Ok(());
         }
-        if !has_binary("docker") {
+        if !has_runtime(ah_container_runtime::RuntimeKind::Docker) {
             tracing::warn!("docker not available; skipping");
             return Ok(());
         }
@@ -1350,7 +1354,7 @@ mod tests {
             tracing::warn!("AH_CONTAINER_TESTS not set; skipping container_scenario_real_exec");
             return Ok(());
         }
-        if !has_binary("docker") {
+        if !has_runtime(ah_container_runtime::RuntimeKind::Docker) {
             tracing::warn!("docker not available; skipping");
             return Ok(());
         }
@@ -1456,7 +1460,7 @@ mod tests {
             );
             return Ok(());
         }
-        if !has_binary("docker") {
+        if !has_runtime(ah_container_runtime::RuntimeKind::Docker) {
             tracing::warn!("docker not available; skipping");
             return Ok(());
         }
@@ -1622,7 +1626,7 @@ mod tests {
             );
             return Ok(());
         }
-        if !has_binary("docker") {
+        if !has_runtime(ah_container_runtime::RuntimeKind::Docker) {
             tracing::warn!("docker not available; skipping");
             return Ok(());
         }

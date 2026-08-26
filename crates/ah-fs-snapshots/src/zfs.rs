@@ -897,14 +897,10 @@ impl ZfsProvider {
             return false;
         }
 
-        // Check if zfs command exists
-        std::process::Command::new("which")
-            .arg("zfs")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        // Check if the zfs command exists. See `BtrfsProvider::btrfs_available`
+        // for why this is an in-process `PATH` walk rather than a spawn of the
+        // external `which(1)`.
+        which::which("zfs").is_ok()
     }
 
     /// Get the filesystem type for a given path.

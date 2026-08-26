@@ -38,6 +38,10 @@ tracing-subscriber = { workspace = true }
 
 # Additional dependencies for SSH execution
 uuid = { workspace = true }
+# In-process $PATH lookup for the `sshpass` availability probe. Spawning the
+# external `which(1)` made the answer depend on a binary Windows does not ship
+# and minimal Nix shells often omit; see `sshpass_available` in src/ssh.rs.
+which = { workspace = true }
 
 # Optional: only pulled in when the `test-support` feature is enabled, so the
 # reusable local-sshd fixture can create temp dirs at runtime.

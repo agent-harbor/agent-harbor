@@ -44,6 +44,10 @@ pub mod backends;
 pub mod images;
 pub mod mock;
 pub mod orchestrator;
+// Single portable `$PATH` lookup shared by every backend's "is this helper
+// tool installed?" probe. Crate-internal: it is an implementation detail of the
+// backends, not part of the orchestrator surface.
+pub(crate) mod path_lookup;
 pub mod provision;
 
 pub use orchestrator::*;

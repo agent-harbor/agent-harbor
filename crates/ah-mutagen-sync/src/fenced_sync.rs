@@ -251,14 +251,14 @@ pub fn detect_best_provider(path: &Path) -> ProviderDetectionResult {
 
 /// Detect ZFS capabilities for the given path.
 fn detect_zfs_capabilities(path: &Path) -> ProviderDetectionResult {
-    // Check if ZFS command is available
-    let zfs_available = std::process::Command::new("which")
-        .arg("zfs")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+    // Check if the ZFS command is available.
+    //
+    // In-process `PATH` walk rather than a spawn of the external `which(1)`:
+    // that binary is not part of the question, and on a host without it (any
+    // Windows host, many minimal Nix shells) the failed spawn was
+    // indistinguishable from "ZFS is not installed", so detection scored 0 for
+    // a reason having nothing to do with ZFS.
+    let zfs_available = which::which("zfs").is_ok();
 
     if !zfs_available {
         return ProviderDetectionResult {
@@ -309,14 +309,9 @@ fn detect_zfs_capabilities(path: &Path) -> ProviderDetectionResult {
 
 /// Detect Btrfs capabilities for the given path.
 fn detect_btrfs_capabilities(path: &Path) -> ProviderDetectionResult {
-    // Check if btrfs command is available
-    let btrfs_available = std::process::Command::new("which")
-        .arg("btrfs")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+    // Check if the btrfs command is available. Same in-process `PATH` walk as
+    // `detect_zfs_capabilities`, for the same reason.
+    let btrfs_available = which::which("btrfs").is_ok();
 
     if !btrfs_available {
         return ProviderDetectionResult {

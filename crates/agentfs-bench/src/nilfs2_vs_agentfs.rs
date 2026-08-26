@@ -266,11 +266,10 @@ fn bench_nilfs2_filesystem(dir: &Path) {
     // Note: NILFS2 checkpoints happen automatically; we can trigger one
     // via `mkcp` if nilfs-utils is installed.
     {
-        let has_mkcp = std::process::Command::new("which")
-            .arg("mkcp")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        // In-process `PATH` walk rather than a spawn of the external
+        // `which(1)`, which need not exist in a minimal environment and whose
+        // absence would otherwise read as "nilfs-utils is not installed".
+        let has_mkcp = which::which("mkcp").is_ok();
 
         if has_mkcp {
             let start = Instant::now();

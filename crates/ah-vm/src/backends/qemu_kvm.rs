@@ -90,6 +90,12 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
 use crate::orchestrator::{durable_rename, open_alias_lock_file, sync_staged_artifact};
+// Probing for `qemu-system-*`, `qemu-img`, `cloud-localds`, `genisoimage` and
+// `mkisofs` goes through the crate-wide portable lookup. This module used to
+// carry its own `sh -c "command -v <name>"` probe, which reports every one of
+// those tools absent on any host without a POSIX shell; see
+// [`crate::path_lookup`] for why that is a silent false negative.
+use crate::path_lookup::program_exists;
 use crate::{
     ExecOptions, ExecResult, SshEndpoint, VM_OWNED_CLEANUP_MARKER_FILE, VmCreateOptions, VmError,
     VmId, VmImageSize, VmImageStoreReconcileFailure, VmImageStoreReconcileOptions,
@@ -345,14 +351,14 @@ impl QemuKvmOrchestrator {
         let qemu_binary = qemu_system_binary_name(&host_arch);
 
         // Verify that the QEMU system binary is available.
-        if !command_exists(&qemu_binary) {
+        if !program_exists(&qemu_binary) {
             return Err(VmError::NotAvailable(
                 "qemu-system binary not found in PATH",
             ));
         }
 
         // Verify that qemu-img is available (needed for disk operations).
-        if !command_exists("qemu-img") {
+        if !program_exists("qemu-img") {
             return Err(VmError::NotAvailable("qemu-img not found in PATH"));
         }
 
@@ -780,7 +786,7 @@ impl QemuKvmOrchestrator {
         write_cloud_init_secret_file(&meta_data_file, meta_data_content.as_bytes())?;
 
         // Try to create the ISO using available tools.
-        if command_exists("cloud-localds") {
+        if program_exists("cloud-localds") {
             // cloud-localds creates a NoCloud ISO from user-data (and optionally
             // meta-data). It is the most straightforward tool for this purpose.
             let output = host_tool_command("cloud-localds")
@@ -799,9 +805,9 @@ impl QemuKvmOrchestrator {
                     stderr.trim()
                 )));
             }
-        } else if command_exists("genisoimage") {
+        } else if program_exists("genisoimage") {
             self.create_iso_with_mkisofs_variant("genisoimage", &iso_path, &vm_dir)?;
-        } else if command_exists("mkisofs") {
+        } else if program_exists("mkisofs") {
             self.create_iso_with_mkisofs_variant("mkisofs", &iso_path, &vm_dir)?;
         } else {
             return Err(VmError::NotAvailable(
@@ -1155,7 +1161,7 @@ impl VmOrchestrator for QemuKvmOrchestrator {
 
     fn is_available(&self) -> bool {
         // Check 1: QEMU system binary must be in PATH.
-        if !command_exists(&self.qemu_binary) {
+        if !program_exists(&self.qemu_binary) {
             return false;
         }
 
@@ -2180,20 +2186,6 @@ fn detect_host_arch() -> String {
 /// - `aarch64` -> `qemu-system-aarch64`
 fn qemu_system_binary_name(arch: &str) -> String {
     format!("qemu-system-{arch}")
-}
-
-/// Check whether a command exists in `$PATH`.
-///
-/// Uses `command -v` (POSIX shell built-in) which is more portable than
-/// `which` and handles shell built-ins correctly.
-fn command_exists(name: &str) -> bool {
-    Command::new("sh")
-        .args(["-c", &format!("command -v {name}")])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
 }
 
 /// Build a command for host VM helper tools.
@@ -3396,8 +3388,7 @@ mod tests {
     #[cfg(unix)]
     use std::collections::HashSet;
     use std::env;
-    // Only used by the unix-only `EnvVarGuard::original` field.
-    #[cfg(unix)]
+    // `EnvVarGuard::original`, which is now cross-platform.
     use std::ffi::OsString;
     // The module-level `use std::io::Write;` is gated to `#[cfg(unix)]`
     // (only the Unix cloud-init writer + monitor socket writer use the
@@ -3457,16 +3448,15 @@ mod tests {
             .unwrap_or_else(|error| panic!("append QEMU test log {}: {error}", path.display()));
     }
 
-    // Only used by unix tests that fake `PATH` / `AH_FAKE_SSH_LOG` /
-    // `AH_FAKE_QEMU_IMG_LOG` to point at shebang-executable shell scripts
-    // (a Windows equivalent would need `.cmd` / `.exe` shims).
-    #[cfg(unix)]
+    // Used by the unix tests that fake `PATH` / `AH_FAKE_SSH_LOG` /
+    // `AH_FAKE_QEMU_IMG_LOG` to point at shebang-executable shell scripts, and
+    // by `qemu_tool_probe_answers_without_a_shell`, which is cross-platform
+    // because it plants a copy of a real executable rather than a shell script.
     struct EnvVarGuard {
         key: &'static str,
         original: Option<OsString>,
     }
 
-    #[cfg(unix)]
     impl EnvVarGuard {
         fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
             let original = env::var_os(key);
@@ -3475,7 +3465,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     impl Drop for EnvVarGuard {
         fn drop(&mut self) {
             match &self.original {
@@ -6009,15 +5998,78 @@ ID        TAG               VM SIZE                DATE       VM CLOCK
         assert_send_sync::<QemuKvmOrchestrator>();
     }
 
-    /// Verify that [`command_exists`] correctly detects common commands.
+    /// REGRESSION: the QEMU helper-tool probe must not require a POSIX shell.
+    ///
+    /// This test replaces one that asserted `command_exists("sh") == true`.
+    /// That assertion was green on this repo's Windows dev box only because
+    /// scoop's Git-for-Windows happens to put an `sh.EXE` on `%PATH%` — it
+    /// tested the machine, not the code, and it would have gone red on a stock
+    /// Windows host **for the same reason the product was broken there**,
+    /// which is precisely backwards. `backends::qemu_kvm` is not `cfg`-gated,
+    /// so it ran (and passed, proving nothing) in every `just test-rust`.
+    ///
+    /// What is asserted instead is a property of the probe that holds on every
+    /// platform: it resolves programs from a search path *it is handed*,
+    /// without consulting any shell. [`crate::path_lookup`]'s hermetic tests
+    /// pin that directly against a single-directory path containing no `sh`;
+    /// here we pin the two facts this backend actually depends on.
     #[test]
-    fn test_command_exists() {
-        // `sh` should always exist on any Unix system.
-        assert!(command_exists("sh"), "sh should exist");
-        // A made-up command should not exist.
+    #[serial_test::serial]
+    fn qemu_tool_probe_answers_without_a_shell() {
+        let tmp = tempfile::tempdir().expect("temp hermetic PATH dir");
+
+        // Plant a real, executable file under the exact name the backend
+        // probes for. Copying this test binary is what makes the fixture
+        // cross-platform: `fs::copy` carries the mode bits, so the copy is
+        // executable on Unix, and on Windows the on-disk name gains the `.exe`
+        // suffix while the backend still asks for the bare `qemu-img` — the
+        // `%PATHEXT%` case that a literal `PATH`-join probe gets wrong.
+        let planted = tmp.path().join(format!("qemu-img{}", env::consts::EXE_SUFFIX));
+        fs::copy(env::current_exe().expect("test binary path"), &planted)
+            .expect("plant fake qemu-img on the hermetic PATH");
+
+        // Under nextest (the mandated runner) each test is its own process, so
+        // this mutation is already isolated; `#[serial]` additionally protects
+        // a threaded `cargo test`.
+        let _path = EnvVarGuard::set("PATH", tmp.path());
+
+        // The premise: this PATH holds one directory and demonstrably no
+        // shell. Asserted, so the test cannot quietly stop proving anything.
         assert!(
-            !command_exists("this-command-definitely-does-not-exist-12345"),
+            !program_exists("sh"),
+            "the hermetic PATH {} must not contain a shell, or this test \
+             proves nothing",
+            tmp.path().display()
+        );
+
+        // REGRESSION. The old probe was `sh -c "command -v qemu-img"`: with
+        // no shell reachable the spawn fails and it answers "qemu-img is not
+        // installed" about a file that is plainly right there. That is the
+        // Windows failure verbatim — `QemuKvmOrchestrator::with_base_dir`
+        // returned `NotAvailable("qemu-system binary not found in PATH")` on a
+        // host with QEMU installed, because Windows has no `sh`. The old
+        // implementation cannot pass this assertion on any platform.
+        assert!(
+            program_exists("qemu-img"),
+            "`qemu-img` must resolve from {} without a shell",
+            tmp.path().display()
+        );
+
+        // And absence is still absence: the probe must distinguish "not
+        // installed" from "could not ask", which the shell-out could not.
+        assert!(
+            !program_exists("this-command-definitely-does-not-exist-12345"),
             "non-existent command should not be found"
+        );
+
+        // The `qemu-system-<arch>` name the constructor probes for is derived
+        // from the host arch and must stay a bare program name (no path
+        // separator), or `PATH`/`PATHEXT` resolution would not apply to it at
+        // all and the Windows `qemu-system-x86_64.exe` install would be missed.
+        let probed = qemu_system_binary_name(&detect_host_arch());
+        assert!(
+            !probed.contains('/') && !probed.contains('\\'),
+            "`{probed}` must be a bare program name so PATH/PATHEXT resolution applies"
         );
     }
 }

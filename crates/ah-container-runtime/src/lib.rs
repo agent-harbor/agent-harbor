@@ -545,7 +545,14 @@ pub(crate) fn locate_program(program: &str) -> Option<PathBuf> {
 }
 
 /// Whether the CLI for `kind` can be found on this host.
-pub(crate) fn runtime_binary_available(kind: RuntimeKind) -> bool {
+///
+/// Public so that downstream test gates ("skip unless Docker is installed")
+/// ask **this** question rather than re-deriving it. `ah-harness-containers`
+/// previously carried two `sh -c "command -v docker"` copies of the rule; on a
+/// host without a POSIX shell those answered "no Docker" while this crate —
+/// correctly — answered "yes", and the divergence turned into container tests
+/// silently taking their no-Docker branch on a machine that has Docker.
+pub fn runtime_binary_available(kind: RuntimeKind) -> bool {
     locate_program(binary_for(kind)).is_some()
 }
 

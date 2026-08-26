@@ -50,6 +50,10 @@ tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+# In-process $PATH lookup for the `zfs` / `btrfs` availability probes. Spawning
+# the external `which(1)` made provider detection depend on a binary that is not
+# part of the question and is missing from minimal Nix shells.
+which = { workspace = true }
 
 [dependencies.ah-core]
 path = "../ah-core"

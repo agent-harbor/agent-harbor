@@ -8,19 +8,24 @@ use ah_container_runtime::{ImageSpec, NetworkSpec, Runtime, RuntimeKind};
 use ah_harness_containers::ContainerHarness;
 use std::process::Command;
 
-fn has_binary(bin: &str) -> bool {
-    Command::new("sh")
-        .arg("-c")
-        .arg(format!("command -v {bin}"))
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+/// Whether a container runtime CLI is installed, asked the same way the product
+/// asks it.
+///
+/// This gate used to be its own `sh -c "command -v <bin>"` probe. On a host
+/// without a POSIX shell that reports every runtime absent, so
+/// `runtime_detects_missing_docker` below would take its "Docker is missing"
+/// branch on a machine that has Docker — asserting the wrong thing entirely —
+/// and the remaining tests would skip while reporting green. Delegating to
+/// `ah_container_runtime` keeps the gate and the code under test in agreement
+/// by construction.
+fn has_runtime(kind: RuntimeKind) -> bool {
+    ah_container_runtime::runtime_binary_available(kind)
 }
 
 /// Verifies that the runtime returns an error when Docker is not installed.
 #[test]
 fn runtime_detects_missing_docker() {
-    if has_binary("docker") {
+    if has_runtime(RuntimeKind::Docker) {
         // If docker is present we don't want to pull/build during unit tests.
         let _rt = Runtime::new(RuntimeKind::Docker);
         return;
@@ -223,7 +228,7 @@ fn integration_list_containers() {
     if std::env::var("AH_CONTAINER_TESTS").unwrap_or_default() != "1" {
         return;
     }
-    if !has_binary("docker") {
+    if !has_runtime(RuntimeKind::Docker) {
         return;
     }
     if !Command::new("docker")
@@ -248,7 +253,7 @@ fn integration_list_networks() {
     if std::env::var("AH_CONTAINER_TESTS").unwrap_or_default() != "1" {
         return;
     }
-    if !has_binary("docker") {
+    if !has_runtime(RuntimeKind::Docker) {
         return;
     }
     if !Command::new("docker")
@@ -279,7 +284,7 @@ fn integration_cleanup_stale_empty() {
     if std::env::var("AH_CONTAINER_TESTS").unwrap_or_default() != "1" {
         return;
     }
-    if !has_binary("docker") {
+    if !has_runtime(RuntimeKind::Docker) {
         return;
     }
     if !Command::new("docker")

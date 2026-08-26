@@ -102,6 +102,11 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
+// `oscdimg.exe` detection goes through the crate-wide portable lookup rather
+// than a `where.exe` subprocess. `where.exe` resolves only on Windows, in a
+// module that compiles everywhere, and a spawn failure is indistinguishable
+// from "not installed"; see [`crate::path_lookup`].
+use crate::path_lookup::program_exists;
 use crate::{
     ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
     VmState,
@@ -555,7 +560,7 @@ runcmd:
 
         // Try to create the ISO using oscdimg.exe first, then fall back to
         // PowerShell-based ISO creation.
-        if command_exists_windows("oscdimg.exe") {
+        if program_exists("oscdimg.exe") {
             self.create_iso_with_oscdimg(&iso_path, &vm_dir)?;
         } else {
             self.create_iso_with_powershell(&iso_path, &user_data_file, &meta_data_file)?;
@@ -1683,19 +1688,6 @@ fn run_powershell_ok(script: &str) -> Result<(), VmError> {
         let stderr = String::from_utf8_lossy(&output.stderr);
         Err(VmError::OperationFailed(stderr.trim().to_owned()))
     }
-}
-
-/// Check whether a command exists in `%PATH%` on Windows.
-///
-/// Uses `where.exe` to search for the command.
-fn command_exists_windows(name: &str) -> bool {
-    Command::new("where.exe")
-        .arg(name)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
 }
 
 /// Escape a string for safe embedding in a PowerShell command.
