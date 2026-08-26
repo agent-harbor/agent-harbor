@@ -193,11 +193,20 @@ pub fn default_audit_path(session_id: &str) -> std::io::Result<PathBuf> {
     Ok(base.join("agent-harbor").join("sudo-audit").join(file))
 }
 
+/// `~/.local/state`, resolved through the redirectable home.
+///
+/// The sudo-broker audit log is a file Agent Harbor writes, so it must land
+/// inside whatever home the process was told to use. `dirs::home_dir()` cannot
+/// deliver that on Windows — it is `SHGetKnownFolderPath(FOLDERID_Profile)` and
+/// ignores `HOME`/`USERPROFILE` — so an isolated run appended its audit records
+/// to a file in the developer's real profile. Neither the module nor its callers
+/// are `cfg(unix)`-gated, so that path is reachable.
 fn state_home_fallback() -> std::io::Result<PathBuf> {
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = ah_core::resolve_effective_user_home() {
         return Ok(home.join(".local").join("state"));
     }
-    dirs::data_local_dir().ok_or_else(|| std::io::Error::other("could not resolve state dir"))
+    ah_core::resolve_effective_local_data_dir()
+        .ok_or_else(|| std::io::Error::other("could not resolve state dir"))
 }
 
 /// Keep the session id filesystem-safe (it is caller-controlled).
@@ -286,5 +295,52 @@ mod tests {
         assert_eq!(sanitize_session("a/b c"), "a_b_c");
         assert_eq!(sanitize_session(""), "session");
         assert_eq!(sanitize_session("ok-1.2_3"), "ok-1.2_3");
+    }
+
+    /// Regression: the sudo-broker audit log must stay inside the home this
+    /// process was told to use.
+    ///
+    /// `state_home_fallback` resolved through `dirs::home_dir()`, which on
+    /// Windows is `SHGetKnownFolderPath(FOLDERID_Profile)` and ignores `HOME`
+    /// and `USERPROFILE` completely — so an isolated run appended its audit
+    /// records to a file in the developer's real profile. Neither this module
+    /// nor `default_audit_path` is `cfg(unix)`-gated, so that path is reachable.
+    ///
+    /// The `assert_ne!` proves the fixture bites on both platform families:
+    /// `_AH_TEST_HOME` and the ambient variables name different directories, so
+    /// the old resolver returns the decoy on unix and the real profile on
+    /// Windows — never the isolated home.
+    #[test]
+    fn default_audit_path_stays_inside_an_isolated_home() {
+        let isolated = tempfile::tempdir().unwrap();
+        let decoy = tempfile::tempdir().unwrap();
+
+        std::env::remove_var("XDG_STATE_HOME");
+        std::env::set_var("HOME", decoy.path());
+        std::env::set_var("USERPROFILE", decoy.path());
+        std::env::set_var(ah_core::AH_TEST_HOME_ENV, isolated.path());
+
+        let unredirected = dirs::home_dir();
+        assert_ne!(
+            unredirected.as_deref(),
+            Some(isolated.path()),
+            "fixture is meaningless: dirs::home_dir() already returns the \
+             isolated home ({unredirected:?}), so this would pass on the old code"
+        );
+
+        let resolved = default_audit_path("sess-1").expect("an isolated home must resolve");
+        assert!(
+            resolved.starts_with(isolated.path()),
+            "the sudo audit log resolved to {} — outside the isolated home {}",
+            resolved.display(),
+            isolated.path().display()
+        );
+        assert!(
+            resolved.ends_with("sess-1.jsonl"),
+            "the per-session file name must survive, got {}",
+            resolved.display()
+        );
+
+        std::env::remove_var(ah_core::AH_TEST_HOME_ENV);
     }
 }

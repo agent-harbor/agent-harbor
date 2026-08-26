@@ -44,8 +44,16 @@ fn unit_dir() -> Result<PathBuf> {
             return Ok(PathBuf::from(dir).join("systemd/user"));
         }
     }
-    let home = dirs::home_dir()
-        .context("cannot determine $HOME for the per-user systemd unit directory")?;
+    // The REAL user home, deliberately not the effective one. This directory is
+    // read by the *systemd user manager* for this uid, whose own environment we
+    // do not control; writing the unit into an agent-sandbox `$HOME` (Claude Code
+    // sets one, and `ah agent start --home-isolation ah` sets another) would
+    // produce a unit systemd never sees and a `systemctl --user enable` that
+    // fails or silently enables nothing. `resolve_real_user_home()` reads the
+    // passwd database instead of `$HOME` for exactly this case, and still honors
+    // the explicit `_AH_TEST_HOME` hook so a test can redirect it deliberately.
+    let home = ah_core::resolve_real_user_home()
+        .context("cannot determine the real user home for the per-user systemd unit directory")?;
     Ok(home.join(".config/systemd/user"))
 }
 
@@ -428,5 +436,52 @@ mod tests {
         } else {
             assert_eq!(scope, vec!["--user".to_string()]);
         }
+    }
+    /// The per-user unit directory must resolve the REAL user home, not `$HOME`.
+    ///
+    /// `systemctl --user enable` is executed by the systemd *user manager* for
+    /// this uid, and that manager has its own environment. Writing the unit into
+    /// an agent-sandbox `$HOME` — Claude Code sets one, and
+    /// `ah agent start --home-isolation ah` sets another — produces a file
+    /// systemd never reads and an `enable` that fails or enables nothing, while
+    /// the CLI reports success. `dirs::home_dir()` read `$HOME` first on unix,
+    /// so it had exactly that failure mode; `resolve_real_user_home()` goes to
+    /// the passwd database instead.
+    #[test]
+    fn unit_dir_ignores_an_ambient_home_override() {
+        if running_as_root() {
+            // The root branch returns a fixed system path and never consults a
+            // home at all; nothing to assert.
+            return;
+        }
+        let decoy = tempfile::TempDir::new().expect("create decoy home");
+        std::env::remove_var(ah_core::AH_TEST_HOME_ENV);
+        std::env::remove_var("XDG_CONFIG_HOME");
+        std::env::set_var("HOME", decoy.path());
+
+        let dir = unit_dir().expect("a real user home must resolve");
+        assert!(
+            !dir.starts_with(decoy.path()),
+            "the systemd user unit dir followed an ambient HOME override to {}; systemd would never read it there",
+            dir.display()
+        );
+    }
+
+    /// The explicit test hook still redirects it, so a test that genuinely wants
+    /// to relocate the unit can — deliberately, not by inheriting `$HOME`.
+    #[test]
+    fn unit_dir_honors_the_explicit_test_home_override() {
+        if running_as_root() {
+            return;
+        }
+        let isolated = tempfile::TempDir::new().expect("create isolated home");
+        std::env::remove_var("XDG_CONFIG_HOME");
+        std::env::set_var(ah_core::AH_TEST_HOME_ENV, isolated.path());
+
+        let dir = unit_dir().expect("the override must resolve");
+
+        std::env::remove_var(ah_core::AH_TEST_HOME_ENV);
+
+        assert_eq!(dir, isolated.path().join(".config/systemd/user"));
     }
 }

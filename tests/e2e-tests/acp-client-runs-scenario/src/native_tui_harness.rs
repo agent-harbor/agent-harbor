@@ -154,12 +154,27 @@ impl portable_pty::ChildKiller for NoOpKiller {
 /// child's own working dir completes in ~2s with the scripted answer persisted.
 ///
 /// Production already holds this invariant — `ah-cli`'s sandbox and agent-start
-/// paths both push `PWD = working_dir` alongside the launcher cwd — so keeping
+/// paths both push `PWD = working_dir` alongside the launcher cwd, and every
+/// Node/Bun launcher in `ah-agents` now goes through the same seam — so keeping
 /// `PWD` and `current_dir` together here aligns the harness with the product
 /// rather than special-casing one agent.
 fn apply_isolated_working_dir(cmd: &mut std::process::Command, working_dir: &Path) {
-    cmd.current_dir(working_dir);
-    cmd.env("PWD", working_dir);
+    ah_core::child_working_dir::set_child_working_dir(cmd, working_dir);
+}
+
+/// [`apply_isolated_working_dir`] for a `portable-pty` [`CommandBuilder`].
+///
+/// The PTY path is where *most* native-TUI agents are launched — opencode and
+/// grok are the only two that take the PTY-less single-turn route — so leaving
+/// it out would have fixed the invariant for two agents and left seven
+/// (claude, codex, gemini, qwen, copilot, amp, agy) reading the runner's `PWD`.
+///
+/// `CommandBuilder` seeds its environment from the launching process, so `PWD`
+/// is present-and-wrong rather than absent; the `env()` override is what
+/// replaces it.
+fn apply_isolated_pty_working_dir(cmd: &mut CommandBuilder, working_dir: &Path) {
+    cmd.cwd(working_dir.as_os_str());
+    cmd.env(ah_core::child_working_dir::PWD_ENV, working_dir.as_os_str());
 }
 
 /// Durable stdout/stderr log paths for the single-turn `opencode run` child.
@@ -2625,11 +2640,9 @@ impl NativeTuiHarness {
 
         let pair = pty_system.openpty(pty_size).context("Failed to create PTY")?;
 
-        // Build the command based on agent type
-        let mut cmd = self.build_agent_command()?;
-
-        // Set the current directory
-        cmd.cwd(&self.working_dir);
+        // Build the command based on agent type. The working directory (OS cwd
+        // *and* `$PWD`) is pinned inside `build_agent_command`.
+        let cmd = self.build_agent_command()?;
 
         // Direct Codex, Claude, Gemini, Qwen, and Copilot input is readiness-gated
         // on the rendered composer, so each needs a reader even when callers did
@@ -3161,6 +3174,11 @@ impl NativeTuiHarness {
                 anyhow::bail!("MockAgent does not support native TUI mode");
             }
         }
+
+        // Pin the workspace here rather than at the PTY spawn, so the builder
+        // this function returns is complete and the invariant is assertable
+        // without opening a PTY or starting a real agent.
+        apply_isolated_pty_working_dir(&mut cmd, &self.working_dir);
 
         Ok(cmd)
     }
@@ -10101,6 +10119,75 @@ mod tests {
             pwd == Some(Some(workspace.clone())),
             "opencode run must advertise the isolated workspace through PWD (an inherited PWD \
              sends real opencode to the launcher's directory instead); {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Regression: the **PTY** native-TUI launch must pin the workspace through
+    /// BOTH the OS cwd and `PWD` too.
+    ///
+    /// `bc9492dc3` fixed only the two PTY-less single-turn launches (`opencode
+    /// run`, `grok -p`). Every other native-TUI agent — claude, codex, gemini,
+    /// qwen, copilot, amp, agy — goes through `build_agent_command()` and a
+    /// `portable_pty::CommandBuilder`, which seeds its environment from the
+    /// launching process and so carried the test runner's `PWD` (the agent-harbor
+    /// checkout) into the agent while `cwd()` pointed at the isolated workspace.
+    /// That is the same divergence, one code path over.
+    ///
+    /// Asserted on `build_agent_command()` rather than on a spawned agent because
+    /// the pin now lives in that function's tail, which is the single point every
+    /// PTY agent passes through. Gemini is the vehicle only because it takes a
+    /// launch override and therefore needs no installed binary; the assertion is
+    /// about code shared by all of them.
+    ///
+    /// Against the old code `get_env("PWD")` is the launcher's directory (or
+    /// absent), never the workspace.
+    #[tokio::test]
+    async fn native_tui_pty_command_pins_workspace_through_cwd_and_pwd() -> Result<()> {
+        let log =
+            NativeTuiTestLog::new("native_tui_pty_command_pins_workspace_through_cwd_and_pwd")?;
+        let temp_dir = TempDir::new()?;
+        let workspace = temp_dir.path().join("pty-workspace");
+        fs::create_dir(&workspace)?;
+        let pinned = temp_dir.path().join("gemini");
+        fs::write(&pinned, "packaged-gemini-fixture")?;
+        let harness =
+            NativeTuiHarnessBuilder::new(scenarios_dir().join("basic/simple_text_short.yaml"))
+                .agent_type(AgentType::Gemini)
+                .working_dir(workspace.clone())
+                .proxy_port(12_362)
+                .agent_launch_override(ResolvedAgentLaunch::native(pinned))
+                .build()
+                .await?;
+
+        let command = harness.build_agent_command()?;
+        let expected = harness.working_dir().to_path_buf();
+        let cwd = command.get_cwd().map(PathBuf::from);
+        let pwd = command.get_env("PWD").map(PathBuf::from);
+        log.append(format!(
+            "expected={}\ncwd={cwd:?}\npwd={pwd:?}",
+            expected.display()
+        ))?;
+
+        anyhow::ensure!(
+            cwd.as_deref() == Some(expected.as_path()),
+            "the PTY agent command must be launched into the isolated workspace; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            pwd.as_deref() == Some(expected.as_path()),
+            "the PTY agent command must also advertise the isolated workspace \
+             through PWD — CommandBuilder inherits the launching process's \
+             environment, so without an explicit override the agent sees the \
+             test runner's checkout; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            pwd != std::env::current_dir().ok(),
+            "the fixture is meaningless if the workspace equals this process's \
+             own cwd; {}",
             log.failure_hint()
         );
         log.append("result=ok")?;

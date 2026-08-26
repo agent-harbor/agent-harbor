@@ -238,10 +238,14 @@ impl AcpBridge {
             "Spawning ACP agent process"
         );
 
-        // Spawn the process
-        let mut child = Command::new(&config.launch_command.binary)
+        // Spawn the process. The working directory is pinned as the OS cwd AND
+        // as `$PWD`: an ACP agent binary is routinely an npm launcher or a shell
+        // wrapper around a Node/Bun CLI, and those resolve their project root
+        // from `$PWD`. See `ah_core::child_working_dir`.
+        let mut command = Command::new(&config.launch_command.binary);
+        ah_core::child_working_dir::set_tokio_child_working_dir(&mut command, &config.working_dir);
+        let mut child = command
             .args(&config.launch_command.args)
-            .current_dir(&config.working_dir)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit())

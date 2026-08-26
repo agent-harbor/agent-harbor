@@ -290,7 +290,12 @@ pub async fn spawn_and_initialize(
             working_dir = %working_dir.display(),
             "Setting working directory for agent subprocess"
         );
-        cmd.current_dir(working_dir);
+        // Both the OS cwd and `$PWD`. The binary launched here is an ACP agent
+        // resolved from user configuration — per the note above, "frequently
+        // distribution wrappers (Bubblewrap, npm launchers, shell scripts)" —
+        // i.e. exactly the family that reads `$PWD` rather than `getcwd()`.
+        // See `ah_core::child_working_dir`.
+        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, working_dir);
     }
 
     let mut child = cmd.spawn().with_context(|| {

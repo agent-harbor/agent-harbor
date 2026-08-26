@@ -486,8 +486,14 @@ impl AgentExecutor for OpenCode {
             cmd.env("XDG_CACHE_HOME", config.home_dir.join(".cache"));
         }
 
-        // Set current directory
-        cmd.current_dir(&config.working_dir);
+        // Set current directory — as the OS cwd AND as `$PWD`.
+        //
+        // OpenCode is the measured case for this invariant: `opencode run`
+        // bootstraps an instance for `process.cwd()` and a SECOND one for `$PWD`,
+        // then runs the turn in the latter. Leaving `PWD` inherited therefore
+        // sends the whole session to whatever directory `ah` itself was launched
+        // from, not to the workspace. See `ah_core::child_working_dir`.
+        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &config.working_dir);
 
         // Pin OpenCode to the legacy single-file SQLite store name `opencode.db`.
         //

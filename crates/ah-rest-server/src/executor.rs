@@ -6420,7 +6420,14 @@ fn antigravity_workspace_cache_home(
             anyhow::bail!("{ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV} must not be empty")
         }
         Some(value) => PathBuf::from(value),
-        None => dirs::home_dir()
+        // The redirectable home: this directory is created and written by Agent
+        // Harbor (it holds materialized workspaces for AntiGravity sessions), so
+        // an isolated caller must be able to move it — which is also why the
+        // env override above exists. `dirs::home_dir()` cannot be redirected on
+        // Windows (`SHGetKnownFolderPath(FOLDERID_Profile)` ignores
+        // `HOME`/`USERPROFILE`), and AntiGravity is a Windows-supported agent, so
+        // this was a live path to the developer's real profile.
+        None => ah_core::resolve_effective_user_home()
             .context("resolve home directory for AntiGravity's visible workspace cache")?
             .join("AgentHarborWorkspaces"),
     };
@@ -7461,6 +7468,64 @@ mod tests {
     use std::time::Duration;
     use tempfile;
     use tokio::io::AsyncWriteExt;
+
+    /// Regression: AntiGravity's visible workspace cache must stay inside the
+    /// home this process was told to use.
+    ///
+    /// `antigravity_workspace_cache_home` created and wrote
+    /// `~/AgentHarborWorkspaces` through `dirs::home_dir()`, which on Windows is
+    /// `SHGetKnownFolderPath(FOLDERID_Profile)` and ignores `HOME` and
+    /// `USERPROFILE` completely — and AntiGravity is a Windows-supported agent,
+    /// so this was a live path into the developer's real profile. The env
+    /// override that already exists on this function is itself evidence the
+    /// directory is meant to be relocatable.
+    ///
+    /// The `assert_ne!` proves the fixture bites on both platform families:
+    /// `_AH_TEST_HOME` and the ambient variables name different directories, so
+    /// the old resolver could return only the decoy (unix) or the real profile
+    /// (Windows).
+    #[test]
+    fn antigravity_workspace_cache_home_stays_inside_an_isolated_home() {
+        // `tempfile::TempDir::new()` names its directory `.tmpXXXXXX`, and this
+        // function deliberately REJECTS any dot-prefixed component because
+        // AntiGravity refuses hidden workspace roots. Use an explicit visible
+        // prefix so the fixture exercises the home resolution rather than
+        // tripping that (correct) guard.
+        let isolated = tempfile::Builder::new()
+            .prefix("ah-isolated-home")
+            .tempdir()
+            .expect("create isolated home");
+        let decoy = tempfile::Builder::new()
+            .prefix("ah-decoy-home")
+            .tempdir()
+            .expect("create decoy home");
+
+        std::env::remove_var(ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV);
+        std::env::set_var("HOME", decoy.path());
+        std::env::set_var("USERPROFILE", decoy.path());
+        std::env::set_var(ah_core::AH_TEST_HOME_ENV, isolated.path());
+
+        let unredirected = dirs::home_dir();
+        assert_ne!(
+            unredirected.as_deref(),
+            Some(isolated.path()),
+            "fixture is meaningless: dirs::home_dir() already returns the              isolated home ({unredirected:?}), so this would pass on the old code"
+        );
+
+        let resolved = antigravity_workspace_cache_home(&AgentSoftware::AntiGravity, &[])
+            .expect("resolving the cache home must succeed")
+            .expect("AntiGravity must get a cache home");
+
+        std::env::remove_var(ah_core::AH_TEST_HOME_ENV);
+
+        assert!(
+            resolved.starts_with(isolated.path()),
+            "the AntiGravity workspace cache resolved to {} — outside the              isolated home {}",
+            resolved.display(),
+            isolated.path().display()
+        );
+        assert!(resolved.ends_with("AgentHarborWorkspaces"));
+    }
     use tokio::sync::{Notify, oneshot};
     use tokio::time::{sleep, timeout};
     use url::Url;

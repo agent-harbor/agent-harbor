@@ -341,42 +341,26 @@ impl PtyRecorder {
         }
     }
 
-    /// Spawn a command under a PTY with the given configuration
+    /// Build the fully-configured `CommandBuilder` for a PTY child.
     ///
-    /// Returns a receiver for PTY events and the recorder instance.
-    /// Input is written directly via write_input() method.
-    pub fn spawn(
-        cmd: &str,
-        args: &[String],
-        config: PtyRecorderConfig,
-    ) -> Result<(Self, mpsc::UnboundedReceiver<PtyEvent>)> {
-        crate::validate_terminal_dimensions(config.cols, config.rows)?;
-        let pty_system = portable_pty::native_pty_system();
-
-        // Create PTY with specified size
-        let pty_size = PtySize {
-            rows: config.rows,
-            cols: config.cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        };
-
-        let pair = pty_system.openpty(pty_size).context("Failed to create PTY")?;
-
-        // Build command
+    /// Split out of [`PtyRecorder::spawn`] so the launch contract can be
+    /// asserted without opening a PTY or starting a real agent — the divergence
+    /// this guards against produces a child that runs perfectly, in the wrong
+    /// directory, so there is nothing else to observe.
+    fn build_pty_command(cmd: &str, args: &[String], config: &PtyRecorderConfig) -> CommandBuilder {
         let mut cmd_builder = CommandBuilder::new(cmd);
         cmd_builder.args(args);
+
         // Prefer an explicit per-spawn cwd (concurrency-safe); fall back to the
         // launching process's cwd only when the caller did not request one.
         // This lets concurrent callers (the remote command-exec daemon) target
         // distinct working directories without racing on the process-global cwd.
-        match config.cwd.as_ref() {
-            Some(cwd) => cmd_builder.cwd(cwd.as_os_str()),
-            None => {
-                if let Ok(cwd) = std::env::current_dir() {
-                    cmd_builder.cwd(cwd.as_os_str());
-                }
-            }
+        let resolved_cwd = match config.cwd.clone() {
+            Some(cwd) => Some(cwd),
+            None => std::env::current_dir().ok(),
+        };
+        if let Some(cwd) = resolved_cwd.as_ref() {
+            cmd_builder.cwd(cwd.as_os_str());
         }
 
         // `CommandBuilder::new` starts with the parent environment. Remove
@@ -412,11 +396,54 @@ impl PtyRecorder {
             }
         }
 
+        // Align `$PWD` with the cwd chosen above.
+        //
+        // This MUST come after the blanket re-inheritance, which would otherwise
+        // restore the launching process's `PWD` on top of it — that ordering is
+        // the whole point. The two must agree because the recorded child is
+        // routinely a Node/Bun agent CLI that resolves its project root from
+        // `$PWD`: `opencode run` measurably bootstraps an instance for `$PWD` as
+        // well as for `process.cwd()` and runs the turn in the former (see
+        // `ah_core::child_working_dir`). Without this, a recorder launched from
+        // directory A but told to record in directory B hands the agent A.
+        //
+        // `config.env_vars` still wins, applied below: an explicit caller
+        // override is a deliberate choice, not an inherited accident.
+        if let Some(cwd) = resolved_cwd.as_ref() {
+            cmd_builder.env(ah_core::child_working_dir::PWD_ENV, cwd.as_os_str());
+        }
+
         // Set environment variables
         for (key, value) in &config.env_vars {
             cmd_builder.env(key, value);
         }
 
+        cmd_builder
+    }
+
+    /// Spawn a command under a PTY with the given configuration
+    ///
+    /// Returns a receiver for PTY events and the recorder instance.
+    /// Input is written directly via write_input() method.
+    pub fn spawn(
+        cmd: &str,
+        args: &[String],
+        config: PtyRecorderConfig,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<PtyEvent>)> {
+        crate::validate_terminal_dimensions(config.cols, config.rows)?;
+        let pty_system = portable_pty::native_pty_system();
+
+        // Create PTY with specified size
+        let pty_size = PtySize {
+            rows: config.rows,
+            cols: config.cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+
+        let pair = pty_system.openpty(pty_size).context("Failed to create PTY")?;
+
+        let cmd_builder = Self::build_pty_command(cmd, args, &config);
         // Spawn child process
         let child = pair
             .slave
@@ -2011,5 +2038,81 @@ mod tests {
                 "child must run in its per-config cwd {want:?}; got PTY output {got:?}"
             );
         }
+    }
+
+    /// Regression: the PTY child's `$PWD` must name its cwd, not the recorder's.
+    ///
+    /// `CommandBuilder` seeds its environment from the launching process, and
+    /// `build_pty_command` then deliberately re-applies **every** ambient
+    /// variable on top (to defeat portable-pty's registry-derived base env on
+    /// Windows). `PWD` rode along in that sweep, so a recorder started in
+    /// directory A but configured with `cwd = B` set the child's OS cwd to B and
+    /// handed it `PWD = A`.
+    ///
+    /// That is not cosmetic: the recorded child is normally a Node/Bun agent CLI,
+    /// and `opencode run` bootstraps an instance for `$PWD` as well as for
+    /// `process.cwd()` and runs the turn in the former — the exact failure fixed
+    /// in `bc9492dc3` one code path over. The `assert_ne!` on the ambient decoy
+    /// is what proves the fixture is real: without the fix the child's `PWD` IS
+    /// the decoy.
+    #[tokio::test]
+    async fn pty_child_pwd_tracks_the_configured_cwd_not_the_launcher() {
+        use tempfile::TempDir;
+
+        // nextest gives each test its own process, so this cannot race a sibling.
+        let decoy = TempDir::new().unwrap();
+        std::env::set_var("PWD", decoy.path());
+
+        let target = TempDir::new().unwrap();
+        let config = PtyRecorderConfig {
+            cwd: Some(target.path().to_path_buf()),
+            ..Default::default()
+        };
+
+        let built = PtyRecorder::build_pty_command("true", &[], &config);
+
+        assert_eq!(
+            built.get_cwd().map(std::path::PathBuf::from),
+            Some(target.path().to_path_buf()),
+            "the PTY child's OS cwd must be the configured cwd"
+        );
+        assert_eq!(
+            built.get_env("PWD").map(std::path::PathBuf::from),
+            Some(target.path().to_path_buf()),
+            "the PTY child's $PWD must name the configured cwd, not the \
+             recorder's own directory"
+        );
+        assert_ne!(
+            built.get_env("PWD").map(std::path::PathBuf::from),
+            Some(decoy.path().to_path_buf()),
+            "the ambient PWD must not survive the environment re-inheritance \
+             sweep — if it does, this test is asserting nothing"
+        );
+    }
+
+    /// An explicit caller-supplied `PWD` still wins.
+    ///
+    /// The alignment above is a correction for an *inherited* value, not a
+    /// veto on a deliberate one: `config.env_vars` is applied last precisely so
+    /// a caller that knows better (a sandbox launcher handing the child a
+    /// mount-relative logical path) keeps control.
+    #[tokio::test]
+    async fn explicit_env_var_pwd_outranks_the_cwd_alignment() {
+        use tempfile::TempDir;
+
+        let target = TempDir::new().unwrap();
+        let config = PtyRecorderConfig {
+            cwd: Some(target.path().to_path_buf()),
+            env_vars: vec![("PWD".to_string(), "/deliberate/logical/path".to_string())],
+            ..Default::default()
+        };
+
+        let built = PtyRecorder::build_pty_command("true", &[], &config);
+
+        assert_eq!(
+            built.get_env("PWD").map(std::path::PathBuf::from),
+            Some(std::path::PathBuf::from("/deliberate/logical/path")),
+            "an explicit env_vars PWD must outrank the cwd-derived default"
+        );
     }
 }

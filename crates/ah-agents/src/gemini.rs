@@ -895,7 +895,10 @@ impl AgentExecutor for GeminiAgent {
             cmd.env("GEMINI_CLI_TRUST_WORKSPACE", "true");
         }
 
-        cmd.current_dir(&config.working_dir);
+        // The OS cwd AND `$PWD`: gemini-cli is a Node CLI, and Node tooling
+        // routinely prefers `$PWD` over `process.cwd()`. See
+        // `ah_core::child_working_dir`.
+        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &config.working_dir);
 
         // Set custom API server via GOOGLE_GEMINI_BASE_URL env var.
         // The Gemini CLI's Google GenAI SDK reads this env var to override
@@ -1152,7 +1155,9 @@ impl CredentialAcquirer for GeminiAgent {
         let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
         cmd.env("HOME", home_dir);
         cmd.env("USERPROFILE", home_dir);
-        cmd.current_dir(home_dir);
+        // cwd and `$PWD` together — see the note on Claude's login path and
+        // `ah_core::child_working_dir`.
+        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, home_dir);
         apply_login_env_overrides(&mut cmd, env_overrides);
 
         cmd.stdin(Stdio::inherit());

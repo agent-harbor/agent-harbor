@@ -106,9 +106,12 @@ where
         .map(|arg| arg.as_ref().to_string_lossy().into_owned())
         .collect();
 
-    let mut child = Command::new("agy")
+    // cwd AND `$PWD` together: `agy` is an Electron/Node application that can resolve its project from `$PWD`.
+    // See `ah_core::child_working_dir`.
+    let mut command = Command::new("agy");
+    ah_core::child_working_dir::set_child_working_dir(&mut command, cwd);
+    let mut child = command
         .args(&args)
-        .current_dir(cwd)
         .env("ANTIGRAVITY_HOME", agy_home)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))

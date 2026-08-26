@@ -537,6 +537,137 @@ pub fn available_agents() -> Vec<&'static str> {
 mod tests {
     use super::*;
 
+    /// Agents whose CLI is a Node/Bun program (or launches one through a shell
+    /// wrapper), and which can therefore resolve their notion of "the current
+    /// project" from `$PWD` rather than from `getcwd()`.
+    ///
+    /// Deliberately excludes `codex` and `goose`: both are native Rust binaries
+    /// that read only the OS cwd, so pinning `PWD` for them would be noise.
+    const PWD_SENSITIVE_AGENTS: &[&str] = &[
+        #[cfg(feature = "opencode")]
+        "opencode",
+        #[cfg(feature = "claude")]
+        "claude",
+        #[cfg(feature = "gemini")]
+        "gemini",
+        #[cfg(feature = "qwen")]
+        "qwen",
+        #[cfg(feature = "grok-build")]
+        "grok",
+        #[cfg(feature = "copilot-cli")]
+        "copilot-cli",
+        #[cfg(feature = "amp")]
+        "amp",
+        #[cfg(feature = "cursor-cli")]
+        "cursor",
+        "agy",
+        #[cfg(feature = "acp")]
+        "acp",
+    ];
+
+    /// A launch configuration confined entirely to `home` and `work`.
+    ///
+    /// `copy_credentials: false` and an explicit `home_dir` keep `prepare_launch`
+    /// away from the developer's real profile, and no API server is configured,
+    /// so nothing here can reach a live provider — `prepare_launch` builds a
+    /// `Command` and never spawns it.
+    fn pinned_launch_config(home: &std::path::Path, work: &std::path::Path) -> AgentLaunchConfig {
+        use ah_domain_types::{AgentOutputConfig, AgentUiStyle, OutputFormat};
+        AgentLaunchConfig {
+            prompt: Some("say hello".to_string()),
+            home_dir: home.to_path_buf(),
+            interactive: false,
+            api_server: None,
+            api_key: Some("test-key-not-a-real-credential".to_string()),
+            api_key_is_placeholder: true,
+            mcp_servers: Vec::new(),
+            env_vars: Vec::new(),
+            working_dir: work.to_path_buf(),
+            copy_credentials: false,
+            unrestricted: true,
+            web_search: false,
+            snapshot_cmd: None,
+            model: None,
+            acp_binary: None,
+            acp_stdio_command: None,
+            output_config: AgentOutputConfig {
+                output_format: OutputFormat::Text,
+                agent_ui_style: AgentUiStyle::Native,
+                non_interactive: true,
+            },
+            task_manager_socket: None,
+            skill_files: Vec::new(),
+        }
+    }
+
+    /// Regression: every Node/Bun agent launch must pin the child to the
+    /// workspace through BOTH the OS cwd and `$PWD`.
+    ///
+    /// `Command::current_dir()` alone leaves `PWD` inherited from whichever
+    /// directory `ah` itself was started in. `opencode run` is the measured
+    /// consequence: it bootstraps an instance for `process.cwd()` and a **second**
+    /// one for `$PWD`, then runs the turn in the latter, so the whole session
+    /// lands in the launcher's directory instead of the workspace (see
+    /// `bc9492dc3`, where a test harness with this exact defect drove real
+    /// opencode against the agent-harbor checkout and initialised VCS on `dev`).
+    ///
+    /// Asserted on the prepared `Command` rather than on a live agent, because
+    /// the failure mode is a child that works perfectly — on the wrong directory.
+    ///
+    /// This fails on the pre-fix code for every agent in the table: the launchers
+    /// set `current_dir` and never touched `PWD`, so `child_pwd_override` returned
+    /// `None`.
+    #[tokio::test]
+    async fn pwd_sensitive_agents_pin_the_workspace_through_cwd_and_pwd() {
+        let mut checked: Vec<&str> = Vec::new();
+        let mut unavailable: Vec<(&str, String)> = Vec::new();
+
+        for name in PWD_SENSITIVE_AGENTS {
+            let home = tempfile::TempDir::new().expect("create isolated agent home");
+            let work = tempfile::TempDir::new().expect("create isolated workspace");
+            let agent = agent_by_name(name).unwrap_or_else(|| {
+                panic!("agent_by_name({name:?}) must resolve a compiled-in agent")
+            });
+
+            let cmd =
+                match agent.prepare_launch(pinned_launch_config(home.path(), work.path())).await {
+                    Ok(cmd) => cmd,
+                    // Some launchers legitimately refuse to prepare without a
+                    // resolvable binary or provider on this machine. That is an
+                    // environment gap, not a contract violation — but it must not be
+                    // able to hollow the test out, which is what the
+                    // `checked.contains("opencode")` assertion below guards.
+                    Err(error) => {
+                        unavailable.push((name, error.to_string()));
+                        continue;
+                    }
+                };
+
+            let std_cmd = cmd.as_std();
+            assert_eq!(
+                std_cmd.get_current_dir(),
+                Some(work.path()),
+                "{name}: prepare_launch must set the OS cwd to the workspace"
+            );
+            assert_eq!(
+                ah_core::child_working_dir::child_pwd_override(std_cmd),
+                Some(Some(work.path().to_path_buf())),
+                "{name}: prepare_launch must also advertise the workspace through \
+                 $PWD. An inherited PWD sends a Node/Bun agent to the directory \
+                 `ah` was launched from — the opencode failure mode. \
+                 (agents skipped as unavailable here: {unavailable:?})"
+            );
+            checked.push(name);
+        }
+
+        assert!(
+            checked.contains(&"opencode"),
+            "opencode is the agent this invariant was proven on and its \
+             prepare_launch needs no installed binary, so it must always be \
+             covered; it reported: {unavailable:?}"
+        );
+    }
+
     /// Verifies available_agents returns enabled agents.
     #[test]
     fn test_available_agents() {

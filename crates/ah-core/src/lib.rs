@@ -18,6 +18,7 @@ pub mod autocomplete;
 pub mod branches_enumerator;
 pub mod browser_version;
 pub mod channel_registry;
+pub mod child_working_dir;
 pub mod communication;
 pub mod control_plane_wire;
 pub mod db;

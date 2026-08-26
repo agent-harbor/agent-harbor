@@ -639,7 +639,18 @@ impl RecorderHandle {
         // Add the agent command after --
         push_recorded_child_command(&mut cmd, agent_cmd)?;
 
-        cmd.current_dir(working_dir);
+        // The recorder's OS cwd AND its `$PWD`.
+        //
+        // `ah agent record` opens a PTY and launches the agent inside it, and the
+        // PTY child inherits this process's environment (see
+        // `ah_recorder::pty::PtyRecorder` re-applying `std::env::vars_os()`). So a
+        // `current_dir` without a matching `PWD` does not merely mislocate the
+        // recorder — it hands the *agent* the test runner's own directory, which
+        // is the agent-harbor checkout. That is the same divergence that made
+        // real `opencode` open its session against the monorepo instead of the
+        // isolated workspace (`bc9492dc3`); it reaches the recorder-mode cells
+        // through this one line. See `ah_core::child_working_dir`.
+        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, working_dir);
 
         // Configure stdio
         cmd.stdin(Stdio::piped());

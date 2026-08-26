@@ -249,18 +249,21 @@ pub fn goose_session_id(day: DateTime<Utc>, n: u32) -> String {
     format!("{}_{}", day.format("%Y%m%d"), n)
 }
 
-/// Get the user's home directory (falls back to /tmp).
+/// The home goose's session store is derived from.
 ///
-/// `HOME` stays the first source so unix behaviour is unchanged; Windows hosts
-/// commonly leave it unset, so fall back to `USERPROFILE` (via
-/// [`dirs::home_dir`]) before the `/tmp` last resort.
+/// Goes through [`ah_core::resolve_effective_user_home`], which is `_AH_TEST_HOME`
+/// → (Windows) `HOME`, `USERPROFILE` → `dirs::home_dir()`. That is the same
+/// `HOME`-first precedence this function used to hand-roll, minus two defects:
+/// `dirs::home_dir()` does NOT read `USERPROFILE` on Windows (it is
+/// `SHGetKnownFolderPath(FOLDERID_Profile)`, a registry read), so the documented
+/// Windows fallback never actually happened and the real profile was returned
+/// instead; and the `/tmp` last resort is not a real path on Windows.
+///
+/// A `None` means no home resolved at all. `storage_pattern` cannot report that,
+/// so it keeps a relative last resort — but one that stays inside the caller's
+/// own directory rather than naming a fixed location on another volume.
 fn dirs_home() -> PathBuf {
-    std::env::var("HOME")
-        .ok()
-        .filter(|home| !home.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(dirs::home_dir)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+    ah_core::resolve_effective_user_home().unwrap_or_else(|| PathBuf::from("."))
 }
 
 // ============================================================================
@@ -863,6 +866,49 @@ mod tests {
         assert!(
             pattern_str.ends_with(expected_tail),
             "unexpected storage pattern: {pattern_str} (expected tail {expected_tail})"
+        );
+    }
+
+    /// Regression: the goose storage pattern must follow the home this process
+    /// was told to use.
+    ///
+    /// `dirs_home()` documented a `HOME` → `USERPROFILE` → `/tmp` precedence, but
+    /// the middle step did not exist: it delegated to `dirs::home_dir()`, which
+    /// on Windows is `SHGetKnownFolderPath(FOLDERID_Profile)` and reads neither
+    /// variable. With `HOME` unset — the normal state on a Windows host, which is
+    /// the case the comment was written for — it returned the developer's real
+    /// profile instead of the isolated one.
+    ///
+    /// The `assert_ne!` keeps the fixture honest: `_AH_TEST_HOME` and the ambient
+    /// variables name different directories, so the old resolver could return
+    /// only the decoy (unix) or the real profile (Windows).
+    #[test]
+    fn storage_pattern_follows_the_effective_home() {
+        let isolated = tempfile::TempDir::new().expect("create isolated home");
+        let decoy = tempfile::TempDir::new().expect("create decoy home");
+
+        std::env::set_var("HOME", decoy.path());
+        std::env::set_var("USERPROFILE", decoy.path());
+        std::env::set_var(ah_core::AH_TEST_HOME_ENV, isolated.path());
+
+        let unredirected = dirs::home_dir();
+        assert_ne!(
+            unredirected.as_deref(),
+            Some(isolated.path()),
+            "fixture is meaningless: dirs::home_dir() already returns the \
+             isolated home ({unredirected:?}), so this would pass on the old code"
+        );
+
+        let writer = GooseSessionWriter::new();
+        let pattern = writer.storage_pattern(Path::new("/home/user/project"));
+
+        std::env::remove_var(ah_core::AH_TEST_HOME_ENV);
+
+        assert!(
+            pattern.starts_with(isolated.path()),
+            "goose sessions resolved to {} — outside the isolated home {}",
+            pattern.display(),
+            isolated.path().display()
         );
     }
 

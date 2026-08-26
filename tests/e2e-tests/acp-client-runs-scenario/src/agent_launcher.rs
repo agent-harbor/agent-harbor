@@ -306,7 +306,12 @@ impl AgentLauncher {
 
         // Build command with config environment variable
         let mut cmd = Command::new(self.resolve_agent_binary(AgentType::OpenCode)?);
-        cmd.arg("acp").arg("--print-logs").current_dir(&self.working_dir);
+        cmd.arg("acp").arg("--print-logs");
+        // `PWD` alongside the cwd: OpenCode resolves a session directory from
+        // `$PWD` as well as from `process.cwd()`, so an inherited `PWD` opens the
+        // session against the test runner's own checkout. See
+        // `ah_core::child_working_dir`.
+        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &self.working_dir);
         self.configure_opencode_process_dirs(&mut cmd)?;
         for (key, value) in config_gen::opencode_test_env(&config_path) {
             cmd.env(key, value);
@@ -579,8 +584,10 @@ impl AgentLauncher {
             .env("GROK_CLI_CHAT_PROXY_BASE_URL", &proxy_base_url)
             .env("GROK_HOME", &grok_home)
             .env("HOME", &self.working_dir)
-            .env("USERPROFILE", &self.working_dir)
-            .current_dir(&self.working_dir);
+            .env("USERPROFILE", &self.working_dir);
+        // `PWD` alongside the cwd — grok-cli is a Node CLI and can resolve its
+        // project root from `$PWD`. See `ah_core::child_working_dir`.
+        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &self.working_dir);
         set_grok_local_proxy_auth_env(&mut cmd);
 
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -706,8 +713,12 @@ impl AgentLauncher {
         let mut cmd = Command::new(self.resolve_agent_binary(AgentType::OpenCode)?);
         cmd.arg("acp")
             .arg("--print-logs")
-            .env("OPENCODE_SESSION_FILE", session_file_path)
-            .current_dir(&self.working_dir);
+            .env("OPENCODE_SESSION_FILE", session_file_path);
+        // `PWD` alongside the cwd: OpenCode resolves a session directory from
+        // `$PWD` as well as from `process.cwd()`, so an inherited `PWD` opens the
+        // session against the test runner's own checkout. See
+        // `ah_core::child_working_dir`.
+        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &self.working_dir);
         self.configure_opencode_process_dirs(&mut cmd)?;
         for (key, value) in config_gen::opencode_test_env(&config_path) {
             cmd.env(key, value);
@@ -917,8 +928,10 @@ impl AgentLauncher {
             .env("GROK_CLI_CHAT_PROXY_BASE_URL", &proxy_base_url)
             .env("GROK_HOME", &prepared.grok_home)
             .env("HOME", &self.working_dir)
-            .env("USERPROFILE", &self.working_dir)
-            .current_dir(&self.working_dir);
+            .env("USERPROFILE", &self.working_dir);
+        // `PWD` alongside the cwd — grok-cli is a Node CLI and can resolve its
+        // project root from `$PWD`. See `ah_core::child_working_dir`.
+        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &self.working_dir);
         set_grok_local_proxy_auth_env(&mut cmd);
 
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -1143,7 +1156,9 @@ impl AgentLauncher {
         cmd.env("AGY_NON_INTERACTIVE", "1");
         cmd.env("AGY_SKIP_ONBOARDING", "1");
         cmd.env("AGY_TELEMETRY_ENABLED", "0");
-        cmd.current_dir(&self.working_dir);
+        // `PWD` alongside the cwd — `agy` is an Electron/Node application. See
+        // `ah_core::child_working_dir`.
+        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &self.working_dir);
 
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
 

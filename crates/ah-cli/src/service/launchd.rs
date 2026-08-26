@@ -50,8 +50,15 @@ fn plist_path(spec: &ServiceSpec) -> Result<PathBuf> {
     if running_as_root() {
         return Ok(PathBuf::from("/Library/LaunchDaemons").join(format!("{}.plist", spec.name)));
     }
-    let home = dirs::home_dir()
-        .context("cannot determine $HOME for the per-user LaunchAgents directory")?;
+    // The REAL user home. `launchctl bootstrap gui/<euid>` loads from the
+    // LaunchAgents directory of the account that owns that GUI session; the euid
+    // above is already the real one, so the path must match it. Resolving through
+    // `$HOME` would let an agent-sandbox home write the plist somewhere launchd
+    // never reads while the bootstrap still targets `gui/<real uid>`.
+    // `resolve_real_user_home()` still honors `_AH_TEST_HOME`, so a test can
+    // redirect this explicitly instead of by accident.
+    let home = ah_core::resolve_real_user_home()
+        .context("cannot determine the real user home for the per-user LaunchAgents directory")?;
     Ok(home.join("Library/LaunchAgents").join(format!("{}.plist", spec.name)))
 }
 
@@ -323,5 +330,40 @@ mod tests {
     #[test]
     fn xml_escape_covers_the_five_predefined_entities() {
         assert_eq!(xml_escape("&<>\"'"), "&amp;&lt;&gt;&quot;&apos;");
+    }
+    /// The LaunchAgents directory must resolve the REAL user home.
+    ///
+    /// `launchctl bootstrap gui/<euid>` loads from the LaunchAgents directory of
+    /// the account that owns that GUI session. The euid is already the real one,
+    /// so deriving the path from `$HOME` — which an agent sandbox routinely
+    /// overrides — writes the plist somewhere launchd never reads while the
+    /// bootstrap still names the real uid: an install that reports success and
+    /// starts nothing. `dirs::home_dir()` read `$HOME` first on unix, so it had
+    /// exactly that failure mode.
+    #[test]
+    fn plist_path_ignores_an_ambient_home_override() {
+        if running_as_root() {
+            // The root branch returns /Library/LaunchDaemons and never consults
+            // a home at all.
+            return;
+        }
+        let decoy = tempfile::TempDir::new().expect("create decoy home");
+        std::env::remove_var(ah_core::AH_TEST_HOME_ENV);
+        std::env::set_var("HOME", decoy.path());
+
+        let spec = ServiceSpec {
+            name: "com.agent-harbor.test".to_string(),
+            display_name: "test".to_string(),
+            description: "test".to_string(),
+            program: std::path::PathBuf::from("/bin/true"),
+            args: Vec::new(),
+            pid_file: std::path::PathBuf::from("/tmp/ah-service-test.pid"),
+        };
+        let path = plist_path(&spec).expect("a real user home must resolve");
+        assert!(
+            !path.starts_with(decoy.path()),
+            "the LaunchAgents plist followed an ambient HOME override to {}; launchd would never read it there",
+            path.display()
+        );
     }
 }

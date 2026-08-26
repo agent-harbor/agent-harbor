@@ -222,7 +222,11 @@ impl AgentExecutor for QwenAgent {
         cmd.env("USERPROFILE", &config.home_dir);
         cmd.env("QWEN_CODE_NO_RELAUNCH", "true");
         cmd.env("AH_AGENT_WORKING_DIR", &config.working_dir);
-        cmd.current_dir(&config.working_dir);
+        // The OS cwd AND `$PWD`: qwen-code is a Node CLI (a gemini-cli fork), so
+        // it can resolve its project root from `$PWD`. `AH_AGENT_WORKING_DIR`
+        // above is an Agent-Harbor-only hint that the agent itself never reads.
+        // See `ah_core::child_working_dir`.
+        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &config.working_dir);
 
         let api_server = Self::env_or_config(&config.api_server, "OPENAI_BASE_URL")
             .or_else(|| std::env::var("OPENAI_API_BASE").ok());

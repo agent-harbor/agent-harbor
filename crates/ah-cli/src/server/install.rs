@@ -166,8 +166,15 @@ impl InstallPlan {
 /// Build the LaunchAgent install plan: copy under
 /// `~/Library/LaunchAgents/` and bootstrap into the user's GUI session.
 fn build_launch_agent_plan() -> Result<InstallPlan> {
-    let home = dirs::home_dir().context(
-        "ah server install --launch-at-login: cannot resolve $HOME (dirs::home_dir returned None)",
+    // The REAL user home: this plist is bootstrapped into `gui/<getuid()>`, and
+    // launchd reads that session's own `~/Library/LaunchAgents`. Deriving the
+    // directory from `$HOME` would let an agent-sandbox home place the file where
+    // launchd never looks while `bootstrap` still names the real uid — an install
+    // that reports success and starts nothing. `resolve_real_user_home()` reads
+    // the passwd database for the same uid, keeping path and target consistent,
+    // and honors `_AH_TEST_HOME` for a deliberate test redirect.
+    let home = ah_core::resolve_real_user_home().context(
+        "ah server install --launch-at-login: cannot resolve the real user home for this uid",
     )?;
     let dest_dir = home.join("Library").join("LaunchAgents");
 

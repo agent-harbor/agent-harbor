@@ -1095,8 +1095,12 @@ impl acp::Client for RestAcpClient {
 
         // Build the command
         let mut cmd = Command::new(&args.command);
+        // cwd and `$PWD` together: `terminal/create` commands are agent-authored
+        // and are usually shell invocations, so the two must agree or the child
+        // reports a working directory it is not actually in. See
+        // `ah_core::child_working_dir`.
+        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &working_dir);
         cmd.args(&args.args)
-            .current_dir(&working_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

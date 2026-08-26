@@ -57,10 +57,16 @@ fn default_state_dir() -> Result<PathBuf> {
             return Ok(PathBuf::from(dir).join(STATE_SUBPATH));
         }
     }
-    if let Some(home) = dirs::home_dir() {
+    // The redirectable home: everything under this directory is state Agent
+    // Harbor itself writes (`enrollments.toml`, `config.toml`, per-enrollment
+    // subdirectories), so an isolated caller must be able to move it. The
+    // `XDG_STATE_HOME` branch above already follows the environment; going
+    // through `dirs::home_dir()` here made the fallback branch ignore it on
+    // Windows, where that call is `SHGetKnownFolderPath(FOLDERID_Profile)`.
+    if let Some(home) = ah_core::resolve_effective_user_home() {
         return Ok(home.join(".local/state").join(STATE_SUBPATH));
     }
-    anyhow::bail!("cannot determine $XDG_STATE_HOME or $HOME for enrollment-daemon state dir")
+    anyhow::bail!("cannot determine $XDG_STATE_HOME or a user home for enrollment-daemon state dir")
 }
 
 fn default_control_socket() -> Result<PathBuf> {
@@ -87,4 +93,51 @@ fn unix_uid() -> u32 {
 #[cfg(not(unix))]
 fn unix_uid() -> u32 {
     0
+}
+
+#[cfg(test)]
+mod tests {
+    /// Regression: the enrollment-daemon state directory must stay inside the
+    /// home this process was told to use.
+    ///
+    /// Everything under it is state Agent Harbor writes — `enrollments.toml`,
+    /// the per-host `config.toml`, and a subdirectory per enrollment. The
+    /// `XDG_STATE_HOME` branch already followed the environment, but the
+    /// fallback went through `dirs::home_dir()`, which on Windows is
+    /// `SHGetKnownFolderPath(FOLDERID_Profile)` and ignores `HOME` and
+    /// `USERPROFILE` completely. An isolated run therefore wrote its enrollment
+    /// registry into the developer's real profile.
+    ///
+    /// The `assert_ne!` keeps the fixture honest on both platform families: with
+    /// `_AH_TEST_HOME` and the ambient variables pointing at *different*
+    /// directories, the old resolver returns the decoy on unix and the real
+    /// profile on Windows — never the isolated home.
+    #[test]
+    fn default_state_dir_stays_inside_an_isolated_home() {
+        let isolated = tempfile::TempDir::new().expect("create isolated home");
+        let decoy = tempfile::TempDir::new().expect("create decoy home");
+
+        std::env::remove_var("XDG_STATE_HOME");
+        std::env::set_var("HOME", decoy.path());
+        std::env::set_var("USERPROFILE", decoy.path());
+        std::env::set_var(ah_core::AH_TEST_HOME_ENV, isolated.path());
+
+        let unredirected = dirs::home_dir();
+        assert_ne!(
+            unredirected.as_deref(),
+            Some(isolated.path()),
+            "fixture is meaningless: dirs::home_dir() already returns the \
+             isolated home ({unredirected:?}), so this would pass on the old code"
+        );
+
+        let resolved = super::default_state_dir().expect("an isolated home must resolve");
+        assert!(
+            resolved.starts_with(isolated.path()),
+            "enrollment state resolved to {} — outside the isolated home {}",
+            resolved.display(),
+            isolated.path().display()
+        );
+
+        std::env::remove_var(ah_core::AH_TEST_HOME_ENV);
+    }
 }

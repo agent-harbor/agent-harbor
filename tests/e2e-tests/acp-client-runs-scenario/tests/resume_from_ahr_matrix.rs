@@ -2502,9 +2502,12 @@ async fn run_resume_from_ahr_claude_code_impl(
         .env("ANTHROPIC_BASE_URL", &base_url)
         .env("ANTHROPIC_API_KEY", "test-ahr-resume-key")
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-        .current_dir(&claude_project_dir)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    // cwd AND `$PWD`: claude-code is a Node CLI, so an inherited `PWD` would
+    // point the resumed session at the test runner's own checkout rather than at
+    // the isolated project directory. See `ah_core::child_working_dir`.
+    ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &claude_project_dir);
 
     tracing::info!(
         "Launching: {} --resume {} --print ...",
@@ -3412,10 +3415,13 @@ async fn build_opencode_schema_template(
         // the production launcher pins the same variable, so mirror it here to
         // template (and later resume from) the canonical single-file name.
         .env("OPENCODE_DISABLE_CHANNEL_DB", "1")
-        .current_dir(&proj)
         .kill_on_drop(true)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    // cwd AND `$PWD`: `opencode` bootstraps an instance for `process.cwd()`
+    // and a SECOND one for `$PWD`, and runs the turn in the latter.
+    // See `ah_core::child_working_dir`.
+    ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &proj);
 
     let mut child = cmd.spawn().context("spawn opencode for schema template")?;
     let db_path = data.join("opencode").join("opencode.db");
@@ -3673,10 +3679,13 @@ async fn run_resume_from_ahr_opencode_impl(
         // would leave the synthesized session invisible to the resuming binary.
         // Mirrors the production launcher (see `OpenCode::prepare_launch`).
         .env("OPENCODE_DISABLE_CHANNEL_DB", "1")
-        .current_dir(&project_dir)
         .kill_on_drop(true)
         .stdout(std::process::Stdio::from(opencode_log.try_clone()?))
         .stderr(std::process::Stdio::from(opencode_log.try_clone()?));
+    // cwd AND `$PWD`: `opencode` bootstraps an instance for `process.cwd()`
+    // and a SECOND one for `$PWD`, and runs the turn in the latter.
+    // See `ah_core::child_working_dir`.
+    ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &project_dir);
     // Windows: `opencode run` reads piped stdin to EOF whenever stdin is not a
     // TTY (to support `echo prompt | opencode run`). This spawn leaves stdin
     // inheriting the test process's own stdin, which under the multi-threaded
@@ -4253,10 +4262,12 @@ async fn run_resume_from_ahr_gemini_impl(
         .env("USERPROFILE", &resume_home)
         .env("GEMINI_API_KEY", "test-ahr-resume-key")
         .env("GOOGLE_GEMINI_BASE_URL", &base_url)
-        .current_dir(&project_dir)
         .kill_on_drop(true)
         .stdout(std::process::Stdio::from(gemini_stdout))
         .stderr(std::process::Stdio::from(gemini_log));
+    // cwd AND `$PWD`: gemini-cli is a Node CLI and can resolve its project
+    // root from `$PWD`. See `ah_core::child_working_dir`.
+    ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &project_dir);
 
     tracing::info!(
         "Launching: {} --resume {} -p ... (output: {})",
@@ -4672,10 +4683,12 @@ async fn run_resume_from_ahr_qwen_impl(
         .env("OPENAI_BASE_URL", &base_url)
         .env("QWEN_CODE_NO_RELAUNCH", "true")
         .env("QWEN_CODE_SUPPRESS_YOLO_WARNING", "1")
-        .current_dir(&project_dir)
         .kill_on_drop(true)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    // cwd AND `$PWD`: qwen-code is a Node CLI (a gemini-cli fork) and can
+    // resolve its project root from `$PWD`. See `ah_core::child_working_dir`.
+    ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &project_dir);
 
     tracing::info!(
         "Launching: {} -r {} -p ...",
@@ -4874,9 +4887,11 @@ async fn e2e_grok_resume_from_checkpoint() -> Result<()> {
         .env("GROK_API_BASE_URL", &base_url)
         .env("GROK_MODELS_BASE_URL", &base_url)
         .env("XAI_API_KEY", "xai-test-ahr-resume-key")
-        .current_dir(&project_dir)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    // cwd AND `$PWD`: grok-cli is a Node CLI and can resolve its project
+    // root from `$PWD`. See `ah_core::child_working_dir`.
+    ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &project_dir);
 
     tracing::info!("Launching: grok --resume {} -p ...", resume_session_id);
 

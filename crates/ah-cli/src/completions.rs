@@ -125,8 +125,20 @@ fn detect_shell() -> Shell {
     }
 }
 
+/// Where `ah completions install` writes the generated completion script.
+///
+/// Uses the redirectable home resolver because this is a write root. With
+/// `dirs::home_dir()` a test (or a sandboxed run) that pointed `HOME` and
+/// `USERPROFILE` at a temp directory still had its completion script written
+/// into the developer's real profile on Windows — `dirs::home_dir()` there is
+/// `SHGetKnownFolderPath(FOLDERID_Profile)` and ignores both variables. The
+/// `Documents/PowerShell/Completions` arm below makes that a Windows-reachable
+/// path, not a theoretical one.
 fn default_completion_dir(shell: Shell) -> PathBuf {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    // A `.` here means no home resolved at all; keeping the historical relative
+    // last resort rather than a fixed absolute literal, which would put the file
+    // outside any isolation the caller established.
+    let home = ah_core::resolve_effective_user_home().unwrap_or_else(|| PathBuf::from("."));
     match shell {
         Shell::Bash => home.join(".local/share/bash-completion/completions"),
         Shell::Zsh => home.join(".zsh/completions"),
@@ -150,6 +162,57 @@ fn completion_filename(shell: Shell) -> &'static str {
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
+
+    /// Regression: `ah completions install` must write inside the home this
+    /// process was told to use.
+    ///
+    /// `default_completion_dir` resolved through `dirs::home_dir()`, which on
+    /// Windows is `SHGetKnownFolderPath(FOLDERID_Profile)` — a registry read that
+    /// ignores `HOME` and `USERPROFILE` completely. A test or sandboxed run that
+    /// isolated itself with those variables was isolated on Linux and wrote a
+    /// completion script into the developer's real profile on Windows. The
+    /// `PowerShell` arm (`Documents/PowerShell/Completions`) makes that a
+    /// Windows-reachable write path, not a theoretical one.
+    ///
+    /// The `assert_ne!` against `dirs::home_dir()` is what proves the fixture is
+    /// real: it fails loudly if the old resolver would already have agreed, on
+    /// either platform family.
+    #[test]
+    fn default_completion_dir_stays_inside_an_isolated_home() {
+        let isolated = tempfile::TempDir::new().expect("create isolated home");
+        let decoy = tempfile::TempDir::new().expect("create decoy home");
+
+        std::env::set_var("HOME", decoy.path());
+        std::env::set_var("USERPROFILE", decoy.path());
+        std::env::set_var(ah_core::AH_TEST_HOME_ENV, isolated.path());
+
+        let unredirected = dirs::home_dir();
+        assert_ne!(
+            unredirected.as_deref(),
+            Some(isolated.path()),
+            "fixture is meaningless: dirs::home_dir() already returns the \
+             isolated home ({unredirected:?}), so this would pass on the old code"
+        );
+
+        for shell in [
+            clap_complete::Shell::Bash,
+            clap_complete::Shell::Zsh,
+            clap_complete::Shell::Fish,
+            clap_complete::Shell::PowerShell,
+            clap_complete::Shell::Elvish,
+        ] {
+            let dir = super::default_completion_dir(shell);
+            assert!(
+                dir.starts_with(isolated.path()),
+                "{shell:?} completions resolved to {} — outside the isolated \
+                 home {}",
+                dir.display(),
+                isolated.path().display()
+            );
+        }
+
+        std::env::remove_var(ah_core::AH_TEST_HOME_ENV);
+    }
 
     #[test]
     fn test_completions_generates_bash() {

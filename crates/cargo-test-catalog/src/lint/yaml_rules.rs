@@ -425,16 +425,24 @@ impl YamlCommandNotFoundRule {
             // Check if the file exists
             std::path::Path::new(command).exists()
         } else {
-            // Use `which` to check if command is in PATH
-            // We use std::process::Command to check because `which` crate may not be available
+            // Search `$PATH` ourselves. The old comment here claimed the `which`
+            // crate "may not be available"; it is — it is a workspace dependency
+            // used by more than a dozen crates. The real reason to keep this
+            // hand-rolled walk is that this is a LINT rule: it must answer
+            // "would this command resolve?" for a catalog entry without
+            // executing anything, and it deliberately reports a bare name that
+            // exists but is not executable as missing.
             Self::which_command(command)
         }
     }
 
     /// Check if a command exists in PATH by searching PATH directories directly.
     ///
-    /// This implementation doesn't rely on external commands like `which` or `where`,
-    /// which may not be available in all environments (e.g., minimal Nix shells).
+    /// Does not shell out to the `which(1)` / `where.exe` *programs*, which are
+    /// not present in every environment (e.g. a minimal Nix shell). It is
+    /// Windows-aware: a bare `foo` is also tried as `foo.exe`, `.cmd`, `.bat`
+    /// and `.com` below (a fixed list rather than `%PATHEXT%`, which is
+    /// sufficient for the executables a test catalog names).
     fn which_command(command: &str) -> bool {
         if let Some(path_var) = std::env::var_os("PATH") {
             for dir in std::env::split_paths(&path_var) {

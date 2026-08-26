@@ -1486,8 +1486,10 @@ impl AgentExecutor for ClaudeAgent {
             cmd.env("XDG_CONFIG_HOME", config.home_dir.join(".config"));
         }
 
-        // Set current directory
-        cmd.current_dir(&config.working_dir);
+        // Set current directory — as the OS cwd AND as `$PWD`, because Claude
+        // Code is a Node CLI and Node tooling routinely prefers `$PWD` over
+        // `process.cwd()`. See `ah_core::child_working_dir`.
+        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &config.working_dir);
 
         // Add custom API server if specified
         if let Some(api_server) = &config.api_server {
@@ -1950,8 +1952,12 @@ impl CredentialAcquirer for ClaudeAgent {
         cmd.env("XDG_CONFIG_HOME", home_dir.join(".config"));
         apply_login_env_overrides(&mut cmd, env_overrides);
 
-        // Set working directory
-        cmd.current_dir(home_dir);
+        // Set working directory — cwd and `$PWD` together. Pointing the login
+        // flow at the isolated home is how it is kept from associating itself
+        // with whatever project the user happened to run `ah` from; an inherited
+        // `PWD` re-introduces exactly that association for a Node CLI. See
+        // `ah_core::child_working_dir`.
+        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, home_dir);
 
         // Inherit stdio for interactive login flow (user needs to see prompts/URLs)
         cmd.stdin(Stdio::inherit());

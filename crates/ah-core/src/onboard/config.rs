@@ -168,22 +168,27 @@ fn atomic_write(path: &Path, content: &str) -> io::Result<()> {
 ///
 /// For now, uses simple logic. In future, could use config-core if needed.
 pub fn user_config_path() -> PathBuf {
-    // AH_HOME override for testing
-    if let Ok(ah_home) = std::env::var("AH_HOME") {
-        return PathBuf::from(ah_home).join("config.toml");
-    }
-
-    // Standard config path
-    if let Some(config_dir) = dirs::config_dir() {
-        config_dir.join("agent-harbor").join("config.toml")
-    } else {
-        // Fallback
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".config")
-            .join("agent-harbor")
-            .join("config.toml")
-    }
+    // This is the `$AH_HOME` → `<effective config dir>/agent-harbor` rule, and
+    // [`crate::user_home::ah_base_config_dir`] is its single definition. This
+    // function used to be a sixth open-coded copy, and it carried both defects
+    // that copy came with:
+    //
+    // * `std::env::var("AH_HOME")` accepts an EMPTY value, which rooted the
+    //   config at the process cwd instead of a home;
+    // * the `dirs::config_dir()` fallback went through `dirs::home_dir()`, which
+    //   on Windows is `SHGetKnownFolderPath(FOLDERID_Profile)` and ignores
+    //   `HOME`/`USERPROFILE` — so an isolated caller wrote `config.toml` into the
+    //   developer's real profile. `config_dir()` returns `None` exactly when the
+    //   home IS isolated (a fresh temp home has no `AppData\Roaming`), so that
+    //   fallback was not a rare path, it was the isolated path.
+    //
+    // A `None` here means the process has no resolvable home at all. The
+    // signature cannot report that, so keep the historical relative last resort
+    // rather than inventing an absolute one — but it is now reachable only in
+    // that genuinely broken case, not on every isolated run.
+    crate::user_home::ah_base_config_dir()
+        .unwrap_or_else(|| PathBuf::from(".").join("agent-harbor"))
+        .join("config.toml")
 }
 
 // ---------------------------------------------------------------------------
@@ -302,5 +307,75 @@ mod tests {
         assert!(agents.is_empty());
 
         std::env::remove_var("AH_HOME");
+    }
+
+    /// Regression: an EMPTY `$AH_HOME` is not a home.
+    ///
+    /// The old body was `std::env::var("AH_HOME")` → `PathBuf::from(ah_home)`,
+    /// and `PathBuf::from("").join("config.toml")` is the *relative* path
+    /// `config.toml`. Every read and every atomic write of the user config
+    /// therefore targeted the process cwd — for the CLI, whatever repository the
+    /// user happened to be standing in. `ah_base_config_dir` treats an empty
+    /// value as unset, which is the rule this function now shares with the
+    /// credential vault and the Extras store instead of re-deriving it.
+    #[test]
+    fn user_config_path_rejects_an_empty_ah_home() {
+        let isolated = TempDir::new().unwrap();
+        std::env::set_var("HOME", isolated.path());
+        std::env::set_var("USERPROFILE", isolated.path());
+        std::env::set_var("AH_HOME", "");
+
+        let path = user_config_path();
+
+        assert!(
+            path.is_absolute(),
+            "an empty $AH_HOME must not produce a cwd-relative config path, got {}",
+            path.display()
+        );
+        assert!(
+            path.ends_with("config.toml"),
+            "the file name must survive the fallthrough, got {}",
+            path.display()
+        );
+
+        std::env::remove_var("AH_HOME");
+    }
+
+    /// Regression: with no `$AH_HOME`, the config must land inside the home this
+    /// process was told to use.
+    ///
+    /// This is the Windows half of the defect and it is invisible on Linux.
+    /// `dirs::config_dir()` returns `None` when `AppData\Roaming` does not exist
+    /// beneath the resolved profile — which is exactly what a freshly created
+    /// isolated home looks like — and the old fallback then went through
+    /// `dirs::home_dir()`, i.e. `SHGetKnownFolderPath(FOLDERID_Profile)`, which
+    /// ignores `HOME`/`USERPROFILE` entirely. So on Windows the fallback fired
+    /// precisely when isolation was in effect and wrote `config.toml` into the
+    /// developer's real profile. On Linux `config_dir()` already composed on
+    /// `$HOME`, so the old code passed there.
+    #[test]
+    fn user_config_path_stays_inside_an_isolated_home() {
+        let isolated = TempDir::new().unwrap();
+        std::env::remove_var("AH_HOME");
+        std::env::remove_var("XDG_CONFIG_HOME");
+        std::env::set_var("HOME", isolated.path());
+        std::env::set_var("USERPROFILE", isolated.path());
+        std::env::set_var(crate::user_home::AH_TEST_HOME_ENV, isolated.path());
+
+        let path = user_config_path();
+
+        assert!(
+            path.starts_with(isolated.path()),
+            "the user config resolved to {} — outside the isolated home {}",
+            path.display(),
+            isolated.path().display()
+        );
+        assert!(
+            path.ends_with(PathBuf::from("agent-harbor").join("config.toml")),
+            "the config must keep its agent-harbor/config.toml tail, got {}",
+            path.display()
+        );
+
+        std::env::remove_var(crate::user_home::AH_TEST_HOME_ENV);
     }
 }

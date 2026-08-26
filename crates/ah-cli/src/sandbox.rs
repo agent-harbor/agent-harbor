@@ -1179,12 +1179,8 @@ impl SandboxRunArgs {
             } else {
                 exec_dir.clone()
             };
-            env_vars.retain(|(k, _)| k != "PWD");
-            env_vars.push((
-                "PWD".to_string(),
-                process_workdir.to_string_lossy().into_owned(),
-            ));
-            std::env::set_var("PWD", &process_workdir);
+            ah_core::child_working_dir::set_child_pwd_env_var(&mut env_vars, &process_workdir);
+            std::env::set_var(ah_core::child_working_dir::PWD_ENV, &process_workdir);
             let mut launcher_mounts = mount_rw.to_vec();
             let tools_dir = discover_sandbox_tools_dir();
             let original_path = std::env::var("PATH").unwrap_or_default();
@@ -5798,11 +5794,10 @@ fn set_child_pwd_to_working_dir(env_vars: &mut Vec<(String, String)>, working_di
     // The Unix AgentFS interpose shim initializes AT_FDCWD tracking from
     // PWD to avoid reentrant getcwd/stat calls while hooks are active.
     // Keep that logical cwd aligned with the sandbox launcher cwd.
-    env_vars.retain(|(k, _)| k != "PWD");
-    env_vars.push((
-        "PWD".to_string(),
-        working_dir.to_string_lossy().into_owned(),
-    ));
+    //
+    // Delegates to the shared seam so this rule has one spelling repo-wide; see
+    // `ah_core::child_working_dir` for why cwd and PWD must move together.
+    ah_core::child_working_dir::set_child_pwd_env_var(env_vars, working_dir);
 }
 
 /// Parse a boolean flag string (yes/no, true/false, 1/0)

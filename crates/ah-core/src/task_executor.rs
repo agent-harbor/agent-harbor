@@ -980,8 +980,11 @@ impl TaskExecutor for AgentHarborExecutor {
             cmd.arg(arg);
         }
 
-        // Set working directory
-        cmd.current_dir(&config.working_dir);
+        // Set working directory — OS cwd and `$PWD` together. The loop driver is
+        // a Node program that shells out to the project's own build/test
+        // commands, and those shells inherit whatever `PWD` we hand them. See
+        // `crate::child_working_dir`.
+        crate::child_working_dir::set_tokio_child_working_dir(&mut cmd, &config.working_dir);
 
         scrub_agent_harbor_env(&mut cmd);
 
@@ -1203,8 +1206,11 @@ impl TaskExecutor for ManagerHarnessExecutor {
             cmd.arg("--parent-session-id").arg(parent_id);
         }
 
-        // Set working directory
-        cmd.current_dir(&config.working_dir);
+        // Set working directory — OS cwd and `$PWD` together. The loop driver is
+        // a Node program that shells out to the project's own build/test
+        // commands, and those shells inherit whatever `PWD` we hand them. See
+        // `crate::child_working_dir`.
+        crate::child_working_dir::set_tokio_child_working_dir(&mut cmd, &config.working_dir);
 
         scrub_agent_harbor_env(&mut cmd);
 

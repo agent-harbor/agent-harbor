@@ -1521,7 +1521,12 @@ impl PassthroughRecorder {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if let Some(cwd) = &config.cwd {
-            cmd.current_dir(cwd);
+            // cwd and `$PWD` together: the recorded child is frequently a
+            // Node/Bun agent CLI, which can resolve its project root from `$PWD`
+            // rather than from `getcwd()`. Applied BEFORE the env merge below so
+            // a caller that supplied its own `PWD` in `config.env_vars` still
+            // wins. See `ah_core::child_working_dir`.
+            ah_core::child_working_dir::set_child_working_dir(&mut cmd, cwd);
         }
         // SC17: merge MITM proxy env + trace-shim env on top of the
         // caller's baseline env. Note: Windows does not honour

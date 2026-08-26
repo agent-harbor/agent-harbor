@@ -102,8 +102,16 @@ pub struct AutostartPaths {
 
 impl AutostartPaths {
     pub fn from_env() -> anyhow::Result<Self> {
-        let home_dir =
-            dirs::home_dir().ok_or_else(|| anyhow!("could not resolve user home directory"))?;
+        // The REAL user home. `home_dir` here feeds two autostart-registration
+        // roots — `~/.config/autostart/*.desktop` on Linux and
+        // `~/Library/LaunchAgents` on macOS — both read by the desktop session /
+        // launchd of the account that owns this machine, not by us. An
+        // agent-sandbox `$HOME` (Claude Code sets one) would place the entry
+        // where nothing ever looks, so this deliberately resolves past the
+        // environment via the passwd database. Tests inject paths through
+        // [`AutostartPaths::for_test`] rather than through `$HOME`.
+        let home_dir = ah_core::resolve_real_user_home()
+            .ok_or_else(|| anyhow!("could not resolve the real user home directory"))?;
         let xdg_config_home = env::var_os("XDG_CONFIG_HOME")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from);
@@ -525,4 +533,61 @@ fn xml_escape(value: &str) -> String {
         }
     }
     escaped
+}
+
+#[cfg(test)]
+mod home_resolution_tests {
+    use super::AutostartPaths;
+
+    /// `AutostartPaths::from_env` must resolve the REAL user home, deliberately
+    /// ignoring the ambient environment.
+    ///
+    /// `home_dir` here feeds two registration roots that a *different* process
+    /// reads — `~/.config/autostart/*.desktop` (the desktop session) and
+    /// `~/Library/LaunchAgents` (launchd). Neither of them inherits our `$HOME`,
+    /// so honoring an agent-sandbox home (Claude Code sets one;
+    /// `ah agent start --home-isolation ah` sets another) would write the
+    /// autostart entry where nothing ever looks and report success.
+    ///
+    /// `dirs::home_dir()` gave the right answer on Windows and the WRONG one on
+    /// unix, where it reads `$HOME` first. This pins the contract in the
+    /// direction that was actually broken.
+    #[test]
+    fn from_env_ignores_an_ambient_home_override() {
+        let decoy = tempfile::TempDir::new().expect("create decoy home");
+
+        std::env::remove_var(ah_core::AH_TEST_HOME_ENV);
+        std::env::set_var("HOME", decoy.path());
+        std::env::set_var("USERPROFILE", decoy.path());
+
+        let paths = AutostartPaths::from_env().expect("a real user home must resolve");
+        assert_ne!(
+            paths.home_dir,
+            decoy.path(),
+            "autostart registration must not follow an ambient HOME override — \
+             the desktop session and launchd read the real profile"
+        );
+        assert!(
+            paths.home_dir.is_dir(),
+            "the resolved real home {:?} should be an existing directory",
+            paths.home_dir
+        );
+    }
+
+    /// The explicit test hook still works, so a test that genuinely wants to
+    /// redirect this can — via `_AH_TEST_HOME`, not by accident via `$HOME`.
+    #[test]
+    fn from_env_honors_the_explicit_test_home_override() {
+        let isolated = tempfile::TempDir::new().expect("create isolated home");
+        let decoy = tempfile::TempDir::new().expect("create decoy home");
+
+        std::env::set_var("HOME", decoy.path());
+        std::env::set_var("USERPROFILE", decoy.path());
+        std::env::set_var(ah_core::AH_TEST_HOME_ENV, isolated.path());
+
+        let paths = AutostartPaths::from_env().expect("the override must resolve");
+        assert_eq!(paths.home_dir, isolated.path());
+
+        std::env::remove_var(ah_core::AH_TEST_HOME_ENV);
+    }
 }

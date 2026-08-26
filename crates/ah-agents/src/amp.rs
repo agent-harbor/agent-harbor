@@ -519,8 +519,11 @@ impl AgentExecutor for AmpAgent {
         cmd.env("XDG_DATA_HOME", config.home_dir.join(".local/share"));
         cmd.env("XDG_CONFIG_HOME", config.home_dir.join(".config"));
 
-        // Set current directory
-        cmd.current_dir(&config.working_dir);
+        // Set current directory — as the OS cwd AND as `$PWD`. Amp is a Node CLI,
+        // and on the `use_shell_wrapper` path the child is `/bin/sh` running an
+        // `amp` invocation, so both halves of the pair need to agree. See
+        // `ah_core::child_working_dir`.
+        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &config.working_dir);
 
         // Add API key - either from config or inherit from parent environment
         // This ensures AMP_API_KEY is passed through even when the user has it

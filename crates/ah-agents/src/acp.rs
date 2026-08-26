@@ -389,7 +389,12 @@ impl AgentExecutor for AcpAgent {
         if let Some(model) = &config.model {
             cmd.arg("--model").arg(model);
         }
-        cmd.current_dir(&config.working_dir);
+        // Both the OS cwd and `$PWD`. `ah tui acp-client` is our own Rust binary
+        // and reads neither, but it re-spawns the real ACP agent through
+        // `agent_init::spawn_agent_process`, which inherits this environment —
+        // so a stale `PWD` here propagates straight into an npm/shell-wrapped
+        // agent one hop later. See `ah_core::child_working_dir`.
+        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &config.working_dir);
 
         // IMPORTANT: Do NOT set HOME for `ah tui acp-client` itself.
         //

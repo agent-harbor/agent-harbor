@@ -304,7 +304,12 @@ impl AgentExecutor for AntiGravityAgent {
         // it. There is no ANTIGRAVITY_HOME / AGY_* env surface.
         cmd.env("GEMINI_DIR", config.home_dir.join(".gemini"));
         cmd.env("AH_AGENT_WORKING_DIR", &config.working_dir);
-        cmd.current_dir(&config.working_dir);
+        // The OS cwd AND `$PWD`: `agy` is an Electron/Node application. The
+        // `--new-project` binding below is what actually selects the project, so
+        // this is defence in depth rather than a live defect — but leaving the
+        // two disagreeing is exactly the shape that bit OpenCode. See
+        // `ah_core::child_working_dir`.
+        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &config.working_dir);
         // `agy` does not infer an active project or workspace from the process
         // cwd. `--new-project` binds this isolated session to a fresh project and
         // `--add-dir` registers its only workspace root. Without both, command

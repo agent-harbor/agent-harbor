@@ -480,7 +480,9 @@ impl GrokAgent {
         cmd.env("USERPROFILE", &config.home_dir);
         cmd.env("GROK_HOME", grok_home);
         cmd.env("AH_AGENT_WORKING_DIR", &config.working_dir);
-        cmd.current_dir(&config.working_dir);
+        // The OS cwd AND `$PWD`: grok-cli is a Node CLI and can resolve its
+        // project root from `$PWD`. See `ah_core::child_working_dir`.
+        ah_core::child_working_dir::set_tokio_child_working_dir(cmd, &config.working_dir);
 
         if let Some(proxy) = Self::proxy_base_url(config) {
             cmd.env("GROK_CLI_CHAT_PROXY_BASE_URL", &proxy);
@@ -788,7 +790,9 @@ impl CredentialAcquirer for GrokAgent {
         cmd.env("USERPROFILE", home_dir);
         cmd.env("GROK_HOME", &grok_home);
         apply_login_env_overrides(&mut cmd, env_overrides);
-        cmd.current_dir(home_dir);
+        // cwd and `$PWD` together — see the note on Claude's login path and
+        // `ah_core::child_working_dir`.
+        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, home_dir);
         cmd.stdin(Stdio::inherit());
         cmd.stdout(Stdio::inherit());
         cmd.stderr(Stdio::inherit());

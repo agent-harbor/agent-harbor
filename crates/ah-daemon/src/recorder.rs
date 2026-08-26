@@ -969,15 +969,28 @@ pub fn default_recordings_dir() -> PathBuf {
     if let Ok(p) = std::env::var("AH_RECORDINGS_DIR") {
         return PathBuf::from(p);
     }
-    if let Ok(ah_home) = std::env::var("AH_HOME") {
-        return PathBuf::from(ah_home).join("recordings");
+    // An EMPTY `AH_HOME` is not a home: `PathBuf::from("").join("recordings")`
+    // is the relative path `recordings`, which silently roots every recording at
+    // the process cwd. Treat it as unset, matching `ah_core::user_home`.
+    if let Some(ah_home) =
+        std::env::var_os("AH_HOME").filter(|value| !value.is_empty()).map(PathBuf::from)
+    {
+        return ah_home.join("recordings");
     }
-    let base = dirs::data_dir().unwrap_or_else(|| {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".local")
-            .join("share")
-    });
+    // Recordings are state Agent Harbor writes, so the fallback must stay inside
+    // the home this process was told to use. `dirs::data_dir()` does follow a
+    // `USERPROFILE` override, but it returns `None` when `AppData\Roaming` is
+    // absent beneath the resolved profile — which is exactly what a freshly
+    // created isolated home looks like — and the old fallback then went through
+    // `dirs::home_dir()`, i.e. `SHGetKnownFolderPath(FOLDERID_Profile)`, which
+    // ignores `HOME`/`USERPROFILE` and hands back the developer's real profile.
+    // So on Windows the fallback fired precisely when isolation was in effect,
+    // and defeated it.
+    let base = dirs::data_dir()
+        .or_else(|| {
+            ah_core::resolve_effective_user_home().map(|home| home.join(".local").join("share"))
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
     crate::paths::with_worktree_isolation(base.join("agent-harbor")).join("recordings")
 }
 
@@ -1552,6 +1565,55 @@ mod tests {
     use std::io::Write;
     use std::path::PathBuf;
     use tokio::io::AsyncWriteExt;
+
+    /// Regression: the recordings root must stay inside the home this process
+    /// was told to use, and an EMPTY `$AH_HOME` is not a home.
+    ///
+    /// Two defects, both reachable on Windows only:
+    ///
+    /// * `std::env::var("AH_HOME")` accepted `""`, and
+    ///   `PathBuf::from("").join("recordings")` is the RELATIVE path
+    ///   `recordings` — every recording landed in the process cwd.
+    /// * `dirs::data_dir()` returns `None` when `AppData\Roaming` is absent
+    ///   beneath the resolved profile, which is exactly what a freshly created
+    ///   isolated home looks like; the old fallback then went through
+    ///   `dirs::home_dir()`, i.e. `SHGetKnownFolderPath(FOLDERID_Profile)`, which
+    ///   ignores `HOME`/`USERPROFILE`. So the fallback fired precisely when
+    ///   isolation was in effect and wrote recordings into the real profile.
+    #[test]
+    fn default_recordings_dir_rejects_an_empty_ah_home() {
+        let isolated = tempfile::TempDir::new().expect("create isolated home");
+        std::env::remove_var("AH_RECORDINGS_DIR");
+        std::env::set_var("HOME", isolated.path());
+        std::env::set_var("USERPROFILE", isolated.path());
+        std::env::set_var(ah_core::AH_TEST_HOME_ENV, isolated.path());
+        std::env::set_var("AH_HOME", "");
+
+        let dir = super::default_recordings_dir();
+        assert!(
+            dir.is_absolute(),
+            "an empty $AH_HOME must not root recordings at the process cwd, got {}",
+            dir.display()
+        );
+
+        std::env::remove_var("AH_HOME");
+        std::env::remove_var(ah_core::AH_TEST_HOME_ENV);
+    }
+
+    /// A non-empty `$AH_HOME` is still used verbatim.
+    #[test]
+    fn default_recordings_dir_honors_ah_home() {
+        let isolated = tempfile::TempDir::new().expect("create isolated home");
+        std::env::remove_var("AH_RECORDINGS_DIR");
+        std::env::set_var("AH_HOME", isolated.path());
+
+        assert_eq!(
+            super::default_recordings_dir(),
+            isolated.path().join("recordings")
+        );
+
+        std::env::remove_var("AH_HOME");
+    }
 
     struct TestLog {
         path: PathBuf,

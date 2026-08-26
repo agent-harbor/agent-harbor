@@ -432,7 +432,9 @@ impl AgentExecutor for CopilotAgent {
         cmd.env("USERPROFILE", &config.home_dir);
         cmd.env("COPILOT_HOME", config.home_dir.join(".copilot"));
 
-        cmd.current_dir(&config.working_dir);
+        // The OS cwd AND `$PWD`: the Copilot CLI is a Node program and can
+        // resolve its project root from `$PWD`. See `ah_core::child_working_dir`.
+        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &config.working_dir);
 
         if config.interactive {
             cmd.stdin(Stdio::inherit());

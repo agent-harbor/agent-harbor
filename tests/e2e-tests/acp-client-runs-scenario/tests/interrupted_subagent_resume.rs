@@ -1204,9 +1204,12 @@ async fn real_agent_resume_interrupted_subagent() -> Result<()> {
         .env("ANTHROPIC_BASE_URL", &base_url)
         .env("ANTHROPIC_API_KEY", "test-interrupted-subagent-key")
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-        .current_dir(&project_dir)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    // cwd AND `$PWD`: claude-code is a Node CLI, so an inherited `PWD` would
+    // point the resumed session at the test runner's own checkout rather than at
+    // the isolated project directory. See `ah_core::child_working_dir`.
+    ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &project_dir);
 
     tracing::info!(
         "Launching: claude --continue --print ... (HOME={}, CWD={}, ANTHROPIC_BASE_URL={})",

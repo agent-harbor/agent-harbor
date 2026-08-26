@@ -922,8 +922,18 @@ fn confirm_install(force: bool, prompt: &str) -> Result<()> {
     }
 }
 
+/// The home the editor-plugin installer writes into.
+///
+/// This is a **write** root — `~/.emacs.d`, `~/.config/nvim`, `~/.doom.d` and
+/// friends are created and overwritten here — so it must go through the
+/// redirectable resolver. `dirs::home_dir()` is not: on Windows it is
+/// `SHGetKnownFolderPath(FOLDERID_Profile)` and ignores `HOME`/`USERPROFILE`
+/// entirely, so an installer test that isolated itself with those variables was
+/// isolated on Linux and silently editing the developer's real editor
+/// configuration on Windows.
 fn home_dir() -> Result<PathBuf> {
-    dirs::home_dir().context("could not resolve home directory for Emacs install")
+    ah_core::resolve_effective_user_home()
+        .context("could not resolve home directory for the editor plugin install")
 }
 
 fn default_emacs_source_dir() -> PathBuf {
@@ -1450,5 +1460,53 @@ fn dry_run_evidence(plan: &EditorLaunchPlan) -> EditorLaunchDryRun<'_> {
                 "sandboxed mode was not requested"
             },
         },
+    }
+}
+
+#[cfg(test)]
+mod home_isolation_tests {
+    /// Regression: the editor-plugin installer must write inside the home this
+    /// process was told to use.
+    ///
+    /// `home_dir()` here is a real write root — the Emacs/Doom/Spacemacs and
+    /// Neovim install methods create and overwrite files under it — and it
+    /// resolved through `dirs::home_dir()`. On Windows that is
+    /// `SHGetKnownFolderPath(FOLDERID_Profile)`, a registry read that ignores
+    /// `HOME` and `USERPROFILE` entirely, so an installer test that isolated
+    /// itself with those variables was isolated on Linux and editing the
+    /// developer's real editor configuration on Windows.
+    ///
+    /// The `assert_ne!` proves the fixture is meaningful on BOTH platform
+    /// families: with `_AH_TEST_HOME` pointing at the isolated directory and
+    /// `HOME`/`USERPROFILE` at a different decoy, the old resolver returns the
+    /// decoy on unix and the real profile on Windows — never the isolated home.
+    #[test]
+    fn editor_install_home_stays_inside_an_isolated_home() {
+        let isolated = tempfile::TempDir::new().expect("create isolated home");
+        let decoy = tempfile::TempDir::new().expect("create decoy home");
+
+        std::env::set_var("HOME", decoy.path());
+        std::env::set_var("USERPROFILE", decoy.path());
+        std::env::set_var(ah_core::AH_TEST_HOME_ENV, isolated.path());
+
+        let unredirected = dirs::home_dir();
+        assert_ne!(
+            unredirected.as_deref(),
+            Some(isolated.path()),
+            "fixture is meaningless: dirs::home_dir() already returns the \
+             isolated home ({unredirected:?}), so this would pass on the old code"
+        );
+
+        let resolved = super::home_dir().expect("an isolated home must resolve");
+        assert_eq!(
+            resolved,
+            isolated.path(),
+            "the editor installer resolved {} — the developer's own editor \
+             configuration lives under {:?}",
+            resolved.display(),
+            unredirected
+        );
+
+        std::env::remove_var(ah_core::AH_TEST_HOME_ENV);
     }
 }

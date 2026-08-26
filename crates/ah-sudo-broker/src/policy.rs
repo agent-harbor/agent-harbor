@@ -522,8 +522,20 @@ mod tests {
             )
             .unwrap();
         assert_eq!(inv.run_as, RunAsIdentity::User("postgres".into()));
-        // `ends_with` matches both an absolute resolved path and the bare name.
-        assert!(inv.program.ends_with("psql"));
+        // Compare the FILE STEM, not a suffix. `ends_with("psql")` was wrong in
+        // both directions: it failed wherever the program resolves to an
+        // extension-bearing image (`psql.exe` on Windows, which this host does
+        // resolve because the ephemeral-Postgres harness puts it on PATH), and
+        // it would equally have accepted a `notpsql`. The stem is the identity
+        // the normalizer is being asked about, and it is the same on every
+        // platform whether the program stayed a bare name or was resolved to an
+        // absolute path.
+        assert_eq!(
+            inv.program.file_stem().and_then(|stem| stem.to_str()),
+            Some("psql"),
+            "normalize must keep the program identity; got {}",
+            inv.program.display()
+        );
     }
 
     #[test]

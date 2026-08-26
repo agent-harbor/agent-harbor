@@ -1087,14 +1087,20 @@ fn lima_yaml_for_disk(qcow2: &Path, arch: &str, ssh_user: &str) -> String {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Resolve the path to the `limactl` binary.
+/// Resolve the invocation name for the `limactl` binary.
 ///
-/// Uses `which` on Unix-like systems (or `where` on Windows, though Lima is
-/// macOS-only) to find `limactl` in `$PATH`.
+/// Does **not** shell out to `which`/`where`, despite what this comment used to
+/// claim. It probes `limactl --version` and lets the OS resolve the name from
+/// `$PATH`, then returns the bare name so every later invocation resolves the
+/// same way. That is deliberate — it costs one exec instead of two, needs no
+/// external tool, and cannot go stale between the lookup and the call — but the
+/// stale comment described a lookup that does not happen, which is exactly the
+/// kind of claim a reader would build on.
 ///
 /// # Errors
 ///
-/// Returns [`VmError::NotAvailable`] if `limactl` is not found in `$PATH`.
+/// Returns [`VmError::NotAvailable`] if `limactl` cannot be executed from
+/// `$PATH`, or if it runs but exits non-zero.
 fn resolve_limactl_path() -> Result<String, VmError> {
     // Attempt to run `limactl --version` to both verify it exists and get
     // its path. We use the command name directly and let the OS resolve it

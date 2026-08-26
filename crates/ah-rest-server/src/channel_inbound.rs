@@ -703,7 +703,10 @@ impl MessageHandler for RealAgentHandler {
         cmd.args(&self.extra_args);
         cmd.arg(&self.prompt_flag);
         cmd.arg(&message.content);
-        cmd.current_dir(&self.workspace);
+        // cwd and `$PWD` together — `self.binary` is a real agent CLI, and the
+        // Node/Bun ones resolve their project root from `$PWD`. See
+        // `ah_core::child_working_dir`.
+        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &self.workspace);
         cmd.stdin(std::process::Stdio::null());
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());

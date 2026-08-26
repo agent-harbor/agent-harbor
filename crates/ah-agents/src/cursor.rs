@@ -755,8 +755,11 @@ impl AgentExecutor for CursorAgent {
             cmd.env("ZDOTDIR", &config.home_dir);
         }
 
-        // Set current directory
-        cmd.current_dir(&config.working_dir);
+        // Set current directory — as the OS cwd AND as `$PWD`. `cursor-agent` is
+        // a Node CLI, and this launch also pins `SHELL` for its tool executor:
+        // the shells it forks inherit whatever `PWD` we hand them. See
+        // `ah_core::child_working_dir`.
+        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &config.working_dir);
 
         // Use --print for basic-text format (non-animated line-by-line output)
         // or non-interactive mode. Cursor supports -p/--print for non-interactive scripting
@@ -1169,8 +1172,9 @@ impl CredentialAcquirer for CursorAgent {
         cmd.env("XDG_CONFIG_HOME", home_dir.join(".config"));
         apply_login_env_overrides(&mut cmd, env_overrides);
 
-        // Set working directory
-        cmd.current_dir(home_dir);
+        // Set working directory — cwd and `$PWD` together. See the note on
+        // Claude's login path and `ah_core::child_working_dir`.
+        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, home_dir);
 
         // Inherit stdio for any terminal output
         cmd.stdin(Stdio::inherit());
