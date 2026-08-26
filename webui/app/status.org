@@ -10,7 +10,92 @@ Refactor the WebUI to follow the TUI's proven MVVM architecture pattern:
 - All async operations use Effect.ts for deterministic testing with fake time
 - Consolidated state management with single source of truth
 
-* Current Status: IN PROGRESS - Milestone 2
+* Current Status: MV03 COMPATIBILITY PORT STRICTLY VERIFIED - NOT DEPLOYED
+
+* MV03 Production Compatibility Port (2026-08-26)
+
+** Scope and provenance
+- Compatibility base: =a37da52d3965df5f46ef38069c253f0b61cf3e15=
+- Pinned platform checkout: =50027373a4382de81f6175c6ec12164fa65b7750=
+- Product behavior source: PR #515 / =10691265edf75f6b0bf4e84dd758c75166ab03f2=
+- Latest product alignment reviewed on 2026-08-26: remote =main= and =dev=
+  both at =9324e16e2f76ad9c87de57cf977b3788d1cf1375=, which retains the
+  PR #515 behavior as an ancestor; remote =agents= was
+  =f4d6fc80ecbc2e10f3d1b804c3a3a627bd13f2ef=.
+- Goal: preserve the hosted enrollment/executor path while porting durable WebUI
+  drafts and reliable Codex model selection, with the submitted task payload
+  matching the public task API exactly.
+
+** Implemented
+- [X] Publish one deterministic, retryable LiveStore initialization shared by
+  concurrent consumers; cache successful initialization and recover after a
+  failed attempt. A mounted DraftProvider also clears only its matching failed
+  local attempt so a later draft action can retry in the same mount.
+- [X] Initialize DraftContext and FocusContext on the client without discarding
+  route-provided drafts during SSR/hydration or racing immediate user actions.
+- [X] Keep older-line draft reads reactive after initialization, refresh, and
+  successful draft mutations.
+- [X] Make the public model selector operable by pointer and keyboard, expose
+  unique accessible listbox relationships, and keep decrement controls
+  available after selection.
+- [X] Propagate model-count increments and decrements exactly once, including
+  removal at zero.
+- [X] Add a real-browser compatibility test covering durable draft creation,
+  hydration/editing, public no-repository selection, exact Codex selection,
+  exact task submission, and durable-draft cleanup.
+
+** Implementation-agent evidence
+- [X] =just webui-lint= passed.
+- [X] =just webui-type-check= passed.
+- [X] =just webui-build= passed, including shared libraries, SSR, client,
+  server-functions, and the Cloudflare Pages bundle.
+- [X] Initial focused Vitest run passed: 5 files, 24 tests.
+- [X] =just webui-test tests/model-selection-task-payload.spec.ts --retries=0=
+  passed: 1 test, no retries.
+- [X] The first browser attempt exposed missing draft reactivity on this older
+  compatibility line. That candidate defect was fixed and the same zero-retry
+  test passed afterward.
+
+** Independent strict-review evidence
+- [X] The reviewer corrected five candidate issues before acceptance: no-op
+  draft invalidation, fallback-draft identity churn during hydration, controlled
+  TomSelect option/selection churn, and an E2E locator that could resolve to an
+  unrelated task-feed listbox after the component dropdown closed, plus a
+  context-local rejected initialization promise that prevented same-mount
+  recovery even though the global provider was retryable.
+- [X] Final =just webui-test-unit= passed all 226 files and all 6,419 tests.
+  The five review-focused files account for 28 active tests; no test was
+  weakened, skipped, or ignored for this port.
+- [X] Final =just webui-lint=, =just webui-type-check=, and
+  =just webui-build= all passed after the reviewer corrections.
+- [X] Final exact browser/API contract passed 1/1 with =--retries=0=. It proves
+  one task POST with the exact model, flavor, and query payload, followed by
+  one successful durable-draft DELETE and a confirming 404 cleanup request.
+- [X] Final broad browser run used =--retries=0=: 235 total, 165 passed,
+  14 failed, and 56 skipped. Every failure is one of the same 14 M14 visual
+  snapshot cases that is unsuccessful on the exact compatibility base; all
+  active functional cases passed. The exact-base comparison group was 59 total,
+  25 passed, 14 failed, 4 errored, and 16 skipped, including those identical
+  14 visual titles plus four unrelated functional failures/errors absent from
+  the final candidate.
+- [X] Eleven acceptance-relevant mutations were each rejected by active tests:
+  suppressing model notification, removing hidden-selected behavior, removing
+  route draft staging, removing refresh invalidation, retaining a rejected
+  global initialization promise, retaining the context-local rejected attempt,
+  duplicating the ARIA listbox id, dropping pending focus application,
+  duplicating the task POST, changing the selected flavor, and changing the
+  exact API query. The exact browser test also rejected retaining the fulfilled
+  draft instead of deleting it.
+- [X] Final source scope, formatting, and whitespace checks passed. This
+  milestone adds no production deployment, infrastructure mutation, or
+  credentialed operation.
+
+** Production context (not candidate validation)
+- Trusted production-infrastructure evidence was observed at live revision 5587.
+- BYO runs 32935953113 and 32936334214 reached enrollment, heartbeat, and feed,
+  then timed out waiting for the Codex badge. Those runs motivate this port but
+  do not validate this candidate or constitute deployment evidence.
+- No production deployment is claimed by this milestone entry.
 
 * Progress Summary
 - [X] MILESTONE 1: Consolidate Duplicate ViewModel Logic (COMPLETED 2026-01-26)

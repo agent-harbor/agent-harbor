@@ -10,12 +10,10 @@ import {
   Component,
   createEffect,
   createMemo,
-  createResource,
   createSignal,
   onCleanup,
   onMount,
 } from 'solid-js';
-import { isServer } from 'solid-js/web';
 
 import type { DraftTask, DraftCreate, DraftUpdate, CreateTaskRequest } from '../lib/api';
 import { apiClient } from '../lib/api';
@@ -81,13 +79,62 @@ interface DraftProviderProps {
 
 export const DraftProvider: Component<DraftProviderProps> = props => {
   const [error, setError] = createSignal<string | null>(null);
-  // Initialize LiveStore (client-only - skip during SSR)
-  const [store] = createResource(async () => {
-    if (isServer) {
-      return undefined;
+  // Solid's <For> keys by object identity. Keep the synthetic card stable so
+  // resolving the client store cannot remount a draft the user already began
+  // interacting with during hydration.
+  const fallbackDraft = createFallbackDraft();
+  // Keep route-provided drafts available before the client-only store resolves.
+  // This prevents SSR hydration from briefly replacing a durable draft with the
+  // synthetic fallback and ensures the same draft ids initialize LiveStore.
+  const [initialDraftsForRender, setInitialDraftsForRender] = createSignal<
+    DraftTask[] | undefined
+  >();
+
+  // Initialize after hydration. A createResource fetcher that returns undefined
+  // during SSR can hydrate with that serialized value and never run the
+  // client-only initializer.
+  type DraftLiveStore = Awaited<ReturnType<typeof getLiveStore>>;
+  const [store, setStore] = createSignal<DraftLiveStore>();
+  let storeInitialization: Promise<DraftLiveStore | undefined> | undefined;
+
+  const initializeStore = (): Promise<DraftLiveStore | undefined> => {
+    const current = store();
+    if (current) {
+      return Promise.resolve(current);
     }
-    return await getLiveStore();
+
+    if (!storeInitialization) {
+      const initializationAttempt = getLiveStore()
+        .then(initialized => {
+          setStore(initialized);
+          return initialized;
+        })
+        .catch(err => {
+          // Clear only this failed local single-flight attempt. A later draft
+          // action can then retry without an older rejection clearing a newer
+          // attempt started by another consumer.
+          if (storeInitialization === initializationAttempt) {
+            storeInitialization = undefined;
+          }
+          const errorMessage =
+            err instanceof Error ? err.message : 'Failed to initialize draft store';
+          setError(errorMessage);
+          console.error('[DraftContext] LiveStore initialization failed:', err);
+          return undefined;
+        });
+      storeInitialization = initializationAttempt;
+    }
+
+    return storeInitialization;
+  };
+
+  onMount(() => {
+    void initializeStore();
   });
+  // This compatibility line predates LiveStore's draft-change subscription.
+  // Keep a context-local version so Map mutations become visible to Solid's
+  // memoized draft collection after hydration and persisted actions.
+  const [draftVersion, setDraftVersion] = createSignal(0);
   const [refreshTrigger, setRefreshTrigger] = createSignal(0);
   let draftCallbacks: {
     onTaskCreated?: (taskId: string) => void;
@@ -96,18 +143,31 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
   const notifyDraftChanged = () => props.onDraftChanged?.();
 
   const drafts = createMemo<DraftTask[]>(() => {
-    if (!store()) return [createFallbackDraft()];
+    draftVersion();
+    if (!store()) {
+      const initialDrafts = initialDraftsForRender();
+      return initialDrafts && initialDrafts.length > 0 ? initialDrafts : [fallbackDraft];
+    }
     const items = store()!.listDrafts();
     if (items.length === 0) {
-      return [createFallbackDraft()];
+      return [fallbackDraft];
     }
     return items;
   });
 
   const setInitialDrafts = (initialDrafts: DraftTask[] | undefined) => {
-    if (!store()) return;
-    store()!.initialize({ drafts: initialDrafts ?? [] });
+    const draftsToApply = initialDrafts ?? [];
+    setInitialDraftsForRender(draftsToApply);
+    store()?.initialize({ drafts: draftsToApply });
   };
+
+  createEffect(() => {
+    const storeInstance = store();
+    const initialDrafts = initialDraftsForRender();
+    if (!storeInstance || initialDrafts === undefined) return;
+    storeInstance.initialize({ drafts: initialDrafts });
+    setDraftVersion(version => version + 1);
+  });
 
   const requestDraftsRefresh = () => {
     setRefreshTrigger(prev => prev + 1);
@@ -120,6 +180,7 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
 
     try {
       await Effect.runPromise(store()!.refreshDrafts());
+      setDraftVersion(version => version + 1);
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : 'Failed to load draft tasks';
       setError(errorMessage);
@@ -151,14 +212,16 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
   });
 
   const createDraft = async (draft: DraftCreate): Promise<DraftTask | null> => {
-    if (!store()) return null;
+    const storeInstance = await initializeStore();
+    if (!storeInstance) return null;
 
     try {
       setError(null);
       if (!import.meta.env.PROD) {
         console.log('[DraftContext] Creating draft...', draft);
       }
-      const fullDraft = await Effect.runPromise(store()!.createDraft(draft));
+      const fullDraft = await Effect.runPromise(storeInstance.createDraft(draft));
+      setDraftVersion(version => version + 1);
       if (!import.meta.env.PROD) {
         console.log('[DraftContext] Draft created:', fullDraft);
       }
@@ -183,11 +246,13 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
   };
 
   const removeDraft = async (id: string): Promise<boolean> => {
-    if (!store()) return false;
+    const storeInstance = await initializeStore();
+    if (!storeInstance) return false;
 
     try {
       setError(null);
-      await Effect.runPromise(store()!.removeDraft(id));
+      await Effect.runPromise(storeInstance.removeDraft(id));
+      setDraftVersion(version => version + 1);
       notifyDraftChanged();
       draftCallbacks.onDraftRemoved?.(id);
       return true;
@@ -200,12 +265,19 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
   };
 
   const updateDraft = async (id: string, updates: Partial<DraftUpdate>): Promise<boolean> => {
-    if (!store()) return false;
+    const storeInstance = await initializeStore();
+    if (!storeInstance) return false;
 
     try {
       setError(null);
       // Use LiveStore's updateDraftLocal which handles optimistic updates and debounced saves
-      store()!.updateDraftLocal(id, updates);
+      const updated = storeInstance.updateDraftLocal(id, updates);
+      // The synthetic local-draft-new card is not present in LiveStore. Avoid
+      // invalidating the draft memo for that no-op: recreating the fallback
+      // object would overwrite the textarea's local edit with an empty prompt.
+      if (updated) {
+        setDraftVersion(version => version + 1);
+      }
       notifyDraftChanged();
       return true;
     } catch (err) {
@@ -220,11 +292,13 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
     draftId: string,
     taskData: CreateTaskRequest,
   ): Promise<{ session_ids: string[] } | null> => {
-    if (!store()) return null;
+    const storeInstance = await initializeStore();
+    if (!storeInstance) return null;
 
     try {
       setError(null);
-      const response = await Effect.runPromise(store()!.createTask(draftId, taskData));
+      const response = await Effect.runPromise(storeInstance.createTask(draftId, taskData));
+      setDraftVersion(version => version + 1);
       notifyDraftChanged();
       return response;
     } catch (err) {

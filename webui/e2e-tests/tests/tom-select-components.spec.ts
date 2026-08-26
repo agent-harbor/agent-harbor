@@ -27,7 +27,10 @@ function controlInput(selector: Locator): Locator {
 }
 
 function visibleDropdown(page: Page): Locator {
-  return page.locator('.ts-dropdown:visible, [role="listbox"]:visible').first();
+  // Scope assertions to TomSelect itself. A global role=listbox fallback can
+  // re-resolve to the task-feed session list after the real popup closes,
+  // producing false failures for Escape, backdrop, and Tab behavior.
+  return page.locator('.ts-dropdown:visible').first();
 }
 
 function visibleDropdownContent(page: Page): Locator {

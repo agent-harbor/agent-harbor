@@ -9,10 +9,9 @@ import {
   createContext,
   createSignal,
   useContext,
-  createResource,
   createMemo,
+  onMount,
 } from 'solid-js';
-import { isServer } from 'solid-js/web';
 
 import type { DraftTask, Session } from '../lib/api';
 import { getLiveStore, type LiveStore } from '~/state/live-store';
@@ -68,17 +67,22 @@ export const FocusProvider: Component<{ children: JSX.Element }> = props => {
     }
   };
 
-  // Load LiveStore as the single source of truth for focus state (client-only - skip during SSR)
-  const [store] = createResource<LiveStore | undefined>(async () => {
-    if (isServer) {
-      return undefined;
+  // Load after hydration. A createResource fetcher that returns undefined
+  // during SSR can hydrate with that cached value and never run the client-only
+  // initializer.
+  const [store, setStore] = createSignal<LiveStore>();
+
+  onMount(async () => {
+    try {
+      const target = await getLiveStore();
+      const pending = pendingFocusState();
+      if (pending) {
+        applyFocusState(target, pending);
+      }
+      setStore(target);
+    } catch (error) {
+      console.error('[FocusContext] LiveStore initialization failed:', error);
     }
-    const target = await getLiveStore();
-    const pending = pendingFocusState();
-    if (pending) {
-      applyFocusState(target, pending);
-    }
-    return target;
   });
 
   // Reactivity trigger to force recomputation when LiveStore focus changes
