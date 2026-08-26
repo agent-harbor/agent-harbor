@@ -1,0 +1,182 @@
+#+TITLE: orgq — one org parser, exposed as a tool — Milestones
+
+* Document
+:PROPERTIES:
+:next_steps: Start with OQ0. It is a SPIKE and its job is to decide whether this campaign should exist in its current shape: measure `orgize` release-mode throughput on a healthy machine, survey what the ecosystem already offers, and prototype the round-trip requirement. If a release-mode `orgize` behind a thin CLI already clears the budget, OQ2-OQ4 shrink to "expose it" and OQ5 disappears. Do NOT begin before M36 in `ah-workflow-commands.milestones.org` has landed — that milestone re-homes 28 test call sites off the retiring Rust refinement engine, and collapsing two parsers while a third of the spec suite still points at the retiring one means moving a target mid-flight.
+:last_updated: 2026-08-26
+:current_milestone: OQ0
+:executive_summary: Agent Harbor parses org twice — `orga@4.5.1` in TypeScript and `orgize 0.10.0-alpha.10` in Rust — and both are third-party. The TypeScript one is unfit: upstream `orga.parse` stack-overflows on files this repository ships, because its driver recurses once per token so depth tracks FILE SIZE. M28 worked around that by replacing orga's driver while reusing its rule actions, which made parsing linear but left it slow, and left two parsers that must be held to the same answer by a conformance test. This campaign replaces both with one implementation exposed as a native `orgq` tool — jq/yq in spirit, for org — and bases the SDK's org handling on it. The win is not primarily speed; it is collapsing the two-implementations defect that this repository's own campaign closed eight times elsewhere.
+:END:
+
+This plan covers building =orgq=, a native executable that reads and writes
+org-mode as a data format, and re-basing Agent Harbor's org handling on it.
+
+* Introduction
+:PROPERTIES:
+:initiative_goals: Replace two third-party org parsers with one implementation exposed as a native tool, so the TypeScript and Rust sides cannot disagree about a file, and so parsing a production-size plan is not a performance hazard.
+:related_specs: [[file:ah-workflow-commands.milestones.org]] (M28, M36) ; [[file:../../ah-lib/specs/Milestones-Files.md]] ; [[file:Task-Orchestration-SDK.md]]
+:END:
+
+** Why this exists
+
+Two facts, both established by measurement rather than assumption during the
+=ah-workflow-commands= campaign:
+
+*** The TypeScript parser is unfit, not merely slow
+Upstream =orga.parse= raises =Maximum call stack size exceeded= on
+=specs/Public/ah-workflow-commands.milestones.org= — still, today. Its driver
+calls =advance()= once per token in tail position, so recursion depth tracks
+FILE SIZE rather than nesting. M28 did not fix orga; it replaced orga's driver
+inside =js-libs/milestones-file/src/org-parse.ts= and chunked input on headline
+boundaries, reusing orga's rule actions verbatim to preserve a byte-for-byte
+equivalence oracle. Parsing became linear and stayed slow — M28's profiling put
+the remainder in orga's tokenizer, which is not tunable from outside.
+
+*** There are two parsers for one format
+=orga@^4.5.1= in =js-libs/milestones-file=, =orgize 0.10.0-alpha.10= in
+=ah-cli=. M28 made them agree — 70 of 84 plans to 84 of 84 — and in doing so
+found a SECOND defect running the opposite way: Rust's =is_milestone_id=
+required a literal =M= followed by a digit, so =ah milestone list= answered "No
+milestones found" for fourteen plans that ship in this repository. Nobody was
+looking for that; it surfaced only because agreement was required.
+
+M28 could not retire either side. The Rust =Milestone= does not model
+implementation details, key source files, outstanding tasks, or =* Document= /
+=* Introduction= properties, and =writeStatusFile= round-trips that richer
+model back to disk. **Porting the writer is what makes this a campaign rather
+than a bullet.**
+
+** The trap to avoid
+
+A tool that only READS collapses nothing. If =orgq= cannot round-trip, the
+TypeScript parser stays alive to serve =writeStatusFile= and this campaign has
+added a THIRD implementation rather than removing one. The round-trip
+requirement is therefore load-bearing and appears in OQ0 as a go/no-go, not as
+a later refinement.
+
+** A measurement caution
+
+Every timing recorded during the originating campaign came from a Windows host
+whose numbers were not trustworthy — identical code measured 14 s and then
+62 s, and an unrelated fixed-iteration loop measured 7.1 s and then 14.0 s.
+Treat the performance claims here as ORDERS OF MAGNITUDE, not budgets, and
+re-measure on the target machine before designing against them.
+
+* Milestones
+
+** OQ0: decide whether this campaign is the right shape
+:PROPERTIES:
+:status: planned
+:depends_on:
+:END:
+
+A spike, and the only milestone whose output may be "do less than this plan
+says". It exists because the originating campaign's numbers came from an
+unreliable host, and because the cheapest good outcome — release-mode =orgize=
+behind a thin CLI already being fast enough — would make most of OQ2-OQ5
+unnecessary.
+
+*** Deliverables
+- [ ] =orgize= release-mode throughput measured on the target machine against every =*.milestones.org= in =specs/Public/=, reported as bytes/second with the file sizes stated
+- [ ] The same measurement for the current TypeScript path, so the comparison is like-for-like rather than debug-vs-release
+- [ ] An ecosystem survey: what exists today on crates.io and npm for org as a DATA format, and whether any of it round-trips. Name what was checked and rejected, not only what was chosen
+- [ ] A round-trip prototype: parse one real =.milestones.org=, mutate one property, write it back, and diff. This is the go/no-go — a reader-only tool collapses nothing
+- [ ] A recommendation that explicitly considers "expose the existing Rust parser over a thin CLI" as an alternative to building a new tool, and says why the chosen path beats it
+
+*** Verification
+- [ ] The throughput figures are reproducible: stated command, stated machine, two runs agreeing within a factor of two. If they do not agree within a factor of two, the machine is not a trustworthy oracle and that is the finding
+- [ ] The round-trip prototype's diff is EMPTY for an unmutated file — a parser that silently reformats is not a round-trip
+- [ ] The survey names at least one candidate it rejected and why
+
+** OQ1: the AST is the contract
+:PROPERTIES:
+:status: planned
+:depends_on: OQ0
+:END:
+
+Before any consumer moves, the shape =orgq= emits must be settled and pinned,
+because every later milestone is a migration onto it.
+
+*** Deliverables
+- [ ] A documented AST covering what Agent Harbor actually uses: headlines and nesting, =:PROPERTIES:= drawers, planning lines, lists and checkboxes, tables, source blocks, verbatim/emphasis markup, and comments
+- [ ] The AST distinguishes a milestone's TITLE SOURCE from its rendered text. M28 left these disagreeing between the two parsers — TypeScript strips =verbatim= through the AST, Rust keeps =title_raw()= — and its conformance test compares ids and statuses only, saying so
+- [ ] A JSON encoding, since the point is a jq-like tool
+- [ ] Round-trip is a property of the AST, not of a formatter: parse → emit is byte-identical for every =*.milestones.org= in the repository
+- [ ] The =ah-lib/specs/Milestones-Files.md= property set is expressible without special-casing
+
+*** Verification
+- [ ] Byte-identical round-trip over every =*.milestones.org= in =specs/=, asserted per file with the failing path named
+- [ ] A file using each supported construct round-trips; a file using an UNSUPPORTED construct is refused with the construct named, rather than silently dropped — silent drop is the defect shape the originating campaign closed repeatedly
+- [ ] The title question is settled and tested both ways: source and rendered are separately retrievable
+
+** OQ2: orgq, the executable
+:PROPERTIES:
+:status: planned
+:depends_on: OQ1
+:END:
+
+*** Deliverables
+- [ ] =orgq= reads org from a file or stdin and emits the OQ1 JSON AST
+- [ ] A query surface sufficient for the repository's real uses — selecting milestones by id, reading and writing =:PROPERTIES:=, listing deliverable checkboxes and their state
+- [ ] Writing: apply a mutation and emit org, preserving everything the mutation did not touch
+- [ ] Exit codes and errors are machine-readable, and a parse failure names the line
+- [ ] It is a normal build artifact of this repository, not a vendored binary
+
+*** Verification
+- [ ] =orgq= parses every =*.milestones.org= in =specs/Public/=, including the largest, without exhausting the stack — the M28 failure, asserted against the new tool
+- [ ] Throughput on the largest plan is recorded, with the machine named
+- [ ] A mutation test: flip one =:status:=, and diff shows exactly that line changed
+- [ ] A malformed file exits non-zero with the line named
+
+** OQ3: the Rust side consumes orgq
+:PROPERTIES:
+:status: planned
+:depends_on: OQ2
+:END:
+
+*** Deliverables
+- [ ] =ah milestone=, =ah lint= and the refinement paths read through =orgq='s implementation rather than calling =orgize= directly
+- [ ] =is_milestone_id= keeps M28's fix — a literal =M= followed by a digit was the bug that hid fourteen plans — and the rule lives in ONE place shared with the TypeScript side
+- [ ] =orgize= is dropped from =ah-cli='s dependencies, or the reason it must stay is recorded
+
+*** Verification
+- [ ] =ah milestone list= returns the same milestones for all 84 plans as it does today, asserted per file — this is a migration, and silently changing what a plan means is the risk
+- [ ] The fourteen non-=M= prefixed plans (=CM0=, =SW1=, =E.1=, =AG0=, =CFG1=, =CU0=, =F.1=, =EX0=, =IP-M0=, =A.1=, =OT1=, =X0=, =S.1=, =FM1=) still resolve
+- [ ] =ah lint --check-tests= produces identical output on every plan before and after
+
+** OQ4: the TypeScript side consumes orgq, and orga is deleted
+:PROPERTIES:
+:status: planned
+:depends_on: OQ3
+:END:
+
+The milestone this campaign exists for. Until =orga= is gone there are still
+two parsers.
+
+*** Deliverables
+- [ ] =js-libs/milestones-file= reads and writes through =orgq=
+- [ ] =writeStatusFile= round-trips through =orgq= — the requirement that makes retiring the TypeScript parser possible at all
+- [ ] =orga= and =text-kit= are removed from =package.json=; =src/org-parse.ts=, M28's replacement driver, is deleted with them
+- [ ] The M28 conformance test — which exists to hold two parsers to one answer — is retired or repurposed, because there is no longer a second answer to disagree with. Say which and why
+- [ ] The loop drivers and =packages/loop-driver= reach the format only through =@agent-harbor/milestones-file=, as they already do
+
+*** Verification
+- [ ] =grep= for =orga= and =text-kit= across the repository returns nothing outside a changelog
+- [ ] Every test in =js-libs/milestones-file= passes against the new backend, including =campaign-plans.test.ts=, which times out today
+- [ ] =campaign-plans.test.ts= completes inside vitest's DEFAULT timeout, or its budget is justified by a measurement rather than raised to fit
+- [ ] `ah-lib`, `workflow-sdk`, `loop-driver` and `milestones-file` suites all pass — they are wired into `just test-typescript` and CI's `typescript` matrix job
+
+** OQ5: the format has one owner
+:PROPERTIES:
+:status: planned
+:depends_on: OQ4
+:END:
+
+*** Deliverables
+- [ ] =Milestones-Files.md= describes what =orgq= accepts, and the document and the tool cannot drift — a test reads the spec's property list and asserts the tool accepts exactly it
+- [ ] Adding a property to the format is one change in one place
+- [ ] =orgq= is documented in =CLI.md= with its flags matching =--help=, under M32's flag-parity test
+
+*** Verification
+- [ ] The spec-to-tool test fails if a property is added to the document and not the tool, and vice versa
+- [ ] =orgq='s flags pass M32's =cli_doc_flag_parity= rules — documented ⇒ accepted, accepted ⇒ documented, withdrawn ⇒ refused
