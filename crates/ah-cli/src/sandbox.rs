@@ -4392,6 +4392,10 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
             mitm_proxy_listen: None,
             mitm_proxy_env: None,
             trace_shim_path: None,
+            // External-PTY mode never spawns the agent — it relays bytes
+            // through a PTY whose child was created elsewhere — so there is
+            // no identity to impersonate and the caller's own token stands.
+            spawn_identity: ah_core::session_identity::SpawnIdentity::InheritCallerToken,
             // External-PTY mode does no executor-side file-link resolution
             // (like the MITM/trace-shim injection above, it doesn't own the
             // agent's environment here), so no link-resolver root.

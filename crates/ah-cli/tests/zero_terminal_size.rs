@@ -94,7 +94,11 @@ mod unix {
     fn open_zero_sized_pty() -> io::Result<(File, File)> {
         let mut master = -1;
         let mut slave = -1;
-        let winsize = libc::winsize {
+        // `openpty`'s `termp`/`winp` are `*const` on glibc but `*mut` on
+        // Apple's headers, so the binding must be mutable and the pointers
+        // `*mut` — those coerce to `*const` on the platforms that want it,
+        // while the reverse does not compile.
+        let mut winsize = libc::winsize {
             ws_row: 0,
             ws_col: 0,
             ws_xpixel: 0,
@@ -107,8 +111,8 @@ mod unix {
                 &mut master,
                 &mut slave,
                 std::ptr::null_mut(),
-                std::ptr::null(),
-                &winsize,
+                std::ptr::null_mut(),
+                &mut winsize,
             )
         };
         if result == -1 {

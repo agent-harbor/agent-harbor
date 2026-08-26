@@ -20,6 +20,13 @@ pub const DEFAULT_RETAINED_LOG_FILES: usize = 5;
 
 const MAX_RETAINED_LOG_FILES: usize = 1_000;
 
+/// Attempts allowed for a create-or-open that loses Darwin's `O_CREAT`
+/// lookup/create race. See the retry in
+/// [`ManagedDirectory::open_private_regular`] for why this is needed and why a
+/// durable `ENOENT` still reaches the caller.
+#[cfg(unix)]
+const CREATE_RACE_MAX_ATTEMPTS: u32 = 16;
+
 /// Size and retention policy for file-backed logging.
 ///
 /// Retained files use deterministic names: the active path has no suffix,
@@ -528,6 +535,7 @@ impl ManagedDirectory {
 
     #[cfg(unix)]
     fn open_private_regular(&self, name: &OsStr, create: bool) -> io::Result<File> {
+        use nix::errno::Errno;
         use nix::fcntl::{OFlag, openat};
         use nix::sys::stat::Mode;
 
@@ -535,13 +543,38 @@ impl ManagedDirectory {
         if create {
             flags |= OFlag::O_CREAT;
         }
-        let descriptor = openat(
-            &self.descriptor,
-            name,
-            flags,
-            Mode::from_bits_truncate(0o600),
-        )
-        .map_err(nix_error)?;
+        let mut attempt = 0;
+        let descriptor = loop {
+            attempt += 1;
+            match openat(
+                &self.descriptor,
+                name,
+                flags,
+                Mode::from_bits_truncate(0o600),
+            ) {
+                Ok(descriptor) => break descriptor,
+                // Darwin's VFS resolves an `O_CREAT` open as a lookup followed
+                // by a create, and does not fully close the window between the
+                // two: when another process wins the create, the loser's
+                // create fails with `EEXIST`, the retried lookup does not yet
+                // observe the new entry, and `open` surfaces `ENOENT` for a
+                // path that plainly exists. Linux retries internally and never
+                // exposes this. Four processes initializing the same log
+                // concurrently hit it on most runs, so the sidecar lock — the
+                // very thing that serializes the rest of the work — could not
+                // be opened at all.
+                //
+                // The retry is safe because it repeats an idempotent
+                // create-or-open against a directory descriptor this type has
+                // already validated: the only *durable* `ENOENT` a valid
+                // descriptor can produce is an unlinked log directory, and
+                // that still surfaces once the attempts are exhausted. The
+                // race resolves on the very next attempt (the entry exists by
+                // then), so the bound is generous rather than load-bearing.
+                Err(Errno::ENOENT) if create && attempt < CREATE_RACE_MAX_ATTEMPTS => continue,
+                Err(error) => return Err(nix_error(error)),
+            }
+        };
         let file = File::from(descriptor);
         let path = self.display_path(name);
         if !file.metadata()?.file_type().is_file() {
@@ -644,8 +677,8 @@ impl ManagedDirectory {
         if !SFlag::from_bits_truncate(current.st_mode).contains(SFlag::S_IFREG)
             || opened.nlink() != 1
             || current.st_nlink != 1
-            || opened.dev() != current.st_dev
-            || opened.ino() != current.st_ino
+            || opened.dev() != stat_id(current.st_dev)
+            || opened.ino() != stat_id(current.st_ino)
         {
             let path = self.display_path(name);
             return Err(io::Error::new(
@@ -829,6 +862,20 @@ fn nix_error(error: nix::errno::Errno) -> io::Error {
     io::Error::from_raw_os_error(error as i32)
 }
 
+/// Normalize a raw `stat` device or inode field to the width `std` reports.
+///
+/// `libc::dev_t` and `libc::ino_t` are not the same type on every Unix (macOS
+/// uses a signed 32-bit `dev_t`, Linux an unsigned 64-bit one), while
+/// `MetadataExt::dev`/`ino` always yield `u64` by applying the same `as u64`
+/// widening. Routing both sides of an identity check through this helper keeps
+/// the comparison exact on every platform instead of relying on the local
+/// definitions happening to line up.
+#[cfg(unix)]
+fn stat_id(value: impl Into<i128>) -> u64 {
+    let value: i128 = value.into();
+    value as u64
+}
+
 #[cfg(unix)]
 fn walk_directory(anchor: &File, components: &[OsString], create: bool) -> io::Result<File> {
     let mut current = anchor.try_clone()?;
@@ -864,8 +911,8 @@ fn open_directory_component(parent: &File, name: &OsStr, create: bool) -> io::Re
     let current = fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(nix_error)?;
     if !opened.file_type().is_dir()
         || !SFlag::from_bits_truncate(current.st_mode).contains(SFlag::S_IFDIR)
-        || opened.dev() != current.st_dev
-        || opened.ino() != current.st_ino
+        || opened.dev() != stat_id(current.st_dev)
+        || opened.ino() != stat_id(current.st_ino)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -925,5 +972,75 @@ mod tests {
             "see {}",
             output_path.display()
         );
+    }
+
+    /// REGRESSION: concurrent writers must all be able to create the managed
+    /// log, even when they race on the very first create of a given name.
+    ///
+    /// Darwin's `O_CREAT` open is a lookup followed by a create with a window
+    /// between them: the racers that lose the create see `EEXIST`, retry the
+    /// lookup, do not yet observe the winner's entry, and get `ENOENT` for a
+    /// path that exists. Without the retry in `open_private_regular` this
+    /// aborts logging initialization outright — the sidecar lock that
+    /// serializes everything else is itself the first file created, so the
+    /// failure lands before any serialization can help.
+    ///
+    /// Each round starts in a directory that does not exist yet, so every
+    /// round is a genuine first-create race rather than a plain open of a
+    /// file some earlier round left behind. Linux never surfaces the race
+    /// (its `open` retries internally), so there the test just asserts the
+    /// invariant holds.
+    #[test]
+    fn concurrent_first_creates_do_not_report_a_missing_path() {
+        use super::{FileLoggingConfig, SecureFileWriter};
+        use crate::LogFormat;
+        use std::sync::{Arc, Barrier};
+
+        const ROUNDS: usize = 40;
+        const RACERS: usize = 8;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock predates Unix epoch")
+            .as_nanos();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-logging")
+            .join(format!("create-race-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&root).expect("create test log directory");
+        let output_path = root.join("test-output.log");
+        let mut output = fs::File::create(&output_path).expect("create unique test log");
+
+        for round in 0..ROUNDS {
+            // Deliberately not created here: the writers must also win the
+            // directory walk's create-or-open, which is the same code path.
+            let log_path = root.join(format!("round-{round}")).join("application.log");
+            let barrier = Arc::new(Barrier::new(RACERS));
+            let racers: Vec<_> = (0..RACERS)
+                .map(|racer| {
+                    let log_path = log_path.clone();
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        SecureFileWriter::new(
+                            &log_path,
+                            FileLoggingConfig::default(),
+                            LogFormat::Plaintext,
+                        )
+                        .map(|_| ())
+                        .map_err(|error| format!("racer {racer}: {error:#}"))
+                    })
+                })
+                .collect();
+            for racer in racers {
+                let result = racer.join().expect("racer thread panicked");
+                writeln!(output, "round {round}: {result:?}").expect("write round result");
+                if let Err(error) = result {
+                    panic!(
+                        "concurrent first create failed: {error}; see {}",
+                        output_path.display()
+                    );
+                }
+            }
+        }
     }
 }

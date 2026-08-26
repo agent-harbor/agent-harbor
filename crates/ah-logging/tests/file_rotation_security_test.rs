@@ -10,7 +10,25 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const WAIT_LIMIT: Duration = Duration::from_secs(5);
+/// Liveness bound for "the fixture process reached the next phase".
+///
+/// This is not part of any assertion — every wait returns the instant the
+/// awaited file or marker appears, so the limit only decides how long a
+/// genuinely stuck fixture is allowed to hang before the test reports it.
+/// It is therefore sized for the slowest plausible *process startup*, not
+/// for the work the fixture does.
+///
+/// Startup is what forced this past a few seconds. Each test re-runs
+/// `cargo build` for the fixture, and cargo re-uplifts the binary into
+/// `target/debug`; on macOS the resulting executable is revalidated on its
+/// next exec, and that validation is a shared, machine-wide service. When
+/// anything else on the host is exec'ing heavily — most easily another
+/// full-workspace test run against the same target directory — the child
+/// can sit in dynamic-loader startup for well over ten seconds before its
+/// first line of code runs. A five-second bound turned that into spurious
+/// "timed out waiting for ..." failures with the fixture demonstrably
+/// healthy and merely late.
+const WAIT_LIMIT: Duration = Duration::from_secs(90);
 
 struct TestContext {
     root: PathBuf,

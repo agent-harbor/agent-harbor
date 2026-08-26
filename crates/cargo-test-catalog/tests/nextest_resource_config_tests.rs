@@ -14,10 +14,10 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-// Only the Linux process-name probes below sleep, so the import is gated the
-// same way its uses are — otherwise it is dead on every other platform and
-// trips `-D unused-imports`.
-#[cfg(target_os = "linux")]
+// Only the Unix cleanup-script probes below sleep, so the import is gated the
+// same way its uses are — otherwise it is dead on Windows and trips
+// `-D unused-imports`.
+#[cfg(unix)]
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
@@ -3245,7 +3245,9 @@ fn cleanup_test_processes_matches_cached_target_detached_daemons_conservatively(
     }
 }
 
-#[cfg(target_os = "linux")]
+// Pure parsing of the cleanup script's stderr, so it is shared by the Linux
+// `/proc` probes and the `#[cfg(unix)]` registry-fallback test alike.
+#[cfg(unix)]
 fn parse_cleanup_candidate_pids(stderr: &str, phase: &str) -> Result<BTreeSet<u32>, String> {
     let prefix = format!("Cleaning stale Agent Harbor test processes during {phase}: ");
     let mut candidate_lists = stderr.lines().filter_map(|line| line.strip_prefix(&prefix));
