@@ -219,16 +219,12 @@ export const ModelMultiSelect = (props: ModelMultiSelectProps) => {
     const currentCount = counts()[value] ?? 0;
     if (action === 'increase') {
       const next = Math.min(currentCount + 1, MAX_INSTANCES);
-      applyCountChange(value, next, {
-        notifyParent: false,
-      });
+      applyCountChange(value, next);
       logDebug('dropdown increase', value, { currentCount, next });
       tomSelect.open(); // keep dropdown visible when adjusting counts in-place
     } else if (action === 'decrease') {
       const next = Math.max(currentCount - 1, 0);
-      applyCountChange(value, next, {
-        notifyParent: false,
-      });
+      applyCountChange(value, next);
       logDebug('dropdown decrease', value, { currentCount, next });
       tomSelect.open(); // re-open in case Tom Select processed the click as a selection
     }
@@ -321,6 +317,7 @@ export const ModelMultiSelect = (props: ModelMultiSelectProps) => {
       labelField: 'label',
       searchField: ['label'],
       maxItems: null,
+      hideSelected: false,
       openOnFocus: false,
       closeAfterSelect: false,
       render: {

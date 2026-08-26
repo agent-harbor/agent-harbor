@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
 import { Effect } from 'effect';
-import { For } from 'solid-js';
+import { For, createSignal } from 'solid-js';
 
 import type { CreateTaskRequest, DraftTask, DraftUpdate } from '../../lib/api';
 import {
@@ -108,7 +108,14 @@ function createMockStore(initialDrafts: DraftTask[] = [initialDraft]) {
         notifyDraftsChanged();
       }),
     ),
-    createDraft: vi.fn(),
+    createDraft: vi.fn((draft: Omit<DraftTask, 'id' | 'createdAt' | 'updatedAt'>) =>
+      Effect.succeed({
+        ...draft,
+        id: 'draft-created-after-mount',
+        createdAt: '2026-08-26T00:00:00Z',
+        updatedAt: '2026-08-26T00:00:00Z',
+      }),
+    ),
     setDraftFocus: vi.fn(),
     setSessionFocus: vi.fn(),
     setModalFocus: vi.fn(),
@@ -186,6 +193,30 @@ function ConnectedDraftState() {
   );
 }
 
+function DraftInitializationProbe() {
+  const { createDraft, error } = useDrafts();
+  const [createdId, setCreatedId] = createSignal('');
+
+  const create = async () => {
+    const created = await createDraft({
+      prompt: '',
+      repo: { mode: 'none' },
+      agents: [],
+      runtime: { type: 'local' },
+      delivery: { mode: 'patch' },
+    });
+    setCreatedId(created?.id ?? 'not-created');
+  };
+
+  return (
+    <div>
+      <button onClick={() => void create()}>Create persisted draft</button>
+      <span data-testid="created-draft-id">{createdId()}</span>
+      <span data-testid="draft-context-error">{error() ?? ''}</span>
+    </div>
+  );
+}
+
 describe('DraftContext repository selection propagation', () => {
   let mockStore: ReturnType<typeof createMockStore>;
 
@@ -199,6 +230,76 @@ describe('DraftContext repository selection propagation', () => {
   afterEach(() => {
     cleanup();
     vi.clearAllMocks();
+  });
+
+  it('initializes the client store after mount and enables persisted draft creation', async () => {
+    let resolveStore!: (store: typeof mockStore.store) => void;
+    mocks.getLiveStore.mockReturnValue(
+      new Promise(resolvePromise => {
+        resolveStore = resolvePromise;
+      }),
+    );
+
+    render(() => (
+      <DraftProvider>
+        <DraftInitializationProbe />
+      </DraftProvider>
+    ));
+
+    await waitFor(() => {
+      expect(mocks.getLiveStore).toHaveBeenCalledTimes(1);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Create persisted draft' }));
+    expect(mockStore.store.createDraft).not.toHaveBeenCalled();
+
+    resolveStore(mockStore.store);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('created-draft-id')).toHaveTextContent('draft-created-after-mount');
+    });
+    expect(mocks.getLiveStore).toHaveBeenCalledTimes(1);
+    expect(mockStore.store.createDraft).toHaveBeenCalledTimes(1);
+    expect(mockStore.store.createDraft).toHaveBeenCalledWith({
+      prompt: '',
+      repo: { mode: 'none' },
+      agents: [],
+      runtime: { type: 'local' },
+      delivery: { mode: 'patch' },
+    });
+    expect(screen.getByTestId('draft-context-error')).toHaveTextContent('');
+  });
+
+  it('reports one initialization failure without retrying or mutating a draft', async () => {
+    const initializationError = new Error('LiveStore unavailable during hydration');
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    mocks.getLiveStore.mockRejectedValue(initializationError);
+
+    render(() => (
+      <DraftProvider>
+        <DraftInitializationProbe />
+      </DraftProvider>
+    ));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('draft-context-error')).toHaveTextContent(
+        initializationError.message,
+      );
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Create persisted draft' }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('created-draft-id')).toHaveTextContent('not-created');
+    });
+    expect(mocks.getLiveStore).toHaveBeenCalledTimes(1);
+    expect(mockStore.store.createDraft).not.toHaveBeenCalled();
+    expect(consoleError).toHaveBeenCalledTimes(1);
+    expect(consoleError).toHaveBeenCalledWith(
+      '[DraftContext] LiveStore initialization failed:',
+      initializationError,
+    );
+    consoleError.mockRestore();
   });
 
   it('emits a repository-free request from the real connected selector', async () => {

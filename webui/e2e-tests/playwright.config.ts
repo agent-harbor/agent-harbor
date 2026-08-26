@@ -171,6 +171,7 @@ export default defineConfig({
         '**/tomselect-debug.spec.ts',
         '**/fixed-height-cards.spec.ts',
         '**/mock-api-example.spec.ts',
+        '**/model-selection-task-payload.spec.ts',
         '**/complete-rest-m1-task-details.spec.ts',
         '**/complete-rest-m5-conversation-export-downloads.spec.ts',
         '**/complete-rest-m9-task-details-snapshot-diff.spec.ts',
