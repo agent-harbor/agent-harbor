@@ -479,10 +479,19 @@ describe('CuratedBacklogStrategy.ensureBacklogFile', () => {
 describe('CuratedBacklogStrategy.buildContextFiles', () => {
   it('registers backlog, process-observations, instructions, and learned-context by default', () => {
     const strategy = new CuratedBacklogStrategy();
-    const workspace = '/tmp/ws';
-    const backlogPath = '/tmp/ws/.ah/backlog.md';
+    const workspace = path.join(os.tmpdir(), 'ws');
+    const backlogPath = path.join(workspace, '.ah', 'backlog.md');
 
     const files = strategy.buildContextFiles({ workspace, learnedContext: true }, backlogPath);
+
+    // The property is "directly under the workspace's `.ah` directory", and
+    // these paths are handed to an agent to open on the LOCAL filesystem — so
+    // the separator is the host's, not always POSIX. Spelling the expectation
+    // as a POSIX literal asserted the separator rather than the location, and
+    // failed on Windows against a perfectly correct `path.join`. The segments
+    // stay explicit so this still checks that the right directory and filename
+    // were joined, rather than echoing the implementation's own string.
+    const inDotAh = (file: string): string => path.join(workspace, '.ah', file);
 
     const byName = Object.fromEntries(files.map(f => [f.name, f]));
     expect(byName['backlog']).toBeDefined();
@@ -491,16 +500,20 @@ describe('CuratedBacklogStrategy.buildContextFiles', () => {
     expect(byName['backlog']?.appendOnly).toBe(false);
 
     expect(byName['process-observations']).toBeDefined();
-    expect(byName['process-observations']?.path).toBe('/tmp/ws/.ah/process-observations.md');
+    expect(byName['process-observations']?.path).toBe(inDotAh('process-observations.md'));
     expect(byName['process-observations']?.editable).toBe(false);
     expect(byName['process-observations']?.appendOnly).toBe(true);
 
     expect(byName['instructions']).toBeDefined();
-    expect(byName['instructions']?.path).toBe('/tmp/ws/.ah/instructions.md');
+    expect(byName['instructions']?.path).toBe(inDotAh('instructions.md'));
     expect(byName['instructions']?.editable).toBe(true);
     expect(byName['instructions']?.appendOnly).toBe(true);
 
     expect(byName['learned-context']).toBeDefined();
+    // Asserted like its siblings rather than left to editable/appendOnly alone:
+    // a learned-context registered at the wrong path is the one failure mode
+    // that loses cross-milestone memory silently.
+    expect(byName['learned-context']?.path).toBe(inDotAh('learned-context.md'));
     expect(byName['learned-context']?.editable).toBe(true);
     expect(byName['learned-context']?.appendOnly).toBe(false);
 
