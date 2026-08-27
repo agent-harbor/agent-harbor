@@ -82,8 +82,14 @@ $state = @{
   prek = @{}
 }
 if (Test-Path $stateFile) {
+  # `Get-Content -Raw` returns $null — not "" — for a zero-byte file, so
+  # `$raw.Trim()` throws `InvokeMethodOnNull` and takes the whole script with
+  # it. A zero-byte `last-used.json` is a normal outcome: the file is truncated
+  # first and rewritten, so any interrupted run (a killed build, a full disk)
+  # leaves one behind. Treat it exactly like a missing file and rebuild the
+  # state from defaults.
   $raw = Get-Content -Raw $stateFile
-  if ($raw.Trim() -ne "") {
+  if (-not [string]::IsNullOrWhiteSpace($raw)) {
     $parsed = ConvertTo-Hashtable ($raw | ConvertFrom-Json)
     if ($parsed.ContainsKey("node")) { $state.node = $parsed.node }
     if ($parsed.ContainsKey("rust")) { $state.rust = $parsed.rust }
