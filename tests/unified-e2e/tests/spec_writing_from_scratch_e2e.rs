@@ -58,9 +58,14 @@
 //! * MOCKED: only what the provider endpoint returns. Nothing else.
 //!
 //! The lowest-layer counterpart — the same real rounds/gate/checkpoints with the
-//! model mocked in-process — is covered by
-//! `e2e_agentic_refine_drives_rounds_to_convergence` and
-//! `test_agentic_refine_checkpoints_and_relaunches` in `crates/ah-cli/src/spec.rs`.
+//! model mocked — is `ah-lib/tests/rigid-loop-stop-and-resume.test.ts`, which
+//! drives the shipped TypeScript loop over a doubled ledger writer. (It used to
+//! be `e2e_agentic_refine_drives_rounds_to_convergence` and
+//! `test_agentic_refine_checkpoints_and_relaunches` in
+//! `crates/ah-cli/src/spec.rs`; M36 re-homed both, because they drove the native
+//! engine M26 retired rather than the one this test runs.) The CRASH-RESUME half
+//! has no counterpart here — this binary never restarts a campaign — so that
+//! TypeScript test is its only guard.
 //!
 //! The pipeline is asserted at its gate transitions:
 //!   1. research reaches completeness for real, spec is only bootstrapped → the

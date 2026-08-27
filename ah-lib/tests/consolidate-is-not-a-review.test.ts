@@ -63,6 +63,17 @@ let body: Promise<void> | undefined;
 /** What the consolidating session does to the working copy, per test. */
 let consolidate: (projectDir: string, roundDir: string) => void = () => {};
 
+/**
+ * The campaign's delivery mode, per test.
+ *
+ * A variable rather than a constant because the pass's `--delivery`
+ * passthrough is only assertable against a mode the assertion did not also
+ * supply: with `commit` fixed on both sides, a `checkpoint` that hardcoded
+ * `--delivery=commit` would satisfy it, and a campaign run under
+ * `--delivery branch` would commit to the operator's own branch instead.
+ */
+let delivery = 'commit';
+
 const projectDir = () => path.join(tmp, 'specs', 'demo');
 const roundDir = () => path.join(tmp, 'work', 'full-spec', 'consolidate');
 
@@ -157,7 +168,7 @@ vi.mock('../loops/refinement.js', async importOriginal => ({
     workDir: path.join(tmp, 'work'),
     domain: 'spec' as const,
     guidance: '',
-    delivery: 'commit',
+    delivery,
     ask: {},
   }),
   resolveBundles: async () => ['full-spec'],
@@ -240,6 +251,7 @@ beforeEach(() => {
   phases.length = 0;
   body = undefined;
   consolidate = () => {};
+  delivery = 'commit';
   vi.resetModules();
   // The pass narrates every step; the assertions below are the output that
   // matters. `console.warn`/`console.error` are left alone.
@@ -299,10 +311,32 @@ describe('the consolidation pass itself', () => {
     // the document it actually changed. A pass whose edits never reached the
     // operator would look identical from the ledger's signal columns alone.
     expect(checkpoints()).toHaveLength(1);
-    expect(checkpoints()[0]).toContain('--delivery=commit');
+    expect(checkpoints()[0]).toContain(`--delivery=${delivery}`);
     expect(checkpoints()[0]).toContain(path.join(projectDir(), 'Billing.md'));
     // …and the sha the seam printed is what reaches the durable round.
     expect(recorded[0].checkpointCommit).toBe('deadbee1');
+  });
+
+  it('names the campaign’s OWN delivery mode at the checkpoint seam', async () => {
+    // The discriminating half of the assertion above. `--delivery` is the only
+    // thing `checkpoint` can get wrong — the policy itself is native, in
+    // `SpecCheckpointArgs::run` — and getting it wrong is silent: the pass
+    // still commits, just to the wrong place. A campaign started with
+    // `--delivery no-commit` asked for its rewrite to be left for review, and a
+    // pass that committed it anyway has taken a decision away from the operator.
+    delivery = 'no-commit';
+    seed(SEEDED);
+    consolidate = dir => fs.writeFileSync(path.join(dir, 'Billing.md'), CONSOLIDATED);
+
+    await runConsolidate();
+
+    expect(checkpoints()).toHaveLength(1);
+    expect(checkpoints()[0]).toContain('--delivery=no-commit');
+    // Exactly one `--delivery`, so the mode cannot be "forwarded" by appending
+    // the campaign's on top of a hardcoded default.
+    expect(checkpoints()[0].filter(arg => arg.startsWith('--delivery='))).toEqual([
+      '--delivery=no-commit',
+    ]);
   });
 
   it('does not check anything in when the pass changed nothing', async () => {

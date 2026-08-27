@@ -264,7 +264,7 @@ describe('a round charges itself for the contradictions IT introduced', () => {
     { provider: 'beta', persona: 'sre', key: 'beta:sre' },
   ];
 
-  function roundContext() {
+  function roundContext(delivery = 'commit') {
     return {
       projectName: 'demo',
       projectDir: projectDirOf(),
@@ -272,7 +272,7 @@ describe('a round charges itself for the contradictions IT introduced', () => {
       workDir: path.join(tmp, 'work'),
       domain: 'spec' as const,
       guidance: '',
-      delivery: 'commit',
+      delivery,
       ask: { modality: 'deep-think' as const },
     };
   }
@@ -283,8 +283,8 @@ describe('a round charges itself for the contradictions IT introduced', () => {
     return doc;
   }
 
-  function runOneRound() {
-    return runRefinementRound(roundContext(), {
+  function runOneRound(delivery?: string) {
+    return runRefinementRound(roundContext(delivery), {
       bundleName: 'full-spec',
       roundNumber: 1,
       reviewers,
@@ -388,6 +388,44 @@ describe('a round charges itself for the contradictions IT introduced', () => {
       '--reviewers=alpha:security,beta:sre',
     );
   });
+
+  /**
+   * The delivery mode the round hands its checkpoint.
+   *
+   * The POLICY behind `--delivery` is native and stays native: `no-commit`
+   * records a sentinel instead of a sha, `branch` commits on a branch the
+   * campaign front end already switched to, and both live in
+   * `SpecCheckpointArgs::run` (`crates/ah-cli/src/spec.rs`), which is what this
+   * engine shells out to. So the only thing the ROUND can get wrong is which
+   * mode it names — and it is asserted over more than one mode deliberately.
+   * With a single `commit` fixture the assertion is satisfied by a `checkpoint`
+   * that hardcodes `--delivery=commit`, and a campaign run under
+   * `--delivery no-commit` would then commit work the operator asked to review
+   * first, silently, with a ledger that looks perfectly healthy.
+   */
+  it.each(['no-commit', 'branch'])(
+    'forwards the campaign delivery mode `%s` to the native checkpoint seam',
+    async delivery => {
+      const doc = seedPricing('# Pricing\n\n## Pricing\n\nSeat charge: $12\n');
+      applyEdit = () => {
+        fs.appendFileSync(doc, '\nRetries are bounded.\n');
+      };
+
+      await runOneRound(delivery);
+
+      const checkpoint = ahCalls.find(call => call[0] === 'spec' && call[1] === 'checkpoint');
+      expect(checkpoint, `ah calls were: ${JSON.stringify(ahCalls)}`).toBeDefined();
+      // Exactly one `--delivery`, so a hardcoded default cannot be "corrected"
+      // by appending the campaign's mode after it — the last one would win at
+      // the CLI and the first would still be wrong for anything that reads the
+      // argument list.
+      expect(checkpoint!.filter(arg => arg.startsWith('--delivery='))).toEqual([
+        `--delivery=${delivery}`,
+      ]);
+      // …and the document the round touched is what is being checkpointed.
+      expect(checkpoint).toContain(doc);
+    },
+  );
 
   it('gives every dispatch the campaign context ONE resolved modality', async () => {
     // The modality is decided once, in `campaignContextFromArgs`, and spread into

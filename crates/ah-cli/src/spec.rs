@@ -785,17 +785,29 @@ pub struct SpecCheckpointArgs {
 }
 
 impl SpecCheckpointArgs {
-    pub fn run(self) -> Result<()> {
+    /// The token this checkpoint records in the round's `checkpoint_commit`
+    /// ledger field: a real sha for the committing modes, the
+    /// [`NO_COMMIT_CHECKPOINT_SENTINEL`] for `no-commit`.
+    ///
+    /// Split out from [`Self::run`] because THIS is the delivery policy, and the
+    /// policy is the reason the sub-tool stayed native when M26 retired the rest
+    /// of the round. `run` does nothing but print what this returns, which is
+    /// exactly the string `checkpoint()` in `ah-lib/loops/refinement.ts` reads
+    /// back off stdout — so a test that asserts on the token asserts on the
+    /// value the shipped loop records, without capturing a process's output.
+    fn checkpoint_token(&self) -> Result<String> {
         if self.delivery == DeliveryMode::NoCommit {
-            println!("{NO_COMMIT_CHECKPOINT_SENTINEL}");
-            return Ok(());
+            return Ok(NO_COMMIT_CHECKPOINT_SENTINEL.to_string());
         }
         if self.paths.is_empty() {
             anyhow::bail!("`ah spec checkpoint` needs at least one path to commit");
         }
         let refs: Vec<&Path> = self.paths.iter().map(PathBuf::as_path).collect();
-        let sha = default_git_commit(&self.project_dir, &self.message, &refs)?;
-        println!("{sha}");
+        default_git_commit(&self.project_dir, &self.message, &refs)
+    }
+
+    pub fn run(self) -> Result<()> {
+        println!("{}", self.checkpoint_token()?);
         Ok(())
     }
 }
@@ -1689,15 +1701,28 @@ impl SpecRefineArgs {
         // below no longer runs a campaign for anybody; `ah-lib/loops/refinement.ts`
         // does, in all three.
         //
-        // What keeps it here is its TEST corpus, not a caller: nineteen
-        // `spec::tests` reach their assertions through `run_rigid_round_with_query`
-        // — M21's read-reviewers-only rule, M25's malformed-block rule, the
-        // gutting floor, the design-voice lint, the off-topic filter, the
-        // modality passthrough and the three delivery modes among them. Deleting
-        // the body deletes that evidence, and re-homing it onto the TypeScript
-        // engine is a piece of work in its own right rather than something to
-        // bury inside a port. M26 leaves the retirement box open with this as
-        // the named blocker.
+        // What USED to keep it here was its test corpus: nineteen `spec::tests`
+        // reached their assertions through `run_rigid_round_with_query`. M36
+        // re-homed every one of them — M21's read-reviewers-only rule, the
+        // gutting floor, the design-voice lint, the off-topic filter, the review
+        // isolation, the modality passthrough, the consolidation pass, the
+        // gate-driven stop and the crash-resume all now assert against the
+        // TypeScript engine that runs, in `ah-lib/tests/` and
+        // `packages/workflow-sdk/tests/`; the three DELIVERY modes were
+        // re-pointed at the seams that stayed native (`prepare_delivery`,
+        // `finalize_delivery` and `SpecCheckpointArgs`), which the routed
+        // campaign calls above and the loop shells out to. M25's malformed-block
+        // rule never came through here at all — it tests `parse_triaged_findings`
+        // directly, and that helper is production-live via `--review-only`.
+        //
+        // So nothing reaches this line any more: no production caller, and no
+        // test. It is dead weight awaiting M36's final deletion step, which
+        // removes it together with `run_rigid_round_with_query`.
+        // `run_agentic_campaign_with_query` — the test-gated agentic supervisor
+        // core that also called the round — went with this group's tests instead
+        // of waiting for that step. It was `#[cfg(test)]` with no caller left, so
+        // deleting it needed nothing else deleted first; the round below is still
+        // compiled from HERE, not from there.
         let delivery_branch = self.prepare_delivery(project_dir)?;
 
         let commit = self.delivery_commit_closure(&default_git_commit);
@@ -2547,108 +2572,6 @@ impl SpecRefineArgs {
         })
     }
 
-    /// The agentic supervisor's mechanical loop core: drive the campaign one
-    /// checkpointed round at a time until the normative convergence gate is met,
-    /// resuming from the durable ledger each iteration.
-    ///
-    /// This models what the launched supervisor does — decide open-ended choices,
-    /// then call the rigid round tool (`ah spec refine --loop rigid --rounds 1`)
-    /// for each mechanical step — but with the LLM mocked, so higher-layer tests
-    /// can exercise the real bundle→review→triage→apply→consolidate rounds,
-    /// per-round checkpoint discipline, ledger-based resume, and the four-signal
-    /// convergence stop without launching a real agent subprocess.
-    ///
-    /// Each iteration runs exactly ONE mechanical round (via
-    /// `run_rigid_round_with_query` with `rounds = Some(1)`), which commits its own
-    /// checkpoint before returning. Between rounds the loop consults the ledger
-    /// convergence gate: it STOPS only when every selected subsystem satisfies all
-    /// four gate signals — not merely because a reviewer returned fewer items.
-    ///
-    /// `kill_after` simulates an external supervisor crash: when the number of
-    /// COMPLETED mechanical rounds reaches it, the function returns early with the
-    /// ledger checkpointed at that point. Re-invoking the function resumes from the
-    /// ledger (converged subsystems are skipped, prior commits intact), which is
-    /// exactly what the external relaunch watchdog does in production.
-    ///
-    /// Test-gated: production drives these same mechanical rounds through the
-    /// launched supervisor subprocess (which shells out to `ah spec refine --loop
-    /// rigid --rounds 1`); this in-process core lets higher-layer tests exercise
-    /// the identical round machinery, checkpoint discipline, and ledger resume
-    /// with only the LLM mocked (no agent subprocess).
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
-    async fn run_agentic_campaign_with_query<F, Fut, A, AFut, C>(
-        &self,
-        project_dir: &Path,
-        ledger_path: &Path,
-        bundles: BundlesConfig,
-        providers: &[ResolvedReviewer],
-        query_config: &QueryConfig,
-        query: &F,
-        apply: &A,
-        commit: &C,
-        max_rounds: usize,
-        kill_after: Option<usize>,
-    ) -> Result<AgenticCampaignOutcome>
-    where
-        F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
-        Fut: Future<Output = Vec<ProviderResult>>,
-        A: Fn(&Path, &[TriagedFinding]) -> AFut,
-        AFut: Future<Output = Result<Vec<PathBuf>>>,
-        C: Fn(&Path, &str, &[&Path]) -> Result<String>,
-    {
-        // Precompute the selected bundle set once so the terminal-state check and
-        // the "no actionable subsystem" break match the round machinery's view.
-        let selected_bundles =
-            resolve_refinement_bundles(self.bundle_glob.as_deref(), &bundles, project_dir)?;
-
-        // One mechanical round per iteration. Cloning `self` with `rounds =
-        // Some(1)` and `until_converged = false` makes `run_rigid_round_with_query`
-        // execute exactly one round and commit its checkpoint before returning.
-        let mut single_round = self.clone();
-        single_round.rounds = Some(1);
-        single_round.until_converged = false;
-
-        let mut rounds_completed = 0usize;
-        loop {
-            if all_selected_bundles_converged(ledger_path, &selected_bundles)? {
-                return Ok(AgenticCampaignOutcome {
-                    rounds_completed,
-                    converged: true,
-                });
-            }
-            if rounds_completed >= max_rounds {
-                return Ok(AgenticCampaignOutcome {
-                    rounds_completed,
-                    converged: false,
-                });
-            }
-            if kill_after == Some(rounds_completed) {
-                // Simulated external crash: the ledger is checkpointed; a later
-                // relaunch resumes from here.
-                return Ok(AgenticCampaignOutcome {
-                    rounds_completed,
-                    converged: false,
-                });
-            }
-
-            single_round
-                .run_rigid_round_with_query(
-                    project_dir,
-                    ledger_path,
-                    bundles.clone(),
-                    providers,
-                    query_config,
-                    query,
-                    apply,
-                    commit,
-                )
-                .await?;
-            rounds_completed += 1;
-        }
-    }
-
     fn resolve_review_modality(&self) -> RefineReviewModality {
         // Default (no flag) is deep-think: it matches the proven manual review
         // flow (`ah ask --deep-think`), Deep Research is much slower/heavier, and
@@ -3127,16 +3050,6 @@ struct AcceptedReview {
     content: String,
 }
 
-/// Outcome of an agentic mechanical campaign core run (a slice of the campaign
-/// between supervisor launches). `rounds_completed` counts mechanical rounds this
-/// invocation actually ran; `converged` is the ledger's terminal-state verdict.
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AgenticCampaignOutcome {
-    rounds_completed: usize,
-    converged: bool,
-}
-
 /// Result of one consolidation pass's mechanical core (doc rewrite + commit),
 /// independent of how the caller records it in the ledger.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3475,26 +3388,6 @@ or changelog. If nothing needs consolidating, return the document unchanged.
 
 ## Document: {{DOCUMENT_NAME}}
 {{DOCUMENT_CONTENT}}
-"#;
-
-/// Chat-model whole-document regeneration prompt. RETAINED ONLY for
-/// `apply_findings_with_query`, which is kept for potential non-destructive
-/// call sites and its regression coverage. The rigid refine apply path NO
-/// LONGER uses this: a chat model cannot reliably re-emit a large document, and
-/// in a real dogfood run one returned a 2-line summary that overwrote a
-/// 2580-line spec. Refine now applies findings via an in-place editing agent
-/// (`APPLY_AGENT_PROMPT` + `apply_findings_with_agent`).
-#[cfg(test)]
-const APPLY_PROMPT: &str = r#"# Specification Refinement
-
-Provide the complete updated document in design-as-planned voice. Do not use history wording such
-as previously, now, changed from, fixed, updated, or changelog.
-
-## Original Document
-{{DOCUMENT_CONTENT}}
-
-## Issues To Address
-{{ISSUES_LIST}}
 "#;
 
 /// Instruction handed to a LOCAL CODING AGENT (`ah <agent> --non-interactive
@@ -4548,43 +4441,12 @@ fn org_body_field(block: &str, label: &str) -> String {
     collected.join(" ").trim().to_string()
 }
 
-/// Chat-model whole-document apply. RETAINED for its regression coverage and
-/// as the reference for the destructive behavior the agent-edit flow replaces.
-/// The production rigid refine apply path no longer calls this — it launches an
-/// in-place editing agent (`apply_findings_with_agent`). Kept `#[cfg(test)]`.
-#[cfg(test)]
-async fn apply_findings_with_query<F, Fut>(
-    project_dir: &Path,
-    findings: &[TriagedFinding],
-    providers: &[provider_discovery::Provider],
-    query_config: &QueryConfig,
-    query: &F,
-) -> Result<Vec<PathBuf>>
-where
-    F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
-    Fut: Future<Output = Vec<ProviderResult>>,
-{
-    let mut touched = Vec::new();
-    for finding in findings {
-        let doc_path = project_dir.join(&finding.location);
-        let original = std::fs::read_to_string(&doc_path)
-            .with_context(|| format!("Failed to read {}", doc_path.display()))?;
-        let issues = format!(
-            "- Section: {}\n- Summary: {}\n- Instruction: {}",
-            finding.section, finding.summary, finding.instruction
-        );
-        let prompt = APPLY_PROMPT
-            .replace("{{DOCUMENT_CONTENT}}", &original)
-            .replace("{{ISSUES_LIST}}", &issues);
-        let applied_results = query(&prompt, providers, query_config).await;
-        let applied = first_successful_result(&applied_results)?;
-        lint_design_as_planned_voice(&original, &applied.content)?;
-        std::fs::write(&doc_path, &applied.content)
-            .with_context(|| format!("Failed to write {}", doc_path.display()))?;
-        touched.push(doc_path);
-    }
-    Ok(touched)
-}
+// `apply_findings_with_query` — the chat-model whole-document apply the
+// agent-edit flow replaced — lived here, `#[cfg(test)]` with only test
+// callers. M36 deleted the last of those callers with the retiring engine's
+// tests, and the destructive behaviour it documented is now guarded where it
+// can still happen: the gutting floor in `apply_findings_with_agent`, and
+// `assertNotGutted` on the TypeScript side.
 
 /// Changelog/history-narration markers that must not appear in newly-added
 /// spec lines, so refined specs read as a timeless design-as-planned document
@@ -5878,7 +5740,6 @@ fn subsystem_contradictory_keys(project_dir: &Path, topic: &BundleTopic) -> BTre
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
     fn write_spec_test_log(test_name: &str, contents: &str) -> PathBuf {
@@ -6829,288 +6690,147 @@ mod tests {
         assert!(parse_evaluation_org(doc).unwrap_err().to_string().contains("verdict"));
     }
 
-    /// A surgical in-place editing-agent DOUBLE: apply each finding by appending
-    /// a bullet under its `## <Section>` header, preserving every other line
-    /// (what a real coding agent achieves). Returns the touched paths so the
-    /// round's commit step runs.
-    fn surgical_apply_double() -> impl Fn(&Path, &[TriagedFinding]) -> ApplyDoubleFut<'static> {
-        |project_dir: &Path, findings: &[TriagedFinding]| {
-            let project_dir = project_dir.to_path_buf();
-            let findings = findings.to_vec();
-            Box::pin(async move {
-                let mut touched = Vec::new();
-                for finding in &findings {
-                    let path = project_dir.join(&finding.location);
-                    let text = std::fs::read_to_string(&path)?;
-                    let header = format!("## {}", finding.section);
-                    let mut out = String::new();
-                    let mut edited = false;
-                    for line in text.lines() {
-                        out.push_str(line);
-                        out.push('\n');
-                        if !edited && line.trim() == header {
-                            out.push_str("\n- Bound retries with exponential backoff.\n");
-                            edited = true;
-                        }
-                    }
-                    assert!(
-                        edited,
-                        "target section `{header}` not found for surgical edit"
-                    );
-                    std::fs::write(&path, &out)?;
-                    touched.push(path);
-                }
-                Ok::<_, anyhow::Error>(touched)
-            })
-        }
-    }
-
-    /// The four-message response deque for a single rigid round that surfaces one
-    /// ACCEPTed Reliability finding from `mock:security` and a clean `mock:sre`.
-    fn one_finding_round_responses() -> Arc<Mutex<VecDeque<String>>> {
-        Arc::new(Mutex::new(VecDeque::from([
-            String::from(
-                "SEVERITY: HIGH\nLocation: Architecture.md / Reliability\nProblem: Architecture.md omits bounded retries.\n",
-            ),
-            String::from(
-                "- STATUS: ACCEPT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: Define retry budgets.\n  INSTRUCTION: Specify bounded retries with exponential backoff.\n",
-            ),
-            String::from(
-                "SEVERITY: LOW\nLocation: Architecture.md / Reliability\nProblem: No additional issues found in Architecture.md.\n",
-            ),
-            String::from(
-                "- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n",
-            ),
-        ])))
-    }
-
-    /// `--delivery no-commit`: a rigid round applies the finding to the working
-    /// copy but creates NO git commit. The injected base commit closure is never
-    /// invoked, HEAD is unchanged, the working-copy edit is present, and the
-    /// ledger records the round with the no-commit sentinel checkpoint.
-    #[tokio::test]
-    async fn test_delivery_no_commit_applies_without_committing() {
+    /// `--delivery no-commit`: the round's edit reaches the working copy and the
+    /// checkpoint seam records the no-commit SENTINEL instead of a commit. HEAD
+    /// does not move and the tree is left dirty, which is exactly what an
+    /// operator who asked to review before committing wanted.
+    ///
+    /// M36 re-pointed this test from the retired native round onto
+    /// [`SpecCheckpointArgs`], which is the seam that actually ships: the
+    /// TypeScript engine shells out to `ah spec checkpoint --delivery=…` once
+    /// per round (`checkpoint()` in `ah-lib/loops/refinement.ts`) and records
+    /// what it prints in the ledger's `checkpoint_commit` field. The two halves
+    /// of the property live either side of that seam and are asserted either
+    /// side of it: that the ROUND forwards the mode unchanged is asserted in
+    /// `ah-lib/tests/refinement-round.test.ts` over more than one mode; what the
+    /// mode MEANS is asserted here, because the policy never left Rust.
+    ///
+    /// It also subsumes the narrower M9 seam test that used to sit beside it,
+    /// which asserted the working tree was left dirty but never asserted the
+    /// sentinel — the value the ledger actually keeps.
+    #[test]
+    fn test_delivery_no_commit_records_the_sentinel_without_committing() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
         let project_dir = seed_refine_project(tmp.path());
-        // Commit the seed so HEAD is stable and the applied edit is a real diff.
-        assert!(
-            std::process::Command::new("git")
-                .args(["add", "specs/demo/Architecture.md"])
-                .current_dir(tmp.path())
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(
-            std::process::Command::new("git")
-                .args(["commit", "-m", "chore: seed demo spec"])
-                .current_dir(tmp.path())
-                .status()
-                .unwrap()
-                .success()
-        );
+        commit_seeded_spec(tmp.path());
         let initial_head = git_output(tmp.path(), &["rev-parse", "HEAD"]);
 
-        let ledger_root = tmp.path().join(".spec-refinement");
-        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
-        args.delivery = DeliveryMode::NoCommit;
-        args.until_converged = false;
-        args.rounds = Some(1);
-        let ledger_path =
-            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
-
-        let mut bundles = BundlesConfig::new();
-        bundles.insert(
-            "full-spec".to_string(),
-            ah_config_types::bundles::BundleConfig {
-                include: vec!["specs/demo/Architecture.md".to_string()],
-                ..Default::default()
-            },
-        );
-
-        let responses = one_finding_round_responses();
-        let query = move |prompt: &str, _r: &[provider_discovery::Provider], _c: &QueryConfig| {
-            let responses = Arc::clone(&responses);
-            let prompt = prompt.to_string();
-            async move { scripted_answer(&prompt, &responses) }
-        };
-        let apply = surgical_apply_double();
-
-        // Count base-commit invocations: no-commit must short-circuit BEFORE the
-        // base fn, so this stays 0.
-        let base_calls = Arc::new(Mutex::new(0usize));
-        let base_calls_c = Arc::clone(&base_calls);
-        let base = move |repo: &Path, message: &str, paths: &[&Path]| {
-            *base_calls_c.lock().unwrap() += 1;
-            default_git_commit(repo, message, paths)
-        };
-        let commit = args.delivery_commit_closure(&base);
-
-        args.run_rigid_round_with_query(
-            &project_dir,
-            &ledger_path,
-            bundles,
-            &test_reviewers(&["mock:security", "mock:sre"]),
-            &test_query_config(),
-            &query,
-            &apply,
-            &commit,
+        // The round's apply has already edited the working copy in place; the
+        // checkpoint is all that is left of the round.
+        let doc = project_dir.join("Architecture.md");
+        let seeded = std::fs::read_to_string(&doc).unwrap();
+        std::fs::write(
+            &doc,
+            format!("{seeded}- Bound retries with exponential backoff.\n"),
         )
-        .await
         .unwrap();
 
-        // The base git-commit fn was never called.
-        assert_eq!(
-            *base_calls.lock().unwrap(),
-            0,
-            "no-commit must not invoke the commit fn"
-        );
+        let token = SpecCheckpointArgs {
+            project_dir: tmp.path().to_path_buf(),
+            message: "spec(refine): checkpoint round 1 for full-spec".to_string(),
+            delivery: DeliveryMode::NoCommit,
+            paths: vec![doc.clone()],
+        }
+        .checkpoint_token()
+        .expect("no-commit checkpoint");
+
+        // What reaches the ledger is the sentinel, not a sha: the round stays on
+        // the record and the record says plainly that no commit backs it.
+        assert_eq!(token, NO_COMMIT_CHECKPOINT_SENTINEL);
         // HEAD did not move.
         assert_eq!(git_output(tmp.path(), &["rev-parse", "HEAD"]), initial_head);
-        // The working-copy edit IS present (applied, just uncommitted).
-        let doc = std::fs::read_to_string(project_dir.join("Architecture.md")).unwrap();
+        // The applied edit IS present in the working copy — `no-commit` skips
+        // the commit, it does not skip the round.
+        let after = std::fs::read_to_string(&doc).unwrap();
         assert!(
-            doc.contains("Bound retries with exponential backoff"),
-            "no-commit still applies the finding to the working copy:\n{doc}"
+            after.contains("Bound retries with exponential backoff"),
+            "no-commit still leaves the round's edit in the working copy:\n{after}"
         );
-        // The edit is uncommitted (working tree is dirty).
+        // …and it is left uncommitted, for the operator to review.
         let status = git_output(tmp.path(), &["status", "--porcelain"]);
         assert!(
             status.contains("Architecture.md"),
-            "edit must be left uncommitted:\n{status}"
-        );
-        // The ledger records the round with the no-commit sentinel checkpoint.
-        let ledger = std::fs::read_to_string(&ledger_path).unwrap();
-        assert!(
-            ledger.contains(NO_COMMIT_CHECKPOINT_SENTINEL),
-            "ledger must record the no-commit sentinel:\n{ledger}"
+            "the edit must be left uncommitted:\n{status}"
         );
     }
 
-    /// `--delivery commit` (the default) preserves today's behavior: the round
-    /// commits the applied edit, HEAD advances, and the base commit fn is called.
-    #[tokio::test]
-    async fn test_delivery_commit_default_commits_each_round() {
+    /// `--delivery commit` — the default — commits the round's edits to the
+    /// current branch and records the resulting sha, so the ledger's
+    /// `checkpoint_commit` names a commit an operator can actually check out.
+    ///
+    /// Re-pointed onto [`SpecCheckpointArgs`] for the reason given on the
+    /// `no-commit` test above. The DEFAULT half is asserted on
+    /// [`DeliveryMode::default`], which is what clap gives the sub-tool when the
+    /// loop forwards nothing.
+    #[test]
+    fn test_delivery_commit_default_commits_and_records_the_sha() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
         let project_dir = seed_refine_project(tmp.path());
-        assert!(
-            std::process::Command::new("git")
-                .args(["add", "specs/demo/Architecture.md"])
-                .current_dir(tmp.path())
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(
-            std::process::Command::new("git")
-                .args(["commit", "-m", "chore: seed demo spec"])
-                .current_dir(tmp.path())
-                .status()
-                .unwrap()
-                .success()
-        );
+        commit_seeded_spec(tmp.path());
         let initial_head = git_output(tmp.path(), &["rev-parse", "HEAD"]);
 
-        let ledger_root = tmp.path().join(".spec-refinement");
-        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
-        assert_eq!(
-            args.delivery,
-            DeliveryMode::Commit,
-            "default delivery is commit"
-        );
-        args.until_converged = false;
-        args.rounds = Some(1);
-        let ledger_path =
-            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+        // Committing is what happens when nothing asked for anything else.
+        assert_eq!(DeliveryMode::default(), DeliveryMode::Commit);
 
-        let mut bundles = BundlesConfig::new();
-        bundles.insert(
-            "full-spec".to_string(),
-            ah_config_types::bundles::BundleConfig {
-                include: vec!["specs/demo/Architecture.md".to_string()],
-                ..Default::default()
-            },
-        );
-
-        let responses = one_finding_round_responses();
-        let query = move |prompt: &str, _r: &[provider_discovery::Provider], _c: &QueryConfig| {
-            let responses = Arc::clone(&responses);
-            let prompt = prompt.to_string();
-            async move { scripted_answer(&prompt, &responses) }
-        };
-        let apply = surgical_apply_double();
-
-        let base_calls = Arc::new(Mutex::new(0usize));
-        let base_calls_c = Arc::clone(&base_calls);
-        let base = move |repo: &Path, message: &str, paths: &[&Path]| {
-            *base_calls_c.lock().unwrap() += 1;
-            default_git_commit(repo, message, paths)
-        };
-        let commit = args.delivery_commit_closure(&base);
-
-        args.run_rigid_round_with_query(
-            &project_dir,
-            &ledger_path,
-            bundles,
-            &test_reviewers(&["mock:security", "mock:sre"]),
-            &test_query_config(),
-            &query,
-            &apply,
-            &commit,
+        let doc = project_dir.join("Architecture.md");
+        let seeded = std::fs::read_to_string(&doc).unwrap();
+        std::fs::write(
+            &doc,
+            format!("{seeded}- Bound retries with exponential backoff.\n"),
         )
-        .await
         .unwrap();
 
+        let token = SpecCheckpointArgs {
+            project_dir: tmp.path().to_path_buf(),
+            message: "spec(refine): checkpoint round 1 for full-spec".to_string(),
+            delivery: DeliveryMode::default(),
+            paths: vec![doc.clone()],
+        }
+        .checkpoint_token()
+        .expect("default-delivery checkpoint");
+
+        let head = git_output(tmp.path(), &["rev-parse", "HEAD"]);
+        assert_ne!(head, initial_head, "commit mode advances HEAD");
+        // The token the ledger records IS the commit that was made — not a
+        // sentinel, and not some other commit.
+        assert_eq!(token, head);
+        // …and the round's edit is in it, so the tree is clean again.
+        let status = git_output(tmp.path(), &["status", "--porcelain"]);
         assert!(
-            *base_calls.lock().unwrap() >= 1,
-            "commit mode invokes the commit fn"
-        );
-        assert_ne!(
-            git_output(tmp.path(), &["rev-parse", "HEAD"]),
-            initial_head,
-            "commit mode advances HEAD"
+            !status.contains("Architecture.md"),
+            "commit mode leaves nothing of the round uncommitted:\n{status}"
         );
     }
 
-    /// `--delivery branch`: the campaign commits on a NEW dedicated branch, not
-    /// the starting branch. After `prepare_delivery` switches to the branch and a
-    /// round commits, HEAD moved on the refinement branch while the starting
-    /// branch is untouched.
-    #[tokio::test]
-    async fn test_delivery_branch_commits_on_new_branch() {
+    /// `--delivery branch`: the campaign commits on a NEW dedicated branch, and
+    /// the branch the operator started on never moves.
+    ///
+    /// Both halves are production-live and stay in Rust. `prepare_delivery` runs
+    /// BEFORE the loop is handed the campaign — `run_fixed_loop_via_engine`
+    /// calls it, then `finalize_delivery` after — and the per-round commit is
+    /// [`SpecCheckpointArgs`], which the loop shells out to. So this test drives
+    /// the same two seams the routed campaign does, in the same order, and adds
+    /// the third link: that the routed campaign forwards the mode the operator
+    /// asked for rather than the sub-tool's default. Without that last
+    /// assertion, `prepare_delivery` could switch to the refinement branch and
+    /// the round could still be told `commit` — which happens to do the right
+    /// thing here, and would not once anything else moved the branch back.
+    #[test]
+    fn test_delivery_branch_commits_on_new_branch() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
         let project_dir = seed_refine_project(tmp.path());
-        assert!(
-            std::process::Command::new("git")
-                .args(["add", "specs/demo/Architecture.md"])
-                .current_dir(tmp.path())
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(
-            std::process::Command::new("git")
-                .args(["commit", "-m", "chore: seed demo spec"])
-                .current_dir(tmp.path())
-                .status()
-                .unwrap()
-                .success()
-        );
+        commit_seeded_spec(tmp.path());
         let starting_branch = git_output(tmp.path(), &["rev-parse", "--abbrev-ref", "HEAD"]);
         let starting_branch_head = git_output(tmp.path(), &["rev-parse", "HEAD"]);
 
-        let ledger_root = tmp.path().join(".spec-refinement");
         let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
         args.delivery = DeliveryMode::Branch;
-        args.until_converged = false;
-        args.rounds = Some(1);
-        let ledger_path =
-            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
 
-        // prepare_delivery must create/switch to the deterministic branch.
+        // 1. The campaign front end switches to the deterministic branch before
+        //    any round runs.
         let branch = args.prepare_delivery(&project_dir).unwrap();
         assert_eq!(branch.as_deref(), Some("spec-refine/demo"));
         assert_eq!(
@@ -7119,47 +6839,46 @@ mod tests {
             "prepare_delivery switches to the refinement branch"
         );
 
-        let mut bundles = BundlesConfig::new();
-        bundles.insert(
-            "full-spec".to_string(),
-            ah_config_types::bundles::BundleConfig {
-                include: vec!["specs/demo/Architecture.md".to_string()],
-                ..Default::default()
-            },
+        // 2. …and the routed campaign hands the loop the mode it was started
+        //    with, which is what the loop passes back to `ah spec checkpoint`.
+        let ledger_path = tmp.path().join("demo.milestones.org");
+        std::fs::write(&ledger_path, "* Milestones\n").unwrap();
+        let (_, exec_args) = args
+            .fixed_loop_exec_args(&project_dir, &ledger_path, &["mock:security".to_string()])
+            .unwrap();
+        assert!(
+            exec_args.contains(&"--delivery=branch".to_string()),
+            "the campaign's delivery mode must reach the loop: {exec_args:?}"
         );
 
-        let responses = one_finding_round_responses();
-        let query = move |prompt: &str, _r: &[provider_discovery::Provider], _c: &QueryConfig| {
-            let responses = Arc::clone(&responses);
-            let prompt = prompt.to_string();
-            async move { scripted_answer(&prompt, &responses) }
-        };
-        let apply = surgical_apply_double();
-        let commit = args.delivery_commit_closure(&default_git_commit);
-
-        args.run_rigid_round_with_query(
-            &project_dir,
-            &ledger_path,
-            bundles,
-            &test_reviewers(&["mock:security", "mock:sre"]),
-            &test_query_config(),
-            &query,
-            &apply,
-            &commit,
+        // 3. The round's checkpoint then commits HERE, on the refinement branch.
+        let doc = project_dir.join("Architecture.md");
+        let seeded = std::fs::read_to_string(&doc).unwrap();
+        std::fs::write(
+            &doc,
+            format!("{seeded}- Bound retries with exponential backoff.\n"),
         )
-        .await
         .unwrap();
+        let token = SpecCheckpointArgs {
+            project_dir: tmp.path().to_path_buf(),
+            message: "spec(refine): checkpoint round 1 for full-spec".to_string(),
+            delivery: DeliveryMode::Branch,
+            paths: vec![doc],
+        }
+        .checkpoint_token()
+        .expect("branch-delivery checkpoint");
 
-        // We are still on the refinement branch and its HEAD advanced.
         assert_eq!(
             git_output(tmp.path(), &["rev-parse", "--abbrev-ref", "HEAD"]),
             "spec-refine/demo"
         );
-        assert_ne!(
+        assert_eq!(
             git_output(tmp.path(), &["rev-parse", "HEAD"]),
-            starting_branch_head,
+            token,
             "the round committed on the refinement branch"
         );
+        assert_ne!(token, starting_branch_head);
+
         // The starting branch is untouched — its tip is exactly where it was.
         assert_eq!(
             git_output(tmp.path(), &["rev-parse", &starting_branch]),
@@ -7279,202 +6998,10 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_refine_resumes_from_ledger() {
-        let tmp = tempfile::tempdir().unwrap();
-        init_git_repo(tmp.path());
-
-        let project_dir = tmp.path().join("specs").join("demo");
-        std::fs::create_dir_all(&project_dir).unwrap();
-        std::fs::write(
-            project_dir.join("Architecture.md"),
-            "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n",
-        )
-        .unwrap();
-        std::fs::write(
-            project_dir.join("API.md"),
-            "# API\n\n## Contracts\n\n- Keep the first release simple.\n",
-        )
-        .unwrap();
-        assert!(
-            std::process::Command::new("git")
-                .args(["add", "specs/demo/Architecture.md", "specs/demo/API.md"])
-                .current_dir(tmp.path())
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(
-            std::process::Command::new("git")
-                .args(["commit", "-m", "chore: seed demo specs"])
-                .current_dir(tmp.path())
-                .status()
-                .unwrap()
-                .success()
-        );
-
-        let mut bundles = BundlesConfig::new();
-        bundles.insert(
-            "alpha".to_string(),
-            ah_config_types::bundles::BundleConfig {
-                include: vec!["specs/demo/Architecture.md".to_string()],
-                ..Default::default()
-            },
-        );
-        bundles.insert(
-            "beta".to_string(),
-            ah_config_types::bundles::BundleConfig {
-                include: vec!["specs/demo/API.md".to_string()],
-                ..Default::default()
-            },
-        );
-
-        let ledger_root = tmp.path().join(".spec-refinement");
-        let args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
-        let ledger_path =
-            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
-
-        record_round_in_ledger(
-            &ledger_path,
-            "alpha",
-            "# File: Architecture.md\n\n# Architecture\n",
-            &LedgerRoundRecord {
-                reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
-                new_must_fix_count: 1,
-                contradictions_introduced: 0,
-                frame_challenge_open_count: 0,
-                consolidation_passes: 1,
-                convergence_verdict: "needs_changes".to_string(),
-                checkpoint_commit: Some("alpha1".to_string()),
-                accepted_summaries: vec!["Add retry budgets.".to_string()],
-            },
-        )
-        .unwrap();
-        record_round_in_ledger(
-            &ledger_path,
-            "alpha",
-            "# File: Architecture.md\n\n# Architecture\n",
-            &LedgerRoundRecord {
-                reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
-                new_must_fix_count: 0,
-                contradictions_introduced: 0,
-                frame_challenge_open_count: 0,
-                consolidation_passes: 1,
-                convergence_verdict: "needs_changes".to_string(),
-                checkpoint_commit: None,
-                accepted_summaries: Vec::new(),
-            },
-        )
-        .unwrap();
-        record_round_in_ledger(
-            &ledger_path,
-            "alpha",
-            "# File: Architecture.md\n\n# Architecture\n",
-            &LedgerRoundRecord {
-                reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
-                new_must_fix_count: 0,
-                contradictions_introduced: 0,
-                frame_challenge_open_count: 0,
-                consolidation_passes: 1,
-                convergence_verdict: "needs_changes".to_string(),
-                checkpoint_commit: None,
-                accepted_summaries: Vec::new(),
-            },
-        )
-        .unwrap();
-        record_round_in_ledger(
-            &ledger_path,
-            "beta",
-            "# File: API.md\n\n# API\n",
-            &LedgerRoundRecord {
-                reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
-                new_must_fix_count: 1,
-                contradictions_introduced: 0,
-                frame_challenge_open_count: 0,
-                consolidation_passes: 1,
-                convergence_verdict: "needs_changes".to_string(),
-                checkpoint_commit: Some("beta1".to_string()),
-                accepted_summaries: vec!["Clarify idempotency.".to_string()],
-            },
-        )
-        .unwrap();
-
-        let seen_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
-        let seen_prompts_for_query = Arc::clone(&seen_prompts);
-        let responses = Arc::new(Mutex::new(VecDeque::from([
-            String::from(
-                "SEVERITY: LOW\nLocation: API.md / Contracts\nProblem: No additional issues found in API.md.\n",
-            ),
-            String::from(
-                "- STATUS: ALREADY_PRESENT\n  LOCATION: API.md\n  SECTION: Contracts\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n",
-            ),
-            String::from(
-                "SEVERITY: LOW\nLocation: API.md / Contracts\nProblem: No additional issues found in API.md.\n",
-            ),
-            String::from(
-                "- STATUS: ALREADY_PRESENT\n  LOCATION: API.md\n  SECTION: Contracts\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n",
-            ),
-            String::from(
-                "SEVERITY: LOW\nLocation: API.md / Contracts\nProblem: No additional issues found in API.md.\n",
-            ),
-            String::from(
-                "- STATUS: ALREADY_PRESENT\n  LOCATION: API.md\n  SECTION: Contracts\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n",
-            ),
-            String::from(
-                "SEVERITY: LOW\nLocation: API.md / Contracts\nProblem: No additional issues found in API.md.\n",
-            ),
-            String::from(
-                "- STATUS: ALREADY_PRESENT\n  LOCATION: API.md\n  SECTION: Contracts\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n",
-            ),
-        ])));
-
-        let reviewers = test_reviewers(&["mock:security", "mock:sre"]);
-        let query = move |prompt: &str,
-                          _providers: &[provider_discovery::Provider],
-                          _config: &QueryConfig| {
-            let responses = Arc::clone(&responses);
-            let seen_prompts = Arc::clone(&seen_prompts_for_query);
-            let prompt = prompt.to_string();
-            async move {
-                seen_prompts.lock().unwrap().push(prompt.clone());
-                scripted_answer(&prompt, &responses)
-            }
-        };
-        let apply = apply_via_query_double(&query, &reviewers);
-        args.run_rigid_round_with_query(
-            &project_dir,
-            &ledger_path,
-            bundles,
-            &reviewers,
-            &test_query_config(),
-            &query,
-            &apply,
-            &default_git_commit,
-        )
-        .await
-        .unwrap();
-
-        let seen_prompts = seen_prompts.lock().unwrap();
-        assert!(!seen_prompts.is_empty());
-        assert!(seen_prompts.iter().all(|prompt| !prompt.contains("Architecture.md")));
-        assert!(seen_prompts.iter().any(|prompt| prompt.contains("API.md")));
-
-        let ledger = read_refinement_ledger(&ledger_path).unwrap();
-        let alpha = ledger
-            .subsystems
-            .iter()
-            .find(|subsystem| subsystem.bundle_name == "alpha")
-            .unwrap();
-        let beta = ledger
-            .subsystems
-            .iter()
-            .find(|subsystem| subsystem.bundle_name == "beta")
-            .unwrap();
-        assert_eq!(alpha.rounds.len(), 3);
-        assert_eq!(beta.rounds.len(), 3);
-        assert!(subsystem_has_converged(alpha));
-        assert!(subsystem_has_converged(beta));
-    }
+    // `test_refine_resumes_from_ledger` lived here. M36 re-homed it onto the
+    // shipped TypeScript loop as `ah-lib/tests/rigid-loop-stop-and-resume.test.ts`
+    // → "dispatches no reviewer for a subsystem the ledger already shows
+    // converged", which asserts on the DISPATCHES the same way this one did.
 
     /// A content-aware mock LLM for the agentic-refinement campaign tests.
     ///
@@ -7568,257 +7095,16 @@ mod tests {
         }
     }
 
-    /// The MECHANICAL convergence engine (the gate-driven core that the rigid loop
-    /// runs and that the reserved Smart loop, M4, will drive in production) runs
-    /// real bundle→review→triage→apply→consolidate rounds and STOPS exactly when
-    /// the ledger's four convergence-gate signals are all satisfied — not merely
-    /// when a reviewer returns fewer items. NOTE (M3): this is the mechanical
-    /// gate-driven stop, which is distinct from the AGENTIC loop's natural
-    /// turn-end (the agentic supervisor ends on its OWN judgment; see
-    /// `test_agentic_completion_probe_is_natural_turn_end_not_ledger_gate`). This
-    /// in-process helper models the gate + relaunch engine, not the agentic
-    /// supervisor's completion predicate.
-    #[tokio::test]
-    async fn e2e_agentic_refine_drives_rounds_to_convergence() {
-        let tmp = tempfile::tempdir().unwrap();
-        init_git_repo(tmp.path());
-        let project_dir = seed_refine_project(tmp.path());
-        // Commit the seeded spec so per-round apply commits have a clean base.
-        assert!(
-            std::process::Command::new("git")
-                .args(["add", "specs/demo/Architecture.md"])
-                .current_dir(tmp.path())
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(
-            std::process::Command::new("git")
-                .args(["commit", "-m", "chore: seed demo spec"])
-                .current_dir(tmp.path())
-                .status()
-                .unwrap()
-                .success()
-        );
-
-        let ledger_root = tmp.path().join(".spec-refinement");
-        let args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
-        let ledger_path =
-            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
-
-        // security raises a finding for 2 rounds, then goes clean; sre is always
-        // clean. Convergence therefore needs 4 rounds: 2 dirty + 2 clean re-reviews.
-        let mock = agentic_campaign_mock(2);
-        let reviewers = test_reviewers(&["mock:security", "mock:sre"]);
-        let apply = apply_via_query_double(&mock, &reviewers);
-        let outcome = args
-            .run_agentic_campaign_with_query(
-                &project_dir,
-                &ledger_path,
-                BundlesConfig::new(),
-                &reviewers,
-                &test_query_config(),
-                &mock,
-                &apply,
-                &default_git_commit,
-                20,
-                None,
-            )
-            .await
-            .unwrap();
-
-        assert!(
-            outcome.converged,
-            "campaign must stop at the convergence gate"
-        );
-        assert_eq!(
-            outcome.rounds_completed, 4,
-            "should take 2 dirty rounds + 2 clean re-reviews to satisfy the gate"
-        );
-
-        // The STOP must coincide with ALL FOUR gate signals in the ledger — assert
-        // each signal directly, not merely that the reviewer returned fewer items.
-        let ledger = read_refinement_ledger(&ledger_path).unwrap();
-        let subsystem = ledger
-            .subsystems
-            .iter()
-            .find(|s| s.bundle_name == "full-spec")
-            .expect("full-spec subsystem recorded");
-        assert_eq!(subsystem.rounds.len(), 4);
-        let signals = convergence_signals(subsystem).unwrap();
-        assert!(
-            signals.clean_independent_reviewers >= 2,
-            "gate signal 1: ≥2 independent reviewers found no new must-fix"
-        );
-        assert_eq!(
-            signals.contradictions_introduced, 0,
-            "gate signal 2: last round introduced zero contradictions"
-        );
-        assert_eq!(
-            signals.frame_challenge_open_count, 0,
-            "gate signal 3: frame-challenge lens empty"
-        );
-        assert!(
-            signals.survived_re_reviews >= 2,
-            "gate signal 4: ≥2 re-reviews survived"
-        );
-        assert!(subsystem_has_converged(subsystem));
-
-        // The first two rounds recorded real must-fix work with a checkpoint commit;
-        // the last two are clean re-reviews. This proves the stop is gate-driven,
-        // not item-count-driven.
-        assert_eq!(subsystem.rounds[0].new_must_fix_count, 1);
-        assert_eq!(subsystem.rounds[1].new_must_fix_count, 1);
-        assert_eq!(subsystem.rounds[2].new_must_fix_count, 0);
-        assert_eq!(subsystem.rounds[3].new_must_fix_count, 0);
-        assert!(subsystem.rounds[0].checkpoint_commit.is_some());
-        assert!(subsystem.rounds[1].checkpoint_commit.is_some());
-    }
-
-    /// CRASH-RESUME: kill the supervising campaign mid-flight after N committed
-    /// rounds; the external relaunch watchdog restarts it and it resumes from the
-    /// durable ledger with all N rounds' commits intact — no lost or duplicated
-    /// rounds. This is the crash-recovery behavior M3 PRESERVES for the agentic
-    /// loop: an unclean exit (crash) is still resumable. It is orthogonal to the
-    /// change M3 makes — M3 removes only the relaunch-UNTIL-the-ledger-gate-flips
-    /// stop from the agentic path (that gate-driven relaunch is the Smart loop's
-    /// job, M4), while keeping exactly this resume-after-crash discipline. The
-    /// resume here is driven by the mechanical convergence engine, which the rigid
-    /// and (future) Smart loops use; the agentic supervisor's own turn-end is
-    /// asserted separately in
-    /// `test_agentic_completion_probe_is_natural_turn_end_not_ledger_gate`.
-    #[tokio::test]
-    async fn test_agentic_refine_checkpoints_and_relaunches() {
-        let tmp = tempfile::tempdir().unwrap();
-        init_git_repo(tmp.path());
-        let project_dir = seed_refine_project(tmp.path());
-        assert!(
-            std::process::Command::new("git")
-                .args(["add", "specs/demo/Architecture.md"])
-                .current_dir(tmp.path())
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(
-            std::process::Command::new("git")
-                .args(["commit", "-m", "chore: seed demo spec"])
-                .current_dir(tmp.path())
-                .status()
-                .unwrap()
-                .success()
-        );
-
-        let ledger_root = tmp.path().join(".spec-refinement");
-        let args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
-        let ledger_path =
-            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
-
-        // Share ONE content-aware mock across the kill and the relaunch so the
-        // security reviewer's round counter (and apply counter) persist exactly as
-        // a durable campaign would — the relaunch must NOT reset campaign state.
-        let mock = agentic_campaign_mock(2);
-        let reviewers = test_reviewers(&["mock:security", "mock:sre"]);
-        let apply = apply_via_query_double(&mock, &reviewers);
-
-        // FIRST launch: run the campaign but simulate an external kill after 2
-        // committed rounds (the watchdog's crash point).
-        let first = args
-            .run_agentic_campaign_with_query(
-                &project_dir,
-                &ledger_path,
-                BundlesConfig::new(),
-                &reviewers,
-                &test_query_config(),
-                &mock,
-                &apply,
-                &default_git_commit,
-                20,
-                Some(2),
-            )
-            .await
-            .unwrap();
-        assert_eq!(first.rounds_completed, 2, "killed after 2 committed rounds");
-        assert!(!first.converged);
-
-        // The two rounds' checkpoint commits must be intact in the ledger AND in
-        // git history — nothing lost by the kill.
-        let after_kill = read_refinement_ledger(&ledger_path).unwrap();
-        let subsystem = after_kill
-            .subsystems
-            .iter()
-            .find(|s| s.bundle_name == "full-spec")
-            .expect("subsystem recorded before kill");
-        assert_eq!(
-            subsystem.rounds.len(),
-            2,
-            "exactly 2 rounds committed pre-kill"
-        );
-        let commits_before: Vec<String> =
-            subsystem.rounds.iter().filter_map(|r| r.checkpoint_commit.clone()).collect();
-        assert_eq!(
-            commits_before.len(),
-            2,
-            "both pre-kill rounds carry a commit"
-        );
-        let head_log = git_output(tmp.path(), &["log", "--oneline"]);
-        for sha in &commits_before {
-            let short = &sha[..sha.len().min(7)];
-            assert!(
-                head_log.contains(short),
-                "pre-kill checkpoint commit {short} must survive in git history"
-            );
-        }
-
-        // RELAUNCH (the external watchdog restarting the supervisor): resume from
-        // the ledger and drive to convergence. Converged subsystems/rounds are
-        // read from the ledger; no round is re-run or duplicated.
-        let resumed = args
-            .run_agentic_campaign_with_query(
-                &project_dir,
-                &ledger_path,
-                BundlesConfig::new(),
-                &reviewers,
-                &test_query_config(),
-                &mock,
-                &apply,
-                &default_git_commit,
-                20,
-                None,
-            )
-            .await
-            .unwrap();
-        assert!(resumed.converged, "relaunched campaign reaches the gate");
-        // Only the remaining rounds run on relaunch (2 dirty already done → 2 clean
-        // re-reviews remain), proving resume-from-ledger, not a restart.
-        assert_eq!(
-            resumed.rounds_completed, 2,
-            "relaunch runs only the remaining rounds, resuming off the ledger"
-        );
-
-        let final_ledger = read_refinement_ledger(&ledger_path).unwrap();
-        let subsystem =
-            final_ledger.subsystems.iter().find(|s| s.bundle_name == "full-spec").unwrap();
-        // 2 pre-kill + 2 post-relaunch = 4 rounds total, no duplication.
-        assert_eq!(
-            subsystem.rounds.len(),
-            4,
-            "no lost or duplicated rounds across the relaunch"
-        );
-        // The two pre-kill checkpoint commits are still present and unchanged.
-        let commits_after: Vec<String> = subsystem
-            .rounds
-            .iter()
-            .take(2)
-            .filter_map(|r| r.checkpoint_commit.clone())
-            .collect();
-        assert_eq!(
-            commits_after, commits_before,
-            "pre-kill rounds' commits are intact and unchanged after relaunch"
-        );
-        assert!(subsystem_has_converged(subsystem));
-        assert!(refinement_ledger_fully_converged(&ledger_path));
-    }
+    // `e2e_agentic_refine_drives_rounds_to_convergence` and
+    // `test_agentic_refine_checkpoints_and_relaunches` lived here — the
+    // gate-driven stop and the crash-resume, both driven through the native
+    // in-process engine M26 retired. M36 re-homed both onto the shipped
+    // TypeScript loop, in `ah-lib/tests/rigid-loop-stop-and-resume.test.ts`
+    // ("runs exactly the rounds the four-signal gate needs, and no more" and
+    // "keeps every committed round across a restart, losing and duplicating
+    // none"). The end-to-end half of the stop is additionally asserted against
+    // the real binary and the real ledger by
+    // `tests/unified-e2e/tests/spec_writing_from_scratch_e2e.rs::assert_ledger_at_gate`.
 
     // ---------------------------------------------------------------------
     // M6: consolidation + contradiction detection
@@ -8718,37 +8004,10 @@ write-off transition.\n";
         );
     }
 
-    /// M9: `ah spec checkpoint` is the loop's delivery seam, so it must honour
-    /// `--delivery no-commit` by recording the sentinel instead of a commit —
-    /// otherwise a routed round would commit work an operator asked to review
-    /// first.
-    #[test]
-    fn test_spec_checkpoint_honours_the_no_commit_delivery_mode() {
-        let tmp = tempfile::tempdir().unwrap();
-        init_git_repo(tmp.path());
-        let doc = tmp.path().join("Architecture.md");
-        std::fs::write(&doc, "# Architecture\n").unwrap();
-
-        SpecCheckpointArgs {
-            project_dir: tmp.path().to_path_buf(),
-            message: "spec(refine): checkpoint".to_string(),
-            delivery: DeliveryMode::NoCommit,
-            paths: vec![doc.clone()],
-        }
-        .run()
-        .expect("no-commit checkpoint");
-
-        // Nothing was committed: the file is still untracked/dirty.
-        let status = std::process::Command::new("git")
-            .args(["status", "--porcelain"])
-            .current_dir(tmp.path())
-            .output()
-            .unwrap();
-        assert!(
-            String::from_utf8_lossy(&status.stdout).contains("Architecture.md"),
-            "no-commit must leave the edit in the working tree"
-        );
-    }
+    // M9's `ah spec checkpoint` seam test lived here. M36 folded it into
+    // `test_delivery_no_commit_records_the_sentinel_without_committing`, which
+    // asserts the same working-tree property AND the sentinel the ledger keeps —
+    // the value this one never looked at. One rule, one test.
 
     /// M9: `ah spec record-round` is the loop's ledger seam. It must write the
     /// round through the SAME writer the native round uses and re-derive the
@@ -9005,258 +8264,18 @@ write-off transition.\n";
     // ---------------------------------------------------------------------
     // M7: `ah research refine` — completeness is the analogue of soundness.
     //
-    // These reuse the SAME shared runtime (`run_agentic_campaign_with_query`,
-    // `run_rigid_round_with_query`, the four-signal gate, the ledger) through
-    // `RefinementDomain::Research`, proving the generalization: facet ↔ reviewer,
-    // feature-gap ↔ must-fix, completeness ↔ convergence. Only the LLM is mocked.
+    // The M7 end-to-end fixtures (`test_research_refine_args`,
+    // `research_campaign_mock`) drove the retired native engine and went with it.
     // ---------------------------------------------------------------------
 
-    /// Build `SpecRefineArgs` in the RESEARCH domain (the shape
-    /// `ResearchRefineArgs::into_spec_refine` produces): `--facets` occupy the
-    /// shared `reviewers` slot and the ledger goes to `.feature-discovery`.
-    fn test_research_refine_args(root: &Path, facets: Vec<&str>) -> SpecRefineArgs {
-        let mut args = test_refine_args(root, facets);
-        args.domain = RefinementDomain::Research;
-        args
-    }
-
-    /// Content-aware mock for the completeness campaign. It inspects each
-    /// dispatched prompt (facet-angle review vs completeness-critic triage vs
-    /// apply) and returns a self-consistent response:
-    /// - the `market` facet angle surfaces a real MISSING FEATURE on
-    ///   `Architecture.md` for the first `market_gap_rounds` rounds, then reports
-    ///   the catalog complete from its angle (no findings);
-    /// - the `technical` facet angle always reports complete (the independent
-    ///   second angle);
-    /// - the completeness critic ACCEPTs a surfaced gap and marks a clean angle
-    ///   ALREADY_PRESENT;
-    /// - apply returns the base catalog plus a round-numbered feature line so each
-    ///   applied round produces a real diff (and a real per-round checkpoint).
-    #[allow(clippy::type_complexity)]
-    fn research_campaign_mock(
-        market_gap_rounds: usize,
-    ) -> impl Fn(
-        &str,
-        &[provider_discovery::Provider],
-        &QueryConfig,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Vec<ProviderResult>> + Send>>
-    + Clone {
-        let market_angles = Arc::new(Mutex::new(0usize));
-        let apply_calls = Arc::new(Mutex::new(0usize));
-        move |prompt: &str, _providers: &[provider_discovery::Provider], _config: &QueryConfig| {
-            let prompt = prompt.to_string();
-            let market_angles = Arc::clone(&market_angles);
-            let apply_calls = Arc::clone(&apply_calls);
-            Box::pin(async move {
-                let response = if prompt.starts_with("# Frame Challenge") {
-                    // Gate signal 3. The lens has to SAY the frame survives; a
-                    // campaign whose lens answered nothing would never converge,
-                    // which is the point of the rule, not a fixture detail.
-                    FRAME_CHALLENGE_CLEAN.to_string()
-                } else if prompt.contains("# External Design Review") {
-                    // A facet-angle dispatch. The facet was substituted as the
-                    // persona in the review header, so we tell the two angles apart
-                    // by the persona line — NOT by a bare `contains("market")`,
-                    // because the appended research framing text itself lists
-                    // "market/technical/…" and would match both angles.
-                    let is_market = prompt.contains("skeptical market")
-                        && !prompt.contains("skeptical technical");
-                    if is_market {
-                        let mut n = market_angles.lock().unwrap();
-                        *n += 1;
-                        if *n <= market_gap_rounds {
-                            "SEVERITY: HIGH\nLocation: Architecture.md / Reliability\n\
-                             Problem: The catalog is MISSING a bulk-import feature the market expects.\n\
-                             External dependencies I could not verify: none.\n"
-                                .to_string()
-                        } else {
-                            "SEVERITY: LOW\nLocation: Architecture.md / Reliability\n\
-                             Problem: No missing features from the market angle.\n\
-                             External dependencies I could not verify: none.\n"
-                                .to_string()
-                        }
-                    } else {
-                        "SEVERITY: LOW\nLocation: Architecture.md / Reliability\n\
-                         Problem: No missing features from the technical angle.\n\
-                         External dependencies I could not verify: none.\n"
-                            .to_string()
-                    }
-                } else if prompt.contains("# Un-primed Triage") {
-                    if prompt.contains("SEVERITY: HIGH") {
-                        "- STATUS: ACCEPT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  \
-                         SUMMARY: Add a bulk-import feature.\n  \
-                         INSTRUCTION: Document a bulk-import capability for the catalog.\n"
-                            .to_string()
-                    } else {
-                        "- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n  \
-                         SECTION: Reliability\n  SUMMARY: No new coverage gap.\n  INSTRUCTION: None.\n"
-                            .to_string()
-                    }
-                } else {
-                    let mut n = apply_calls.lock().unwrap();
-                    *n += 1;
-                    let mut doc = String::from("# Architecture\n\n## Reliability\n\n");
-                    doc.push_str("- Keep the first release simple.\n");
-                    for i in 1..=*n {
-                        doc.push_str(&format!("- Support bulk import (catalog area {i}).\n"));
-                    }
-                    doc
-                };
-                vec![mock_result(response)]
-            })
-        }
-    }
-
-    /// M7 e2e: `ah research refine` drives real bundle→angle-review→completeness-
-    /// critic→apply→consolidate rounds via the shared runtime and STOPS exactly
-    /// when the coverage ledger's four completeness-gate signals are all satisfied
-    /// — not merely when a facet angle returned fewer items. Mock LLM only.
-    #[tokio::test]
-    async fn test_research_refine_reaches_completeness_gate() {
-        let tmp = tempfile::tempdir().unwrap();
-        init_git_repo(tmp.path());
-        let project_dir = seed_refine_project(tmp.path());
-        assert!(
-            std::process::Command::new("git")
-                .args(["add", "specs/demo/Architecture.md"])
-                .current_dir(tmp.path())
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(
-            std::process::Command::new("git")
-                .args(["commit", "-m", "chore: seed demo catalog"])
-                .current_dir(tmp.path())
-                .status()
-                .unwrap()
-                .success()
-        );
-
-        // Root the coverage ledger where `ah research status` (output_dir
-        // `tmp/specs`, project `demo`) looks for it: `<output_dir>/.feature-discovery`,
-        // a sibling one level up from the project dir `tmp/specs/demo`.
-        let ledger_root = tmp.path().join("specs").join(".feature-discovery");
-        let args = test_research_refine_args(tmp.path(), vec!["mock:market", "mock:technical"]);
-        let ledger_path =
-            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
-
-        // market surfaces a missing feature for 2 rounds, then goes clean;
-        // technical is always clean. Completeness therefore needs 4 rounds:
-        // 2 with a new-feature gap + 2 clean re-sweeps.
-        let mock = research_campaign_mock(2);
-        let reviewers = test_reviewers(&["mock:market", "mock:technical"]);
-        let apply = apply_via_query_double(&mock, &reviewers);
-        let outcome = args
-            .run_agentic_campaign_with_query(
-                &project_dir,
-                &ledger_path,
-                BundlesConfig::new(),
-                &reviewers,
-                &test_query_config(),
-                &mock,
-                &apply,
-                &default_git_commit,
-                20,
-                None,
-            )
-            .await
-            .unwrap();
-
-        assert!(
-            outcome.converged,
-            "completeness campaign must stop at the completeness gate"
-        );
-        assert_eq!(
-            outcome.rounds_completed, 4,
-            "should take 2 new-feature rounds + 2 clean re-sweeps to satisfy the gate"
-        );
-
-        // The STOP must coincide with ALL FOUR gate signals in the coverage ledger
-        // (the completeness analogue of the convergence gate) — assert each
-        // directly, not merely that a facet angle returned fewer items.
-        let ledger = read_refinement_ledger(&ledger_path).unwrap();
-        let area = ledger
-            .subsystems
-            .iter()
-            .find(|s| s.bundle_name == "full-spec")
-            .expect("catalog area recorded in the coverage ledger");
-        assert_eq!(area.rounds.len(), 4);
-        let signals = convergence_signals(area).unwrap();
-        assert!(
-            signals.clean_independent_reviewers >= 2,
-            "gate signal 1: ≥2 independent facet angles surfaced no new feature gap"
-        );
-        assert_eq!(
-            signals.contradictions_introduced, 0,
-            "gate signal 2: last round introduced zero contradictions"
-        );
-        assert_eq!(
-            signals.frame_challenge_open_count, 0,
-            "gate signal 3: completeness critic empty"
-        );
-        assert!(
-            signals.survived_re_reviews >= 2,
-            "gate signal 4: ≥2 re-sweeps survived"
-        );
-        assert!(subsystem_has_converged(area));
-
-        // The first two rounds recorded a real new-feature gap + checkpoint commit;
-        // the last two are clean re-sweeps. Proves the stop is gate-driven, not
-        // sweep-count-driven.
-        assert_eq!(area.rounds[0].new_must_fix_count, 1);
-        assert_eq!(area.rounds[1].new_must_fix_count, 1);
-        assert_eq!(area.rounds[2].new_must_fix_count, 0);
-        assert_eq!(area.rounds[3].new_must_fix_count, 0);
-        assert!(area.rounds[0].checkpoint_commit.is_some());
-        assert!(area.rounds[1].checkpoint_commit.is_some());
-
-        // The coverage ledger lives under `.feature-discovery`, not
-        // `.spec-refinement`.
-        //
-        // The completeness VOCABULARY this dashboard renders in
-        // (`FeaturesAdded` / `Completeness`) is asserted on the shipped
-        // renderer by `packages/workflow-sdk/tests/ledger.test.ts`
-        // ("renderLedgerStatus" → "uses the domain column vocabulary and
-        // reports the gate verdict"), which is why M36 removed the native
-        // dashboard assertions that used to sit here.
-        assert!(ledger_path.to_string_lossy().contains(".feature-discovery"));
-    }
-
-    /// Test double for the rigid apply step that reproduces the OLD
-    /// chat-model whole-document regeneration behavior by routing findings
-    /// through `apply_findings_with_query` against the supplied query mock.
-    /// Used by tests that assert on the post-apply document content produced by
-    /// their mock (round-numbered lines, etc.), so they keep their existing
-    /// expectations after the production apply path moved to an editing agent.
-    type ApplyDoubleFut<'a> = std::pin::Pin<Box<dyn Future<Output = Result<Vec<PathBuf>>> + 'a>>;
-
-    fn apply_via_query_double<'a, F, Fut>(
-        query: &'a F,
-        providers: &'a [ResolvedReviewer],
-    ) -> impl Fn(&Path, &[TriagedFinding]) -> ApplyDoubleFut<'a> + 'a
-    where
-        F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
-        Fut: Future<Output = Vec<ProviderResult>>,
-    {
-        let apply_providers =
-            providers.iter().map(|reviewer| reviewer.provider.clone()).collect::<Vec<_>>();
-        move |project_dir: &Path, findings: &[TriagedFinding]| {
-            let project_dir = project_dir.to_path_buf();
-            let findings = findings.to_vec();
-            let apply_providers = apply_providers.clone();
-            Box::pin(async move {
-                apply_findings_with_query(
-                    &project_dir,
-                    &findings,
-                    &apply_providers,
-                    &test_query_config(),
-                    query,
-                )
-                .await
-            })
-        }
-    }
+    // `test_research_refine_reaches_completeness_gate` lived here. Its property —
+    // the SAME engine drives the research domain to its completeness gate, and
+    // records into `.feature-discovery` rather than `.spec-refinement` — is now
+    // asserted against the shipped loop by
+    // `ah-lib/tests/rigid-loop-stop-and-resume.test.ts` ("reaches the same gate
+    // through the same engine in the research domain") and
+    // `ah-lib/tests/refinement-domains.test.ts`, and end-to-end against the real
+    // binary by `tests/unified-e2e/tests/spec_writing_from_scratch_e2e.rs`.
 
     fn test_query_config() -> QueryConfig {
         QueryConfig {
@@ -9428,6 +8447,30 @@ write-off transition.\n";
         project_dir
     }
 
+    /// Commit the seeded specification, so HEAD is stable and a later edit to it
+    /// is a real diff.
+    ///
+    /// Spelled once because every delivery test needs the identical starting
+    /// point — a clean tree with the spec already in it — and a test that
+    /// disagreed with its neighbours about that would be asserting about a
+    /// different repository state than it appeared to.
+    fn commit_seeded_spec(root: &Path) {
+        for args in [
+            ["add", "specs/demo/Architecture.md"].as_slice(),
+            ["commit", "-m", "chore: seed demo spec"].as_slice(),
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(root)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?} failed while seeding the delivery fixture"
+            );
+        }
+    }
+
     fn mock_result(content: String) -> ProviderResult {
         ProviderResult {
             provider: "mock".to_string(),
@@ -9441,22 +8484,6 @@ write-off transition.\n";
 
     /// A frame-challenge lens answer that leaves the frame standing.
     const FRAME_CHALLENGE_CLEAN: &str = r#"{ "openChallenges": [] }"#;
-
-    /// One scripted answer, with the frame-challenge lens served for free.
-    ///
-    /// Every rigid round dispatches the lens once (gate signal 3), and it is not
-    /// what these tests are about: they script REVIEW and TRIAGE answers and
-    /// assert on findings, applies and the ledger. Threading a clean lens answer
-    /// through each queue by hand would make every one of them depend on the
-    /// dispatch ORDER of a signal none of them assert on — so the lens is
-    /// answered here and the queue is left for the answers the test actually
-    /// wrote. Tests that DO assert on the lens script it explicitly instead.
-    fn scripted_answer(prompt: &str, responses: &Mutex<VecDeque<String>>) -> Vec<ProviderResult> {
-        if prompt.starts_with("# Frame Challenge") {
-            return vec![mock_result(FRAME_CHALLENGE_CLEAN.to_string())];
-        }
-        vec![mock_result(responses.lock().unwrap().pop_front().unwrap())]
-    }
 
     fn test_reviewers(specs: &[&str]) -> Vec<ResolvedReviewer> {
         specs
