@@ -3359,6 +3359,10 @@ test-attic-workflow-contract:
 test-nix-flake-output-contract:
     @"{{root-dir}}/tests/nix-flake-output-contract-test"
 
+# Validate the shared crates.io CDN policy without evaluating the private root flake.
+test-cargo-registry-contract:
+    @"{{root-dir}}/tests/cargo-registry-contract-test"
+
 # Real hosted production-readiness browser gate: build the exact CSR bundle,
 # serve it from the production Server path over a fresh PostgreSQL database,
 # and drive it with Chromium using a real DB-backed cookie session.

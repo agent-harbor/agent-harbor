@@ -77,6 +77,14 @@
         "sqlx-core-0.8.0" = "sha256-HRYwLdNfuRoaQJrXlKZyvjV5aK+LD0ffhxrT2Bu/tvM=";
       };
 
+      # Keep all workspace Rust packages on the same registry and git-source
+      # policy. In particular, crates.io archives come from its static CDN
+      # instead of the rate-limited API endpoint.
+      workspaceCargoLock = import ./workspace-cargo-lock.nix {
+        lockFile = ../Cargo.lock;
+        outputHashes = gitDepHashes;
+      };
+
       # nixpkgs renamed this package from `claude-code-acp` to
       # `claude-agent-acp`. Keep accepting the old name so older nixpkgs
       # revisions remain evaluable while newer revisions pick up the renamed
@@ -421,10 +429,7 @@
         pname = "agent-harbor-cli";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [
           # rookie 0.5.6 runs `git rev-parse --short HEAD` in build.rs. The
           # Nix source has no .git directory, but providing git lets the build
@@ -464,10 +469,7 @@
         pname = "agent-harbor-cli";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [
           # rookie 0.5.6 runs `git rev-parse --short HEAD` in build.rs. The
           # Nix source has no .git directory, but providing git lets the build
@@ -535,10 +537,7 @@
         pname = "agent-harbor-daemon";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -568,10 +567,7 @@
         pname = "agentfs-daemon";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -600,10 +596,7 @@
         pname = "agentfs-interpose-shim";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -678,10 +671,7 @@
         pname = "agentfs-fuse";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -968,10 +958,7 @@
         pname = "ah-followerd";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -1286,10 +1273,7 @@
           pname = "agentfs-fuse-musl";
           version = "0.1.0";
           src = rustWorkspaceSource;
-          cargoLock = {
-            lockFile = ../Cargo.lock;
-            outputHashes = gitDepHashes;
-          };
+          cargoLock = workspaceCargoLock;
           cargoBuildFlags = [
             "-p"
             "agentfs-fuse"
@@ -1330,10 +1314,7 @@
           pname = "ah-musl";
           version = "0.1.0";
           src = rustWorkspaceSource;
-          cargoLock = {
-            lockFile = ../Cargo.lock;
-            outputHashes = gitDepHashes;
-          };
+          cargoLock = workspaceCargoLock;
           cargoBuildFlags = [
             "-p"
             "ah-cli"
@@ -1394,10 +1375,7 @@
         pname = "ah-rest-server";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -1434,10 +1412,7 @@
         pname = "ah-migrate";
         version = "0.1.0";
         src = ahMigrateWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -1473,10 +1448,7 @@
         pname = "ah-platform-access-point";
         version = "0.0.1";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -1509,10 +1481,7 @@
         pname = "ah-admin-api";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -1546,10 +1515,7 @@
         pname = "ah-billing";
         version = "0.0.1";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -1579,10 +1545,7 @@
         pname = "ah-m5-failover-check";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -1612,10 +1575,7 @@
         pname = "ah-m8-faults-check";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         # The harness depends on the full `ah-cli` (real operations worker +
         # reconciler), which transitively pulls onnxruntime + alsa — so mirror
@@ -1658,10 +1618,7 @@
         pname = "ah-m0-hosted-cell-check";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [
           # ah-cli pulls in rookie, whose build.rs shells out to git.
           pkgs.gitMinimal
@@ -1708,10 +1665,7 @@
         pname = "ah-m16-redteam-check";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [
           # ah-cli pulls in rookie, whose build.rs shells out to git.
           pkgs.gitMinimal
@@ -1753,10 +1707,7 @@
           pname = "ah-fs-snapshots-daemon-musl";
           version = "0.1.0";
           src = rustWorkspaceSource;
-          cargoLock = {
-            lockFile = ../Cargo.lock;
-            outputHashes = gitDepHashes;
-          };
+          cargoLock = workspaceCargoLock;
           cargoBuildFlags = [
             "-p"
             "ah-fs-snapshots-daemon"
@@ -1799,10 +1750,7 @@
           pname = "ah-remote-session-daemon-musl";
           version = "0.1.0";
           src = rustWorkspaceSource;
-          cargoLock = {
-            lockFile = ../Cargo.lock;
-            outputHashes = gitDepHashes;
-          };
+          cargoLock = workspaceCargoLock;
           cargoBuildFlags = [
             "-p"
             "ah-remote-session-daemon"
@@ -1842,10 +1790,7 @@
           pname = "llm-api-proxy-musl";
           version = "0.1.0";
           src = rustWorkspaceSource;
-          cargoLock = {
-            lockFile = ../Cargo.lock;
-            outputHashes = gitDepHashes;
-          };
+          cargoLock = workspaceCargoLock;
           cargoBuildFlags = [
             "-p"
             "llm-api-proxy"
