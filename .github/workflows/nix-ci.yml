@@ -117,11 +117,11 @@ jobs:
         run: |
           mkdir -p /tmp/build-metadata
           # Build install-script payload package.
-          # Linux must use agent-harbor-cli so installers include
-          # ah-fs-snapshots-daemon (required for snapshot daemon unit setup).
+          # Linux uses the unified agent-harbor package so installers include
+          # ah and ah-fs-snapshots-daemon (required for snapshot daemon unit setup).
           MAIN_PKG=".#packages.${{ matrix.system }}.default"
           if [[ "${{ matrix.system }}" == "x86_64-linux" ]]; then
-            MAIN_PKG=".#packages.${{ matrix.system }}.agent-harbor-cli"
+            MAIN_PKG=".#packages.${{ matrix.system }}.agent-harbor"
           fi
 
           ./scripts/nix-pkg-build.sh metadata \

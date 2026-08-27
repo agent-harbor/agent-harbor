@@ -58,6 +58,27 @@ MASK_BLOCK = """  # Emit the documented workflow command before dispatch. Keepin
 
 """
 
+NIX_BUILD_BLOCK = """  local out_paths
+  local build_status
+  if out_paths=$(nix build -L "$flake_output" --no-link --print-out-paths); then
+    :
+  else
+    build_status=$?
+    error "Nix build failed for $flake_output"
+    return "$build_status"
+  fi
+"""
+
+METADATA_BUILD_BLOCK = """  local store_path
+  local build_status
+  if store_path=$(cmd_build "${build_args[@]}"); then
+    :
+  else
+    build_status=$?
+    return "$build_status"
+  fi
+"""
+
 DEPRECATED_WORKFLOW_MARKERS = (
     "cachix-auth-token",
     "cachix-cache",
@@ -242,6 +263,20 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
             f"nix-ci.yml/{publisher_name}: wrong Attic publisher env {env}",
         )
 
+    metadata_publisher = publisher_blocks[1]
+    for installable in (
+        'MAIN_PKG=".#packages.${{ matrix.system }}.agent-harbor"',
+        '".#packages.${{ matrix.system }}.ah-agents"',
+    ):
+        require(
+            metadata_publisher.count(installable) == 1,
+            f"nix-ci.yml metadata publisher must retain {installable!r} exactly once",
+        )
+    require(
+        "agent-harbor-cli" not in metadata_publisher,
+        "nix-ci.yml metadata publisher must use the exported unified agent-harbor output",
+    )
+
     non_publisher_nix_ci = nix_ci
     for block in publisher_blocks:
         non_publisher_nix_ci = non_publisher_nix_ci.replace(block, "", 1)
@@ -319,6 +354,14 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
     require(
         helper_text.count("$ATTIC_TOKEN") == 2,
         "ATTIC_TOKEN may only be masked and passed to login",
+    )
+    require(
+        helper_text.count(NIX_BUILD_BLOCK) == 1,
+        "nix-pkg-build helper must explicitly propagate Nix build failures",
+    )
+    require(
+        helper_text.count(METADATA_BUILD_BLOCK) == 1,
+        "metadata must explicitly propagate cmd_build failures",
     )
 
     return total_calls
@@ -404,6 +447,24 @@ def source_mutation_tests(workflows: dict[str, str], helper_text: str) -> int:
     expect_rejected(mutated, helper_text, "leak writer token outside publisher steps")
     mutations += 1
 
+    for needle, replacement, label in (
+        (
+            'MAIN_PKG=".#packages.${{ matrix.system }}.agent-harbor"',
+            'MAIN_PKG=".#packages.${{ matrix.system }}.agent-harbor-cli"',
+            "restore unexported Linux installer output",
+        ),
+        (
+            '".#packages.${{ matrix.system }}.ah-agents"',
+            '".#ah-agents"',
+            "weaken qualified agents installable",
+        ),
+    ):
+        mutated = copy.deepcopy(workflows)
+        require(needle in mutated["nix-ci.yml"], f"mutation fixture missed {label}")
+        mutated["nix-ci.yml"] = mutated["nix-ci.yml"].replace(needle, replacement, 1)
+        expect_rejected(mutated, helper_text, label)
+        mutations += 1
+
     for replacement, label in (
         ("", "remove Attic login"),
         ("login --set-default wrong", "weaken exact Attic login"),
@@ -457,6 +518,23 @@ def source_mutation_tests(workflows: dict[str, str], helper_text: str) -> int:
         expect_rejected(workflows, helper_text.replace(needle, replacement, 1), label)
         mutations += 1
 
+    for needle, replacement, label in (
+        (
+            NIX_BUILD_BLOCK,
+            "  local out_paths\n"
+            '  out_paths=$(nix build -L "$flake_output" --no-link --print-out-paths)\n',
+            "remove explicit Nix build failure propagation",
+        ),
+        (
+            METADATA_BUILD_BLOCK,
+            '  local store_path\n  store_path=$(cmd_build "${build_args[@]}")\n',
+            "remove explicit metadata build failure propagation",
+        ),
+    ):
+        require(needle in helper_text, f"mutation fixture missed {label}")
+        expect_rejected(workflows, helper_text.replace(needle, replacement, 1), label)
+        mutations += 1
+
     mutated = copy.deepcopy(workflows)
     mutated["ci.yml"] = mutated["ci.yml"].replace(
         "run: just test-attic-workflow-contract", "run: true", 1
@@ -495,6 +573,9 @@ def run_helper(
         "ATTIC_ENDPOINT",
         "ATTIC_SUBSTITUTER",
         "GITHUB_ACTIONS",
+        "BASH_ENV",
+        "AH_PLATFORM_DIR",
+        "TEST_NIX_BUILD_EXIT",
         "TEST_NIX_SINGLE_OUTPUT",
     ):
         env.pop(name, None)
@@ -527,6 +608,9 @@ printf '%s\\n' "$*" >> "$TEST_NIX_LOG"
 printf 'nix:%s\\n' "$*" >> "$TEST_EVENT_LOG"
 case "${1:-}" in
   build)
+    if [[ -n "${TEST_NIX_BUILD_EXIT:-}" ]]; then
+      exit "$TEST_NIX_BUILD_EXIT"
+    fi
     if [[ -n "${TEST_NIX_SINGLE_OUTPUT:-}" ]]; then
       printf '%s\\n' /nix/store/aaaaaaaa-first
     else
@@ -603,7 +687,7 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
             fake_bin,
             nix_log,
             "build",
-            ".#packages.x86_64-linux.default",
+            ".#packages.x86_64-linux.agent-harbor",
             env_updates=publisher_env,
         )
         require(result.returncode == 0, f"build helper failed: {result.stderr}")
@@ -616,7 +700,7 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
         require(
             log_lines
             == [
-                "build -L .#packages.x86_64-linux.default --no-link --print-out-paths",
+                "build -L .#packages.x86_64-linux.agent-harbor --no-link --print-out-paths",
                 "shell --accept-flake-config nixpkgs#attic-client -c attic login --set-default ci https://attic.example/ contract-secret",
                 "shell --accept-flake-config nixpkgs#attic-client -c attic push --jobs 1 --ignore-upstream-cache-filter agent-harbor /nix/store/aaaaaaaa-first /nix/store/bbbbbbbb-second",
             ],
@@ -634,7 +718,7 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
         require(
             event_log.read_text(encoding="utf-8").splitlines()
             == [
-                "nix:build -L .#packages.x86_64-linux.default --no-link --print-out-paths",
+                "nix:build -L .#packages.x86_64-linux.agent-harbor --no-link --print-out-paths",
                 "nix:shell --accept-flake-config nixpkgs#attic-client -c attic login --set-default ci https://attic.example/ contract-secret",
                 "attic:login --set-default ci https://attic.example/ contract-secret",
                 "nix:shell --accept-flake-config nixpkgs#attic-client -c attic push --jobs 1 --ignore-upstream-cache-filter agent-harbor /nix/store/aaaaaaaa-first /nix/store/bbbbbbbb-second",
@@ -651,6 +735,41 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
             and result.stdout.splitlines()[0] == "::add-mask::contract-secret"
             and "contract-secret" not in result.stderr,
             "Actions build must only expose ATTIC_TOKEN through the add-mask protocol",
+        )
+        cases += 1
+
+        reset_fake_logs()
+        result = run_helper(
+            fake_bin,
+            nix_log,
+            "build",
+            ".#packages.x86_64-linux.agent-harbor",
+            env_updates={**publisher_env, "TEST_NIX_BUILD_EXIT": "42"},
+        )
+        require(
+            result.returncode == 42,
+            f"direct build did not propagate Nix exit 42: {result.returncode}",
+        )
+        require(
+            result.stdout.splitlines() == ["::add-mask::contract-secret"],
+            f"failed Actions build emitted unexpected stdout: {result.stdout!r}",
+        )
+        require(
+            "Nix build failed for .#packages.x86_64-linux.agent-harbor" in result.stderr
+            and "Pushing to Attic" not in result.stderr,
+            f"failed build continued after Nix failure: {result.stderr!r}",
+        )
+        require(
+            event_log.read_text(encoding="utf-8").splitlines()
+            == [
+                "nix:build -L .#packages.x86_64-linux.agent-harbor --no-link --print-out-paths"
+            ],
+            "failed direct build must stop before login, push, curl, or stats",
+        )
+        require(
+            attic_log.read_text(encoding="utf-8") == ""
+            and curl_log.read_text(encoding="utf-8") == "",
+            "failed direct build performed a post-build cache side effect",
         )
         cases += 1
 
@@ -679,7 +798,7 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
             nix_log,
             "build",
             "--no-push",
-            ".#packages.x86_64-linux.default",
+            ".#agent-harbor",
         )
         require(result.returncode == 0, f"no-push helper failed: {result.stderr}")
         require(
@@ -688,10 +807,8 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
         )
         require(
             event_log.read_text(encoding="utf-8").splitlines()
-            == [
-                "nix:build -L .#packages.x86_64-linux.default --no-link --print-out-paths"
-            ],
-            "no-push build must not invoke Attic or curl",
+            == ["nix:build -L .#agent-harbor --no-link --print-out-paths"],
+            "bare package shorthand must pass through unchanged without Attic or curl",
         )
         require(
             attic_log.read_text(encoding="utf-8") == ""
@@ -738,7 +855,7 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
             "0",
             "--output",
             str(metadata_path),
-            ".#packages.x86_64-linux.default",
+            ".#packages.x86_64-linux.ah-agents",
             env_updates={**publisher_env, "TEST_NIX_SINGLE_OUTPUT": "1"},
         )
         require(result.returncode == 0, f"metadata helper failed: {result.stderr}")
@@ -769,7 +886,7 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
         require(
             event_log.read_text(encoding="utf-8").splitlines()
             == [
-                "nix:build -L .#packages.x86_64-linux.default --no-link --print-out-paths",
+                "nix:build -L .#packages.x86_64-linux.ah-agents --no-link --print-out-paths",
                 "nix:shell --accept-flake-config nixpkgs#attic-client -c attic login --set-default ci https://attic.example/ contract-secret",
                 "attic:login --set-default ci https://attic.example/ contract-secret",
                 "nix:shell --accept-flake-config nixpkgs#attic-client -c attic push --jobs 1 --ignore-upstream-cache-filter agent-harbor /nix/store/aaaaaaaa-first",
@@ -779,6 +896,42 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
                 "nix:path-info -r /nix/store/aaaaaaaa-first",
             ],
             "metadata must collect narinfo and closure stats only after the synchronous push",
+        )
+        cases += 1
+
+        failed_metadata_path = temp / "metadata-build-failed.json"
+        reset_fake_logs()
+        result = run_helper(
+            fake_bin,
+            nix_log,
+            "metadata",
+            "--wait",
+            "0",
+            "--output",
+            str(failed_metadata_path),
+            ".#packages.x86_64-linux.ah-agents",
+            env_updates={**publisher_env, "TEST_NIX_BUILD_EXIT": "43"},
+        )
+        require(
+            result.returncode == 43,
+            f"metadata did not propagate Nix exit 43: {result.returncode}",
+        )
+        require(
+            not failed_metadata_path.exists(),
+            "metadata wrote an artifact after the package build failed",
+        )
+        require(
+            event_log.read_text(encoding="utf-8").splitlines()
+            == [
+                "nix:build -L .#packages.x86_64-linux.ah-agents --no-link --print-out-paths"
+            ],
+            "failed metadata build must stop before login, push, curl, or stats",
+        )
+        require(
+            attic_log.read_text(encoding="utf-8") == ""
+            and curl_log.read_text(encoding="utf-8") == ""
+            and "Pushing to Attic" not in result.stderr,
+            "failed metadata build performed a post-build side effect",
         )
         cases += 1
 
@@ -944,6 +1097,9 @@ printf '%s\\n' "$*" >> "$TEST_NIX_LOG"
 printf 'nix:%s\\n' "$*" >> "$TEST_EVENT_LOG"
 case "${1:-}" in
   build)
+    if [[ -n "${TEST_NIX_BUILD_EXIT:-}" ]]; then
+      exit "$TEST_NIX_BUILD_EXIT"
+    fi
     printf '%s\\n' /nix/store/aaaaaaaa-first /nix/store/bbbbbbbb-second
     ;;
   path-info)
@@ -1052,6 +1208,45 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
         require(
             nix_log.read_text(encoding="utf-8") != "",
             "removing the token guard did not demonstrate a pre-build validation regression",
+        )
+        mutations += 1
+
+        unguarded_nix_build = (
+            "  local out_paths\n"
+            '  out_paths=$(nix build -L "$flake_output" --no-link --print-out-paths)\n'
+        )
+        require(
+            NIX_BUILD_BLOCK in helper_text, "mutation fixture missed Nix build guard"
+        )
+        unguarded_metadata_build = (
+            '  local store_path\n  store_path=$(cmd_build "${build_args[@]}")\n'
+        )
+        require(
+            METADATA_BUILD_BLOCK in helper_text,
+            "mutation fixture missed metadata build guard",
+        )
+        result = run_mutant(
+            helper_text.replace(NIX_BUILD_BLOCK, unguarded_nix_build, 1).replace(
+                METADATA_BUILD_BLOCK, unguarded_metadata_build, 1
+            ),
+            "metadata",
+            "--wait",
+            "0",
+            "--output",
+            str(temp / "mutant-failed-metadata.json"),
+            ".#packages.x86_64-linux.ah-agents",
+            env_updates={**publisher_env, "TEST_NIX_BUILD_EXIT": "43"},
+        )
+        require(
+            result.returncode != 43 and "Pushing to Attic" in result.stderr,
+            "removing both build guards did not mask and continue after exit 43",
+        )
+        require(
+            event_log.read_text(encoding="utf-8").splitlines()
+            == [
+                "nix:build -L .#packages.x86_64-linux.ah-agents --no-link --print-out-paths"
+            ],
+            "metadata build-guard mutant produced an unexpected event trace",
         )
         mutations += 1
 
@@ -1201,17 +1396,17 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
         )
         mutations += 1
 
-        build_capture = """  local store_path
-  store_path=$(cmd_build "${build_args[@]}")
-"""
+        build_capture = METADATA_BUILD_BLOCK
         require(
             build_capture in helper_text,
             "mutation fixture missed metadata build capture",
         )
-        early_stats = """  local store_path
-  curl -sL "${cache_url}/preflight.narinfo" >/dev/null
-  store_path=$(cmd_build "${build_args[@]}")
-"""
+        early_stats = build_capture.replace(
+            '  if store_path=$(cmd_build "${build_args[@]}"); then\n',
+            '  curl -sL "${cache_url}/preflight.narinfo" >/dev/null\n'
+            '  if store_path=$(cmd_build "${build_args[@]}"); then\n',
+            1,
+        )
         result = run_mutant(
             helper_text.replace(build_capture, early_stats, 1),
             "metadata",

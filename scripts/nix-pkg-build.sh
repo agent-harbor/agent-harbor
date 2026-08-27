@@ -153,8 +153,18 @@ EOF
 
   # Build the package (substitutes from cache if available)
   info "Building $flake_output..."
+  # cmd_metadata captures this function in a command substitution, a context
+  # where Bash disables implicit errexit. Guard the build explicitly so a Nix
+  # failure cannot fall through to Attic publication.
   local out_paths
-  out_paths=$(nix build -L "$flake_output" --no-link --print-out-paths)
+  local build_status
+  if out_paths=$(nix build -L "$flake_output" --no-link --print-out-paths); then
+    :
+  else
+    build_status=$?
+    error "Nix build failed for $flake_output"
+    return "$build_status"
+  fi
 
   if [[ "$no_push" == "false" ]]; then
     info "Pushing to Attic ($attic_cache)..."
@@ -621,8 +631,16 @@ EOF
   [[ "$no_push" == "true" ]] && build_args+=(-n)
   build_args+=("$flake_output")
 
+  # Preserve the build status across the metadata command-substitution boundary
+  # instead of turning a failed build into a generic empty-store-path error.
   local store_path
-  store_path=$(cmd_build "${build_args[@]}")
+  local build_status
+  if store_path=$(cmd_build "${build_args[@]}"); then
+    :
+  else
+    build_status=$?
+    return "$build_status"
+  fi
 
   if [[ -z "$store_path" ]]; then
     error "Build failed, no store path returned"
