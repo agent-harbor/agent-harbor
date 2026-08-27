@@ -73,6 +73,31 @@
       "expectConverged": false
     },
     {
+      "name": "a consolidation pass RE-OPENS a subsystem that had converged",
+      "why": [
+        "M25's flip side, and what turns a pass's empty `:reviewers:` from a",
+        "convenience into a rule. `consolidate-is-not-a-review.test.ts` proves no",
+        "number of passes can REACH a convergence; this proves a pass cannot borrow",
+        "the one two genuine review rounds already earned, because it rewrote",
+        "documents nobody has reviewed since. Pre-fix the pass recorded its two",
+        "apply providers as reviewers, so it joined the streak as a third clean",
+        "round and the subsystem stayed `completed`.",
+        "",
+        "It lives in the parity fixture rather than in either gate's own tests",
+        "because the assertion that mattered was on the DURABLE `:status:` the",
+        "native writer stamps — the field `ah plan`'s admission gate reads — and",
+        "the loop consults the TypeScript gate for the same decision between",
+        "rounds. A pass that re-opened the subsystem for one of them and not the",
+        "other is the divergence this fixture exists to make impossible."
+      ],
+      "rounds": [
+        { "reviewers": ["mock:security", "mock:sre"], "newMustFixCount": 0, "contradictionsIntroduced": 0, "frameChallengeOpenCount": 0 },
+        { "reviewers": ["mock:security", "mock:sre"], "newMustFixCount": 0, "contradictionsIntroduced": 0, "frameChallengeOpenCount": 0 },
+        { "reviewers": [], "newMustFixCount": 0, "contradictionsIntroduced": 0, "frameChallengeOpenCount": 0 }
+      ],
+      "expectConverged": false
+    },
+    {
       "name": "a dirty round breaks the streak",
       "why": "The round before last found something, so the subsystem has survived one re-review, not two.",
       "rounds": [
