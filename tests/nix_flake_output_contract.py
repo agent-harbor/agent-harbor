@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 WORKFLOW = ROOT / ".github/workflows/cloud-adapter-mocks.yml"
 MOCK_RUNNER = ROOT / "tests/mock-cloud/run.sh"
+MOCK_TOOLS = ROOT / "tests/mock-cloud/mocks.nix"
 MOCK_README = ROOT / "tests/mock-cloud/README.md"
 GENERATOR = ROOT / "scripts/generate-install-script.sh"
 HELPER = ROOT / "scripts/nix-pkg-build.sh"
@@ -225,6 +226,7 @@ def validate_sources(overrides: dict[Path, str] | None = None) -> None:
 
     workflow = source(WORKFLOW)
     mock_runner = source(MOCK_RUNNER)
+    mock_tools = source(MOCK_TOOLS)
     mock_readme = source(MOCK_README)
     generator = source(GENERATOR)
     helper = source(HELPER)
@@ -286,6 +288,15 @@ def validate_sources(overrides: dict[Path, str] | None = None) -> None:
     require(
         'return "$resolve_status"' in mock_runner,
         "mock runner must preserve fallback failures across the outer capture",
+    )
+    require(
+        "builtins.readFile ../../flake.lock" in mock_tools
+        and "builtins.fetchTree lock.nodes.${nixpkgsNode}.locked" in mock_tools,
+        "mock tools must resolve nixpkgs from the repository flake lock",
+    )
+    require(
+        "import <nixpkgs>" not in mock_tools,
+        "mock tools must not depend on ambient NIX_PATH state",
     )
     require(
         "nix .#agent-harbor if AH_BIN is unset" in mock_readme,
@@ -419,6 +430,11 @@ def assert_source_mutations_rejected() -> int:
         (WORKFLOW, "persist-credentials: false", "persist-credentials: true"),
         (MOCK_RUNNER, '$REPO#agent-harbor"', '$REPO#agent-harbor-cli"'),
         (MOCK_RUNNER, 'return "$resolve_status"', 'fail "masked resolver failure"'),
+        (
+            MOCK_TOOLS,
+            "import nixpkgsSource { inherit system; }",
+            "import <nixpkgs> { inherit system; }",
+        ),
         (GENERATOR, LINUX_PATTERN, ".#packages.{system}.agent-harbor-cli"),
         (MOCK_README, ".#agent-harbor if", ".#agent-harbor-cli if"),
         (CI_WORKFLOW, "Verify executable Nix flake outputs", "Verify outputs"),
@@ -702,6 +718,52 @@ def assert_mock_fallback() -> int:
     )
     cases += 1
     return cases
+
+
+def assert_mock_tools_build() -> int:
+    require(shutil.which("nix-build") is not None, "nix-build is required")
+    hostile_env = clean_env({"NIX_PATH": ""})
+    result = run(
+        ["nix-build", "--no-out-link", str(MOCK_TOOLS)],
+        env=hostile_env,
+    )
+    require(
+        result.returncode == 0,
+        f"flake-locked mock-tools build failed without NIX_PATH: {result.stderr}",
+    )
+    output = Path(result.stdout.strip())
+    require(
+        output.is_dir()
+        and (output / "bin/moto-python").is_file()
+        and (output / "bin/wiremock-java").is_file()
+        and (output / "share/wiremock-standalone.jar").is_file(),
+        f"mock-tools build produced an incomplete output: {output}",
+    )
+
+    source = read(MOCK_TOOLS)
+    pinned_import = "import nixpkgsSource { inherit system; }"
+    require(pinned_import in source, "mock-tools mutation fixture missing")
+    mutant = source.replace(
+        pinned_import,
+        "import <nixpkgs> { inherit system; }",
+        1,
+    )
+    with tempfile.TemporaryDirectory(prefix="ah-mock-tools-mutant-") as raw_tmp:
+        repo = Path(raw_tmp)
+        mutant_path = repo / "tests/mock-cloud/mocks.nix"
+        mutant_path.parent.mkdir(parents=True)
+        mutant_path.write_text(mutant, encoding="utf-8")
+        shutil.copy2(ROOT / "flake.lock", repo / "flake.lock")
+        result = run(
+            ["nix-build", "--no-out-link", str(mutant_path)],
+            env=hostile_env,
+            cwd=repo,
+        )
+        require(
+            result.returncode != 0 and "Nix search path" in result.stderr,
+            "executable mock-tools oracle accepted ambient <nixpkgs> lookup",
+        )
+    return 2
 
 
 FAKE_EVAL_HELPER = r"""#!/usr/bin/env bash
@@ -1161,6 +1223,7 @@ def main() -> None:
     source_mutants = assert_source_mutations_rejected()
     helper_cases = assert_helper_behavior()
     mock_cases = assert_mock_fallback()
+    mock_tools_cases = assert_mock_tools_build()
     generator_cases = assert_generator_behavior()
     executable_mutants = assert_executable_mutations_rejected()
     override_cases = assert_local_platform_override()
@@ -1168,7 +1231,8 @@ def main() -> None:
     print(
         "validated current flake outputs: "
         f"{source_mutants} source mutants, {helper_cases} helper cases, "
-        f"{mock_cases} mock fallback, {generator_cases} generator cases, "
+        f"{mock_cases} mock fallback, {mock_tools_cases} mock-tools builds, "
+        f"{generator_cases} generator cases, "
         f"{executable_mutants} executable mutants, {override_cases} local overrides, "
         f"{real_nix_cases} real Nix export eval"
     )
