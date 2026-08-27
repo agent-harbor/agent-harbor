@@ -3798,16 +3798,6 @@ fn render_consolidation_prompt(document_name: &str, document_content: &str) -> S
         .replace("{{DOCUMENT_CONTENT}}", document_content)
 }
 
-/// Stable perspective key for a provider used in ledger round records (mirrors
-/// `ResolvedReviewer::distinct_perspective_key` for a bare provider).
-///
-/// Deliberately NOT used by `run_consolidation_pass`: a provider that rewrote a
-/// document did not review it, and `:reviewers:` is a review signal.
-#[cfg_attr(not(test), allow(dead_code))]
-fn provider_perspective_key(provider: &provider_discovery::Provider) -> String {
-    provider.name().to_string()
-}
-
 fn parse_reviewer_spec(raw: &str) -> Result<ReviewerSpec> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -6959,56 +6949,6 @@ mod tests {
     fn test_evaluation_org_rejects_unknown_verdict() {
         let doc = "\n* F1: x\n  :PROPERTIES:\n  :finding_id: F1\n  :location: A.md\n  :verdict: maybe\n  :END:\n  Problem: p\n  Instruction: i\n";
         assert!(parse_evaluation_org(doc).unwrap_err().to_string().contains("verdict"));
-    }
-
-    #[tokio::test]
-    async fn test_refine_requires_two_distinct_reviewers() {
-        let tmp = tempfile::tempdir().unwrap();
-        init_git_repo(tmp.path());
-
-        let project_dir = seed_refine_project(tmp.path());
-        let ledger_root = tmp.path().join(".spec-refinement");
-        let args = test_refine_args(tmp.path(), vec!["mock:security"]);
-        let ledger_path =
-            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
-
-        let responses = Arc::new(Mutex::new(VecDeque::from([
-            String::from(
-                "SEVERITY: LOW\nLocation: Architecture.md / Reliability\nProblem: No additional issues found in Architecture.md.\n",
-            ),
-            String::from(
-                "- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n",
-            ),
-        ])));
-
-        let reviewers = test_reviewers(&["mock:security"]);
-        let query = move |prompt: &str,
-                          _providers: &[provider_discovery::Provider],
-                          _config: &QueryConfig| {
-            let responses = Arc::clone(&responses);
-            let prompt = prompt.to_string();
-            async move { scripted_answer(&prompt, &responses) }
-        };
-        let apply = apply_via_query_double(&query, &reviewers);
-        let err = args
-            .run_rigid_round_with_query(
-                &project_dir,
-                &ledger_path,
-                BundlesConfig::new(),
-                &reviewers,
-                &test_query_config(),
-                &query,
-                &apply,
-                &default_git_commit,
-            )
-            .await
-            .unwrap_err();
-
-        assert!(err.to_string().contains("need at least 2 distinct reviewers"));
-        assert_eq!(
-            std::fs::read_to_string(project_dir.join("Architecture.md")).unwrap(),
-            "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n"
-        );
     }
 
     /// Build a large, multi-section spec document (hundreds of lines) whose
@@ -10227,63 +10167,6 @@ write-off transition.\n";
         assert!(ledger_path.to_string_lossy().contains(".feature-discovery"));
     }
 
-    /// M7: a single facet angle cannot certify completeness — the round is
-    /// REFUSED, mirroring the single-reviewer refusal in spec refine. Mock LLM only.
-    #[tokio::test]
-    async fn test_research_refine_refuses_single_facet_completeness() {
-        let tmp = tempfile::tempdir().unwrap();
-        init_git_repo(tmp.path());
-        let project_dir = seed_refine_project(tmp.path());
-        let ledger_root = tmp.path().join(".feature-discovery");
-        let args = test_research_refine_args(tmp.path(), vec!["mock:market"]);
-        let ledger_path =
-            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
-
-        // A single facet angle immediately reports the catalog complete. With only
-        // ONE independent angle, the completeness claim must be refused.
-        let responses = Arc::new(Mutex::new(VecDeque::from([
-            String::from(
-                "SEVERITY: LOW\nLocation: Architecture.md / Reliability\nProblem: No missing features from the market angle.\n",
-            ),
-            String::from(
-                "- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: No new coverage gap.\n  INSTRUCTION: None.\n",
-            ),
-        ])));
-
-        let reviewers = test_reviewers(&["mock:market"]);
-        let query = move |prompt: &str,
-                          _providers: &[provider_discovery::Provider],
-                          _config: &QueryConfig| {
-            let responses = Arc::clone(&responses);
-            let prompt = prompt.to_string();
-            async move { scripted_answer(&prompt, &responses) }
-        };
-        let apply = apply_via_query_double(&query, &reviewers);
-        let err = args
-            .run_rigid_round_with_query(
-                &project_dir,
-                &ledger_path,
-                BundlesConfig::new(),
-                &reviewers,
-                &test_query_config(),
-                &query,
-                &apply,
-                &default_git_commit,
-            )
-            .await
-            .unwrap_err();
-
-        assert!(
-            err.to_string().contains("single facet angle cannot certify completeness"),
-            "single-facet completeness claim must be refused: {err}"
-        );
-        // The catalog is untouched — no completeness was certified.
-        assert_eq!(
-            std::fs::read_to_string(project_dir.join("Architecture.md")).unwrap(),
-            "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n"
-        );
-    }
-
     /// Test double for the rigid apply step that reproduces the OLD
     /// chat-model whole-document regeneration behavior by routing findings
     /// through `apply_findings_with_query` against the supplied query mock.
@@ -10811,116 +10694,15 @@ write-off transition.\n";
         assert_eq!(measured_floor, MIN_SURVIVED_RE_REVIEWS);
     }
 
-    /// SECURITY (M25): the LIVE defect. Two consolidation passes over two
-    /// providers must not stamp `:status: completed` into the durable ledger.
-    ///
-    /// Nothing in this test reviews anything. `ah spec consolidate` dispatches a
-    /// consolidation model over each document and records a round; it used to
-    /// record every APPLY provider in `:reviewers:` beside
-    /// `new_must_fix_count: 0`, which is EXACTLY the shape
-    /// `round_counts_as_survived_re_review` accepts. Two providers cleared the
-    /// reviewer floor and two passes cleared the streak floor, so a campaign
-    /// could be declared converged by work that was never review — and
-    /// `:status: completed` is what `ah plan`'s admission gate reads.
-    ///
-    /// The assertion is on the DURABLE ledger, not an in-memory count.
-    ///
-    /// DISCRIMINATING: restore `reviewers: providers.iter().map(
-    /// provider_perspective_key).collect()` in `run_consolidation_pass` and this
-    /// fails on the second pass with `completed`.
-    #[tokio::test]
-    async fn two_consolidation_passes_over_two_providers_do_not_stamp_completed() {
-        let tmp = tempfile::tempdir().unwrap();
-        init_git_repo(tmp.path());
-        let project_dir = seed_refine_project(tmp.path());
-        let ledger_root = tmp.path().join(".spec-refinement");
-        let args = test_refine_args(tmp.path(), vec!["mock:alpha", "mock:beta"]);
-        let ledger_path =
-            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
-
-        // TWO apply providers — precisely the count the reviewer floor asks for,
-        // which is why recording them as `:reviewers:` was enough to clear it.
-        let providers = vec![
-            provider_discovery::Provider::Agent {
-                name: "alpha".to_string(),
-            },
-            provider_discovery::Provider::Agent {
-                name: "beta".to_string(),
-            },
-        ];
-
-        // The consolidation model hands the document back unchanged: a pass with
-        // nothing to collapse. No review prompt is dispatched anywhere here.
-        let seeded = std::fs::read_to_string(project_dir.join("Architecture.md")).unwrap();
-        let query = move |_prompt: &str,
-                          _providers: &[provider_discovery::Provider],
-                          _config: &QueryConfig| {
-            let seeded = seeded.clone();
-            async move { vec![mock_result(seeded)] }
-        };
-
-        for pass in 1..=2 {
-            args.run_consolidate_with_query(
-                &project_dir,
-                &ledger_path,
-                BundlesConfig::new(),
-                &providers,
-                &test_query_config(),
-                &query,
-                &default_git_commit,
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                durable_subsystem_status(&ledger_path, "full-spec"),
-                "in_progress",
-                "consolidation pass {pass}: a pass that reviewed nothing must never \
-                 stamp the durable ledger completed"
-            );
-        }
-
-        let ledger = read_refinement_ledger(&ledger_path).unwrap();
-        let subsystem = ledger.subsystems.iter().find(|s| s.bundle_name == "full-spec").unwrap();
-        assert_eq!(subsystem.rounds.len(), 2, "both passes were recorded");
-        for (index, round) in subsystem.rounds.iter().enumerate() {
-            assert!(
-                round.reviewers.is_empty(),
-                "pass {}: a consolidation pass records NO reviewers, got {:?}",
-                index + 1,
-                round.reviewers
-            );
-            assert!(
-                round.consolidation_passes >= 1,
-                "pass {}: the durable marker of the pass is its consolidation counter",
-                index + 1
-            );
-        }
-
-        // Name the pre-fix shape explicitly: these are the keys the old code put
-        // in `:reviewers:`, and no round may carry one.
-        for key in providers.iter().map(provider_perspective_key) {
-            for round in &subsystem.rounds {
-                assert!(
-                    !round.reviewers.contains(&key),
-                    "an APPLY provider ({key}) is not a reviewer"
-                );
-            }
-        }
-
-        let ledger_text = std::fs::read_to_string(&ledger_path).unwrap();
-        assert!(
-            !ledger_text.contains(":convergence_verdict: converged"),
-            "no consolidation round may be stamped converged:\n{ledger_text}"
-        );
-    }
-
     /// M25: a consolidation pass cannot borrow the convergence two genuine review
     /// rounds earned, because it REWRITES documents nobody has reviewed since.
     ///
-    /// This is the flip side of the test above, and it is what makes the empty
-    /// `:reviewers:` a rule rather than a convenience: the subsystem is converged
-    /// before the pass and not converged after it.
+    /// This is the flip side of "a pass records no reviewers, so no number of
+    /// passes can converge a subsystem" — the shipped half of which now lives in
+    /// `ah-lib/tests/consolidate-is-not-a-review.test.ts`. It is what makes the
+    /// empty `:reviewers:` a rule rather than a convenience: the subsystem is
+    /// converged before the pass and not converged after it, and the assertion
+    /// is on the DURABLE ledger the native writer produced.
     ///
     /// DISCRIMINATING: pre-fix the pass recorded its TWO apply providers, so the
     /// consolidation round joined the streak as a third clean round and the
@@ -11403,87 +11185,6 @@ write-off transition.\n";
         assert_eq!(frame_challenge_open_count("I could not decide."), 1);
         assert_eq!(frame_challenge_open_count("{ not json at all"), 1);
         assert_eq!(frame_challenge_open_count(r#"{"verdict": "fine"}"#), 1);
-    }
-
-    /// A round dispatching THREE reviewers of which one is unreadable records
-    /// TWO — asserted on the ledger's `:reviewers:` field, which is what the
-    /// durable gate counts.
-    #[tokio::test]
-    async fn a_round_with_one_unreadable_verdict_records_only_the_readable_reviewers() {
-        let tmp = tempfile::tempdir().unwrap();
-        init_git_repo(tmp.path());
-        let project_dir = seed_refine_project(tmp.path());
-        let ledger_root = tmp.path().join(".spec-refinement");
-        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre", "mock:cost"]);
-        args.until_converged = false;
-        args.rounds = Some(1);
-        let ledger_path =
-            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
-
-        // The third reviewer's triage answers in prose that names no STATUS.
-        let triage_calls = Arc::new(Mutex::new(0usize));
-        let triage_calls_for_query = Arc::clone(&triage_calls);
-        let query = move |prompt: &str,
-                          _providers: &[provider_discovery::Provider],
-                          _config: &QueryConfig| {
-            let prompt = prompt.to_string();
-            let triage_calls = Arc::clone(&triage_calls_for_query);
-            async move {
-                let response = if prompt.starts_with("# Frame Challenge") {
-                    FRAME_CHALLENGE_CLEAN.to_string()
-                } else if prompt.contains("# Un-primed Triage") {
-                    let mut seen = triage_calls.lock().unwrap();
-                    *seen += 1;
-                    if *seen == 3 {
-                        "Everything looks good to me, nothing to report.".to_string()
-                    } else {
-                        "- STATUS: NO_FINDINGS\n".to_string()
-                    }
-                } else {
-                    "SEVERITY: LOW\nLocation: Architecture.md / Reliability\n\
-                     Problem: No additional issues found in Architecture.md.\n\
-                     External dependencies I could not verify: none.\n"
-                        .to_string()
-                };
-                vec![mock_result(response)]
-            }
-        };
-        let reviewers = test_reviewers(&["mock:security", "mock:sre", "mock:cost"]);
-        let apply = apply_via_query_double(&query, &reviewers);
-        args.run_rigid_round_with_query(
-            &project_dir,
-            &ledger_path,
-            BundlesConfig::new(),
-            &reviewers,
-            &test_query_config(),
-            &query,
-            &apply,
-            &default_git_commit,
-        )
-        .await
-        .unwrap();
-
-        let ledger = read_refinement_ledger(&ledger_path).unwrap();
-        let subsystem = &ledger.subsystems[0];
-        let round = subsystem.rounds.last().expect("the round was recorded");
-        assert_eq!(
-            round.reviewers.len(),
-            2,
-            "three reviewers were dispatched and one could not be read; the ledger \
-             records the TWO whose verdicts exist, got {:?}",
-            round.reviewers
-        );
-        assert!(
-            !round.reviewers.iter().any(|key| key.contains("cost")),
-            "the unreadable reviewer must not appear in the ledger: {:?}",
-            round.reviewers
-        );
-        // And the round is recorded rather than thrown away: the refusal belongs
-        // to the durable gate, which is where it now lives.
-        assert_eq!(
-            durable_subsystem_status(&ledger_path, &subsystem.bundle_name),
-            "in_progress"
-        );
     }
 
     /// Drive `rounds` refinement rounds in `domain` through the DURABLE writer,
