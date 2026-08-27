@@ -15147,10 +15147,44 @@ mod tests {
             .run_in_vm(proxy_config, AgentSoftware::Claude, false, None)
             .await
             .expect_err("VM path should reach starting-point resolution after proxy capture");
-        assert!(
-            format!("{error:#}").contains("missing-proxied-starting-point"),
-            "expected the production VM starting-point failure after proxy capture, got {error:#}"
-        );
+        let rendered = format!("{error:#}");
+        // What this test pins is the ORDER: `run_in_vm` must refresh the
+        // selected account and capture proxy material BEFORE it touches
+        // starting points, so the proxy never sees a stale token. The failure
+        // it observes at the starting-point step is therefore the marker, and
+        // *which* refusal that step emits is not a property of this test — it
+        // is `supports_legacy_linux_vm_starting_points`, whose runtime scope
+        // (QEMU on Linux, explicit Tart-Linux on macOS, nothing anywhere else)
+        // is pinned by
+        // `legacy_vm_starting_point_build_on_miss_is_scoped_to_linux_local_backends`.
+        // Asserting the Linux-only spelling unconditionally made this test red
+        // on every other host for a reason that had nothing to do with credential
+        // ordering, so key the expectation off the same predicate the production
+        // code branches on.
+        if super::supports_legacy_linux_vm_starting_points(&args.vm_orchestrator, &args.vm_guest_os)
+        {
+            assert!(
+                rendered.contains("missing-proxied-starting-point"),
+                "expected the production VM starting-point lookup to fail on the requested \
+                 id after proxy capture, got {rendered}"
+            );
+        } else {
+            // Off the legacy image-backed runtimes the same step must refuse an
+            // explicit `--starting-point` outright rather than silently ignoring
+            // it and booting a default image — the fail-closed half of the same
+            // contract. Assert the refusal names the requested mode AND points at
+            // the supported runtimes, so a regression that degrades this into a
+            // generic error (or a silent `Ok(None)`) still fails here.
+            assert!(
+                rendered.contains("does not support legacy image-backed starting points"),
+                "off QEMU-on-Linux / Tart-Linux-on-macOS the VM starting-point step must \
+                 refuse an explicit --starting-point, got {rendered}"
+            );
+            assert!(
+                rendered.contains("REST task-launch path"),
+                "the refusal must name the supported alternative, got {rendered}"
+            );
+        }
         events.lock().unwrap().push("starting-point");
         assert_eq!(
             *events.lock().unwrap(),

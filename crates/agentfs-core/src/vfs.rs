@@ -3136,8 +3136,20 @@ impl FsCore {
                 // 3. The path is NOT whiteout (deleted from lower layer)
                 if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
                     if let Some(lower_fs) = &self.lower_fs {
-                        return lower_fs.stat(path).map(|attrs| (attrs, None));
+                        if let Ok(attrs) = lower_fs.stat(path) {
+                            return Ok((attrs, None));
+                        }
                     }
+                }
+                // Final interpose fallback, mirroring `stat`/`lstat`: an
+                // unhooked NT call may have created the file directly in the
+                // backstore. `readdir` already merges such entries
+                // (`merge_backstore_dir_entries`), so without this `getattr`
+                // reports ENOENT for a name the listing just returned — the
+                // `-????????? … FETCH_HEAD` line `ls` prints when readdir
+                // succeeds and `lstat` does not.
+                if let Some(attrs) = self.try_reconcile_unhooked_backstore_entry(pid, path) {
+                    return Ok((attrs, None));
                 }
                 Err(FsError::NotFound)
             }
@@ -3179,7 +3191,19 @@ impl FsCore {
                     && !self.is_whiteout_in_branch(branch, path)
                 {
                     if let Some(lower_fs) = &self.lower_fs {
-                        return lower_fs.stat(path);
+                        if let Ok(attrs) = lower_fs.stat(path) {
+                            return Ok(attrs);
+                        }
+                    }
+                }
+                // Same final interpose fallback as `getattr_with_node_id`, but
+                // only when the caller is asking about the branch this pid is
+                // actually on: reconciliation registers a node in *that*
+                // branch's tree, so running it for a cross-branch query would
+                // write into the wrong branch.
+                if self.branch_for_process(pid) == branch {
+                    if let Some(attrs) = self.try_reconcile_unhooked_backstore_entry(pid, path) {
+                        return Ok(attrs);
                     }
                 }
                 Err(FsError::NotFound)
@@ -7711,6 +7735,45 @@ impl FsCore {
                 Ok(upper_path)
             }
             Err(FsError::NotFound) => {
+                // The file may already exist in the session upper with no VFS
+                // node behind it — an unhooked NT call (typically
+                // `NtCreateFile` with a non-NULL `RootDirectory` derived from a
+                // handle the daemon forwarded) writes straight into the
+                // backstore. `readdir` merges such entries
+                // (`merge_backstore_dir_entries`) and `stat` reconciles them,
+                // so `open` has to as well: otherwise the shim reports ENOENT
+                // for a file `ls` just listed and whose bytes are on disk.
+                // This is the `git fetch` → `.git/FETCH_HEAD` case; the
+                // following `git checkout FETCH_HEAD` died with
+                // `pathspec 'FETCH_HEAD' did not match any file(s) known to
+                // git`.
+                //
+                // Runs BEFORE the lower-layer copy-up below because the upper
+                // layer shadows the lower one — copying the lower version over
+                // an already-written upper file would destroy data.
+                //
+                // `try_reconcile_unhooked_backstore_entry` deliberately does
+                // not register directories or symlinks, so only take this fast
+                // path once `resolve_path` confirms a node now exists; anything
+                // else falls through to the normal materialisation logic.
+                if let Some(reconciled) =
+                    self.try_reconcile_unhooked_backstore_entry(&pid_struct, path)
+                {
+                    if !reconciled.is_dir && !reconciled.is_symlink {
+                        if let Ok((node_id, _)) = self.resolve_path(&pid_struct, path) {
+                            if create && excl {
+                                return Err(FsError::AlreadyExists);
+                            }
+                            if write
+                                || (flags & platform::O_APPEND) != 0
+                                || (flags & platform::O_TRUNC) != 0
+                            {
+                                self.eager_upperize_for_write(node_id)?;
+                            }
+                            return Ok(upper_path);
+                        }
+                    }
+                }
                 // Try to copy-up from the lower layer.
                 if let Some(lower_fs) = &self.lower_fs {
                     let vfs_rel = vfs_path.as_path();

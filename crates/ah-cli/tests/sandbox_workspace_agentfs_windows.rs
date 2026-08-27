@@ -266,6 +266,109 @@ fn resolve_test_bash() -> String {
     "bash".to_string()
 }
 
+/// The network posture a sandbox launch under test runs with.
+///
+/// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §6 and §7.1 require
+/// a session to get **no network capability unless `--allow-network` is set**,
+/// and `SandboxConfig::effective_allow_network` defaults the flag to `false`.
+/// Since `10ab87cb4` ("actually enforce NetworkIsolated — it was never wired
+/// up") that requirement is genuinely enforced on Windows: `ah-cli` injects
+/// `ah_sandbox_interpose_shim.dll` and sets `AH_SANDBOX_NET_POLICY`, whose
+/// `connect`/`WSAConnect`/DNS hooks deny outbound traffic.
+///
+/// Before that commit the flag was only *logged*, so a probe that fetched from
+/// a remote host worked without asking for network. Two probes in this file did
+/// exactly that, and once the guarantee became real they failed at the fetch —
+/// `fatal: unable to access 'https://github.com/…': Failed to connect to
+/// github.com:443 after 8 ms: Could not connect to server`, exit 128 — long
+/// before reaching the filesystem property they exist to measure. Making the
+/// posture an explicit argument (rather than an implicit default) is what keeps
+/// that confusion from recurring; [`assert_network_posture_matches_probe`]
+/// turns the mismatch into an immediate, self-explaining panic.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SandboxNetwork {
+    /// The production default: `--allow-network` is not passed at all, so the
+    /// session falls back to the fail-closed `loopback_only` policy. Every
+    /// filesystem-isolation probe in this file wants this — it is the posture
+    /// real sessions run under.
+    Isolated,
+    /// `--allow-network true`. Only for probes whose *subject* requires
+    /// reaching a remote host (a `git fetch` / `git clone` from an upstream
+    /// URL). It relaxes network policy and nothing else: every filesystem
+    /// assertion still runs against the same AgentFS overlay.
+    Allowed,
+}
+
+impl SandboxNetwork {
+    /// The `--allow-network <value>` argv pair, or nothing for the default.
+    ///
+    /// Passing no flag at all (rather than `--allow-network false`) is
+    /// deliberate: it keeps the isolated probes exercising the *default* code
+    /// path, which is the one a real session takes.
+    fn cli_args(self) -> &'static [&'static str] {
+        match self {
+            SandboxNetwork::Isolated => &[],
+            SandboxNetwork::Allowed => &["--allow-network", "true"],
+        }
+    }
+}
+
+/// Return the first remote `http(s)://` URL a sandboxed probe would contact,
+/// ignoring loopback (which stays reachable under `loopback_only` and is how
+/// the LLM-proxy path is exercised).
+///
+/// Text-scanning the command is sufficient and deliberate: these probes embed
+/// their upstreams as literal URLs, and the alternative — discovering the
+/// mismatch from a child's exit code — is precisely the failure mode that cost
+/// this file two red tests.
+fn remote_url_in_probe(bash_cmd: &str) -> Option<String> {
+    for scheme in ["https://", "http://"] {
+        let mut rest = bash_cmd;
+        while let Some(at) = rest.find(scheme) {
+            let candidate = &rest[at..];
+            let end = candidate
+                .find(|c: char| c.is_whitespace() || c == '\'' || c == '"' || c == ';')
+                .unwrap_or(candidate.len());
+            let url = &candidate[..end];
+            let host = url[scheme.len()..].split('/').next().unwrap_or("");
+            let host = host.split(':').next().unwrap_or("");
+            let is_loopback = host.eq_ignore_ascii_case("localhost")
+                || host == "127.0.0.1"
+                || host == "::1"
+                || host == "[::1]";
+            if !host.is_empty() && !is_loopback {
+                return Some(url.to_string());
+            }
+            rest = &candidate[end.max(1)..];
+        }
+    }
+    None
+}
+
+/// Fail loudly when a probe that must reach the internet launches with the
+/// default (network-isolated) posture.
+///
+/// Without this the symptom is a bare non-zero exit from deep inside `git`,
+/// which reads as a filesystem regression in a file whose entire purpose is
+/// filesystem regressions.
+fn assert_network_posture_matches_probe(bash_cmd: &str, network: SandboxNetwork) {
+    if network == SandboxNetwork::Allowed {
+        return;
+    }
+    if let Some(url) = remote_url_in_probe(bash_cmd) {
+        panic!(
+            "this sandbox probe contacts {url}, but it launches with the production \
+             default network posture, under which \
+             `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §6/§7.1 requires \
+             the session to have no network. The child will fail at the fetch \
+             (`Failed to connect to …: Could not connect to server`) before reaching \
+             the filesystem property under test.\n\
+             Use `run_sandbox_with_network(.., SandboxNetwork::Allowed)` when the probe's \
+             subject genuinely needs egress; otherwise point it at a local fixture."
+        );
+    }
+}
+
 /// Run `ah agent sandbox --fs-snapshots <provider> -- bash -c '<cmd>'` and
 /// return (exit_code, stdout, stderr). Inherits `AGENTFS_CONTROL_PATH`.
 ///
@@ -278,21 +381,16 @@ fn run_sandbox_with_env(
     bash_cmd: &str,
     control_path: &std::path::Path,
     extra_env: &[(&str, &std::ffi::OsStr)],
+    network: SandboxNetwork,
 ) -> (i32, String, String) {
+    assert_network_posture_matches_probe(bash_cmd, network);
     let bash = resolve_test_bash();
     let mut cmd = Command::new(ah);
-    cmd.args([
-        "agent",
-        "sandbox",
-        "--fs-snapshots",
-        provider,
-        "--",
-        &bash,
-        "-c",
-        bash_cmd,
-    ])
-    .env("AGENTFS_CONTROL_PATH", control_path)
-    .current_dir(cwd);
+    cmd.args(["agent", "sandbox", "--fs-snapshots", provider]);
+    cmd.args(network.cli_args());
+    cmd.args(["--", &bash, "-c", bash_cmd])
+        .env("AGENTFS_CONTROL_PATH", control_path)
+        .current_dir(cwd);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -321,7 +419,30 @@ fn run_sandbox(
     bash_cmd: &str,
     control_path: &std::path::Path,
 ) -> (i32, String, String) {
-    run_sandbox_with_env(ah, cwd, provider, bash_cmd, control_path, &[])
+    run_sandbox_with_env(
+        ah,
+        cwd,
+        provider,
+        bash_cmd,
+        control_path,
+        &[],
+        SandboxNetwork::Isolated,
+    )
+}
+
+/// [`run_sandbox`] with an explicit network posture.
+///
+/// Reserved for probes whose subject is a fetch from a remote upstream; see
+/// [`SandboxNetwork`] for why the default must stay isolated.
+fn run_sandbox_with_network(
+    ah: &std::path::Path,
+    cwd: &std::path::Path,
+    provider: &str,
+    bash_cmd: &str,
+    control_path: &std::path::Path,
+    network: SandboxNetwork,
+) -> (i32, String, String) {
+    run_sandbox_with_env(ah, cwd, provider, bash_cmd, control_path, &[], network)
 }
 
 /// `run_sandbox`, but with the shim's diagnostic channel moved OFF the
@@ -384,8 +505,83 @@ fn run_sandbox_with_shim_log_files(
         bash_cmd,
         control_path,
         &[("AGENTFS_INTERPOSE_LOG_DIR", log_dir.as_os_str())],
+        SandboxNetwork::Isolated,
     );
     (rc, stdout, stderr, log_dir)
+}
+
+/// Regression for the two probes that silently broke when Windows started
+/// honouring `--allow-network` (`10ab87cb4`).
+///
+/// Both fetch from `https://github.com/…` while launching under the production
+/// default posture, which spec §6/§7.1 requires to have no network. The result
+/// was `exit 128` from `git` and two red *filesystem* tests whose filesystem
+/// code never ran. This pins the harness guard that now turns that mistake into
+/// an immediate, self-explaining panic — and pins that the guard does not fire
+/// for the isolated probes, which must keep exercising the default posture.
+///
+/// Hermetic and instant: it exercises the predicate, not a sandbox launch.
+#[test]
+fn network_posture_guard_flags_remote_probes_and_ignores_local_ones() {
+    // The exact upstreams the two repaired probes use.
+    for (probe, expected) in [
+        (
+            "git remote add origin https://github.com/nim-lang/c2nim.git; git fetch",
+            Some("https://github.com/nim-lang/c2nim.git"),
+        ),
+        (
+            "git remote add origin https://github.com/nim-lang/csources_v3.git",
+            Some("https://github.com/nim-lang/csources_v3.git"),
+        ),
+        // Loopback stays reachable under `loopback_only`, so it must NOT be
+        // flagged — otherwise the guard would forbid the LLM-proxy shape.
+        ("curl http://127.0.0.1:8080/health", None),
+        ("curl https://localhost:8443/health", None),
+        // The overwhelmingly common case in this file: no egress at all.
+        ("touch marker.txt; ls -la", None),
+    ] {
+        assert_eq!(
+            remote_url_in_probe(probe).as_deref(),
+            expected,
+            "remote-URL detection disagreed for probe: {probe}"
+        );
+    }
+
+    // The guard is a no-op once the probe has asked for network...
+    assert_network_posture_matches_probe(
+        "git fetch https://github.com/nim-lang/c2nim.git",
+        SandboxNetwork::Allowed,
+    );
+    // ...and a no-op for a probe that needs none.
+    assert_network_posture_matches_probe("touch marker.txt", SandboxNetwork::Isolated);
+
+    // And it fires for the combination that produced the two red tests. The
+    // default hook would dump the (deliberate) panic to stderr and make a
+    // PASSING run look like a failure, so silence it for the duration; nextest
+    // gives every test its own process, so the swap cannot affect anything else.
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let fired = std::panic::catch_unwind(|| {
+        assert_network_posture_matches_probe(
+            "git fetch https://github.com/nim-lang/c2nim.git",
+            SandboxNetwork::Isolated,
+        );
+    });
+    std::panic::set_hook(previous_hook);
+    assert!(
+        fired.is_err(),
+        "a probe that contacts github.com under the default no-network posture must \
+         fail loudly in the harness rather than as an opaque non-zero exit from git"
+    );
+
+    // `--allow-network true` is the spelling `ah agent sandbox` parses
+    // (`parse_bool_flag`), and the isolated posture must pass NO flag so it
+    // keeps taking the production default code path.
+    assert_eq!(
+        SandboxNetwork::Allowed.cli_args(),
+        ["--allow-network", "true"]
+    );
+    assert!(SandboxNetwork::Isolated.cli_args().is_empty());
 }
 
 /// Emit a `[skip]` line for a test that cannot run in this environment.
@@ -1850,6 +2046,7 @@ fn run_sandbox_with_log(
         bash_cmd,
         control_path,
         &[("AGENTFS_INTERPOSE_LOG", std::ffi::OsStr::new("1"))],
+        SandboxNetwork::Isolated,
     )
 }
 
@@ -3120,8 +3317,21 @@ fn e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises() {
         hash = csources_hash,
     );
 
-    let (rc, stdout, stderr) =
-        run_sandbox(&ah, ws_path, "agentfs-interpose", &bash_cmd, &control_path);
+    // `--allow-network true`: the probe's subject is the `gcc -o ../bin/nim`
+    // link step of the REAL csources_v3 `build.sh` at a pinned commit, which
+    // this test must first clone from GitHub. Under the production default the
+    // session has no network (spec §6/§7.1, enforced since `10ab87cb4`) and the
+    // clone dies with `Failed to connect to github.com:443`, exit 128, before
+    // any file is written. Relaxing network policy leaves the filesystem
+    // assertion — that `../bin/nim` materialises in the overlay — untouched.
+    let (rc, stdout, stderr) = run_sandbox_with_network(
+        &ah,
+        ws_path,
+        "agentfs-interpose",
+        &bash_cmd,
+        &control_path,
+        SandboxNetwork::Allowed,
+    );
 
     // Dump fork-probe results for diagnostic visibility regardless
     // of test outcome.  Each file represents a process the shim DLL
@@ -3260,8 +3470,22 @@ fn e2e_windows_sandbox_interpose_git_fetch_head_visibility() {
         url = url,
     );
 
-    let (rc, stdout, stderr) =
-        run_sandbox(&ah, ws_path, "agentfs-interpose", &bash_cmd, &control_path);
+    // `--allow-network true`: the probe's subject is `.git/FETCH_HEAD`
+    // write-then-read visibility, and the write only happens because a real
+    // `git fetch` against the upstream above produces it. Under the production
+    // default the session has no network (spec §6/§7.1, enforced since
+    // `10ab87cb4`) and the fetch dies with `Failed to connect to
+    // github.com:443`, so all three markers below would report a network
+    // failure dressed up as an overlay-visibility failure. Nothing about the
+    // filesystem assertion changes.
+    let (rc, stdout, stderr) = run_sandbox_with_network(
+        &ah,
+        ws_path,
+        "agentfs-interpose",
+        &bash_cmd,
+        &control_path,
+        SandboxNetwork::Allowed,
+    );
 
     // Always dump the captured output so a failing run makes clear
     // which of the three markers fired.
