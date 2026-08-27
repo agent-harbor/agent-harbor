@@ -20,19 +20,29 @@ from typing import Any
 import yaml
 
 
-AUTHORIZATION = (
+OLD_AUTHORIZATION = (
     "AHPR-MV03-RECOVER-RUN-33068640725-ATTEMPT-1-JOB-98504936089-"
     "F0E8ADC90262FFEA87F5B1E27321DEDE2F42D5C6"
+)
+AUTHORIZATION = (
+    "AHPR-MV03-RECOVER-O2-AFTER-FAILED-RUN-33122806575-ATTEMPT-1-"
+    "JOB-98693646498-HEAD-658E663389FE1EEC79D3D92840F618608190461F-"
+    "HTTP-400-DEPLOY-RUN-33068640725-ATTEMPT-1-JOB-98504936089-"
+    "HEAD-F0E8ADC90262FFEA87F5B1E27321DEDE2F42D5C6"
 )
 UPLOAD_ARTIFACT = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
 WRANGLER_ACTION = "cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd"
 REJECT_IF = f"""${{{{ github.event_name == 'workflow_dispatch' &&
     ((inputs.production_webui && inputs.recover_production_webui_evidence) ||
+     (inputs.recover_production_webui_evidence && github.ref != 'refs/heads/main') ||
+     (inputs.recover_production_webui_evidence && github.ref_name != 'main') ||
      (inputs.recover_production_webui_evidence && inputs.recovery_authorization != '{AUTHORIZATION}') ||
      (!inputs.recover_production_webui_evidence && inputs.recovery_authorization != '')) }}}}"""
 RECOVERY_IF = f"""${{{{ github.event_name == 'workflow_dispatch' &&
     !inputs.production_webui &&
     inputs.recover_production_webui_evidence &&
+    github.ref == 'refs/heads/main' &&
+    github.ref_name == 'main' &&
     inputs.recovery_authorization == '{AUTHORIZATION}' }}}}"""
 DEPLOY_GUARD = """${{ github.event_name != 'workflow_dispatch' ||
     (!inputs.recover_production_webui_evidence &&
@@ -55,7 +65,7 @@ HEAD_SHA = "f0e8adc90262ffea87f5b1e27321dede2f42d5c6"
 RECOVERY_SHA = "abcdef0123456789abcdef0123456789abcdef01"
 API_URL = (
     f"https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/pages/projects/"
-    "agent-harbor-webui/deployments?env=production&per_page=100"
+    "agent-harbor-webui/deployments?env=production&page=1&per_page=10"
 )
 
 
@@ -107,64 +117,98 @@ def validate_test_wrapper() -> None:
 def validate_mode_truth_table() -> None:
     """Prove the exact locked guards have one active mode for every dispatch."""
 
-    authorizations = ("", AUTHORIZATION, "wrong-confirmation")
-    for production in (False, True):
-        for recovery in (False, True):
-            for authorization in authorizations:
-                reject = (
-                    (production and recovery)
-                    or (recovery and authorization != AUTHORIZATION)
-                    or (not recovery and authorization != "")
-                )
-                recover = not production and recovery and authorization == AUTHORIZATION
-                deploy_webui = not recovery and authorization == ""
-                deploy_non_production = (
-                    not production and not recovery and authorization == ""
-                )
-                record = production and not recovery and authorization == ""
+    authorizations = (
+        "",
+        AUTHORIZATION,
+        OLD_AUTHORIZATION,
+        f"{AUTHORIZATION}-MALFORMED",
+        "wrong-confirmation",
+    )
+    refs = (
+        ("refs/heads/main", "main"),
+        ("refs/tags/main", "main"),
+        ("refs/heads/dev", "dev"),
+        ("refs/heads/main", "forged-main-name"),
+    )
+    for full_ref, ref_name in refs:
+        for production in (False, True):
+            for recovery in (False, True):
+                for authorization in authorizations:
+                    reject = (
+                        (production and recovery)
+                        or (recovery and full_ref != "refs/heads/main")
+                        or (recovery and ref_name != "main")
+                        or (recovery and authorization != AUTHORIZATION)
+                        or (not recovery and authorization != "")
+                    )
+                    recover = (
+                        not production
+                        and recovery
+                        and full_ref == "refs/heads/main"
+                        and ref_name == "main"
+                        and authorization == AUTHORIZATION
+                    )
+                    deploy_webui = not recovery and authorization == ""
+                    deploy_non_production = (
+                        not production and not recovery and authorization == ""
+                    )
+                    record = production and not recovery and authorization == ""
 
-                valid_normal = not production and not recovery and authorization == ""
-                valid_production = production and not recovery and authorization == ""
-                valid_recovery = (
-                    not production and recovery and authorization == AUTHORIZATION
-                )
-                valid_modes = sum((valid_normal, valid_production, valid_recovery))
-                require(valid_modes <= 1, "manual modes overlap")
+                    valid_normal = (
+                        not production and not recovery and authorization == ""
+                    )
+                    valid_production = (
+                        production and not recovery and authorization == ""
+                    )
+                    valid_recovery = (
+                        not production
+                        and recovery
+                        and full_ref == "refs/heads/main"
+                        and ref_name == "main"
+                        and authorization == AUTHORIZATION
+                    )
+                    valid_modes = sum((valid_normal, valid_production, valid_recovery))
+                    require(valid_modes <= 1, "manual modes overlap")
 
-                if reject:
-                    require(
-                        not recover
-                        and not deploy_webui
-                        and not deploy_non_production
-                        and not record,
-                        "rejected dispatch could still deploy, recover, or record",
-                    )
-                elif valid_normal:
-                    require(
-                        deploy_webui
-                        and deploy_non_production
-                        and not recover
-                        and not record,
-                        "ordinary dispatch behavior changed",
-                    )
-                elif valid_production:
-                    require(
-                        deploy_webui
-                        and record
-                        and not recover
-                        and not deploy_non_production,
-                        "production dispatch behavior changed",
-                    )
-                elif valid_recovery:
-                    require(
-                        recover
-                        and not deploy_webui
-                        and not deploy_non_production
-                        and not record,
-                        "recovery dispatch is not read-only",
-                    )
-                else:
-                    raise ContractError("unclassified dispatch mode did not reject")
+                    if reject:
+                        require(
+                            not recover
+                            and not deploy_webui
+                            and not deploy_non_production
+                            and not record,
+                            "rejected dispatch could still deploy, recover, or record",
+                        )
+                    elif valid_normal:
+                        require(
+                            deploy_webui
+                            and deploy_non_production
+                            and not recover
+                            and not record,
+                            "ordinary dispatch behavior changed",
+                        )
+                    elif valid_production:
+                        require(
+                            deploy_webui
+                            and record
+                            and not recover
+                            and not deploy_non_production,
+                            "production dispatch behavior changed",
+                        )
+                    elif valid_recovery:
+                        require(
+                            recover
+                            and not deploy_webui
+                            and not deploy_non_production
+                            and not record,
+                            "recovery dispatch is not read-only",
+                        )
+                    else:
+                        raise ContractError("unclassified dispatch mode did not reject")
+
+                    if authorization == OLD_AUTHORIZATION:
+                        require(
+                            reject and not recover, "consumed ordinal-1 authorization"
+                        )
 
     for event_name in ("pull_request", "workflow_run"):
         deploy_guard = event_name != "workflow_dispatch" or False
@@ -180,6 +224,10 @@ def validate_mode_truth_table() -> None:
 def validate(workflow_text: str, reusable_text: str) -> None:
     workflow = load_workflow(workflow_text, "deploy-sites")
     reusable = load_workflow(reusable_text, "reusable-deploy-site")
+    require(
+        OLD_AUTHORIZATION not in workflow_text,
+        "consumed ordinal-1 authorization must not remain executable",
+    )
 
     triggers = workflow.get("on", {})
     require(
@@ -274,8 +322,9 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         == {
             "CLOUDFLARE_ACCOUNT_ID": "${{ secrets.CLOUDFLARE_ACCOUNT_ID }}",
             "CLOUDFLARE_API_TOKEN": "${{ secrets.CLOUDFLARE_API_TOKEN }}",
+            "RECOVERY_AUTHORIZATION": "${{ inputs.recovery_authorization }}",
         },
-        "only existing Cloudflare credentials may enter recovery",
+        "recovery may receive only existing Cloudflare credentials and its authorization",
     )
     run = capture["run"]
     require(
@@ -295,9 +344,14 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         run.count("https://api.cloudflare.com/") == 1, "one fixed Cloudflare endpoint"
     )
     require(
-        "pages/projects/agent-harbor-webui/deployments?env=production&per_page=100"
-        in run,
+        "pages/projects/agent-harbor-webui/"
+        'deployments?env=production&page=1&per_page=10"' in run,
         "fixed production project endpoint",
+    )
+    require(
+        "https://developers.cloudflare.com/api/resources/pages/subresources/"
+        "projects/subresources/deployments/methods/list/" in run,
+        "bounded Pages query must retain its official API citation",
     )
     require(
         "Authorization: Bearer %s" in run and '--header "@${auth_header}"' in run,
@@ -342,10 +396,13 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         "token must not inject a second header",
     )
     require("--connect-timeout 15" in run and "--max-time 60" in run, "bounded GET")
+    require("--location" not in run and "--retry" not in run, "no redirect or retry")
     for validation in (
+        f'test "$RECOVERY_AUTHORIZATION" = "{AUTHORIZATION}"',
         'test "$GITHUB_REPOSITORY" = "agent-harbor/agent-harbor"',
         'test "$GITHUB_WORKFLOW" = "Deploy sites"',
         'test "$GITHUB_EVENT_NAME" = "workflow_dispatch"',
+        'test "$GITHUB_REF" = "refs/heads/main"',
         'test "$GITHUB_REF_NAME" = "main"',
         '[[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]',
         '[[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]',
@@ -362,9 +419,11 @@ def validate(workflow_text: str, reusable_text: str) -> None:
             'test -n "$CLOUDFLARE_API_TOKEN"',
             "[[ \"$CLOUDFLARE_API_TOKEN\" != *$'\\r'* ]]",
             "[[ \"$CLOUDFLARE_API_TOKEN\" != *$'\\n'* ]]",
+            f'test "$RECOVERY_AUTHORIZATION" = "{AUTHORIZATION}"',
             'test "$GITHUB_REPOSITORY" = "agent-harbor/agent-harbor"',
             'test "$GITHUB_WORKFLOW" = "Deploy sites"',
             'test "$GITHUB_EVENT_NAME" = "workflow_dispatch"',
+            'test "$GITHUB_REF" = "refs/heads/main"',
             'test "$GITHUB_REF_NAME" = "main"',
             '[[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]',
             '[[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]',
@@ -380,7 +439,24 @@ def validate(workflow_text: str, reusable_text: str) -> None:
     ordered_capture = [
         ".success == true",
         '(.errors | type == "array" and length == 0)',
+        '(.messages | type == "array")',
         '(.result | type == "array")',
+        '(.result_info | type == "object")',
+        ".result_info.page == 1",
+        ".result_info.per_page == 10",
+        '(.result_info.count | type == "number")',
+        "(.result_info.count | floor) == .result_info.count",
+        ".result_info.count >= 1",
+        ".result_info.count <= 10",
+        ".result_info.count == (.result | length)",
+        '(.result_info | has("total_count")) == false',
+        '(.result_info.total_count | type == "number")',
+        "(.result_info.total_count | floor) == .result_info.total_count",
+        ".result_info.total_count >= .result_info.count",
+        '(.result_info | has("total_pages")) == false',
+        '(.result_info.total_pages | type == "number")',
+        "(.result_info.total_pages | floor) == .result_info.total_pages",
+        ".result_info.total_pages >= 1",
         "def timestamp:",
         '.project_name == "agent-harbor-webui"',
         '.environment == "production"',
@@ -397,7 +473,7 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         '(.latest_stage.started_on | timestamp) <= ("2026-08-27T11:45:37Z" | timestamp)',
         '(.latest_stage.ended_on | timestamp) >= ("2026-08-27T11:43:32Z" | timestamp)',
         '(.latest_stage.ended_on | timestamp) <= ("2026-08-27T11:45:37Z" | timestamp)',
-        'test "$(jq \'length\' "$matched_response")" -eq 1',
+        'test "$(jq \'.matches | length\' "$matched_response")" -eq 1',
         'test("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")',
         'schema: "agent-harbor-production-webui-pages-deployment-evidence-v1"',
         'repository: "agent-harbor/agent-harbor"',
@@ -409,17 +485,49 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         "deploy_job_id: 98504936089",
         'run_started_at: "2026-08-27T11:43:32Z"',
         'run_completed_at: "2026-08-27T11:45:37Z"',
+        "prior_failed_recovery:",
+        "ordinal: 1",
+        'head_sha: "658e663389fe1eec79d3d92840f618608190461f"',
+        "run_id: 33122806575",
+        "run_attempt: 1",
+        "recovery_job_id: 98693646498",
+        'conclusion: "failure"',
+        "http_status: 400",
+        "artifact_produced: false",
+        'reject_invalid_manual_mode: "skipped"',
+        'recover_production_webui_evidence: "failure"',
+        'deploy_docs_site: "skipped"',
+        'deploy_webui: "skipped"',
+        'deploy_webui_storybook: "skipped"',
+        'deploy_website: "skipped"',
+        'record_production_webui_deployment_evidence: "skipped"',
+        'comment_deployments: "skipped"',
         "recovery_invocation:",
-        'ref: "main"',
+        "ordinal: 2",
+        "ref: env.GITHUB_REF",
+        "ref_name: env.GITHUB_REF_NAME",
         "head_sha: env.GITHUB_SHA",
         "run_id: (env.GITHUB_RUN_ID | tonumber)",
         "run_attempt: (env.GITHUB_RUN_ATTEMPT | tonumber)",
-        "deployment_id: .[0].id",
-        "project_name: .[0].project_name",
-        "environment: .[0].environment",
-        "branch: .[0].deployment_trigger.metadata.branch",
-        "commit_hash: .[0].deployment_trigger.metadata.commit_hash",
-        "url: .[0].url",
+        "query:",
+        'env: "production"',
+        "page: 1",
+        "per_page: 10",
+        "result_info:",
+        "page: .result_info.page",
+        "per_page: .result_info.per_page",
+        "count: .result_info.count",
+        '(if (.result_info | has("total_count")) then',
+        "{total_count: .result_info.total_count}",
+        '(if (.result_info | has("total_pages")) then',
+        "{total_pages: .result_info.total_pages}",
+        "target_matches_on_page: (.matches | length)",
+        "deployment_id: .matches[0].id",
+        "project_name: .matches[0].project_name",
+        "environment: .matches[0].environment",
+        "branch: .matches[0].deployment_trigger.metadata.branch",
+        "commit_hash: .matches[0].deployment_trigger.metadata.commit_hash",
+        "url: .matches[0].url",
         'sha256sum "$evidence_json"',
         "printf 'deployment-id=%s\\n'",
         "printf 'evidence-sha256=%s\\n'",
@@ -433,7 +541,10 @@ def validate(workflow_text: str, reusable_text: str) -> None:
     require(
         recovered_upload["with"]
         == {
-            "name": "production-webui-pages-evidence-run-33068640725-attempt-1",
+            "name": (
+                "production-webui-pages-evidence-deploy-run-33068640725-"
+                "attempt-1-recovery-o2"
+            ),
             "path": (
                 "${{ steps.capture.outputs.evidence-json }}\n"
                 "${{ steps.capture.outputs.evidence-sha256-file }}\n"
@@ -716,16 +827,40 @@ def deployment_record(**overrides: Any) -> dict[str, Any]:
     return record
 
 
-def api_response(records: list[Any] | None = None) -> dict[str, Any]:
+def api_response(
+    records: list[Any] | None = None,
+    *,
+    result_info: Any | None = None,
+) -> dict[str, Any]:
+    response_records = records if records is not None else [deployment_record()]
     return {
         "success": True,
         "errors": [],
         "messages": ["RAW_API_BODY_MUST_NEVER_LEAK"],
-        "result": records if records is not None else [deployment_record()],
+        "result": response_records,
+        "result_info": result_info
+        if result_info is not None
+        else {
+            "page": 1,
+            "per_page": 10,
+            "count": len(response_records),
+            "total_count": len(response_records),
+            "total_pages": 1,
+        },
     }
 
 
-def expected_recovery_evidence(record: dict[str, Any]) -> dict[str, Any]:
+def expected_recovery_evidence(response: dict[str, Any]) -> dict[str, Any]:
+    record = response["result"][0]
+    result_info = response["result_info"]
+    sanitized_result_info = {
+        "page": result_info["page"],
+        "per_page": result_info["per_page"],
+        "count": result_info["count"],
+    }
+    for optional_total in ("total_count", "total_pages"):
+        if optional_total in result_info:
+            sanitized_result_info[optional_total] = result_info[optional_total]
     return {
         "schema": "agent-harbor-production-webui-pages-deployment-evidence-v1",
         "github": {
@@ -741,16 +876,45 @@ def expected_recovery_evidence(record: dict[str, Any]) -> dict[str, Any]:
             "run_started_at": "2026-08-27T11:43:32Z",
             "run_completed_at": "2026-08-27T11:45:37Z",
         },
-        "recovery_invocation": {
+        "prior_failed_recovery": {
+            "ordinal": 1,
             "repository": "agent-harbor/agent-harbor",
             "workflow": ".github/workflows/deploy-sites.yml",
             "event": "workflow_dispatch",
             "ref": "main",
+            "head_sha": "658e663389fe1eec79d3d92840f618608190461f",
+            "run_id": 33122806575,
+            "run_attempt": 1,
+            "recovery_job_id": 98693646498,
+            "conclusion": "failure",
+            "http_status": 400,
+            "artifact_produced": False,
+            "jobs": {
+                "reject_invalid_manual_mode": "skipped",
+                "recover_production_webui_evidence": "failure",
+                "deploy_docs_site": "skipped",
+                "deploy_webui": "skipped",
+                "deploy_webui_storybook": "skipped",
+                "deploy_website": "skipped",
+                "record_production_webui_deployment_evidence": "skipped",
+                "comment_deployments": "skipped",
+            },
+        },
+        "recovery_invocation": {
+            "ordinal": 2,
+            "repository": "agent-harbor/agent-harbor",
+            "workflow": ".github/workflows/deploy-sites.yml",
+            "event": "workflow_dispatch",
+            "ref": "refs/heads/main",
+            "ref_name": "main",
             "head_sha": RECOVERY_SHA,
             "run_id": 33071000000,
             "run_attempt": 1,
         },
         "cloudflare": {
+            "query": {"env": "production", "page": 1, "per_page": 10},
+            "result_info": sanitized_result_info,
+            "target_matches_on_page": 1,
             "deployment_id": record["id"],
             "project_name": record["project_name"],
             "environment": record["environment"],
@@ -832,6 +996,7 @@ shutil.copyfile(os.environ["FAKE_API_RESPONSE"], args[len(expected) + 3])
         "tofu",
         "wget",
         "wrangler",
+        "sleep",
     ):
         write_executable(
             fake_bin / name,
@@ -929,6 +1094,7 @@ def run_recovery_case(
                 "GITHUB_STEP_SUMMARY": str(github_summary),
                 "CLOUDFLARE_ACCOUNT_ID": ACCOUNT_ID,
                 "CLOUDFLARE_API_TOKEN": API_TOKEN,
+                "RECOVERY_AUTHORIZATION": AUTHORIZATION,
                 "EXPECTED_API_URL": API_URL,
                 "FAKE_API_RESPONSE": str(response_path),
                 "FAKE_CURL_LOG": str(curl_log),
@@ -937,6 +1103,7 @@ def run_recovery_case(
                 "GITHUB_REPOSITORY": "agent-harbor/agent-harbor",
                 "GITHUB_WORKFLOW": "Deploy sites",
                 "GITHUB_EVENT_NAME": "workflow_dispatch",
+                "GITHUB_REF": "refs/heads/main",
                 "GITHUB_REF_NAME": "main",
                 "GITHUB_SHA": RECOVERY_SHA,
                 "GITHUB_RUN_ID": "33071000000",
@@ -983,9 +1150,7 @@ def run_recovery_case(
         )
         digest_path = Path(f"{evidence_path}.sha256")
         if succeeds:
-            expected_bytes = canonical_json(
-                expected_recovery_evidence(response["result"][0])
-            )
+            expected_bytes = canonical_json(expected_recovery_evidence(response))
             require(
                 evidence_path.read_bytes() == expected_bytes,
                 f"{case_name}: noncanonical JSON",
@@ -1022,7 +1187,26 @@ def recovery_dynamic_suite(workflow_text: str) -> tuple[int, int]:
     shell_block = workflow["jobs"]["recover-production-webui-evidence"]["steps"][0][
         "run"
     ]
-    run_recovery_case(shell_block, "positive", api_response(), succeeds=True)
+    run_recovery_case(
+        shell_block,
+        "positive-filtered-totals",
+        api_response(
+            result_info={
+                "page": 1,
+                "per_page": 10,
+                "count": 1,
+                "total_count": 21,
+                "total_pages": 1,
+            }
+        ),
+        succeeds=True,
+    )
+    run_recovery_case(
+        shell_block,
+        "positive-optional-totals-absent",
+        api_response(result_info={"page": 1, "per_page": 10, "count": 1}),
+        succeeds=True,
+    )
 
     negative_responses: list[tuple[str, dict[str, Any]]] = []
 
@@ -1038,10 +1222,162 @@ def recovery_dynamic_suite(workflow_text: str) -> tuple[int, int]:
         (
             (
                 "api-failure",
-                {"success": False, "errors": [{"code": 1000}], "result": []},
+                {
+                    "success": False,
+                    "errors": [{"code": 1000}],
+                    "messages": [],
+                    "result": [],
+                },
             ),
-            ("result-not-array", {"success": True, "errors": [], "result": {}}),
-            ("errors-not-empty", {"success": True, "errors": [{}], "result": []}),
+            (
+                "result-not-array",
+                {"success": True, "errors": [], "messages": [], "result": {}},
+            ),
+            (
+                "errors-not-empty",
+                {"success": True, "errors": [{}], "messages": [], "result": []},
+            ),
+            (
+                "messages-not-array",
+                api_response() | {"messages": {}},
+            ),
+            (
+                "missing-result-info",
+                {
+                    "success": True,
+                    "errors": [],
+                    "messages": [],
+                    "result": [deployment_record()],
+                },
+            ),
+            (
+                "result-info-not-object",
+                api_response(result_info=[]),
+            ),
+            (
+                "missing-result-count",
+                api_response(result_info={"page": 1, "per_page": 10}),
+            ),
+            (
+                "wrong-result-page",
+                api_response(
+                    result_info={
+                        "page": 2,
+                        "per_page": 10,
+                        "count": 1,
+                        "total_count": 11,
+                        "total_pages": 2,
+                    }
+                ),
+            ),
+            (
+                "wrong-result-per-page",
+                api_response(
+                    result_info={
+                        "page": 1,
+                        "per_page": 25,
+                        "count": 1,
+                        "total_count": 1,
+                        "total_pages": 1,
+                    }
+                ),
+            ),
+            (
+                "result-count-mismatch",
+                api_response(
+                    result_info={
+                        "page": 1,
+                        "per_page": 10,
+                        "count": 2,
+                        "total_count": 2,
+                        "total_pages": 1,
+                    }
+                ),
+            ),
+            (
+                "result-count-fractional",
+                api_response(
+                    result_info={
+                        "page": 1,
+                        "per_page": 10,
+                        "count": 1.5,
+                        "total_count": 2,
+                        "total_pages": 1,
+                    }
+                ),
+            ),
+            (
+                "result-total-count-too-small",
+                api_response(
+                    result_info={
+                        "page": 1,
+                        "per_page": 10,
+                        "count": 1,
+                        "total_count": 0,
+                        "total_pages": 0,
+                    }
+                ),
+            ),
+            (
+                "result-total-count-fractional",
+                api_response(
+                    result_info={
+                        "page": 1,
+                        "per_page": 10,
+                        "count": 1,
+                        "total_count": 1.5,
+                        "total_pages": 1,
+                    }
+                ),
+            ),
+            (
+                "result-total-count-not-number",
+                api_response(
+                    result_info={
+                        "page": 1,
+                        "per_page": 10,
+                        "count": 1,
+                        "total_count": "1",
+                        "total_pages": 1,
+                    }
+                ),
+            ),
+            (
+                "result-total-pages-not-number",
+                api_response(
+                    result_info={
+                        "page": 1,
+                        "per_page": 10,
+                        "count": 1,
+                        "total_count": 1,
+                        "total_pages": "1",
+                    }
+                ),
+            ),
+            (
+                "result-total-pages-fractional",
+                api_response(
+                    result_info={
+                        "page": 1,
+                        "per_page": 10,
+                        "count": 1,
+                        "total_count": 1,
+                        "total_pages": 1.5,
+                    }
+                ),
+            ),
+            (
+                "result-total-pages-zero",
+                api_response(
+                    result_info={
+                        "page": 1,
+                        "per_page": 10,
+                        "count": 1,
+                        "total_count": 1,
+                        "total_pages": 0,
+                    }
+                ),
+            ),
             (
                 "zero-exact-matches",
                 api_response([deployment_record(project_name="other")]),
@@ -1078,10 +1414,27 @@ def recovery_dynamic_suite(workflow_text: str) -> tuple[int, int]:
         curl_exit=22,
     )
     invalid_invocations = (
+        ("empty-recovery-authorization", {"RECOVERY_AUTHORIZATION": ""}),
+        (
+            "consumed-ordinal-1-authorization",
+            {"RECOVERY_AUTHORIZATION": OLD_AUTHORIZATION},
+        ),
+        (
+            "malformed-ordinal-2-authorization",
+            {"RECOVERY_AUTHORIZATION": f"{AUTHORIZATION}-MALFORMED"},
+        ),
         ("wrong-recovery-repository", {"GITHUB_REPOSITORY": "attacker/fork"}),
         ("wrong-recovery-workflow", {"GITHUB_WORKFLOW": "Other"}),
         ("wrong-recovery-event", {"GITHUB_EVENT_NAME": "pull_request"}),
-        ("wrong-recovery-ref", {"GITHUB_REF_NAME": "dev"}),
+        (
+            "tag-named-main-recovery-ref",
+            {"GITHUB_REF": "refs/tags/main", "GITHUB_REF_NAME": "main"},
+        ),
+        (
+            "wrong-heads-recovery-ref",
+            {"GITHUB_REF": "refs/heads/dev", "GITHUB_REF_NAME": "dev"},
+        ),
+        ("wrong-recovery-ref-name", {"GITHUB_REF_NAME": "dev"}),
         ("invalid-recovery-sha", {"GITHUB_SHA": "abc"}),
         ("zero-recovery-run", {"GITHUB_RUN_ID": "0"}),
         ("zero-recovery-attempt", {"GITHUB_RUN_ATTEMPT": "0"}),
@@ -1095,7 +1448,262 @@ def recovery_dynamic_suite(workflow_text: str) -> tuple[int, int]:
             env_overrides=overrides,
             expected_gets=0,
         )
-    return 1, len(negative_responses) + 1 + len(invalid_invocations)
+    return 2, len(negative_responses) + 1 + len(invalid_invocations)
+
+
+def recovery_shell_mutation_suite(workflow_text: str) -> int:
+    """Execute weakened recovery shells and prove the dynamic oracle rejects them."""
+
+    shell_block = load_workflow(workflow_text, "deploy-sites shell mutations")["jobs"][
+        "recover-production-webui-evidence"
+    ]["steps"][0]["run"]
+    exact_match_validation = (
+        'test "$(jq \'.matches | length\' "$matched_response")" -eq 1'
+    )
+    reordered_exact_match_shell = replace_once(
+        shell_block, f"{exact_match_validation}\n", ""
+    )
+    reordered_exact_match_shell = replace_once(
+        reordered_exact_match_shell,
+        '\' "$matched_response" >"$evidence_json"\n',
+        f'\' "$matched_response" >"$evidence_json"\n{exact_match_validation}\n',
+    )
+    full_ref_validation = 'test "$GITHUB_REF" = "refs/heads/main"'
+    reordered_full_ref_shell = replace_once(shell_block, f"{full_ref_validation}\n", "")
+    recovery_url_line = (
+        '"https://api.cloudflare.com/client/v4/accounts/'
+        "${CLOUDFLARE_ACCOUNT_ID}/pages/projects/agent-harbor-webui/"
+        'deployments?env=production&page=1&per_page=10"\n'
+    )
+    reordered_full_ref_shell = replace_once(
+        reordered_full_ref_shell,
+        recovery_url_line,
+        f"{recovery_url_line}{full_ref_validation}\n",
+    )
+    mutations: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = [
+        (
+            "consumed-ordinal-1-authorization",
+            replace_once(
+                shell_block,
+                f'test "$RECOVERY_AUTHORIZATION" = "{AUTHORIZATION}"',
+                f'test "$RECOVERY_AUTHORIZATION" = "{OLD_AUTHORIZATION}"',
+            ),
+            api_response(),
+            {
+                "succeeds": False,
+                "env_overrides": {"RECOVERY_AUTHORIZATION": OLD_AUTHORIZATION},
+                "expected_gets": 0,
+            },
+        ),
+        (
+            "full-ref-check-removed",
+            replace_once(shell_block, f"{full_ref_validation}\n", ""),
+            api_response(),
+            {
+                "succeeds": False,
+                "env_overrides": {
+                    "GITHUB_REF": "refs/tags/main",
+                    "GITHUB_REF_NAME": "main",
+                },
+                "expected_gets": 0,
+            },
+        ),
+        (
+            "full-ref-check-weakened",
+            replace_once(
+                shell_block,
+                full_ref_validation,
+                '[[ "$GITHUB_REF" == refs/*/main ]]',
+            ),
+            api_response(),
+            {
+                "succeeds": False,
+                "env_overrides": {
+                    "GITHUB_REF": "refs/tags/main",
+                    "GITHUB_REF_NAME": "main",
+                },
+                "expected_gets": 0,
+            },
+        ),
+        (
+            "full-ref-check-reordered-after-request",
+            reordered_full_ref_shell,
+            api_response(),
+            {
+                "succeeds": False,
+                "env_overrides": {
+                    "GITHUB_REF": "refs/tags/main",
+                    "GITHUB_REF_NAME": "main",
+                },
+                "expected_gets": 0,
+            },
+        ),
+        (
+            "query-page",
+            replace_once(
+                shell_block,
+                "deployments?env=production&page=1&per_page=10",
+                "deployments?env=production&page=2&per_page=10",
+            ),
+            api_response(),
+            {"succeeds": True},
+        ),
+        (
+            "query-page-size",
+            replace_once(
+                shell_block,
+                "deployments?env=production&page=1&per_page=10",
+                "deployments?env=production&page=1&per_page=100",
+            ),
+            api_response(),
+            {"succeeds": True},
+        ),
+        (
+            "result-info-page",
+            replace_once(
+                shell_block,
+                ".result_info.page == 1",
+                ".result_info.page >= 1",
+            ),
+            api_response(
+                result_info={
+                    "page": 2,
+                    "per_page": 10,
+                    "count": 1,
+                    "total_count": 11,
+                    "total_pages": 2,
+                }
+            ),
+            {"succeeds": False},
+        ),
+        (
+            "result-info-per-page",
+            replace_once(
+                shell_block,
+                ".result_info.per_page == 10",
+                ".result_info.per_page >= 1",
+            ),
+            api_response(
+                result_info={
+                    "page": 1,
+                    "per_page": 25,
+                    "count": 1,
+                    "total_count": 1,
+                    "total_pages": 1,
+                }
+            ),
+            {"succeeds": False},
+        ),
+        (
+            "result-info-count",
+            replace_once(
+                shell_block,
+                ".result_info.count == (.result | length)",
+                ".result_info.count >= (.result | length)",
+            ),
+            api_response(
+                result_info={
+                    "page": 1,
+                    "per_page": 10,
+                    "count": 2,
+                    "total_count": 2,
+                    "total_pages": 1,
+                }
+            ),
+            {"succeeds": False},
+        ),
+        (
+            "failed-run-provenance",
+            replace_once(
+                shell_block,
+                "      run_id: 33122806575",
+                "      run_id: 33122806576",
+            ),
+            api_response(),
+            {"succeeds": True},
+        ),
+        (
+            "failed-run-provenance-removal",
+            replace_once(
+                shell_block,
+                "    prior_failed_recovery: {",
+                "    unrelated_failed_recovery: {",
+            ),
+            api_response(),
+            {"succeeds": True},
+        ),
+        (
+            "failed-run-provenance-http-status",
+            replace_once(
+                shell_block,
+                "      http_status: 400",
+                "      http_status: 200",
+            ),
+            api_response(),
+            {"succeeds": True},
+        ),
+        (
+            "exact-match-validation-reordered-after-evidence",
+            reordered_exact_match_shell,
+            api_response([deployment_record(), deployment_record()]),
+            {"succeeds": False},
+        ),
+        (
+            "retry",
+            replace_once(
+                shell_block,
+                "  --request GET \\\n",
+                "  --retry 3 \\\n  --request GET \\\n",
+            ),
+            api_response(),
+            {"succeeds": True},
+        ),
+        (
+            "redirect",
+            replace_once(
+                shell_block,
+                "  --request GET \\\n",
+                "  --location \\\n  --request GET \\\n",
+            ),
+            api_response(),
+            {"succeeds": True},
+        ),
+        (
+            "sleep",
+            replace_once(
+                shell_block,
+                "curl --proto '=https'",
+                "sleep 1\ncurl --proto '=https'",
+            ),
+            api_response(),
+            {"succeeds": True},
+        ),
+        (
+            "deploy-command",
+            replace_once(
+                shell_block,
+                "curl --proto '=https'",
+                "wrangler pages deploy forbidden\ncurl --proto '=https'",
+            ),
+            api_response(),
+            {"succeeds": True},
+        ),
+    ]
+
+    rejected = 0
+    for name, mutated_shell, response, case_options in mutations:
+        try:
+            run_recovery_case(
+                mutated_shell,
+                f"shell-mutation-{name}",
+                response,
+                **case_options,
+            )
+        except ContractError:
+            rejected += 1
+            continue
+        raise ContractError(f"dynamic recovery shell mutation was accepted: {name}")
+    return rejected
 
 
 def expected_future_evidence(env: dict[str, str]) -> dict[str, Any]:
@@ -1254,7 +1862,36 @@ def mutation_suite(workflow_text: str, reusable_text: str) -> int:
     workflow_mutation(
         "accept-both-modes", "          !inputs.production_webui &&\n", ""
     )
+    workflow_mutation(
+        "recover-from-non-main-ref", "          github.ref_name == 'main' &&\n", ""
+    )
+    workflow_mutation(
+        "admit-recovery-from-tag-named-main",
+        "          github.ref == 'refs/heads/main' &&\n",
+        "",
+    )
+    workflow_mutation(
+        "weaken-recovery-full-ref-admission",
+        "          github.ref == 'refs/heads/main' &&",
+        "          github.ref_name == 'main' &&",
+    )
+    workflow_mutation(
+        "do-not-reject-nonexact-recovery-ref",
+        "           (inputs.recover_production_webui_evidence && "
+        "github.ref != 'refs/heads/main') ||\n",
+        "",
+    )
     workflow_mutation("weaken-authorization", f"== '{AUTHORIZATION}'", "!= ''")
+    workflow_mutation(
+        "reuse-consumed-ordinal-1-authorization",
+        f"inputs.recovery_authorization == '{AUTHORIZATION}'",
+        f"inputs.recovery_authorization == '{OLD_AUTHORIZATION}'",
+    )
+    workflow_mutation(
+        "remove-shell-authorization-defense",
+        f'          test "$RECOVERY_AUTHORIZATION" = "{AUTHORIZATION}"',
+        '          test -n "$RECOVERY_AUTHORIZATION"',
+    )
     workflow_mutation(
         "remove-invalid-mode-failure", "          exit 1", "          exit 0"
     )
@@ -1330,13 +1967,28 @@ def mutation_suite(workflow_text: str, reusable_text: str) -> int:
         "",
     )
     workflow_mutation(
+        "follow-redirects",
+        "            --request GET \\\n",
+        "            --location \\\n            --request GET \\\n",
+    )
+    workflow_mutation(
         "preview-query",
-        "deployments?env=production&per_page=100",
-        "deployments?env=preview&per_page=100",
+        "deployments?env=production&page=1&per_page=10",
+        "deployments?env=preview&page=1&per_page=10",
+    )
+    workflow_mutation(
+        "wrong-result-page-query",
+        "deployments?env=production&page=1&per_page=10",
+        "deployments?env=production&page=2&per_page=10",
+    )
+    workflow_mutation(
+        "unsupported-result-page-size",
+        "deployments?env=production&page=1&per_page=10",
+        "deployments?env=production&page=1&per_page=100",
     )
     workflow_mutation(
         "unbounded-result-page",
-        "deployments?env=production&per_page=100",
+        "deployments?env=production&page=1&per_page=10",
         "deployments?env=production",
     )
     workflow_mutation(
@@ -1382,8 +2034,8 @@ def mutation_suite(workflow_text: str, reusable_text: str) -> int:
     )
     workflow_mutation(
         "remove-exactly-one",
-        'test "$(jq \'length\' "$matched_response")" -eq 1',
-        'test "$(jq \'length\' "$matched_response")" -ge 1',
+        'test "$(jq \'.matches | length\' "$matched_response")" -eq 1',
+        'test "$(jq \'.matches | length\' "$matched_response")" -ge 1',
     )
     workflow_mutation(
         "upload-raw-response",
@@ -1424,9 +2076,49 @@ def mutation_suite(workflow_text: str, reusable_text: str) -> int:
         '(.errors | type == "array")',
     )
     workflow_mutation(
+        "accept-nonarray-api-messages",
+        '(.messages | type == "array")',
+        "(.messages != null)",
+    )
+    workflow_mutation(
         "accept-nonarray-result",
         '(.result | type == "array")',
         "(.result != null)",
+    )
+    workflow_mutation(
+        "accept-missing-result-info",
+        '(.result_info | type == "object")',
+        "(.result_info != null)",
+    )
+    workflow_mutation(
+        "accept-wrong-result-info-page",
+        ".result_info.page == 1",
+        ".result_info.page >= 1",
+    )
+    workflow_mutation(
+        "accept-wrong-result-info-per-page",
+        ".result_info.per_page == 10",
+        ".result_info.per_page >= 1",
+    )
+    workflow_mutation(
+        "accept-inconsistent-result-info-count",
+        ".result_info.count == (.result | length)",
+        ".result_info.count >= (.result | length)",
+    )
+    workflow_mutation(
+        "accept-impossible-result-info-total-count",
+        ".result_info.total_count >= .result_info.count",
+        ".result_info.total_count >= 0",
+    )
+    workflow_mutation(
+        "accept-impossible-result-info-total-pages",
+        ".result_info.total_pages >= 1",
+        ".result_info.total_pages >= 0",
+    )
+    workflow_mutation(
+        "omit-sanitized-target-page-proof",
+        "                target_matches_on_page: (.matches | length),\n",
+        "",
     )
     workflow_mutation(
         "remove-cleanup", "          trap cleanup EXIT", "          true # no cleanup"
@@ -1457,13 +2149,30 @@ def mutation_suite(workflow_text: str, reusable_text: str) -> int:
     )
     workflow_mutation(
         "reorder-count-after-canonical",
-        '          test "$(jq \'length\' "$matched_response")" -eq 1\n',
+        '          test "$(jq \'.matches | length\' "$matched_response")" -eq 1\n',
         "",
     )
     workflow_mutation(
         "broaden-recovery-source-ref",
         '          test "$GITHUB_REF_NAME" = "main"',
         '          test -n "$GITHUB_REF_NAME"',
+    )
+    workflow_mutation(
+        "remove-recovery-full-ref-defense",
+        '          test "$GITHUB_REF" = "refs/heads/main"\n',
+        "",
+    )
+    workflow_mutation(
+        "weaken-recovery-full-ref-defense",
+        '          test "$GITHUB_REF" = "refs/heads/main"',
+        '          [[ "$GITHUB_REF" == refs/*/main ]]',
+    )
+    workflow_mutation(
+        "reorder-recovery-full-ref-defense-after-ref-name",
+        '          test "$GITHUB_REF" = "refs/heads/main"\n'
+        '          test "$GITHUB_REF_NAME" = "main"',
+        '          test "$GITHUB_REF_NAME" = "main"\n'
+        '          test "$GITHUB_REF" = "refs/heads/main"',
     )
     workflow_mutation(
         "malformed-recovery-source-sha",
@@ -1475,9 +2184,54 @@ def mutation_suite(workflow_text: str, reusable_text: str) -> int:
         '          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]',
     )
     workflow_mutation(
-        "omit-recovery-provenance",
+        "omit-current-recovery-provenance",
         "              recovery_invocation: {",
         "              unrelated: {",
+    )
+    workflow_mutation(
+        "omit-prior-failed-recovery-provenance",
+        "              prior_failed_recovery: {",
+        "              unrelated_failed_recovery: {",
+    )
+    workflow_mutation(
+        "tamper-prior-failed-recovery-head",
+        '                head_sha: "658e663389fe1eec79d3d92840f618608190461f"',
+        f'                head_sha: "{RECOVERY_SHA}"',
+    )
+    workflow_mutation(
+        "tamper-prior-failed-recovery-run",
+        "                run_id: 33122806575",
+        "                run_id: 33122806576",
+    )
+    workflow_mutation(
+        "tamper-prior-failed-recovery-job",
+        "                recovery_job_id: 98693646498",
+        "                recovery_job_id: 98693646499",
+    )
+    workflow_mutation(
+        "tamper-prior-failed-recovery-conclusion",
+        '                conclusion: "failure"',
+        '                conclusion: "success"',
+    )
+    workflow_mutation(
+        "tamper-prior-failed-recovery-http-status",
+        "                http_status: 400",
+        "                http_status: 200",
+    )
+    workflow_mutation(
+        "reorder-prior-failed-recovery-conclusion-and-http-status",
+        '                conclusion: "failure",\n                http_status: 400,',
+        '                http_status: 400,\n                conclusion: "failure",',
+    )
+    workflow_mutation(
+        "claim-prior-failed-recovery-artifact",
+        "                artifact_produced: false",
+        "                artifact_produced: true",
+    )
+    workflow_mutation(
+        "claim-prior-failed-recovery-deployed-webui",
+        '                  deploy_webui: "skipped"',
+        '                  deploy_webui: "success"',
     )
     workflow_mutation(
         "future-empty-deployment-id",
@@ -1582,11 +2336,13 @@ def main() -> int:
     validate(workflow_text, reusable_text)
     rejected = mutation_suite(workflow_text, reusable_text)
     recovery_positive, recovery_negative = recovery_dynamic_suite(workflow_text)
+    recovery_shell_mutations = recovery_shell_mutation_suite(workflow_text)
     future_positive, future_negative = future_dynamic_suite(workflow_text)
     print(
         "strict Pages evidence contract passed; "
         f"{rejected} semantic mutations rejected; "
         f"recovery shell {recovery_positive} positive/{recovery_negative} negative; "
+        f"{recovery_shell_mutations} executed shell mutations rejected; "
         f"future recorder {future_positive} positive/{future_negative} negative"
     )
     return 0
