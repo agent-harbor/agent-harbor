@@ -50,6 +50,81 @@
     proving the loop stops on the real signals rather than on the model running
     out of things to say.
 
+* OPEN ITEM: the =test_name:= Verification pointers, after M36
+
+  :PROPERTIES:
+  :raised_by: M36 (ah-workflow-commands.milestones.org)
+  :status: open — needs a convention decision, recorded here rather than taken unilaterally
+  :END:
+
+** What is broken
+
+  Twenty of this file's twenty-five =test_name:= Verification pointers name a
+  Rust test that no longer exists.
+
+  - **Fourteen were broken by M36**, which re-homed the refinement suite onto
+    the shipped TypeScript engine. Each of those fourteen entries now carries,
+    in its =description:=, the file and case name its property moved to. They
+    are loudly rather than silently broken: the pointer is stale, and the line
+    below it says where to go.
+  - **Six were already dangling before M36 started** and are unrelated to it:
+    =test_ask_attach_bundle_adds_context= (which is =status: pending=, so the
+    linter correctly does not check it), =test_spec_new_quick_generates_core_suite=,
+    =test_spec_new_deep_hands_off_to_refine=,
+    =test_refine_single_round_bundles_reviews_applies_commits=,
+    =test_research_discover_defaults_deep_research= and
+    =test_plan_gated_on_convergence_and_completeness=. These predate this
+    campaign and were not investigated by it.
+
+** Why it is not simply fixed here
+
+  =ah lint --check-tests= reports **24 errors on this file, and reported them
+  before M36 too** — every one of them "no =file:= property", not "test not
+  found". None of these entries has ever carried a =file:=, so
+  =verify_test_exists= has never actually verified any of them. Dangling-ness
+  and lint failure are two separate problems, and the second is the older one.
+
+  Underneath both is a linter capability gap that is **repo-wide, not local to
+  this file**: =verify_test_exists= (=crates/ah-cli/src/lint/rules.rs=) knows
+  only two shapes — a Justfile target, and a Rust =fn <name>(=. It cannot
+  verify a TypeScript test at all. Every milestone file that points at a
+  =.test.ts= fails =ah lint --check-tests= today for that reason, including
+  =Adaptive-Execution-Loops.milestones.org= (5 errors) and
+  =Live-Spec-Suggestions.milestones.org= (15). Those files already establish a
+  de-facto convention — =test_name= is a snake_case slug and =file:= names the
+  spec file — but the slug is a human label, not the vitest =it()= title, so
+  nothing can check it.
+
+  There is therefore no form in which M36 could have re-pointed these fourteen
+  entries at their new TypeScript homes and had the result be VERIFIED rather
+  than merely plausible.
+
+** The decision, stated
+
+  A TypeScript Verification pointer should be the vitest =it()= title
+  **verbatim**, with =file:= naming the spec file, and =verify_test_exists=
+  should gain a TypeScript arm that matches =it('<title>'= / =it("<title>"= /
+  the backtick form. =is_command_style_test= must also stop classifying a
+  spaces-bearing =test_name= as a command WHEN =file:= is present, or every
+  such pointer silently skips both the file requirement and the existence
+  check.
+
+  That last clause is the whole point. The tempting cheap fix — rename these
+  fourteen =test_name:= values to their new =it()= titles and stop there —
+  would make the 14 errors DISAPPEAR from the lint output while making the
+  entries less checkable than they are now, because a name containing spaces is
+  currently treated as a command and never verified. An error count that falls
+  because the checker stopped looking is precisely the defect shape this
+  campaign exists to close, and it is not an acceptable resolution.
+
+** Why it is not done in M36
+
+  The change touches a shared linter and re-points 20+ entries across at least
+  six milestone files. It is its own milestone's worth of work, and doing it at
+  the close of M36 would mean changing the checker and the things it checks in
+  one unreviewed step. M36 records it here instead, with the decision stated so
+  the next session does not have to re-derive it.
+
 * Milestones
 
 ** M0: Named bundles + `ah bundle` (general facility)
@@ -124,7 +199,7 @@
       description: "Higher-layer, mock LLM only. Scenario scripts one reviewer response raising a concrete, genuinely-new design gap. One `--loop rigid` round over a temp spec repo runs the real bundle→review→triage→apply→commit chain. Assert: a bundle artifact was produced, the review was captured, the triaged set contains the scripted finding, the applied diff adds that point to the spec, and a checkpoint git commit exists for the round. Only the reviewer's words are fake."
       status: passed
     - test_name: test_refine_apply_rejects_history_voice
-      description: "Unit (voice linter) + higher-layer. Script an apply that produces changelog/history-marker phrasing ('previously… now…'); assert the voice check returns Err at the unit layer and the round's apply step refuses the diff (non-zero / retry) at the CLI layer."
+      description: "Unit (voice linter) + higher-layer. Script an apply that produces changelog/history-marker phrasing ('previously… now…'); assert the voice check returns Err at the unit layer and the round's apply step refuses the diff (non-zero / retry) at the CLI layer. M36: DANGLING POINTER — this Rust test no longer exists. It drove `lint_design_as_planned_voice`, the fatal wrapper whose last caller went with the retired native engine. The property now lives in `packages/workflow-sdk/tests/guardrails.test.ts` ("design-as-planned voice" → "throws from the fatal wrapper and names the marker"), and the marker LIST is guarded in both languages by `spec::tests::test_refine_apply_still_rejects_edit_narration` and guardrails.test.ts "bans exactly this list of markers, and trips on every one of them"."
       status: passed
 
 ** M3: Reviewer diversity + isolation + on-topic verification
@@ -143,16 +218,16 @@
 
 *** Verification
     - test_name: test_refine_requires_two_distinct_reviewers
-      description: "Higher-layer, mock LLM only. Configure a single reviewer that returns 'no findings'; assert the command refuses to record a convergence-eligible round (single-reviewer-refused status) despite the clean review."
+      description: "Higher-layer, mock LLM only. Configure a single reviewer that returns 'no findings'; assert the command refuses to record a convergence-eligible round (single-reviewer-refused status) despite the clean review. M36: DANGLING POINTER — re-homed onto the shipped TypeScript engine. `ah-lib/tests/refinement-roster.test.ts` "refuses a roster that cannot reach the two-perspective floor at all", plus `ah-lib/tests/refinement-unreadable-verdict.test.ts` "still fails loudly when the ROSTER, not the parse, is too small" (run per domain)."
       status: passed
     - test_name: test_refine_rejects_off_topic_review
-      description: "Higher-layer, mock LLM only. Script a reviewer whose response references a different subsystem/bundle than the one under review; assert the on-topic verifier rejects it and re-dispatches in a fresh isolated session (a second proxy/mock-agent conversation), and the round is not credited until an on-topic review returns."
+      description: "Higher-layer, mock LLM only. Script a reviewer whose response references a different subsystem/bundle than the one under review; assert the on-topic verifier rejects it and re-dispatches in a fresh isolated session (a second proxy/mock-agent conversation), and the round is not credited until an on-topic review returns. M36: DANGLING POINTER — re-homed onto the shipped TypeScript engine. `ah-lib/tests/refinement-off-topic.test.ts`: the on-topic retry is triaged and the rejected answer archived; a second off-topic answer fails the round naming the reviewer; and a reviewer that stayed on topic is asked exactly once (the control). The re-ask loop had no test in either language before M36."
       status: passed
     - test_name: test_reviews_run_isolated
-      description: "Higher-layer, matrixed over executor, mock LLM only. Capture the dispatched query at the proxy and assert isolation: browser reviewers carry the temporary/no-memory flag; local-agent reviewers (`--only-agents`) start a fresh agent session per review."
+      description: "Higher-layer, matrixed over executor, mock LLM only. Capture the dispatched query at the proxy and assert isolation: browser reviewers carry the temporary/no-memory flag; local-agent reviewers (`--only-agents`) start a fresh agent session per review. M36: DANGLING POINTER — re-homed onto the shipped TypeScript engine. `ah-lib/tests/refinement-isolation.test.ts`, eight cases: exactly five dispatches per round, each review to exactly one provider, every review and triage incognito, each review carrying its own persona, each triage pinned to the provider it judges, and the frame-challenge lens to the resolved roster's DISTINCT providers. Nothing on the shipped side asserted any of this before M36."
       status: passed
     - test_name: test_refine_modality_passthrough
-      description: "Unit + higher-layer, mock LLM only. Table-driven over `--deep-research`/`--deep-think`/`--instant`: assert the selected modality is applied to every dispatched review (captured at the proxy) independent of reviewer identity."
+      description: "Unit + higher-layer, mock LLM only. Table-driven over `--deep-research`/`--deep-think`/`--instant`: assert the selected modality is applied to every dispatched review (captured at the proxy) independent of reviewer identity. M36: DANGLING POINTER — re-homed onto the shipped TypeScript engine. `ah-lib/tests/refinement-roster.test.ts` "the campaign thinking modality" (including "is deliberately NOT the default `ah ask` resolves", which pins the two-defaults trap) and `ah-lib/tests/refinement-round.test.ts` "gives every dispatch the campaign context ONE resolved modality"."
       status: passed
 
 ** M4: Refinement ledger + `ah spec status` + convergence gate
@@ -173,10 +248,10 @@
       description: "Unit (gate function), no LLM. Table-driven over ledger states: converged only when ≥2 independent reviewers found no new must-fix AND zero contradictions introduced AND frame-challenge empty AND ≥2 re-reviews survived; each single violated condition returns not-converged."
       status: passed
     - test_name: test_status_renders_ledger_signals
-      description: "Unit + CLI, no LLM. Given a seeded .spec-refinement/<project>.milestones.org, `ah spec status` renders the standard milestone index/status table showing per-subsystem new-must-fix, contradictions-introduced, rounds-since-new-must-fix, and convergence state; assert on the rendered rows."
+      description: "Unit + CLI, no LLM. Given a seeded .spec-refinement/<project>.milestones.org, `ah spec status` renders the standard milestone index/status table showing per-subsystem new-must-fix, contradictions-introduced, rounds-since-new-must-fix, and convergence state; assert on the rendered rows. M36: DANGLING POINTER — re-homed onto the shipped TypeScript renderer. `packages/workflow-sdk/tests/ledger.test.ts` "renderLedgerStatus": the domain column vocabulary and the GATE's verdict rather than the last round's claim; each subsystem identity and signal in its own column; and `-` rather than `0` for a subsystem nothing has measured. Path derivation is `ah-lib/tests/ledger-path.test.ts`."
       status: passed
     - test_name: test_refine_resumes_from_ledger
-      description: "Higher-layer, mock LLM only. Seed a ledger with subsystem A converged and B mid-flight; run refine and assert A is skipped (no review dispatched for A at the proxy) and only B's remaining rounds run — proving resumability off the durable ledger."
+      description: "Higher-layer, mock LLM only. Seed a ledger with subsystem A converged and B mid-flight; run refine and assert A is skipped (no review dispatched for A at the proxy) and only B's remaining rounds run — proving resumability off the durable ledger. M36: DANGLING POINTER — re-homed onto the shipped TypeScript loop. `ah-lib/tests/rigid-loop-stop-and-resume.test.ts` "dispatches no reviewer for a subsystem the ledger already shows converged" — asserted on the dispatched prompts, as the Rust test was, rather than on the selection function's return value."
       status: passed
 
 ** M5: Agentic supervisor (`--loop agentic`)
@@ -194,10 +269,10 @@
 
 *** Verification
     - test_name: e2e_agentic_refine_drives_rounds_to_convergence
-      description: "Full higher-layer via the shared ah implement --loop agentic runtime; mock LLM only. Script one reviewer that raises findings for 2 rounds then goes clean, plus a second independent reviewer; the supervisor (subagent-spec-refinement.md) runs real bundle→review→triage→apply→consolidate rounds. Assert the stop coincides with all four gate signals in the ledger — not with the reviewer merely returning fewer items."
+      description: "Full higher-layer via the shared ah implement --loop agentic runtime; mock LLM only. Script one reviewer that raises findings for 2 rounds then goes clean, plus a second independent reviewer; the supervisor (subagent-spec-refinement.md) runs real bundle→review→triage→apply→consolidate rounds. Assert the stop coincides with all four gate signals in the ledger — not with the reviewer merely returning fewer items. M36: DANGLING POINTER — re-homed onto the shipped TypeScript loop. `ah-lib/tests/rigid-loop-stop-and-resume.test.ts` "runs exactly the rounds the four-signal gate needs, and no more". The end-to-end half is additionally asserted against the real binary and the real ledger by `tests/unified-e2e/tests/spec_writing_from_scratch_e2e.rs::assert_ledger_at_gate`."
       status: passed
     - test_name: test_agentic_refine_checkpoints_and_relaunches
-      description: "Higher-layer, mock LLM only. Kill the supervising session mid-campaign after N committed rounds; assert the external relaunch watchdog restarts it and it resumes from the ledger with all N rounds' commits intact (no lost or duplicated rounds), reusing the ah implement runtime's checkpoint/watchdog."
+      description: "Higher-layer, mock LLM only. Kill the supervising session mid-campaign after N committed rounds; assert the external relaunch watchdog restarts it and it resumes from the ledger with all N rounds' commits intact (no lost or duplicated rounds), reusing the ah implement runtime's checkpoint/watchdog. M36: DANGLING POINTER — re-homed onto the shipped TypeScript loop. `ah-lib/tests/rigid-loop-stop-and-resume.test.ts` "keeps every committed round across a restart, losing and duplicating none" — the kill is modelled by running `executeRigidLoop` twice over one durable ledger."
       status: passed
 
 ** M6: Consolidation pass + contradiction detection
@@ -215,10 +290,10 @@
 
 *** Verification
     - test_name: test_consolidate_removes_redundancy_and_resolves_contradiction
-      description: "Higher-layer, mock LLM only. Seed a spec with a duplicated authority and a contradiction (a value specified two mutually-exclusive ways); script the consolidation model to identify them; assert the real apply collapses the duplication to a single source of truth, resolves the contradiction, and the ledger records the consolidation pass."
+      description: "Higher-layer, mock LLM only. Seed a spec with a duplicated authority and a contradiction (a value specified two mutually-exclusive ways); script the consolidation model to identify them; assert the real apply collapses the duplication to a single source of truth, resolves the contradiction, and the ledger records the consolidation pass. M36: DANGLING POINTER — re-homed onto the shipped TypeScript pass. `ah-lib/tests/consolidate-is-not-a-review.test.ts` "the consolidation pass itself", seven cases run UNMOCKED over real temp documents. The pre-M36 test mocked `runConsolidationPass` out entirely, so the pass ran six times per campaign and was never asserted — eight independent mutations of it left the whole suite green."
       status: passed
     - test_name: test_introduced_contradiction_marked_regression
-      description: "Higher-layer + unit. Drive a round whose applied change introduces a new internal contradiction; assert the single-source-of-truth checker flags it, the ledger records contradictions-introduced≥1 for that round, and the gate refuses convergence until it is resolved."
+      description: "Higher-layer + unit. Drive a round whose applied change introduces a new internal contradiction; assert the single-source-of-truth checker flags it, the ledger records contradictions-introduced≥1 for that round, and the gate refuses convergence until it is resolved. M36: DANGLING POINTER — re-homed onto the shipped TypeScript round. `ah-lib/tests/refinement-round.test.ts` "a round charges itself for the contradictions IT introduced": the round records the contradiction its apply introduced and the gate stays shut, and it is NOT charged for one it inherited. The arithmetic helper is `packages/workflow-sdk/tests/guardrails.test.ts` "single source of truth"."
       status: passed
 
 ** M7: Generalize the refinement runtime to `ah research`
@@ -241,16 +316,16 @@
 
 *** Verification
     - test_name: test_research_refine_reaches_completeness_gate
-      description: "Full higher-layer via the shared runtime; mock LLM only. Script ≥2 facet angles that surface new features for 2 sweeps then go clean; assert `ah research refine` runs real bundle→angle-review→completeness-critic→apply→consolidate sweeps and stops at the completeness gate (all four signals in the coverage ledger), not on a sweep count."
+      description: "Full higher-layer via the shared runtime; mock LLM only. Script ≥2 facet angles that surface new features for 2 sweeps then go clean; assert `ah research refine` runs real bundle→angle-review→completeness-critic→apply→consolidate sweeps and stops at the completeness gate (all four signals in the coverage ledger), not on a sweep count. M36: DANGLING POINTER — re-homed onto the shipped TypeScript loop. `ah-lib/tests/rigid-loop-stop-and-resume.test.ts` "reaches the same gate through the same engine in the research domain", plus `ah-lib/tests/refinement-domains.test.ts` for the per-domain ledger, framing and vocabulary."
       status: passing
     - test_name: test_research_refine_refuses_single_facet_completeness
-      description: "Higher-layer, mock LLM only. Configure a single facet angle; assert a completeness claim is refused, mirroring single-reviewer refusal in spec refine."
+      description: "Higher-layer, mock LLM only. Configure a single facet angle; assert a completeness claim is refused, mirroring single-reviewer refusal in spec refine. M36: DANGLING POINTER — re-homed onto the shipped TypeScript engine, where the reviewer floor has no domain branch at all. `ah-lib/tests/refinement-domains.test.ts` and `ah-lib/tests/refinement-unreadable-verdict.test.ts` both run their roster/unreadable cases across all three domains."
       status: passing
     - test_name: test_research_discover_defaults_deep_research
       description: "Higher-layer, mock LLM only. Assert `ah research discover` dispatches its facet queries in deep-research modality by default (captured at the proxy)."
       status: passing
     - test_name: test_research_status_renders_coverage_ledger
-      description: "Unit + CLI, no LLM. Seed a .feature-discovery/<project>.milestones.org; assert `ah research status` renders features-added, contradictions-introduced, rounds-since-new-feature, and completeness state."
+      description: "Unit + CLI, no LLM. Seed a .feature-discovery/<project>.milestones.org; assert `ah research status` renders features-added, contradictions-introduced, rounds-since-new-feature, and completeness state. M36: DANGLING POINTER — re-homed onto the shipped TypeScript renderer. `packages/workflow-sdk/tests/ledger.test.ts` "uses the domain column vocabulary and reports the gate verdict", which covers the Research vocabulary (FeaturesAdded / RoundsSinceNewFeature / Completeness) alongside Spec and Plan."
       status: passing
 
 ** M8: End-to-end "from scratch" workflow integration

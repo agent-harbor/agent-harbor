@@ -1644,6 +1644,41 @@ impl SpecRefineArgs {
             return self.run_apply_findings(project_dir, evaluation_path).await;
         }
 
+        // Everything below this line exists for `--review-only`, and only for it.
+        //
+        // A rigid `ah spec refine` that is not a dry run, not an `--apply-findings`
+        // replay and not a `--review-only` dispatch is exactly
+        // `refine_routes_through_the_engine()` — which `run` consults BEFORE
+        // calling this function and which M26 made true in every domain. Such a
+        // call is routed to `ah-lib/loops/refinement.ts` and never arrives here.
+        //
+        // M36 deleted the native round that used to sit at the bottom of this
+        // function (`run_rigid_round_with_query`) along with its test corpus: the
+        // nineteen `spec::tests` that reached their assertions through it now
+        // assert against the TypeScript engine that runs — M21's read-reviewers-
+        // only rule, the gutting floor, the design-voice lint, the off-topic
+        // filter, the review isolation, the modality passthrough, the
+        // consolidation pass, the gate-driven stop and the crash-resume, all in
+        // `ah-lib/tests/` and `packages/workflow-sdk/tests/`. The three DELIVERY
+        // modes were re-pointed at the seams that stayed native
+        // (`prepare_delivery`, `finalize_delivery` and `SpecCheckpointArgs`),
+        // which the routed campaign calls and the loop shells out to. M25's
+        // malformed-block rule never came through the round at all — it tests
+        // `parse_triaged_findings` directly, and that helper stays production-live
+        // here via `--review-only`.
+        //
+        // So this is a hard invariant, not a fallback: reaching it means `run`'s
+        // routing predicate and this function's guards disagree. Say so rather
+        // than silently doing nothing.
+        if !self.review_only {
+            anyhow::bail!(
+                "internal error: rigid `ah spec refine` reached the native round with \
+                 --dry-run, --apply-findings and --review-only all unset. That combination \
+                 routes to the TypeScript refinement engine (see \
+                 `refine_routes_through_the_engine`) and must never reach this function."
+            );
+        }
+
         let ask_config = config.ask().cloned().unwrap_or_default();
         let research_config = config.research().cloned().unwrap_or_default();
         let browser_profile = ask_config.browser_profile.as_deref();
@@ -1685,78 +1720,10 @@ impl SpecRefineArgs {
 
         // `--review-only`: dispatch reviewers and emit a typed-org findings
         // document per bundle for the primed evaluator, then STOP (no apply, no
-        // commit, no round recorded). First half of the primed-evaluator flow.
-        if self.review_only {
-            return self
-                .run_review_only(config, project_dir, ledger_path, &providers, &query_config)
-                .await;
-        }
-
-        // NOT REACHED IN PRODUCTION, and deliberately still compiled.
-        //
-        // Reaching this line needs `!dry_run && !review_only &&
-        // apply_findings.is_none()` — which is exactly
-        // `refine_routes_through_the_engine()`, consulted by `run` before this
-        // function is called and now true in EVERY domain. So the native round
-        // below no longer runs a campaign for anybody; `ah-lib/loops/refinement.ts`
-        // does, in all three.
-        //
-        // What USED to keep it here was its test corpus: nineteen `spec::tests`
-        // reached their assertions through `run_rigid_round_with_query`. M36
-        // re-homed every one of them — M21's read-reviewers-only rule, the
-        // gutting floor, the design-voice lint, the off-topic filter, the review
-        // isolation, the modality passthrough, the consolidation pass, the
-        // gate-driven stop and the crash-resume all now assert against the
-        // TypeScript engine that runs, in `ah-lib/tests/` and
-        // `packages/workflow-sdk/tests/`; the three DELIVERY modes were
-        // re-pointed at the seams that stayed native (`prepare_delivery`,
-        // `finalize_delivery` and `SpecCheckpointArgs`), which the routed
-        // campaign calls above and the loop shells out to. M25's malformed-block
-        // rule never came through here at all — it tests `parse_triaged_findings`
-        // directly, and that helper is production-live via `--review-only`.
-        //
-        // So nothing reaches this line any more: no production caller, and no
-        // test. It is dead weight awaiting M36's final deletion step, which
-        // removes it together with `run_rigid_round_with_query`.
-        // `run_agentic_campaign_with_query` — the test-gated agentic supervisor
-        // core that also called the round — went with this group's tests instead
-        // of waiting for that step. It was `#[cfg(test)]` with no caller left, so
-        // deleting it needed nothing else deleted first; the round below is still
-        // compiled from HERE, not from there.
-        let delivery_branch = self.prepare_delivery(project_dir)?;
-
-        let commit = self.delivery_commit_closure(&default_git_commit);
-        let result = self
-            .run_rigid_round_with_query(
-                project_dir,
-                ledger_path,
-                config.bundles().cloned().unwrap_or_default(),
-                &providers,
-                &query_config,
-                &|prompt, providers, query_config| {
-                    let prompt = prompt.to_string();
-                    let providers = providers.to_vec();
-                    let query_config = query_config.clone();
-                    async move {
-                        parallel_query::query_parallel(&prompt, &providers, &query_config).await
-                    }
-                },
-                &|project_dir: &Path, findings: &[TriagedFinding]| {
-                    let project_dir = project_dir.to_path_buf();
-                    let findings = findings.to_vec();
-                    async move { self.apply_findings_with_agent(&project_dir, &findings).await }
-                },
-                &commit,
-            )
-            .await;
-
-        // After the campaign, honor the delivery mode's post-step: `pr` prepares
-        // a pull request (best-effort); `no-commit` reminds the operator that the
-        // edits are uncommitted.
-        if result.is_ok() {
-            self.finalize_delivery(project_dir, delivery_branch.as_deref());
-        }
-        result
+        // commit, no round recorded). First half of the primed-evaluator flow,
+        // and — per the invariant checked above — the only way to get here.
+        self.run_review_only(config, project_dir, ledger_path, &providers, &query_config)
+            .await
     }
 
     /// `--apply-findings <evaluation.org>`: apply ONLY the `:verdict: accept`
@@ -2270,308 +2237,6 @@ impl SpecRefineArgs {
         Ok(touched)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn run_rigid_round_with_query<F, Fut, A, AFut, C>(
-        &self,
-        project_dir: &Path,
-        ledger_path: &Path,
-        bundles: BundlesConfig,
-        providers: &[ResolvedReviewer],
-        query_config: &QueryConfig,
-        query: &F,
-        apply: &A,
-        commit: &C,
-    ) -> Result<()>
-    where
-        F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
-        Fut: Future<Output = Vec<ProviderResult>>,
-        A: Fn(&Path, &[TriagedFinding]) -> AFut,
-        AFut: Future<Output = Result<Vec<PathBuf>>>,
-        C: Fn(&Path, &str, &[&Path]) -> Result<String>,
-    {
-        let selected_bundles =
-            resolve_refinement_bundles(self.bundle_glob.as_deref(), &bundles, project_dir)?;
-        let artifact_root = ledger_path.parent().unwrap_or_else(|| Path::new("."));
-        let apply_providers =
-            providers.iter().map(|reviewer| reviewer.provider.clone()).collect::<Vec<_>>();
-        let bundle_dir = artifact_root.join("bundles");
-        let review_dir = artifact_root.join("reviews");
-        let triage_dir = artifact_root.join("triage");
-        std::fs::create_dir_all(&bundle_dir)?;
-        std::fs::create_dir_all(&review_dir)?;
-        std::fs::create_dir_all(&triage_dir)?;
-
-        let max_rounds = self.rounds.unwrap_or(usize::MAX);
-        for _campaign_round in 0..max_rounds {
-            let mut ran_any_bundle = false;
-
-            for (bundle_name, bundle_content) in &selected_bundles {
-                if subsystem_is_converged(ledger_path, bundle_name)? {
-                    continue;
-                }
-                ran_any_bundle = true;
-                let bundle_path = bundle_dir.join(format!("{bundle_name}.md"));
-                std::fs::write(&bundle_path, bundle_content)?;
-
-                let bundle_topic = bundle_topic(bundle_name, bundle_content);
-                // Single-source-of-truth snapshot BEFORE this round mutates the
-                // docs. Comparing against the post-apply snapshot lets the
-                // checker attribute any *newly* contradictory key to this round.
-                let contradictions_before =
-                    subsystem_contradictory_keys(project_dir, &bundle_topic);
-                let mut all_findings = Vec::new();
-                let mut clean_reviewers = BTreeSet::new();
-                let mut read_reviewers = Vec::new();
-                let mut unreadable_reviewers: Vec<(String, String)> = Vec::new();
-
-                // Gate signal 3, dispatched to the RESOLVED roster rather than
-                // whatever the server would select by default: an open frame
-                // challenge is a gate signal, so which model produced it is part
-                // of the campaign's evidence.
-                let frame_open_challenges = measure_frame_challenge(
-                    bundle_name,
-                    bundle_content,
-                    &apply_providers,
-                    query_config,
-                    query,
-                    &triage_dir,
-                )
-                .await?;
-
-                for reviewer in providers {
-                    let review = query_reviewer_with_retry(
-                        bundle_name,
-                        bundle_content,
-                        &bundle_topic,
-                        reviewer,
-                        query_config,
-                        query,
-                        &review_dir,
-                        self.domain,
-                        self.guidance.as_deref(),
-                    )
-                    .await?;
-
-                    let triage_prompt =
-                        render_unprimed_triage_prompt(bundle_content, &review.content);
-                    let triage_results = query(
-                        &triage_prompt,
-                        std::slice::from_ref(&reviewer.provider),
-                        query_config,
-                    )
-                    .await;
-                    let triage = first_successful_result(&triage_results)?;
-                    let triage_path =
-                        triage_dir.join(format!("{bundle_name}--{}.md", reviewer.artifact_slug));
-                    std::fs::write(&triage_path, &triage.content)?;
-
-                    match parse_triaged_findings(&triage.content) {
-                        TriageOutcome::Unreadable {
-                            reason,
-                            findings: salvaged,
-                        } => {
-                            // The bug this milestone closes for Research and
-                            // Plan. An unreadable verdict used to parse to an
-                            // empty finding list, which is indistinguishable
-                            // from a clean reviewer — and a clean reviewer
-                            // advances the gate that stamps the durable ledger.
-                            warn!(
-                                reviewer = %reviewer.distinct_perspective_key,
-                                bundle = %bundle_name,
-                                salvaged = salvaged.len(),
-                                "{reason}; this reviewer does NOT count as a clean round, and \
-                                 the blocks that DID parse are kept"
-                            );
-                            std::fs::write(
-                                triage_dir.join(format!(
-                                    "{bundle_name}--{}.unreadable.txt",
-                                    reviewer.artifact_slug
-                                )),
-                                &reason,
-                            )?;
-                            unreadable_reviewers
-                                .push((reviewer.distinct_perspective_key.clone(), reason));
-                            // Not READ, not clean — but the findings it managed
-                            // to state are real work, and dropping them is the
-                            // gate-ADVANCING direction.
-                            all_findings.extend(salvaged);
-                        }
-                        TriageOutcome::Read(findings) => {
-                            read_reviewers.push(reviewer.distinct_perspective_key.clone());
-                            if findings.is_empty() {
-                                clean_reviewers.insert(reviewer.distinct_perspective_key.clone());
-                            } else {
-                                all_findings.extend(findings);
-                            }
-                        }
-                    }
-                }
-
-                let mut ledger_record = LedgerRoundRecord::review_round(
-                    // Only the reviewers whose verdicts were READ — see
-                    // `enforce_round_eligibility`.
-                    read_reviewers.clone(),
-                    all_findings.len(),
-                    frame_open_challenges,
-                    1,
-                    all_findings.iter().map(|finding| finding.summary.clone()).collect(),
-                );
-
-                enforce_round_eligibility(
-                    self.domain,
-                    bundle_name,
-                    "refinement round",
-                    all_findings.len(),
-                    clean_reviewers.len(),
-                    read_reviewers.len(),
-                    &unreadable_reviewers,
-                )?;
-
-                if !all_findings.is_empty() {
-                    let touched = apply(project_dir, &all_findings).await?;
-                    let touched_refs: Vec<&Path> = touched.iter().map(PathBuf::as_path).collect();
-                    let commit_sha = commit(
-                        project_dir,
-                        &format!("spec(refine): checkpoint rigid round for {bundle_name}"),
-                        &touched_refs,
-                    )?;
-                    ledger_record.checkpoint_commit = Some(commit_sha);
-                }
-
-                // Single-source-of-truth checker: after the round's apply, count
-                // the keys that became contradictory *because of this round*. Any
-                // count >= 1 is recorded as a regression on the round and, via the
-                // M4 gate (`contradictions_introduced == 0`), blocks convergence
-                // until a later consolidation round resolves it.
-                let contradictions_after = subsystem_contradictory_keys(project_dir, &bundle_topic);
-                ledger_record.contradictions_introduced =
-                    newly_introduced_contradictions(&contradictions_before, &contradictions_after);
-
-                record_round_in_ledger(ledger_path, bundle_name, bundle_content, &ledger_record)?;
-
-                // Consolidation cadence: run a removal/simplification/
-                // contradiction-resolution pass every N rounds and — crucially —
-                // whenever this subsystem would otherwise be about to converge, so
-                // the gate never certifies a spec that still carries redundancy or
-                // an unresolved contradiction. The pass is folded INTO the round
-                // just recorded (bumping its `consolidation_passes` and updating
-                // its contradiction reading), so it never inflates the round count.
-                //
-                // The pass only dispatches when there is something to collapse:
-                // this round applied additive work (which can introduce redundancy
-                // or a contradiction) or the subsystem currently carries a
-                // contradiction. A clean re-review over an already-single-source-
-                // of-truth doc set needs no pass, so we skip the model call.
-                let has_consolidation_work = ledger_record.new_must_fix_count > 0
-                    || !contradictions_after.is_empty()
-                    || !contradictions_before.is_empty();
-                let this_round = subsystem_round_count(ledger_path, bundle_name)?;
-                let due_by_cadence = this_round % CONSOLIDATION_EVERY_N_ROUNDS == 0;
-                let pre_convergence = subsystem_is_convergence_eligible_pending_consolidation(
-                    ledger_path,
-                    bundle_name,
-                )?;
-                if has_consolidation_work && (due_by_cadence || pre_convergence) {
-                    let outcome = self
-                        .apply_consolidation_to_docs(
-                            project_dir,
-                            bundle_name,
-                            &bundle_topic,
-                            &apply_providers,
-                            query_config,
-                            query,
-                            commit,
-                        )
-                        .await?;
-                    fold_consolidation_into_last_round(ledger_path, bundle_name, &outcome)?;
-                }
-            }
-
-            if !self.until_converged
-                || all_selected_bundles_converged(ledger_path, &selected_bundles)?
-            {
-                break;
-            }
-            if !ran_any_bundle {
-                break;
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Run one consolidation pass over a single subsystem, invoked by the refine
-    /// Mechanical core of a consolidation pass: dispatch the consolidation model
-    /// over each of the subsystem's documents, apply the returned (redundancy-
-    /// removed, contradiction-resolved) text, commit any diff, and report the
-    /// single-source-of-truth contradiction delta the pass produced.
-    ///
-    /// This does NOT touch the ledger — callers decide whether to fold the pass
-    /// into the current round (the in-loop cadence) or append a dedicated
-    /// consolidation round (the standalone `ah spec consolidate` command).
-    #[allow(clippy::too_many_arguments)]
-    async fn apply_consolidation_to_docs<F, Fut, C>(
-        &self,
-        project_dir: &Path,
-        bundle_name: &str,
-        bundle_topic: &BundleTopic,
-        providers: &[provider_discovery::Provider],
-        query_config: &QueryConfig,
-        query: &F,
-        commit: &C,
-    ) -> Result<ConsolidationOutcome>
-    where
-        F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
-        Fut: Future<Output = Vec<ProviderResult>>,
-        C: Fn(&Path, &str, &[&Path]) -> Result<String>,
-    {
-        let contradictions_before = subsystem_contradictory_keys(project_dir, bundle_topic);
-
-        let mut touched = Vec::new();
-        let mut ordered_files = bundle_topic.files.iter().cloned().collect::<Vec<_>>();
-        ordered_files.sort();
-        for file in ordered_files {
-            let doc_path = project_dir.join(&file);
-            let Ok(original) = std::fs::read_to_string(&doc_path) else {
-                continue;
-            };
-            let prompt = render_consolidation_prompt(&file, &original);
-            let results = query(&prompt, providers, query_config).await;
-            let consolidated = first_successful_result(&results)?;
-            // A consolidation model that has nothing to collapse returns the
-            // document unchanged; only rewrite (and touch for commit) on a real
-            // diff so idempotent passes do not create empty checkpoints.
-            if consolidated.content.trim() == original.trim() {
-                continue;
-            }
-            lint_design_as_planned_voice(&original, &consolidated.content)?;
-            std::fs::write(&doc_path, &consolidated.content)
-                .with_context(|| format!("Failed to write {}", doc_path.display()))?;
-            touched.push(doc_path);
-        }
-
-        let contradictions_after = subsystem_contradictory_keys(project_dir, bundle_topic);
-        let checkpoint_commit = if touched.is_empty() {
-            None
-        } else {
-            let touched_refs: Vec<&Path> = touched.iter().map(PathBuf::as_path).collect();
-            Some(commit(
-                project_dir,
-                &format!("spec(consolidate): collapse redundancy for {bundle_name}"),
-                &touched_refs,
-            )?)
-        };
-
-        Ok(ConsolidationOutcome {
-            changed: !touched.is_empty(),
-            contradictions_introduced: newly_introduced_contradictions(
-                &contradictions_before,
-                &contradictions_after,
-            ),
-            checkpoint_commit,
-        })
-    }
-
     fn resolve_review_modality(&self) -> RefineReviewModality {
         // Default (no flag) is deep-think: it matches the proven manual review
         // flow (`ah ask --deep-think`), Deep Research is much slower/heavier, and
@@ -3050,19 +2715,6 @@ struct AcceptedReview {
     content: String,
 }
 
-/// Result of one consolidation pass's mechanical core (doc rewrite + commit),
-/// independent of how the caller records it in the ledger.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ConsolidationOutcome {
-    /// Whether the pass produced any document diff.
-    changed: bool,
-    /// New internal contradictions the pass itself introduced (a resolution pass
-    /// should keep this zero; any positive count is a regression).
-    contradictions_introduced: usize,
-    /// Commit SHA of the consolidation checkpoint, if a diff was committed.
-    checkpoint_commit: Option<String>,
-}
-
 /// One round, as it is written into the durable ledger.
 ///
 /// # The write-side audit
@@ -3070,15 +2722,16 @@ struct ConsolidationOutcome {
 /// M21 audited every site that READS the convergence gate. This is the audit of
 /// every site that WRITES one of its inputs, because a gate input that was
 /// stated rather than measured is a gate that can be satisfied by work nobody
-/// did. There are five, and each is one of MEASURED or NOT-A-REVIEW-ROUND:
+/// did. M36 deleted two of the five the audit originally listed — the native
+/// rigid round and the native in-loop consolidation fold, both of which the
+/// TypeScript engine replaced — so three remain, and each is one of MEASURED or
+/// NOT-A-REVIEW-ROUND:
 ///
 /// | write site | `:reviewers:` | `new_must_fix_count` | `frame_challenge_open_count` |
 /// |---|---|---|---|
-/// | the rigid round (`run_rigid_round_with_query`) | READ reviewers only | triaged findings | dispatched lens |
 /// | `--review-only` (`run_review_only_with_query`) | READ reviewers only | triaged findings | dispatched lens |
 /// | `ah spec consolidate` (`runConsolidationPass`, via `record-round`) | EMPTY — not a review | 0, inert (see below) | 0, inert (see below) |
 /// | `ah spec record-round` (`SpecRecordRoundArgs`) | the loop's measurement | the loop's measurement | the loop's measurement |
-/// | `fold_consolidation_into_last_round` | untouched | untouched | untouched |
 ///
 /// `ah spec record-round` is the seam the `ah-lib` loops write through; its
 /// values are measured by the caller (`ah-lib/loops/refinement.ts` dispatches
@@ -3368,28 +3021,6 @@ Answer with a JSON object and nothing else. Do NOT edit any specification file:
 An empty array means the frame survives scrutiny.
 "#;
 
-const CONSOLIDATION_PROMPT: &str = r#"# Specification Consolidation
-
-Run a removal / simplification / contradiction-resolution pass over ONE document.
-Do NOT add new requirements. Your job is to make the document leaner and
-internally consistent:
-
-- Remove redundant and superseded text; state each fact exactly once.
-- Establish a SINGLE SOURCE OF TRUTH per concept: when the same authority,
-  limit, mode, or schema is defined in two places, keep one authoritative
-  definition and delete the duplicate.
-- Resolve internal contradictions: when a value is specified two mutually-
-  exclusive ways, pick one consistent value and make the document agree.
-- Question whether sections can be simplified or merged.
-
-Provide the complete consolidated document in design-as-planned voice. Do not use
-history wording such as previously, now, changed from, fixed, updated, removed,
-or changelog. If nothing needs consolidating, return the document unchanged.
-
-## Document: {{DOCUMENT_NAME}}
-{{DOCUMENT_CONTENT}}
-"#;
-
 /// Instruction handed to a LOCAL CODING AGENT (`ah <agent> --non-interactive
 /// --prompt-file`) launched in the campaign working copy. The agent edits the
 /// target spec file IN PLACE with its own file-editing tools, so unrelated
@@ -3561,12 +3192,6 @@ fn extract_json_object(answer: &str) -> Option<String> {
         return None;
     }
     Some(answer[start..=end].to_string())
-}
-
-fn render_consolidation_prompt(document_name: &str, document_content: &str) -> String {
-    CONSOLIDATION_PROMPT
-        .replace("{{DOCUMENT_NAME}}", document_name)
-        .replace("{{DOCUMENT_CONTENT}}", document_content)
 }
 
 fn parse_reviewer_spec(raw: &str) -> Result<ReviewerSpec> {
@@ -4503,20 +4128,6 @@ fn design_voice_violations(original: &str, updated: &str) -> Vec<(&'static str, 
     violations
 }
 
-/// Fatal wrapper over [`design_voice_violations`]: bail on the first violation.
-/// Used by the consolidate path and the retained whole-document apply; the
-/// production rigid apply path repairs instead of bailing.
-fn lint_design_as_planned_voice(original: &str, updated: &str) -> Result<()> {
-    if let Some((banned, line)) = design_voice_violations(original, updated).into_iter().next() {
-        anyhow::bail!(
-            "design-as-planned voice violation: found banned history marker {:?} in added line {:?}",
-            banned,
-            line
-        );
-    }
-    Ok(())
-}
-
 fn added_lines(original: &str, updated: &str) -> Vec<String> {
     let mut original_counts = BTreeMap::new();
     for line in original.lines() {
@@ -4549,57 +4160,6 @@ pub(crate) fn record_round_in_ledger(
     Ok(())
 }
 
-/// Fold an in-loop consolidation pass into a subsystem's most-recent round:
-/// bump its `consolidation_passes` counter and record any contradiction the pass
-/// itself introduced (a resolution pass keeps this zero, and resolving the
-/// round's own contradiction updates the gate reading). This keeps the round
-/// count stable — the consolidation is part of the round, not a new one.
-fn fold_consolidation_into_last_round(
-    ledger_path: &Path,
-    bundle_name: &str,
-    outcome: &ConsolidationOutcome,
-) -> Result<()> {
-    let mut ledger = std::fs::read_to_string(ledger_path)?;
-    let (_, section_start, section_end) = find_subsystem_section(&ledger, bundle_name)
-        .ok_or_else(|| anyhow::anyhow!("missing subsystem milestone for bundle {bundle_name}"))?;
-    let mut section = ledger[section_start..section_end].to_string();
-
-    let subsystem = parse_subsystem_from_section(&section)?
-        .ok_or_else(|| anyhow::anyhow!("failed to re-parse subsystem section for {bundle_name}"))?;
-    let latest = subsystem
-        .rounds
-        .last()
-        .ok_or_else(|| anyhow::anyhow!("no round to fold consolidation into for {bundle_name}"))?;
-
-    let passes = latest.consolidation_passes + 1;
-    // A consolidation pass either leaves the round's contradiction reading
-    // unchanged or resolves it. If the pass itself introduced a contradiction
-    // (a regression), keep the round flagged; otherwise recompute against the
-    // post-consolidation single-source-of-truth state.
-    let contradictions = if outcome.contradictions_introduced > 0 {
-        latest.contradictions_introduced + outcome.contradictions_introduced
-    } else if outcome.changed {
-        // The pass ran and did not add a contradiction: any contradiction the
-        // round carried is now resolved (its docs are the single source of truth).
-        0
-    } else {
-        latest.contradictions_introduced
-    };
-
-    replace_last_property_value(&mut section, ":consolidation_passes:", &passes.to_string());
-    replace_last_property_value(
-        &mut section,
-        ":contradictions_introduced:",
-        &contradictions.to_string(),
-    );
-
-    ledger.replace_range(section_start..section_end, &section);
-    refresh_subsystem_progress(&mut ledger, bundle_name)?;
-    refresh_ledger_progress(&mut ledger)?;
-    std::fs::write(ledger_path, ledger)?;
-    Ok(())
-}
-
 pub(crate) fn read_refinement_ledger(ledger_path: &Path) -> Result<RefinementLedger> {
     parse_refinement_ledger(&std::fs::read_to_string(ledger_path)?)
 }
@@ -4613,49 +4173,9 @@ fn subsystem_is_converged(ledger_path: &Path, bundle_name: &str) -> Result<bool>
         .is_some_and(subsystem_has_converged))
 }
 
-/// How many refinement rounds have been recorded for a subsystem so far. Used to
-/// drive the every-N-rounds consolidation cadence.
-fn subsystem_round_count(ledger_path: &Path, bundle_name: &str) -> Result<usize> {
-    let ledger = read_refinement_ledger(ledger_path)?;
-    Ok(ledger
-        .subsystems
-        .iter()
-        .find(|subsystem| subsystem.bundle_name == bundle_name)
-        .map(|subsystem| subsystem.rounds.len())
-        .unwrap_or(0))
-}
-
-/// Whether a subsystem satisfies every convergence signal EXCEPT possibly the
-/// zero-contradiction one — i.e. it is on the cusp of the gate. This is the
-/// pre-convergence trigger: run a consolidation pass before letting such a
-/// subsystem converge so redundancy/contradictions are collapsed first (and a
-/// contradiction introduced by the round that would otherwise converge blocks
-/// the gate until resolved).
-fn subsystem_is_convergence_eligible_pending_consolidation(
-    ledger_path: &Path,
-    bundle_name: &str,
-) -> Result<bool> {
-    let ledger = read_refinement_ledger(ledger_path)?;
-    Ok(ledger
-        .subsystems
-        .iter()
-        .find(|subsystem| subsystem.bundle_name == bundle_name)
-        .and_then(convergence_signals)
-        .is_some_and(|signals| {
-            meets_reviewer_floor(signals.clean_independent_reviewers)
-                && signals.frame_challenge_open_count == 0
-                && meets_survived_re_review_floor(signals.survived_re_reviews)
-        }))
-}
-
 /// Maximum number of external relaunches the watchdog performs after an
 /// unclean supervisor exit before giving up on the spec-refinement campaign.
 pub(crate) const SPEC_REFINE_MAX_RELAUNCHES: u32 = 8;
-
-/// Consolidation cadence: the refine loop runs a removal/simplification/
-/// contradiction-resolution pass every this-many recorded rounds (and always
-/// before declaring convergence). Matches the spec's "every few rounds" rule.
-const CONSOLIDATION_EVERY_N_ROUNDS: usize = 3;
 
 /// Whether EVERY subsystem tracked in the ledger has met the convergence gate.
 ///
@@ -4750,20 +4270,6 @@ fn render_spec_refinement_driver_prompt(
         }
     }
     Ok(rendered)
-}
-
-fn all_selected_bundles_converged(
-    ledger_path: &Path,
-    selected_bundles: &[(String, String)],
-) -> Result<bool> {
-    let ledger = read_refinement_ledger(ledger_path)?;
-    Ok(selected_bundles.iter().all(|(bundle_name, _)| {
-        ledger
-            .subsystems
-            .iter()
-            .find(|subsystem| subsystem.bundle_name == *bundle_name)
-            .is_some_and(subsystem_has_converged)
-    }))
 }
 
 fn ensure_subsystem_milestone(
@@ -5610,130 +5116,6 @@ fn launch_apply_agent(
 }
 
 // =============================================================================
-// Single-source-of-truth contradiction detection (M6)
-// =============================================================================
-//
-// "Single source of truth" here means: every declared *value assignment*
-// (a named authority/limit/mode/schema fact) is stated exactly once across a
-// subsystem's documents. A **contradiction** is one normalized key that is
-// assigned two or more mutually-exclusive values. This is the concrete failure
-// mode the spec calls out (`specs/Public/Spec-Writing.md § "Consolidation is not
-// optional"`): a seat charge specified in two mutually-exclusive Stripe modes,
-// the same authority defined in two places, one control-log table defined twice
-// with incompatible schemas.
-//
-// A value assignment is any line of the shape `KEY: VALUE`, `KEY = VALUE`, or a
-// bulleted/bold variant (`- **KEY**: VALUE`, `- KEY = VALUE`). Keys and values
-// are normalized (case/whitespace-folded, markdown emphasis stripped) so the
-// same fact stated with cosmetic differences is *not* a false contradiction —
-// only genuinely different values collide.
-
-/// One normalized `key -> value` assertion parsed from a spec document.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SourceOfTruthAssignment {
-    key: String,
-    value: String,
-}
-
-/// Parse all `key: value` / `key = value` value-assignments from one document's
-/// text, normalizing keys and values so cosmetic differences do not register as
-/// contradictions. Prose sentences (which merely *contain* a colon) are excluded
-/// by requiring a short, identifier-like key with no sentence punctuation.
-fn parse_source_of_truth_assignments(text: &str) -> Vec<SourceOfTruthAssignment> {
-    let mut out = Vec::new();
-    for raw in text.lines() {
-        // Strip leading list markers and bold/emphasis so `- **Seat charge**: X`
-        // and `Seat charge: X` normalize to the same key.
-        let line = raw
-            .trim()
-            .trim_start_matches(['-', '*', '+', '#'])
-            .trim()
-            .trim_start_matches('`')
-            .trim();
-        // Prefer `:` but accept `=` when there is no colon on the line.
-        let (key_raw, value_raw) = match line.split_once(':') {
-            Some(parts) => parts,
-            None => match line.split_once('=') {
-                Some(parts) => parts,
-                None => continue,
-            },
-        };
-        let key = normalize_sot_key(key_raw);
-        let value = normalize_sot_value(value_raw);
-        // A genuine assignment has a compact identifier-like key and a
-        // non-empty value. Reject prose: keys with sentence-like length or
-        // trailing sentence punctuation are ignored.
-        if key.is_empty() || value.is_empty() {
-            continue;
-        }
-        if key.split_whitespace().count() > 4 {
-            continue;
-        }
-        if key_raw.contains(['.', '!', '?']) {
-            continue;
-        }
-        out.push(SourceOfTruthAssignment { key, value });
-    }
-    out
-}
-
-fn normalize_sot_key(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| c.is_alphanumeric() || c.is_whitespace() || *c == '-' || *c == '_')
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
-}
-
-fn normalize_sot_value(raw: &str) -> String {
-    raw.trim()
-        .trim_matches(['`', '"', '\'', '.', '*', ' '])
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
-}
-
-/// The set of normalized keys that are assigned two-or-more distinct values
-/// across the supplied document texts. This is the "not a single source of
-/// truth" set — every key here is an internal contradiction.
-fn contradictory_keys(documents: &[String]) -> BTreeSet<String> {
-    let mut values_by_key: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for doc in documents {
-        for assignment in parse_source_of_truth_assignments(doc) {
-            values_by_key.entry(assignment.key).or_default().insert(assignment.value);
-        }
-    }
-    values_by_key
-        .into_iter()
-        .filter_map(|(key, values)| (values.len() >= 2).then_some(key))
-        .collect()
-}
-
-/// Pure arithmetic core of the contradiction checker: how many keys became
-/// contradictory *because of this round*. A regression is a key that is a
-/// contradiction AFTER the round but was NOT one BEFORE — pre-existing
-/// contradictions are not re-counted, and resolving a contradiction never counts
-/// as introducing one.
-fn newly_introduced_contradictions(before: &BTreeSet<String>, after: &BTreeSet<String>) -> usize {
-    after.difference(before).count()
-}
-
-/// Snapshot the current contradictory-key set for the documents a subsystem
-/// bundle names. Reads the on-disk docs (post-apply state) so the checker sees
-/// exactly what a round wrote. Unreadable/missing docs are skipped.
-fn subsystem_contradictory_keys(project_dir: &Path, topic: &BundleTopic) -> BTreeSet<String> {
-    let documents = topic
-        .files
-        .iter()
-        .filter_map(|file| std::fs::read_to_string(project_dir.join(file)).ok())
-        .collect::<Vec<_>>();
-    contradictory_keys(&documents)
-}
-
-// =============================================================================
 // Tests
 // =============================================================================
 
@@ -6271,23 +5653,29 @@ mod tests {
     //   each signal into its own column";
     // - `-` rather than `0` for a subsystem nothing has measured yet — "shows a
     //   subsystem with no rounds as unmeasured, not as clean".
-    #[test]
-    fn test_refine_apply_rejects_history_voice() {
-        let err = lint_design_as_planned_voice(
-            "# Architecture\n\n- Keep the first release simple.\n",
-            "# Architecture\n\n- Keep the first release simple.\n- This section was updated to say another thing.\n",
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("design-as-planned voice violation"));
-    }
-
+    // M36 removed `test_refine_apply_rejects_history_voice`. It drove
+    // `lint_design_as_planned_voice`, the FATAL wrapper over
+    // `design_voice_violations`, whose only caller was the native consolidation
+    // pass that went with `run_rigid_round_with_query`. The wrapper's property —
+    // "a banned history marker in an added line throws, and names the marker" —
+    // is asserted against the shipped TypeScript wrapper by
+    // `packages/workflow-sdk/tests/guardrails.test.ts`, "throws from the fatal
+    // wrapper and names the marker" (mutation-confirmed: neutering the throw
+    // turns that suite red).
+    //
+    // The three tests below did NOT move. Their property is about the MARKER
+    // LIST, which `design_voice_violations` still applies on the production
+    // `--apply-findings` path (`apply_findings_with_agent`'s voice-repair loop),
+    // so they are re-pointed at that live collector rather than deleted.
     #[test]
     fn test_refine_apply_allows_existing_history_wording_when_diff_is_clean() {
-        lint_design_as_planned_voice(
-            "# Architecture\n\n- This was documented elsewhere.\n",
-            "# Architecture\n\n- This was documented elsewhere.\n- Add retry budgets for remote dependencies.\n",
-        )
-        .unwrap();
+        assert!(
+            design_voice_violations(
+                "# Architecture\n\n- This was documented elsewhere.\n",
+                "# Architecture\n\n- This was documented elsewhere.\n- Add retry budgets for remote dependencies.\n",
+            )
+            .is_empty()
+        );
     }
 
     // Regression (dogfooded rigid apply round aborted here): the bare words
@@ -6303,24 +5691,76 @@ mod tests {
             - The target replays the source's first event, with the external anchor updated to the joined head.\n\
             - Recordings are chunked into a fixed-size window.\n\
             - The stale lease is removed and the durable record is now authoritative.\n";
-        lint_design_as_planned_voice(original, updated).unwrap();
+        assert!(
+            design_voice_violations(original, updated).is_empty(),
+            "got {:?}",
+            design_voice_violations(original, updated)
+        );
     }
 
-    // The changelog-narration phrases must still be rejected.
+    // The changelog-narration phrases must still be rejected — EVERY one of them,
+    // stated INDEPENDENTLY of the list.
+    //
+    // Two mutations shaped this test, and the second is the interesting one:
+    //
+    //  1. The old hand-picked four-phrase sample exercised four of the list's
+    //     TWENTY-TWO markers, so eighteen of them were unguarded. Measured, not
+    //     argued: deleting `"per the review"` from `DESIGN_VOICE_BANNED_MARKERS`
+    //     left the WHOLE 68-test `spec::` suite green. (Deleting `"changed from"`
+    //     did NOT — that one phrase happened to be among the four sampled. The
+    //     TypeScript twin in `packages/workflow-sdk/src/guardrails.ts` carries a
+    //     byte-identical list and sampled a DIFFERENT three, so `"changed from"`
+    //     was unguarded there; and because the lists are independent duplicates,
+    //     neither language's suite can see an edit to the other's list at all.)
+    //  2. Re-writing this test to LOOP OVER `DESIGN_VOICE_BANNED_MARKERS` does
+    //     not fix that: a deletion stays green, because a test that derives its
+    //     cases from the constant it guards simply loses a case when the constant
+    //     loses an entry. That is a gate whose input is stated by the thing being
+    //     gated — the shape this campaign keeps finding.
+    //
+    // So the expected list is written out here, literally. It is also the parity
+    // mechanism for the two implementations: the lists are byte-identical by
+    // contract, so changing one language's markers means changing this golden
+    // list and the TypeScript one, where a reviewer can see both halves.
     #[test]
     fn test_refine_apply_still_rejects_edit_narration() {
-        for bad in [
-            "- This section was updated to add split-brain fencing.\n",
-            "- We fixed the epoch comparison bug.\n",
-            "- Changed from a 30s to a 60s staleness limit.\n",
-            "- This addresses issue #4 from the review.\n",
-        ] {
-            let original = "# S\n\n- Baseline.\n";
-            let updated = format!("# S\n\n- Baseline.\n{bad}");
-            let err = lint_design_as_planned_voice(original, &updated).unwrap_err();
-            assert!(
-                err.to_string().contains("design-as-planned voice violation"),
-                "expected {bad:?} to trip the voice lint"
+        let expected: &[&str] = &[
+            "previously documented",
+            "previously said",
+            "previously specified",
+            "previously stated",
+            "previously required",
+            "changed from",
+            "addresses issue",
+            "addresses the issue",
+            "review found",
+            "as noted in the review",
+            "per the review",
+            "changelog",
+            "was updated",
+            "has been updated",
+            "now updated",
+            "we updated",
+            "updated to reflect",
+            "updated to address",
+            "was fixed",
+            "has been fixed",
+            "now fixed",
+            "we fixed",
+        ];
+        assert_eq!(DESIGN_VOICE_BANNED_MARKERS, expected);
+
+        let original = "# S\n\n- Baseline.\n";
+        for marker in expected {
+            // The scaffold carries no marker of its own, so the only thing this
+            // line can trip is `marker` itself.
+            let bad = format!("- The retry budget {marker} five attempts.");
+            let updated = format!("{original}{bad}\n");
+            let violations = design_voice_violations(original, &updated);
+            assert_eq!(
+                violations,
+                vec![(*marker, bad.clone())],
+                "expected {marker:?} to trip the voice lint exactly once"
             );
         }
     }
@@ -6944,6 +6384,62 @@ mod tests {
         assert_eq!(args.delivery_dry_run_line(), "Delivery: no-commit");
     }
 
+    /// M36's deletion, locked in.
+    ///
+    /// `run_rigid_round` used to end in a native round
+    /// (`run_rigid_round_with_query`) that no production caller could reach:
+    /// getting there required `!dry_run && !review_only && apply_findings.is_none()`,
+    /// which is exactly `refine_routes_through_the_engine()` — the predicate `run`
+    /// consults BEFORE calling this function, and which M26 made true in every
+    /// domain. M36 deleted the round; what stands in its place is an invariant.
+    ///
+    /// This test is the reason that invariant is a `bail!` and not a silent
+    /// `Ok(())`. A future edit that re-routes a domain back through
+    /// `run_rigid_round` without giving it a body would otherwise turn a whole
+    /// refinement campaign into a no-op that reports success — the same
+    /// "check that appears to hold and does not apply to the thing that runs"
+    /// shape this campaign exists to close. It also proves the refusal lands
+    /// BEFORE provider discovery: the test configures no reachable provider and
+    /// still gets the invariant's message rather than a discovery failure.
+    #[tokio::test]
+    async fn a_rigid_round_that_should_have_routed_to_the_engine_is_refused_not_silently_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".spec-refinement");
+
+        let mut args = test_refine_args(tmp.path(), vec!["claude:security", "claude:sre"]);
+        // None of the three native sub-tools: this is the routed campaign shape.
+        args.dry_run = false;
+        args.review_only = false;
+        args.apply_findings = None;
+        assert!(
+            args.refine_routes_through_the_engine(),
+            "the fixture must be the shape `run` routes to the TypeScript engine"
+        );
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+        let ledger_before = std::fs::read_to_string(&ledger_path).unwrap();
+
+        let empty_config: Config = serde_json::from_value(serde_json::json!({}))
+            .expect("empty CLI config should deserialize");
+        let err = args
+            .run_rigid_round(&empty_config, &project_dir, &ledger_path)
+            .await
+            .expect_err("a routed-campaign shape must not reach the native round");
+        assert!(
+            err.to_string().contains("routes to the TypeScript refinement engine"),
+            "expected the routing invariant, got: {err}"
+        );
+
+        // And it recorded nothing on its way out.
+        assert_eq!(
+            ledger_before,
+            std::fs::read_to_string(&ledger_path).unwrap(),
+            "the refused round must leave the durable ledger byte-identical"
+        );
+    }
+
     /// `--delivery pr` implies branch-creation behavior (same as `branch`), and a
     /// missing `gh` degrades gracefully: `prepare_pull_request` prints a fallback
     /// instruction and never panics.
@@ -7109,41 +6605,28 @@ mod tests {
     // ---------------------------------------------------------------------
     // M6: consolidation + contradiction detection
     // ---------------------------------------------------------------------
-
-    /// Pure unit assertion for the contradiction checker's core arithmetic:
-    /// `newly_introduced_contradictions` is the set difference `after \ before`,
-    /// so pre-existing contradictions are never re-counted and resolving one
-    /// never registers as introducing one.
-    #[test]
-    fn test_newly_introduced_contradictions_arithmetic() {
-        let before = BTreeSet::from(["seat charge".to_string()]);
-        let after = BTreeSet::from(["seat charge".to_string(), "log schema".to_string()]);
-        // One key (log schema) is newly contradictory; seat charge was already so.
-        assert_eq!(newly_introduced_contradictions(&before, &after), 1);
-        // Resolving a contradiction (after ⊂ before) introduces nothing.
-        assert_eq!(newly_introduced_contradictions(&after, &before), 0);
-        // No change introduces nothing.
-        assert_eq!(newly_introduced_contradictions(&after, &after), 0);
-    }
-
-    /// The single-source-of-truth scanner flags exactly the keys assigned two
-    /// mutually-exclusive values, and does not flag cosmetic-only differences.
-    #[test]
-    fn test_contradictory_keys_detects_mutually_exclusive_values() {
-        let docs = vec![
-            "# Billing\n\n## Plans\n\n- Seat charge: $10\n- Pricing authority: Billing service\n"
-                .to_string(),
-            "# Billing addendum\n\n## Enterprise\n\n- Seat charge: $20\n- Pricing authority: `Billing service`\n"
-                .to_string(),
-        ];
-        let contradictions = contradictory_keys(&docs);
-        // `seat charge` is $10 vs $20 → a contradiction. `pricing authority` is the
-        // same value stated twice (one backticked) → normalized identical, NOT a
-        // contradiction — that is redundancy, not a mutually-exclusive value.
-        assert!(contradictions.contains("seat charge"));
-        assert!(!contradictions.contains("pricing authority"));
-        assert_eq!(contradictions.len(), 1);
-    }
+    //
+    // M36 removed `test_newly_introduced_contradictions_arithmetic` and
+    // `test_contradictory_keys_detects_mutually_exclusive_values` with the whole
+    // native single-source-of-truth checker. That checker's only remaining caller
+    // was the native consolidation pass, which went with
+    // `run_rigid_round_with_query`; the shipped checker is
+    // `packages/workflow-sdk/src/guardrails.ts`, which the TypeScript round calls
+    // per round (`refinement.ts`, `contradictionsBefore`/`contradictionsAfter`).
+    //
+    // Both properties are asserted against it by
+    // `packages/workflow-sdk/tests/guardrails.test.ts`, "single source of truth":
+    //
+    // - the set-difference arithmetic (a pre-existing contradiction is never
+    //   re-charged, resolving one never counts as introducing one) — "charges a
+    //   round only for the contradictions it introduced";
+    // - one key assigned two mutually-exclusive values IS flagged, and a
+    //   cosmetic-only difference is NOT — "detects one key assigned two values
+    //   across documents" and "treats cosmetic differences as the same value".
+    //
+    // Mutation-confirmed rather than read: replacing `newlyIntroducedContradictions`
+    // with `after.size` and relaxing `contradictoryKeys`' `values.size >= 2` to
+    // `>= 1` each turn that suite red.
 
     /// A faithful representative excerpt of a real ChatGPT review that was rejected
     /// twice (aborting a campaign) despite being rigorously on-topic. It reviews

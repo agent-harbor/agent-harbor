@@ -2,7 +2,7 @@
 
 * Document
 :PROPERTIES:
-:next_steps: DEVELOPMENT IS NOW ON A macOS HOST. Read *Working agreements* in the Introduction before launching any sub-agent — it records what was learned by getting it wrong, and a fresh session cannot re-derive it cheaply; it now carries a macOS section alongside the Windows-only one. THE HOST-MOVE RE-MEASUREMENT IS DONE: of the items blocked on "a Linux host", the `antigravity` tests, the `has_pty` Unix arm and its CI bullet all CLOSED on macOS, and `curated-backlog.test.ts` is green; only M23's flake soak remains, unchanged in character. That pass was not free bookkeeping — it exposed a real `AhPane` defect on Darwin (fixed in `f1f8f5b4a`) and two pre-existing macOS `ah-tui` failures now recorded under M24 *Deferred work*. Then: (1) M36 FIRST — 28 test call sites across 86 `spec::` tests still assert against the Rust refinement engine that M26 retired from the shipped binary, so a third of that suite guards code which no longer runs while the TypeScript engine that does run is guarded by less. Do this before the orgq campaign, because orgq collapses two org parsers into one and starting that with a third of the spec suite pointed at the retiring engine means moving a target mid-flight. The six retired symbols map to `ah-lib/loops/rigid/spec-refine.ts`, `ah-lib/loops/smart/spec-consolidate.ts` and `ah-lib/loops/subcommands/spec-status.ts`; enumerate the properties before deleting anything, per M36's own closing paragraph. (2) Then `specs/Public/orgq.milestones.org`, prepared and waiting. (3) Then the remaining open boxes under M24 *Deferred work*, grouped by blocker — including the two new macOS `ah-tui` items. M7's markdown-lint gate is the next likeliest to evaporate on re-measurement, since its 17 findings were all Windows symlink materialisation.
+:next_steps: DEVELOPMENT IS NOW ON A macOS HOST. Read *Working agreements* in the Introduction before launching any sub-agent — it records what was learned by getting it wrong, and a fresh session cannot re-derive it cheaply; it now carries a macOS section alongside the Windows-only one. THE HOST-MOVE RE-MEASUREMENT IS DONE: of the items blocked on "a Linux host", the `antigravity` tests, the `has_pty` Unix arm and its CI bullet all CLOSED on macOS, and `curated-backlog.test.ts` is green; only M23's flake soak remains, unchanged in character. That pass was not free bookkeeping — it exposed a real `AhPane` defect on Darwin (fixed in `f1f8f5b4a`) and two pre-existing macOS `ah-tui` failures now recorded under M24 *Deferred work*. Then: (1) M36 IS DONE except for ONE box — the retiring Rust engine is deleted (`run_rigid_round_with_query`, the six `#[cfg(test)]` bodies, and a 17-symbol orphan cascade including `apply_consolidation_to_docs`), every property re-homed or re-pointed, `spec::` down from 86 tests to 66, clippy clean. What remains open is its LAST verification box, and it is open because the two end-to-end suites DO NOT PASS — not because they went unobserved. Do NOT re-do the migration; go straight to the failures. Both suites were run to completion twice, once against the working tree and once against `c3b9bb614` in a separate `git worktree`: `just test-loop-modes` gives 113 tests / 4 stable failures / exit 100, and `cargo nextest run -p unified-e2e --test spec_writing_from_scratch_e2e` gives 2 run / 0 passed / exit 100. **Every one of those six failures reproduces identically at `c3b9bb614`, at the same assertion with the same message**, so none of them is M36's and none should be attributed to it. Four of the six share ONE cause and it is the thing to chase: the real `claude` apply session no longer edits the document, so the round records `:checkpoint_commit: none` and no accepted finding (`loop_modes.rs:555`, `spec_writing_from_scratch_e2e.rs:745`). The other two are the DESIGN loop (`ah-lib/dist/loops/rigid/design.js`), unrelated to spec refinement. Expect flakiness on top: a fifth loop-modes case failed once with "event stream ended before the session completed" and passed on re-run. M36's Implementation Notes carry the findings worth keeping, above all: to decide whether a property is already covered, MUTATE the shipped source and watch the suite go red — never read a test and judge it equivalent, which failed every time it was tried. (2) Then `specs/Public/orgq.milestones.org`, prepared and waiting. (3) Then the remaining open boxes under M24 *Deferred work*, grouped by blocker — including the two new macOS `ah-tui` items. M7's markdown-lint gate is the next likeliest to evaporate on re-measurement, since its 17 findings were all Windows symlink materialisation.
 :last_updated: 2026-08-27
 :current_milestone: M24
 :executive_summary: M1-M7 delivered the phase-oriented commands (research, spec, plan, implement) — but read their boxes, not their status: the M24 audit found eleven of their deliverables unimplemented, including `ah implement` being unable to parse a large plan file at all. M8-M11 moved their loop bodies out of Rust into overridable ah-lib TypeScript: generation routes through the workflow engine and asks providers via POST /api/v1/ask, `ah exec` runs as a task holding that endpoint's task-scoped SDK token (M8), every `ah spec refine` loop mode plus consolidate and status run the ah-lib loop (M9), `ah implement` runs all four documented loop modes on the engine (M10), and the loop-mode matrix carries no ignored tests (M11). M14 then corrected how that matrix tests: only the LLM PROVIDER is mocked, never the agent, so all five agent CLIs run for real against `llm-api-proxy test-server` and each case proves which agent actually spoke. M12 installs Agent Harbor as an OS service — SCM, systemd and launchd, previously TODO stubs on every platform. M13 makes a service-hosted daemon spawn sessions as the requesting user rather than LocalSystem, resolving identity by configuration, then the local requester, then an inference from the workspace that is logged as a guess and fails closed.
@@ -78,6 +78,25 @@ The campaign runs implement → verify → commit, one milestone at a time.
   passed under the PRE-fix rule and therefore proved nothing, which its own
   verification pass caught. Demonstrate the discriminating failure, and say so
   plainly when a test passes pre-fix — several legitimately do, as controls.
+- **To decide whether a property is already covered, MUTATE — never read.**
+  Break the shipped source so the property is false, run the suite, confirm it
+  goes red, restore. This is M36's single most transferable lesson, and it is
+  cheap: a mutation costs one suite run and settles in minutes a question that
+  reading settles wrongly. Across M36's six groups, "already covered in
+  TypeScript" was asserted by reading and then overturned by mutation NINE-PLUS
+  times — in one group all six properties were uncovered, and in another a
+  shipped function that ran six times per campaign turned out to be entirely
+  unasserted (eight independent mutations of it left the whole suite green).
+  Reading a test and judging it equivalent failed every time it was tried.
+  Two corollaries, both learned the same way:
+  - Mutate the SOURCE, not the test. An implementer who reasoned that a
+    function had "zero execution paths" was disproved by its verifier
+    instrumenting the function and watching it run.
+  - A test that derives its cases from the constant it guards cannot catch a
+    deletion from that constant — it just loses a case. M36 rewrote a sampled
+    marker test as a loop over =DESIGN_VOICE_BANNED_MARKERS= and the mutation
+    it was written to catch stayed green. Write the expected set out literally.
+    That is *a gate input stated rather than observed* wearing a test's clothes.
 - **Run the gates as their own step, not in the same command as the push.**
   Twice a push ran despite =check-cargo-lock.py= already reporting non-zero,
   because both were in one shell line.
@@ -6646,7 +6665,7 @@ still created.
 
 ** M36: the retiring Rust engine stops being the tested one
 :PROPERTIES:
-:status: planned
+:status: partially_completed
 :depends_on: M26
 :END:
 
@@ -6692,18 +6711,18 @@ twin's tests stay green. That is the same shape as every defect this campaign
 closed: a check that appears to hold and does not apply to the thing that runs.
 
 *** Deliverables
-- [ ] Each of the 28 call sites is re-homed onto the TypeScript engine, asserting the same property against the code that ships
-- [ ] The six =#[cfg(test)]= bodies are DELETED, not left gated — a gated body with tests is the state this milestone exists to end
-- [ ] =run_rigid_round_with_query= is deleted or, if something still needs it, the reason is recorded and it is gated like the others
-- [ ] =parse_triaged_findings=, =enforce_round_eligibility=, =measure_frame_challenge= and =render_review_prompt= are NOT retired — =--review-only= is a documented native sub-tool and uses all four. Confirm that is still true before touching them
-- [ ] After deletion, =ah-cli= builds with no =#[allow(dead_code)]= covering a retired refinement path
+- [X] Each of the 28 call sites is re-homed onto the TypeScript engine, asserting the same property against the code that ships. The count was wrong — see *The census, corrected* — the real figure was ~21 test call sites in 19 test functions plus 4 the table missed. All of them are re-homed or re-pointed; none was deleted without its property being placed
+- [X] The six =#[cfg(test)]= bodies are DELETED, not left gated — a gated body with tests is the state this milestone exists to end. Verified by grep: zero code references to any of the six remain (see below)
+- [X] =run_rigid_round_with_query= is deleted. It had NO production caller: reaching its call site required the negation of =refine_routes_through_the_engine()=, which M26 made true in every domain, so all three early returns in =run_rigid_round= fired first. The unreachable tail of =run_rigid_round= went with it, replaced by an =anyhow::bail!= invariant that says so out loud rather than returning =Ok(())=
+- [X] =parse_triaged_findings=, =enforce_round_eligibility=, =measure_frame_challenge= and =render_review_prompt= are NOT retired. Confirmed by tracing the chain, not by grep: =SpecRefineArgs::run= → =run_rigid_round= → =run_review_only= → =run_review_only_with_query=, which calls =measure_frame_challenge=, =query_reviewer_with_retry= (→ =render_review_prompt=), =parse_triaged_findings= and =enforce_round_eligibility=. =render_review_prompt= keeps a second live caller in the =--dry-run= dispatch preview. All four now have exactly ONE live caller chain — the =--review-only= one — where before they had two
+- [X] After deletion, =ah-cli= builds with no =#[allow(dead_code)]= covering a retired refinement path. =cargo clippy -p ah-cli --all-targets --locked -- -D warnings= is clean. Exactly one =#[allow(dead_code)]= remains in =spec.rs= and it covers no retired path — see *The one surviving dead-code allow*
 
 *** Verification
-- [ ] Each re-homed test is shown to FAIL against a deliberately broken TypeScript engine, so it guards the shipped path rather than merely passing beside it
-- [ ] The durable-ledger properties still have a test after the move: M21's read-reviewers-only rule, M25's malformed-block rule, the gutting floor, the design-voice lint, the off-topic filter, the modality passthrough, the three delivery modes. Enumerate them and show where each one now lives
-- [ ] =grep= for the six retired symbols returns nothing outside a changelog
-- [ ] The loop-mode matrix and =unified-e2e= still pass — they exercise the TypeScript engine end to end and are the check that the re-homing did not quietly narrow coverage
-- [ ] Scenario-driven only — no real provider (campaign test policy, M14)
+- [X] Each re-homed test is shown to FAIL against a deliberately broken TypeScript engine, so it guards the shipped path rather than merely passing beside it. This is what produced the milestone's headline finding — see *Mutation testing, and what it overturned*
+- [X] The durable-ledger properties still have a test after the move. Enumerated in *The seven properties and where each one lives* below. NOTE: M36's own text was wrong about one of them. M25's malformed-block rule never came through =run_rigid_round_with_query=; it is a direct unit test on =parse_triaged_findings=, which is production-live via =--review-only=. It stays in Rust, untouched
+- [X] =grep= for the six retired symbols returns nothing outside a changelog. Zero CODE references to =run_native=, =run_consolidation_pass=, =run_consolidate_with_query=, =render_status_dashboard=, =render_refinement_status= or =bundle_matches= anywhere in the tree. Surviving matches are milestone prose, one historical =.status.md=, and past-tense tombstone comments. The grep is NOT sufficient on its own — see *What the grep does not catch*, which was found by group 1
+- [ ] The loop-mode matrix and =unified-e2e= still pass. **NOT MET, and not M36's doing** — see *The end-to-end matrix does not pass, and did not before either*. BOTH were run to completion and NEITHER passes. =just test-loop-modes=: 113 tests, 4 stable failures, exit 100 (a 5th, =loop_mode_spec_refine_smart_gemini=, failed once and passed on re-run). =cargo nextest run -p unified-e2e --test spec_writing_from_scratch_e2e=: 2 run, 0 passed, 2 failed, exit 100 — it RUNS here rather than skipping. Every one of those six failures reproduces IDENTICALLY at =c3b9bb614= in a separate =git worktree=, at the same assertion with the same message, so none is M36's. Left unticked because the box says "still pass" and neither suite passes. The unit suites ARE green: =spec::= 66, =plan::= 28, =research_cmd::= 10, =lint::= 22, =milestone::= 17, =test-ah-lib= 199, =test-workflow-sdk= 178, and =cargo clippy -p ah-cli --all-targets --locked -- -D warnings= exits 0
+- [X] Scenario-driven only — no real provider (campaign test policy, M14). Every re-homed test drives the engine with a scripted =ask= double; no test in the migration reaches a provider
 
 **** Sequencing and the failure mode to avoid
 Do this BEFORE the orgq campaign. orgq is about collapsing two org parsers into
@@ -6715,3 +6734,276 @@ assertions, not rediscovering what they assert.
 The honest failure mode to avoid is deleting a Rust test whose property has no
 TypeScript equivalent and calling that a migration. Enumerate the properties
 first, place each one, then delete.
+
+*** Implementation Notes — the seam, as built
+
+**** The census, corrected
+The table above counts every occurrence of each symbol in a call position —
+production and test alike — plus the two =run_native= DEFINITIONS, which have
+no callers at all. The prose then reads that number as "test call sites", which
+it is not. Measured at =4d2a1352a=:
+
+| symbol                       | table said | real TEST call sites | production call sites |
+|------------------------------+------------+----------------------+-----------------------|
+| =run_rigid_round_with_query=   |         15 | 13 direct + 4 transitive | 1, provably unreachable |
+| =run_consolidate_with_query=   |          4 | 3                    | 1, inside a =#[cfg(test)]= body |
+| =render_status_dashboard=      |          4 | 4                    | 0                     |
+| =run_native=                   |          2 | 0 — both are definitions | 0                 |
+| =render_refinement_status=     |          2 | 0 direct             | 0                     |
+| =run_consolidation_pass=       |          1 | 0 direct             | 0                     |
+
+So: **~21 test call sites in 19 test functions, not 28 across 86**. The table
+also MISSED four call sites entirely — the four that reach the round through
+=run_agentic_campaign_with_query=, itself =#[cfg(test)]=. A plan budgeting only
+for the 15 named sites is surprised by those four.
+
+The suite size of 86 was RIGHT. M36 first "corrected" it to 87; the closing
+verification pass counted again and 86 stands. =nextest= and the =#[test]=
+attribute agree one-for-one on this module (=spec::= runs 68 at =c3b9bb614= and
+66 now, matching the attribute count at each), and 86 is what the attribute
+count gives at =4d2a1352a=. A correction is a measurement too, and this one was
+quoted rather than counted — exactly the failure it was written to name.
+
+This matters beyond bookkeeping: the figure that justified the milestone
+("roughly a third of the suite") was itself a value asserted where it could
+have been measured. The milestone was still right about the SHAPE, which is why
+it is worth doing — but the numbers should have been counted before they were
+quoted, in both directions.
+
+**** Mutation testing, and what it overturned
+The property map written before the work claimed, for most properties, that
+TypeScript "already covers this". That claim was overturned **in every single
+group** — nine-plus times across six groups. In group 3, ALL SIX properties
+said to be covered were uncovered. Reading a test and judging it equivalent to
+the Rust one failed every time it was tried.
+
+The method that found this is the only one that worked: **break the shipped
+source so the property is false, run the suite, confirm it goes red, restore.**
+It costs one suite run and it does not care how convincing the test's name is.
+
+The sharpest instance is group 4's consolidation pass. It was **executed but
+entirely unasserted**: the pass ran, and eight independent mutations of it left
+the whole suite green, because the one test that named it mocked it out. Note
+how that finding was reached, because the route matters more than the result —
+group 4's implementer first reported the pass had "zero execution paths", and
+its VERIFIER disproved that by instrumenting the function and watching it run
+six times per campaign via =executeRigidLoop='s clean-round cadence. The
+corrected finding is the stronger one: unreachable code is dead weight, but
+shipped code that runs and is never asserted is a gate input stated rather than
+observed. The correction is itself an example of that shape — "zero execution
+paths" was stated from reading, not observed from running.
+
+**** Three tests whose comments overclaimed what they proved
+Found while re-homing, all three now fixed or replaced:
+
+- One asserted on text it **re-rendered inside the test** rather than on the
+  durable artifact the property is about. The assertion could not have failed
+  for the reason the comment gave.
+- One placed the unreadable reviewer **last** in the roster, so "recorded by
+  identity" and "recorded in roster order" produced the same output. The test
+  could not tell the two rules apart, which was the whole point of it.
+- One asserted =--delivery=commit= under a fixture that was **already**
+  =commit=, so an implementation that hardcoded the mode passed.
+
+The common tell: the test's discriminating case was absent, so it agreed with
+both the right and the wrong implementation.
+
+**** What the grep does not catch
+M36's "=grep= for the six retired symbols returns nothing" check is necessary
+and not sufficient. Group 1 found two =#[cfg(test)] fn render()= seams — one in
+=plan.rs=, one in =research_cmd.rs= — whose ONLY purpose was to reach
+=render_status_dashboard=. Neither carries any of the six names, so the grep
+sails past them. They were deleted with the group, and re-checked at the close:
+there is no bare =fn render= in =spec.rs=, =plan.rs= or =research_cmd.rs=, and
+the only =#[cfg(test)]= left in the latter two is the =mod tests= declaration.
+
+The general form: a symbol retired by name can be kept alive by an adapter
+named something else. Grep for the CALLERS of the retired symbol before
+deleting it, not only for the symbol.
+
+**** The seven properties and where each one lives
+| property | where it lives now |
+|----------+--------------------|
+| M21's read-reviewers-only rule | =ah-lib/tests/refinement-unreadable-verdict.test.ts= — "names only the readable reviewers in the ledger when THREE were dispatched", asserted on the durable ledger text, plus "keeps the gate below its reviewer floor when one verdict cannot be read" |
+| M25's malformed-block rule | **Stayed in Rust, untouched.** =spec::tests::a_malformed_accept_block_keeps_the_findings_that_did_parse=, a direct unit test on =parse_triaged_findings= — production-live via =--review-only=. M36's own text listed this among the properties reached through the retiring engine; it never was. The TypeScript engine has no analogue: it uses =askStructured= + JSON schema, where a malformed answer is all-or-nothing |
+| the gutting floor | =packages/workflow-sdk/tests/guardrails.test.ts= "the gutting floor" (helper, 6 cases) **+** =ah-lib/tests/refinement-apply-guard.test.ts= "the gutting floor holds over the round, not just in the helper" (round level, with a control) |
+| the design-voice lint | =guardrails.test.ts= "design-as-planned voice" **+** =refinement-apply-guard.test.ts= "…fails the round only after its repair budget" **+** the marker list itself, guarded on BOTH sides — see *R11 guarded a contract production no longer has* |
+| the off-topic filter | =guardrails.test.ts= "on-topic review detection" (helper) **+** =ah-lib/tests/refinement-off-topic.test.ts= (the re-ask loop: retry-then-triage, retry-then-throw, and a stayed-on-topic control). The throw-after-two case has no Rust twin — it is new coverage |
+| the modality passthrough | =ah-lib/tests/refinement-roster.test.ts= "the campaign thinking modality" — including "is deliberately NOT the default =ah ask= resolves", which pins the two-defaults trap (=askOptionsFromFlags= defaults to deep-research, =campaignContextFromArgs= to deep-think) — **+** =refinement-round.test.ts= "gives every dispatch the campaign context ONE resolved modality" |
+| the three delivery modes | **Stayed in Rust, RE-POINTED.** Not ported and not deleted: they are native and production-live. =no-commit= and =commit= now assert on =SpecCheckpointArgs::run= (=test_delivery_no_commit_records_the_sentinel_without_committing=, =test_delivery_commit_default_commits_and_records_the_sha=), which is the seam =checkpoint()= in =ah-lib/loops/refinement.ts= shells out to. =branch= asserts on =prepare_delivery= / =finalize_delivery= (=test_delivery_branch_commits_on_new_branch=), which =run_fixed_loop_via_engine= calls around the routed campaign. Only the =run_rigid_round_with_query= scaffolding around them went |
+
+**** =convergence-gate-parity.json=, and what it is for
+=tests/fixtures/convergence-gate-parity.json= states the convergence gate's
+behaviour ONCE, and both gates read it: the native
+=spec.rs::subsystem_has_converged= (which stamps the git-tracked ledger) and
+the TypeScript =ledger.ts::subsystemHasConverged= (which the loop consults). A
+case written twice can be changed on one side only, which is the divergence M21
+exists to close.
+
+It is also the mechanism that let group 4's Rust test (C3) be **deleted without
+losing native coverage**: the property holds on both gates, so it lives in the
+fixture rather than in either test file, and a gate changed alone fails its own
+side of it. That is the pattern to reach for whenever a property must hold in
+two languages — not a second test that happens to say the same thing.
+
+**** R11 guarded a contract production no longer has
+=test_refine_apply_rejects_history_voice_during_rigid_round= drove the apply
+through a query double, so the voice lint was **fatal on the first violation**.
+Neither implementation has behaved that way for some time: the production Rust
+apply (=apply_findings_with_agent=) and the TypeScript engine
+(=enforceEditGuardrails=) both run =MAX_VOICE_REPAIR_PASSES = 2= repair passes
+first, and only then fail. The Rust test was guarding the OLD contract, and
+passing.
+
+Its replacement asserts the current one, as two properties rather than one:
+a slip that repair fixes lets the round proceed; a slip that survives the
+budget fails the round and checks nothing in. The first has no Rust twin at all
+and was previously untested in either language.
+
+The one Rust test that DID keep a real property — the marker list — was
+re-pointed at =design_voice_violations=, the collector the production
+=--apply-findings= repair loop still calls, rather than deleted with the fatal
+wrapper it happened to be written against.
+
+**** The one surviving dead-code allow
+=spec.rs= carries exactly one: =#[cfg_attr(not(test), allow(dead_code))]= on
+=MeasuredFrameChallenges::unmeasured()=. It covers no retired refinement path.
+=MeasuredFrameChallenges= is produced by =measure_frame_challenge=, which is
+production-live via =--review-only=; =unmeasured()= is M25's deliberate escape
+hatch for a round body that CANNOT dispatch the lens, and it returns ONE open
+challenge rather than zero, so "we never asked" is not a vote for "the frame
+survives scrutiny". No round body currently needs it, which is why it is dead —
+but it is guarded by
+=spec::tests::an_unmeasured_frame_challenge_records_an_open_challenge=, and
+deleting it would delete a real property of a live type. Recorded rather than
+removed.
+
+The other =#[cfg(test)]= items in =spec.rs= are test accessors on live types
+(=TriageOutcome::findings= / =::is_unreadable=) and =RefinementDomain::ALL=.
+None is a gated production body.
+
+**** The end-to-end matrix does not pass, and did not before either
+=just test-loop-modes= was run to completion: **113 tests, 109 passed, 4
+failed, exit 100** (691 s). The four:
+
+| test | failure |
+|------+---------|
+| =loop_mode_design_fanout_claude= | design loop scoring: "every concept must be scored below the bar once", left 6 right 2 |
+| =loop_mode_design_rigid_claude= | same design loop |
+| =loop_mode_spec_refine_rigid_claude= | the apply step did not edit the document ("the accepted finding must be applied"); in the matrix run it presented instead as "event stream ended before the session completed" |
+| =loop_mode_spec_refine_smart_claude= | the apply step did not edit the document |
+
+The two design failures are in =ah-lib/dist/loops/rigid/design.js= (logo
+concepts and previews) and have no path to anything M36 changed; that =dist= is
+NEWER than its source, so it is not staleness either.
+
+The two spec-refine failures ARE in M36's territory, so they were attributed by
+experiment rather than by argument, which is the only thing that settles it:
+=crates/ah-cli/src/spec.rs= was reverted to its pre-deletion state (the one that
+still contains =run_rigid_round_with_query=), =ah= was rebuilt, and both tests
+were re-run. **Both failed identically, at the same assertion
+(=loop_modes.rs:555=), with the pre-deletion binary.** The failures are the real
+=claude= CLI not performing the apply edit — a model/agent-behaviour failure,
+not a routing or deletion one. The working copy was restored afterwards and
+=ah= rebuilt.
+
+Two further pieces of evidence that the routing itself is correct:
+- M36's new =bail!= invariant NEVER fired anywhere in the 113-test matrix. Had
+  the deletion mis-routed a campaign into the removed native round, that is
+  exactly the string that would have appeared.
+- The rigid case's failure mode CHANGED between runs of identical code
+  ("event stream ended" vs "the accepted finding must be applied"), which is
+  the signature of a flaky agent-driven test rather than a deterministic defect.
+  The host was also at load average 32 with a self-hosted GitHub runner
+  executing =cargo-nextest= concurrently.
+
+***** What the closing verification pass measured independently
+M36's implementer attributed the two spec-refine failures by reverting
+=spec.rs= IN PLACE. The verification pass redid the comparison the safer way —
+=git worktree add= at =c3b9bb614=, its own =just build-loop-driver= and =ah=
+build — and it lands in the same place, from a tree that never held the
+deletion:
+
+- **All four fail at =c3b9bb614= too**, at the same lines with the same
+  messages: =loop_modes.rs:1759= ("every concept must be scored below the bar
+  once"), =:1553= ("a concept below the bar must be refined"), and =:555= ("the
+  accepted finding must be applied to the document") for BOTH spec-refine
+  cases. Nothing here is M36's.
+- The =bail!= invariant's string appears NOWHERE in either 113-test run.
+- The matrix is flakier than one run shows. The verification run was **113
+  tests, 108 passed, 5 failed, exit 100** (625 s) at load average ~5 — the four
+  above plus =loop_mode_spec_refine_smart_gemini=, which failed with "event
+  stream ended before the session completed" and then PASSED on an isolated
+  re-run of the same binary. That is the same signature as the rigid case's
+  changing failure mode: the agent session, not the loop.
+
+=unified-e2e= WAS run by the verification pass, and it does not pass either.
+=cargo nextest run -p unified-e2e --test spec_writing_from_scratch_e2e= runs
+rather than skips (=ah=, =llm-api-proxy= and an on-PATH =claude= are all
+present) and gives **2 tests run, 0 passed, 2 failed, exit 100**. Both panic at
+=spec_writing_from_scratch_e2e.rs:745=, "the two dirty rounds must each carry a
+real git checkpoint commit". **Both fail identically at =c3b9bb614=** in the
+worktree. The diagnostic ledger shows why, and it is the same root cause as the
+loop-modes pair: the campaign reaches the gate, but every round records
+=:checkpoint_commit: none= and no accepted finding — the real =claude= CLI is
+not performing the apply edit, so there is nothing to check in.
+
+The box stays UNTICKED. Not because M36 broke either suite — it did not, and
+that is now measured twice, from two independent trees — but because the box
+says "still pass" and neither the matrix nor =unified-e2e= passes. Ticking it
+would restate a green nobody observed, which M24 established makes this file a
+worse guide than leaving it open. Six failures across the two suites need their
+own triage; none of them is on the campaign's known-pre-existing list, and the
+spec-refine four share one cause worth chasing first: **the =claude= apply
+session no longer edits the document.**
+
+**** Residual gaps, found and not closed
+- **=--delivery= passthrough: =notes= is unguarded.** The round forwards
+  =--delivery= to the checkpoint seam and records what the seam printed; the
+  =notes= field on that path has no assertion. Low value — no defect is known
+  to hide there — but it is the one part of the delivery passthrough nothing
+  covers.
+- **The design-voice marker list is duplicated with no parity fixture.**
+  =DESIGN_VOICE_BANNED_MARKERS= exists byte-identically in
+  =crates/ah-cli/src/spec.rs= and =packages/workflow-sdk/src/guardrails.ts= —
+  two implementations of one rule, this campaign's recurring shape. Each side
+  sampled a HANDFUL of the twenty-two markers and left the rest unguarded:
+  deleting =per the review= from the Rust list left the whole 68-test =spec::=
+  suite green, and deleting =changed from= from the TypeScript list left the
+  whole =workflow-sdk= suite green. (M36's first write-up said =changed from=
+  went green on BOTH sides; the closing verification pass re-ran the mutation
+  and it does NOT — that one phrase happened to be among the four the Rust
+  sample picked. The corrected statement is the one above, and it is the one
+  that matters: neither side exercised most of its own list, and because the
+  two lists are independent duplicates, NEITHER language's suite can see an
+  edit to the other's list at all.) Closed by writing the expected list out
+  literally in each language's test — a loop over the constant does not work,
+  since a test that derives its cases from the constant it guards just loses a
+  case. That makes a one-sided edit fail that side's suite, but the lists can
+  still DRIFT if someone edits both tests. The proper fix is a parity fixture
+  on the =convergence-gate-parity.json= model. Not done: it needs a second
+  fixture and a reader in each language, which is more than this milestone's
+  scope.
+- **Twenty of the 25 =test_name:= Verification pointers in
+  =specs/Public/Spec-Writing.milestones.org= are dangling.** Fourteen were
+  broken by this campaign; six predate it. All fourteen now carry, in their
+  =description:=, the file and case their property moved to — loudly rather
+  than silently broken. Re-pointing them properly needs a convention decision
+  that is repo-wide, not local to M36: =verify_test_exists= in
+  =crates/ah-cli/src/lint/rules.rs= knows only Justfile targets and Rust
+  =fn <name>(=, so NO TypeScript pointer is verifiable anywhere in the repo
+  today (=Adaptive-Execution-Loops.milestones.org= fails with 5 such errors,
+  =Live-Spec-Suggestions.milestones.org= with 15). The decision is stated in
+  full under *OPEN ITEM: the =test_name:= Verification pointers, after M36* at
+  the top of =Spec-Writing.milestones.org=, including why the cheap fix —
+  renaming the pointers to their vitest titles — is REFUSED: a name with spaces
+  is classified as a command and never checked, so the lint errors would vanish
+  because the checker stopped looking.
+- **=ah lint --check-tests= is NOT clean on =Spec-Writing.milestones.org=**: 24
+  errors, every one of them "no =file:= property". Diffed before against after
+  at the close: the same 24 entries, the same names, the same statuses, the
+  same reason — only the LINE NUMBERS shift, uniformly by the 75 lines the
+  =OPEN ITEM= block adds at the top. The milestone introduced no error and
+  removed none. It is still a pre-existing failure rather than a pass, and is
+  recorded as such rather than ticked. =ah lint --check-tests= on
+  =ah-workflow-commands.milestones.org= itself IS clean (exit 0).
