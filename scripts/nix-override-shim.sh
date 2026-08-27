@@ -1,10 +1,11 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
+# shellcheck shell=bash
 #
 # Sourced via BASH_ENV by scripts/nix-env.sh (the Justfile shell) so every
 # recipe and the scripts they call get a `nix` wrapper that points the
-# `platform` flake input at the on-disk checked-out submodule for `build`/
-# `bundle`.
+# `platform` flake input at the on-disk checked-out submodule for `build`,
+# `bundle`, and `eval`.
 #
 # Why: M0d made ah-rest-server depend on ah-platform-api, which lives in the
 # `platform` git submodule. nix flakes exclude submodule content from the flake
@@ -19,7 +20,7 @@
 
 nix() {
   if [ -n "${AH_PLATFORM_DIR:-}" ] && [ -d "${AH_PLATFORM_DIR}/crates" ] &&
-    { case " $* " in *" build "* | *" bundle "*) true ;; *) false ;; esac } then
+    { case " $* " in *" build "* | *" bundle "* | *" eval "*) true ;; *) false ;; esac } then
     command nix "$@" --override-input platform "path:${AH_PLATFORM_DIR}"
   else
     command nix "$@"
