@@ -657,6 +657,167 @@ def evaluate_derivations(expression: str) -> dict[str, dict[str, Any]]:
     return derivations
 
 
+def normalize_store_path(path: object, store_directory: Path) -> str:
+    """Accept both absolute and store-relative paths emitted by Nix.
+
+    Nix 2.32's derivation JSON schema version 3 emits store basenames for
+    derivation keys and output paths.  Earlier Nix releases emit absolute
+    paths.  Normalize either representation without accepting nested relative
+    paths or a path from a different store.
+    """
+
+    require(
+        store_directory.is_absolute(),
+        f"selected Nix store must be absolute: {store_directory}",
+    )
+    require(isinstance(path, str), "derivation JSON path must be text")
+    parsed = Path(path)
+    if parsed.is_absolute():
+        require(
+            parsed.parent == store_directory and str(parsed) == path,
+            f"derivation JSON path escaped {store_directory}: {path!r}",
+        )
+        return str(parsed)
+    require(
+        path not in ("", ".", "..") and parsed.name == path,
+        f"derivation JSON returned an invalid store basename: {path!r}",
+    )
+    return str(store_directory / path)
+
+
+def normalize_derivation_paths(
+    derivations: dict[Any, Any], store_directory: Path
+) -> dict[str, dict[str, Any]]:
+    """Index derivations by one canonical absolute store path."""
+
+    normalized: dict[str, dict[str, Any]] = {}
+    for path, derivation in derivations.items():
+        require(isinstance(path, str), "derivation JSON key must be text")
+        require(isinstance(derivation, dict), "derivation JSON value must be an object")
+        canonical = normalize_store_path(path, store_directory)
+        require(canonical not in normalized, f"duplicate derivation path {canonical}")
+        normalized[canonical] = derivation
+    return normalized
+
+
+def require_derivation_schema_mutation_rejected() -> int:
+    """Prove schema compatibility and reject unsafe path normalization."""
+
+    store_directory = Path("/nix/store")
+    selected = str(store_directory / "00000000000000000000000000000000-probe.drv")
+    selected_output = str(store_directory / "11111111111111111111111111111111-probe")
+    derivation = {"name": "probe"}
+    version_two = {selected: derivation}
+    version_three = {Path(selected).name: derivation}
+    require(
+        normalize_derivation_paths(version_two, store_directory)
+        == normalize_derivation_paths(version_three, store_directory)
+        == {selected: derivation},
+        "absolute and store-relative derivation schemas must normalize identically",
+    )
+    require(
+        normalize_store_path(selected_output, store_directory)
+        == normalize_store_path(Path(selected_output).name, store_directory)
+        == selected_output,
+        "absolute and store-relative output paths must normalize identically",
+    )
+
+    invalid_paths: tuple[object, ...] = (
+        "",
+        ".",
+        "..",
+        "nested/probe.drv",
+        "../probe.drv",
+        "/foreign/store/00000000000000000000000000000000-probe.drv",
+        "/nix/store/nested/00000000000000000000000000000000-probe.drv",
+        None,
+        1,
+    )
+    for invalid_path in invalid_paths:
+        try:
+            normalize_store_path(invalid_path, store_directory)
+        except ContractError:
+            continue
+        raise ContractError(f"store path normalizer accepted {invalid_path!r}")
+
+    try:
+        normalize_store_path(Path(selected).name, Path("nix/store"))
+    except ContractError as error:
+        require(
+            "selected Nix store must be absolute" in str(error),
+            f"relative-store mutation failed outside its intended oracle: {error}",
+        )
+    else:
+        raise ContractError("store path normalizer accepted a relative store")
+
+    duplicate_schema = {selected: derivation, Path(selected).name: derivation}
+    try:
+        normalize_derivation_paths(duplicate_schema, store_directory)
+    except ContractError as error:
+        require(
+            "duplicate derivation path" in str(error),
+            f"duplicate-path mutation failed outside its intended oracle: {error}",
+        )
+    else:
+        raise ContractError("derivation schema accepted duplicate canonical paths")
+
+    try:
+        normalize_derivation_paths({1: derivation}, store_directory)
+    except ContractError as error:
+        require(
+            "derivation JSON key must be text" in str(error),
+            f"non-text-key mutation failed outside its intended oracle: {error}",
+        )
+    else:
+        raise ContractError("derivation schema accepted a non-text key")
+
+    try:
+        normalize_derivation_paths({selected: "not-an-object"}, store_directory)
+    except ContractError as error:
+        require(
+            "derivation JSON value must be an object" in str(error),
+            f"non-object mutation failed outside its intended oracle: {error}",
+        )
+    else:
+        raise ContractError("derivation schema accepted a non-object value")
+
+    absolute_output = {"outputs": {"out": {"path": selected_output}}}
+    basename_output = {"outputs": {"out": {"path": Path(selected_output).name}}}
+    require(
+        output_path(absolute_output, store_directory)
+        == output_path(basename_output, store_directory)
+        == selected_output,
+        "absolute and store-relative output schema must normalize identically",
+    )
+    for invalid_output in (None, "nested/probe"):
+        try:
+            output_path({"outputs": {"out": {"path": invalid_output}}}, store_directory)
+        except ContractError:
+            continue
+        raise ContractError(
+            f"derivation output schema accepted invalid path {invalid_output!r}"
+        )
+
+    # This is the exact implementation that passed under Nix 2.31 and failed
+    # under Nix 2.32 in Actions: compare the absolute selected path directly
+    # against a version-3 basename key.
+    try:
+        require(
+            selected in version_three,
+            "recursive derivations omitted a selected helper output",
+        )
+    except ContractError as error:
+        require(
+            "omitted a selected helper output" in str(error),
+            f"absolute-key-only mutant failed outside its intended oracle: {error}",
+        )
+    else:
+        raise ContractError(
+            "derivation schema oracle accepted absolute-key-only mutant"
+        )
+    return 1
+
+
 def one_derivation_named(
     derivations: dict[str, dict[str, Any]], name: str
 ) -> tuple[str, dict[str, Any]]:
@@ -669,23 +830,24 @@ def one_derivation_named(
     return matches[0]
 
 
-def output_path(derivation: dict[str, Any]) -> str:
+def output_path(derivation: dict[str, Any], store_directory: Path) -> str:
     outputs = derivation.get("outputs")
     require(isinstance(outputs, dict), "derivation outputs are missing")
     output = outputs.get("out")
     require(isinstance(output, dict), "derivation out output is missing")
     path = output.get("path")
     require(isinstance(path, str) and path, "derivation output path is missing")
-    return path
+    return normalize_store_path(path, store_directory)
 
 
-def expression_derivation_paths(expression: str) -> dict[str, str]:
+def expression_derivation_paths(expression: str) -> tuple[Path, dict[str, str]]:
     """Resolve selected derivations without platform-dependent name guesses."""
 
     paths = evaluate_value(
         f"""
 let result = ({expression});
 in {{
+  storeDirectory = builtins.storeDir;
   package = result.package.drvPath;
   cargoDeps = result.cargoDeps.drvPath;
   passthrough = result.passthrough.drvPath;
@@ -694,20 +856,35 @@ in {{
     )
     require(isinstance(paths, dict), "derivation paths must be an attribute set")
     require(
-        set(paths) == {"package", "cargoDeps", "passthrough"}
-        and all(
-            isinstance(path, str) and path.endswith(".drv") for path in paths.values()
-        ),
+        set(paths) == {"storeDirectory", "package", "cargoDeps", "passthrough"},
         "expression omitted a selected package, cargoDeps, or passthrough derivation",
     )
-    return paths
+    store_path = paths.pop("storeDirectory")
+    require(isinstance(store_path, str), "Nix store directory must be text")
+    store_directory = Path(store_path)
+    require(
+        store_directory.is_absolute() and str(store_directory) == store_path,
+        "Nix store directory must be one canonical absolute path",
+    )
+    require(
+        all(
+            isinstance(path, str)
+            and path.endswith(".drv")
+            and normalize_store_path(path, store_directory) == path
+            for path in paths.values()
+        ),
+        "selected helper derivations must be direct children of the Nix store",
+    )
+    return store_directory, paths
 
 
 def inspect_helper(expression: str) -> tuple[str, str, str, str]:
     """Validate FOD URL/checksum and non-crates passthrough semantically."""
 
-    selected = expression_derivation_paths(expression)
-    derivations = evaluate_derivations(expression)
+    store_directory, selected = expression_derivation_paths(expression)
+    derivations = normalize_derivation_paths(
+        evaluate_derivations(expression), store_directory
+    )
     require(
         all(path in derivations for path in selected.values()),
         "recursive derivations omitted a selected helper output",
@@ -749,8 +926,8 @@ def inspect_helper(expression: str) -> tuple[str, str, str, str]:
     )
     return (
         package_drv,
-        output_path(package),
-        output_path(cargo_deps),
+        output_path(package, store_directory),
+        output_path(cargo_deps, store_directory),
         crate_drv,
     )
 
@@ -946,6 +1123,7 @@ def main() -> None:
     sources = repository_sources()
     validate_source_contract(sources)
     source_mutants = require_source_mutations_rejected(sources)
+    schema_mutants = require_derivation_schema_mutation_rejected()
     locked_nixpkgs = resolve_locked_nixpkgs()
     validate_fetchurl_probe(RUST_PLATFORM, locked_nixpkgs)
     with tempfile.TemporaryDirectory(prefix="cargo-registry-contract-") as temp:
@@ -969,7 +1147,7 @@ def main() -> None:
         build_offline_package(package_drv, package_output, cargo_deps)
     print(
         "validated 21 Cargo consumers, "
-        f"{source_mutants + semantic_mutants} hostile mutants, "
+        f"{source_mutants + semantic_mutants + schema_mutants} hostile mutants, "
         f"{dependency_count} dependency crates, 2 platform importers, "
         "1 exact FOD, and 1 offline package"
     )
