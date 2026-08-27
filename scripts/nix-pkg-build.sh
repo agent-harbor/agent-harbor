@@ -70,6 +70,26 @@ warn() { printf "${YELLOW}[WARN]${NC} %s\n" "$*" >&2; }
 success() { printf "${GREEN}[OK]${NC} %s\n" "$*" >&2; }
 error() { printf "${RED}[ERROR]${NC} %s\n" "$*" >&2; }
 
+# Reject control characters before a token reaches either the Actions masking
+# protocol or curl's stdin-fed header parser.
+validate_attic_token() {
+  local token="$1"
+  if [[ "$token" == *$'\r'* || "$token" == *$'\n'* ]]; then
+    error "ATTIC_TOKEN must not contain carriage returns or newlines"
+    return 64
+  fi
+}
+
+# Never echo or publish a URL containing userinfo. Attic authentication belongs
+# in ATTIC_TOKEN, not in the governed substituter URL.
+validate_cache_url() {
+  local cache_url="$1"
+  if [[ "$cache_url" =~ ^[a-zA-Z][a-zA-Z0-9.+-]*://[^/?#]*@ ]]; then
+    error "Attic cache URL must not contain embedded credentials"
+    return 64
+  fi
+}
+
 # Format bytes to human-readable MiB using numfmt
 format_mib() {
   local bytes="$1"
@@ -78,6 +98,143 @@ format_mib() {
   else
     echo "N/A"
   fi
+}
+
+# Narinfo publication is part of the synchronous Attic push contract. Keep the
+# read bounded and fail on HTTP errors: a private cache returns a useful JSON
+# error body for unauthenticated requests, but that body is not narinfo.
+readonly -a NARINFO_CURL_ARGS=(
+  --fail
+  --silent
+  --show-error
+  --connect-timeout 10
+  --max-time 30
+)
+
+# Fetch one narinfo document. When a bearer token is supplied, feed its header
+# through curl's header-file stdin support so the credential never appears in
+# curl's process arguments. The caller has already emitted the Actions mask.
+fetch_narinfo() {
+  local narinfo_url="$1"
+  local bearer_token="${2:-}"
+  local output_file="$3"
+  local fetch_status
+
+  if [[ -n "$bearer_token" ]]; then
+    if
+      printf 'Authorization: Bearer %s\n' "$bearer_token" |
+        curl "${NARINFO_CURL_ARGS[@]}" --output "$output_file" --header @- "$narinfo_url"
+    then
+      :
+    else
+      fetch_status=$?
+      error "Failed to fetch narinfo (curl exit $fetch_status)"
+      return "$fetch_status"
+    fi
+  elif curl "${NARINFO_CURL_ARGS[@]}" --output "$output_file" "$narinfo_url"; then
+    :
+  else
+    fetch_status=$?
+    error "Failed to fetch narinfo (curl exit $fetch_status)"
+    return "$fetch_status"
+  fi
+}
+
+# Return the numeric NarSize and FileSize separated by one tab. Both fields are
+# required exactly once. This rejects HTTP error JSON, HTML, duplicate fields,
+# trailing tokens, and values that format_mib would otherwise turn into N/A.
+parse_narinfo_sizes() {
+  local expected_store_path="$1"
+  local parsed_sizes
+  local parse_status
+
+  if parsed_sizes=$(
+    awk -v expected_store_path="$expected_store_path" '
+      BEGIN {
+        store_count = 0
+        nar_count = 0
+        file_count = 0
+        invalid = 0
+      }
+      /[[:cntrl:]]/ {
+        invalid = 1
+      }
+      /^[[:space:]]*StorePath[[:space:]]*:/ {
+        store_count++
+        if ($0 != "StorePath: " expected_store_path) {
+          invalid = 1
+        }
+      }
+      /^[[:space:]]*NarSize[[:space:]]*:/ {
+        nar_count++
+        if ($0 !~ /^NarSize: [0-9]+$/) {
+          invalid = 1
+        } else {
+          nar_size = $0
+          sub(/^NarSize: /, "", nar_size)
+        }
+      }
+      /^[[:space:]]*FileSize[[:space:]]*:/ {
+        file_count++
+        if ($0 !~ /^FileSize: [0-9]+$/) {
+          invalid = 1
+        } else {
+          file_size = $0
+          sub(/^FileSize: /, "", file_size)
+        }
+      }
+      END {
+        if (invalid || store_count != 1 || nar_count != 1 || file_count != 1) {
+          exit 65
+        }
+        printf "%s\t%s\n", nar_size, file_size
+      }
+    '
+  ); then
+    :
+  else
+    parse_status=$?
+    error "Malformed narinfo: require matching StorePath and one numeric NarSize and FileSize"
+    return "$parse_status"
+  fi
+
+  printf '%s\n' "$parsed_sizes"
+}
+
+# Fetch and validate narinfo before exposing either size to a caller.
+read_narinfo_sizes() {
+  local narinfo_url="$1"
+  local expected_store_path="$2"
+  local bearer_token="${3:-}"
+  local narinfo_file
+  local read_status
+
+  if narinfo_file=$(mktemp "${TMPDIR:-/tmp}/agent-harbor-narinfo.XXXXXX"); then
+    :
+  else
+    read_status=$?
+    error "Failed to stage narinfo response"
+    return "$read_status"
+  fi
+
+  if fetch_narinfo "$narinfo_url" "$bearer_token" "$narinfo_file"; then
+    :
+  else
+    read_status=$?
+    rm -f -- "$narinfo_file" || true
+    return "$read_status"
+  fi
+
+  local parsed_sizes
+  if parsed_sizes=$(parse_narinfo_sizes "$expected_store_path" <"$narinfo_file"); then
+    :
+  else
+    read_status=$?
+    rm -f -- "$narinfo_file" || true
+    return "$read_status"
+  fi
+  rm -f -- "$narinfo_file" || true
+  printf '%s\n' "$parsed_sizes"
 }
 
 # Convert platform name to output key (replace - with _)
@@ -195,9 +352,24 @@ EOF
     fi
 
     local -a attic=(nix shell --accept-flake-config nixpkgs#attic-client -c attic)
-    "${attic[@]}" login --set-default ci "$attic_endpoint" "$ATTIC_TOKEN"
-    "${attic[@]}" push --jobs 1 --ignore-upstream-cache-filter \
-      "$attic_cache" "${out_path_array[@]}"
+    local attic_status
+    if "${attic[@]}" login --set-default ci "$attic_endpoint" "$ATTIC_TOKEN"; then
+      :
+    else
+      attic_status=$?
+      error "Attic login failed"
+      return "$attic_status"
+    fi
+    if
+      "${attic[@]}" push --jobs 1 --ignore-upstream-cache-filter \
+        "$attic_cache" "${out_path_array[@]}"
+    then
+      :
+    else
+      attic_status=$?
+      error "Attic push failed"
+      return "$attic_status"
+    fi
     success "Built and pushed to Attic"
   else
     success "Build complete (no push)"
@@ -432,6 +604,7 @@ EOF
     return 1
   fi
   cache_url="${cache_url%/}"
+  validate_cache_url "$cache_url" || return
 
   # Set default prefix if not provided
   if [[ -z "$output_prefix" ]]; then
@@ -473,26 +646,23 @@ EOF
     return 0
   fi
 
-  # Output narinfo URL
-  output_stat "narinfo_url" "${cache_url}/${hash}.narinfo"
-
-  # Fetch narinfo from the configured binary cache.
-  local narinfo
-  narinfo=$(curl -sL "$cache_url/$hash.narinfo" 2>/dev/null || echo "")
-
-  if [[ -n "$narinfo" ]]; then
-    # Parse narinfo fields
-    local nar_size file_size
-    nar_size=$(echo "$narinfo" | grep "^NarSize:" | awk '{print $2}')
-    file_size=$(echo "$narinfo" | grep "^FileSize:" | awk '{print $2}')
-
-    # Output formatted sizes
-    output_stat "nar_size" "$(format_mib "$nar_size")"
-    output_stat "file_size" "$(format_mib "$file_size")"
+  local narinfo_url="${cache_url}/${hash}.narinfo"
+  local size_fields
+  local read_status
+  if size_fields=$(read_narinfo_sizes "$narinfo_url" "$store_path"); then
+    :
   else
-    output_stat "nar_size" "N/A"
-    output_stat "file_size" "N/A"
+    read_status=$?
+    return "$read_status"
   fi
+
+  local nar_size file_size
+  IFS=$'\t' read -r nar_size file_size <<<"$size_fields"
+
+  # Publish only after the complete narinfo document has passed validation.
+  output_stat "narinfo_url" "$narinfo_url"
+  output_stat "nar_size" "$(format_mib "$nar_size")"
+  output_stat "file_size" "$(format_mib "$file_size")"
 
   # Get closure size (requires package to be in local store)
   # When called standalone, the package may only exist in the binary cache, so
@@ -547,7 +717,6 @@ cmd_metadata() {
   local output_file=""
   local no_push=false
   local flake_output=""
-  local wait_time=2 # seconds to wait for binary-cache indexing
 
   # Parse arguments
   while [[ $# -gt 0 ]]; do
@@ -568,10 +737,6 @@ cmd_metadata() {
       no_push=true
       shift
       ;;
-    -w | --wait)
-      wait_time="$2"
-      shift 2
-      ;;
     -h | --help)
       cat <<EOF
 Build + stats in one step, output JSON (for CI)
@@ -586,7 +751,6 @@ Options:
   -u, --cache-url URL    Cache URL (default: ATTIC_SUBSTITUTER or endpoint/cache)
   -o, --output FILE      Output JSON file (default: stdout)
   -n, --no-push          Build only, don't push to Attic
-  -w, --wait SECONDS     Wait time for cache indexing (default: 2)
   -h, --help             Show this help message
 
 Environment Variables:
@@ -640,6 +804,11 @@ EOF
     return 1
   fi
 
+  if [[ -z "${ATTIC_TOKEN:-}" && "$no_push" == "false" ]]; then
+    error "ATTIC_TOKEN environment variable is required for Attic pushes"
+    return 1
+  fi
+
   # Derive the read URL from the governed endpoint and cache only when the
   # repository did not supply the canonical substituter directly.
   if [[ -z "$cache_url" && -n "$attic_cache" ]]; then
@@ -647,6 +816,9 @@ EOF
     cache_url="${attic_endpoint%/}/${attic_cache}"
   fi
   cache_url="${cache_url%/}"
+  if [[ -n "$cache_url" ]]; then
+    validate_cache_url "$cache_url" || return
+  fi
 
   # Extract system from flake output (e.g., .#packages.x86_64-linux.default -> x86_64-linux)
   local system
@@ -679,12 +851,6 @@ EOF
     return 1
   fi
 
-  # Wait briefly for the binary cache to index the narinfo.
-  if [[ "$no_push" == "false" && "$wait_time" -gt 0 ]]; then
-    info "Waiting ${wait_time}s for cache indexing..."
-    sleep "$wait_time"
-  fi
-
   # Extract hash and compute narinfo URL
   local hash
   hash=$(basename "$store_path" | cut -d'-' -f1)
@@ -699,16 +865,22 @@ EOF
 
   if [[ -n "$cache_url" ]]; then
     info "Fetching narinfo from $narinfo_url..."
-    local narinfo
-    narinfo=$(curl -sL "$narinfo_url" 2>/dev/null || echo "")
+    local bearer_token=""
+    [[ "$no_push" == "false" ]] && bearer_token="$ATTIC_TOKEN"
 
-    if [[ -n "$narinfo" ]]; then
-      local nar_bytes file_bytes
-      nar_bytes=$(echo "$narinfo" | grep "^NarSize:" | awk '{print $2}')
-      file_bytes=$(echo "$narinfo" | grep "^FileSize:" | awk '{print $2}')
-      nar_size=$(format_mib "$nar_bytes")
-      file_size=$(format_mib "$file_bytes")
+    local size_fields
+    local read_status
+    if size_fields=$(read_narinfo_sizes "$narinfo_url" "$store_path" "$bearer_token"); then
+      :
+    else
+      read_status=$?
+      return "$read_status"
     fi
+
+    local nar_bytes file_bytes
+    IFS=$'\t' read -r nar_bytes file_bytes <<<"$size_fields"
+    nar_size=$(format_mib "$nar_bytes")
+    file_size=$(format_mib "$file_bytes")
   fi
 
   # Get closure info (package is always in local store after cmd_build)
@@ -741,9 +913,41 @@ EOF
 
   # Output to file or stdout
   if [[ -n "$output_file" ]]; then
-    # Ensure parent directory exists
-    mkdir -p "$(dirname "$output_file")"
-    echo "$json_output" >"$output_file"
+    # Publish atomically only after every remote read and local stat succeeds.
+    local output_dir
+    local staged_output
+    local publish_status
+    output_dir=$(dirname "$output_file")
+    if mkdir -p -- "$output_dir"; then
+      :
+    else
+      publish_status=$?
+      error "Failed to create metadata directory for $output_file"
+      return "$publish_status"
+    fi
+    if staged_output=$(mktemp "${output_file}.tmp.XXXXXX"); then
+      :
+    else
+      publish_status=$?
+      error "Failed to stage metadata for $output_file"
+      return "$publish_status"
+    fi
+    if printf '%s\n' "$json_output" >"$staged_output"; then
+      :
+    else
+      publish_status=$?
+      rm -f -- "$staged_output" || true
+      error "Failed to write staged metadata for $output_file"
+      return "$publish_status"
+    fi
+    if mv -- "$staged_output" "$output_file"; then
+      :
+    else
+      publish_status=$?
+      rm -f -- "$staged_output" || true
+      error "Failed to publish metadata to $output_file"
+      return "$publish_status"
+    fi
     success "Metadata written to $output_file"
   else
     echo "$json_output"
@@ -1015,8 +1219,11 @@ main() {
   # cmd_build is important because cmd_metadata captures cmd_build's stdout as
   # the built store path.
   if [[ "$command" == "build" || "$command" == "metadata" ]]; then
-    if [[ -n "${GITHUB_ACTIONS:-}" && -n "${ATTIC_TOKEN:-}" ]]; then
-      printf '::add-mask::%s\n' "$ATTIC_TOKEN"
+    if [[ -n "${ATTIC_TOKEN:-}" ]]; then
+      validate_attic_token "$ATTIC_TOKEN" || return
+      if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+        printf '::add-mask::%s\n' "$ATTIC_TOKEN"
+      fi
     fi
   fi
 

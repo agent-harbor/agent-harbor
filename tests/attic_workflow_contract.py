@@ -10,11 +10,15 @@ import copy
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+REAL_MKDIR = shutil.which("mkdir")
+REAL_MKTEMP = shutil.which("mktemp")
+REAL_MV = shutil.which("mv")
 WORKFLOW_DIR = ROOT / ".github" / "workflows"
 HELPER_PATH = ROOT / "scripts" / "nix-pkg-build.sh"
 SETUP_ACTION = "uses: metacraft-labs/nixos-modules/.github/setup-nix@main"
@@ -56,8 +60,11 @@ MASK_BLOCK = """  # Emit the documented workflow command before dispatch. Keepin
   # cmd_build is important because cmd_metadata captures cmd_build's stdout as
   # the built store path.
   if [[ "$command" == "build" || "$command" == "metadata" ]]; then
-    if [[ -n "${GITHUB_ACTIONS:-}" && -n "${ATTIC_TOKEN:-}" ]]; then
-      printf '::add-mask::%s\\n' "$ATTIC_TOKEN"
+    if [[ -n "${ATTIC_TOKEN:-}" ]]; then
+      validate_attic_token "$ATTIC_TOKEN" || return
+      if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+        printf '::add-mask::%s\\n' "$ATTIC_TOKEN"
+      fi
     fi
   fi
 
@@ -83,6 +90,95 @@ METADATA_BUILD_BLOCK = """  local store_path
     return "$build_status"
   fi
 """
+
+ATTIC_LOGIN_BLOCK = """    if "${attic[@]}" login --set-default ci "$attic_endpoint" "$ATTIC_TOKEN"; then
+      :
+    else
+      attic_status=$?
+      error "Attic login failed"
+      return "$attic_status"
+    fi
+"""
+
+ATTIC_PUSH_BLOCK = """    if
+      "${attic[@]}" push --jobs 1 --ignore-upstream-cache-filter \\
+        "$attic_cache" "${out_path_array[@]}"
+    then
+      :
+    else
+      attic_status=$?
+      error "Attic push failed"
+      return "$attic_status"
+    fi
+"""
+
+ATOMIC_PUBLICATION_BLOCK = """    local output_dir
+    local staged_output
+    local publish_status
+    output_dir=$(dirname "$output_file")
+    if mkdir -p -- "$output_dir"; then
+      :
+    else
+      publish_status=$?
+      error "Failed to create metadata directory for $output_file"
+      return "$publish_status"
+    fi
+    if staged_output=$(mktemp "${output_file}.tmp.XXXXXX"); then
+      :
+    else
+      publish_status=$?
+      error "Failed to stage metadata for $output_file"
+      return "$publish_status"
+    fi
+    if printf '%s\\n' "$json_output" >"$staged_output"; then
+      :
+    else
+      publish_status=$?
+      rm -f -- "$staged_output" || true
+      error "Failed to write staged metadata for $output_file"
+      return "$publish_status"
+    fi
+    if mv -- "$staged_output" "$output_file"; then
+      :
+    else
+      publish_status=$?
+      rm -f -- "$staged_output" || true
+      error "Failed to publish metadata to $output_file"
+      return "$publish_status"
+    fi
+"""
+
+NARINFO_CURL_ARGS_BLOCK = """readonly -a NARINFO_CURL_ARGS=(
+  --fail
+  --silent
+  --show-error
+  --connect-timeout 10
+  --max-time 30
+)
+"""
+
+AUTHENTICATED_NARINFO_BLOCK = """    if
+      printf 'Authorization: Bearer %s\\n' "$bearer_token" |
+        curl "${NARINFO_CURL_ARGS[@]}" --output "$output_file" --header @- "$narinfo_url"
+    then
+"""
+
+NARINFO_URL = "https://attic.example/agent-harbor/aaaaaaaa.narinfo"
+CURL_BASE_ARGV = (
+    "--fail",
+    "--silent",
+    "--show-error",
+    "--connect-timeout",
+    "10",
+    "--max-time",
+    "30",
+)
+CURL_BASE_ARGS = " ".join(CURL_BASE_ARGV)
+CURL_AUTH_ARGS = (
+    f"{CURL_BASE_ARGS} --output <narinfo-response> --header @- {NARINFO_URL}"
+)
+CURL_PUBLIC_ARGS = f"{CURL_BASE_ARGS} --output <narinfo-response> {NARINFO_URL}"
+BEARER_STDIN = "Authorization: Bearer contract-secret"
 
 DEPRECATED_WORKFLOW_MARKERS = (
     "cachix-auth-token",
@@ -332,13 +428,29 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
     required_helper_counts = {
         'local attic_cache="${ATTIC_CACHE:-}"': 2,
         'local cache_url="${ATTIC_SUBSTITUTER:-}"': 2,
-        'if [[ -z "${ATTIC_TOKEN:-}" && "$no_push" == "false" ]]': 1,
-        'error "ATTIC_TOKEN environment variable is required for Attic pushes"': 1,
+        'if [[ -z "${ATTIC_TOKEN:-}" && "$no_push" == "false" ]]': 2,
+        'error "ATTIC_TOKEN environment variable is required for Attic pushes"': 2,
         "printf '::add-mask::%s\\n' \"$ATTIC_TOKEN\"": 1,
         "nix shell --accept-flake-config nixpkgs#attic-client -c attic": 1,
         'login --set-default ci "$attic_endpoint" "$ATTIC_TOKEN"': 1,
         "push --jobs 1 --ignore-upstream-cache-filter": 1,
         '"$attic_cache" "${out_path_array[@]}"': 1,
+        NARINFO_CURL_ARGS_BLOCK: 1,
+        AUTHENTICATED_NARINFO_BLOCK: 1,
+        '[[ "$no_push" == "false" ]] && bearer_token="$ATTIC_TOKEN"': 1,
+        'validate_attic_token "$ATTIC_TOKEN" || return': 1,
+        'validate_cache_url "$cache_url" || return': 2,
+        ATTIC_LOGIN_BLOCK: 1,
+        ATTIC_PUSH_BLOCK: 1,
+        ATOMIC_PUBLICATION_BLOCK: 1,
+        "if [[ \"$token\" == *$'\\r'* || \"$token\" == *$'\\n'* ]]": 1,
+        "if (invalid || store_count != 1 || nar_count != 1 || file_count != 1)": 1,
+        '$0 != "StorePath: " expected_store_path': 1,
+        "/^NarSize: [0-9]+$/": 1,
+        "/^FileSize: [0-9]+$/": 1,
+        "/[[:cntrl:]]/": 1,
+        "IFS=$'\\t' read -r nar_size file_size <<<\"$size_fields\"": 1,
+        "IFS=$'\\t' read -r nar_bytes file_bytes <<<\"$size_fields\"": 1,
     }
     for marker, expected_count in required_helper_counts.items():
         require(
@@ -357,8 +469,15 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
         "nix-pkg-build helper must mask ATTIC_TOKEN before dispatch",
     )
     require(
-        helper_text.count("$ATTIC_TOKEN") == 2,
-        "ATTIC_TOKEN may only be masked and passed to login",
+        helper_text.count("$ATTIC_TOKEN") == 4,
+        "ATTIC_TOKEN may only be validated, masked, passed to login, and copied for the authenticated read",
+    )
+    require(
+        "sleep " not in helper_text
+        and "--wait" not in helper_text
+        and "--retry" not in helper_text
+        and "--location" not in helper_text,
+        "narinfo publication must not use indexing waits, retries, or authenticated redirects",
     )
     require(
         helper_text.count(NIX_BUILD_BLOCK) == 1,
@@ -498,6 +617,60 @@ def source_mutation_tests(workflows: dict[str, str], helper_text: str) -> int:
     expect_rejected(workflows, extra_echo, "echo token after masking")
     mutations += 1
 
+    expect_rejected(
+        workflows,
+        helper_text.replace(
+            '      validate_attic_token "$ATTIC_TOKEN" || return\n', "", 1
+        ),
+        "remove bearer-token control-character validation",
+    )
+    mutations += 1
+
+    for needle, replacement, label in (
+        (
+            ATTIC_LOGIN_BLOCK,
+            '    "${attic[@]}" login --set-default ci "$attic_endpoint" "$ATTIC_TOKEN"\n',
+            "mask an Attic login failure in metadata",
+        ),
+        (
+            ATTIC_PUSH_BLOCK,
+            '    "${attic[@]}" push --jobs 1 --ignore-upstream-cache-filter \\\n'
+            '      "$attic_cache" "${out_path_array[@]}"\n',
+            "mask an Attic push failure in metadata",
+        ),
+        (
+            ATOMIC_PUBLICATION_BLOCK,
+            '    mkdir -p -- "$(dirname "$output_file")"\n'
+            '    printf \'%s\\n\' "$json_output" >"$output_file"\n',
+            "publish metadata directly without atomic staging",
+        ),
+        (
+            ATOMIC_PUBLICATION_BLOCK,
+            ATOMIC_PUBLICATION_BLOCK.replace(
+                '      rm -f -- "$staged_output" || true\n', "", 1
+            ),
+            "leave staged metadata after a write failure",
+        ),
+        (
+            ATOMIC_PUBLICATION_BLOCK,
+            ATOMIC_PUBLICATION_BLOCK.replace(
+                '    if mv -- "$staged_output" "$output_file"; then\n',
+                '    mv -- "$staged_output" "$output_file"\n'
+                '    if printf \'%s\\n\' "$json_output" >"$output_file"; then\n',
+                1,
+            ),
+            "publish metadata before completing its write",
+        ),
+        (
+            '  validate_cache_url "$cache_url" || return\n',
+            "",
+            "allow cache URL credentials into diagnostics and metadata",
+        ),
+    ):
+        require(needle in helper_text, f"mutation fixture missed {label}")
+        expect_rejected(workflows, helper_text.replace(needle, replacement, 1), label)
+        mutations += 1
+
     for needle, replacement, label in (
         (
             "push --jobs 1 --ignore-upstream-cache-filter",
@@ -518,6 +691,58 @@ def source_mutation_tests(workflows: dict[str, str], helper_text: str) -> int:
             'local cache_url="${ATTIC_SUBSTITUTER:-}"',
             'local cache_url=""',
             "ignore substituter env",
+        ),
+        (
+            NARINFO_CURL_ARGS_BLOCK,
+            NARINFO_CURL_ARGS_BLOCK.replace("  --fail\n", ""),
+            "remove strict narinfo HTTP failure handling",
+        ),
+        (
+            NARINFO_CURL_ARGS_BLOCK,
+            NARINFO_CURL_ARGS_BLOCK.replace("  --connect-timeout 10\n", ""),
+            "remove narinfo connect timeout",
+        ),
+        (
+            NARINFO_CURL_ARGS_BLOCK,
+            NARINFO_CURL_ARGS_BLOCK.replace("  --max-time 30\n", ""),
+            "remove narinfo overall timeout",
+        ),
+        (
+            NARINFO_CURL_ARGS_BLOCK,
+            NARINFO_CURL_ARGS_BLOCK.replace(
+                "  --show-error\n", "  --show-error\n  --location\n"
+            ),
+            "follow an authenticated narinfo redirect",
+        ),
+        (
+            AUTHENTICATED_NARINFO_BLOCK,
+            AUTHENTICATED_NARINFO_BLOCK.replace(" --header @-", ""),
+            "remove private narinfo authorization header",
+        ),
+        (
+            "if (invalid || store_count != 1 || nar_count != 1 || file_count != 1)",
+            "if (invalid || store_count < 1 || nar_count < 1 || file_count < 1)",
+            "accept duplicate narinfo size fields",
+        ),
+        (
+            "/^NarSize: [0-9]+$/",
+            "/^NarSize: [^[:space:]]+$/",
+            "accept nonnumeric NarSize",
+        ),
+        (
+            "/^FileSize: [0-9]+$/",
+            "/^FileSize: [^[:space:]]+$/",
+            "accept nonnumeric FileSize",
+        ),
+        (
+            '$0 != "StorePath: " expected_store_path',
+            "0",
+            "accept narinfo for the wrong store path",
+        ),
+        (
+            "/[[:cntrl:]]/",
+            "/__never_a_control_character__/",
+            "accept control characters in narinfo",
         ),
     ):
         expect_rejected(workflows, helper_text.replace(needle, replacement, 1), label)
@@ -568,7 +793,13 @@ def run_helper(
             "TEST_NIX_LOG": str(nix_log),
             "TEST_ATTIC_LOG": str(nix_log.with_name("attic.log")),
             "TEST_CURL_LOG": str(nix_log.with_name("curl.log")),
+            "TEST_CURL_ARGV_LOG": str(nix_log.with_name("curl-argv.log")),
+            "TEST_CURL_STDIN_LOG": str(nix_log.with_name("curl-stdin.log")),
             "TEST_EVENT_LOG": str(nix_log.with_name("events.log")),
+            "TEST_PROCESS_VIOLATION_LOG": str(
+                nix_log.with_name("process-violations.log")
+            ),
+            "TMPDIR": str(nix_log.parent),
             "NO_COLOR": "1",
         }
     )
@@ -582,6 +813,16 @@ def run_helper(
         "AH_PLATFORM_DIR",
         "TEST_NIX_BUILD_EXIT",
         "TEST_NIX_SINGLE_OUTPUT",
+        "TEST_CURL_MODE",
+        "TEST_NARINFO_BODY",
+        "TEST_REQUIRE_AUTH",
+        "TEST_ATTIC_LOGIN_EXIT",
+        "TEST_ATTIC_PUSH_EXIT",
+        "TEST_METADATA_OUTPUT",
+        "TEST_MKDIR_EXIT",
+        "TEST_MKTEMP_EXIT",
+        "TEST_MKTEMP_MODE",
+        "TEST_MV_EXIT",
     ):
         env.pop(name, None)
     if env_updates:
@@ -609,8 +850,29 @@ def executable_helper_tests() -> int:
             fake_bin / "nix",
             """#!/usr/bin/env bash
 set -euo pipefail
-printf '%s\\n' "$*" >> "$TEST_NIX_LOG"
-printf 'nix:%s\\n' "$*" >> "$TEST_EVENT_LOG"
+token_count=0
+for arg in "$@"; do
+  if [[ -n "${ATTIC_TOKEN:-}" && "$arg" == *"$ATTIC_TOKEN"* ]]; then
+    token_count=$((token_count + 1))
+  fi
+done
+if [[ "$token_count" -gt 0 ]] &&
+  ! { [[ "$token_count" -eq 1 && "$#" -eq 10 ]] &&
+    [[ "$1" == shell && "$2" == --accept-flake-config && "$4" == -c ]] &&
+    [[ "$5" == attic && "$6" == login && "$7" == --set-default ]] &&
+    [[ "$8" == ci && "${10}" == "$ATTIC_TOKEN" ]]; }; then
+  printf 'nix-token-placement\\n' >> "$TEST_PROCESS_VIOLATION_LOG"
+  exit 99
+fi
+redacted_args=()
+for arg in "$@"; do
+  if [[ -n "${ATTIC_TOKEN:-}" && "$arg" == "$ATTIC_TOKEN" ]]; then
+    arg='<redacted>'
+  fi
+  redacted_args+=("$arg")
+done
+printf '%s\\n' "${redacted_args[*]}" >> "$TEST_NIX_LOG"
+printf 'nix:%s\\n' "${redacted_args[*]}" >> "$TEST_EVENT_LOG"
 case "${1:-}" in
   build)
     if [[ -n "${TEST_NIX_BUILD_EXIT:-}" ]]; then
@@ -655,23 +917,170 @@ esac
             fake_bin / "attic",
             """#!/usr/bin/env bash
 set -euo pipefail
-printf '%s\\n' "$*" >> "$TEST_ATTIC_LOG"
-printf 'attic:%s\\n' "$*" >> "$TEST_EVENT_LOG"
+token_count=0
+for arg in "$@"; do
+  if [[ -n "${ATTIC_TOKEN:-}" && "$arg" == *"$ATTIC_TOKEN"* ]]; then
+    token_count=$((token_count + 1))
+  fi
+done
+if [[ "$token_count" -gt 0 ]] &&
+  ! { [[ "$token_count" -eq 1 && "$#" -eq 5 ]] &&
+    [[ "$1" == login && "$2" == --set-default && "$3" == ci ]] &&
+    [[ "$5" == "$ATTIC_TOKEN" ]]; }; then
+  printf 'attic-token-placement\\n' >> "$TEST_PROCESS_VIOLATION_LOG"
+  exit 99
+fi
+redacted_args=()
+for arg in "$@"; do
+  if [[ -n "${ATTIC_TOKEN:-}" && "$arg" == "$ATTIC_TOKEN" ]]; then
+    arg='<redacted>'
+  fi
+  redacted_args+=("$arg")
+done
+printf '%s\\n' "${redacted_args[*]}" >> "$TEST_ATTIC_LOG"
+printf 'attic:%s\\n' "${redacted_args[*]}" >> "$TEST_EVENT_LOG"
+if [[ "${1:-}" == login && -n "${TEST_ATTIC_LOGIN_EXIT:-}" ]]; then
+  exit "$TEST_ATTIC_LOGIN_EXIT"
+fi
+if [[ "${1:-}" == push && -n "${TEST_ATTIC_PUSH_EXIT:-}" ]]; then
+  exit "$TEST_ATTIC_PUSH_EXIT"
+fi
 """,
         )
         write_executable(
             fake_bin / "curl",
             """#!/usr/bin/env bash
 set -euo pipefail
-printf '%s\\n' "$*" >> "$TEST_CURL_LOG"
-printf 'curl:%s\\n' "$*" >> "$TEST_EVENT_LOG"
-printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 524288\\n'
+args=("$@")
+header_stdin=''
+has_fail=false
+output_path=''
+logged_args=("${args[@]}")
+for ((index = 0; index < ${#args[@]}; index++)); do
+  [[ "${args[$index]}" == '--fail' ]] && has_fail=true
+  if [[ "${args[$index]}" == '--output' ]]; then
+    output_path="${args[$((index + 1))]:-}"
+    logged_args[$((index + 1))]='<narinfo-response>'
+  fi
+  if [[ "${args[$index]}" == '--header' && "${args[$((index + 1))]:-}" == '@-' ]]; then
+    header_stdin=$(cat)
+  fi
+done
+printf '%s\\0' "${args[@]}" >> "$TEST_CURL_ARGV_LOG"
+printf '%s\\n' "${logged_args[*]}" >> "$TEST_CURL_LOG"
+printf '%s' "$header_stdin" > "$TEST_CURL_STDIN_LOG"
+printf 'curl:%s\\n' "${logged_args[*]}" >> "$TEST_EVENT_LOG"
+if [[ -n "${ATTIC_TOKEN:-}" ]]; then
+  for arg in "${args[@]}"; do
+    if [[ "$arg" == *"$ATTIC_TOKEN"* ]]; then
+      printf 'curl-token-placement\\n' >> "$TEST_PROCESS_VIOLATION_LOG"
+    fi
+  done
+fi
+
+emit_body() {
+  if [[ -n "$output_path" ]]; then
+    printf '%s\\n' "$1" > "$output_path"
+  else
+    printf '%s\\n' "$1"
+  fi
+}
+
+mode="${TEST_CURL_MODE:-success}"
+if [[ -n "${TEST_REQUIRE_AUTH:-}" && "$header_stdin" != "Authorization: Bearer ${ATTIC_TOKEN:-}" ]]; then
+  mode='http-401'
+fi
+
+case "$mode" in
+  success)
+    body="${TEST_NARINFO_BODY:-}"
+    if [[ -z "$body" ]]; then
+      body='StorePath: /nix/store/aaaaaaaa-first
+NarSize: 1048576
+FileSize: 524288'
+    fi
+    emit_body "$body"
+    ;;
+  http-401)
+    body="${TEST_NARINFO_BODY:-}"
+    if [[ -z "$body" ]]; then
+      body='{\"code\":401,\"error\":\"Unauthorized\",\"message\":\"Unauthorized.\"}'
+    fi
+    emit_body "$body"
+    if [[ "$has_fail" == true ]]; then
+      printf 'curl: (22) The requested URL returned error: 401\\n' >&2
+      exit 22
+    fi
+    ;;
+  transport)
+    printf 'curl: (7) Failed to connect to cache endpoint\\n' >&2
+    exit 7
+    ;;
+  nul)
+    if [[ -n "$output_path" ]]; then
+      printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\0hidden\\nFileSize: 524288\\n' > "$output_path"
+    else
+      printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\0hidden\\nFileSize: 524288\\n'
+    fi
+    ;;
+  *)
+    printf 'unsupported fake curl mode: %s\\n' "$mode" >&2
+    exit 98
+    ;;
+esac
+""",
+        )
+        require(
+            REAL_MKDIR is not None and REAL_MKTEMP is not None and REAL_MV is not None,
+            "test host is missing mkdir, mktemp, or mv",
+        )
+        write_executable(
+            fake_bin / "mkdir",
+            f"""#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n "${{TEST_MKDIR_EXIT:-}}" ]]; then
+  exit "${{TEST_MKDIR_EXIT}}"
+fi
+exec "{REAL_MKDIR}" "$@"
+""",
+        )
+        write_executable(
+            fake_bin / "mktemp",
+            f"""#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n "${{TEST_METADATA_OUTPUT:-}}" &&
+  "${{1:-}}" == "${{TEST_METADATA_OUTPUT}}.tmp.XXXXXX" &&
+  -n "${{TEST_MKTEMP_EXIT:-}}" ]]; then
+  exit "${{TEST_MKTEMP_EXIT}}"
+fi
+if [[ -n "${{TEST_METADATA_OUTPUT:-}}" &&
+  "${{1:-}}" == "${{TEST_METADATA_OUTPUT}}.tmp.XXXXXX" &&
+  "${{TEST_MKTEMP_MODE:-}}" == write-fail ]]; then
+  staged_path="${{1%XXXXXX}}write-fail"
+  ln -s /dev/full "$staged_path"
+  printf '%s\\n' "$staged_path"
+  exit 0
+fi
+exec "{REAL_MKTEMP}" "$@"
+""",
+        )
+        write_executable(
+            fake_bin / "mv",
+            f"""#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n "${{TEST_MV_EXIT:-}}" ]]; then
+  exit "${{TEST_MV_EXIT}}"
+fi
+exec "{REAL_MV}" "$@"
 """,
         )
 
         attic_log = temp / "attic.log"
         curl_log = temp / "curl.log"
+        curl_argv_log = temp / "curl-argv.log"
+        curl_stdin_log = temp / "curl-stdin.log"
         event_log = temp / "events.log"
+        process_violation_log = temp / "process-violations.log"
         publisher_env = {
             "ATTIC_TOKEN": "contract-secret",
             "ATTIC_CACHE": "agent-harbor",
@@ -680,12 +1089,58 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
             "GITHUB_ACTIONS": "true",
             "TEST_ATTIC_LOG": str(attic_log),
             "TEST_CURL_LOG": str(curl_log),
+            "TEST_CURL_ARGV_LOG": str(curl_argv_log),
+            "TEST_CURL_STDIN_LOG": str(curl_stdin_log),
             "TEST_EVENT_LOG": str(event_log),
+            "TEST_PROCESS_VIOLATION_LOG": str(process_violation_log),
+            "TEST_REQUIRE_AUTH": "1",
         }
 
         def reset_fake_logs() -> None:
-            for log_path in (nix_log, attic_log, curl_log, event_log):
+            for log_path in (
+                nix_log,
+                attic_log,
+                curl_log,
+                curl_argv_log,
+                curl_stdin_log,
+                event_log,
+                process_violation_log,
+            ):
                 log_path.write_text("", encoding="utf-8")
+
+        def captured_curl_argv() -> list[str]:
+            raw = curl_argv_log.read_bytes()
+            require(raw.endswith(b"\0"), "fake curl did not capture NUL-delimited argv")
+            return [part.decode("utf-8") for part in raw[:-1].split(b"\0")]
+
+        def require_exact_curl_argv(*, authenticated: bool) -> None:
+            argv = captured_curl_argv()
+            expected_tail = (
+                ["--header", "@-", NARINFO_URL] if authenticated else [NARINFO_URL]
+            )
+            require(
+                argv[: len(CURL_BASE_ARGV)] == list(CURL_BASE_ARGV)
+                and argv[len(CURL_BASE_ARGV)] == "--output"
+                and Path(argv[len(CURL_BASE_ARGV) + 1]).parent == temp
+                and Path(argv[len(CURL_BASE_ARGV) + 1]).name.startswith(
+                    "agent-harbor-narinfo."
+                )
+                and argv[len(CURL_BASE_ARGV) + 2 :] == expected_tail,
+                "curl did not receive the exact bounded narinfo arguments",
+            )
+            require(
+                all("contract-secret" not in arg for arg in argv),
+                "ATTIC_TOKEN appeared in curl argv",
+            )
+
+        def require_mask_only_output(
+            result: subprocess.CompletedProcess[str], context: str
+        ) -> None:
+            require(
+                result.stdout.splitlines() == ["::add-mask::contract-secret"]
+                and "contract-secret" not in result.stderr,
+                f"{context} exposed publisher output beyond the mandatory add-mask command",
+            )
 
         reset_fake_logs()
         result = run_helper(
@@ -706,7 +1161,7 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
             log_lines
             == [
                 "build -L .#packages.x86_64-linux.agent-harbor --no-link --print-out-paths",
-                "shell --accept-flake-config nixpkgs#attic-client -c attic login --set-default ci https://attic.example/ contract-secret",
+                "shell --accept-flake-config nixpkgs#attic-client -c attic login --set-default ci https://attic.example/ <redacted>",
                 "shell --accept-flake-config nixpkgs#attic-client -c attic push --jobs 1 --ignore-upstream-cache-filter agent-harbor /nix/store/aaaaaaaa-first /nix/store/bbbbbbbb-second",
             ],
             f"build helper executed unexpected commands: {log_lines}",
@@ -715,7 +1170,7 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
         require(
             attic_lines
             == [
-                "login --set-default ci https://attic.example/ contract-secret",
+                "login --set-default ci https://attic.example/ <redacted>",
                 "push --jobs 1 --ignore-upstream-cache-filter agent-harbor /nix/store/aaaaaaaa-first /nix/store/bbbbbbbb-second",
             ],
             f"build helper executed unexpected Attic commands: {attic_lines}",
@@ -724,8 +1179,8 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
             event_log.read_text(encoding="utf-8").splitlines()
             == [
                 "nix:build -L .#packages.x86_64-linux.agent-harbor --no-link --print-out-paths",
-                "nix:shell --accept-flake-config nixpkgs#attic-client -c attic login --set-default ci https://attic.example/ contract-secret",
-                "attic:login --set-default ci https://attic.example/ contract-secret",
+                "nix:shell --accept-flake-config nixpkgs#attic-client -c attic login --set-default ci https://attic.example/ <redacted>",
+                "attic:login --set-default ci https://attic.example/ <redacted>",
                 "nix:shell --accept-flake-config nixpkgs#attic-client -c attic push --jobs 1 --ignore-upstream-cache-filter agent-harbor /nix/store/aaaaaaaa-first /nix/store/bbbbbbbb-second",
                 "attic:push --jobs 1 --ignore-upstream-cache-filter agent-harbor /nix/store/aaaaaaaa-first /nix/store/bbbbbbbb-second",
             ],
@@ -856,8 +1311,6 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
             fake_bin,
             nix_log,
             "metadata",
-            "--wait",
-            "0",
             "--output",
             str(metadata_path),
             ".#packages.x86_64-linux.ah-agents",
@@ -877,31 +1330,421 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
             '"file_size": "512.0KiB"' in metadata,
             f"metadata missed FileSize: {metadata}",
         )
+        require_mask_only_output(result, "successful Actions metadata")
         require(
-            result.stdout.count("contract-secret") == 1
-            and result.stdout.splitlines()[0] == "::add-mask::contract-secret"
-            and "contract-secret" not in result.stderr,
-            "Actions metadata must only expose ATTIC_TOKEN through the add-mask protocol",
+            curl_log.read_text(encoding="utf-8").splitlines() == [CURL_AUTH_ARGS],
+            "metadata queried the wrong narinfo URL or curl flags",
         )
         require(
-            curl_log.read_text(encoding="utf-8").splitlines()
-            == ["-sL https://attic.example/agent-harbor/aaaaaaaa.narinfo"],
-            "metadata queried the wrong narinfo URL or curl flags",
+            curl_stdin_log.read_text(encoding="utf-8") == BEARER_STDIN,
+            "publisher metadata did not send the exact Bearer header through stdin",
+        )
+        require_exact_curl_argv(authenticated=True)
+        retained_without_header = "\n".join(
+            (
+                nix_log.read_text(encoding="utf-8"),
+                attic_log.read_text(encoding="utf-8"),
+                curl_log.read_text(encoding="utf-8"),
+                curl_argv_log.read_bytes().decode("utf-8").replace("\0", "\n"),
+                event_log.read_text(encoding="utf-8"),
+                process_violation_log.read_text(encoding="utf-8"),
+                metadata,
+                result.stderr,
+            )
+        )
+        require(
+            "contract-secret" not in retained_without_header,
+            "publisher token escaped into argv, diagnostics, metadata, or command logs",
+        )
+        require(
+            process_violation_log.read_text(encoding="utf-8") == "",
+            "fake process guards detected an unauthorized token placement",
         )
         require(
             event_log.read_text(encoding="utf-8").splitlines()
             == [
                 "nix:build -L .#packages.x86_64-linux.ah-agents --no-link --print-out-paths",
-                "nix:shell --accept-flake-config nixpkgs#attic-client -c attic login --set-default ci https://attic.example/ contract-secret",
-                "attic:login --set-default ci https://attic.example/ contract-secret",
+                "nix:shell --accept-flake-config nixpkgs#attic-client -c attic login --set-default ci https://attic.example/ <redacted>",
+                "attic:login --set-default ci https://attic.example/ <redacted>",
                 "nix:shell --accept-flake-config nixpkgs#attic-client -c attic push --jobs 1 --ignore-upstream-cache-filter agent-harbor /nix/store/aaaaaaaa-first",
                 "attic:push --jobs 1 --ignore-upstream-cache-filter agent-harbor /nix/store/aaaaaaaa-first",
-                "curl:-sL https://attic.example/agent-harbor/aaaaaaaa.narinfo",
+                f"curl:{CURL_AUTH_ARGS}",
                 "nix:path-info -rSh /nix/store/aaaaaaaa-first",
                 "nix:path-info -r /nix/store/aaaaaaaa-first",
             ],
             "metadata must collect narinfo and closure stats only after the synchronous push",
         )
+        cases += 1
+
+        atomic_failures = (
+            (
+                "mkdir",
+                temp / "missing-parent" / "metadata.json",
+                {"TEST_MKDIR_EXIT": "72"},
+                72,
+                "Failed to create metadata directory",
+                False,
+            ),
+            (
+                "mktemp",
+                temp / "metadata-mktemp-failed.json",
+                {"TEST_MKTEMP_EXIT": "73"},
+                73,
+                "Failed to stage metadata",
+                True,
+            ),
+            (
+                "write",
+                temp / "metadata-write-failed.json",
+                {"TEST_MKTEMP_MODE": "write-fail"},
+                1,
+                "Failed to write staged metadata",
+                True,
+            ),
+            (
+                "mv",
+                temp / "metadata-mv-failed.json",
+                {"TEST_MV_EXIT": "74"},
+                74,
+                "Failed to publish metadata",
+                True,
+            ),
+        )
+        for (
+            failure_name,
+            failure_path,
+            failure_env,
+            expected_exit,
+            diagnostic,
+            preexisting,
+        ) in atomic_failures:
+            if preexisting:
+                failure_path.write_text("pre-existing-metadata\n", encoding="utf-8")
+            reset_fake_logs()
+            result = run_helper(
+                fake_bin,
+                nix_log,
+                "metadata",
+                "--output",
+                str(failure_path),
+                ".#packages.x86_64-linux.ah-agents",
+                env_updates={
+                    **publisher_env,
+                    "TEST_NIX_SINGLE_OUTPUT": "1",
+                    "TEST_METADATA_OUTPUT": str(failure_path),
+                    **failure_env,
+                },
+            )
+            require(
+                result.returncode == expected_exit and diagnostic in result.stderr,
+                f"metadata {failure_name} failure did not preserve status/diagnostic",
+            )
+            require(
+                (
+                    failure_path.read_text(encoding="utf-8")
+                    == "pre-existing-metadata\n"
+                    if preexisting
+                    else not failure_path.exists()
+                )
+                and not list(failure_path.parent.glob(f"{failure_path.name}.tmp.*")),
+                f"metadata {failure_name} failure replaced output or left a partial artifact",
+            )
+            require(
+                "contract-secret" not in result.stderr
+                and process_violation_log.read_text(encoding="utf-8") == "",
+                f"metadata {failure_name} failure leaked the token",
+            )
+            require_mask_only_output(result, f"metadata {failure_name} failure")
+            cases += 1
+
+        for attic_phase, expected_exit, failure_env in (
+            ("login", 75, {"TEST_ATTIC_LOGIN_EXIT": "75"}),
+            ("push", 76, {"TEST_ATTIC_PUSH_EXIT": "76"}),
+        ):
+            failed_publish_path = temp / f"metadata-attic-{attic_phase}-failed.json"
+            reset_fake_logs()
+            result = run_helper(
+                fake_bin,
+                nix_log,
+                "metadata",
+                "--output",
+                str(failed_publish_path),
+                ".#packages.x86_64-linux.ah-agents",
+                env_updates={
+                    **publisher_env,
+                    "TEST_NIX_SINGLE_OUTPUT": "1",
+                    **failure_env,
+                },
+            )
+            require(
+                result.returncode == expected_exit
+                and f"Attic {attic_phase} failed" in result.stderr,
+                f"metadata did not propagate Attic {attic_phase} exit {expected_exit}",
+            )
+            events = event_log.read_text(encoding="utf-8").splitlines()
+            require(
+                events[-1].startswith(f"attic:{attic_phase} ")
+                and not any(event.startswith("curl:") for event in events)
+                and not failed_publish_path.exists(),
+                f"metadata continued after failed Attic {attic_phase}",
+            )
+            require(
+                curl_argv_log.read_bytes() == b""
+                and process_violation_log.read_text(encoding="utf-8") == ""
+                and "contract-secret" not in result.stderr,
+                f"failed Attic {attic_phase} leaked a token or queried narinfo",
+            )
+            require_mask_only_output(result, f"failed Attic {attic_phase}")
+            cases += 1
+
+        valid_narinfo = (
+            "StorePath: /nix/store/aaaaaaaa-first\nNarSize: 1048576\nFileSize: 524288"
+        )
+        remote_failures = (
+            ("http-401", valid_narinfo, 22, "curl exit 22"),
+            ("transport", "", 7, "curl exit 7"),
+        )
+        for failure_name, response_body, expected_exit, diagnostic in remote_failures:
+            failed_read_path = temp / f"metadata-{failure_name}.json"
+            reset_fake_logs()
+            result = run_helper(
+                fake_bin,
+                nix_log,
+                "metadata",
+                "--output",
+                str(failed_read_path),
+                ".#packages.x86_64-linux.ah-agents",
+                env_updates={
+                    **publisher_env,
+                    "TEST_NIX_SINGLE_OUTPUT": "1",
+                    "TEST_CURL_MODE": failure_name,
+                    "TEST_NARINFO_BODY": response_body,
+                },
+            )
+            require(
+                result.returncode == expected_exit,
+                f"{failure_name} did not propagate curl exit {expected_exit}: "
+                f"{result.returncode}",
+            )
+            require(
+                diagnostic in result.stderr and "contract-secret" not in result.stderr,
+                f"{failure_name} did not emit a safe, clear diagnostic: {result.stderr!r}",
+            )
+            require(
+                not failed_read_path.exists()
+                and not list(temp.glob(f"{failed_read_path.name}.tmp.*")),
+                f"{failure_name} published a final or staged metadata artifact",
+            )
+            require(
+                event_log.read_text(encoding="utf-8").splitlines()[-1]
+                == f"curl:{CURL_AUTH_ARGS}",
+                f"{failure_name} continued to local stats after the failed read",
+            )
+            require(
+                curl_stdin_log.read_text(encoding="utf-8") == BEARER_STDIN,
+                f"{failure_name} did not keep private-cache auth on stdin",
+            )
+            require_exact_curl_argv(authenticated=True)
+            require_mask_only_output(result, failure_name)
+            cases += 1
+
+        malformed_narinfos = {
+            "json": '{"code":401,"error":"Unauthorized"}',
+            "html": "<html><body>Unauthorized</body></html>",
+            "missing-store": "NarSize: 1\nFileSize: 2",
+            "wrong-store": (
+                "StorePath: /nix/store/bbbbbbbb-wrong\nNarSize: 1\nFileSize: 2"
+            ),
+            "duplicate-store": (
+                "StorePath: /nix/store/aaaaaaaa-first\n"
+                "StorePath: /nix/store/aaaaaaaa-first\nNarSize: 1\nFileSize: 2"
+            ),
+            "missing-nar": "StorePath: /nix/store/aaaaaaaa-first\nFileSize: 524288",
+            "missing-file": "StorePath: /nix/store/aaaaaaaa-first\nNarSize: 1048576",
+            "duplicate-nar": (
+                "StorePath: /nix/store/aaaaaaaa-first\n"
+                "NarSize: 1\nNarSize: 2\nFileSize: 3"
+            ),
+            "duplicate-file": (
+                "StorePath: /nix/store/aaaaaaaa-first\n"
+                "NarSize: 1\nFileSize: 2\nFileSize: 3"
+            ),
+            "nonnumeric-nar": (
+                "StorePath: /nix/store/aaaaaaaa-first\nNarSize: one\nFileSize: 2"
+            ),
+            "nonnumeric-file": (
+                "StorePath: /nix/store/aaaaaaaa-first\nNarSize: 1\nFileSize: two"
+            ),
+            "trailing-nar-token": (
+                "StorePath: /nix/store/aaaaaaaa-first\nNarSize: 1 extra\nFileSize: 2"
+            ),
+            "trailing-file-space": (
+                "StorePath: /nix/store/aaaaaaaa-first\nNarSize: 1\nFileSize: 2 "
+            ),
+            "tab-separator": (
+                "StorePath: /nix/store/aaaaaaaa-first\nNarSize:\t1\nFileSize: 2"
+            ),
+            "carriage-return": (
+                "StorePath: /nix/store/aaaaaaaa-first\r\nNarSize: 1\nFileSize: 2"
+            ),
+            "leading-shadow-field": (
+                "StorePath: /nix/store/aaaaaaaa-first\n NarSize: 9\n"
+                "NarSize: 1\nFileSize: 2"
+            ),
+            "spaced-colon-shadow-field": (
+                "StorePath: /nix/store/aaaaaaaa-first\nNarSize : 9\n"
+                "NarSize: 1\nFileSize: 2"
+            ),
+        }
+        for malformed_name, response_body in malformed_narinfos.items():
+            malformed_path = temp / f"metadata-malformed-{malformed_name}.json"
+            reset_fake_logs()
+            result = run_helper(
+                fake_bin,
+                nix_log,
+                "metadata",
+                "--output",
+                str(malformed_path),
+                ".#packages.x86_64-linux.ah-agents",
+                env_updates={
+                    **publisher_env,
+                    "TEST_NIX_SINGLE_OUTPUT": "1",
+                    "TEST_NARINFO_BODY": response_body,
+                },
+            )
+            require(
+                result.returncode == 65,
+                f"{malformed_name} narinfo was not rejected with exit 65: "
+                f"{result.returncode}",
+            )
+            require(
+                "require matching StorePath and one numeric NarSize and FileSize"
+                in result.stderr
+                and response_body not in result.stderr
+                and "contract-secret" not in result.stderr,
+                f"{malformed_name} narinfo emitted unsafe/unclear diagnostics",
+            )
+            require(
+                not malformed_path.exists()
+                and not list(temp.glob(f"{malformed_path.name}.tmp.*")),
+                f"{malformed_name} narinfo published a metadata artifact",
+            )
+            require(
+                event_log.read_text(encoding="utf-8").splitlines()[-1]
+                == f"curl:{CURL_AUTH_ARGS}",
+                f"{malformed_name} narinfo continued to closure stats",
+            )
+            require_exact_curl_argv(authenticated=True)
+            require_mask_only_output(result, f"malformed {malformed_name} narinfo")
+            cases += 1
+
+        nul_path = temp / "metadata-malformed-nul.json"
+        reset_fake_logs()
+        result = run_helper(
+            fake_bin,
+            nix_log,
+            "metadata",
+            "--output",
+            str(nul_path),
+            ".#packages.x86_64-linux.ah-agents",
+            env_updates={
+                **publisher_env,
+                "TEST_NIX_SINGLE_OUTPUT": "1",
+                "TEST_CURL_MODE": "nul",
+            },
+        )
+        require(
+            result.returncode == 65
+            and "Malformed narinfo" in result.stderr
+            and "ignored null byte" not in result.stderr
+            and not nul_path.exists(),
+            "metadata stripped and accepted a NUL-bearing narinfo response",
+        )
+        require_exact_curl_argv(authenticated=True)
+        require_mask_only_output(result, "NUL-bearing narinfo")
+        cases += 1
+
+        missing_metadata_token_path = temp / "metadata-missing-token.json"
+        missing_metadata_token_env = dict(publisher_env)
+        missing_metadata_token_env.pop("ATTIC_TOKEN")
+        reset_fake_logs()
+        result = run_helper(
+            fake_bin,
+            nix_log,
+            "metadata",
+            "--output",
+            str(missing_metadata_token_path),
+            ".#packages.x86_64-linux.ah-agents",
+            env_updates=missing_metadata_token_env,
+        )
+        require(
+            result.returncode != 0
+            and "ATTIC_TOKEN environment variable is required" in result.stderr
+            and result.stdout == "",
+            "publisher metadata accepted a missing token",
+        )
+        require(
+            event_log.read_text(encoding="utf-8") == ""
+            and not missing_metadata_token_path.exists(),
+            "publisher metadata built or wrote output before rejecting a missing token",
+        )
+        cases += 1
+
+        injected_token_path = temp / "metadata-injected-token.json"
+        reset_fake_logs()
+        result = run_helper(
+            fake_bin,
+            nix_log,
+            "metadata",
+            "--output",
+            str(injected_token_path),
+            ".#packages.x86_64-linux.ah-agents",
+            env_updates={
+                **publisher_env,
+                "ATTIC_TOKEN": "contract-secret\r\nX-Injected: true",
+            },
+        )
+        require(
+            result.returncode == 64
+            and result.stdout == ""
+            and "carriage returns or newlines" in result.stderr
+            and "X-Injected" not in result.stderr,
+            "publisher metadata did not reject a header-injecting token before masking",
+        )
+        require(
+            event_log.read_text(encoding="utf-8") == ""
+            and not injected_token_path.exists(),
+            "header-injecting token reached a build, cache command, or metadata artifact",
+        )
+        cases += 1
+
+        embedded_credential_path = temp / "metadata-embedded-url-credential.json"
+        reset_fake_logs()
+        result = run_helper(
+            fake_bin,
+            nix_log,
+            "metadata",
+            "--output",
+            str(embedded_credential_path),
+            ".#packages.x86_64-linux.ah-agents",
+            env_updates={
+                **publisher_env,
+                "ATTIC_SUBSTITUTER": "https://url-user:url-secret@attic.example/cache",
+            },
+        )
+        require(
+            result.returncode == 64
+            and "embedded credentials" in result.stderr
+            and "url-user" not in result.stdout + result.stderr
+            and "url-secret" not in result.stdout + result.stderr,
+            "metadata accepted or disclosed cache URL userinfo",
+        )
+        require(
+            event_log.read_text(encoding="utf-8") == ""
+            and not embedded_credential_path.exists(),
+            "metadata built or published after rejecting cache URL userinfo",
+        )
+        require_mask_only_output(result, "embedded cache URL credential rejection")
         cases += 1
 
         failed_metadata_path = temp / "metadata-build-failed.json"
@@ -910,8 +1753,6 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
             fake_bin,
             nix_log,
             "metadata",
-            "--wait",
-            "0",
             "--output",
             str(failed_metadata_path),
             ".#packages.x86_64-linux.ah-agents",
@@ -938,6 +1779,7 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
             and "Pushing to Attic" not in result.stderr,
             "failed metadata build performed a post-build side effect",
         )
+        require_mask_only_output(result, "failed metadata build")
         cases += 1
 
         no_push_metadata_path = temp / "metadata-no-push.json"
@@ -947,8 +1789,6 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
             nix_log,
             "metadata",
             "--no-push",
-            "--wait",
-            "0",
             "--output",
             str(no_push_metadata_path),
             ".#packages.x86_64-linux.default",
@@ -967,10 +1807,15 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
             "no-push metadata invoked Attic",
         )
         require(
+            curl_stdin_log.read_text(encoding="utf-8") == "",
+            "no-push metadata sent a private authorization header",
+        )
+        require_exact_curl_argv(authenticated=False)
+        require(
             event_log.read_text(encoding="utf-8").splitlines()
             == [
                 "nix:build -L .#packages.x86_64-linux.default --no-link --print-out-paths",
-                "curl:-sL https://attic.example/agent-harbor/aaaaaaaa.narinfo",
+                f"curl:{CURL_PUBLIC_ARGS}",
                 "nix:path-info -rSh /nix/store/aaaaaaaa-first",
                 "nix:path-info -r /nix/store/aaaaaaaa-first",
             ],
@@ -999,9 +1844,36 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
             f"stats helper returned unexpected output: {result.stdout!r}",
         )
         require(
-            curl_log.read_text(encoding="utf-8").splitlines()
-            == ["-sL https://attic.example/agent-harbor/aaaaaaaa.narinfo"],
+            curl_log.read_text(encoding="utf-8").splitlines() == [CURL_PUBLIC_ARGS],
             "stats queried the wrong narinfo URL or curl flags",
+        )
+        require(
+            curl_stdin_log.read_text(encoding="utf-8") == "",
+            "public stats sent a private authorization header",
+        )
+        require_exact_curl_argv(authenticated=False)
+        cases += 1
+
+        stats_output = temp / "stats-output.txt"
+        reset_fake_logs()
+        result = run_helper(
+            fake_bin,
+            nix_log,
+            "stats",
+            "/nix/store/aaaaaaaa-first",
+            env_updates={
+                "ATTIC_SUBSTITUTER": "https://attic.example/agent-harbor/",
+                "GITHUB_OUTPUT": str(stats_output),
+                "TEST_NARINFO_BODY": "NarSize: 1\nFileSize: invalid",
+            },
+        )
+        require(
+            result.returncode == 65,
+            "standalone stats accepted malformed private-cache metadata",
+        )
+        require(
+            not stats_output.exists(),
+            "standalone stats published partial GitHub output before validation",
         )
         cases += 1
 
@@ -1077,6 +1949,11 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
             )
             cases += 1
 
+        require(
+            not list(temp.glob("agent-harbor-narinfo.*")),
+            "narinfo response staging left a temporary file behind",
+        )
+
     return cases
 
 
@@ -1092,20 +1969,47 @@ def executable_mutation_tests() -> int:
         nix_log = temp / "nix.log"
         attic_log = temp / "attic.log"
         curl_log = temp / "curl.log"
+        curl_stdin_log = temp / "curl-stdin.log"
         event_log = temp / "events.log"
+        process_violation_log = temp / "process-violations.log"
 
         write_executable(
             fake_bin / "nix",
             """#!/usr/bin/env bash
 set -euo pipefail
-printf '%s\\n' "$*" >> "$TEST_NIX_LOG"
-printf 'nix:%s\\n' "$*" >> "$TEST_EVENT_LOG"
+token_count=0
+for arg in "$@"; do
+  if [[ -n "${ATTIC_TOKEN:-}" && "$arg" == *"$ATTIC_TOKEN"* ]]; then
+    token_count=$((token_count + 1))
+  fi
+done
+if [[ "$token_count" -gt 0 ]] &&
+  ! { [[ "$token_count" -eq 1 && "$#" -eq 10 ]] &&
+    [[ "$1" == shell && "$2" == --accept-flake-config && "$4" == -c ]] &&
+    [[ "$5" == attic && "$6" == login && "$7" == --set-default ]] &&
+    [[ "$8" == ci && "${10}" == "$ATTIC_TOKEN" ]]; }; then
+  printf 'nix-token-placement\\n' >> "$TEST_PROCESS_VIOLATION_LOG"
+  exit 99
+fi
+redacted_args=()
+for arg in "$@"; do
+  if [[ -n "${ATTIC_TOKEN:-}" && "$arg" == "$ATTIC_TOKEN" ]]; then
+    arg='<redacted>'
+  fi
+  redacted_args+=("$arg")
+done
+printf '%s\\n' "${redacted_args[*]}" >> "$TEST_NIX_LOG"
+printf 'nix:%s\\n' "${redacted_args[*]}" >> "$TEST_EVENT_LOG"
 case "${1:-}" in
   build)
     if [[ -n "${TEST_NIX_BUILD_EXIT:-}" ]]; then
       exit "$TEST_NIX_BUILD_EXIT"
     fi
-    printf '%s\\n' /nix/store/aaaaaaaa-first /nix/store/bbbbbbbb-second
+    if [[ -n "${TEST_NIX_SINGLE_OUTPUT:-}" ]]; then
+      printf '%s\\n' /nix/store/aaaaaaaa-first
+    else
+      printf '%s\\n' /nix/store/aaaaaaaa-first /nix/store/bbbbbbbb-second
+    fi
     ;;
   path-info)
     if [[ " $* " == *" -rSh "* ]]; then
@@ -1132,17 +2036,73 @@ esac
             fake_bin / "attic",
             """#!/usr/bin/env bash
 set -euo pipefail
-printf '%s\\n' "$*" >> "$TEST_ATTIC_LOG"
-printf 'attic:%s\\n' "$*" >> "$TEST_EVENT_LOG"
+token_count=0
+for arg in "$@"; do
+  if [[ -n "${ATTIC_TOKEN:-}" && "$arg" == *"$ATTIC_TOKEN"* ]]; then
+    token_count=$((token_count + 1))
+  fi
+done
+if [[ "$token_count" -gt 0 ]] &&
+  ! { [[ "$token_count" -eq 1 && "$#" -eq 5 ]] &&
+    [[ "$1" == login && "$2" == --set-default && "$3" == ci ]] &&
+    [[ "$5" == "$ATTIC_TOKEN" ]]; }; then
+  printf 'attic-token-placement\\n' >> "$TEST_PROCESS_VIOLATION_LOG"
+  exit 99
+fi
+redacted_args=()
+for arg in "$@"; do
+  if [[ -n "${ATTIC_TOKEN:-}" && "$arg" == "$ATTIC_TOKEN" ]]; then
+    arg='<redacted>'
+  fi
+  redacted_args+=("$arg")
+done
+printf '%s\\n' "${redacted_args[*]}" >> "$TEST_ATTIC_LOG"
+printf 'attic:%s\\n' "${redacted_args[*]}" >> "$TEST_EVENT_LOG"
 """,
         )
         write_executable(
             fake_bin / "curl",
             """#!/usr/bin/env bash
 set -euo pipefail
-printf '%s\\n' "$*" >> "$TEST_CURL_LOG"
-printf 'curl:%s\\n' "$*" >> "$TEST_EVENT_LOG"
-printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 524288\\n'
+args=("$@")
+header_stdin=''
+has_fail=false
+output_path=''
+for ((index = 0; index < ${#args[@]}; index++)); do
+  [[ "${args[$index]}" == '--fail' ]] && has_fail=true
+  if [[ "${args[$index]}" == '--output' ]]; then
+    output_path="${args[$((index + 1))]:-}"
+  fi
+  if [[ "${args[$index]}" == '--header' && "${args[$((index + 1))]:-}" == '@-' ]]; then
+    header_stdin=$(cat)
+  fi
+done
+printf '%s\\n' "${args[*]}" >> "$TEST_CURL_LOG"
+printf '%s' "$header_stdin" > "$TEST_CURL_STDIN_LOG"
+printf 'curl:%s\\n' "${args[*]}" >> "$TEST_EVENT_LOG"
+
+emit_body() {
+  if [[ -n "$output_path" ]]; then
+    printf '%s\\n' "$1" > "$output_path"
+  else
+    printf '%s\\n' "$1"
+  fi
+}
+
+body="${TEST_NARINFO_BODY:-}"
+if [[ -z "$body" ]]; then
+  body='StorePath: /nix/store/aaaaaaaa-first
+NarSize: 1048576
+FileSize: 524288'
+fi
+if [[ "${TEST_CURL_MODE:-}" == 'http-401' || ( -n "${TEST_REQUIRE_AUTH:-}" && "$header_stdin" != "Authorization: Bearer ${ATTIC_TOKEN:-}" ) ]]; then
+  emit_body "$body"
+  if [[ "$has_fail" == true ]]; then
+    exit 22
+  fi
+  exit 0
+fi
+emit_body "$body"
 """,
         )
 
@@ -1152,10 +2112,19 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
             "ATTIC_ENDPOINT": "https://attic.example/",
             "ATTIC_SUBSTITUTER": "https://attic.example/agent-harbor",
             "GITHUB_ACTIONS": "true",
+            "TEST_CURL_STDIN_LOG": str(curl_stdin_log),
+            "TEST_REQUIRE_AUTH": "1",
         }
 
         def reset_fake_logs() -> None:
-            for log_path in (nix_log, attic_log, curl_log, event_log):
+            for log_path in (
+                nix_log,
+                attic_log,
+                curl_log,
+                curl_stdin_log,
+                event_log,
+                process_violation_log,
+            ):
                 log_path.write_text("", encoding="utf-8")
 
         def run_mutant(
@@ -1235,8 +2204,6 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
                 METADATA_BUILD_BLOCK, unguarded_metadata_build, 1
             ),
             "metadata",
-            "--wait",
-            "0",
             "--output",
             str(temp / "mutant-failed-metadata.json"),
             ".#packages.x86_64-linux.ah-agents",
@@ -1255,20 +2222,13 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
         )
         mutations += 1
 
-        login_line = (
-            '    "${attic[@]}" login --set-default ci '
-            '"$attic_endpoint" "$ATTIC_TOKEN"\n'
-        )
-        push_block = """    "${attic[@]}" push --jobs 1 --ignore-upstream-cache-filter \\
-      "$attic_cache" "${out_path_array[@]}"
-"""
         require(
-            login_line + push_block in helper_text,
+            ATTIC_LOGIN_BLOCK + ATTIC_PUSH_BLOCK in helper_text,
             "mutation fixture missed ordered login/push block",
         )
 
         result = run_mutant(
-            helper_text.replace(login_line, "", 1),
+            helper_text.replace(ATTIC_LOGIN_BLOCK, "", 1),
             "build",
             ".#packages.x86_64-linux.default",
             env_updates=publisher_env,
@@ -1281,7 +2241,7 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
         mutations += 1
 
         result = run_mutant(
-            helper_text.replace(push_block, "", 1),
+            helper_text.replace(ATTIC_PUSH_BLOCK, "", 1),
             "build",
             ".#packages.x86_64-linux.default",
             env_updates=publisher_env,
@@ -1294,7 +2254,11 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
         mutations += 1
 
         result = run_mutant(
-            helper_text.replace(login_line + push_block, push_block + login_line, 1),
+            helper_text.replace(
+                ATTIC_LOGIN_BLOCK + ATTIC_PUSH_BLOCK,
+                ATTIC_PUSH_BLOCK + ATTIC_LOGIN_BLOCK,
+                1,
+            ),
             "build",
             ".#packages.x86_64-linux.default",
             env_updates=publisher_env,
@@ -1401,6 +2365,148 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
         )
         mutations += 1
 
+        no_fail_output = temp / "mutant-no-fail.json"
+        result = run_mutant(
+            helper_text.replace("  --fail\n", "", 1),
+            "metadata",
+            "--output",
+            str(no_fail_output),
+            ".#packages.x86_64-linux.default",
+            env_updates={
+                **publisher_env,
+                "TEST_NIX_SINGLE_OUTPUT": "1",
+                "TEST_CURL_MODE": "http-401",
+                "TEST_NARINFO_BODY": (
+                    "StorePath: /nix/store/aaaaaaaa-first\n"
+                    "NarSize: 1048576\nFileSize: 524288"
+                ),
+            },
+        )
+        require(
+            result.returncode == 0 and no_fail_output.exists(),
+            "removing curl --fail did not accept a valid-looking HTTP 401 body",
+        )
+        mutations += 1
+
+        unauthenticated_fetch = (
+            '    if curl "${NARINFO_CURL_ARGS[@]}" --output "$output_file" '
+            '"$narinfo_url"; then\n'
+        )
+        result = run_mutant(
+            helper_text.replace(AUTHENTICATED_NARINFO_BLOCK, unauthenticated_fetch, 1),
+            "metadata",
+            "--output",
+            str(temp / "mutant-unauthenticated.json"),
+            ".#packages.x86_64-linux.default",
+            env_updates={**publisher_env, "TEST_NIX_SINGLE_OUTPUT": "1"},
+        )
+        require(
+            result.returncode == 22
+            and curl_stdin_log.read_text(encoding="utf-8") == "",
+            "removing private narinfo authorization did not produce a 401",
+        )
+        mutations += 1
+
+        argv_authorization_fetch = """    if
+      curl "${NARINFO_CURL_ARGS[@]}" --output "$output_file" --header "Authorization: Bearer $bearer_token" "$narinfo_url"
+    then
+"""
+        result = run_mutant(
+            helper_text.replace(
+                AUTHENTICATED_NARINFO_BLOCK, argv_authorization_fetch, 1
+            ),
+            "metadata",
+            "--output",
+            str(temp / "mutant-token-argv.json"),
+            ".#packages.x86_64-linux.default",
+            env_updates={**publisher_env, "TEST_NIX_SINGLE_OUTPUT": "1"},
+        )
+        require(
+            "contract-secret" in curl_log.read_text(encoding="utf-8")
+            and curl_stdin_log.read_text(encoding="utf-8") == "",
+            "moving the token into curl argv did not produce the expected leak",
+        )
+        mutations += 1
+
+        weak_uniqueness = helper_text.replace(
+            "if (invalid || store_count != 1 || nar_count != 1 || file_count != 1)",
+            "if (invalid || store_count < 1 || nar_count < 1 || file_count < 1)",
+            1,
+        )
+        duplicate_output = temp / "mutant-duplicate-narinfo.json"
+        result = run_mutant(
+            weak_uniqueness,
+            "metadata",
+            "--output",
+            str(duplicate_output),
+            ".#packages.x86_64-linux.default",
+            env_updates={
+                **publisher_env,
+                "TEST_NIX_SINGLE_OUTPUT": "1",
+                "TEST_NARINFO_BODY": (
+                    "StorePath: /nix/store/aaaaaaaa-first\nNarSize: 1\n"
+                    "NarSize: 2\nFileSize: 3"
+                ),
+            },
+        )
+        require(
+            result.returncode == 0 and duplicate_output.exists(),
+            "weakening field uniqueness did not accept duplicate narinfo fields",
+        )
+        mutations += 1
+
+        weak_numeric = helper_text.replace(
+            "/^NarSize: [0-9]+$/",
+            "/^NarSize: [^[:space:]]+$/",
+            1,
+        )
+        nonnumeric_output = temp / "mutant-nonnumeric-narinfo.json"
+        result = run_mutant(
+            weak_numeric,
+            "metadata",
+            "--output",
+            str(nonnumeric_output),
+            ".#packages.x86_64-linux.default",
+            env_updates={
+                **publisher_env,
+                "TEST_NIX_SINGLE_OUTPUT": "1",
+                "TEST_NARINFO_BODY": (
+                    "StorePath: /nix/store/aaaaaaaa-first\n"
+                    "NarSize: invalid\nFileSize: 3"
+                ),
+            },
+        )
+        require(
+            result.returncode == 0
+            and '"nar_size": "N/A"' in nonnumeric_output.read_text(encoding="utf-8"),
+            "weakening numeric validation did not accept a nonnumeric NarSize",
+        )
+        mutations += 1
+
+        weak_store_match = helper_text.replace(
+            '$0 != "StorePath: " expected_store_path', "0", 1
+        )
+        wrong_store_output = temp / "mutant-wrong-store.json"
+        result = run_mutant(
+            weak_store_match,
+            "metadata",
+            "--output",
+            str(wrong_store_output),
+            ".#packages.x86_64-linux.default",
+            env_updates={
+                **publisher_env,
+                "TEST_NIX_SINGLE_OUTPUT": "1",
+                "TEST_NARINFO_BODY": (
+                    "StorePath: /nix/store/bbbbbbbb-wrong\nNarSize: 1\nFileSize: 2"
+                ),
+            },
+        )
+        require(
+            result.returncode == 0 and wrong_store_output.exists(),
+            "removing StorePath binding did not accept another store object's narinfo",
+        )
+        mutations += 1
+
         build_capture = METADATA_BUILD_BLOCK
         require(
             build_capture in helper_text,
@@ -1408,15 +2514,13 @@ printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 5242
         )
         early_stats = build_capture.replace(
             '  if store_path=$(cmd_build "${build_args[@]}"); then\n',
-            '  curl -sL "${cache_url}/preflight.narinfo" >/dev/null\n'
+            '  read_narinfo_sizes "${cache_url}/preflight.narinfo" "/nix/store/preflight" "$ATTIC_TOKEN" >/dev/null\n'
             '  if store_path=$(cmd_build "${build_args[@]}"); then\n',
             1,
         )
         result = run_mutant(
             helper_text.replace(build_capture, early_stats, 1),
             "metadata",
-            "--wait",
-            "0",
             "--output",
             str(temp / "mutant-metadata.json"),
             ".#packages.x86_64-linux.default",
