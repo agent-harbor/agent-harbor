@@ -268,6 +268,20 @@ export function renderWorkflowTemplate(relativePath: string, vars: Record<string
 }
 
 /**
+ * Drop a leading YAML front-matter block, tolerating a UTF-8 BOM before it.
+ *
+ * Exported so the BOM branch is assertable: `renderReviewHarness` reads one
+ * fixed asset off disk, and that asset has no BOM, so a test driving only the
+ * public function can never reach this path. The BOM is written as the escape
+ * `\uFEFF` rather than as the character itself: a literal U+FEFF is invisible
+ * in every editor and diff, so a stray deletion would silently turn a BOM'd
+ * document back into a prompt beginning with `---`.
+ */
+export function stripLeadingFrontMatter(doc: string): string {
+  return doc.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---\r?\n/, '');
+}
+
+/**
  * Compose a reviewer prompt the way `ah review` composes one.
  *
  * `crates/ah-cli/src/review.rs`'s `build_reviewer_prompt_with_context` joins
@@ -302,8 +316,7 @@ export function renderReviewHarness(outputFile: string, rolePrompt: string): str
   const harness = renderTemplate(readAhLibAsset('review-agents', 'Shared-Review-Harness.md'), {
     output_file: outputFile,
   });
-  const body = harness.replace(/^﻿?---\r?\n[\s\S]*?\r?\n---\r?\n/, '');
-  return `${body.trim()}\n\n${rolePrompt.trimStart()}`;
+  return `${stripLeadingFrontMatter(harness).trim()}\n\n${rolePrompt.trimStart()}`;
 }
 
 /**
