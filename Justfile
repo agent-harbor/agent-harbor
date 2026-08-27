@@ -6111,14 +6111,10 @@ build-cli-darwin-current-arch:
         echo "Error: unsupported architecture: $ARCH"; \
         exit 1; \
     fi; \
+    set -e; \
     echo "Building CLI binaries for macOS $ARCH ($TRIPLE)..."; \
     cargo build --release --target "$TRIPLE" --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy; \
-    echo "Fixing /nix/store dylib references..."; \
-    ./scripts/fix-macos-nix-refs.sh "target/$TRIPLE/release/ah" "target/$TRIPLE/release/ah-fs-snapshots-daemon" "target/$TRIPLE/release/llm-api-proxy"; \
-    echo "CLI binaries built:"; \
-    echo "  target/$TRIPLE/release/ah"; \
-    echo "  target/$TRIPLE/release/ah-fs-snapshots-daemon"; \
-    echo "  target/$TRIPLE/release/llm-api-proxy"
+    ./scripts/stage-darwin-cli-binaries.sh "$TRIPLE"
 
 # Build CLI binaries for both macOS architectures (arm64 + x64)
 build-cli-darwin-universal:
@@ -6128,19 +6124,10 @@ build-cli-darwin-universal:
     fi
     @echo "Building CLI binaries for macOS arm64..."
     cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
-    @echo "Fixing /nix/store dylib references (arm64)..."
-    ./scripts/fix-macos-nix-refs.sh target/aarch64-apple-darwin/release/ah target/aarch64-apple-darwin/release/ah-fs-snapshots-daemon target/aarch64-apple-darwin/release/llm-api-proxy
+    ./scripts/stage-darwin-cli-binaries.sh aarch64-apple-darwin
     @echo "Building CLI binaries for macOS x64..."
     cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
-    @echo "Fixing /nix/store dylib references (x64)..."
-    ./scripts/fix-macos-nix-refs.sh target/x86_64-apple-darwin/release/ah target/x86_64-apple-darwin/release/ah-fs-snapshots-daemon target/x86_64-apple-darwin/release/llm-api-proxy
-    @echo "CLI binaries built:"
-    @echo "  target/aarch64-apple-darwin/release/ah"
-    @echo "  target/aarch64-apple-darwin/release/ah-fs-snapshots-daemon"
-    @echo "  target/aarch64-apple-darwin/release/llm-api-proxy"
-    @echo "  target/x86_64-apple-darwin/release/ah"
-    @echo "  target/x86_64-apple-darwin/release/ah-fs-snapshots-daemon"
-    @echo "  target/x86_64-apple-darwin/release/llm-api-proxy"
+    ./scripts/stage-darwin-cli-binaries.sh x86_64-apple-darwin
 
 # Build CLI binaries for macOS arm64 only
 build-cli-darwin-arm64:
@@ -6149,8 +6136,7 @@ build-cli-darwin-arm64:
         exit 1; \
     fi
     cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
-    @echo "Fixing /nix/store dylib references..."
-    ./scripts/fix-macos-nix-refs.sh target/aarch64-apple-darwin/release/ah target/aarch64-apple-darwin/release/ah-fs-snapshots-daemon target/aarch64-apple-darwin/release/llm-api-proxy
+    ./scripts/stage-darwin-cli-binaries.sh aarch64-apple-darwin
 
 # Build CLI binaries for macOS x64 only
 build-cli-darwin-x64:
@@ -6159,8 +6145,7 @@ build-cli-darwin-x64:
         exit 1; \
     fi
     cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
-    @echo "Fixing /nix/store dylib references..."
-    ./scripts/fix-macos-nix-refs.sh target/x86_64-apple-darwin/release/ah target/x86_64-apple-darwin/release/ah-fs-snapshots-daemon target/x86_64-apple-darwin/release/llm-api-proxy
+    ./scripts/stage-darwin-cli-binaries.sh x86_64-apple-darwin
 
 # Build AI agent binaries for macOS Electron packaging
 # These binaries (codex, codex-acp, claude-code-acp) come from external Nix flake
