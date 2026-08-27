@@ -2,8 +2,8 @@
 
 * Document
 :PROPERTIES:
-:next_steps: DEVELOPMENT MOVES TO A macOS HOST. Read *Working agreements* in the Introduction before launching any sub-agent — it records what was learned by getting it wrong, and a fresh session cannot re-derive it cheaply. Then: (1) M36 FIRST — 28 test call sites across 86 `spec::` tests still assert against the Rust refinement engine that M26 retired from the shipped binary, so a third of that suite guards code which no longer runs while the TypeScript engine that does run is guarded by less. Do this before the orgq campaign, because orgq collapses two org parsers into one and starting that with a third of the spec suite pointed at the retiring engine means moving a target mid-flight. (2) Then `specs/Public/orgq.milestones.org`, prepared and waiting. (3) Then the 40 remaining open boxes, enumerated under M24 *Deferred work* and grouped by blocker. Several were blocked on "a Linux host" and may simply pass on macOS — re-measure rather than assume. The Windows-only entries in *Working agreements* are marked as such and should NOT be carried over.
-:last_updated: 2026-08-24
+:next_steps: DEVELOPMENT IS NOW ON A macOS HOST. Read *Working agreements* in the Introduction before launching any sub-agent — it records what was learned by getting it wrong, and a fresh session cannot re-derive it cheaply; it now carries a macOS section alongside the Windows-only one. THE HOST-MOVE RE-MEASUREMENT IS DONE: of the items blocked on "a Linux host", the `antigravity` tests, the `has_pty` Unix arm and its CI bullet all CLOSED on macOS, and `curated-backlog.test.ts` is green; only M23's flake soak remains, unchanged in character. That pass was not free bookkeeping — it exposed a real `AhPane` defect on Darwin (fixed in `f1f8f5b4a`) and two pre-existing macOS `ah-tui` failures now recorded under M24 *Deferred work*. Then: (1) M36 FIRST — 28 test call sites across 86 `spec::` tests still assert against the Rust refinement engine that M26 retired from the shipped binary, so a third of that suite guards code which no longer runs while the TypeScript engine that does run is guarded by less. Do this before the orgq campaign, because orgq collapses two org parsers into one and starting that with a third of the spec suite pointed at the retiring engine means moving a target mid-flight. The six retired symbols map to `ah-lib/loops/rigid/spec-refine.ts`, `ah-lib/loops/smart/spec-consolidate.ts` and `ah-lib/loops/subcommands/spec-status.ts`; enumerate the properties before deleting anything, per M36's own closing paragraph. (2) Then `specs/Public/orgq.milestones.org`, prepared and waiting. (3) Then the remaining open boxes under M24 *Deferred work*, grouped by blocker — including the two new macOS `ah-tui` items. M7's markdown-lint gate is the next likeliest to evaporate on re-measurement, since its 17 findings were all Windows symlink materialisation.
+:last_updated: 2026-08-27
 :current_milestone: M24
 :executive_summary: M1-M7 delivered the phase-oriented commands (research, spec, plan, implement) — but read their boxes, not their status: the M24 audit found eleven of their deliverables unimplemented, including `ah implement` being unable to parse a large plan file at all. M8-M11 moved their loop bodies out of Rust into overridable ah-lib TypeScript: generation routes through the workflow engine and asks providers via POST /api/v1/ask, `ah exec` runs as a task holding that endpoint's task-scoped SDK token (M8), every `ah spec refine` loop mode plus consolidate and status run the ah-lib loop (M9), `ah implement` runs all four documented loop modes on the engine (M10), and the loop-mode matrix carries no ignored tests (M11). M14 then corrected how that matrix tests: only the LLM PROVIDER is mocked, never the agent, so all five agent CLIs run for real against `llm-api-proxy test-server` and each case proves which agent actually spoke. M12 installs Agent Harbor as an OS service — SCM, systemd and launchd, previously TODO stubs on every platform. M13 makes a service-hosted daemon spawn sessions as the requesting user rather than LocalSystem, resolving identity by configuration, then the local requester, then an inference from the workspace that is logged as a guess and fails closed.
 :END:
@@ -128,6 +128,28 @@ mechanism beside =branchSession=, which already did the job.
 - 8 =hosted_boot_pg= / =hosted_rls_boot= tests need
   =just test-hosted-serving-split-pg= and fail on =DATABASE_URL= otherwise.
 
+- =just= interpolates =*args= into the recipe's shell line LITERALLY, so
+  quotes do not survive: =just test-rust-package-focused ah-mux-ah -E
+  'test(foo)'= dies with =syntax error near unexpected token '('=, because
+  the parentheses reach bash unquoted. Use nextest's bare SUBSTRING form
+  (=just test-rust-package-focused ah-mux-ah foo=) instead of an =-E=
+  expression. Worth knowing that the substring form is also WIDER than the
+  exact names — that is how the =has_pty= re-check found an unrelated
+  failing test, so prefer it when re-measuring on a new host.
+
+**** macOS
+- =setsid= DOES NOT EXIST on macOS, on the host or in the nix dev shell.
+  One =ah-tui= fixture already depends on it (see M24 *Deferred work*).
+- Darwin discards a PTY's queued output shortly after the last SLAVE
+  descriptor closes (=ttylclose= → =ttywflush=/=ttywait=, ~1 s, then
+  =ttyflush=). Linux instead keeps it readable until the MASTER closes. Any
+  code that expects to drain a child's final output after the child exits
+  is platform-sensitive for this reason; =crates/ah-mux-ah/src/pane.rs= now
+  retains a slave descriptor precisely to defeat it.
+- A fresh checkout has no JS =dist/= trees. Run =just build-loop-driver=
+  before any TypeScript suite or it fails to collect, in a way that reads
+  like a source error rather than a missing build.
+
 **** Windows-only — likely IRRELEVANT on macOS, do not cargo-cult
 These cost real time on the Windows host and should be re-measured rather than
 assumed on a new platform:
@@ -135,9 +157,19 @@ assumed on a new platform:
   members; =just fmt-rust-check= now batches per package ON WINDOWS ONLY and
   leaves the Unix path as a single =--all= call.
 - =packages/loop-driver='s =curated-backlog.test.ts= fails on =path.join=
-  returning =\=. Green on Linux; expected green on macOS.
+  returning =\=. Green on Linux; expected green on macOS. CONFIRMED green
+  on macOS: =just test-loop-driver= gives =14 passed (14)= files,
+  =160 passed (160)= tests. One trap on the way, which is NOT this bug and
+  will catch the next fresh checkout too: on a tree where the JS workspace
+  has never been built, the suite fails to COLLECT with =Failed to resolve
+  entry for package "@agent-harbor/sse-client"=, because =js-libs/sse-client=
+  has no =dist/= and its =package.json= =main= points there. That is the
+  load-bearing-gitignored-=dist= hazard from *Universal* above, one
+  directory over. Run =just build-loop-driver= first and the failure
+  disappears; read it as a missing build, not as a platform difference.
 - Three =antigravity= tests failed on =Path::is_absolute()= being false for
-  =/tmp/x=. Fixed in the fixtures; the product code was right.
+  =/tmp/x=. Fixed in the fixtures; the product code was right. CONFIRMED
+  green on macOS: 8 passed, EXIT=0.
 - A host crash truncated 13 rustup shims to 0 bytes and cargo segfaulted on
   everything while =cargo --version= still worked. =env.ps1 -Sync= repaired it.
 - Timings on that host were not trustworthy — identical code measured 14 s and
@@ -4842,7 +4874,7 @@ could hide in the noise.
   =BTreeMap=, the amp backend an association list) and returns a
   =MatchCaptureError= enum rather than a message, so both callers keep
   their own — genuinely different — diagnostics.
-- [-] The =#[cfg(unix)]= arm of =AhPane::has_pty()= is compiled and tested on a Unix host. It was written on Windows and its Unix arm has never been built
+- [X] The =#[cfg(unix)]= arm of =AhPane::has_pty()= is compiled and tested on a Unix host. It was written on Windows and its Unix arm has never been built
 
   Two tests added. =a_fresh_pane_has_no_pty= is unconditional, so ANY
   Unix build now type-checks the =#[cfg(unix)]= arm — nothing referenced
@@ -4851,18 +4883,38 @@ could hide in the noise.
   proves the arm READS =master_fd= rather than returning a constant; a
   regression that hard-coded =false= (the shape of the non-unix arm)
   would pass the first test and silently stop every PTY drain on Unix.
-  =ah-mux-ah= is a workspace member, so CI's Linux =just check= compiles
-  it and the Linux test shard runs it. BLOCKER for the "tested on a Unix
-  host" half: this work was done on Windows, where the =#[cfg(unix)]=
-  case is compiled out. It has not been RUN on a Unix host by this
-  milestone.
+
+  CLOSED on the macOS host that succeeded the Windows one.
+  =just test-rust-package-focused ah-mux-ah pty= runs both:
+  =pane::tests::a_fresh_pane_has_no_pty ... ok= and
+  =pane::tests::has_pty_follows_the_master_descriptor_on_unix ... ok=.
+  The arm is now COMPILED and RUN on a Unix host, which is what the
+  deliverable asked for; Linux specifically remains a CI claim rather
+  than an observation, and does not need to be one — the arm is
+  =#[cfg(unix)]=, not =#[cfg(linux)]=.
+
+  WHAT THE MOVE ALSO FOUND, and it is the reason to prefer a substring
+  filter over the two exact test names: the same =pty= filter selects a
+  THIRD test, =exited_child_output_remains_drainable_until_pty_closes=,
+  which FAILED on macOS with =final child output was lost after exit=
+  (=state_before_read=Exited(0)=, =screen=""=). Also =#[cfg(unix)]=,
+  also never executed anywhere before this host, and a genuine product
+  defect rather than a fixture bug: =spawn_argv= surrendered all three
+  slave descriptors to =Command=, so a child's exit closed the last
+  slave in the system and XNU's =ttylclose= → =ttywflush=/=ttywait=
+  discarded the queued output after a ~1 s grace. Fixed in =f1f8f5b4a=
+  with a retained =F_DUPFD_CLOEXEC= slave plus a pump in
+  =check_child_status=, and guarded by two new regression tests that
+  fail with the retained slave removed. See =Deferred work= under M24
+  for the two =ah-tui= failures the same pass identified as
+  pre-existing and macOS-specific.
 
 *** Verification
-- [-] The three =antigravity= tests pass on Windows AND on Linux — Windows verified: =cargo nextest run -p llm-api-proxy -E 'test(antigravity)'= gives =8 tests run: 8 passed, 641 skipped=, EXIT=0 (unpiped, so the exit code is nextest's). Linux NOT verified from this host
+- [X] The three =antigravity= tests pass on Windows AND on a non-Windows host — Windows verified: =cargo nextest run -p llm-api-proxy -E 'test(antigravity)'= gives =8 tests run: 8 passed, 641 skipped=, EXIT=0 (unpiped, so the exit code is nextest's). CLOSED on macOS: =just test-rust-package llm-api-proxy antigravity= gives =8 tests run: 8 passed, 642 skipped=, EXIT=0, again unpiped. The bullet originally said "on Linux"; macOS is the host that arrived, and it settles the same question, because the diagnosis above is Windows-versus-unix — =Path::is_absolute()= is false for =/tmp/x= only where there is no drive prefix — so ANY unix host is the oracle this needed. Linux itself is still unobserved and no longer needs to be
 - [X] =cargo clippy -p ah-rest-server --all-targets -- -D warnings= completes and passes — exits 0, zero errors
 - [-] Each named flake passes 10 consecutive runs under the default profile with the rest of its package in flight — the contention condition, not in isolation — NOT RUN. Ten full-package runs of =loop-modes-e2e= is on the order of 10 x 6 minutes of real agent campaigns per name; it is a machine-time commitment, not a fix. The quarantine above is what shipped instead, and it is the outcome the deliverable permits ("fixed OR quarantined with a stated reason")
 - [X] Test: a commit introducing CRLF into an LF file is refused — =scripts/test_check_crlf.py=, 10 cases. Also demonstrated end to end against a real tracked file: rewriting =scripts/check_rust_gates_locked.py= to CRLF makes the hook exit 1 with "97 of 97 lines end CRLF, but this is an LF file in HEAD"
-- [-] CI builds =ah-mux-ah= on Linux, exercising the =has_pty= Unix arm — =ah-mux-ah= is a workspace member and CI's Linux job runs =just check= (=cargo check --workspace=), so the arm is compiled there; not OBSERVED from this host
+- [X] CI builds =ah-mux-ah= on Linux, exercising the =has_pty= Unix arm — =ah-mux-ah= is a workspace member and CI's Linux job runs =just check= (=cargo check --workspace=), so the arm is compiled there. The thing this bullet exists to establish — that the Unix arm is BUILT AND EXERCISED rather than merely written — is now directly OBSERVED on macOS (see the deliverable above), so it no longer rests on the CI inference. That the specific host is macOS and not Linux does not weaken it: the arm is =#[cfg(unix)]=. Running it also uncovered the =exited_child_output_remains_drainable_until_pty_closes= defect, which is exactly the class of bug an unexecuted =#[cfg]= arm hides and the reason this bullet was worth keeping open
 - [X] CI runs =cargo metadata --locked= and fails the build when it exits non-zero — =.github/workflows/ci.yml= gains a "Check Cargo.lock satisfies --locked" step calling =just check-cargo-lock=, ahead of the lint job; the prek hook =cargo-lock-is-locked= covers the same ground in =prek run --all-files=
 - [X] The test entry point rebuilds =ah-lib/dist=, proven by editing a source file and observing the E2E see the change without a manual build — proven exactly that way: =ah-lib/dist= was DELETED and =ah-lib/workflows/spec.ts= edited to emit =spec-status-M23-FRESHNESS-PROOF.js=; the run showed =SETUP PASS [54.900s] build-loop-driver=, =0 skipped=, and the test failing with the edited string in its output. After reverting the probe: =12 tests run: 12 passed, 0 skipped=
 
@@ -4991,9 +5043,49 @@ never been written at all.
 - M23's four =[-]= items: the =antigravity= tests on Linux, =ah-mux-ah='s
   =has_pty= Unix arm, and the ten-consecutive-run flake soak, which is a
   machine-time commitment rather than a fix.
+
+  THREE OF THE FOUR ARE NOW CLOSED, on the macOS host that succeeded the
+  Windows one: the =antigravity= tests (8 passed, EXIT=0 unpiped), the
+  =has_pty= arm (both tests run, not merely compiled), and the CI-builds
+  bullet that depended on it. Only the flake soak remains =[-]=, and it
+  is unchanged in character — still machine time, not a fix.
+
+  This is the one place where "re-measure on the new host rather than
+  assume" paid a dividend the plan did not anticipate. Running the
+  =has_pty= arm by SUBSTRING rather than by its two exact test names
+  also selected =exited_child_output_remains_drainable_until_pty_closes=,
+  which failed on macOS and turned out to be a real product defect in
+  =AhPane= (fixed in =f1f8f5b4a=). An item recorded as "blocked on an
+  environment" was therefore concealing a bug, not merely an
+  unobserved pass — worth remembering for the M13 entry above, which is
+  still recorded as having "nothing to write" once a Unix host compiles
+  it. That prediction is now less safe than it looks.
 - M7's markdown-lint gate: 17 MD047 findings, every one a git symlink
   materialised as text by this Windows checkout. The M7 target documents
-  themselves are clean.
+  themselves are clean. NOT YET RE-MEASURED on macOS, where a git
+  checkout materialises symlinks as symlinks; this is the likeliest of
+  the remaining entries to evaporate on its own.
+
+**** Found by the move to macOS, and not covered anywhere above
+Both surfaced while verifying the PTY work in =f1f8f5b4a=, both
+independently confirmed pre-existing by re-running each against HEAD's
+=pane.rs=, and both are =ah-tui= rather than =ah-mux-ah=:
+
+- *=test_click_to_open_drop_terminates_editor_and_detached_descendant=
+  fails because =setsid= does not exist on macOS* — not on the host and
+  not in the nix dev shell. The fixture script uses it to detach a
+  descendant; without it the descendant is never created and the
+  assertion at =click_to_open.rs:827= fails. Reproduced standalone:
+  =setsid: command not found=, =editor.pid= present, =ls.pid= absent.
+  Closes either by making the fixture detach portably or by adding
+  =setsid= to the dev shell — a decision, not a diagnosis.
+- *=pty_input_integration_crossterm_event_reader= TIMEOUTs at 240 s.*
+  Structurally unrelated to the pane work: the test file and its
+  =common.rs= contain zero references to =AhPane=, =ah_mux_ah= or the
+  compositor, and it builds its own =openpty= harness and hijacks
+  =STDIN_FILENO=. Undiagnosed. A 240 s timeout is either a real hang on
+  macOS or a fixture whose input never arrives, and telling those apart
+  is the whole of the work.
 
 **** Blocked on work that is honestly a milestone
 - *M22's four boxes.* Three 480s timeouts undiagnosed, no UNPROVEN
