@@ -257,7 +257,8 @@ export function validateGeneratedSpec(file: string, content: string): Conformanc
   const rules = SPEC_DOCUMENT_RULES[file];
   if (rules) {
     const text = headings(body).map(normalise);
-    const missing = (keyword: string) => !text.some(heading => heading.includes(normalise(keyword)));
+    const missing = (keyword: string) =>
+      !text.some(heading => heading.includes(normalise(keyword)));
     for (const keyword of rules.required) {
       if (missing(keyword)) {
         add(
@@ -603,7 +604,8 @@ export function validateFeatureCatalog(files: readonly CatalogFile[]): Conforman
     issues.push({
       rule: 'catalog/no-index',
       severity: 'error',
-      message: `the catalog has no ${FEATURE_INDEX_FILE}; it is the only place the discovery ` +
+      message:
+        `the catalog has no ${FEATURE_INDEX_FILE}; it is the only place the discovery ` +
         'sweep — providers asked, providers absent, contradictions carried — is recorded.',
     });
   }

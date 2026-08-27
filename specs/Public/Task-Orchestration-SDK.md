@@ -605,9 +605,9 @@ refuses a sub-session that carries a budget label; and `budget` sits
 beside `agent`, `model` and `executor` in the graph's forbidden node
 fields. The second matters as much as the first, because the daemon
 stamps the validated ceiling onto the task's own session labels — that
-is how it survives a restart without a second store, and it is why an
-unrefused spawn label would genuinely raise the budget rather than
-merely being ignored.
+is how it survives a restart without a second store, and it is why a
+spawn label that escaped refusal would genuinely raise the budget
+rather than merely being ignored.
 
 **Admission is checked before work starts, not after.** `spawnSession`
 and `ask` both consult `remaining - reserved` and return `429` with
@@ -621,7 +621,7 @@ is worse than no session, because someone has to work out which half.
 session ends. The scheduler reserves a per-role estimate on admission
 and settles the difference on completion.
 
-Admission is serialised per task, so two concurrent `spawnSession` calls
+Admission is serialized per task, so two concurrent `spawnSession` calls
 against a ceiling with room for one admit exactly one and the other takes
 the `429`. The lock is in-process: two daemons serving the same task can
 each admit against the same snapshot, over-admitting by at most one
@@ -751,7 +751,7 @@ narrower per-sub-session **tokens** remain a later refinement, but the
 and again at the API; the same implementer appending
 `deliverable_marked_done` succeeds; a `manager` caller succeeds for all.
 
-**What the gate is today: defence in depth, not a live boundary.** The
+**What the gate is today: defense in depth, not a live boundary.** The
 rule above is implemented and asserted at both layers, and it is
 currently unreachable in production, because **no production path mints
 a non-`manager` SDK token**. `POST /tasks/{id}/sdk-token` mints

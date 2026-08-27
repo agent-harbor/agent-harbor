@@ -310,11 +310,7 @@ function makeToPoint(text: string, starts: number[]): (offset: number) => Point 
  * Iterative on purpose: this walk must not reintroduce the depth problem the
  * driver above just removed.
  */
-function translatePositions(
-  nodes: any[],
-  base: number,
-  toPoint: (offset: number) => Point,
-): void {
+function translatePositions(nodes: any[], base: number, toPoint: (offset: number) => Point): void {
   const stack: any[] = [...nodes];
   while (stack.length > 0) {
     const node = stack.pop();
@@ -411,7 +407,10 @@ export function parse(text: string, options: Record<string, unknown> = {}): unkn
 
   const openSection = (section: any, index: number): void => {
     const level = section.level as number;
-    while (sectionStack.length > 0 && (sectionStack[sectionStack.length - 1].level as number) >= level) {
+    while (
+      sectionStack.length > 0 &&
+      (sectionStack[sectionStack.length - 1].level as number) >= level
+    ) {
       sectionStack.pop();
     }
     appendNode(section);

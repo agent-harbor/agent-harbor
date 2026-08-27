@@ -375,13 +375,13 @@ Document-level properties are placed in a `* Document` section at the top of the
 
 ### Milestone Properties
 
-| Property             | Required | Description                                                                                                                       |
-| -------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `:status:`           | Yes      | One of: `planned`, `in_progress`, `partially_completed`, `completed`, `blocked` (the alias `done` ≡ `completed` is also accepted) |
-| `:depends_on:`       | Yes      | Space-separated milestone IDs that must already be completed (empty string if no dependencies)                                    |
-| `:external_prereqs:` | No       | Space-separated references to external specs or initiatives that must already be green                                            |
+| Property             | Required | Description                                                                                                                                                                               |
+| -------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `:status:`           | Yes      | One of: `planned`, `in_progress`, `partially_completed`, `completed`, `blocked` (the alias `done` ≡ `completed` is also accepted)                                                         |
+| `:depends_on:`       | Yes      | Space-separated milestone IDs that must already be completed (empty string if no dependencies)                                                                                            |
+| `:external_prereqs:` | No       | Space-separated references to external specs or initiatives that must already be green                                                                                                    |
 | `:complexity:`       | No       | One of `small`, `medium`, `large`. Optional hint that drives `ah implement --milestone-strategy auto` and, through an operator-configured mapping, the TIER the work is given (see below) |
-| `:requires:`         | No       | Space- or comma-separated executor capabilities the milestone's work needs (`os.windows`, `gpu.metal`, …). See [Platform requirements](#platform-requirements-requires) |
+| `:requires:`         | No       | Space- or comma-separated executor capabilities the milestone's work needs (`os.windows`, `gpu.metal`, …). See [Platform requirements](#platform-requirements-requires)                   |
 
 The optional `:complexity:` property lets a plan author signal how much work a
 milestone represents so the executor can pick an inner implementation strategy

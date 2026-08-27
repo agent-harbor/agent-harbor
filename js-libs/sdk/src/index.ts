@@ -89,7 +89,6 @@ export interface SchemaViolation {
   message: string;
 }
 
-
 /**
  * A capability the work NEEDS, in the vocabulary the executor fleet already
  * advertises (Executor-Enrollment.md §"Capability advertisement").
@@ -241,13 +240,7 @@ export interface TaskGraph {
   schemas?: Record<string, JsonSchema>;
 }
 
-export type NodeStatus =
-  | 'pending'
-  | 'running'
-  | 'succeeded'
-  | 'failed'
-  | 'skipped'
-  | 'deferred';
+export type NodeStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'skipped' | 'deferred';
 
 export interface NodeState {
   id: string;
@@ -731,12 +724,12 @@ export class TaskOrchestrationSDK {
    * reason a barrier gets written.
    */
   parallel(nodes: readonly TaskGraphNode[], options?: { then?: TaskGraphNode }): TaskGraph {
-    const fanOut = nodes.map((node) => ({ ...node, dependsOn: node.dependsOn ?? [] }));
+    const fanOut = nodes.map(node => ({ ...node, dependsOn: node.dependsOn ?? [] }));
     const all: TaskGraphNode[] = [...fanOut];
     if (options?.then) {
       all.push({
         ...options.then,
-        dependsOn: options.then.dependsOn ?? fanOut.map((node) => node.id),
+        dependsOn: options.then.dependsOn ?? fanOut.map(node => node.id),
       });
     }
     return { nodes: all };
