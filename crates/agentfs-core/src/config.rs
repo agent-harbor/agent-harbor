@@ -156,6 +156,42 @@ fn default_case_sensitivity() -> CaseSensitivity {
     CaseSensitivity::Sensitive
 }
 
+/// The case policy a mount should use when it is serving **this host's**
+/// applications and the caller has no reason to want something else.
+///
+/// This is deliberately *not* `default_case_sensitivity()`.  `FsConfig`'s
+/// `Default`/serde default stays [`CaseSensitivity::Sensitive`] on every
+/// target, because flipping a shared default would silently change the
+/// semantics of every `FsConfig::default()` in the tree — including the
+/// Linux FUSE hosts, where case sensitivity is not a preference but a fact
+/// about ext4/btrfs/xfs.  Instead, the entry points that mount a filesystem
+/// *for the local OS's processes* call this and get the platform-correct
+/// answer in one place.
+///
+/// - **Windows → [`CaseSensitivity::InsensitivePreserving`].**
+///   `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.6 requires
+///   the shim and the AgentFS server to canonicalize consistently, and lists
+///   *"case-preserving but case-insensitive lookup"* among the Windows path
+///   forms that must be handled.  A case-sensitive Windows mount makes
+///   `git init` leave both `config` and `CoNfIg` in `.git`, and makes
+///   `stat LOWER.TXT` fail for a file created as `lower.txt`.
+/// - **Everything else → [`CaseSensitivity::Sensitive`].**  Linux
+///   filesystems genuinely are case-sensitive.  macOS is the one arguable
+///   case (default APFS is case-insensitive/preserving, and
+///   `specs/Public/AgentFS/AgentFS-FsKit-Adapter.md` says to default to
+///   case-insensitive-preserving there) — but its real mounts already opt in
+///   explicitly at their own entry points (`agentfs-ffi`'s `c_api`, and
+///   `agentfs-fskit-host`), so this function deliberately does not change
+///   behaviour for any other macOS consumer.  Widening it is a separate,
+///   macOS-verified change.
+pub fn default_case_sensitivity_for_host() -> CaseSensitivity {
+    if cfg!(windows) {
+        CaseSensitivity::InsensitivePreserving
+    } else {
+        CaseSensitivity::Sensitive
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -903,6 +939,45 @@ mod tests {
             "two same-named workspaces in different parents must not share \
              one upper layer — that would cross-contaminate their branches",
         );
+    }
+
+    /// The shared default must NOT be flipped per-platform: it is what
+    /// every `FsConfig::default()` in the tree inherits, including the Linux
+    /// FUSE hosts.  Windows-facing mounts opt in through
+    /// `default_case_sensitivity_for_host()` at their own entry points.
+    #[test]
+    fn fsconfig_default_case_sensitivity_is_sensitive_on_every_platform() {
+        assert!(matches!(
+            FsConfig::default().case_sensitivity,
+            CaseSensitivity::Sensitive
+        ));
+        assert!(matches!(
+            default_case_sensitivity(),
+            CaseSensitivity::Sensitive
+        ));
+        // The serde default must agree with the `Default` impl, or a partial
+        // JSON config silently means something different from an in-code one.
+        let parsed: FsConfig = serde_json::from_str("{}").expect("empty config parses");
+        assert!(matches!(
+            parsed.case_sensitivity,
+            CaseSensitivity::Sensitive
+        ));
+    }
+
+    /// Windows mounts must be case-preserving but case-insensitive
+    /// (`specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.6);
+    /// Linux filesystems genuinely are case-sensitive.
+    #[test]
+    fn host_case_sensitivity_is_insensitive_only_on_windows() {
+        let actual = default_case_sensitivity_for_host();
+        if cfg!(windows) {
+            assert!(
+                matches!(actual, CaseSensitivity::InsensitivePreserving),
+                "a Windows AgentFS mount that is case-sensitive leaves both                  `config` and `CoNfIg` in a freshly `git init`-ed `.git`"
+            );
+        } else {
+            assert!(matches!(actual, CaseSensitivity::Sensitive));
+        }
     }
 
     /// `specs/Public/AgentFS/Branch-Directory-Architecture.md` documents

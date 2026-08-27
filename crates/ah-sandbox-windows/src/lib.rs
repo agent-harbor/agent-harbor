@@ -227,6 +227,46 @@ pub struct WinFspOverlayDriveRedirect {
     pub overlay_target: String,
 }
 
+/// Fold Win32 forward slashes to the single separator the NT object
+/// manager understands.
+///
+/// Win32 accepts `/` and `\` interchangeably in every non-verbatim path
+/// — `CreateFileW("C:/Users/u/foo")` opens the same file as
+/// `CreateFileW(r"C:\Users\u\foo")`, because the Win32 layer normalizes
+/// before it hands the name to the kernel.  The **NT object namespace
+/// below it does not**: `\` is the only component separator there, and
+/// `/` is an ordinary character that is legal inside an object *name*.
+///
+/// So an NT path composed by pasting an un-normalized Win32 tail onto a
+/// device prefix — `\Device\HarddiskVolume5` + `/Users/u/branches/7` —
+/// is not "the branch root with odd slashes".  It names a single
+/// non-existent object literally called `/Users/u/branches/7` directly
+/// under the volume device.  Nothing resolves through it.
+///
+/// This is exactly how a forward-slash `AGENTFS_CONTROL_PATH` used to
+/// take down a sandboxed launch: the mount root, the exec path, and
+/// hence the branch root all inherited `/`, the drive-letter symbolic
+/// link in the child's private device map was created pointing at that
+/// unresolvable name, and the failure only surfaced three layers away
+/// as `STATUS_DLL_NOT_FOUND` (0xC0000135) when the loader could not
+/// read the child's own imports off the redirected drive.
+///
+/// Normalizing (rather than rejecting) is the right call *here*
+/// specifically because this function is the Win32 → NT boundary: the
+/// input is a legitimate Win32 path in a form Windows itself accepts
+/// and that shell/CI tooling produces naturally, and the separator
+/// meaning changes precisely at this call. Callers that hand an
+/// already-NT string straight to the device map get no second chance,
+/// which is why `device_map_per_process::validate_common` additionally
+/// *rejects* a `/` in an NT target outright — see that function.
+fn nt_separators(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains('/') {
+        std::borrow::Cow::Owned(s.replace('/', "\\"))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
 /// Convert a Win32 absolute path (e.g. `C:\Users\u\foo`) into the NT
 /// object-manager form (`\??\C:\Users\u\foo`) used as a symbolic-link
 /// target in per-process device maps.
@@ -234,8 +274,12 @@ pub struct WinFspOverlayDriveRedirect {
 /// Handles `\\?\` verbatim prefixes (preserved as the equivalent
 /// `\??\` form) and pre-stripped paths.  Returns the input unchanged
 /// if it already starts with `\??\`.
+///
+/// Forward slashes are folded to `\` — see [`nt_separators`] for why
+/// that is mandatory rather than cosmetic.
 pub fn nt_symbolic_link_target_for_win32_path(path: &std::path::Path) -> String {
     let s = path.to_string_lossy();
+    let s = nt_separators(&s);
     if s.starts_with(r"\??\") {
         return s.into_owned();
     }
@@ -267,8 +311,26 @@ pub fn nt_symbolic_link_target_for_win32_path(path: &std::path::Path) -> String 
 /// Falls back to the `\??\` form when the drive cannot be resolved
 /// (`QueryDosDeviceW` failure, UNC path, or a non-Windows build), which
 /// preserves the previous behavior rather than failing the launch.
+///
+/// Forward slashes in `path` are folded to `\` before the device prefix
+/// is pasted on — see [`nt_separators`].
 pub fn nt_device_target_for_win32_path(path: &std::path::Path) -> String {
-    let s = path.to_string_lossy();
+    nt_device_target_with_resolver(path, query_dos_device)
+}
+
+/// Pure composition core of [`nt_device_target_for_win32_path`], with the
+/// `QueryDosDeviceW` lookup injected so the string algebra can be tested
+/// on every platform (and without depending on which volume the test
+/// host happens to mount where).
+fn nt_device_target_with_resolver(
+    path: &std::path::Path,
+    resolve: impl Fn(&str) -> Option<String>,
+) -> String {
+    let raw = path.to_string_lossy();
+    // Normalize BEFORE any prefix stripping: `//?/C:/x` is a valid Win32
+    // spelling of the verbatim prefix, and would otherwise slip past the
+    // `\\?\` strip and be treated as a UNC-ish path with no drive letter.
+    let s = nt_separators(&raw);
     let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
     let trimmed = trimmed.strip_prefix(r"\??\").unwrap_or(trimmed);
     let bytes = trimmed.as_bytes();
@@ -277,7 +339,7 @@ pub fn nt_device_target_for_win32_path(path: &std::path::Path) -> String {
     }
     let drive = format!("{}:", (bytes[0] as char).to_ascii_uppercase());
     let rest = &trimmed[2..];
-    match query_dos_device(&drive) {
+    match resolve(&drive) {
         Some(device) => {
             let device = device.trim_end_matches('\\');
             format!("{device}{rest}")
@@ -1034,5 +1096,95 @@ mod nt_target_tests {
     fn already_nt_form_is_idempotent() {
         let s = nt_symbolic_link_target_for_win32_path(Path::new(r"\??\C:\Users\u\foo"));
         assert_eq!(s, r"\??\C:\Users\u\foo");
+    }
+
+    // ── Forward-slash normalization at the Win32 → NT boundary ──────
+    //
+    // Regression for the malformed device-map target that a forward-slash
+    // `AGENTFS_CONTROL_PATH` used to produce.  The `/` propagated from the
+    // control path through the mount root and exec path into the branch
+    // root, and the composed target came out as
+    // `\Device\HarddiskVolume5/Users/...`.  `/` is not a separator in the
+    // NT object namespace, so that string names a single non-existent
+    // object under the volume device; the drive redirect resolved to
+    // nothing and the sandboxed child died at image load with
+    // `STATUS_DLL_NOT_FOUND` (0xC0000135).
+    //
+    // These use a stubbed drive resolver so the exact composed string is
+    // asserted on every platform, rather than only where `QueryDosDeviceW`
+    // happens to return a particular volume.
+
+    use super::nt_device_target_with_resolver;
+
+    fn stub_volume(_drive: &str) -> Option<String> {
+        Some(r"\Device\HarddiskVolume5".to_string())
+    }
+
+    #[test]
+    fn device_target_folds_forward_slashes_to_nt_separators() {
+        let s = nt_device_target_with_resolver(Path::new("C:/Users/u/branches/7"), stub_volume);
+        assert_eq!(s, r"\Device\HarddiskVolume5\Users\u\branches\7");
+    }
+
+    #[test]
+    fn device_target_folds_mixed_separators() {
+        let s = nt_device_target_with_resolver(Path::new(r"C:\Users/u\branches/7"), stub_volume);
+        assert_eq!(s, r"\Device\HarddiskVolume5\Users\u\branches\7");
+    }
+
+    #[test]
+    fn device_target_backslash_form_is_unchanged() {
+        let s = nt_device_target_with_resolver(Path::new(r"C:\Users\u\branches\7"), stub_volume);
+        assert_eq!(s, r"\Device\HarddiskVolume5\Users\u\branches\7");
+    }
+
+    /// `//?/C:/x` is a legal Win32 spelling of the verbatim prefix.  It has
+    /// to be normalized *before* the `\\?\` strip, or the drive letter is
+    /// never recognised and the whole path silently degrades to the
+    /// self-referential `\??\` fallback form.
+    #[test]
+    fn device_target_normalizes_forward_slash_verbatim_prefix() {
+        let s = nt_device_target_with_resolver(Path::new("//?/C:/Users/u/branches/7"), stub_volume);
+        assert_eq!(s, r"\Device\HarddiskVolume5\Users\u\branches\7");
+    }
+
+    #[test]
+    fn device_target_fallback_form_also_folds_separators() {
+        // No drive resolution available → `\??\` fallback, which must be
+        // just as free of `/` as the device-absolute form.
+        let s = nt_device_target_with_resolver(Path::new("C:/Users/u/branches/7"), |_| None);
+        assert_eq!(s, r"\??\C:\Users\u\branches\7");
+    }
+
+    #[test]
+    fn symbolic_link_target_folds_forward_slashes() {
+        let s = nt_symbolic_link_target_for_win32_path(Path::new("C:/Users/u/foo"));
+        assert_eq!(s, r"\??\C:\Users\u\foo");
+    }
+
+    /// The two composition helpers are the only sanctioned way to build a
+    /// device-map target, and `device_map_per_process::validate_common`
+    /// rejects any target containing `/`.  Pin the contract between them
+    /// so the pair cannot drift apart.
+    #[test]
+    fn composed_targets_pass_device_map_validation() {
+        for raw in [
+            "C:/Users/u/branches/7",
+            r"C:\Users/u\branches/7",
+            "//?/C:/Users/u/branches/7",
+            r"\\?\C:\Users\u\branches\7",
+        ] {
+            for target in [
+                nt_device_target_with_resolver(Path::new(raw), stub_volume),
+                nt_symbolic_link_target_for_win32_path(Path::new(raw)),
+            ] {
+                assert!(
+                    !target.contains('/'),
+                    "composed NT target {target:?} (from {raw:?}) still contains a \
+                     forward slash; the object manager would treat it as part of an \
+                     object name rather than a separator"
+                );
+            }
+        }
     }
 }

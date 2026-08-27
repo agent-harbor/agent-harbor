@@ -879,6 +879,18 @@ impl FsCore {
         self.lower_fs.as_ref().is_some_and(|lower| lower.stat(path).is_ok())
     }
 
+    /// The configured directory-name comparison policy.
+    ///
+    /// Every name lookup, creation, removal and rename in the upper layer
+    /// goes through `crate::casefold` with this value, so the whole VFS
+    /// agrees on when two spellings denote one entry.  See
+    /// `specs/Public/AgentFS/AgentFS-Core.md` (`FsConfig::case_sensitivity`)
+    /// and `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.6.
+    #[inline]
+    fn case_sensitivity(&self) -> crate::config::CaseSensitivity {
+        self.config.case_sensitivity
+    }
+
     /// Check if a path is whiteout (deleted from lower layer) in the current branch.
     fn is_whiteout(&self, pid: &PID, path: &Path) -> bool {
         let branch_id = self.branch_for_process(pid);
@@ -892,9 +904,24 @@ impl FsCore {
     /// verbatim lets a removal recorded by `unlinkat` be missed by a later
     /// `fd_open`, resurrecting the lower entry. Normalize at the whiteout
     /// boundary so every consumer observes one path identity.
+    ///
+    /// Under `CaseSensitivity::InsensitivePreserving` the key is
+    /// additionally case-folded: `unlink("CoNfIg")` must hide the lower
+    /// layer's `config`, and a whiteout set keyed by the caller's exact
+    /// spelling would let the deleted entry keep showing up in `readdir`.
     fn whiteout_key(&self, path: &Path) -> PathBuf {
-        self.effective_vfs_path(path)
-            .unwrap_or_else(|_| Self::lexically_normalize_path(path))
+        let normalized = self
+            .effective_vfs_path(path)
+            .unwrap_or_else(|_| Self::lexically_normalize_path(path));
+        match self.case_sensitivity() {
+            crate::config::CaseSensitivity::Sensitive => normalized,
+            crate::config::CaseSensitivity::InsensitivePreserving => {
+                PathBuf::from(crate::casefold::fold_key(
+                    &normalized.to_string_lossy(),
+                    crate::config::CaseSensitivity::InsensitivePreserving,
+                ))
+            }
+        }
     }
 
     /// Check if a path is whiteout in a specific branch.
@@ -1015,6 +1042,8 @@ impl FsCore {
         path: &Path,
         entries: &mut HashMap<String, (DirEntry, Attributes)>,
     ) {
+        // NOTE: `entries` is keyed by `casefold::fold_key(name, cs)`; the
+        // owning `readdir_plus*` explains why.
         // Merge HostFs backstore (upper) children into an overlay directory
         // listing. This is required on every platform that uses the interpose
         // + HostFs backstore path: a directory can exist only in the lower
@@ -1065,7 +1094,10 @@ impl FsCore {
                 is_symlink: attrs.is_symlink,
                 len: attrs.len,
             };
-            entries.insert(name, (dir_entry, attrs));
+            entries.insert(
+                crate::casefold::fold_key(&name, self.case_sensitivity()),
+                (dir_entry, attrs),
+            );
         }
     }
 
@@ -1164,7 +1196,9 @@ impl FsCore {
             let nodes = self.nodes.lock().unwrap();
             if let Some(parent_node) = nodes.get(&parent_node_id) {
                 if let NodeKind::Directory { children } = &parent_node.kind {
-                    if let Some(existing_id) = children.get(&file_name).copied() {
+                    if let Some(existing_id) =
+                        crate::casefold::get(children, &file_name, self.case_sensitivity()).copied()
+                    {
                         let existing_is_dir = nodes
                             .get(&existing_id)
                             .map(|n| matches!(n.kind, NodeKind::Directory { .. }))
@@ -1238,10 +1272,14 @@ impl FsCore {
         self.nodes.lock().unwrap().insert(node_id, node);
 
         // Link into parent directory
+        let cs = self.case_sensitivity();
         let mut nodes = self.nodes.lock().unwrap();
         if let Some(parent_node) = nodes.get_mut(&parent_node_id) {
             if let NodeKind::Directory { children } = &mut parent_node.kind {
-                children.insert(file_name, node_id);
+                // Displace any differently-cased spelling of the same
+                // name rather than sitting next to it — see
+                // `crate::casefold::insert`.
+                crate::casefold::insert(children, file_name, node_id, cs);
             }
         }
 
@@ -2610,7 +2648,14 @@ impl FsCore {
                                     }
                                 }
                             }
-                            if let Some(child_id) = children.get(*comp) {
+                            // Case policy: `crate::casefold::get` is an exact
+                            // hash hit in `Sensitive` mode and on the common
+                            // same-spelling path in `InsensitivePreserving`
+                            // mode; only a differently-cased name pays for a
+                            // scan.  Spec: Local-Sandboxing-on-Windows.md §5.6.
+                            if let Some(child_id) =
+                                crate::casefold::get(children, comp, self.case_sensitivity())
+                            {
                                 if i == total - 1 {
                                     // Last component
                                     return Ok((
@@ -2939,7 +2984,8 @@ impl FsCore {
         // Ensure parent is a directory and the child doesn't exist
         match &mut parent_node.kind {
             NodeKind::Directory { children } => {
-                if children.contains_key(&internal_name) {
+                if crate::casefold::contains_key(children, &internal_name, self.case_sensitivity())
+                {
                     return Err(FsError::AlreadyExists);
                 }
             }
@@ -2993,7 +3039,9 @@ impl FsCore {
         let parent = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
         let child_id = match &parent.kind {
             NodeKind::Directory { children } => {
-                children.get(&internal_name).ok_or(FsError::NotFound).copied()?
+                crate::casefold::get(children, &internal_name, self.case_sensitivity())
+                    .ok_or(FsError::NotFound)
+                    .copied()?
             }
             _ => return Err(FsError::NotADirectory),
         };
@@ -3017,7 +3065,9 @@ impl FsCore {
         let parent = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
         let child_id = match &parent.kind {
             NodeKind::Directory { children } => {
-                children.get(&internal_name).ok_or(FsError::NotFound).copied()?
+                crate::casefold::get(children, &internal_name, self.case_sensitivity())
+                    .ok_or(FsError::NotFound)
+                    .copied()?
             }
             _ => return Err(FsError::NotADirectory),
         };
@@ -3794,7 +3844,9 @@ impl FsCore {
 
             match &node.kind {
                 NodeKind::Directory { children } => {
-                    if let Some(child_id) = children.get(component) {
+                    if let Some(child_id) =
+                        crate::casefold::get(children, component, self.case_sensitivity())
+                    {
                         current_node_id = *child_id;
                     } else {
                         // Component not found in overlay - check lower_fs
@@ -5519,7 +5571,13 @@ impl FsCore {
         child_id: NodeId,
     ) -> FsResult<()> {
         let mut nodes = self.nodes.lock().unwrap();
-        Self::link_child_into_parent_locked(&mut nodes, parent_id, child_name, child_id)
+        Self::link_child_into_parent_locked(
+            &mut nodes,
+            parent_id,
+            child_name,
+            child_id,
+            self.case_sensitivity(),
+        )
     }
 
     /// Lock-held variant of `link_child_into_parent`.  Used by `rename` so
@@ -5532,6 +5590,7 @@ impl FsCore {
         parent_id: NodeId,
         child_name: &str,
         child_id: NodeId,
+        cs: crate::config::CaseSensitivity,
     ) -> FsResult<()> {
         let child_is_dir = matches!(
             nodes.get(&child_id).map(|n| &n.kind),
@@ -5543,7 +5602,7 @@ impl FsCore {
         let NodeKind::Directory { children } = &mut parent_node.kind else {
             return Err(FsError::NotADirectory);
         };
-        if children.contains_key(child_name) {
+        if crate::casefold::contains_key(children, child_name, cs) {
             return Err(FsError::AlreadyExists);
         }
         children.insert(child_name.to_string(), child_id);
@@ -5560,7 +5619,12 @@ impl FsCore {
 
     fn unlink_child_from_parent(&self, parent_id: NodeId, child_name: &str) {
         let mut nodes = self.nodes.lock().unwrap();
-        Self::unlink_child_from_parent_locked(&mut nodes, parent_id, child_name);
+        Self::unlink_child_from_parent_locked(
+            &mut nodes,
+            parent_id,
+            child_name,
+            self.case_sensitivity(),
+        );
     }
 
     /// Lock-held variant — see `link_child_into_parent_locked` for the
@@ -5571,11 +5635,12 @@ impl FsCore {
         nodes: &mut HashMap<NodeId, Node>,
         parent_id: NodeId,
         child_name: &str,
+        cs: crate::config::CaseSensitivity,
     ) -> Option<NodeId> {
         let removed_child = {
             let parent_node = nodes.get_mut(&parent_id)?;
             if let NodeKind::Directory { children } = &mut parent_node.kind {
-                if let Some(child_id) = children.remove(child_name) {
+                if let Some(child_id) = crate::casefold::remove(children, child_name, cs) {
                     let (sec, nsec) = Self::current_time_components();
                     parent_node.times.mtime = sec;
                     parent_node.times.mtime_nsec = nsec;
@@ -5631,6 +5696,7 @@ impl FsCore {
         dst_name: &str,
         child_id: NodeId,
     ) -> FsResult<Option<NodeId>> {
+        let cs = self.case_sensitivity();
         let mut nodes = self.nodes.lock().unwrap();
 
         // Validate destination parent is a directory.
@@ -5649,7 +5715,9 @@ impl FsCore {
         // having to roll back a partial move.
         let src_ok = match nodes.get(&src_parent) {
             Some(p) => match &p.kind {
-                NodeKind::Directory { children } => children.get(src_name) == Some(&child_id),
+                NodeKind::Directory { children } => {
+                    crate::casefold::get(children, src_name, cs) == Some(&child_id)
+                }
                 _ => false,
             },
             None => false,
@@ -5658,17 +5726,44 @@ impl FsCore {
             return Err(FsError::NotFound);
         }
 
+        let (sec, nsec) = Self::current_time_components();
+
+        // Same directory, same entry, different spelling — a case-change
+        // rename under `InsensitivePreserving`.  This MUST be a re-key, not
+        // the insert-then-remove pair below: that pair would insert
+        // `dst_name`, then have the case-insensitive `remove(src_name)` match
+        // the entry it had just inserted and delete it, losing the file —
+        // while simultaneously reporting `child_id` itself as the "displaced"
+        // node for the caller to unlink.  Nothing is displaced here, hence
+        // `Ok(None)`.
+        if src_parent == dst_parent && crate::casefold::names_equal(src_name, dst_name, cs) {
+            let parent = nodes.get_mut(&dst_parent).expect("dst_parent existence rechecked above");
+            let NodeKind::Directory { children } = &mut parent.kind else {
+                return Err(FsError::NotADirectory);
+            };
+            crate::casefold::remove(children, src_name, cs);
+            children.insert(dst_name.to_string(), child_id);
+            parent.times.mtime = sec;
+            parent.times.mtime_nsec = nsec;
+            parent.times.ctime = sec;
+            parent.times.ctime_nsec = nsec;
+            return Ok(None);
+        }
+
         // Single-step swap inside the destination's children map.  Using
         // `HashMap::insert` returns the displaced entry (if any) atomically
         // under the same lock, so external observers see either the old
         // destination or the new destination — never neither.
-        let (sec, nsec) = Self::current_time_components();
         let displaced = {
             let parent = nodes.get_mut(&dst_parent).expect("dst_parent existence rechecked above");
             let NodeKind::Directory { children } = &mut parent.kind else {
                 return Err(FsError::NotADirectory);
             };
-            let displaced = children.insert(dst_name.to_string(), child_id);
+            // `casefold::insert` also evicts a differently-cased
+            // spelling of `dst_name`, so renaming `a.txt` onto an
+            // existing `A.TXT` replaces it instead of producing two
+            // entries that both claim the same name.
+            let displaced = crate::casefold::insert(children, dst_name.to_string(), child_id, cs);
             parent.times.mtime = sec;
             parent.times.mtime_nsec = nsec;
             parent.times.ctime = sec;
@@ -5688,7 +5783,7 @@ impl FsCore {
             let NodeKind::Directory { children } = &mut parent.kind else {
                 return Err(FsError::NotADirectory);
             };
-            let removed = children.remove(src_name);
+            let removed = crate::casefold::remove(children, src_name, cs);
             parent.times.mtime = sec;
             parent.times.mtime_nsec = nsec;
             parent.times.ctime = sec;
@@ -5826,7 +5921,7 @@ impl FsCore {
             let nodes = self.nodes.lock().unwrap();
             let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
             if let NodeKind::Directory { children } = &parent_node.kind {
-                if children.contains_key(name) {
+                if crate::casefold::contains_key(children, name, self.case_sensitivity()) {
                     return Err(FsError::AlreadyExists);
                 }
             } else {
@@ -5897,7 +5992,7 @@ impl FsCore {
 
         match &parent_node.kind {
             NodeKind::Directory { children } => {
-                if children.contains_key(parent_name) {
+                if crate::casefold::contains_key(children, parent_name, self.case_sensitivity()) {
                     return Err(FsError::AlreadyExists);
                 }
             }
@@ -5976,7 +6071,7 @@ impl FsCore {
 
         match &parent_node.kind {
             NodeKind::Directory { children } => {
-                if children.contains_key(parent_name) {
+                if crate::casefold::contains_key(children, parent_name, self.case_sensitivity()) {
                     return Err(FsError::AlreadyExists);
                 }
             }
@@ -7134,9 +7229,11 @@ impl FsCore {
                                         if let NodeKind::Directory { children } =
                                             &mut parent_node.kind
                                         {
-                                            children.insert(
+                                            crate::casefold::insert(
+                                                children,
                                                 file_name.to_string_lossy().to_string(),
                                                 file_node_id,
+                                                self.case_sensitivity(),
                                             );
                                         } else {
                                             return Err("Parent is not a directory".to_string());
@@ -8973,7 +9070,7 @@ impl FsCore {
 
         match &parent_node.kind {
             NodeKind::Directory { children } => {
-                if children.contains_key(dir_name) {
+                if crate::casefold::contains_key(children, dir_name, self.case_sensitivity()) {
                     return Err(FsError::AlreadyExists);
                 }
             }
@@ -9129,7 +9226,7 @@ impl FsCore {
 
         match &parent_node.kind {
             NodeKind::Directory { children } => {
-                if children.contains_key(dir_name) {
+                if crate::casefold::contains_key(children, dir_name, self.case_sensitivity()) {
                     return Err(FsError::AlreadyExists);
                 }
             }
@@ -9311,6 +9408,8 @@ impl FsCore {
         if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
             if let Some(lower_fs) = &self.lower_fs {
                 let lower_entries = lower_fs.readdir(path)?;
+                // See `readdir_plus_overlay` for why the key is folded.
+                let cs = self.case_sensitivity();
                 let mut entries = HashMap::new();
                 for entry in lower_entries {
                     let entry_path = path.join(&entry.name);
@@ -9319,7 +9418,7 @@ impl FsCore {
                         continue;
                     }
                     if let Ok(attrs) = lower_fs.stat(&entry_path) {
-                        entries.insert(entry.name.clone(), (entry, attrs));
+                        entries.insert(crate::casefold::fold_key(&entry.name, cs), (entry, attrs));
                     }
                 }
                 self.merge_backstore_dir_entries(pid, path, &mut entries);
@@ -9402,6 +9501,14 @@ impl FsCore {
         upper_children: &HashMap<String, NodeId>,
         nodes: &HashMap<NodeId, Node>,
     ) -> FsResult<Vec<(DirEntry, Attributes)>> {
+        // Keyed by `casefold::fold_key`, NOT by the raw name: "upper shadows
+        // lower" has to hold under the configured case policy.  With an
+        // exact-name key under `InsensitivePreserving`, a `config` in the
+        // lower layer and a `CoNfIg` written into the upper layer both
+        // survive the merge and the directory lists one file twice — the
+        // `git init` symptom.  Each value keeps the winning entry's own
+        // `DirEntry.name`, which is the case-*preserving* half.
+        let cs = self.case_sensitivity();
         let mut entries = HashMap::new();
 
         // Add lower entries first (if any), skipping whiteouts
@@ -9414,7 +9521,7 @@ impl FsCore {
                         continue;
                     }
                     if let Ok(attrs) = lower_fs.stat(&entry_path) {
-                        entries.insert(entry.name.clone(), (entry, attrs));
+                        entries.insert(crate::casefold::fold_key(&entry.name, cs), (entry, attrs));
                     }
                 }
             }
@@ -9470,7 +9577,7 @@ impl FsCore {
                     mode_bits: child_node.mode,
                 };
 
-                entries.insert(name.clone(), (dir_entry, attributes));
+                entries.insert(crate::casefold::fold_key(name, cs), (dir_entry, attributes));
             }
         }
 
@@ -10275,7 +10382,12 @@ impl FsCore {
             let mut nodes = self.nodes.lock().unwrap();
             if let Some(parent_node) = nodes.get_mut(&dst_parent_id) {
                 if let NodeKind::Directory { children } = &mut parent_node.kind {
-                    children.insert(dst_name.to_string(), dst_node_id);
+                    crate::casefold::insert(
+                        children,
+                        dst_name.to_string(),
+                        dst_node_id,
+                        self.case_sensitivity(),
+                    );
                 }
             }
         }
@@ -12363,15 +12475,33 @@ impl FsCore {
             return Err(FsError::InvalidArgument);
         }
 
-        let (_dest_id, dest_node) = match self.resolve_path(pid, new) {
-            Ok((id, _)) => {
-                if id == src_id {
-                    return Ok(());
+        // A *case-change* rename: same directory, same entry, different
+        // spelling (`git mv README.md Readme.md`).  Under
+        // `CaseSensitivity::InsensitivePreserving` the destination resolves
+        // to the source node, and the `id == src_id` arm below would take
+        // that for a self-rename and silently do nothing.  But "preserving"
+        // means the stored spelling is user-visible, so a case-only rename
+        // has to actually rewrite it — that is the entire point of the
+        // mode.  There is also nothing to displace: by construction the
+        // directory cannot already hold a second entry that folds to the
+        // same name.
+        let case_only_rename = src_parent_id == dst_parent_id
+            && src_name != new_name
+            && crate::casefold::names_equal(&src_name, &new_name, self.case_sensitivity());
+
+        let (_dest_id, dest_node) = if case_only_rename {
+            (None, None)
+        } else {
+            match self.resolve_path(pid, new) {
+                Ok((id, _)) => {
+                    if id == src_id {
+                        return Ok(());
+                    }
+                    (Some(id), Some(self.get_node_clone(id)?))
                 }
-                (Some(id), Some(self.get_node_clone(id)?))
+                Err(FsError::NotFound) => (None, None),
+                Err(e) => return Err(e),
             }
-            Err(FsError::NotFound) => (None, None),
-            Err(e) => return Err(e),
         };
 
         if let Some(dest_node) = &dest_node {
@@ -12521,7 +12651,8 @@ impl FsCore {
         if let Some(parent_node) = nodes.get(&parent_id) {
             match &parent_node.kind {
                 NodeKind::Directory { children } => {
-                    if children.contains_key(&link_name) {
+                    if crate::casefold::contains_key(children, &link_name, self.case_sensitivity())
+                    {
                         return Err(FsError::AlreadyExists);
                     }
                 }
@@ -13544,6 +13675,14 @@ impl FsCore {
         upper_children: &HashMap<String, NodeId>,
         nodes: &HashMap<NodeId, Node>,
     ) -> FsResult<Vec<(DirEntry, Attributes)>> {
+        // Keyed by `casefold::fold_key`, NOT by the raw name: "upper shadows
+        // lower" has to hold under the configured case policy.  With an
+        // exact-name key under `InsensitivePreserving`, a `config` in the
+        // lower layer and a `CoNfIg` written into the upper layer both
+        // survive the merge and the directory lists one file twice — the
+        // `git init` symptom.  Each value keeps the winning entry's own
+        // `DirEntry.name`, which is the case-*preserving* half.
+        let cs = self.case_sensitivity();
         let mut entries: HashMap<String, (DirEntry, Attributes)> = HashMap::new();
 
         if let Some(lower_fs) = &self.lower_fs {
@@ -13554,7 +13693,7 @@ impl FsCore {
                         continue;
                     }
                     if let Ok(attrs) = lower_fs.stat(&entry_path) {
-                        entries.insert(entry.name.clone(), (entry, attrs));
+                        entries.insert(crate::casefold::fold_key(&entry.name, cs), (entry, attrs));
                     }
                 }
             }
@@ -13603,7 +13742,7 @@ impl FsCore {
                     },
                     mode_bits: child_node.mode,
                 };
-                entries.insert(name.clone(), (dir_entry, attributes));
+                entries.insert(crate::casefold::fold_key(name, cs), (dir_entry, attributes));
             }
         }
 

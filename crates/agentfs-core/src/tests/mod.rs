@@ -7,6 +7,8 @@ use crate::config::{BackstoreMode, CopyUpMode, InterposeConfig, OverlayConfig};
 #[cfg(unix)]
 mod unix;
 
+mod case_sensitivity;
+
 fn test_core() -> FsCore {
     let config = FsConfig {
         case_sensitivity: CaseSensitivity::Sensitive,

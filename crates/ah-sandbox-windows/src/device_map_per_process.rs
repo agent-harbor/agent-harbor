@@ -274,6 +274,34 @@ fn validate_common(
             "target must be a non-empty NT object path without NUL bytes".to_string(),
         ));
     }
+    // `/` is NOT a component separator in the NT object namespace — it is
+    // an ordinary character that is legal inside an object *name*.  A
+    // target such as `\Device\HarddiskVolume5/Users/u/branches/7`
+    // therefore names one non-existent object literally called
+    // `/Users/u/branches/7` under the volume device, and
+    // `NtCreateSymbolicLinkObject` happily accepts it: the failure only
+    // surfaces later, and far away, as the child's image loader failing
+    // to read its own imports off the redirected drive
+    // (`STATUS_DLL_NOT_FOUND`, 0xC0000135).
+    //
+    // Every in-tree composition site now folds separators at the Win32 →
+    // NT boundary (`nt_device_target_for_win32_path` /
+    // `nt_symbolic_link_target_for_win32_path`, see
+    // `crate::nt_separators`).  This check is the backstop that makes a
+    // future site which forgets to do so fail *here*, naming the exact
+    // malformed target, instead of three layers away.  Normalizing
+    // silently at this point would be wrong: by the time a string is
+    // typed as an NT object path the caller has already asserted it is
+    // one, and a `/` means their composition is broken.
+    if target.contains('/') {
+        return Err(DeviceMapError::InvalidInput(format!(
+            "target '{target}' contains a forward slash; the NT object namespace \
+             separates components with '\\' only, so '/' would be taken as part of \
+             an object name and the redirect would resolve to nothing. Compose NT \
+             targets with nt_device_target_for_win32_path()/\
+             nt_symbolic_link_target_for_win32_path(), which fold Win32 '/' to '\\'"
+        )));
+    }
     validate_drive(drive)
 }
 
@@ -1007,6 +1035,50 @@ mod tests {
             Err(err) => err,
         };
         assert!(err.blocked_message().contains("path separators"));
+    }
+
+    /// Regression: a device-map target carrying Win32 forward slashes must
+    /// be rejected at composition time, not accepted and left to fail three
+    /// layers away.
+    ///
+    /// `/` is not a component separator in the NT object namespace, so
+    /// `\Device\HarddiskVolume5/Users/u/branches/7` names one non-existent
+    /// object called `/Users/u/branches/7` under the volume device.
+    /// `NtCreateSymbolicLinkObject` accepts it, the launch appears to
+    /// succeed, and the child dies at image load with
+    /// `STATUS_DLL_NOT_FOUND` (0xC0000135) because the loader cannot read
+    /// its own imports through the redirected drive.  The trigger in the
+    /// field was a forward-slash `AGENTFS_CONTROL_PATH`, whose separators
+    /// propagated through mount root → exec path → branch root.
+    #[test]
+    fn rejects_nt_target_with_forward_slashes() {
+        let malformed = r"\Device\HarddiskVolume5/Users/u/branches/7";
+        let err = match validate_common(4242, r"\??\ah-sandbox-test", "D:", malformed) {
+            Ok(()) => panic!(
+                "device-map target {malformed} was accepted; the NT object manager \
+                 would resolve it to a single non-existent object name"
+            ),
+            Err(err) => err,
+        };
+        let msg = err.blocked_message();
+        assert!(
+            msg.contains("forward slash"),
+            "error should name the defect; got: {msg}"
+        );
+        assert!(
+            msg.contains(malformed),
+            "error should quote the offending target so the composition site is \
+             identifiable; got: {msg}"
+        );
+
+        // The well-formed spelling of the same path stays accepted.
+        validate_common(
+            4242,
+            r"\??\ah-sandbox-test",
+            "D:",
+            r"\Device\HarddiskVolume5\Users\u\branches\7",
+        )
+        .expect("backslash-separated NT target must remain valid");
     }
 
     #[test]

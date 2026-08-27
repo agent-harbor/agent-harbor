@@ -859,6 +859,118 @@ fn windows_sandbox_agentfs_auto_does_not_leak_writes() {
     assert_sandbox_does_not_leak("agentfs");
 }
 
+/// A Windows AgentFS mount must be **case-preserving but case-insensitive**.
+///
+/// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.6 requires the
+/// shim and the AgentFS server to canonicalize path forms consistently, and
+/// lists "case-preserving but case-insensitive lookup" among the Windows path
+/// forms that must be handled — alongside 8.3 short names and alternate data
+/// streams.
+///
+/// This is the end-to-end reproducer for a defect that lived entirely in
+/// `agentfs_core`: `FsConfig::case_sensitivity` was set to
+/// `InsensitivePreserving` by every Windows entry point and read by *nothing*,
+/// so the mount behaved case-sensitively. The two user-visible symptoms are
+/// asserted directly below:
+///
+///  1. `stat LOWER.TXT` failing for a file created as `lower.txt` — every
+///     Windows program assumes this works;
+///  2. a freshly `git init`-ed `.git` listing **both** `config` and `CoNfIg`
+///     after something writes the second spelling, which no real Windows
+///     filesystem can produce.
+///
+/// The probe deliberately writes into the *upper* layer (the sandbox's own
+/// branch) rather than pre-seeding files on the host: a host-seeded file
+/// would be found case-insensitively by NTFS itself through the overlay's
+/// lower layer, and the assertion would pass without AgentFS doing anything.
+fn assert_mount_is_case_insensitive_preserving(provider: &str) {
+    let Some(control_path) = resolve_agentfs_control_path() else {
+        tracing::warn!(
+            "[skip] AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
+             or start `agentfs-winfsp-host Z:` before running this test."
+        );
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+
+    // `count_config` folds case in the shell so the *count* is a property of
+    // the directory, not of the spelling we happen to ask for.  `|| true`
+    // keeps `grep -c`'s "no match => exit 1" from tripping `pipefail`.
+    let bash_cmd = "set -euo pipefail\n\
+         git init -q caserepo\n\
+         count_config() { ls -1 caserepo/.git | tr 'A-Z' 'a-z' | grep -c '^config$' || true; }\n\
+         printf 'x' > caserepo/lower.txt\n\
+         if test -f caserepo/LOWER.TXT; then echo CASE_LOOKUP_OK; else echo CASE_LOOKUP_FAIL; fi\n\
+         echo \"CONFIG_BEFORE=$(count_config)\"\n\
+         printf '\\n' >> caserepo/.git/CoNfIg\n\
+         echo \"CONFIG_AFTER=$(count_config)\"\n\
+         if ls -1 caserepo/.git | grep -q '^config$'; then echo CASE_PRESERVED; \
+         else echo CASE_CLOBBERED; fi\n\
+         echo CASE_PROBE_DONE"
+        .to_string();
+
+    let (rc, stdout, stderr) =
+        run_sandbox(&ah, workspace.path(), provider, &bash_cmd, &control_path);
+    let log_path = write_sandbox_capture_log(
+        &format!("case_insensitive_{}", provider.replace('-', "_")),
+        &stdout,
+        &stderr,
+    );
+    let log_size = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+    let ctx = format!(
+        "provider = {provider}. Full capture: {} ({log_size} bytes).\n\
+         stdout:\n{stdout}\nstderr:\n{stderr}",
+        log_path.display()
+    );
+
+    assert_eq!(
+        rc, 0,
+        "case-sensitivity probe exited non-zero ({rc}). {ctx}"
+    );
+    assert!(
+        stdout.contains("CASE_PROBE_DONE"),
+        "case-sensitivity probe did not run to completion. {ctx}"
+    );
+
+    assert!(
+        stdout.contains("CASE_LOOKUP_OK"),
+        "`test -f caserepo/LOWER.TXT` failed for a file created as \
+         `caserepo/lower.txt`. The AgentFS mount is behaving case-SENSITIVELY, \
+         which Local-Sandboxing-on-Windows.md §5.6 forbids and which no Windows \
+         program expects. {ctx}"
+    );
+
+    assert!(
+        stdout.contains("CONFIG_BEFORE=1"),
+        "`git init` did not produce exactly one `config` entry in `.git`. {ctx}"
+    );
+    assert!(
+        stdout.contains("CONFIG_AFTER=1"),
+        "appending to `.git/CoNfIg` added a SECOND `config` entry to the \
+         directory listing. A case-insensitive filesystem must route `CoNfIg` \
+         to the existing `config`; a real NTFS volume cannot hold both. {ctx}"
+    );
+
+    assert!(
+        stdout.contains("CASE_PRESERVED"),
+        "the `.git` listing no longer contains the original `config` spelling. \
+         The mode is case-PRESERVING: writing through `CoNfIg` must reach the \
+         existing entry without renaming it. {ctx}"
+    );
+}
+
+#[test]
+fn windows_sandbox_agentfs_auto_mount_is_case_insensitive_preserving() {
+    assert_mount_is_case_insensitive_preserving("agentfs");
+}
+
+#[test]
+fn windows_sandbox_agentfs_interpose_mount_is_case_insensitive_preserving() {
+    assert_mount_is_case_insensitive_preserving("agentfs-interpose");
+}
+
 // ── CLI-level counterparts to helper-based e2e tests ────────────────
 //
 // The tests below mirror the *filesystem-isolation* properties asserted
