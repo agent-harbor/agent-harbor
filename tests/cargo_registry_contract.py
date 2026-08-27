@@ -2,7 +2,7 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Executable contract for the shared crates.io Cargo lock policy."""
+"""Executable contract for the workspace Rust archive-fetching policy."""
 
 from __future__ import annotations
 
@@ -10,16 +10,22 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
+import sys
 import tempfile
+import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = ROOT / "nix/packages.nix"
-POLICY = ROOT / "nix/workspace-cargo-lock.nix"
-LOCK = ROOT / "flake.lock"
+LOCK_POLICY = ROOT / "nix/workspace-cargo-lock.nix"
+RUST_PLATFORM = ROOT / "nix/workspace-rust-platform.nix"
+WORKSPACE_LOCK = ROOT / "Cargo.lock"
+FLAKE_LOCK = ROOT / "flake.lock"
 JUSTFILE = ROOT / "Justfile"
 CI_WORKFLOW = ROOT / ".github/workflows/ci.yml"
 
@@ -27,14 +33,38 @@ CRATE_NAME = "dockerfile-parser"
 CRATE_VERSION = "0.9.0"
 CRATE_CHECKSUM = "aa53f9cb1532d7d7c19e269848ede84d7c80d59264c658469f0051a1d88c2780"
 REGISTRY_INDEX = "https://github.com/rust-lang/crates.io-index"
-STATIC_BASE = "https://static.crates.io/crates"
-API_BASE = "https://crates.io/api/v1/crates"
-STATIC_URL = f"{STATIC_BASE}/{CRATE_NAME}/{CRATE_VERSION}/download"
-API_URL = f"{API_BASE}/{CRATE_NAME}/{CRATE_VERSION}/download"
+API_PREFIX = "https://crates.io/api/v1/crates/"
+STATIC_PREFIX = "https://static.crates.io/crates/"
+API_URL = f"{API_PREFIX}{CRATE_NAME}/{CRATE_VERSION}/download"
+STATIC_URL = f"{STATIC_PREFIX}{CRATE_NAME}/{CRATE_VERSION}/download"
+PASSTHROUGH_URL = "https://example.invalid/not-a-crates-io-api/archive.tar.gz"
+PROBE_CHECKSUM = "11" * 32
+PROBE_PLATFORMS = ["x86_64-linux", "aarch64-darwin"]
+
+EXPECTED_GIT_HASHES = {
+    "agent-client-protocol-0.4.7": "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=",
+    "detours-rs-0.2.0": "sha256-q3imMpjXKVRw17mzYB4s0lBtZpFwfoU5GobQdGNZJRs=",
+    "fuser-0.16.0": "sha256-zZplfN9wwBaxrwhrUmDR8RarW7fFpopvMdyv5GCowNY=",
+    "sqlx-core-0.8.0": "sha256-HRYwLdNfuRoaQJrXlKZyvjV5aK+LD0ffhxrT2Bu/tvM=",
+    "tui-textarea-0.7.0": "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=",
+    "vt100-0.16.2": "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=",
+    "winfsp-sys-0.12.1+winfsp-2.1": "sha256-VOLbODev2ccxklcip7uWycs9Uaqr7D/tXl45ipUliH0=",
+}
 
 
 class ContractError(RuntimeError):
-    """The Cargo registry policy stopped satisfying its executable contract."""
+    """The workspace Rust archive policy stopped satisfying its contract."""
+
+
+@dataclass(frozen=True)
+class SourceFiles:
+    """All source documents that connect the policy to packages and CI."""
+
+    packages: str
+    lock_policy: str
+    rust_platform: str
+    justfile: str
+    workflow: str
 
 
 def require(condition: bool, message: str) -> None:
@@ -46,25 +76,49 @@ def read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def validate_source_contract() -> None:
-    """Require one shared policy and exactly the existing 21 consumers."""
-
-    packages = read(PACKAGES)
-    build_rust_package = re.compile(
-        r"(?:pkgs|staticPkgs)\.rustPlatform\.buildRustPackage\s+rec\s*\{"
+def repository_sources() -> SourceFiles:
+    return SourceFiles(
+        packages=read(PACKAGES),
+        lock_policy=read(LOCK_POLICY),
+        rust_platform=read(RUST_PLATFORM),
+        justfile=read(JUSTFILE),
+        workflow=read(CI_WORKFLOW),
     )
-    build_starts = [match.start() for match in build_rust_package.finditer(packages)]
+
+
+def replace_once(source: str, old: str, new: str, mutation: str) -> str:
+    require(source.count(old) == 1, f"{mutation} mutation fixture is not unique")
+    return source.replace(old, new, 1)
+
+
+def validate_source_contract(sources: SourceFiles) -> None:
+    """Require the exact shared builder at all existing Rust consumers."""
+
+    packages = sources.packages
+    native_build = re.compile(r"workspaceRustPlatform\.buildRustPackage\s+rec\s*\{")
+    static_build = re.compile(
+        r"workspaceStaticRustPlatform\.buildRustPackage\s+rec\s*\{"
+    )
+    build_starts = sorted(
+        match.start()
+        for pattern in (native_build, static_build)
+        for match in pattern.finditer(packages)
+    )
+    require(len(native_build.findall(packages)) == 16, "native builder count changed")
+    require(len(static_build.findall(packages)) == 5, "static builder count changed")
     require(
         len(build_starts) == 21,
-        "nix/packages.nix must have exactly 21 workspace buildRustPackage calls",
+        "nix/packages.nix must retain exactly 21 workspace Rust packages",
     )
     require(
-        packages.count("cargoLock = workspaceCargoLock;") == 21,
-        "nix/packages.nix must have exactly 21 workspaceCargoLock consumers",
+        "pkgs.rustPlatform.buildRustPackage" not in packages
+        and "staticPkgs.rustPlatform.buildRustPackage" not in packages,
+        "a Rust package bypasses the workspace builder",
     )
     require(
-        packages.count("cargoLock =") == 21,
-        "nix/packages.nix must not retain another Cargo lock policy",
+        packages.count("cargoLock = workspaceCargoLock;") == 21
+        and packages.count("cargoLock =") == 21,
+        "all 21 Rust packages must use only the shared Cargo.lock policy",
     )
     for index, start in enumerate(build_starts):
         end = (
@@ -72,78 +126,212 @@ def validate_source_contract() -> None:
         )
         require(
             packages[start:end].count("cargoLock = workspaceCargoLock;") == 1,
-            f"workspace buildRustPackage consumer {index + 1} must use the shared policy exactly once",
+            f"workspace Rust package {index + 1} must use the lock policy once",
         )
+
     require(
         packages.count("workspaceCargoLock = import ./workspace-cargo-lock.nix {") == 1,
-        "nix/packages.nix must define the shared Cargo lock policy exactly once",
+        "packages must import the workspace lock policy exactly once",
+    )
+    native_platform = """workspaceRustPlatform = import ./workspace-rust-platform.nix {
+        inherit lib;
+        inherit (pkgs) rustPlatform fetchurl;
+      };"""
+    static_platform = """workspaceStaticRustPlatform = import ./workspace-rust-platform.nix {
+        inherit lib;
+        inherit (pkgs.pkgsStatic) rustPlatform;
+        inherit (pkgs.pkgsStatic.buildPackages) fetchurl;
+      };"""
+    require(
+        packages.count(native_platform) == 1,
+        "packages must inject the native Rust platform and native fetchurl exactly once",
+    )
+    require(
+        packages.count(static_platform) == 1,
+        "packages must inject the static Rust platform and its build-platform fetchurl exactly once",
     )
     require(
         packages.count("lockFile = ../Cargo.lock;") == 1
         and packages.count("outputHashes = gitDepHashes;") == 1,
-        "shared policy import must preserve Cargo.lock and every git dependency hash",
+        "workspace policy must preserve Cargo.lock and all git output hashes",
     )
-    duplicate_inline_lock = re.compile(
-        r"cargoLock\s*=\s*\{\s*lockFile\s*=\s*\.\./Cargo\.lock;"
-        r"\s*outputHashes\s*=\s*gitDepHashes;\s*\};",
-        re.MULTILINE,
+    git_hash_block = re.search(
+        r"gitDepHashes = \{(?P<body>.*?)\n\s*\};\n\n\s*# Keep all workspace",
+        packages,
+        re.DOTALL,
+    )
+    require(git_hash_block is not None, "git dependency hash block is missing")
+    parsed_hashes = dict(
+        re.findall(r'"([^"]+)"\s*=\s*"([^"]+)";', git_hash_block.group("body"))
     )
     require(
-        duplicate_inline_lock.search(packages) is None,
-        "nix/packages.nix restored a duplicate inline Cargo lock policy",
+        parsed_hashes == EXPECTED_GIT_HASHES,
+        "the exact seven workspace git output hashes changed",
     )
 
-    policy = read(POLICY)
+    lock_policy = sources.lock_policy
     require(
-        policy.count(f'"{REGISTRY_INDEX}" = "{STATIC_BASE}";') == 1,
-        "workspace policy must override crates.io with the static CDN exactly once",
+        lock_policy.count("inherit lockFile outputHashes;") == 1,
+        "lock policy must preserve its lock file and git hashes",
     )
     require(
-        policy.count("inherit lockFile outputHashes;") == 1,
-        "workspace policy must preserve its lock file and git output hashes",
+        re.search(r"\bextraRegistries\s*=", lock_policy) is None,
+        "lock policy must not define alternate Cargo registries",
     )
-    require(API_BASE not in policy, "workspace policy must not name the crates.io API")
 
-    justfile = read(JUSTFILE)
+    helper = sources.rust_platform
     require(
-        "test-cargo-registry-contract:" in justfile
-        and 'tests/cargo-registry-contract-test"' in justfile,
-        "Justfile must expose the focused Cargo registry contract",
+        helper.count(f'cratesIoApiPrefix = "{API_PREFIX}";') == 1
+        and helper.count(f'cratesIoStaticPrefix = "{STATIC_PREFIX}";') == 1,
+        "workspace builder must pin the exact API and static URL prefixes",
     )
-    workflow = read(CI_WORKFLOW)
     require(
-        workflow.count("run: just test-cargo-registry-contract") == 1,
+        helper.count("if lib.hasPrefix cratesIoApiPrefix url then") == 1
+        and helper.count(
+            "cratesIoStaticPrefix + lib.removePrefix cratesIoApiPrefix url"
+        )
+        == 1,
+        "workspace builder must perform only the exact-prefix URL rewrite",
+    )
+    require(
+        helper.count("fetchurl (") == 1
+        and helper.count("args\n      // lib.optionalAttrs (args ? url)") == 1
+        and helper.count("lib.optionalAttrs (args ? urls)") == 1,
+        "workspace fetchurl wrapper must preserve args and singular/plural URLs",
+    )
+    require(
+        helper.count("rustPlatform.importCargoLock.override {") == 1
+        and helper.count("fetchurl = workspaceFetchurl;") == 1,
+        "workspace policy must override only importCargoLock's fetchurl",
+    )
+    require(
+        helper.count("rustPlatform.buildRustPackage.override") == 1
+        and helper.count("inherit importCargoLock;") == 1,
+        "workspace builder must inject its importer into buildRustPackage",
+    )
+    require(
+        re.search(r"\bextraRegistries\s*=", helper) is None,
+        "workspace builder must not restore an alternate Cargo registry",
+    )
+
+    require(
+        "test-cargo-registry-contract:" in sources.justfile
+        and 'tests/cargo-registry-contract-test"' in sources.justfile,
+        "Justfile must expose the executable Cargo registry contract",
+    )
+    require(
+        sources.workflow.count("run: just test-cargo-registry-contract") == 1,
         "required lint CI must run the Cargo registry contract exactly once",
     )
 
 
-def resolve_locked_nixpkgs() -> dict[str, str]:
-    """Resolve the root nixpkgs input from flake.lock without evaluating the flake."""
+def require_source_mutations_rejected(sources: SourceFiles) -> int:
+    """Prove wiring, old-registry, and CI-disconnection mutants all fail."""
 
-    lock = json.loads(read(LOCK))
+    old_registry = replace_once(
+        sources.lock_policy,
+        "  inherit lockFile outputHashes;\n",
+        "  inherit lockFile outputHashes;\n"
+        "  extraRegistries = {\n"
+        f'    "{REGISTRY_INDEX}" = "{STATIC_PREFIX.removesuffix("/")}";\n'
+        "  };\n",
+        "extraRegistries",
+    )
+    native_bypass = replace_once(
+        sources.packages,
+        "ah-binary-unwrapped = workspaceRustPlatform.buildRustPackage rec {",
+        "ah-binary-unwrapped = pkgs.rustPlatform.buildRustPackage rec {",
+        "native builder bypass",
+    )
+    static_bypass = replace_once(
+        sources.packages,
+        "workspaceStaticRustPlatform.buildRustPackage rec {\n"
+        '          pname = "agentfs-fuse-musl";',
+        "staticPkgs.rustPlatform.buildRustPackage rec {\n"
+        '          pname = "agentfs-fuse-musl";',
+        "static builder bypass",
+    )
+    static_fetchurl_bypass = replace_once(
+        sources.packages,
+        "        inherit (pkgs.pkgsStatic.buildPackages) fetchurl;",
+        "        inherit (pkgs) fetchurl;",
+        "static fetchurl bypass",
+    )
+    just_disconnected = replace_once(
+        sources.justfile,
+        '    @"{{root-dir}}/tests/cargo-registry-contract-test"\n',
+        "    @true\n",
+        "Justfile disconnection",
+    )
+    ci_disconnected = replace_once(
+        sources.workflow,
+        "        run: just test-cargo-registry-contract\n",
+        "        run: true\n",
+        "CI disconnection",
+    )
+    mutants = (
+        (
+            SourceFiles(**{**sources.__dict__, "lock_policy": old_registry}),
+            "lock policy must not define alternate Cargo registries",
+        ),
+        (
+            SourceFiles(**{**sources.__dict__, "packages": native_bypass}),
+            "native builder count changed",
+        ),
+        (
+            SourceFiles(**{**sources.__dict__, "packages": static_bypass}),
+            "static builder count changed",
+        ),
+        (
+            SourceFiles(**{**sources.__dict__, "packages": static_fetchurl_bypass}),
+            "static Rust platform and its build-platform fetchurl",
+        ),
+        (
+            SourceFiles(**{**sources.__dict__, "justfile": just_disconnected}),
+            "Justfile must expose the executable Cargo registry contract",
+        ),
+        (
+            SourceFiles(**{**sources.__dict__, "workflow": ci_disconnected}),
+            "required lint CI must run the Cargo registry contract exactly once",
+        ),
+    )
+    for index, (mutant, expected_error) in enumerate(mutants):
+        try:
+            validate_source_contract(mutant)
+        except ContractError as error:
+            require(
+                expected_error in str(error),
+                f"source mutant {index + 1} failed outside its intended oracle: {error}",
+            )
+            continue
+        raise ContractError(f"source contract accepted hostile mutant {index + 1}")
+    return len(mutants)
+
+
+def resolve_locked_nixpkgs() -> dict[str, str]:
+    """Resolve public nixpkgs through the root lock without flake evaluation."""
+
+    lock = json.loads(read(FLAKE_LOCK))
     nodes = lock.get("nodes")
     root_name = lock.get("root")
     require(isinstance(nodes, dict), "flake.lock nodes must be an object")
     require(isinstance(root_name, str), "flake.lock root must name a node")
 
-    root = nodes.get(root_name)
-    require(isinstance(root, dict), "flake.lock root node is missing")
-    inputs = root.get("inputs")
+    node_name = root_name
+    node = nodes.get(node_name)
+    require(isinstance(node, dict), "flake.lock root node is missing")
+    inputs = node.get("inputs")
     require(isinstance(inputs, dict), "flake.lock root inputs are missing")
     input_path = inputs.get("nixpkgs")
-
     if isinstance(input_path, str):
         node_name = input_path
     else:
         require(
             isinstance(input_path, list) and input_path,
-            "flake.lock root nixpkgs input must be a node or follows path",
+            "root nixpkgs input must be a node or follows path",
         )
-        node_name = root_name
         for input_name in input_path:
-            require(
-                isinstance(input_name, str), "nixpkgs follows path must use strings"
-            )
+            require(isinstance(input_name, str), "nixpkgs follows path is invalid")
             node = nodes.get(node_name)
             require(isinstance(node, dict), f"flake.lock node {node_name!r} is missing")
             node_inputs = node.get("inputs")
@@ -152,10 +340,7 @@ def resolve_locked_nixpkgs() -> dict[str, str]:
                 f"flake.lock input {node_name}.{input_name} is missing",
             )
             target = node_inputs[input_name]
-            require(
-                isinstance(target, str),
-                f"flake.lock input {node_name}.{input_name} must resolve to one node",
-            )
+            require(isinstance(target, str), "nixpkgs follows target must be one node")
             node_name = target
 
     nixpkgs_node = nodes.get(node_name)
@@ -166,9 +351,8 @@ def resolve_locked_nixpkgs() -> dict[str, str]:
         locked.get("type") == "github"
         and str(locked.get("owner", "")).lower() == "nixos"
         and locked.get("repo") == "nixpkgs",
-        "root nixpkgs lock must resolve only to the public NixOS/nixpkgs repository",
+        "root nixpkgs must resolve to public NixOS/nixpkgs",
     )
-
     required = ("type", "owner", "repo", "rev", "narHash")
     for key in required:
         require(
@@ -178,36 +362,221 @@ def resolve_locked_nixpkgs() -> dict[str, str]:
     return {key: locked[key] for key in required}
 
 
-def nix_expression(policy_path: Path, locked_nixpkgs: dict[str, str]) -> str:
-    """Instantiate importCargoLock from a minimal checksum-pinned lock file."""
+def dependency_key(
+    dependency: str, packages_by_name: dict[str, list[dict[str, Any]]]
+) -> tuple[str, str]:
+    """Resolve Cargo.lock's compact dependency reference unambiguously."""
 
-    minimal_lock = "\n".join(
+    match = re.fullmatch(r"([^ ]+)(?: ([^ ]+)(?: \((.+)\))?)?", dependency)
+    require(match is not None, f"invalid Cargo.lock dependency {dependency!r}")
+    name, version, source = match.groups()
+    choices = packages_by_name.get(name, [])
+    if version is not None:
+        choices = [package for package in choices if package["version"] == version]
+    if source is not None:
+        choices = [package for package in choices if package.get("source") == source]
+    require(
+        len(choices) == 1,
+        f"minimal lock cannot resolve dependency {dependency!r} unambiguously",
+    )
+    return name, str(choices[0]["version"])
+
+
+def minimal_lock_contents() -> tuple[str, int]:
+    """Extract dockerfile-parser's complete closure from the workspace lock."""
+
+    contents = read(WORKSPACE_LOCK)
+    parsed = tomllib.loads(contents)
+    packages = parsed.get("package")
+    require(isinstance(packages, list), "workspace Cargo.lock packages are missing")
+    packages_by_name: dict[str, list[dict[str, Any]]] = {}
+    for package in packages:
+        require(isinstance(package, dict), "Cargo.lock package must be a table")
+        packages_by_name.setdefault(str(package["name"]), []).append(package)
+
+    wanted: set[tuple[str, str]] = set()
+    pending = [(CRATE_NAME, CRATE_VERSION)]
+    while pending:
+        key = pending.pop()
+        if key in wanted:
+            continue
+        matches = [
+            package
+            for package in packages_by_name.get(key[0], [])
+            if package["version"] == key[1]
+        ]
+        require(len(matches) == 1, f"workspace lock must contain exactly one {key}")
+        package = matches[0]
+        if key == (CRATE_NAME, CRATE_VERSION):
+            require(
+                package.get("checksum") == CRATE_CHECKSUM,
+                "workspace lock changed dockerfile-parser's exact checksum",
+            )
+        wanted.add(key)
+        for dependency in package.get("dependencies", []):
+            require(isinstance(dependency, str), "Cargo.lock dependency must be text")
+            pending.append(dependency_key(dependency, packages_by_name))
+
+    chunks = re.split(r"(?=^\[\[package\]\]\n)", contents, flags=re.MULTILINE)
+    require(len(chunks) == len(packages) + 1, "Cargo.lock package chunk count changed")
+    selected_chunks: list[str] = []
+    for package, chunk in zip(packages, chunks[1:], strict=True):
+        key = (str(package["name"]), str(package["version"]))
+        if key in wanted:
+            selected_chunks.append(chunk.rstrip())
+    require(
+        len(selected_chunks) == len(wanted),
+        "minimal Cargo.lock extraction lost a selected package",
+    )
+    root_package = "\n".join(
         (
-            "version = 4",
-            "",
             "[[package]]",
-            f'name = "{CRATE_NAME}"',
-            f'version = "{CRATE_VERSION}"',
-            f'source = "registry+{REGISTRY_INDEX}"',
-            f'checksum = "{CRATE_CHECKSUM}"',
-            "",
+            'name = "cargo-registry-contract"',
+            'version = "0.1.0"',
+            "dependencies = [",
+            f' "{CRATE_NAME}",',
+            "]",
         )
     )
+    header = chunks[0].rstrip()
+    return "\n\n".join((header, root_package, *selected_chunks)) + "\n", len(wanted)
+
+
+def write_minimal_project(directory: Path) -> tuple[Path, Path, int]:
+    """Create a real binary that links and executes dockerfile-parser."""
+
+    source = directory / "source"
+    (source / "src").mkdir(parents=True)
+    (source / "Cargo.toml").write_text(
+        "\n".join(
+            (
+                "[package]",
+                'name = "cargo-registry-contract"',
+                'version = "0.1.0"',
+                'edition = "2021"',
+                "",
+                "[dependencies]",
+                f'{CRATE_NAME} = "={CRATE_VERSION}"',
+                "",
+            )
+        ),
+        encoding="utf-8",
+    )
+    (source / "src/main.rs").write_text(
+        "use dockerfile_parser::Dockerfile;\n\n"
+        "fn main() {\n"
+        '    let parsed = Dockerfile::parse("FROM scratch").expect("parse fixture");\n'
+        '    println!("{}", parsed.iter_stages().count());\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    # Make every invocation prove a fresh compile while leaving package
+    # semantics unchanged. Nix otherwise reuses the successful test output and
+    # no longer exposes cargoBuildHook's --offline evidence in the new log.
+    (source / ".contract-run-id").write_text(directory.name + "\n", encoding="utf-8")
+    lock_contents, dependency_count = minimal_lock_contents()
+    lock_file = source / "Cargo.lock"
+    lock_file.write_text(lock_contents, encoding="utf-8")
+    return source, lock_file, dependency_count
+
+
+def nix_expression(
+    helper_path: Path,
+    locked_nixpkgs: dict[str, str],
+    project_source: Path,
+    lock_file: Path,
+    *,
+    static: bool = False,
+) -> str:
+    """Evaluate the exact repository helper around a real buildRustPackage."""
+
+    locked_json = json.dumps(json.dumps(locked_nixpkgs))
+    if static:
+        platform_arguments = """
+    inherit (pkgs) lib;
+    inherit (pkgs.pkgsStatic) rustPlatform;
+    inherit (pkgs.pkgsStatic.buildPackages) fetchurl;"""
+        package_name = "cargo-registry-contract-static"
+    else:
+        platform_arguments = """
+    inherit (pkgs) lib rustPlatform fetchurl;"""
+        package_name = "cargo-registry-contract"
     return f"""
 let
-  source = builtins.fetchTree (builtins.fromJSON {json.dumps(json.dumps(locked_nixpkgs))});
+  source = builtins.fetchTree (builtins.fromJSON {locked_json});
   pkgs = import source {{ system = builtins.currentSystem; }};
-  lockFile = builtins.toFile "Cargo.lock" {json.dumps(minimal_lock)};
-  policy = import {json.dumps(str(policy_path))} {{ inherit lockFile; }};
+  workspaceRustPlatform = import {json.dumps(str(helper_path))} {{{platform_arguments}
+  }};
+  contractPackage = workspaceRustPlatform.buildRustPackage {{
+    pname = {json.dumps(package_name)};
+    version = "0.1.0";
+    src = builtins.path {{
+      path = {json.dumps(str(project_source))};
+      name = "cargo-registry-contract-source";
+    }};
+    cargoLock.lockFile = builtins.path {{
+      path = {json.dumps(str(lock_file))};
+      name = "cargo-registry-contract-Cargo.lock";
+    }};
+    doCheck = false;
+  }};
 in
-pkgs.rustPlatform.importCargoLock policy
+{{
+  package = contractPackage;
+  cargoDeps = contractPackage.cargoDeps;
+  passthrough = workspaceRustPlatform.workspaceFetchurl {{
+    name = "cargo-registry-passthrough-probe";
+    url = {json.dumps(PASSTHROUGH_URL)};
+    sha256 = pkgs.lib.fakeSha256;
+  }};
+}}
+"""
+
+
+def fetchurl_probe_expression(helper_path: Path, locked_nixpkgs: dict[str, str]) -> str:
+    """Expose URL, checksum, passthru, and platform args after the wrapper."""
+
+    locked_json = json.dumps(json.dumps(locked_nixpkgs))
+    platforms = json.dumps(PROBE_PLATFORMS)
+    return f"""
+let
+  source = builtins.fetchTree (builtins.fromJSON {locked_json});
+  pkgs = import source {{ system = builtins.currentSystem; }};
+  workspaceRustPlatform = import {json.dumps(str(helper_path))} {{
+    inherit (pkgs) lib rustPlatform fetchurl;
+  }};
+  singular = workspaceRustPlatform.workspaceFetchurl {{
+    name = "cargo-registry-singular-probe";
+    url = {json.dumps(API_URL)};
+    sha256 = {json.dumps(PROBE_CHECKSUM)};
+    meta.platforms = builtins.fromJSON {json.dumps(platforms)};
+    passthru.contractMarker = "singular-retained";
+  }};
+  plural = workspaceRustPlatform.workspaceFetchurl {{
+    name = "cargo-registry-plural-probe";
+    urls = [ {json.dumps(API_URL)} {json.dumps(PASSTHROUGH_URL)} ];
+    sha256 = {json.dumps(PROBE_CHECKSUM)};
+    meta.platforms = builtins.fromJSON {json.dumps(platforms)};
+    passthru.contractMarker = "plural-retained";
+  }};
+in
+{{
+  singular = {{
+    inherit (singular) urls outputHash contractMarker;
+    platforms = singular.meta.platforms;
+  }};
+  plural = {{
+    inherit (plural) urls outputHash contractMarker;
+    platforms = plural.meta.platforms;
+  }};
+}}
 """
 
 
 def run(
     command: list[str], *, env: dict[str, str] | None = None
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    result = subprocess.run(
         command,
         cwd=ROOT,
         env=env,
@@ -216,12 +585,55 @@ def run(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
+    print(f"$ {shlex.join(command)}", file=sys.stderr)
+    if result.stdout:
+        print(result.stdout, end="" if result.stdout.endswith("\n") else "\n")
+    if result.stderr:
+        print(
+            result.stderr,
+            end="" if result.stderr.endswith("\n") else "\n",
+            file=sys.stderr,
+        )
+    return result
 
 
-def policy_derivations(
-    policy_path: Path, locked_nixpkgs: dict[str, str]
-) -> dict[str, dict[str, Any]]:
-    expression = nix_expression(policy_path, locked_nixpkgs)
+def evaluate_value(expression: str) -> Any:
+    result = run(["nix", "eval", "--json", "--impure", "--expr", expression])
+    require(result.returncode == 0, "Nix value evaluation failed:\n" + result.stderr)
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise ContractError(f"Nix returned invalid value JSON: {error}") from error
+
+
+def validate_fetchurl_probe(helper_path: Path, locked_nixpkgs: dict[str, str]) -> None:
+    """Prove singular/plural URL rewrites preserve every unrelated argument."""
+
+    probe = evaluate_value(fetchurl_probe_expression(helper_path, locked_nixpkgs))
+    require(isinstance(probe, dict), "fetchurl probe must return an attribute set")
+    require(
+        probe.get("singular")
+        == {
+            "urls": [STATIC_URL],
+            "outputHash": PROBE_CHECKSUM,
+            "platforms": PROBE_PLATFORMS,
+            "contractMarker": "singular-retained",
+        },
+        "singular URL rewrite changed its checksum, passthru, platforms, or URL",
+    )
+    require(
+        probe.get("plural")
+        == {
+            "urls": [STATIC_URL, PASSTHROUGH_URL],
+            "outputHash": PROBE_CHECKSUM,
+            "platforms": PROBE_PLATFORMS,
+            "contractMarker": "plural-retained",
+        },
+        "plural URL rewrite changed its checksum, passthru, platforms, or URLs",
+    )
+
+
+def evaluate_derivations(expression: str) -> dict[str, dict[str, Any]]:
     result = run(
         [
             "nix",
@@ -235,7 +647,7 @@ def policy_derivations(
     )
     require(
         result.returncode == 0,
-        "importCargoLock derivation evaluation failed:\n" + result.stderr,
+        "workspace Rust helper evaluation failed:\n" + result.stderr,
     )
     try:
         derivations = json.loads(result.stdout)
@@ -245,93 +657,170 @@ def policy_derivations(
     return derivations
 
 
-def inspect_policy(
-    policy_path: Path, locked_nixpkgs: dict[str, str]
-) -> tuple[str, str]:
-    """Use derivation semantics to find and validate the exact crate FOD."""
-
-    derivations = policy_derivations(policy_path, locked_nixpkgs)
-    crate_derivations: list[tuple[str, dict[str, Any]]] = [
-        (drv_path, derivation)
-        for drv_path, derivation in derivations.items()
-        if isinstance(derivation, dict)
-        and derivation.get("name") == f"crate-{CRATE_NAME}-{CRATE_VERSION}.tar.gz"
+def one_derivation_named(
+    derivations: dict[str, dict[str, Any]], name: str
+) -> tuple[str, dict[str, Any]]:
+    matches = [
+        (path, derivation)
+        for path, derivation in derivations.items()
+        if isinstance(derivation, dict) and derivation.get("name") == name
     ]
-    require(
-        len(crate_derivations) == 1,
-        "recursive importCargoLock JSON must contain exactly one dockerfile-parser FOD",
-    )
-    drv_path, derivation = crate_derivations[0]
-    structured = derivation.get("structuredAttrs")
-    require(isinstance(structured, dict), "crate FOD must expose structured attributes")
-    urls = structured.get("urls")
-    require(
-        urls == [STATIC_URL],
-        f"crate FOD URL must be exactly {STATIC_URL}; got {urls!r}",
-    )
+    require(len(matches) == 1, f"expected exactly one {name!r} derivation")
+    return matches[0]
 
-    serialized = json.dumps(derivations, sort_keys=True)
-    require(
-        STATIC_URL in serialized, "recursive derivations omitted the static CDN URL"
-    )
-    require(
-        API_URL not in serialized,
-        "recursive derivations retained the crates.io API URL",
-    )
 
+def output_path(derivation: dict[str, Any]) -> str:
     outputs = derivation.get("outputs")
-    require(isinstance(outputs, dict), "crate FOD outputs are missing")
+    require(isinstance(outputs, dict), "derivation outputs are missing")
     output = outputs.get("out")
-    require(isinstance(output, dict), "crate FOD out output is missing")
-    require(
-        output.get("hash") == CRATE_CHECKSUM
-        and output.get("hashAlgo") == "sha256"
-        and output.get("method") == "flat",
-        "crate FOD must preserve the exact Cargo.lock checksum as a flat SHA-256",
+    require(isinstance(output, dict), "derivation out output is missing")
+    path = output.get("path")
+    require(isinstance(path, str) and path, "derivation output path is missing")
+    return path
+
+
+def expression_derivation_paths(expression: str) -> dict[str, str]:
+    """Resolve selected derivations without platform-dependent name guesses."""
+
+    paths = evaluate_value(
+        f"""
+let result = ({expression});
+in {{
+  package = result.package.drvPath;
+  cargoDeps = result.cargoDeps.drvPath;
+  passthrough = result.passthrough.drvPath;
+}}
+"""
     )
-    output_path = output.get("path")
+    require(isinstance(paths, dict), "derivation paths must be an attribute set")
     require(
-        isinstance(output_path, str) and output_path, "crate FOD output path is missing"
+        set(paths) == {"package", "cargoDeps", "passthrough"}
+        and all(
+            isinstance(path, str) and path.endswith(".drv") for path in paths.values()
+        ),
+        "expression omitted a selected package, cargoDeps, or passthrough derivation",
     )
-    return drv_path, output_path
+    return paths
 
 
-def require_mutations_rejected(locked_nixpkgs: dict[str, str]) -> int:
-    """Prove the semantic oracle rejects changed and removed CDN overrides."""
+def inspect_helper(expression: str) -> tuple[str, str, str, str]:
+    """Validate FOD URL/checksum and non-crates passthrough semantically."""
 
-    source = read(POLICY)
-    exact_override = f'"{REGISTRY_INDEX}" = "{STATIC_BASE}";'
-    require(source.count(exact_override) == 1, "policy mutation fixture is missing")
+    selected = expression_derivation_paths(expression)
+    derivations = evaluate_derivations(expression)
+    require(
+        all(path in derivations for path in selected.values()),
+        "recursive derivations omitted a selected helper output",
+    )
+    package_drv = selected["package"]
+    package = derivations[package_drv]
+    cargo_deps = derivations[selected["cargoDeps"]]
+    crate_drv, crate = one_derivation_named(
+        derivations, f"crate-{CRATE_NAME}-{CRATE_VERSION}.tar.gz"
+    )
+    passthrough = derivations[selected["passthrough"]]
+
+    structured = crate.get("structuredAttrs")
+    require(isinstance(structured, dict), "crate FOD lacks structured attributes")
+    require(
+        structured.get("urls") == [STATIC_URL],
+        f"crate FOD URL must be exactly {STATIC_URL}; got {structured.get('urls')!r}",
+    )
+    serialized = json.dumps(derivations, sort_keys=True)
+    require(STATIC_URL in serialized, "derivations omitted the exact static URL")
+    require(API_URL not in serialized, "derivations retained the crates.io API URL")
+
+    outputs = crate.get("outputs")
+    require(isinstance(outputs, dict), "crate FOD outputs are missing")
+    crate_output = outputs.get("out")
+    require(isinstance(crate_output, dict), "crate FOD output is missing")
+    require(
+        crate_output.get("hash") == CRATE_CHECKSUM
+        and crate_output.get("hashAlgo") == "sha256"
+        and crate_output.get("method") == "flat",
+        "crate FOD must retain the exact flat Cargo.lock SHA-256",
+    )
+
+    passthrough_attrs = passthrough.get("structuredAttrs")
+    require(
+        isinstance(passthrough_attrs, dict)
+        and passthrough_attrs.get("urls") == [PASSTHROUGH_URL],
+        "workspace fetchurl must preserve a non-crates URL byte-for-byte",
+    )
+    return (
+        package_drv,
+        output_path(package),
+        output_path(cargo_deps),
+        crate_drv,
+    )
+
+
+def require_semantic_mutations_rejected(
+    locked_nixpkgs: dict[str, str], project_source: Path, lock_file: Path
+) -> int:
+    """Reject API, broad-prefix, non-prefix, and checksum weakening mutants."""
+
+    helper = read(RUST_PLATFORM)
     mutants = (
-        source.replace(exact_override, f'"{REGISTRY_INDEX}" = "{API_BASE}";', 1),
-        source.replace(
-            f"extraRegistries = {{\n    {exact_override}\n  }};",
-            "extraRegistries = { };",
-            1,
+        (
+            replace_once(
+                helper,
+                f'cratesIoStaticPrefix = "{STATIC_PREFIX}";',
+                f'cratesIoStaticPrefix = "{API_PREFIX}";',
+                "API restoration",
+            ),
+            "crate FOD URL must be exactly",
+        ),
+        (
+            replace_once(
+                helper,
+                "if lib.hasPrefix cratesIoApiPrefix url then",
+                "if true then",
+                "overly broad rewrite",
+            ),
+            "workspace fetchurl must preserve a non-crates URL byte-for-byte",
+        ),
+        (
+            replace_once(
+                helper,
+                f'cratesIoApiPrefix = "{API_PREFIX}";',
+                'cratesIoApiPrefix = "https://crates.io/";',
+                "non-prefix rewrite",
+            ),
+            "crate FOD URL must be exactly",
+        ),
+        (
+            replace_once(
+                helper,
+                "      args\n      // lib.optionalAttrs (args ? url)",
+                '      (args // { sha256 = "0000000000000000000000000000000000000000000000000000000000000000"; })\n'
+                "      // lib.optionalAttrs (args ? url)",
+                "checksum weakening",
+            ),
+            "crate FOD must retain the exact flat Cargo.lock SHA-256",
         ),
     )
-    require(mutants[1] != source, "removed-override mutation fixture is missing")
-
-    with tempfile.TemporaryDirectory(prefix="cargo-registry-mutants-") as temp_dir:
-        for index, mutant in enumerate(mutants):
-            mutant_path = Path(temp_dir) / f"workspace-cargo-lock-{index}.nix"
-            mutant_path.write_text(mutant, encoding="utf-8")
+    with tempfile.TemporaryDirectory(prefix="cargo-registry-helper-mutants-") as temp:
+        for index, (mutant, expected_error) in enumerate(mutants):
+            helper_path = Path(temp) / f"workspace-rust-platform-{index}.nix"
+            helper_path.write_text(mutant, encoding="utf-8")
+            expression = nix_expression(
+                helper_path, locked_nixpkgs, project_source, lock_file
+            )
             try:
-                inspect_policy(mutant_path, locked_nixpkgs)
+                inspect_helper(expression)
             except ContractError as error:
                 require(
-                    "crate FOD URL must be exactly" in str(error),
-                    f"registry mutant {index} failed outside the semantic URL oracle: {error}",
+                    expected_error in str(error),
+                    f"helper mutant {index + 1} failed outside its intended oracle: {error}",
                 )
-            else:
-                raise ContractError(
-                    f"semantic URL oracle accepted registry mutant {index}"
-                )
+                continue
+            raise ContractError(f"semantic helper oracle accepted mutant {index + 1}")
     return len(mutants)
 
 
 def credential_free_environment() -> dict[str, str]:
-    """Expose only non-secret process settings to the exact FOD build."""
+    """Expose no home, XDG path, token, secret, password, or SSH setting."""
 
     allowed = (
         "PATH",
@@ -348,10 +837,10 @@ def credential_free_environment() -> dict[str, str]:
         "NO_PROXY",
     )
     environment = {key: os.environ[key] for key in allowed if key in os.environ}
-    require("HOME" not in environment, "credential-free build must not receive HOME")
+    require("HOME" not in environment, "credential-free build retained HOME")
     require(
         not any(key.startswith("XDG_") for key in environment),
-        "credential-free build must not receive XDG paths",
+        "credential-free build retained XDG paths",
     )
     require(
         not any(
@@ -359,12 +848,14 @@ def credential_free_environment() -> dict[str, str]:
             for key in environment
             for marker in ("TOKEN", "SECRET", "PASSWORD", "SSH", "GITHUB", "GITLAB")
         ),
-        "credential-free build environment retained a credential variable",
+        "credential-free build retained a credential variable",
     )
     return environment
 
 
-def build_exact_fod(drv_path: str, expected_output: str) -> None:
+def build_exact_fod(crate_drv: str) -> None:
+    """Force the known failing archive through the static endpoint."""
+
     result = run(
         [
             "nix",
@@ -376,47 +867,111 @@ def build_exact_fod(drv_path: str, expected_output: str) -> None:
             "--no-link",
             "--print-out-paths",
             "--print-build-logs",
-            f"{drv_path}^out",
+            f"{crate_drv}^out",
+        ],
+        env=credential_free_environment(),
+    )
+    require(result.returncode == 0, "exact crate FOD rebuild failed:\n" + result.stderr)
+    outputs = result.stdout.splitlines()
+    require(len(outputs) == 1, f"crate FOD returned unexpected outputs: {outputs!r}")
+    require(STATIC_URL in result.stderr, "FOD rebuild did not fetch the static URL")
+    require(API_URL not in result.stderr, "FOD rebuild contacted the crates.io API")
+    built = Path(outputs[0])
+    require(built.is_file(), "crate FOD output is not a regular file")
+    require(
+        hashlib.sha256(built.read_bytes()).hexdigest() == CRATE_CHECKSUM,
+        "rebuilt crate archive checksum changed",
+    )
+
+
+def build_offline_package(
+    package_drv: str, expected_output: str, cargo_deps: str
+) -> None:
+    """Compile, install, and execute the fixture through buildRustPackage."""
+
+    result = run(
+        [
+            "nix",
+            "build",
+            "--no-link",
+            "--print-out-paths",
+            "--print-build-logs",
+            f"{package_drv}^out",
         ],
         env=credential_free_environment(),
     )
     require(
         result.returncode == 0,
-        "credential-free crate FOD build failed:\n" + result.stderr,
-    )
-    output_paths = result.stdout.splitlines()
-    require(
-        output_paths == [expected_output],
-        f"credential-free build produced unexpected paths: {output_paths!r}",
+        "offline buildRustPackage compile/install failed:\n" + result.stderr,
     )
     require(
-        STATIC_URL in result.stderr,
-        "no-substitution FOD rebuild did not fetch the exact static CDN URL:\n"
-        + result.stderr,
+        result.stdout.splitlines() == [expected_output],
+        "buildRustPackage returned an unexpected output path",
     )
     require(
-        API_URL not in result.stderr,
-        "no-substitution FOD rebuild contacted the crates.io API",
+        "Executing cargoBuildHook" in result.stderr
+        and "cargoBuildHook flags:" in result.stderr
+        and "--offline" in result.stderr
+        and "Executing cargoInstallHook" in result.stderr,
+        "real package build did not prove Cargo compilation in offline mode",
+    )
+    binary = Path(expected_output) / "bin/cargo-registry-contract"
+    require(binary.is_file(), "buildRustPackage did not install the fixture binary")
+    executed = run([str(binary)], env=credential_free_environment())
+    require(
+        executed.returncode == 0 and executed.stdout == "1\n",
+        "installed fixture did not execute dockerfile-parser correctly",
+    )
+
+    config = Path(cargo_deps) / ".cargo/config.toml"
+    require(config.is_file(), "built Cargo vendor directory omitted config.toml")
+    cargo_config = read(config)
+    require(
+        cargo_config.count("[source.crates-io]") == 1,
+        "generated Cargo config must define crates-io exactly once",
     )
     require(
-        Path(expected_output).is_file(), "built crate FOD output is not a regular file"
+        cargo_config.count('replace-with = "vendored-sources"') == 1,
+        "generated Cargo config must have one crates-io replacement",
     )
-    digest = hashlib.sha256(Path(expected_output).read_bytes()).hexdigest()
     require(
-        digest == CRATE_CHECKSUM,
-        f"rebuilt crate FOD checksum changed: {digest}",
+        cargo_config.count("[source.") == 2
+        and "registry =" not in cargo_config
+        and REGISTRY_INDEX not in cargo_config,
+        "generated Cargo config contains a duplicate/default-index source",
     )
 
 
 def main() -> None:
-    validate_source_contract()
+    sources = repository_sources()
+    validate_source_contract(sources)
+    source_mutants = require_source_mutations_rejected(sources)
     locked_nixpkgs = resolve_locked_nixpkgs()
-    drv_path, output_path = inspect_policy(POLICY, locked_nixpkgs)
-    mutant_count = require_mutations_rejected(locked_nixpkgs)
-    build_exact_fod(drv_path, output_path)
+    validate_fetchurl_probe(RUST_PLATFORM, locked_nixpkgs)
+    with tempfile.TemporaryDirectory(prefix="cargo-registry-contract-") as temp:
+        project_source, lock_file, dependency_count = write_minimal_project(Path(temp))
+        expression = nix_expression(
+            RUST_PLATFORM, locked_nixpkgs, project_source, lock_file
+        )
+        package_drv, package_output, cargo_deps, crate_drv = inspect_helper(expression)
+        semantic_mutants = require_semantic_mutations_rejected(
+            locked_nixpkgs, project_source, lock_file
+        )
+        static_expression = nix_expression(
+            RUST_PLATFORM,
+            locked_nixpkgs,
+            project_source,
+            lock_file,
+            static=True,
+        )
+        inspect_helper(static_expression)
+        build_exact_fod(crate_drv)
+        build_offline_package(package_drv, package_output, cargo_deps)
     print(
-        "validated 21 Cargo lock consumers, "
-        f"{mutant_count} semantic registry mutants, and 1 credential-free crate FOD"
+        "validated 21 Cargo consumers, "
+        f"{source_mutants + semantic_mutants} hostile mutants, "
+        f"{dependency_count} dependency crates, 2 platform importers, "
+        "1 exact FOD, and 1 offline package"
     )
 
 
