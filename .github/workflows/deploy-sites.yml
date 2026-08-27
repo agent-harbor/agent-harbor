@@ -16,6 +16,16 @@ on:
         required: true
         type: boolean
         default: false
+      recover_production_webui_evidence:
+        description: Read the authorized historical WebUI deployment evidence without deploying
+        required: true
+        type: boolean
+        default: false
+      recovery_authorization:
+        description: Exact one-purpose confirmation for the authorized historical evidence recovery
+        required: false
+        type: string
+        default: ''
 
   # Deploy after CI succeeds (ensures packages are built and in Attic)
   workflow_run:
@@ -28,10 +38,197 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  reject-invalid-manual-mode:
+    name: Reject invalid manual mode
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' &&
+          ((inputs.production_webui && inputs.recover_production_webui_evidence) ||
+           (inputs.recover_production_webui_evidence && inputs.recovery_authorization != 'AHPR-MV03-RECOVER-RUN-33068640725-ATTEMPT-1-JOB-98504936089-F0E8ADC90262FFEA87F5B1E27321DEDE2F42D5C6') ||
+           (!inputs.recover_production_webui_evidence && inputs.recovery_authorization != '')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    permissions:
+      contents: read
+    steps:
+      - name: Reject conflicting or unauthorized recovery inputs
+        run: |
+          printf '%s\n' 'production deployment and evidence recovery are mutually exclusive; recovery also requires its exact authorization.' >&2
+          exit 1
+
+  recover-production-webui-evidence:
+    name: Recover authorized production WebUI evidence
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' &&
+          !inputs.production_webui &&
+          inputs.recover_production_webui_evidence &&
+          inputs.recovery_authorization == 'AHPR-MV03-RECOVER-RUN-33068640725-ATTEMPT-1-JOB-98504936089-F0E8ADC90262FFEA87F5B1E27321DEDE2F42D5C6' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      deployment-id: ${{ steps.capture.outputs.deployment-id }}
+      evidence-sha256: ${{ steps.capture.outputs.evidence-sha256 }}
+    steps:
+      - name: Capture the single authorized Cloudflare Pages deployment
+        id: capture
+        shell: bash
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          # shellcheck disable=SC2016
+          set -euo pipefail
+          umask 077
+
+          raw_response="$(mktemp "${RUNNER_TEMP}/agent-harbor-pages-response.XXXXXX.json")"
+          matched_response="$(mktemp "${RUNNER_TEMP}/agent-harbor-pages-match.XXXXXX.json")"
+          auth_header="$(mktemp "${RUNNER_TEMP}/agent-harbor-pages-auth.XXXXXX.header")"
+          evidence_json="${RUNNER_TEMP}/agent-harbor-production-webui-pages-evidence.json"
+          evidence_sha256="${evidence_json}.sha256"
+          cleanup() {
+            rm -f -- "$raw_response" "$matched_response" "$auth_header"
+          }
+          trap cleanup EXIT
+
+          [[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[0-9a-f]{32}$ ]]
+          test -n "$CLOUDFLARE_API_TOKEN"
+          [[ "$CLOUDFLARE_API_TOKEN" != *$'\r'* ]]
+          [[ "$CLOUDFLARE_API_TOKEN" != *$'\n'* ]]
+          test "$GITHUB_REPOSITORY" = "agent-harbor/agent-harbor"
+          test "$GITHUB_WORKFLOW" = "Deploy sites"
+          test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
+          test "$GITHUB_REF_NAME" = "main"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          printf 'Authorization: Bearer %s\n' "$CLOUDFLARE_API_TOKEN" >"$auth_header"
+
+          curl --proto '=https' --tlsv1.2 --silent --show-error --fail \
+            --connect-timeout 15 \
+            --max-time 60 \
+            --request GET \
+            --header "@${auth_header}" \
+            --output "$raw_response" \
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/pages/projects/agent-harbor-webui/deployments?env=production&per_page=100"
+
+          # shellcheck disable=SC2016
+          jq -e '
+            .success == true and
+            (.errors | type == "array" and length == 0) and
+            (.result | type == "array")
+          ' "$raw_response" >/dev/null
+
+          # shellcheck disable=SC2016
+          jq -c '
+            def timestamp:
+              sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601;
+            [.result[] | select(
+              .project_name == "agent-harbor-webui" and
+              .environment == "production" and
+              .deployment_trigger.metadata.branch == "main" and
+              .deployment_trigger.metadata.commit_hash == "f0e8adc90262ffea87f5b1e27321dede2f42d5c6" and
+              .url == "https://3431b4d9.agent-harbor-webui.pages.dev" and
+              (.created_on | timestamp) >= ("2026-08-27T11:43:32Z" | timestamp) and
+              (.created_on | timestamp) <= ("2026-08-27T11:45:37Z" | timestamp) and
+              (.modified_on | timestamp) >= ("2026-08-27T11:43:32Z" | timestamp) and
+              (.modified_on | timestamp) <= ("2026-08-27T11:45:37Z" | timestamp) and
+              .latest_stage.name == "deploy" and
+              .latest_stage.status == "success" and
+              (.latest_stage.started_on | timestamp) >= ("2026-08-27T11:43:32Z" | timestamp) and
+              (.latest_stage.started_on | timestamp) <= ("2026-08-27T11:45:37Z" | timestamp) and
+              (.latest_stage.ended_on | timestamp) >= ("2026-08-27T11:43:32Z" | timestamp) and
+              (.latest_stage.ended_on | timestamp) <= ("2026-08-27T11:45:37Z" | timestamp)
+            )]
+          ' "$raw_response" >"$matched_response"
+
+          test "$(jq 'length' "$matched_response")" -eq 1
+          # shellcheck disable=SC2016
+          jq -e '
+            .[0].id |
+            type == "string" and
+            test("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+          ' "$matched_response" >/dev/null
+
+          jq -S -c '
+            {
+              schema: "agent-harbor-production-webui-pages-deployment-evidence-v1",
+              github: {
+                repository: "agent-harbor/agent-harbor",
+                workflow: ".github/workflows/deploy-sites.yml",
+                event: "workflow_dispatch",
+                ref: "codex/mv03-compat-durable-drafts",
+                head_sha: "f0e8adc90262ffea87f5b1e27321dede2f42d5c6",
+                production_webui: true,
+                run_id: 33068640725,
+                run_attempt: 1,
+                deploy_job_id: 98504936089,
+                run_started_at: "2026-08-27T11:43:32Z",
+                run_completed_at: "2026-08-27T11:45:37Z"
+              },
+              recovery_invocation: {
+                repository: "agent-harbor/agent-harbor",
+                workflow: ".github/workflows/deploy-sites.yml",
+                event: "workflow_dispatch",
+                ref: "main",
+                head_sha: env.GITHUB_SHA,
+                run_id: (env.GITHUB_RUN_ID | tonumber),
+                run_attempt: (env.GITHUB_RUN_ATTEMPT | tonumber)
+              },
+              cloudflare: {
+                deployment_id: .[0].id,
+                project_name: .[0].project_name,
+                environment: .[0].environment,
+                branch: .[0].deployment_trigger.metadata.branch,
+                commit_hash: .[0].deployment_trigger.metadata.commit_hash,
+                url: .[0].url,
+                created_on: .[0].created_on,
+                modified_on: .[0].modified_on,
+                latest_stage: {
+                  name: .[0].latest_stage.name,
+                  status: .[0].latest_stage.status,
+                  started_on: .[0].latest_stage.started_on,
+                  ended_on: .[0].latest_stage.ended_on
+                }
+              }
+            }
+          ' "$matched_response" >"$evidence_json"
+
+          evidence_digest="$(sha256sum "$evidence_json" | cut -d ' ' -f 1)"
+          printf '%s  %s\n' "$evidence_digest" "$(basename "$evidence_json")" >"$evidence_sha256"
+          deployment_id="$(jq -r '.cloudflare.deployment_id' "$evidence_json")"
+          {
+            printf 'deployment-id=%s\n' "$deployment_id"
+            printf 'evidence-sha256=%s\n' "$evidence_digest"
+            printf 'evidence-json=%s\n' "$evidence_json"
+            printf 'evidence-sha256-file=%s\n' "$evidence_sha256"
+          } >>"$GITHUB_OUTPUT"
+          {
+            printf '### Authorized production WebUI evidence recovery\n\n'
+            printf -- "- GitHub deployment run: \`%s\` (attempt \`%s\`, job \`%s\`)\n" '33068640725' '1' '98504936089'
+            printf -- "- Product commit: \`%s\`\n" 'f0e8adc90262ffea87f5b1e27321dede2f42d5c6'
+            printf -- "- Cloudflare Pages deployment: \`%s\`\n" "$deployment_id"
+            printf -- "- Sanitized evidence SHA-256: \`%s\`\n" "$evidence_digest"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Upload sanitized recovered deployment evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: production-webui-pages-evidence-run-33068640725-attempt-1
+          path: |
+            ${{ steps.capture.outputs.evidence-json }}
+            ${{ steps.capture.outputs.evidence-sha256-file }}
+          if-no-files-found: error
+          retention-days: 90
+
   # Job 1: Deploy Docs site (runs immediately, no dependency on CI)
   deploy-docs-site:
     name: Deploy Docs site
-    if: ${{ !inputs.production_webui }}
+    if: >-
+      ${{ github.event_name != 'workflow_dispatch' ||
+          (!inputs.production_webui &&
+           !inputs.recover_production_webui_evidence &&
+           inputs.recovery_authorization == '') }}
     uses: ./.github/workflows/reusable-deploy-site.yml
     with:
       label: Docs site
@@ -49,6 +246,10 @@ jobs:
   # Job 2: Deploy WebUI (runs immediately, no dependency on CI)
   deploy-webui:
     name: Deploy WebUI
+    if: >-
+      ${{ github.event_name != 'workflow_dispatch' ||
+          (!inputs.recover_production_webui_evidence &&
+           inputs.recovery_authorization == '') }}
     uses: ./.github/workflows/reusable-deploy-site.yml
     with:
       label: WebUI
@@ -67,7 +268,11 @@ jobs:
   # Job 3: Deploy WebUI Storybook (runs immediately, no dependency on CI)
   deploy-webui-storybook:
     name: Deploy WebUI Storybook
-    if: ${{ !inputs.production_webui }}
+    if: >-
+      ${{ github.event_name != 'workflow_dispatch' ||
+          (!inputs.production_webui &&
+           !inputs.recover_production_webui_evidence &&
+           inputs.recovery_authorization == '') }}
     uses: ./.github/workflows/reusable-deploy-site.yml
     with:
       label: WebUI Storybook
@@ -85,7 +290,11 @@ jobs:
   # Job 4: Deploy Website (runs immediately, no dependency on CI)
   deploy-website:
     name: Deploy Website
-    if: ${{ !inputs.production_webui }}
+    if: >-
+      ${{ github.event_name != 'workflow_dispatch' ||
+          (!inputs.production_webui &&
+           !inputs.recover_production_webui_evidence &&
+           inputs.recovery_authorization == '') }}
     uses: ./.github/workflows/reusable-deploy-site.yml
     with:
       label: Website
@@ -100,6 +309,97 @@ jobs:
       NEXT_PUBLIC_WORKER_URL: ${{ secrets.NEXT_PUBLIC_WORKER_URL }}
       NEXT_PUBLIC_API_KEY: ${{ secrets.NEXT_PUBLIC_API_KEY }}
       NEXT_PUBLIC_GA_ID: ${{ secrets.NEXT_PUBLIC_GA_ID }}
+
+  record-production-webui-deployment-evidence:
+    name: Record production WebUI deployment evidence
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' &&
+          inputs.production_webui &&
+          !inputs.recover_production_webui_evidence &&
+          inputs.recovery_authorization == '' &&
+          needs.deploy-webui.result == 'success' }}
+    needs: [deploy-webui]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+    steps:
+      - name: Create sanitized production deployment evidence
+        id: production-evidence
+        shell: bash
+        env:
+          DEPLOYMENT_ID: ${{ needs.deploy-webui.outputs.pages-deployment-id }}
+          DEPLOYMENT_URL: ${{ needs.deploy-webui.outputs.deployment-url }}
+          DEPLOYMENT_ALIAS_URL: ${{ needs.deploy-webui.outputs.pages-deployment-alias-url }}
+          PAGES_ENVIRONMENT: ${{ needs.deploy-webui.outputs.pages-environment }}
+        run: |
+          # shellcheck disable=SC2016
+          set -euo pipefail
+          umask 077
+          evidence_json="${RUNNER_TEMP}/agent-harbor-production-webui-pages-evidence.json"
+          evidence_sha256="${evidence_json}.sha256"
+
+          [[ "$DEPLOYMENT_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
+          [[ "$DEPLOYMENT_URL" =~ ^https://[0-9a-f]{8}\.agent-harbor-webui\.pages\.dev$ ]]
+          if [[ -n "$DEPLOYMENT_ALIAS_URL" ]]; then
+            test "$DEPLOYMENT_ALIAS_URL" = "https://main.agent-harbor-webui.pages.dev"
+          fi
+          test "$PAGES_ENVIRONMENT" = production
+          test "$GITHUB_REPOSITORY" = "agent-harbor/agent-harbor"
+          test "$GITHUB_WORKFLOW" = "Deploy sites"
+          test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
+          [[ "$GITHUB_REF_NAME" =~ ^[A-Za-z0-9._/-]+$ ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+
+          jq -S -c -n \
+            '{
+              schema: "agent-harbor-production-webui-pages-deployment-evidence-v1",
+              github: {
+                repository: "agent-harbor/agent-harbor",
+                workflow: ".github/workflows/deploy-sites.yml",
+                event: "workflow_dispatch",
+                ref: env.GITHUB_REF_NAME,
+                head_sha: env.GITHUB_SHA,
+                production_webui: true,
+                run_id: (env.GITHUB_RUN_ID | tonumber),
+                run_attempt: (env.GITHUB_RUN_ATTEMPT | tonumber)
+              },
+              cloudflare: {
+                deployment_id: env.DEPLOYMENT_ID,
+                project_name: "agent-harbor-webui",
+                environment: env.PAGES_ENVIRONMENT,
+                branch: "main",
+                commit_hash: env.GITHUB_SHA,
+                url: env.DEPLOYMENT_URL,
+                alias_url: (if env.DEPLOYMENT_ALIAS_URL == "" then null else env.DEPLOYMENT_ALIAS_URL end)
+              }
+            }' >"$evidence_json"
+
+          evidence_digest="$(sha256sum "$evidence_json" | cut -d ' ' -f 1)"
+          printf '%s  %s\n' "$evidence_digest" "$(basename "$evidence_json")" >"$evidence_sha256"
+          {
+            printf 'evidence-json=%s\n' "$evidence_json"
+            printf 'evidence-sha256-file=%s\n' "$evidence_sha256"
+            printf 'evidence-sha256=%s\n' "$evidence_digest"
+          } >>"$GITHUB_OUTPUT"
+          {
+            printf '### Production WebUI deployment evidence\n\n'
+            printf -- "- Deployment ID: \`%s\`\n" "$DEPLOYMENT_ID"
+            printf -- "- Deployment URL: \`%s\`\n" "$DEPLOYMENT_URL"
+            printf -- "- Evidence SHA-256: \`%s\`\n" "$evidence_digest"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Upload sanitized production deployment evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: production-webui-pages-evidence-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ steps.production-evidence.outputs.evidence-json }}
+            ${{ steps.production-evidence.outputs.evidence-sha256-file }}
+          if-no-files-found: error
+          retention-days: 90
 
   # Note: Install script deployment has been moved to nix-ci.yml
 
