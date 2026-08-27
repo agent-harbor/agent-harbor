@@ -3710,7 +3710,10 @@ deploy-fskit-extension-dev:
     @echo "📦 Installing AgentHarbor to /Applications..."
     @echo "⚠️  Killing any running instances..."
     -pkill -9 AgentHarborFSKitTestHost 2>/dev/null || true
-    -pkill -9 agent-harbor-gui 2>/dev/null || true
+    @# Both recipes install over /Applications/Agent Harbor.app, so this one has
+    @# to be able to stop an Electron build sitting there too. See the note in
+    @# deploy-fskit-extension for why the process name is not agent-harbor-gui.
+    -pkill -9 -f "Agent Harbor.app/Contents/" 2>/dev/null || true
     @echo "🗑️  Removing old versions from /Applications..."
     -rm -rf "/Applications/Agent Harbor.app" 2>/dev/null || true
     -rm -rf "/Applications/AgentHarborFSKitTestHost.app" 2>/dev/null || true
@@ -3737,7 +3740,12 @@ deploy-fskit-extension:
     @echo ""
     @echo "📦 Installing Agent Harbor to /Applications..."
     @echo "⚠️  Killing any running instances..."
-    -pkill -9 agent-harbor-gui 2>/dev/null || true
+    @# Match the bundle path, not a process name. `productName` is "Agent Harbor",
+    @# so no process is ever called `agent-harbor-gui` (that is the npm package
+    @# name) and killing it was a silent no-op that left a running app to be
+    @# deleted underneath itself. The path also reaches the Electron helpers under
+    @# Contents/Frameworks and any copy running from the build directory.
+    -pkill -9 -f "Agent Harbor.app/Contents/" 2>/dev/null || true
     -pkill -9 AgentHarborFSKitTestHost 2>/dev/null || true
     @echo "🗑️  Removing old versions from /Applications..."
     -rm -rf "/Applications/Agent Harbor.app" 2>/dev/null || true
