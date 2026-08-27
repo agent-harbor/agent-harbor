@@ -65,6 +65,9 @@ jobs:
       - name: Verify Cargo registry policy
         run: just test-cargo-registry-contract
 
+      - name: Verify milestone hook Cargo target policy
+        run: just test-milestone-hook-target-contract
+
       # Fail the merge on a lock file that does not satisfy `--locked`. This
       # is first because it is seconds long and because while it is broken
       # NOTHING in the workspace builds `--locked` — every later step in every

@@ -3363,6 +3363,10 @@ test-nix-flake-output-contract:
 test-cargo-registry-contract:
     @"{{root-dir}}/tests/cargo-registry-contract-test"
 
+# Validate milestone hooks against relocated and default Cargo target directories.
+test-milestone-hook-target-contract:
+    @"{{root-dir}}/tests/milestone-hook-target-contract-test"
+
 # Real hosted production-readiness browser gate: build the exact CSR bundle,
 # serve it from the production Server path over a fresh PostgreSQL database,
 # and drive it with Chromium using a real DB-backed cookie session.
