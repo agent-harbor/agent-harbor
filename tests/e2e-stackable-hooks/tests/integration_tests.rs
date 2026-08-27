@@ -5,7 +5,10 @@
 //!
 //! These tests launch a simple test program which loads an interpose shim library.
 
-#[cfg(target_os = "macos")]
+// NOT `#[cfg(target_os = "macos")]`: `require_artifact` and the
+// `get_*_path` helpers below are plain `fn`s compiled on every platform, and
+// all eight `#[test]` functions in this file call them. Gating the import while
+// its consumers stayed ungated broke the Windows and Linux builds with E0412.
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
