@@ -414,11 +414,9 @@ repos:
         entry: |
           bash -c '
           set -euo pipefail
-          if [ -x target/debug/ah ]; then
-            AH_BIN=target/debug/ah
-          else
+          AH_BIN="${CARGO_TARGET_DIR:-target}/debug/ah"
+          if [ ! -x "$AH_BIN" ]; then
             cargo build -p ah-cli --bin ah >/dev/null
-            AH_BIN=target/debug/ah
           fi
           exec "$AH_BIN" lint "$@"
           ' --
@@ -446,11 +444,9 @@ repos:
         entry: |
           bash -c '
           set -euo pipefail
-          if [ -x target/debug/ah ]; then
-            AH_BIN=target/debug/ah
-          else
+          AH_BIN="${CARGO_TARGET_DIR:-target}/debug/ah"
+          if [ ! -x "$AH_BIN" ]; then
             cargo build -p ah-cli --bin ah >/dev/null
-            AH_BIN=target/debug/ah
           fi
           exec "$AH_BIN" lint --status-gate specs/Public/Durable-Execution-State-and-HA.milestones.org
           ' --
