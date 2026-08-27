@@ -1094,12 +1094,6 @@ impl PlanStatusArgs {
     pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
         self.to_spec_status().run(config, ah_lib).await
     }
-
-    /// Render the coherence-ledger dashboard as a string (test seam).
-    #[cfg(test)]
-    fn render(&self) -> Result<String> {
-        self.to_spec_status().render_status_dashboard()
-    }
 }
 
 // =============================================================================
@@ -1720,102 +1714,17 @@ mod tests {
         );
     }
 
-    /// M4: `ah plan status` renders the Plan-domain coherence dashboard from a
-    /// hand-seeded `.plan-refinement/<plan>.milestones.org` ledger with one
-    /// converged and one pending coherence area, via the shared
-    /// `render_refinement_status` (the `Coherence` column + converged/pending
-    /// verdicts).
-    #[test]
-    fn test_plan_status_renders_coherence_ledger() {
-        use crate::spec::{
-            LedgerRoundRecord, RefinementDomain, initial_refinement_ledger, record_round_in_ledger,
-            refinement_ledger_path,
-        };
-
-        let tmp = tempfile::tempdir().unwrap();
-        let specs_dir = tmp.path().join("specs/Public");
-        std::fs::create_dir_all(&specs_dir).unwrap();
-        // The plan file's parent is the campaign `output_dir`; the stem is the
-        // project name (matches `PlanStatusArgs::to_spec_status`).
-        let plan_file = specs_dir.join("my.milestones.org");
-        std::fs::write(&plan_file, "#+TITLE: My Plan\n").unwrap();
-        // The project dir the ledger is rooted against is `<output_dir>/<stem>`.
-        let project_dir = specs_dir.join("my");
-        std::fs::create_dir_all(&project_dir).unwrap();
-
-        let ledger_path = refinement_ledger_path("my", &project_dir, None, RefinementDomain::Plan);
-        std::fs::create_dir_all(ledger_path.parent().unwrap()).unwrap();
-        std::fs::write(
-            &ledger_path,
-            initial_refinement_ledger("my", &project_dir, RefinementDomain::Plan),
-        )
-        .unwrap();
-
-        // Converged coherence area: two clean rounds with two independent
-        // reviewers each satisfies the four-signal gate.
-        let converged_content = "# File: dependency-graph\n";
-        for _ in 0..2 {
-            record_round_in_ledger(
-                &ledger_path,
-                "dependency-graph",
-                converged_content,
-                &LedgerRoundRecord {
-                    reviewers: vec!["mock:alpha".to_string(), "mock:beta".to_string()],
-                    new_must_fix_count: 0,
-                    contradictions_introduced: 0,
-                    frame_challenge_open_count: 0,
-                    consolidation_passes: 1,
-                    convergence_verdict: "converged".to_string(),
-                    checkpoint_commit: Some("deadbeef".to_string()),
-                    accepted_summaries: vec![],
-                },
-            )
-            .unwrap();
-        }
-        // Pending coherence area: an unclean round leaves it below the gate.
-        record_round_in_ledger(
-            &ledger_path,
-            "goal-coverage",
-            "# File: goal-coverage\n",
-            &LedgerRoundRecord {
-                reviewers: vec!["mock:alpha".to_string(), "mock:beta".to_string()],
-                new_must_fix_count: 2,
-                contradictions_introduced: 0,
-                frame_challenge_open_count: 1,
-                consolidation_passes: 0,
-                convergence_verdict: "needs_changes".to_string(),
-                checkpoint_commit: Some("cafef00d".to_string()),
-                accepted_summaries: vec!["Cover the reporting goal.".to_string()],
-            },
-        )
-        .unwrap();
-
-        let status = PlanStatusArgs {
-            bundle_glob: None,
-            output: Some(plan_file.clone()),
-            project_name: None,
-        };
-        let rendered = status.render().expect("plan status renders the coherence dashboard");
-
-        // Plan-domain column vocabulary.
-        assert!(
-            rendered.contains("Coherence"),
-            "the Plan dashboard must use the Coherence verdict column, got:\n{rendered}"
-        );
-        assert!(
-            rendered.contains("CoherenceGaps"),
-            "the Plan dashboard must use the CoherenceGaps column"
-        );
-        // Both a converged and a pending verdict are present.
-        assert!(
-            rendered.contains("converged"),
-            "the converged coherence area must render a converged verdict"
-        );
-        assert!(
-            rendered.contains("needs_changes") || rendered.contains("pending"),
-            "the pending coherence area must render a non-converged verdict"
-        );
-    }
+    // M36 removed `test_plan_status_renders_coherence_ledger`. It drove the
+    // retired native ledger-status renderer through a `#[cfg(test)]`
+    // `PlanStatusArgs::render` seam that existed only to reach it. `ah plan
+    // status` ships as the ah-lib `spec-status` loop in the Plan domain, and
+    // the property this test asserted — the Plan dashboard renders the
+    // `CoherenceGaps` / `RoundsSinceNewGap` / `Coherence` columns, and reports
+    // both a converged and a non-converged verdict — is asserted against that
+    // shipped renderer by `packages/workflow-sdk/tests/ledger.test.ts`
+    // ("renderLedgerStatus" → "uses the domain column vocabulary and reports
+    // the gate verdict", and → "carries each subsystem identity and each signal
+    // into its own column" for the two verdicts on adjacent rows).
 
     // ------------------------------------------------------------------
     // IP-M2: Editor flow for the no-argument invocation

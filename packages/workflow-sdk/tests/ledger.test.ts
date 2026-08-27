@@ -16,6 +16,7 @@ import {
   MIN_SURVIVED_RE_REVIEWS,
   parseRefinementLedger,
   pendingSubsystems,
+  type RefinementDomain,
   renderLedgerStatus,
   subsystemHasConverged,
 } from '../src/ledger.js';
@@ -29,6 +30,7 @@ function round(
     contradictions?: number;
     frame?: number;
     since?: number;
+    verdict?: string;
   } = {},
 ): string {
   return `**** Round ${n}
@@ -39,7 +41,7 @@ function round(
      :frame_challenge_open_count: ${opts.frame ?? 0}
      :rounds_since_new_must_fix: ${opts.since ?? n}
      :consolidation_passes: 1
-     :convergence_verdict: pending
+     :convergence_verdict: ${opts.verdict ?? 'pending'}
      :checkpoint_commit: none
      :END:
 
@@ -207,10 +209,70 @@ describe('renderLedgerStatus', () => {
   it('uses the domain column vocabulary and reports the gate verdict', () => {
     const ledger = parseRefinementLedger(ledgerWith([round(1), round(2)]));
     const spec = renderLedgerStatus('/tmp/l.org', ledger, 'spec');
-    expect(spec).toContain('NewMustFix');
+    // The header names the ledger the dashboard actually read: an operator
+    // reading a stale or unexpected file has no other way to notice.
+    expect(spec).toContain('Refinement ledger: /tmp/l.org');
+    // `converged` while every recorded round says `pending`: the GATE's verdict,
+    // not the last round's claim about itself.
     expect(spec).toContain('converged');
-    expect(renderLedgerStatus('/tmp/l.org', ledger, 'research')).toContain('FeaturesAdded');
-    expect(renderLedgerStatus('/tmp/l.org', ledger, 'plan')).toContain('CoherenceGaps');
+
+    // All THREE column labels per domain, not just the first. The vocabulary is
+    // one mapping (`ledgerVocabulary`), and a domain that got its must-fix
+    // column right while still reading in another domain's completeness
+    // vocabulary is the drift these labels exist to prevent.
+    const vocabulary: Record<RefinementDomain, string[]> = {
+      spec: ['NewMustFix', 'RoundsSinceNewMustFix', 'Convergence'],
+      research: ['FeaturesAdded', 'RoundsSinceNewFeature', 'Completeness'],
+      plan: ['CoherenceGaps', 'RoundsSinceNewGap', 'Coherence'],
+    };
+    for (const [domain, columns] of Object.entries(vocabulary) as [RefinementDomain, string[]][]) {
+      const rendered = renderLedgerStatus('/tmp/l.org', ledger, domain);
+      for (const column of columns) expect(rendered).toContain(column);
+    }
+  });
+
+  // A dashboard row is a mapping, and every mapping can be wired up wrong while
+  // still producing a plausible-looking table: the right numbers under the wrong
+  // labels, or a table that has quietly stopped saying WHICH milestone each row
+  // is. The column HEADERS are checked above; this checks the row beneath them.
+  //
+  // Both halves are probes, not restatements of the code. Deleting the
+  // `milestoneId`/`status` cells from `renderLedgerStatus`, or transposing the
+  // must-fix and rounds-since cells, leaves the rest of this suite — and the
+  // ah-lib suite — entirely green.
+  it('carries each subsystem identity and each signal into its own column', () => {
+    const ledger = parseRefinementLedger(
+      `#+TITLE: Spec Refinement Ledger
+
+* Milestones
+
+** M1: agentfs
+   :PROPERTIES:
+   :status: in_progress
+   :subsystem: agentfs
+   :latest_round: 1
+   :END:
+
+${round(1, { mustFix: 1, since: 0, verdict: 'needs_changes' })}
+** M2: storage
+   :PROPERTIES:
+   :status: completed
+   :subsystem: storage
+   :latest_round: 3
+   :END:
+
+${[round(1), round(2), round(3)].join('\n')}`,
+    );
+    const rendered = renderLedgerStatus('/tmp/l.org', ledger, 'spec');
+
+    // ID, Status, Subsystem, NewMustFix, Contradictions, RoundsSinceNewMustFix,
+    // Convergence — in that order, with this subsystem's own values. The row
+    // still under the gate reports the LAST ROUND's verdict verbatim.
+    expect(rendered).toMatch(/^M1\s+in_progress\s+agentfs\s+1\s+0\s+0\s+needs_changes$/m);
+    // …and the row the gate passes reports `converged` even though its latest
+    // round recorded `pending`, which is the whole reason this dashboard reads
+    // the gate rather than the ledger's self-report.
+    expect(rendered).toMatch(/^M2\s+completed\s+storage\s+0\s+0\s+3\s+converged$/m);
   });
 
   it('shows a subsystem with no rounds as unmeasured, not as clean', () => {

@@ -569,96 +569,6 @@ impl SpecConsolidateArgs {
             domain: self.domain,
         }
     }
-
-    /// RETIRED FROM PRODUCTION by M26 — kept as test-only regression evidence.
-    ///
-    /// Every domain's `consolidate` now runs through the ah-lib loop, so nothing in
-    /// `ah` reaches this body. `#[cfg(test)]` is what makes that a compile-time
-    /// fact rather than a claim: a second live implementation cannot come back
-    /// by someone re-adding a caller, which is how M15's bug survived into M21
-    /// and how M25 found the consolidation defect living in two places at once.
-    /// The tests that drive it still guard the durable ledger's semantics, and
-    /// deleting them outright is the remaining half of the retirement.
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) async fn run_native(self, config: &Config) -> Result<()> {
-        let project_name = self.project_name.clone().ok_or_else(|| {
-            anyhow::anyhow!(
-                "`ah spec consolidate` requires --project-name so it can locate the spec suite \
-                 and refinement ledger."
-            )
-        })?;
-        let project_dir = self.output_dir.join(&project_name);
-        if !project_dir.exists() {
-            anyhow::bail!("Spec directory does not exist: {}", project_dir.display());
-        }
-
-        // Reuse the refine bootstrap + provider resolution so the standalone
-        // command records into the same durable ledger and picks reviewers the
-        // same way. A consolidation-only run reuses `--loop smart` as the driver;
-        // `rigid` runs the mechanical pass directly (both call the same core).
-        let refine_args = self.to_refine_args(&project_name);
-        let ledger_path = refine_args.bootstrap_refinement(&project_dir, None).await?;
-
-        let ask_config = config.ask().cloned().unwrap_or_default();
-        let research_config = config.research().cloned().unwrap_or_default();
-        let browser_profile = ask_config.browser_profile.as_deref();
-        let chat_services = provider_discovery::discover_chat_services(browser_profile);
-        let agents = if self.with_agents || self.only_agents {
-            provider_discovery::discover_agents(
-                provider_discovery::AgentAuthPolicy::RequireLocalCredentials,
-            )
-            .await
-        } else {
-            Vec::new()
-        };
-        let providers = refine_args.resolve_review_providers(
-            chat_services,
-            agents,
-            &ask_config.service_preference_or_default(),
-            &ask_config.agent_preference_or_default(),
-        )?;
-        if providers.is_empty() {
-            anyhow::bail!("No available providers found for `ah spec consolidate`.");
-        }
-        let apply_providers =
-            providers.iter().map(|reviewer| reviewer.provider.clone()).collect::<Vec<_>>();
-
-        let query_config = QueryConfig {
-            timeout_secs: research_config.timeout.unwrap_or(SpecNewArgs::SPEC_TIMEOUT),
-            stream: research_config.stream_enabled(),
-            deep_research: false,
-            thinking_level: ThinkingLevel::Instant,
-            continuation: Default::default(),
-            browser_engine: Default::default(),
-            incognito: true,
-            non_interactive: false,
-            // The interactive CLI path: the operator's own agent
-            // credentials are the credentials. A deployment that pins
-            // agents at its LLM proxy does so through the ask endpoint.
-            agent_llm_endpoint: None,
-        };
-
-        let bundles = config.bundles().cloned().unwrap_or_default();
-        refine_args
-            .run_consolidate_with_query(
-                &project_dir,
-                &ledger_path,
-                bundles,
-                &apply_providers,
-                &query_config,
-                &|prompt, providers, query_config| {
-                    let prompt = prompt.to_string();
-                    let providers = providers.to_vec();
-                    let query_config = query_config.clone();
-                    async move {
-                        parallel_query::query_parallel(&prompt, &providers, &query_config).await
-                    }
-                },
-                &default_git_commit,
-            )
-            .await
-    }
 }
 
 /// Arguments for `ah spec status`.
@@ -3247,46 +3157,6 @@ impl SpecStatusArgs {
             .run(&repo_root, config, ah_lib)
             .await
     }
-
-    /// Render the dashboard from the native renderer.
-    ///
-    /// The entry point for the Research and Plan domains, whose refinement
-    /// campaigns are still native: one ledger, one renderer.
-    /// RETIRED FROM PRODUCTION by M26 — kept as test-only regression evidence.
-    ///
-    /// Every domain's `status` dashboard now runs through the ah-lib loop, so nothing in
-    /// `ah` reaches this body. `#[cfg(test)]` is what makes that a compile-time
-    /// fact rather than a claim: a second live implementation cannot come back
-    /// by someone re-adding a caller, which is how M15's bug survived into M21
-    /// and how M25 found the consolidation defect living in two places at once.
-    /// The tests that drive it still guard the durable ledger's semantics, and
-    /// deleting them outright is the remaining half of the retirement.
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) async fn run_native(self) -> Result<()> {
-        println!("{}", self.render_status_dashboard()?);
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn render_status_dashboard(&self) -> Result<String> {
-        let project_name = self.project_name.as_deref().ok_or_else(|| {
-            anyhow::anyhow!(
-                "`ah spec status` requires --project-name so it can locate the refinement ledger."
-            )
-        })?;
-        // Match `bootstrap_refinement`/`ah plan`: the ledger is rooted at the
-        // project dir's parent, so pass the project dir (`output_dir/<project>`).
-        let project_dir = self.output_dir.join(project_name);
-        let ledger_path = refinement_ledger_path(project_name, &project_dir, None, self.domain);
-        let ledger = read_refinement_ledger(&ledger_path)?;
-        Ok(render_refinement_status(
-            &ledger_path,
-            &ledger,
-            self.bundle_glob.as_deref(),
-            self.domain,
-        ))
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4933,38 +4803,6 @@ fn added_lines(original: &str, updated: &str) -> Vec<String> {
     added
 }
 
-/// Test-only seeding helper: record one round into a coverage/refinement ledger
-/// from plain values, without exposing the private `LedgerRoundRecord`. Used by
-/// the `ah research status` renderer test to seed a `.feature-discovery` ledger
-/// exactly as a real campaign round would.
-#[cfg(test)]
-pub(crate) fn seed_ledger_round(
-    ledger_path: &Path,
-    bundle_name: &str,
-    bundle_content: &str,
-    reviewers: &[&str],
-    new_must_fix_count: usize,
-    contradictions_introduced: usize,
-    checkpoint_commit: Option<&str>,
-    accepted_summaries: &[&str],
-) -> Result<()> {
-    record_round_in_ledger(
-        ledger_path,
-        bundle_name,
-        bundle_content,
-        &LedgerRoundRecord {
-            reviewers: reviewers.iter().map(|s| s.to_string()).collect(),
-            new_must_fix_count,
-            contradictions_introduced,
-            frame_challenge_open_count: 0,
-            consolidation_passes: 1,
-            convergence_verdict: "needs_changes".to_string(),
-            checkpoint_commit: checkpoint_commit.map(ToString::to_string),
-            accepted_summaries: accepted_summaries.iter().map(|s| s.to_string()).collect(),
-        },
-    )
-}
-
 pub(crate) fn record_round_in_ledger(
     ledger_path: &Path,
     bundle_name: &str,
@@ -5822,82 +5660,6 @@ pub(crate) fn subsystem_has_converged(subsystem: &RefinementSubsystem) -> bool {
         && signals.contradictions_introduced == 0
         && signals.frame_challenge_open_count == 0
         && meets_survived_re_review_floor(signals.survived_re_reviews)
-}
-
-#[cfg(test)]
-pub(crate) fn render_refinement_status(
-    ledger_path: &Path,
-    ledger: &RefinementLedger,
-    bundle_glob: Option<&str>,
-    domain: RefinementDomain,
-) -> String {
-    let filtered = ledger
-        .subsystems
-        .iter()
-        .filter(|subsystem| {
-            bundle_glob.is_none_or(|glob| bundle_matches(glob, &subsystem.bundle_name))
-        })
-        .collect::<Vec<_>>();
-
-    // The underlying ledger fields are domain-agnostic; only the column labels
-    // change so the completeness view reads in research vocabulary (features-added,
-    // rounds-since-new-feature, completeness) while the spec view keeps its
-    // soundness vocabulary. The mapping is exact: feature-gap ↔ must-fix,
-    // completeness ↔ convergence.
-    let (new_col, since_col, verdict_col) = match domain {
-        RefinementDomain::Spec => ("NewMustFix", "RoundsSinceNewMustFix", "Convergence"),
-        RefinementDomain::Research => ("FeaturesAdded", "RoundsSinceNewFeature", "Completeness"),
-        RefinementDomain::Plan => ("CoherenceGaps", "RoundsSinceNewGap", "Coherence"),
-    };
-
-    let mut output = String::new();
-    output.push_str(&format!("Refinement ledger: {}\n", ledger_path.display()));
-    output.push_str(&format!(
-        "{:<8} {:<12} {:<20} {:<14} {:<18} {:<24} {}\n",
-        "ID", "Status", "Subsystem", new_col, "Contradictions", since_col, verdict_col
-    ));
-    output.push_str(&format!("{}\n", "-".repeat(115)));
-
-    for subsystem in filtered {
-        let latest = subsystem.rounds.last();
-        let new_must_fix = latest
-            .map(|round| round.new_must_fix_count.to_string())
-            .unwrap_or_else(|| "-".to_string());
-        let contradictions = latest
-            .map(|round| round.contradictions_introduced.to_string())
-            .unwrap_or_else(|| "-".to_string());
-        let rounds_since = latest
-            .map(|round| round.rounds_since_new_must_fix.to_string())
-            .unwrap_or_else(|| "-".to_string());
-        let convergence = if subsystem_has_converged(subsystem) {
-            "converged"
-        } else {
-            latest.map(|round| round.convergence_verdict.as_str()).unwrap_or("pending")
-        };
-        output.push_str(&format!(
-            "{:<8} {:<12} {:<20} {:<14} {:<18} {:<24} {}\n",
-            subsystem.milestone_id,
-            subsystem.status,
-            subsystem.bundle_name,
-            new_must_fix,
-            contradictions,
-            rounds_since,
-            convergence
-        ));
-    }
-
-    output.trim_end().to_string()
-}
-
-#[cfg(test)]
-fn bundle_matches(glob: &str, bundle_name: &str) -> bool {
-    if glob == "*" {
-        return true;
-    }
-    if let Some((prefix, suffix)) = glob.split_once('*') {
-        return bundle_name.starts_with(prefix) && bundle_name.ends_with(suffix);
-    }
-    bundle_name == glob
 }
 
 fn default_git_commit(repo: &Path, message: &str, paths: &[&Path]) -> Result<String> {
@@ -6765,98 +6527,21 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_status_renders_ledger_signals() {
-        let tmp = tempfile::tempdir().unwrap();
-        let output_dir = tmp.path().join("custom-specs");
-        // Ledger is rooted a level up from the project dir (`<output_dir>/demo`),
-        // i.e. at `<output_dir>/.spec-refinement/` — where `render_status` reads.
-        let ledger_root = output_dir.join(".spec-refinement");
-        let project_dir = output_dir.join("demo");
-        std::fs::create_dir_all(&output_dir).unwrap();
-        std::fs::create_dir_all(&ledger_root).unwrap();
-        let ledger_path = ledger_root.join("demo.milestones.org");
-        std::fs::write(
-            &ledger_path,
-            initial_refinement_ledger("demo", &project_dir, RefinementDomain::Spec),
-        )
-        .unwrap();
-
-        record_round_in_ledger(
-            &ledger_path,
-            "core",
-            "# File: core.md\n\n# core\n",
-            &LedgerRoundRecord {
-                reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
-                new_must_fix_count: 1,
-                contradictions_introduced: 0,
-                frame_challenge_open_count: 0,
-                consolidation_passes: 1,
-                convergence_verdict: "needs_changes".to_string(),
-                checkpoint_commit: Some("abc123".to_string()),
-                accepted_summaries: vec!["Add retry budgets.".to_string()],
-            },
-        )
-        .unwrap();
-        record_round_in_ledger(
-            &ledger_path,
-            "api",
-            "# File: api.md\n\n# api\n",
-            &LedgerRoundRecord {
-                reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
-                new_must_fix_count: 1,
-                contradictions_introduced: 0,
-                frame_challenge_open_count: 0,
-                consolidation_passes: 1,
-                convergence_verdict: "needs_changes".to_string(),
-                checkpoint_commit: Some("def456".to_string()),
-                accepted_summaries: vec!["Clarify idempotency.".to_string()],
-            },
-        )
-        .unwrap();
-        for _ in 0..2 {
-            record_round_in_ledger(
-                &ledger_path,
-                "api",
-                "# File: api.md\n\n# api\n",
-                &LedgerRoundRecord {
-                    reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
-                    new_must_fix_count: 0,
-                    contradictions_introduced: 0,
-                    frame_challenge_open_count: 0,
-                    consolidation_passes: 1,
-                    convergence_verdict: "needs_changes".to_string(),
-                    checkpoint_commit: None,
-                    accepted_summaries: Vec::new(),
-                },
-            )
-            .unwrap();
-        }
-
-        let rendered = SpecStatusArgs {
-            bundle_glob: None,
-            output_dir,
-            project_name: Some("demo".to_string()),
-            domain: RefinementDomain::Spec,
-        }
-        .render_status_dashboard()
-        .unwrap();
-        assert!(rendered.contains(&format!("Refinement ledger: {}", ledger_path.display())));
-        assert!(rendered.contains("ID"));
-        assert!(rendered.contains("NewMustFix"));
-        assert!(rendered.contains("M1       in_progress  core"));
-        assert!(
-            rendered.contains(
-                "1              0                  0                        needs_changes"
-            )
-        );
-        assert!(rendered.contains("M2       completed    api"));
-        assert!(
-            rendered
-                .contains("0              0                  2                        converged")
-        );
-    }
-
+    // M36 removed `test_status_renders_ledger_signals`. It drove the retired
+    // native ledger-status renderer, which nothing in `ah` reached: every
+    // domain's `status` dashboard ships as the ah-lib `spec-status` loop over
+    // `renderLedgerStatus`. Each property it asserted is asserted against that
+    // shipped renderer by `packages/workflow-sdk/tests/ledger.test.ts`,
+    // "renderLedgerStatus":
+    //
+    // - the `Refinement ledger: <path>` header, the domain column vocabulary,
+    //   and the GATE's verdict rather than the last round's claim — "uses the
+    //   domain column vocabulary and reports the gate verdict";
+    // - the per-subsystem row: milestone ID, status, bundle name, and each
+    //   ledger signal in its own column — "carries each subsystem identity and
+    //   each signal into its own column";
+    // - `-` rather than `0` for a subsystem nothing has measured yet — "shows a
+    //   subsystem with no rounds as unmeasured, not as clean".
     #[test]
     fn test_refine_apply_rejects_history_voice() {
         let err = lint_design_as_planned_voice(
@@ -10531,18 +10216,15 @@ write-off transition.\n";
         assert!(area.rounds[1].checkpoint_commit.is_some());
 
         // The coverage ledger lives under `.feature-discovery`, not
-        // `.spec-refinement`, and reads in completeness vocabulary.
+        // `.spec-refinement`.
+        //
+        // The completeness VOCABULARY this dashboard renders in
+        // (`FeaturesAdded` / `Completeness`) is asserted on the shipped
+        // renderer by `packages/workflow-sdk/tests/ledger.test.ts`
+        // ("renderLedgerStatus" → "uses the domain column vocabulary and
+        // reports the gate verdict"), which is why M36 removed the native
+        // dashboard assertions that used to sit here.
         assert!(ledger_path.to_string_lossy().contains(".feature-discovery"));
-        let rendered = SpecStatusArgs {
-            bundle_glob: None,
-            output_dir: tmp.path().join("specs"),
-            project_name: Some("demo".to_string()),
-            domain: RefinementDomain::Research,
-        }
-        .render_status_dashboard()
-        .unwrap();
-        assert!(rendered.contains("FeaturesAdded"));
-        assert!(rendered.contains("Completeness"));
     }
 
     /// M7: a single facet angle cannot certify completeness — the round is
