@@ -70,10 +70,8 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       # Merge gate. Exits non-zero (fails the PR) if any in-window agent
@@ -122,10 +120,8 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       - name: Install Node.js dependencies
@@ -138,7 +134,7 @@ jobs:
         run: just check-agent-archive-coverage
 
       # Realize every rolling-window agent binary for this platform once. This
-      # is the expensive step (cache hits when Cachix is warm; a cold cache
+      # is the expensive step (cache hits when Attic is warm; a cold cache
       # downloads/builds all of them).
       - name: Build the per-version agent matrix
         run: nix build --no-link --print-out-paths .#agentVersionMatrix

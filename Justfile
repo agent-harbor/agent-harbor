@@ -3351,6 +3351,10 @@ test-webui-embedded-assets-release: webui-build-csr
 test-production-webui-deploy-workflow:
     @"{{root-dir}}/tests/production-webui-deploy-workflow-test"
 
+# Validate least-privilege Attic reads and the two explicit Nix CI publishers.
+test-attic-workflow-contract:
+    @"{{root-dir}}/tests/attic-workflow-contract-test"
+
 # Real hosted production-readiness browser gate: build the exact CSR bundle,
 # serve it from the production Server path over a fresh PostgreSQL database,
 # and drive it with Chromium using a real DB-backed cookie session.
