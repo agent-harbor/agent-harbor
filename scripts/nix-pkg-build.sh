@@ -140,9 +140,11 @@ fetch_narinfo() {
   fi
 }
 
-# Return the numeric NarSize and FileSize separated by one tab. Both fields are
-# required exactly once. This rejects HTTP error JSON, HTML, duplicate fields,
-# trailing tokens, and values that format_mib would otherwise turn into N/A.
+# Return numeric NarSize and either numeric FileSize or the literal N/A sentinel,
+# separated by one tab. StorePath and NarSize are required exactly once;
+# FileSize is optional in Attic narinfo for chunk-backed objects, but when
+# present it must be a single strict numeric field. The non-empty sentinel keeps
+# the shell's tab-delimited read unambiguous when FileSize is absent.
 parse_narinfo_sizes() {
   local expected_store_path="$1"
   local parsed_sizes
@@ -154,6 +156,7 @@ parse_narinfo_sizes() {
         store_count = 0
         nar_count = 0
         file_count = 0
+        file_size = "N/A"
         invalid = 0
       }
       /[[:cntrl:]]/ {
@@ -174,7 +177,7 @@ parse_narinfo_sizes() {
           sub(/^NarSize: /, "", nar_size)
         }
       }
-      /^[[:space:]]*FileSize[[:space:]]*:/ {
+      /^[[:space:]]*FileSize([^[:alnum:]_]|$)/ {
         file_count++
         if ($0 !~ /^FileSize: [0-9]+$/) {
           invalid = 1
@@ -184,7 +187,7 @@ parse_narinfo_sizes() {
         }
       }
       END {
-        if (invalid || store_count != 1 || nar_count != 1 || file_count != 1) {
+        if (invalid || store_count != 1 || nar_count != 1 || file_count > 1) {
           exit 65
         }
         printf "%s\t%s\n", nar_size, file_size
@@ -194,7 +197,7 @@ parse_narinfo_sizes() {
     :
   else
     parse_status=$?
-    error "Malformed narinfo: require matching StorePath and one numeric NarSize and FileSize"
+    error "Malformed narinfo: require matching StorePath, one numeric NarSize, and at most one numeric FileSize"
     return "$parse_status"
   fi
 

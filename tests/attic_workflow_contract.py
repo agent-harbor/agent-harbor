@@ -444,9 +444,12 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
         ATTIC_PUSH_BLOCK: 1,
         ATOMIC_PUBLICATION_BLOCK: 1,
         "if [[ \"$token\" == *$'\\r'* || \"$token\" == *$'\\n'* ]]": 1,
-        "if (invalid || store_count != 1 || nar_count != 1 || file_count != 1)": 1,
+        'file_size = "N/A"': 1,
+        "if (invalid || store_count != 1 || nar_count != 1 || file_count > 1)": 1,
+        'error "Malformed narinfo: require matching StorePath, one numeric NarSize, and at most one numeric FileSize"': 1,
         '$0 != "StorePath: " expected_store_path': 1,
         "/^NarSize: [0-9]+$/": 1,
+        "/^[[:space:]]*FileSize([^[:alnum:]_]|$)/": 1,
         "/^FileSize: [0-9]+$/": 1,
         "/[[:cntrl:]]/": 1,
         "IFS=$'\\t' read -r nar_size file_size <<<\"$size_fields\"": 1,
@@ -720,9 +723,24 @@ def source_mutation_tests(workflows: dict[str, str], helper_text: str) -> int:
             "remove private narinfo authorization header",
         ),
         (
+            "if (invalid || store_count != 1 || nar_count != 1 || file_count > 1)",
+            "if (invalid || store_count < 1 || nar_count < 1 || file_count > 1)",
+            "accept duplicate required narinfo fields",
+        ),
+        (
+            "if (invalid || store_count != 1 || nar_count != 1 || file_count > 1)",
             "if (invalid || store_count != 1 || nar_count != 1 || file_count != 1)",
-            "if (invalid || store_count < 1 || nar_count < 1 || file_count < 1)",
-            "accept duplicate narinfo size fields",
+            "restore mandatory FileSize",
+        ),
+        (
+            "if (invalid || store_count != 1 || nar_count != 1 || file_count > 1)",
+            "if (invalid || store_count != 1 || nar_count != 1 || file_count < 0)",
+            "accept duplicate optional FileSize",
+        ),
+        (
+            '        file_size = "N/A"\n',
+            "",
+            "remove absent FileSize sentinel",
         ),
         (
             "/^NarSize: [0-9]+$/",
@@ -733,6 +751,11 @@ def source_mutation_tests(workflows: dict[str, str], helper_text: str) -> int:
             "/^FileSize: [0-9]+$/",
             "/^FileSize: [^[:space:]]+$/",
             "accept nonnumeric FileSize",
+        ),
+        (
+            "/^[[:space:]]*FileSize([^[:alnum:]_]|$)/",
+            "/^FileSize:/",
+            "ignore shadow FileSize fields",
         ),
         (
             '$0 != "StorePath: " expected_store_path',
@@ -1021,6 +1044,13 @@ FileSize: 524288'
       printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\0hidden\\nFileSize: 524288\\n' > "$output_path"
     else
       printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\0hidden\\nFileSize: 524288\\n'
+    fi
+    ;;
+  nul-file)
+    if [[ -n "$output_path" ]]; then
+      printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 524288\\0hidden\\n' > "$output_path"
+    else
+      printf 'StorePath: /nix/store/aaaaaaaa-first\\nNarSize: 1048576\\nFileSize: 524288\\0hidden\\n'
     fi
     ;;
   *)
@@ -1376,6 +1406,52 @@ exec "{REAL_MV}" "$@"
         )
         cases += 1
 
+        metadata_without_file_size_path = temp / "metadata-without-file-size.json"
+        reset_fake_logs()
+        result = run_helper(
+            fake_bin,
+            nix_log,
+            "metadata",
+            "--output",
+            str(metadata_without_file_size_path),
+            ".#packages.x86_64-linux.ah-agents",
+            env_updates={
+                **publisher_env,
+                "TEST_NIX_SINGLE_OUTPUT": "1",
+                "TEST_NARINFO_BODY": (
+                    "StorePath: /nix/store/aaaaaaaa-first\nNarSize: 1048576"
+                ),
+            },
+        )
+        require(
+            result.returncode == 0,
+            f"metadata without FileSize failed: {result.stderr}",
+        )
+        metadata_without_file_size = json.loads(
+            metadata_without_file_size_path.read_text(encoding="utf-8")
+        )
+        require(
+            metadata_without_file_size
+            == {
+                "system": "x86_64-linux",
+                "store_path": "/nix/store/aaaaaaaa-first",
+                "narinfo_url": NARINFO_URL,
+                "nar_size": "1.0MiB",
+                "file_size": "N/A",
+                "closure_size": "196.7 MiB",
+                "closure_count": "2",
+            },
+            "metadata without FileSize did not publish the exact N/A JSON sentinel",
+        )
+        require_mask_only_output(result, "metadata without FileSize")
+        require_exact_curl_argv(authenticated=True)
+        require(
+            curl_stdin_log.read_text(encoding="utf-8") == BEARER_STDIN
+            and process_violation_log.read_text(encoding="utf-8") == "",
+            "metadata without FileSize weakened authenticated narinfo handling",
+        )
+        cases += 1
+
         atomic_failures = (
             (
                 "mkdir",
@@ -1560,7 +1636,6 @@ exec "{REAL_MV}" "$@"
                 "StorePath: /nix/store/aaaaaaaa-first\nNarSize: 1\nFileSize: 2"
             ),
             "missing-nar": "StorePath: /nix/store/aaaaaaaa-first\nFileSize: 524288",
-            "missing-file": "StorePath: /nix/store/aaaaaaaa-first\nNarSize: 1048576",
             "duplicate-nar": (
                 "StorePath: /nix/store/aaaaaaaa-first\n"
                 "NarSize: 1\nNarSize: 2\nFileSize: 3"
@@ -1580,6 +1655,25 @@ exec "{REAL_MV}" "$@"
             ),
             "trailing-file-space": (
                 "StorePath: /nix/store/aaaaaaaa-first\nNarSize: 1\nFileSize: 2 "
+            ),
+            "leading-file-value": (
+                "StorePath: /nix/store/aaaaaaaa-first\nNarSize: 1\nFileSize:  2"
+            ),
+            "leading-file-shadow": (
+                "StorePath: /nix/store/aaaaaaaa-first\nNarSize: 1\n FileSize: 2"
+            ),
+            "spaced-colon-file-shadow": (
+                "StorePath: /nix/store/aaaaaaaa-first\nNarSize: 1\nFileSize : 2"
+            ),
+            "missing-colon-file": (
+                "StorePath: /nix/store/aaaaaaaa-first\nNarSize: 1\nFileSize 2"
+            ),
+            "equals-file": (
+                "StorePath: /nix/store/aaaaaaaa-first\nNarSize: 1\nFileSize=2"
+            ),
+            "bare-file": ("StorePath: /nix/store/aaaaaaaa-first\nNarSize: 1\nFileSize"),
+            "carriage-return-file": (
+                "StorePath: /nix/store/aaaaaaaa-first\nNarSize: 1\nFileSize: 2\r"
             ),
             "tab-separator": (
                 "StorePath: /nix/store/aaaaaaaa-first\nNarSize:\t1\nFileSize: 2"
@@ -1618,7 +1712,7 @@ exec "{REAL_MV}" "$@"
                 f"{result.returncode}",
             )
             require(
-                "require matching StorePath and one numeric NarSize and FileSize"
+                "require matching StorePath, one numeric NarSize, and at most one numeric FileSize"
                 in result.stderr
                 and response_body not in result.stderr
                 and "contract-secret" not in result.stderr,
@@ -1662,6 +1756,32 @@ exec "{REAL_MV}" "$@"
         )
         require_exact_curl_argv(authenticated=True)
         require_mask_only_output(result, "NUL-bearing narinfo")
+        cases += 1
+
+        nul_file_path = temp / "metadata-malformed-nul-file.json"
+        reset_fake_logs()
+        result = run_helper(
+            fake_bin,
+            nix_log,
+            "metadata",
+            "--output",
+            str(nul_file_path),
+            ".#packages.x86_64-linux.ah-agents",
+            env_updates={
+                **publisher_env,
+                "TEST_NIX_SINGLE_OUTPUT": "1",
+                "TEST_CURL_MODE": "nul-file",
+            },
+        )
+        require(
+            result.returncode == 65
+            and "Malformed narinfo" in result.stderr
+            and "ignored null byte" not in result.stderr
+            and not nul_file_path.exists(),
+            "metadata stripped and accepted a NUL-bearing FileSize",
+        )
+        require_exact_curl_argv(authenticated=True)
+        require_mask_only_output(result, "NUL-bearing FileSize")
         cases += 1
 
         missing_metadata_token_path = temp / "metadata-missing-token.json"
@@ -1852,6 +1972,40 @@ exec "{REAL_MV}" "$@"
             "public stats sent a private authorization header",
         )
         require_exact_curl_argv(authenticated=False)
+        cases += 1
+
+        reset_fake_logs()
+        result = run_helper(
+            fake_bin,
+            nix_log,
+            "stats",
+            "/nix/store/aaaaaaaa-first",
+            env_updates={
+                "ATTIC_SUBSTITUTER": "https://attic.example/agent-harbor/",
+                "TEST_NARINFO_BODY": (
+                    "StorePath: /nix/store/aaaaaaaa-first\nNarSize: 1048576"
+                ),
+            },
+        )
+        require(
+            result.returncode == 0, f"stats without FileSize failed: {result.stderr}"
+        )
+        require(
+            result.stdout.splitlines()
+            == [
+                "pkg_narinfo_url=https://attic.example/agent-harbor/aaaaaaaa.narinfo",
+                "pkg_nar_size=1.0MiB",
+                "pkg_file_size=N/A",
+                "pkg_closure_size=196.7 MiB",
+                "pkg_closure_count=2",
+            ],
+            f"stats without FileSize returned unexpected output: {result.stdout!r}",
+        )
+        require_exact_curl_argv(authenticated=False)
+        require(
+            curl_stdin_log.read_text(encoding="utf-8") == "",
+            "public stats without FileSize sent a private authorization header",
+        )
         cases += 1
 
         stats_output = temp / "stats-output.txt"
@@ -2429,8 +2583,8 @@ emit_body "$body"
         mutations += 1
 
         weak_uniqueness = helper_text.replace(
-            "if (invalid || store_count != 1 || nar_count != 1 || file_count != 1)",
-            "if (invalid || store_count < 1 || nar_count < 1 || file_count < 1)",
+            "if (invalid || store_count != 1 || nar_count != 1 || file_count > 1)",
+            "if (invalid || store_count < 1 || nar_count < 1 || file_count > 1)",
             1,
         )
         duplicate_output = temp / "mutant-duplicate-narinfo.json"
@@ -2452,6 +2606,115 @@ emit_body "$body"
         require(
             result.returncode == 0 and duplicate_output.exists(),
             "weakening field uniqueness did not accept duplicate narinfo fields",
+        )
+        mutations += 1
+
+        mandatory_file_size = helper_text.replace(
+            "if (invalid || store_count != 1 || nar_count != 1 || file_count > 1)",
+            "if (invalid || store_count != 1 || nar_count != 1 || file_count != 1)",
+            1,
+        )
+        mandatory_file_output = temp / "mutant-mandatory-file-size.json"
+        result = run_mutant(
+            mandatory_file_size,
+            "metadata",
+            "--output",
+            str(mandatory_file_output),
+            ".#packages.x86_64-linux.default",
+            env_updates={
+                **publisher_env,
+                "TEST_NIX_SINGLE_OUTPUT": "1",
+                "TEST_NARINFO_BODY": (
+                    "StorePath: /nix/store/aaaaaaaa-first\nNarSize: 1048576"
+                ),
+            },
+        )
+        require(
+            result.returncode == 65 and not mandatory_file_output.exists(),
+            "restoring mandatory FileSize did not reject valid Attic narinfo without it",
+        )
+        mutations += 1
+
+        permissive_file_count = helper_text.replace(
+            "if (invalid || store_count != 1 || nar_count != 1 || file_count > 1)",
+            "if (invalid || store_count != 1 || nar_count != 1 || file_count < 0)",
+            1,
+        )
+        duplicate_file_output = temp / "mutant-duplicate-file-size.json"
+        result = run_mutant(
+            permissive_file_count,
+            "metadata",
+            "--output",
+            str(duplicate_file_output),
+            ".#packages.x86_64-linux.default",
+            env_updates={
+                **publisher_env,
+                "TEST_NIX_SINGLE_OUTPUT": "1",
+                "TEST_NARINFO_BODY": (
+                    "StorePath: /nix/store/aaaaaaaa-first\nNarSize: 1\n"
+                    "FileSize: 2\nFileSize: 3"
+                ),
+            },
+        )
+        require(
+            result.returncode == 0 and duplicate_file_output.exists(),
+            "permissive optional cardinality did not accept duplicate FileSize",
+        )
+        mutations += 1
+
+        permissive_file_numeric = helper_text.replace(
+            "/^FileSize: [0-9]+$/",
+            "/^FileSize: [^[:space:]]+$/",
+            1,
+        )
+        nonnumeric_file_output = temp / "mutant-nonnumeric-file-size.json"
+        result = run_mutant(
+            permissive_file_numeric,
+            "metadata",
+            "--output",
+            str(nonnumeric_file_output),
+            ".#packages.x86_64-linux.default",
+            env_updates={
+                **publisher_env,
+                "TEST_NIX_SINGLE_OUTPUT": "1",
+                "TEST_NARINFO_BODY": (
+                    "StorePath: /nix/store/aaaaaaaa-first\n"
+                    "NarSize: 1\nFileSize: invalid"
+                ),
+            },
+        )
+        require(
+            result.returncode == 0
+            and '"file_size": "N/A"'
+            in nonnumeric_file_output.read_text(encoding="utf-8"),
+            "permissive optional numeric parsing did not accept malformed FileSize",
+        )
+        mutations += 1
+
+        ignored_file_shadow = helper_text.replace(
+            "/^[[:space:]]*FileSize([^[:alnum:]_]|$)/",
+            "/^FileSize:/",
+            1,
+        )
+        shadow_file_output = temp / "mutant-shadow-file-size.json"
+        result = run_mutant(
+            ignored_file_shadow,
+            "metadata",
+            "--output",
+            str(shadow_file_output),
+            ".#packages.x86_64-linux.default",
+            env_updates={
+                **publisher_env,
+                "TEST_NIX_SINGLE_OUTPUT": "1",
+                "TEST_NARINFO_BODY": (
+                    "StorePath: /nix/store/aaaaaaaa-first\nNarSize: 1\n FileSize: 2"
+                ),
+            },
+        )
+        require(
+            result.returncode == 0
+            and '"file_size": "N/A"' in shadow_file_output.read_text(encoding="utf-8"),
+            "ignoring a shadow FileSize did not accept it as an absent field",
         )
         mutations += 1
 
