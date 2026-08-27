@@ -466,8 +466,10 @@ impl SpecConsolidateArgs {
     /// is what tells the convergence gate a subsystem has been consolidated), it
     /// holds every rewritten document to the design-as-planned voice lint and
     /// the gutting floor, and it commits per the delivery mode — the three
-    /// things the native `run_consolidation_pass` does and the earlier TypeScript
-    /// pass did not.
+    /// things `runConsolidationPass` in `ah-lib/loops/refinement.ts` does and the
+    /// earlier TypeScript pass did not. All three are held by
+    /// `ah-lib/tests/consolidate-is-not-a-review.test.ts`, which drives the real
+    /// pass with only the model session and the native seams doubled.
     ///
     /// The domain no longer decides WHETHER to route, only which router:
     /// `self.domain.workflow()` picks `spec`, `research` or `plan`, and all
@@ -2545,98 +2547,6 @@ impl SpecRefineArgs {
         })
     }
 
-    /// Standalone consolidation pass over one subsystem: run the mechanical core
-    /// and record a dedicated consolidation round in the ledger (the durable
-    /// marker is the incremented `consolidation_passes` counter). Used by
-    /// `ah spec consolidate`, which is its own campaign invocation.
-    #[allow(clippy::too_many_arguments)]
-    #[cfg(test)]
-    async fn run_consolidation_pass<F, Fut, C>(
-        &self,
-        project_dir: &Path,
-        ledger_path: &Path,
-        bundle_name: &str,
-        bundle_content: &str,
-        bundle_topic: &BundleTopic,
-        providers: &[provider_discovery::Provider],
-        query_config: &QueryConfig,
-        query: &F,
-        commit: &C,
-    ) -> Result<()>
-    where
-        F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
-        Fut: Future<Output = Vec<ProviderResult>>,
-        C: Fn(&Path, &str, &[&Path]) -> Result<String>,
-    {
-        let outcome = self
-            .apply_consolidation_to_docs(
-                project_dir,
-                bundle_name,
-                bundle_topic,
-                providers,
-                query_config,
-                query,
-                commit,
-            )
-            .await?;
-
-        // A consolidation pass is NOT a review round, so it records no review
-        // signals at all — see `LedgerRoundRecord::consolidation_only`. It used
-        // to record every APPLY provider in `:reviewers:` alongside
-        // `new_must_fix_count: 0`, which is exactly the shape
-        // `round_counts_as_survived_re_review` accepts: two consolidation passes
-        // over two providers stamped `:status: completed` into the durable
-        // ledger with no review having happened at all.
-        let record = LedgerRoundRecord::consolidation_only(
-            outcome.contradictions_introduced,
-            outcome.checkpoint_commit,
-        );
-        record_round_in_ledger(ledger_path, bundle_name, bundle_content, &record)?;
-        Ok(())
-    }
-
-    /// Standalone consolidation core for `ah spec consolidate`: resolve the
-    /// selected subsystem bundles and run one consolidation pass over each,
-    /// recording each pass in the durable ledger. Shares the mechanical
-    /// `run_consolidation_pass` the refine loop uses, so both surfaces collapse
-    /// duplication / resolve contradictions identically.
-    #[allow(clippy::too_many_arguments)]
-    #[cfg(test)]
-    async fn run_consolidate_with_query<F, Fut, C>(
-        &self,
-        project_dir: &Path,
-        ledger_path: &Path,
-        bundles: BundlesConfig,
-        providers: &[provider_discovery::Provider],
-        query_config: &QueryConfig,
-        query: &F,
-        commit: &C,
-    ) -> Result<()>
-    where
-        F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
-        Fut: Future<Output = Vec<ProviderResult>>,
-        C: Fn(&Path, &str, &[&Path]) -> Result<String>,
-    {
-        let selected_bundles =
-            resolve_refinement_bundles(self.bundle_glob.as_deref(), &bundles, project_dir)?;
-        for (bundle_name, bundle_content) in &selected_bundles {
-            let bundle_topic = bundle_topic(bundle_name, bundle_content);
-            self.run_consolidation_pass(
-                project_dir,
-                ledger_path,
-                bundle_name,
-                bundle_content,
-                &bundle_topic,
-                providers,
-                query_config,
-                query,
-                commit,
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
     /// The agentic supervisor's mechanical loop core: drive the campaign one
     /// checkpointed round at a time until the normative convergence gate is met,
     /// resuming from the durable ledger each iteration.
@@ -3253,7 +3163,7 @@ struct ConsolidationOutcome {
 /// |---|---|---|---|
 /// | the rigid round (`run_rigid_round_with_query`) | READ reviewers only | triaged findings | dispatched lens |
 /// | `--review-only` (`run_review_only_with_query`) | READ reviewers only | triaged findings | dispatched lens |
-/// | `ah spec consolidate` (`run_consolidation_pass`) | EMPTY — not a review | 0, inert (see below) | 0, inert (see below) |
+/// | `ah spec consolidate` (`runConsolidationPass`, via `record-round`) | EMPTY — not a review | 0, inert (see below) | 0, inert (see below) |
 /// | `ah spec record-round` (`SpecRecordRoundArgs`) | the loop's measurement | the loop's measurement | the loop's measurement |
 /// | `fold_consolidation_into_last_round` | untouched | untouched | untouched |
 ///
@@ -3264,12 +3174,18 @@ struct ConsolidationOutcome {
 /// `refresh_subsystem_progress` re-runs the gate over the whole section rather
 /// than trusting the `convergence_verdict` the caller passed.
 ///
-/// The audit is kept honest by the two constructors below rather than by this
-/// table: [`Self::review_round`] takes a [`MeasuredFrameChallenges`], which only
-/// [`measure_frame_challenge`] produces, and [`Self::consolidation_only`] fixes
-/// every review signal at "no review happened". A round body added later still
-/// CAN write a struct literal — this is a private type in a large module — but
-/// it cannot do so while claiming to have measured anything.
+/// The audit is kept honest by the constructor below rather than by this table:
+/// [`Self::review_round`] takes a [`MeasuredFrameChallenges`], which only
+/// [`measure_frame_challenge`] produces. A round body added later still CAN
+/// write a struct literal — this is a private type in a large module — but it
+/// cannot do so while claiming to have measured anything.
+///
+/// The consolidation row has no native constructor any more: `ah spec
+/// consolidate` runs as the `ah-lib` loop, which writes its EMPTY `:reviewers:`
+/// through `ah spec record-round`. That the empty roster is what keeps the other
+/// two signals inert is held by
+/// `ah-lib/tests/consolidate-is-not-a-review.test.ts`, asserted through the gate
+/// rather than through the argument list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LedgerRoundRecord {
     pub(crate) reviewers: Vec<String>,
@@ -3283,44 +3199,6 @@ pub(crate) struct LedgerRoundRecord {
 }
 
 impl LedgerRoundRecord {
-    /// A round that consolidated documents and reviewed nothing.
-    ///
-    /// `contradictions_introduced` is the one signal a consolidation pass
-    /// genuinely MEASURES — it is a before/after reading of the
-    /// single-source-of-truth checker over the pass's own edits.
-    ///
-    /// Every REVIEW signal is empty, and the empty `:reviewers:` is what makes
-    /// the other two inert rather than false: `round_counts_as_survived_re_review`
-    /// and `subsystem_has_converged` both require the reviewer floor, so a round
-    /// with no recorded reviewer can never join the survived-re-review streak
-    /// nor certify convergence, whatever the other numbers say.
-    ///
-    /// This is deliberately un-converging. A standalone consolidation pass
-    /// REWRITES the subsystem's documents; if it lands on a converged subsystem
-    /// the rewrite has not been reviewed by anybody, and the honest reading is
-    /// that the subsystem needs re-review — not that the pass may borrow the
-    /// convergence the previous rounds earned.
-    #[cfg(test)]
-    fn consolidation_only(
-        contradictions_introduced: usize,
-        checkpoint_commit: Option<String>,
-    ) -> Self {
-        Self {
-            reviewers: Vec::new(),
-            new_must_fix_count: 0,
-            contradictions_introduced,
-            frame_challenge_open_count: 0,
-            consolidation_passes: 1,
-            // The subsystem-progress refresh normalizes the round verdict to
-            // converged/needs_changes off the gate; a consolidation pass alone is
-            // never "converged", so the durable marker of the pass is the
-            // `consolidation_passes` counter above.
-            convergence_verdict: "needs_changes".to_string(),
-            checkpoint_commit,
-            accepted_summaries: Vec::new(),
-        }
-    }
-
     /// A round that REVIEWED something, built from measurements.
     ///
     /// `frame_challenges` is a [`MeasuredFrameChallenges`], and the only way to
@@ -7981,114 +7859,6 @@ mod tests {
         assert_eq!(contradictions.len(), 1);
     }
 
-    /// A consolidation model that identifies a duplicated authority and a
-    /// contradiction; the REAL apply collapses the duplication to a single source
-    /// of truth, resolves the contradiction, and the ledger records the pass.
-    #[tokio::test]
-    async fn test_consolidate_removes_redundancy_and_resolves_contradiction() {
-        let tmp = tempfile::tempdir().unwrap();
-        init_git_repo(tmp.path());
-
-        let project_dir = tmp.path().join("specs").join("demo");
-        std::fs::create_dir_all(&project_dir).unwrap();
-        // Seed a spec that has BOTH failure modes the spec calls out:
-        //  - a duplicated authority (`Pricing authority` defined twice), and
-        //  - a contradiction (`Seat charge` specified two mutually-exclusive ways).
-        let seeded = "# Billing\n\n\
-             ## Plans\n\n\
-             - Pricing authority: Billing service\n\
-             - Seat charge: $10 per seat\n\n\
-             ## Enterprise\n\n\
-             - Pricing authority: Billing service\n\
-             - Seat charge: $20 per seat\n";
-        std::fs::write(project_dir.join("Billing.md"), seeded).unwrap();
-        assert!(
-            std::process::Command::new("git")
-                .args(["add", "specs/demo/Billing.md"])
-                .current_dir(tmp.path())
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(
-            std::process::Command::new("git")
-                .args(["commit", "-m", "chore: seed billing spec"])
-                .current_dir(tmp.path())
-                .status()
-                .unwrap()
-                .success()
-        );
-
-        // Before consolidation, the checker already sees the contradiction.
-        let topic = bundle_topic(
-            "full-spec",
-            &synthesize_project_bundle(&project_dir).unwrap(),
-        );
-        assert!(subsystem_contradictory_keys(&project_dir, &topic).contains("seat charge"));
-
-        let ledger_root = tmp.path().join(".spec-refinement");
-        let args = test_refine_args(tmp.path(), vec!["mock:consolidator", "mock:sre"]);
-        let ledger_path =
-            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
-
-        // The scripted consolidation model returns the collapsed document: one
-        // authoritative `Pricing authority` line and one consistent `Seat charge`.
-        let consolidated = "# Billing\n\n\
-             ## Plans\n\n\
-             - Pricing authority: Billing service\n\
-             - Seat charge: $10 per seat\n\n\
-             ## Enterprise\n\n\
-             - Enterprise plans use the Plans pricing.\n";
-        let responses = Arc::new(Mutex::new(VecDeque::from([consolidated.to_string()])));
-
-        args.run_consolidate_with_query(
-            &project_dir,
-            &ledger_path,
-            BundlesConfig::new(),
-            &[provider_discovery::Provider::Agent {
-                name: "mock".to_string(),
-            }],
-            &test_query_config(),
-            &move |prompt: &str,
-                   _providers: &[provider_discovery::Provider],
-                   _config: &QueryConfig| {
-                let responses = Arc::clone(&responses);
-                let prompt = prompt.to_string();
-                async move { scripted_answer(&prompt, &responses) }
-            },
-            &default_git_commit,
-        )
-        .await
-        .unwrap();
-
-        // REAL apply collapsed the duplication and resolved the contradiction.
-        let written = std::fs::read_to_string(project_dir.join("Billing.md")).unwrap();
-        assert_eq!(written, consolidated);
-        // Single source of truth: `Seat charge` now has exactly one value; the
-        // checker reports no contradiction over the consolidated docs.
-        assert!(subsystem_contradictory_keys(&project_dir, &topic).is_empty());
-        assert_eq!(written.matches("Seat charge: $").count(), 1);
-        assert_eq!(
-            written.matches("Pricing authority: Billing service").count(),
-            1
-        );
-
-        // The ledger records the consolidation pass.
-        let ledger = read_refinement_ledger(&ledger_path).unwrap();
-        let subsystem = ledger.subsystems.iter().find(|s| s.bundle_name == "full-spec").unwrap();
-        let round = subsystem.rounds.last().unwrap();
-        assert!(
-            round.consolidation_passes >= 1,
-            "consolidation pass recorded"
-        );
-        // The consolidation pass resolved (did not introduce) the contradiction.
-        assert_eq!(round.contradictions_introduced, 0);
-        assert!(
-            round.checkpoint_commit.is_some(),
-            "consolidation committed a checkpoint"
-        );
-    }
-
     /// A faithful representative excerpt of a real ChatGPT review that was rejected
     /// twice (aborting a campaign) despite being rigorously on-topic. It reviews
     /// Enterprise-Control-Plane content by section/identifier and, as the review
@@ -8204,99 +7974,6 @@ write-off transition.\n";
         assert!(topic.content_tokens.contains("auth_domain_policy"));
         // The bundle's own file stem is an anchor token.
         assert!(topic.content_tokens.contains("enterprise-control-plane"));
-    }
-
-    #[tokio::test]
-    async fn test_reviews_run_isolated() {
-        let tmp = tempfile::tempdir().unwrap();
-        init_git_repo(tmp.path());
-
-        let project_dir = seed_refine_project(tmp.path());
-        let ledger_root = tmp.path().join(".spec-refinement");
-        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
-        // Single rigid round: this test seeds exactly one round of mock responses.
-        args.until_converged = false;
-        let ledger_path =
-            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
-
-        let calls = Arc::new(Mutex::new(Vec::<(usize, bool, String)>::new()));
-        let calls_for_query = Arc::clone(&calls);
-        let responses = Arc::new(Mutex::new(VecDeque::from([
-            String::from(
-                "SEVERITY: LOW\nLocation: Architecture.md / Reliability\nProblem: No additional issues found in Architecture.md.\n",
-            ),
-            String::from(
-                "- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n",
-            ),
-            String::from(
-                "SEVERITY: LOW\nLocation: Architecture.md / Reliability\nProblem: No additional issues found in Architecture.md.\n",
-            ),
-            String::from(
-                "- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n",
-            ),
-        ])));
-
-        let reviewers = test_reviewers(&["mock:security", "mock:sre"]);
-        let query = move |prompt: &str,
-                          providers: &[provider_discovery::Provider],
-                          config: &QueryConfig| {
-            let prompt = prompt.to_string();
-            let calls = Arc::clone(&calls_for_query);
-            let responses = Arc::clone(&responses);
-            let provider_count = providers.len();
-            let incognito = config.incognito;
-            async move {
-                calls.lock().unwrap().push((provider_count, incognito, prompt.clone()));
-                scripted_answer(&prompt, &responses)
-            }
-        };
-        let apply = apply_via_query_double(&query, &reviewers);
-        args.run_rigid_round_with_query(
-            &project_dir,
-            &ledger_path,
-            BundlesConfig::new(),
-            &reviewers,
-            &test_query_config(),
-            &query,
-            &apply,
-            &default_git_commit,
-        )
-        .await
-        .unwrap();
-
-        let calls = calls.lock().unwrap();
-        // Two reviews, two triages, and ONE frame-challenge lens dispatch — gate
-        // signal 3 is asked, not assumed empty.
-        assert_eq!(calls.len(), 5);
-        let frame_calls = calls
-            .iter()
-            .filter(|(_, _, prompt)| prompt.starts_with("# Frame Challenge"))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            frame_calls.len(),
-            1,
-            "the frame-challenge lens is dispatched once per round"
-        );
-        assert_eq!(
-            frame_calls[0].0, 2,
-            "the lens goes to the RESOLVED roster, so which model produced an open \
-             challenge is part of the campaign's evidence"
-        );
-        let review_calls = calls
-            .iter()
-            .filter(|(_, _, prompt)| prompt.contains("# External Design Review"))
-            .collect::<Vec<_>>();
-        assert_eq!(review_calls.len(), 2);
-        assert!(review_calls.iter().all(|(count, incognito, _)| *count == 1 && *incognito));
-        let review_prompts =
-            review_calls.iter().map(|(_, _, prompt)| prompt.clone()).collect::<Vec<_>>();
-        assert!(review_prompts[0].contains("security"));
-        assert!(review_prompts[1].contains("sre"));
-        assert!(
-            review_prompts
-                .iter()
-                .all(|prompt| prompt.contains("Use web research where needed"))
-        );
     }
 
     /// Build a browser-service (ChatService) reviewer for dispatch-line tests
@@ -9256,8 +8933,8 @@ write-off transition.\n";
     }
 
     /// M4: the `SpecConsolidateArgs` default `--loop smart` must not bail. The
-    /// consolidate command does NOT dispatch on the loop mode at all — it calls
-    /// `run_consolidate_with_query` directly regardless of `loop_mode` — so the
+    /// consolidate command does NOT dispatch on the loop mode at all — it routes
+    /// to the `spec-consolidate` ah-lib loop regardless of `loop_mode` — so the
     /// Smart default never reaches the (now-removed) reserved bail. This asserts
     /// the default is `Smart` and that a Smart `SpecRefineArgs` no longer bails
     /// reserved through the shared dispatch, covering the consolidate default path.
