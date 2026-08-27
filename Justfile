@@ -3355,6 +3355,10 @@ test-production-webui-deploy-workflow:
 test-attic-workflow-contract:
     @"{{root-dir}}/tests/attic-workflow-contract-test"
 
+# Validate current executable flake outputs and fail-closed installer evaluation.
+test-nix-flake-output-contract:
+    @"{{root-dir}}/tests/nix-flake-output-contract-test"
+
 # Real hosted production-readiness browser gate: build the exact CSR bundle,
 # serve it from the production Server path over a fresh PostgreSQL database,
 # and drive it with Chromium using a real DB-backed cookie session.

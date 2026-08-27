@@ -30,6 +30,22 @@
 
 set -euo pipefail
 
+# Direct CI publisher steps do not run through the Justfile's nix-env.sh. When
+# they provide the authenticated platform checkout, load the same narrow Nix
+# wrapper explicitly so flake commands cannot fall back to the locked private
+# GitHub archive. Keep this opt-in: isolated helper tests and consumers without
+# a platform checkout must not inherit developer shell state accidentally.
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -n "${AH_PLATFORM_DIR:-}" ]]; then
+  if [[ ! -d "${AH_PLATFORM_DIR}/crates" ]]; then
+    printf '[ERROR] AH_PLATFORM_DIR has no crates directory: %s\n' "$AH_PLATFORM_DIR" >&2
+    exit 66
+  fi
+  # shellcheck source-path=SCRIPTDIR
+  # shellcheck source=nix-override-shim.sh
+  source "${script_dir}/nix-override-shim.sh"
+fi
+
 # =============================================================================
 # Global Configuration and Helpers
 # =============================================================================
@@ -286,24 +302,40 @@ EOF
   # Convert comma-separated platforms to array
   IFS=',' read -ra platform_array <<<"$platforms"
 
-  # Evaluate each platform
+  # Resolve the complete platform set before publishing anything. In
+  # particular, GITHUB_OUTPUT must not contain a plausible partial result when
+  # a later platform fails.
+  local -a resolved_platforms=()
+  local -a resolved_paths=()
   for platform in "${platform_array[@]}"; do
     # Substitute {system} in the pattern
     local flake_output="${flake_pattern//\{system\}/$platform}"
 
     info "Evaluating $flake_output..."
 
-    # Try to evaluate the output path
-    local store_path
-    store_path=$(nix eval --raw "${flake_output}.outPath" 2>/dev/null || echo "")
-
-    if [[ -n "$store_path" ]]; then
-      output_path "$platform" "$store_path"
-      info "$platform: $store_path"
+    local store_path eval_status
+    if store_path=$(nix eval --raw "${flake_output}.outPath"); then
+      :
     else
-      output_path "$platform" ""
-      info "$platform: (failed to evaluate)"
+      eval_status=$?
+      error "Failed to evaluate $flake_output (nix exit $eval_status)"
+      return "$eval_status"
     fi
+    if [[ -z "$store_path" ]]; then
+      error "Failed to evaluate $flake_output: nix returned an empty outPath"
+      return 1
+    fi
+
+    resolved_platforms+=("$platform")
+    resolved_paths+=("$store_path")
+  done
+
+  local index
+  for index in "${!resolved_platforms[@]}"; do
+    local platform="${resolved_platforms[$index]}"
+    local store_path="${resolved_paths[$index]}"
+    output_path "$platform" "$store_path"
+    info "$platform: $store_path"
   done
 
   # Output JSON if that format was selected

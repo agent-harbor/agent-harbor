@@ -47,6 +47,11 @@ PUBLISH_ENV = {
     "ATTIC_SUBSTITUTER": "${{ vars.ATTIC_SUBSTITUTER }}",
 }
 
+NIX_CI_PUBLISH_ENV = {
+    "AH_PLATFORM_DIR": "${{ github.workspace }}/platform",
+    **PUBLISH_ENV,
+}
+
 MASK_BLOCK = """  # Emit the documented workflow command before dispatch. Keeping it outside
   # cmd_build is important because cmd_metadata captures cmd_build's stdout as
   # the built store path.
@@ -259,7 +264,7 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
         publisher_blocks.append(block)
         env = mapping_from_section(block, "env", f"nix-ci.yml/{publisher_name}")
         require(
-            env == PUBLISH_ENV,
+            env == NIX_CI_PUBLISH_ENV,
             f"nix-ci.yml/{publisher_name}: wrong Attic publisher env {env}",
         )
 
@@ -420,7 +425,7 @@ def source_mutation_tests(workflows: dict[str, str], helper_text: str) -> int:
         "Build and push devshell to Attic",
         "Build, push to Attic, and collect metadata",
     ):
-        for key, value in PUBLISH_ENV.items():
+        for key, value in NIX_CI_PUBLISH_ENV.items():
             mutated = copy.deepcopy(workflows)
             original = mutated["nix-ci.yml"]
             publisher = step_block(original, publisher_name, "nix-ci.yml")
