@@ -62,6 +62,9 @@ jobs:
       - name: Verify executable Nix flake outputs
         run: just test-nix-flake-output-contract
 
+      - name: Verify Cargo registry policy
+        run: just test-cargo-registry-contract
+
       # Fail the merge on a lock file that does not satisfy `--locked`. This
       # is first because it is seconds long and because while it is broken
       # NOTHING in the workspace builds `--locked` — every later step in every
