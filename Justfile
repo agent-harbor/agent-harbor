@@ -3710,7 +3710,10 @@ deploy-fskit-extension-dev:
     @echo "📦 Installing AgentHarbor to /Applications..."
     @echo "⚠️  Killing any running instances..."
     -pkill -9 AgentHarborFSKitTestHost 2>/dev/null || true
-    -pkill -9 agent-harbor-gui 2>/dev/null || true
+    @# Both recipes install over /Applications/Agent Harbor.app, so this one has
+    @# to be able to stop an Electron build sitting there too. See the note in
+    @# deploy-fskit-extension for why the process name is not agent-harbor-gui.
+    -pkill -9 -f "Agent Harbor.app/Contents/" 2>/dev/null || true
     @echo "🗑️  Removing old versions from /Applications..."
     -rm -rf "/Applications/Agent Harbor.app" 2>/dev/null || true
     -rm -rf "/Applications/AgentHarborFSKitTestHost.app" 2>/dev/null || true
@@ -3737,7 +3740,12 @@ deploy-fskit-extension:
     @echo ""
     @echo "📦 Installing Agent Harbor to /Applications..."
     @echo "⚠️  Killing any running instances..."
-    -pkill -9 agent-harbor-gui 2>/dev/null || true
+    @# Match the bundle path, not a process name. `productName` is "Agent Harbor",
+    @# so no process is ever called `agent-harbor-gui` (that is the npm package
+    @# name) and killing it was a silent no-op that left a running app to be
+    @# deleted underneath itself. The path also reaches the Electron helpers under
+    @# Contents/Frameworks and any copy running from the build directory.
+    -pkill -9 -f "Agent Harbor.app/Contents/" 2>/dev/null || true
     -pkill -9 AgentHarborFSKitTestHost 2>/dev/null || true
     @echo "🗑️  Removing old versions from /Applications..."
     -rm -rf "/Applications/Agent Harbor.app" 2>/dev/null || true
@@ -6111,14 +6119,10 @@ build-cli-darwin-current-arch:
         echo "Error: unsupported architecture: $ARCH"; \
         exit 1; \
     fi; \
+    set -e; \
     echo "Building CLI binaries for macOS $ARCH ($TRIPLE)..."; \
     cargo build --release --target "$TRIPLE" --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy; \
-    echo "Fixing /nix/store dylib references..."; \
-    ./scripts/fix-macos-nix-refs.sh "target/$TRIPLE/release/ah" "target/$TRIPLE/release/ah-fs-snapshots-daemon" "target/$TRIPLE/release/llm-api-proxy"; \
-    echo "CLI binaries built:"; \
-    echo "  target/$TRIPLE/release/ah"; \
-    echo "  target/$TRIPLE/release/ah-fs-snapshots-daemon"; \
-    echo "  target/$TRIPLE/release/llm-api-proxy"
+    ./scripts/stage-darwin-cli-binaries.sh "$TRIPLE"
 
 # Build CLI binaries for both macOS architectures (arm64 + x64)
 build-cli-darwin-universal:
@@ -6128,19 +6132,10 @@ build-cli-darwin-universal:
     fi
     @echo "Building CLI binaries for macOS arm64..."
     cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
-    @echo "Fixing /nix/store dylib references (arm64)..."
-    ./scripts/fix-macos-nix-refs.sh target/aarch64-apple-darwin/release/ah target/aarch64-apple-darwin/release/ah-fs-snapshots-daemon target/aarch64-apple-darwin/release/llm-api-proxy
+    ./scripts/stage-darwin-cli-binaries.sh aarch64-apple-darwin
     @echo "Building CLI binaries for macOS x64..."
     cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
-    @echo "Fixing /nix/store dylib references (x64)..."
-    ./scripts/fix-macos-nix-refs.sh target/x86_64-apple-darwin/release/ah target/x86_64-apple-darwin/release/ah-fs-snapshots-daemon target/x86_64-apple-darwin/release/llm-api-proxy
-    @echo "CLI binaries built:"
-    @echo "  target/aarch64-apple-darwin/release/ah"
-    @echo "  target/aarch64-apple-darwin/release/ah-fs-snapshots-daemon"
-    @echo "  target/aarch64-apple-darwin/release/llm-api-proxy"
-    @echo "  target/x86_64-apple-darwin/release/ah"
-    @echo "  target/x86_64-apple-darwin/release/ah-fs-snapshots-daemon"
-    @echo "  target/x86_64-apple-darwin/release/llm-api-proxy"
+    ./scripts/stage-darwin-cli-binaries.sh x86_64-apple-darwin
 
 # Build CLI binaries for macOS arm64 only
 build-cli-darwin-arm64:
@@ -6149,8 +6144,7 @@ build-cli-darwin-arm64:
         exit 1; \
     fi
     cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
-    @echo "Fixing /nix/store dylib references..."
-    ./scripts/fix-macos-nix-refs.sh target/aarch64-apple-darwin/release/ah target/aarch64-apple-darwin/release/ah-fs-snapshots-daemon target/aarch64-apple-darwin/release/llm-api-proxy
+    ./scripts/stage-darwin-cli-binaries.sh aarch64-apple-darwin
 
 # Build CLI binaries for macOS x64 only
 build-cli-darwin-x64:
@@ -6159,8 +6153,7 @@ build-cli-darwin-x64:
         exit 1; \
     fi
     cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
-    @echo "Fixing /nix/store dylib references..."
-    ./scripts/fix-macos-nix-refs.sh target/x86_64-apple-darwin/release/ah target/x86_64-apple-darwin/release/ah-fs-snapshots-daemon target/x86_64-apple-darwin/release/llm-api-proxy
+    ./scripts/stage-darwin-cli-binaries.sh x86_64-apple-darwin
 
 # Build AI agent binaries for macOS Electron packaging
 # These binaries (codex, codex-acp, claude-code-acp) come from external Nix flake

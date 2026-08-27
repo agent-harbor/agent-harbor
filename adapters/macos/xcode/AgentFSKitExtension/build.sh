@@ -45,6 +45,13 @@ if [ "$CONFIGURATION" = "release" ]; then
   CARGO_PROFILE="--release"
 fi
 
+# Where cargo actually writes. The devshell relocates the build directory via
+# CARGO_TARGET_DIR, so the in-tree `target/` is only the fallback — reading from
+# it unconditionally meant the cargo builds below succeeded and the lipo/cp that
+# consumes them then failed on a path that never existed.
+TARGET_ROOT="${CARGO_TARGET_DIR:-$PROJECT_ROOT/target}"
+RUST_CONFIG_DIR=$([ "$CONFIGURATION" = "release" ] && echo "release" || echo "debug")
+
 # Build unified library to avoid duplicate symbol issues with Swift linking
 # See: https://mozilla.github.io/application-services/book/design/swift-package-manager.html
 echo "Building unified AgentFS FSKit library (agentfs-fskit-unified)..."
@@ -60,24 +67,20 @@ if [ "$ARCH" = "universal" ]; then
   cargo build $CARGO_PROFILE --target x86_64-apple-darwin -p agentfs-fskit-unified
 
   echo "Creating universal Rust library with lipo..."
-  RUST_CONFIG_DIR=$([ "$CONFIGURATION" = "release" ] && echo "release" || echo "debug")
   lipo -create \
-    "$PROJECT_ROOT/target/aarch64-apple-darwin/$RUST_CONFIG_DIR/libagentfs_fskit_unified.a" \
-    "$PROJECT_ROOT/target/x86_64-apple-darwin/$RUST_CONFIG_DIR/libagentfs_fskit_unified.a" \
+    "$TARGET_ROOT/aarch64-apple-darwin/$RUST_CONFIG_DIR/libagentfs_fskit_unified.a" \
+    "$TARGET_ROOT/x86_64-apple-darwin/$RUST_CONFIG_DIR/libagentfs_fskit_unified.a" \
     -output "$SCRIPT_DIR/libs/libagentfs_fskit_unified.a"
 elif [ "$ARCH" = "arm64" ]; then
   cargo build $CARGO_PROFILE --target aarch64-apple-darwin -p agentfs-fskit-unified
-  RUST_CONFIG_DIR=$([ "$CONFIGURATION" = "release" ] && echo "release" || echo "debug")
-  cp "$PROJECT_ROOT/target/aarch64-apple-darwin/$RUST_CONFIG_DIR/libagentfs_fskit_unified.a" "$SCRIPT_DIR/libs/"
+  cp "$TARGET_ROOT/aarch64-apple-darwin/$RUST_CONFIG_DIR/libagentfs_fskit_unified.a" "$SCRIPT_DIR/libs/"
 elif [ "$ARCH" = "x86_64" ]; then
   cargo build $CARGO_PROFILE --target x86_64-apple-darwin -p agentfs-fskit-unified
-  RUST_CONFIG_DIR=$([ "$CONFIGURATION" = "release" ] && echo "release" || echo "debug")
-  cp "$PROJECT_ROOT/target/x86_64-apple-darwin/$RUST_CONFIG_DIR/libagentfs_fskit_unified.a" "$SCRIPT_DIR/libs/"
+  cp "$TARGET_ROOT/x86_64-apple-darwin/$RUST_CONFIG_DIR/libagentfs_fskit_unified.a" "$SCRIPT_DIR/libs/"
 else
   # Native architecture
   cargo build $CARGO_PROFILE -p agentfs-fskit-unified
-  RUST_CONFIG_DIR=$([ "$CONFIGURATION" = "release" ] && echo "release" || echo "debug")
-  cp "$PROJECT_ROOT/target/$RUST_CONFIG_DIR/libagentfs_fskit_unified.a" "$SCRIPT_DIR/libs/"
+  cp "$TARGET_ROOT/$RUST_CONFIG_DIR/libagentfs_fskit_unified.a" "$SCRIPT_DIR/libs/"
 fi
 
 echo "Building Swift extension with Swift Package Manager..."
