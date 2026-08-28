@@ -6999,6 +6999,15 @@ session no longer edits the document.**
   renaming the pointers to their vitest titles — is REFUSED: a name with spaces
   is classified as a command and never checked, so the lint errors would vanish
   because the checker stopped looking.
+  - **RESOLVED after M36.** =specs/Public/Milestones-Files.md= now defines four
+    *Verification Pointer Forms* and states that whitespace in a =test_name=
+    carries no classification meaning; =verify_test_exists= gained a
+    TypeScript arm that matches the =it()=/=test()=/=describe()= title
+    verbatim, and =is_command_style_test= was replaced by =is_command_pointer=,
+    which recognises only a closed list of runner commands. All 25 pointers in
+    =Spec-Writing.milestones.org= were re-pointed at the case that asserts each
+    property; that file's =OPEN ITEM= block is now a =CLOSED ITEM= block
+    recording the resolution.
 - **=ah lint --check-tests= is NOT clean on =Spec-Writing.milestones.org=**: 24
   errors, every one of them "no =file:= property". Diffed before against after
   at the close: the same 24 entries, the same names, the same statuses, the
@@ -7007,3 +7016,6 @@ session no longer edits the document.**
   removed none. It is still a pre-existing failure rather than a pass, and is
   recorded as such rather than ticked. =ah lint --check-tests= on
   =ah-workflow-commands.milestones.org= itself IS clean (exit 0).
+  - **RESOLVED after M36**: with the TypeScript pointer form in place all 24
+    were fixed, and =ah lint --check-tests specs/Public/Spec-Writing.milestones.org=
+    now exits 0.

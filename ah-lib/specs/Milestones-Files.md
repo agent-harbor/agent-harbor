@@ -375,13 +375,13 @@ Document-level properties are placed in a `* Document` section at the top of the
 
 ### Milestone Properties
 
-| Property             | Required | Description                                                                                                                       |
-| -------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `:status:`           | Yes      | One of: `planned`, `in_progress`, `partially_completed`, `completed`, `blocked` (the alias `done` ≡ `completed` is also accepted) |
-| `:depends_on:`       | Yes      | Space-separated milestone IDs that must already be completed (empty string if no dependencies)                                    |
-| `:external_prereqs:` | No       | Space-separated references to external specs or initiatives that must already be green                                            |
+| Property             | Required | Description                                                                                                                                                                               |
+| -------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `:status:`           | Yes      | One of: `planned`, `in_progress`, `partially_completed`, `completed`, `blocked` (the alias `done` ≡ `completed` is also accepted)                                                         |
+| `:depends_on:`       | Yes      | Space-separated milestone IDs that must already be completed (empty string if no dependencies)                                                                                            |
+| `:external_prereqs:` | No       | Space-separated references to external specs or initiatives that must already be green                                                                                                    |
 | `:complexity:`       | No       | One of `small`, `medium`, `large`. Optional hint that drives `ah implement --milestone-strategy auto` and, through an operator-configured mapping, the TIER the work is given (see below) |
-| `:requires:`         | No       | Space- or comma-separated executor capabilities the milestone's work needs (`os.windows`, `gpu.metal`, …). See [Platform requirements](#platform-requirements-requires) |
+| `:requires:`         | No       | Space- or comma-separated executor capabilities the milestone's work needs (`os.windows`, `gpu.metal`, …). See [Platform requirements](#platform-requirements-requires)                   |
 
 The optional `:complexity:` property lets a plan author signal how much work a
 milestone represents so the executor can pick an inner implementation strategy
@@ -496,19 +496,77 @@ carry a trailing annotation after the ID (e.g. `M7 (completed)`).
 
 Each verification entry MUST have:
 
-| Property      | Required    | Description                                                                                                                                                                                                                                                                                                                   |
-| ------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `test_name`   | Yes         | Test function name (must exist in `file` when status is not `pending`)                                                                                                                                                                                                                                                        |
-| `file`        | Conditional | Path to file containing the test. **Required** when `status` is non-`pending` _and_ test-existence checking is enabled (`ah lint` without `--skip-test-check`); the fast pre-commit hook runs with `--skip-test-check` and validates structure/vocabulary only. Optional when `status` is `pending` (test may not exist yet). |
-| `description` | Yes         | Human-readable description of what is verified                                                                                                                                                                                                                                                                                |
-| `status`      | Yes         | Leading token must be one of `pending`, `passing`, `failing`. The past-tense aliases `passed` ≡ `passing` and `failed` ≡ `failing`, and `completed`/`done` ≡ `passing`, are also accepted. A trailing annotation after the verb (e.g. `passed 2026-05-23; 13397 passed, 0 failed`) is allowed and ignored by the linter.      |
+| Property      | Required    | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ------------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `test_name`   | Yes         | Verification pointer. Its shape selects one of the pointer forms below, and — except for the command pointer — it MUST resolve inside `file` when `status` is not `pending`.                                                                                                                                                                                                                                                                                                                               |
+| `file`        | Conditional | Path to the single file containing the test. **Required** when `status` is non-`pending` _and_ test-existence checking is enabled (`ah lint --check-tests`), **except** for a command pointer, which names an executable invocation rather than a location. The fast pre-commit hook runs `ah lint` without `--check-tests` and validates structure/vocabulary only. Optional when `status` is `pending` (test may not exist yet). Exactly one path: a comma-separated list of paths is NOT a valid value. |
+| `description` | Yes         | Human-readable description of what is verified                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `status`      | Yes         | Leading token must be one of `pending`, `passing`, `failing`. The past-tense aliases `passed` ≡ `passing` and `failed` ≡ `failing`, and `completed`/`done` ≡ `passing`, are also accepted. A trailing annotation after the verb (e.g. `passed 2026-05-23; 13397 passed, 0 failed`) is allowed and ignored by the linter.                                                                                                                                                                                   |
+
+### Verification Pointer Forms
+
+A `test_name` is one of exactly four forms. The form is decided by the value
+itself, in the order listed; there is no other classification rule, and in
+particular **the presence of whitespace in a `test_name` carries no meaning**.
+
+1. **Command pointer.** The first whitespace-delimited token of `test_name` is
+   one of the runner commands `just`, `cargo`, `npm`, `npx`, `yarn`, `pnpm`,
+   `make`, `cmake`, `gradle`, `mvn`, `go`, `python`, `python3`, `pytest`,
+   `node`, `deno`, `bun`, `bash`, `sh`, `prek`, `nix`, `nix-instantiate`,
+   `git` — and the token is
+   followed by at least one argument. The vocabulary is "commands a milestone
+   may legitimately ask you to run", not "test runners"; that is why shells and
+   `git` are in it. This is the only form for which `file`
+   is optional, because the pointer already says how to run the check. When
+   `file` IS given it is still validated: the path must exist, and a `just <target>`
+   pointer whose `file` is a Justfile must name a target that Justfile defines.
+
+2. **Justfile target pointer.** `file` names a Justfile (`Justfile` or
+   `justfile`). `test_name` is the target name, optionally preceded by the word
+   `just` and a space. The target must be defined in that Justfile.
+
+3. **TypeScript/JavaScript pointer.** `file` names a `.ts`, `.tsx`, `.js`,
+   `.jsx`, `.mjs`, or `.cjs` file. `test_name` is the **verbatim title** of a
+   `it(…)`, `test(…)`, or `describe(…)` block in that file — the title string
+   exactly as a human reads it, not a slug invented for the milestone file.
+   The linter matches the title against every `it`/`test`/`describe` title
+   literal in the file, in any of the three JavaScript quote styles (`'…'`, `"…"`,
+   `` `…` ``), with the modifier suffixes (`.only`, `.skip`, `.each`,
+   `.concurrent`, `.todo`, `.fails`, `.sequential`, `.for`) accepted, and with
+   standard string escapes (`\'`, `\"`, `` \` ``, `\\`, `\n`, `\t`) decoded
+   before comparison. A title assembled by template interpolation (`${…}`)
+   cannot be pointed at verbatim; give such a test a literal title, or point at
+   the enclosing `describe` title instead.
+
+   Titles routinely contain spaces, quotes and backticks. That is expected and
+   is not a command pointer — see form 1 for what a command pointer is.
+
+   The title scan is lexical, not a JavaScript parse: a title that appears only
+   inside a comment or inside another string literal is still collected, so
+   commenting a test out does not by itself turn its pointer red. The `status:`
+   field and `ah lint --status-gate`, not this check, are what assert that a
+   test actually runs and passes.
+
+4. **Rust pointer.** Otherwise: `test_name` is a Rust test function name and
+   must appear in `file` as `fn <name>(` or `async fn <name>(`. A `::`-path
+   prefix (e.g. `spec::tests::test_thing`) is accepted; only the final segment
+   is matched against the function definition.
+
+Forms 2–4 are all _test pointers_: `file` is mandatory for them once `status`
+is non-`pending` and test-existence checking is enabled, and the linter fails
+if the named test cannot be found in the named file. Only form 1 waives `file`.
+
+Test-name uniqueness follows the same split: test-pointer names must be unique
+across the whole document (they name one concrete test), while a command
+pointer must be unique only within its milestone (the same command legitimately
+verifies several milestones).
 
 ## Test Name Requirements
 
 Test names must be:
 
 1. **Exist in specified file**: When `file` is provided, the linter verifies the test name exists in that file
-2. **Unique**: No two tests should have the same name within a milestone file
+2. **Unique**: See the uniqueness rule above — test-pointer names document-wide, command pointers per-milestone
 3. **Descriptive**: Indicate what is being tested
 4. **Prefixed**: Use consistent prefixes by category:
    - `test_` for Rust unit tests
@@ -516,6 +574,8 @@ Test names must be:
    - `smoke_` for smoke tests
    - `verify_` for verification scripts
    - `just` for Justfile targets (e.g., `just test-fuse-basic-ops`)
+   - TypeScript/JavaScript pointers take **no** prefix: the pointer is the
+     `it()`/`describe()` title verbatim, so that the linter can find it.
 
 **Examples:**
 
@@ -537,6 +597,17 @@ Test names must be:
       file: Justfile
       description: Runs FUSE basic filesystem operations test harness
       status: failing
+
+    ;; TypeScript test - test_name is the vitest it() title, verbatim
+    - test_name: refuses a roster that cannot reach the two-perspective floor at all
+      file: ah-lib/tests/refinement-roster.test.ts
+      description: Verifies a single-perspective reviewer roster is rejected
+      status: passing
+
+    ;; Command pointer - file is OPTIONAL (the pointer says how to run it)
+    - test_name: cargo test -p ah-fs-snapshots-zfs
+      description: Runs the ZFS snapshot crate's test suite
+      status: passing
 ```
 
 ## Section Lifecycle
@@ -710,17 +781,34 @@ The `ah lint` command validates milestone files (dispatched by the `.milestones.
 
 #### Test Name Validation
 
-1. For tests with `status: passing` or `status: failing`:
+Test-existence validation is opt-in: it runs only under `ah lint --check-tests`.
+Plain `ah lint` — which is what the fast pre-commit hook runs — validates
+structure and vocabulary only. Rules 1 and 2 below therefore describe
+`--check-tests` behaviour; rules 3–5 apply always.
+
+1. For test pointers (see [Verification Pointer Forms](#verification-pointer-forms),
+   forms 2–4) with `status: passing` or `status: failing`:
    - `file` property MUST be present
-   - `file` path MUST exist in the repository
-   - `test_name` MUST exist within the specified `file`
+   - `file` MUST name exactly one path, and that path MUST exist in the repository
+   - `test_name` MUST resolve within the specified `file`, per that pointer's form
 2. For tests with `status: pending`:
    - `file` property is optional
-   - If `file` is provided, it is validated (path exists, test name found)
-3. Test names follow naming conventions (prefixes)
-4. No duplicate test names within the document
+   - If `file` is provided, the path is validated; the test name is not, because
+     the test may not exist yet
+3. A **command pointer** (form 1) is the sole exemption from rule 1's `file`
+   requirement, and only from that clause: if it carries a `file`, the path and
+   (for a Justfile) the target are still validated. No other `test_name` shape
+   waives the `file` requirement.
+4. Test names follow naming conventions (prefixes)
+5. No duplicate test names within the document for test pointers; no duplicate
+   command pointer within a single milestone
 
 #### Path Validation
+
+Key Source Files path validation is opt-in and runs only under
+`ah lint --check-paths`, for the same reason `--check-tests` is opt-in: the
+pre-commit hook must stay fast and must not fail on paths a not-yet-committed
+milestone plan legitimately names ahead of time.
 
 1. Each path in Key Source Files exists in the repository
 2. Paths use correct relative format from repository root
@@ -776,9 +864,16 @@ ah lint specs/Public/MVP.milestones.org
 # Lint with auto-fix (where possible)
 ah lint --fix specs/Public/MVP.milestones.org
 
-# Check test existence only
+# Additionally verify that every non-pending verification pointer resolves
 ah lint --check-tests specs/Public/MVP.milestones.org
+
+# Additionally verify that every Key Source Files path exists
+ah lint --check-paths specs/Public/MVP.milestones.org
 ```
+
+`--check-tests` and `--check-paths` are opt-**in**. Plain `ah lint` runs the
+structure/vocabulary checks only, which is what the `milestone-lint` pre-commit
+hook invokes.
 
 ### Linter Output
 
