@@ -1183,6 +1183,68 @@ fn validate_recursive_submodules(workspace: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Local config keys a freshly generated snapshot repository is allowed to carry.
+///
+/// The generated repository is built by `git init` (see
+/// `initialize_generated_repository`) followed by a handful of explicit
+/// `set_local_config` calls. Everything in this list is therefore either
+/// written deliberately by this module or emitted by `git init` itself; any
+/// other key means host configuration leaked into the snapshot, which is what
+/// `audit_generated_metadata` exists to catch.
+///
+/// Two groups deserve care because they are *conditional* — git writes them
+/// only on some platforms / for some repository formats, so a naive allowlist
+/// built by observing one host silently breaks on another:
+///
+/// * **Filesystem probes.** `git init` probes the work tree and records what it
+///   found: `core.symlinks=false` where symlinks are unusable (Windows without
+///   developer mode, FAT), `core.ignorecase=true` on case-insensitive
+///   filesystems (APFS/HFS+, NTFS), and `core.precomposeunicode=true` on macOS,
+///   where the kernel hands back NFD-decomposed path names and git must
+///   re-compose them. See
+///   <https://git-scm.com/docs/git-config#Documentation/git-config.txt-coreprecomposeUnicode>
+///   and <https://git-scm.com/docs/git-config#Documentation/git-config.txt-coreignoreCase>.
+///   `core.precomposeunicode` was the sibling missed when this list was first
+///   written, and it made this audit fail on macOS and nowhere else.
+/// * **Repository-format extensions.** `git init` records the selected object
+///   format (`extensions.objectformat`, written for SHA-256 repositories) and
+///   the selected ref storage backend (`extensions.refstorage`, written when
+///   the reftable backend is chosen — git 2.45+). Both are properties of the
+///   repository format git just created, not host state; global and system
+///   config are already neutralised by `sanitized_git_command`, so neither
+///   can carry a host preference into the snapshot.
+///
+/// Keep this in sync with git's `create_default_files()` /
+/// `initialize_repository_version()` in `setup.c`. Verify against a live
+/// `git init` on the platform in question rather than by reading:
+/// `git init d && git -C d config --local --name-only --list`.
+///
+/// Deliberately NOT `#[cfg(unix)]`, per the module header: the regression test
+/// that compares this list against a live `git init` must run on every platform
+/// — that is the whole point of the list being platform-conditional.
+fn is_permitted_generated_config_key(lowercase_key: &str) -> bool {
+    matches!(
+        lowercase_key,
+        // Written by `git init` on every platform.
+        "core.repositoryformatversion"
+            | "core.bare"
+            // Written by `git init`, then overwritten deliberately by
+            // `initialize_generated_repository`.
+            | "core.filemode"
+            | "core.logallrefupdates"
+            | "core.ignorecase"
+            | "core.symlinks"
+            // Platform-conditional `git init` probe: macOS only.
+            | "core.precomposeunicode"
+            // Repository-format extensions recorded by `git init`.
+            | "extensions.objectformat"
+            | "extensions.refstorage"
+            // Written by `initialize_generated_repository` when the snapshot
+            // contains gitlinks.
+            | "submodule.active"
+    )
+}
+
 #[cfg(unix)]
 fn audit_generated_metadata(
     workspace: &Path,
@@ -1222,17 +1284,7 @@ fn audit_generated_metadata(
         for key in split_nul(&config_keys.stdout) {
             let key = std::str::from_utf8(key).context("generated Git config key is not UTF-8")?;
             ensure!(
-                matches!(
-                    key.to_ascii_lowercase().as_str(),
-                    "core.repositoryformatversion"
-                        | "core.filemode"
-                        | "core.bare"
-                        | "core.logallrefupdates"
-                        | "core.ignorecase"
-                        | "core.symlinks"
-                        | "submodule.active"
-                        | "extensions.objectformat"
-                ),
+                is_permitted_generated_config_key(&key.to_ascii_lowercase()),
                 "generated Git config contains forbidden key {key:?} for {}",
                 repository.relative_path.display()
             );
@@ -1953,6 +2005,60 @@ mod tests {
         }
         inventory.sort_by(|left, right| left.0.cmp(&right.0));
         inventory
+    }
+
+    /// Regression: the generated-config allowlist must cover every key the
+    /// host's own `git init` writes, on whatever platform the suite runs.
+    ///
+    /// The allowlist was originally assembled by observing a Linux host, so it
+    /// omitted `core.precomposeunicode` — a probe result `git init` records on
+    /// macOS only — and `audit_generated_metadata` rejected every snapshot on
+    /// macOS while passing everywhere else. Asserting against a live `git init`
+    /// instead of a hard-coded expectation means the same defect on any future
+    /// platform (or any new conditional key a git upgrade starts emitting) is
+    /// caught here, in a fast unit test, rather than in whichever integration
+    /// test happens to build a snapshot.
+    ///
+    /// This deliberately does NOT assert the allowlist is minimal: entries such
+    /// as `core.symlinks` (Windows/FAT) and `extensions.refstorage` (reftable)
+    /// are legitimately absent on a macOS/Linux ext4 host.
+    #[test]
+    fn generated_config_allowlist_covers_every_key_git_init_emits_on_this_host() {
+        let mut log = TestLog::create("generated-config-allowlist-platform-defaults");
+        let temp = tempfile::TempDir::new().expect("create git-init probe directory");
+        let probe = temp.path().join("probe");
+
+        // Same construction path as `initialize_generated_repository`: the
+        // sanitized command neutralises global/system config, so anything that
+        // shows up is a git built-in or a platform probe result.
+        let mut init = sanitized_git_command();
+        init.arg("init").arg("--quiet").arg(&probe);
+        run_logged_command(&mut log, init, "probe git init");
+
+        let listed = run_git(
+            &mut log,
+            &probe,
+            &["config", "--local", "--name-only", "--list", "-z"],
+        );
+        let emitted: Vec<String> = split_nul(&listed.stdout)
+            .map(|key| {
+                std::str::from_utf8(key).expect("git config key is UTF-8").to_ascii_lowercase()
+            })
+            .collect();
+        assert!(
+            !emitted.is_empty(),
+            "`git init` must write some local config; full log: {}",
+            log.path().display()
+        );
+
+        let unlisted: Vec<&String> =
+            emitted.iter().filter(|key| !is_permitted_generated_config_key(key)).collect();
+        assert!(
+            unlisted.is_empty(),
+            "`git init` on this host emits config key(s) missing from the generated-config \
+             allowlist: {unlisted:?} (all emitted: {emitted:?}); full log: {}",
+            log.path().display()
+        );
     }
 
     #[test]
