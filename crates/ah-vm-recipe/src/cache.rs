@@ -417,6 +417,7 @@ fn layer3_semantic_prefix(
         image,
         family,
         flavor,
+        bootstrap_carrier_policy,
         ssh_user,
         cpus,
         memory_mb,
@@ -446,6 +447,16 @@ fn layer3_semantic_prefix(
             BaseFlavor::Ubuntu => "ubuntu",
             BaseFlavor::Hybrid => "hybrid",
         }),
+    );
+    hash_semantic_field(
+        &mut hasher,
+        b"bootstrap-carrier-policy",
+        match bootstrap_carrier_policy {
+            crate::schema::BootstrapCarrierPolicy::Required => b"required",
+            crate::schema::BootstrapCarrierPolicy::AllowMissingForLocalImageBuild => {
+                b"allow-missing-for-local-image-build"
+            }
+        },
     );
     hash_optional_semantic_field(&mut hasher, b"base-ssh-user", ssh_user.as_deref());
     hash_optional_u64(&mut hasher, b"base-cpus", cpus.map(u64::from));
@@ -1505,6 +1516,52 @@ tags = ["latest"]
         let k2 = compute_cache_key(&inputs).unwrap();
         assert_eq!(k1, k2, "same inputs must produce same key");
         assert_eq!(k1.len(), 64, "key is a hex sha256");
+    }
+
+    #[test]
+    fn layer3_cache_identity_distinguishes_bootstrap_carrier_policy() {
+        let tmp = tempfile::tempdir().expect("create unique cache-policy test directory");
+        let root = tmp.path();
+        let log_path = root.join("layer3-bootstrap-carrier-policy-cache.log");
+        write_fixture(root);
+
+        let strict_recipe = Recipe::from_str(RECIPE_TOML).expect("parse strict recipe");
+        let permissive_toml = RECIPE_TOML.replace(
+            "family = \"macos-tahoe\"",
+            "family = \"macos-tahoe\"\nbootstrap_carrier_policy = \"allow-missing-for-local-image-build\"",
+        );
+        let permissive_recipe =
+            Recipe::from_str(&permissive_toml).expect("parse local image-build recipe");
+        let context = ctx();
+        let inputs = |recipe| CacheInputs {
+            recipe,
+            // Keep these bytes identical to prove the parsed semantic field,
+            // rather than the verbatim TOML input, separates Layer 3.
+            recipe_toml_bytes: RECIPE_TOML.as_bytes(),
+            base_image_digest: "sha256:base-aaaa",
+            recipe_root: root,
+            ah_self_digest: "sha256:ah-binary-bbbb",
+            arch: "aarch64",
+            backend: "tart",
+            expr_context: &context,
+        };
+        let strict_key =
+            compute_cache_key_for_scope(&inputs(&strict_recipe), CacheStageScope::Layer3)
+                .expect("strict Layer-3 key");
+        let permissive_key =
+            compute_cache_key_for_scope(&inputs(&permissive_recipe), CacheStageScope::Layer3)
+                .expect("local image-build Layer-3 key");
+        write(
+            &log_path,
+            &format!("strict={strict_key}\nlocal-image-build={permissive_key}\n"),
+        );
+
+        assert_ne!(
+            strict_key,
+            permissive_key,
+            "strict and carrierless local image builds must never alias one Layer-3 artifact; log={}",
+            log_path.display()
+        );
     }
 
     #[test]

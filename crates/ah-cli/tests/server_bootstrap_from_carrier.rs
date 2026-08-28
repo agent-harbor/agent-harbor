@@ -549,6 +549,45 @@ fn bootstrap_allow_missing_carrier_still_rejects_invalid_carrier() {
 }
 
 #[test]
+fn bootstrap_allow_missing_carrier_rejects_inaccessible_candidate() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempdir().unwrap();
+    let dangling_carrier = dir.path().join("inaccessible-carrier.json");
+    symlink(dir.path().join("missing-target.json"), &dangling_carrier)
+        .expect("create dangling carrier symlink");
+
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let bootstrap_json = state.join("bootstrap.json");
+    let enrollments_toml = state.join("enrollments.toml");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let out = run_bootstrap_with_extra_args(
+        &bootstrap_json,
+        &enrollments_toml,
+        &home,
+        &[("AH_BOOTSTRAP_CARRIER_PATH", dangling_carrier.as_path())],
+        &["--allow-missing-carrier"],
+    );
+    let log_path = write_output_log("bootstrap-rejects-inaccessible-carrier", &out);
+    assert!(
+        !out.status.success(),
+        "the missing-carrier exception must reject an explicitly configured carrier that cannot be opened without following links; log={}",
+        log_path.display()
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("open carrier without following links"),
+        "the failure must identify carrier access rather than treating it as absence; stderr={}; log={}",
+        String::from_utf8_lossy(&out.stderr),
+        log_path.display()
+    );
+    assert!(!bootstrap_json.exists());
+    assert!(!enrollments_toml.exists());
+}
+
+#[test]
 fn bootstrap_recovers_after_staging_before_registry_seed_or_transient_scrub() {
     use std::os::unix::fs::PermissionsExt as _;
 

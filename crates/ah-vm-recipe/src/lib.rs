@@ -45,7 +45,7 @@ pub use driver::{
 pub use expr::{Context as ExprContext, Expr};
 pub use git_seed::materialize_layer3_dependency_context;
 pub use schema::{
-    BaseKind, BaseRef, HostFileCacheKeyMode, Layer3Source, Layer3SourceStrategy, Output, Recipe,
-    RecipeError, RecipeMeta, Retention, Shutdown, Stage, StageAction, StageEnv, StageGroup,
-    StageHostFile, StageIdempotence, StageSecret, StageShare,
+    BaseKind, BaseRef, BootstrapCarrierPolicy, HostFileCacheKeyMode, Layer3Source,
+    Layer3SourceStrategy, Output, Recipe, RecipeError, RecipeMeta, Retention, Shutdown, Stage,
+    StageAction, StageEnv, StageGroup, StageHostFile, StageIdempotence, StageSecret, StageShare,
 };

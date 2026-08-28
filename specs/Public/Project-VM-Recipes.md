@@ -1,7 +1,7 @@
 ---
 title: Project VM Recipes — shared Layer-3 / Layer-4 recipe pipeline
 status: Draft, M58 Implemented
-last_updated: 2026-06-30
+last_updated: 2026-08-28
 ---
 
 <!--
@@ -245,6 +245,17 @@ family = "macos-tahoe"
 # `linux-debian-*`; hybrid flavor requires `linux-ubuntu-*`. macOS
 # bases ignore this field.
 flavor = "nixos"
+
+# Optional, VM-only. Defaults to "required". An AH project recipe that
+# intentionally boots a shipped Linux base without an enrollment payload while
+# constructing a reusable local image may select the value below. This is
+# backend-neutral intent: a supporting backend MUST apply the exception before
+# the base bootstrap unit runs, preserve caller provisioning data, and keep the
+# exception transient so it is not captured in the output image. A backend that
+# cannot satisfy those requirements rejects the build. A present but malformed
+# carrier remains fatal. Devcontainers reject this field because their
+# enrollment carrier is supplied at container start instead.
+bootstrap_carrier_policy = "allow-missing-for-local-image-build"
 
 # Optional. SSH user used by VM backends for provisioning and lifecycle
 # commands. Omit to use the backend default. Linux AH base images

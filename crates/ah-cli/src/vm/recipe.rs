@@ -5337,6 +5337,7 @@ output_image_pattern = "ah-{{family}}-{{project}}-{{tag}}"
 kind = "vm"
 image = "{}"
 family = "linux-nixos-24.11"
+bootstrap_carrier_policy = "allow-missing-for-local-image-build"
 ssh_user = "agent"
 cpus = 2
 memory_mb = 2048
@@ -5375,6 +5376,19 @@ set -eu
 
 source_root="${AH_PROJECT_SOURCE_ROOT:-/mnt/workspaces}"
 build_root="${AH_PROJECT_BUILD_ROOT:-$HOME/m66-live-qemu}"
+policy_dropin=/run/systemd/system/ah-bootstrap-from-carrier.service.d/10-local-image-build.conf
+policy_wrapper=/run/agent-harbor/local-image-build-bootstrap/bootstrap-from-carrier
+
+systemctl is-active --quiet ah-bootstrap-from-carrier.service
+test "$(systemctl show ah-bootstrap-from-carrier.service --property=Result --value)" = success
+test "$(systemctl show ah-bootstrap-from-carrier.service --property=ExecMainStatus --value)" = 0
+test -f "$policy_dropin"
+test -x "$policy_wrapper"
+grep -Fqx 'ExecStart=/run/agent-harbor/local-image-build-bootstrap/bootstrap-from-carrier' "$policy_dropin"
+grep -Fq -- '--allow-missing-carrier' "$policy_wrapper"
+test ! -e /etc/systemd/system/ah-bootstrap-from-carrier.service.d/10-local-image-build.conf
+printf 'bootstrap_service=active result=success status=0 policy_dropin=%s policy_wrapper=%s\n' \
+  "$policy_dropin" "$policy_wrapper"
 
 rm -rf "$build_root"
 mkdir -p "$(dirname "$build_root")"

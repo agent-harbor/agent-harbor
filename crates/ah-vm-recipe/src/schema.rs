@@ -15,6 +15,8 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+pub use ah_vm::BootstrapCarrierPolicy;
+
 /// Errors returned by the recipe parser.
 #[derive(Debug)]
 pub enum RecipeError {
@@ -273,6 +275,13 @@ pub struct BaseRef {
     #[serde(default)]
     pub flavor: Option<BaseFlavor>,
 
+    /// First-boot carrier policy for the transient VM that materializes this
+    /// recipe. The default requires a valid carrier. The local-image-build
+    /// exception is VM-only and must be selected explicitly by recipes whose
+    /// shipped base image starts the AH bootstrap service before build stages.
+    #[serde(default)]
+    pub bootstrap_carrier_policy: BootstrapCarrierPolicy,
+
     /// Optional SSH user the VM backend should use for provisioning and
     /// lifecycle commands. This is useful for project base images that ship a
     /// pre-created automation user with passwordless sudo, such as AH's Linux
@@ -313,6 +322,8 @@ struct BaseRefWire {
     #[serde(default)]
     flavor: Option<BaseFlavor>,
     #[serde(default)]
+    bootstrap_carrier_policy: BootstrapCarrierPolicy,
+    #[serde(default)]
     ssh_user: Option<String>,
     #[serde(default)]
     cpus: Option<u32>,
@@ -335,6 +346,7 @@ impl<'de> Deserialize<'de> for BaseRef {
             image: wire.image,
             family: wire.family,
             flavor: wire.flavor,
+            bootstrap_carrier_policy: wire.bootstrap_carrier_policy,
             ssh_user: wire.ssh_user,
             cpus: wire.cpus,
             memory_mb: wire.memory_mb,
@@ -818,6 +830,14 @@ impl Recipe {
         }
 
         validate_base_image(&self.base)?;
+        if self.base.kind == BaseKind::Devcontainer
+            && self.base.bootstrap_carrier_policy != BootstrapCarrierPolicy::Required
+        {
+            return Err(RecipeError::Validation(
+                "[base].bootstrap_carrier_policy is VM-only; devcontainer startup uses its runtime enrollment carrier"
+                    .to_string(),
+            ));
+        }
         validate_base_flavor(&self.base)?;
         validate_base_resources(&self.base)?;
 
@@ -1981,6 +2001,35 @@ tags = ["latest"]
         let recipe = Recipe::from_str(dc).expect("parse nixos devcontainer recipe");
         assert_eq!(recipe.base.kind, BaseKind::Devcontainer);
         assert_eq!(recipe.base.flavor, Some(BaseFlavor::Nixos));
+    }
+
+    #[test]
+    fn devcontainer_rejects_local_vm_image_build_bootstrap_policy() {
+        run_logged_schema_test("devcontainer-rejects-vm-bootstrap-policy", |log| {
+            let recipe = r#"
+[recipe]
+name = "agent-harbor"
+description = "project devcontainer"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+kind = "devcontainer"
+image = "agent-harbor-agents-base-nixos:latest"
+family = "linux-nixos-24.11"
+bootstrap_carrier_policy = "allow-missing-for-local-image-build"
+
+[output]
+tags = ["latest"]
+"#;
+            let error = Recipe::from_str(recipe)
+                .expect_err("devcontainers cannot select a VM first-boot exception");
+            writeln!(log, "error={error}")?;
+            assert!(
+                error.to_string().contains("bootstrap_carrier_policy is VM-only"),
+                "unexpected validation error: {error}"
+            );
+            Ok(())
+        });
     }
 
     #[test]

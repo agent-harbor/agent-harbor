@@ -32,7 +32,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use ah_vm_recipe::{BaseKind, CacheInputs, ExprContext, Recipe, compute_cache_key};
+use ah_vm_recipe::{
+    BaseKind, BootstrapCarrierPolicy, CacheInputs, ExprContext, Recipe, compute_cache_key,
+};
 use flate2::read::MultiGzDecoder;
 use tar::Archive;
 
@@ -666,13 +668,18 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
     assert_eq!(recipe.base.kind, BaseKind::Vm);
     assert_eq!(recipe.base.family, "linux-nixos-24.11");
     assert_eq!(
+        recipe.base.bootstrap_carrier_policy,
+        BootstrapCarrierPolicy::AllowMissingForLocalImageBuild,
+        "the Agent Harbor local QEMU image builder must explicitly opt into its carrierless first boot"
+    );
+    assert_eq!(
         recipe.base.effective_flavor().map(|flavor| flavor.to_string()),
         Some("nixos".to_string())
     );
     assert_eq!(
         recipe.base.ssh_user.as_deref(),
         Some("agent"),
-        "Linux QEMU project recipes must use the base image's sudo-capable agent user"
+        "Linux VM project recipes must use the base image's sudo-capable agent user"
     );
     let cpus = recipe.base.cpus.expect("Linux VM recipe must declare [base].cpus");
     assert!(
@@ -923,7 +930,8 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("deferring strict agentfs-daemon verification until after nix develop warmup")
             && script.contains("After=cloud-config.service")
             && script.contains("Wants=cloud-config.service")
-            && script.contains("ExecStart=/usr/local/bin/ah server bootstrap-from-carrier --allow-missing-carrier")
+            && script.contains("ExecStart=/usr/local/bin/ah server bootstrap-from-carrier")
+            && !script.contains("--allow-missing-carrier")
             && script.contains("Environment=AH_BOOTSTRAP_JSON_PATH=/var/lib/ah/enrollment-daemon/bootstrap.json")
             && script.contains("Environment=HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime")
             && script.contains("ReadWritePaths=/var/lib/ah /var/lib/cloud")
@@ -5770,8 +5778,11 @@ fn qemu_stale_image_dropins_stage_bootstrap_inside_daemon_state() {
             "Environment=AH_BOOTSTRAP_JSON_PATH=/var/lib/ah/enrollment-daemon/bootstrap.json"
         ) && bootstrap_dropin.contains("ReadWritePaths=")
             && bootstrap_dropin.contains("ReadWritePaths=/var/lib/ah /var/lib/cloud")
-            && bootstrap_dropin.contains("ProtectHome=false"),
-        "QEMU stale-image bootstrap repair must stage and scrub the transient handoff and retain creator-key home access under the short-lived unit; full script: {}",
+            && bootstrap_dropin.contains("ProtectHome=false")
+            && bootstrap_dropin
+                .contains("ExecStart=/usr/local/bin/ah server bootstrap-from-carrier")
+            && !bootstrap_dropin.contains("--allow-missing-carrier"),
+        "QEMU stale-image bootstrap repair must stage and scrub the transient handoff, retain creator-key home access, and remain strict after image capture; full script: {}",
         log.display()
     );
 

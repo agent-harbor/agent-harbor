@@ -20,10 +20,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ah_vm::{
-    ExecOptions, ExecResult, SshEndpoint, VM_OWNED_CLEANUP_MARKER_FILE, VmCreateOptions, VmError,
-    VmId, VmImageSize, VmInfo, VmMount, VmMountMode, VmOrchestrator, parse_vm_owned_cleanup_marker,
-    vm_cleanup_watchdog_completion_marker, vm_cleanup_watchdog_retain_marker,
-    vm_owned_cleanup_marker,
+    BootstrapCarrierPolicy, ExecOptions, ExecResult, SshEndpoint, VM_OWNED_CLEANUP_MARKER_FILE,
+    VmCreateOptions, VmError, VmId, VmImageSize, VmInfo, VmMount, VmMountMode, VmOrchestrator,
+    parse_vm_owned_cleanup_marker, vm_cleanup_watchdog_completion_marker,
+    vm_cleanup_watchdog_retain_marker, vm_owned_cleanup_marker,
 };
 use anyhow::Context as _;
 
@@ -854,7 +854,10 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         // 5. Clone + boot the build VM.
         let vm_id = self
             .orch
-            .create_vm(&create_opts)
+            .create_vm_with_bootstrap_carrier_policy(
+                &create_opts,
+                recipe.base.bootstrap_carrier_policy,
+            )
             .map_err(|e| anyhow::anyhow!("create_vm: {e}"))?;
         // Arm in-process VM cleanup immediately after creation. In particular,
         // a start failure must not strand either the VM or its mounted host
@@ -2527,6 +2530,7 @@ pub struct MockOrchestrator {
     stage_exec_timeout_secs: Mutex<Vec<Option<u64>>>,
     image_capture_hygiene_users: Mutex<Vec<String>>,
     materialized_mounts_at_create: Mutex<Vec<(PathBuf, bool, bool, bool)>>,
+    bootstrap_carrier_policies: Mutex<Vec<BootstrapCarrierPolicy>>,
     create_vm_delay: Mutex<Option<Duration>>,
     transient_missing_vms: Mutex<BTreeSet<VmId>>,
     finalize_as_image_available: Mutex<bool>,
@@ -2551,6 +2555,7 @@ impl MockOrchestrator {
             stage_exec_timeout_secs: Mutex::new(Vec::new()),
             image_capture_hygiene_users: Mutex::new(Vec::new()),
             materialized_mounts_at_create: Mutex::new(Vec::new()),
+            bootstrap_carrier_policies: Mutex::new(Vec::new()),
             create_vm_delay: Mutex::new(None),
             transient_missing_vms: Mutex::new(BTreeSet::new()),
             finalize_as_image_available: Mutex::new(true),
@@ -2585,6 +2590,11 @@ impl MockOrchestrator {
     /// Delay VM creation in tests that need concurrent cache misses to overlap.
     pub fn delay_create_vm(&self, delay: Duration) {
         *self.create_vm_delay.lock().unwrap() = Some(delay);
+    }
+
+    /// Return bootstrap-carrier policies selected for VM creation.
+    pub fn bootstrap_carrier_policies(&self) -> Vec<BootstrapCarrierPolicy> {
+        self.bootstrap_carrier_policies.lock().unwrap().clone()
     }
 
     /// Make the next provider lookup for `vm` report `NotFound`, then resume
@@ -2653,6 +2663,14 @@ impl VmOrchestrator for MockOrchestrator {
                 )
             }));
         self.inner.create_vm(opts)
+    }
+    fn create_vm_with_bootstrap_carrier_policy(
+        &self,
+        opts: &VmCreateOptions,
+        policy: BootstrapCarrierPolicy,
+    ) -> Result<VmId, VmError> {
+        self.bootstrap_carrier_policies.lock().unwrap().push(policy);
+        self.create_vm(opts)
     }
     fn start_vm(&self, vm: &VmId) -> Result<(), VmError> {
         self.inner.start_vm(vm)
@@ -4250,6 +4268,63 @@ tags = ["latest"]
             "recipe [base].disk_gb must reach VmCreateOptions: {:?}",
             create.args
         );
+    }
+
+    #[test]
+    fn driver_requires_bootstrap_carriers_unless_recipe_explicitly_selects_local_build_mode() {
+        run_logged_driver_test("bootstrap-carrier-policy", |log| {
+            let root = tempfile::tempdir()?;
+            let mock = Arc::new(MockOrchestrator::new());
+
+            for (name, policy_line) in [
+                ("strict", ""),
+                (
+                    "local-build",
+                    "bootstrap_carrier_policy = \"allow-missing-for-local-image-build\"",
+                ),
+            ] {
+                let recipe_toml = format!(
+                    r#"
+[recipe]
+name = "{name}"
+description = "bootstrap policy wiring"
+output_image_pattern = "ah-{{family}}-{{project}}-{{tag}}"
+
+[base]
+image = "ah-linux-nixos-base"
+family = "linux-nixos-24.11"
+{policy_line}
+
+[output]
+tags = ["{name}"]
+"#
+                );
+                let recipe = Recipe::from_str(&recipe_toml)?;
+                let work_dir = tempfile::tempdir()?;
+                let cache_dir = tempfile::tempdir()?;
+                let driver = RecipeDriver::new(mock.clone(), work_dir.path().to_path_buf())
+                    .with_cache(ImageCache::open_at(cache_dir.path().to_path_buf())?);
+                driver.build(
+                    &recipe,
+                    recipe_toml.as_bytes(),
+                    root.path().to_path_buf(),
+                    BuildOptions::default(),
+                    "sha256:test-ah",
+                )?;
+            }
+
+            let observed = mock.bootstrap_carrier_policies();
+            writeln!(log, "observed policies: {observed:?}")?;
+            assert_eq!(
+                observed,
+                vec![
+                    BootstrapCarrierPolicy::Required,
+                    BootstrapCarrierPolicy::AllowMissingForLocalImageBuild,
+                ],
+                "default recipe VM creation must stay production-strict and only an explicit local image-build recipe may tolerate an absent carrier"
+            );
+            Ok(())
+        });
     }
 
     #[test]

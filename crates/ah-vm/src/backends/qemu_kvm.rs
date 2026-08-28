@@ -100,9 +100,10 @@ use crate::orchestrator::{durable_rename, open_alias_lock_file, sync_staged_arti
 // [`crate::path_lookup`] for why that is a silent false negative.
 use crate::path_lookup::program_exists;
 use crate::{
-    ExecOptions, ExecResult, SshEndpoint, VM_OWNED_CLEANUP_MARKER_FILE, VmCreateOptions, VmError,
-    VmId, VmImageSize, VmImageStoreReconcileFailure, VmImageStoreReconcileOptions,
-    VmImageStoreReconcileReport, VmInfo, VmOrchestrator, VmState, vm_owned_cleanup_marker,
+    BootstrapCarrierPolicy, ExecOptions, ExecResult, SshEndpoint, VM_OWNED_CLEANUP_MARKER_FILE,
+    VmCreateOptions, VmError, VmId, VmImageSize, VmImageStoreReconcileFailure,
+    VmImageStoreReconcileOptions, VmImageStoreReconcileReport, VmInfo, VmOrchestrator, VmState,
+    vm_owned_cleanup_marker,
 };
 
 // ---------------------------------------------------------------------------
@@ -189,6 +190,39 @@ const DISK_FILENAME: &str = "disk.qcow2";
 
 /// Name of the cloud-init ISO file inside each VM directory.
 const CLOUD_INIT_ISO_FILENAME: &str = "cloud-init.iso";
+
+/// Transient first-boot policy installed only for a local image-build VM.
+///
+/// `bootcmd` runs before `cloud-config.service`, while the shipped bootstrap
+/// unit is ordered after that service. Both the wrapper and systemd drop-in
+/// live under `/run`, so neither can survive into the captured disk image.
+/// cloud-init 25.2's `cc_bootcmd` passes string entries through
+/// `util.shellify` verbatim and executes the resulting file with `/bin/sh`:
+/// <https://github.com/canonical/cloud-init/blob/25.2/cloudinit/config/cc_bootcmd.py>
+/// and <https://github.com/canonical/cloud-init/blob/25.2/cloudinit/util.py>.
+const LOCAL_IMAGE_BUILD_BOOTSTRAP_BOOTCMD: &str = r#"set -eu
+runtime_root=/run/agent-harbor/local-image-build-bootstrap
+dropin_dir=/run/systemd/system/ah-bootstrap-from-carrier.service.d
+mkdir -p "$runtime_root" "$dropin_dir"
+cat > "$runtime_root/bootstrap-from-carrier" <<'AH_LOCAL_IMAGE_BUILD_WRAPPER'
+#!/bin/sh
+set -eu
+for candidate in /run/current-system/sw/bin/ah /nix/var/nix/profiles/system/sw/bin/ah /usr/bin/ah; do
+  if [ -x "$candidate" ]; then
+    exec "$candidate" server bootstrap-from-carrier --allow-missing-carrier
+  fi
+done
+printf '%s\n' 'Agent Harbor bootstrap binary is missing from the shipped base image' >&2
+exit 127
+AH_LOCAL_IMAGE_BUILD_WRAPPER
+chmod 0755 "$runtime_root/bootstrap-from-carrier"
+cat > "$dropin_dir/10-local-image-build.conf" <<'AH_LOCAL_IMAGE_BUILD_UNIT'
+[Service]
+ExecStart=
+ExecStart=/run/agent-harbor/local-image-build-bootstrap/bootstrap-from-carrier
+AH_LOCAL_IMAGE_BUILD_UNIT
+systemctl daemon-reload
+"#;
 
 /// Name of the auto-generated SSH private key inside each VM directory.
 const SSH_KEY_FILENAME: &str = "ssh_key";
@@ -1561,6 +1595,30 @@ impl VmOrchestrator for QemuKvmOrchestrator {
         Ok(vm_id)
     }
 
+    fn create_vm_with_bootstrap_carrier_policy(
+        &self,
+        opts: &VmCreateOptions,
+        policy: BootstrapCarrierPolicy,
+    ) -> Result<VmId, VmError> {
+        if policy == BootstrapCarrierPolicy::Required {
+            return self.create_vm(opts);
+        }
+
+        let caller_user_data =
+            opts.cloud_init.map(fs::read_to_string).transpose().map_err(VmError::Io)?;
+        let user_data =
+            merge_bootstrap_carrier_policy_into_cloud_init(caller_user_data.as_deref(), policy)?;
+        let staged_user_data = tempfile::Builder::new()
+            .prefix("ah-qemu-local-image-build-cloud-init-")
+            .tempfile()
+            .map_err(VmError::Io)?;
+        fs::write(staged_user_data.path(), user_data).map_err(VmError::Io)?;
+
+        let mut adjusted = opts.clone();
+        adjusted.cloud_init = Some(staged_user_data.path());
+        self.create_vm(&adjusted)
+    }
+
     fn start_vm(&self, vm: &VmId) -> Result<(), VmError> {
         let mut config = self.load_vm_config(vm)?;
 
@@ -2611,6 +2669,55 @@ runcmd:
   - systemctl start ssh || systemctl start sshd || true
 "#
     )
+}
+
+fn merge_bootstrap_carrier_policy_into_cloud_init(
+    caller_user_data: Option<&str>,
+    policy: BootstrapCarrierPolicy,
+) -> Result<String, VmError> {
+    if policy == BootstrapCarrierPolicy::Required {
+        return Ok(caller_user_data.unwrap_or("#cloud-config\n").to_owned());
+    }
+
+    let mut document = match caller_user_data {
+        Some(content) => serde_yaml::from_str::<serde_yaml::Value>(content).map_err(|error| {
+            VmError::OperationFailed(format!(
+                "parse caller-provided cloud-init user-data for bootstrap policy: {error}"
+            ))
+        })?,
+        None => serde_yaml::Value::Mapping(serde_yaml::Mapping::new()),
+    };
+    if document.is_null() {
+        document = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
+    }
+    let mapping = document.as_mapping_mut().ok_or_else(|| {
+        VmError::OperationFailed(
+            "caller-provided cloud-init user-data must be a YAML mapping".to_string(),
+        )
+    })?;
+    let bootcmd_key = serde_yaml::Value::String("bootcmd".to_string());
+    let policy_command = serde_yaml::Value::String(LOCAL_IMAGE_BUILD_BOOTSTRAP_BOOTCMD.to_string());
+    match mapping.get_mut(&bootcmd_key) {
+        Some(serde_yaml::Value::Sequence(commands)) => commands.push(policy_command),
+        Some(_) => {
+            return Err(VmError::OperationFailed(
+                "caller-provided cloud-init bootcmd field must be a sequence".to_string(),
+            ));
+        }
+        None => {
+            mapping.insert(
+                bootcmd_key,
+                serde_yaml::Value::Sequence(vec![policy_command]),
+            );
+        }
+    }
+
+    let rendered = serde_yaml::to_string(&document).map_err(|error| {
+        VmError::OperationFailed(format!(
+            "render cloud-init user-data with bootstrap policy: {error}"
+        ))
+    })?;
+    Ok(format!("#cloud-config\n{rendered}"))
 }
 
 fn merge_ssh_key_into_cloud_init_user(
@@ -5913,6 +6020,147 @@ exit 1
     }
 
     #[test]
+    fn local_image_build_bootstrap_policy_is_early_transient_and_fail_closed() {
+        let log = qemu_test_log_path("local-image-build-bootstrap-policy");
+        let caller = r#"#cloud-config
+packages:
+  - git
+bootcmd:
+  - echo caller-bootcmd
+write_files:
+  - path: /etc/example.conf
+    content: preserved
+"#;
+        let merged = merge_bootstrap_carrier_policy_into_cloud_init(
+            Some(caller),
+            BootstrapCarrierPolicy::AllowMissingForLocalImageBuild,
+        )
+        .expect("merge local image-build bootstrap policy");
+        append_qemu_test_log(&log, &merged);
+
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&merged).expect("valid cloud-init");
+        assert_eq!(parsed["packages"][0].as_str(), Some("git"));
+        assert_eq!(
+            parsed["write_files"][0]["content"].as_str(),
+            Some("preserved")
+        );
+        let bootcmd = parsed["bootcmd"].as_sequence().expect("bootcmd sequence");
+        assert_eq!(bootcmd[0].as_str(), Some("echo caller-bootcmd"));
+        let policy = bootcmd.last().and_then(serde_yaml::Value::as_str).expect("policy bootcmd");
+        assert!(
+            policy.contains("/run/systemd/system/ah-bootstrap-from-carrier.service.d")
+                && policy.contains("systemctl daemon-reload"),
+            "the bootcmd phase must install and reload the override before the shipped unit's After=cloud-config.service boundary; see {}",
+            log.display()
+        );
+        assert!(
+            policy.contains("--allow-missing-carrier")
+                && !policy.contains("|| true")
+                && !policy.contains("SuccessExitStatus")
+                && !policy.contains("ExecStart=-"),
+            "the exception may tolerate only absence; malformed carriers and missing binaries must retain their nonzero status; see {}",
+            log.display()
+        );
+        assert!(
+            policy.contains("/run/agent-harbor/local-image-build-bootstrap")
+                && !policy.contains("/etc/systemd/system"),
+            "the exception must be tmpfs-only so image capture cannot persist it into production launches; see {}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn production_bootstrap_policy_stays_strict_and_invalid_cloud_init_fails_closed() {
+        let log = qemu_test_log_path("strict-bootstrap-policy");
+        let caller = "#cloud-config\npackages: [git]\n";
+        let strict = merge_bootstrap_carrier_policy_into_cloud_init(
+            Some(caller),
+            BootstrapCarrierPolicy::Required,
+        )
+        .expect("strict policy");
+        let malformed = merge_bootstrap_carrier_policy_into_cloud_init(
+            Some("#cloud-config\nbootcmd: not-a-sequence\n"),
+            BootstrapCarrierPolicy::AllowMissingForLocalImageBuild,
+        )
+        .expect_err("invalid caller bootcmd must fail before VM creation");
+        append_qemu_test_log(
+            &log,
+            format!("strict:\n{strict}\nmalformed error:\n{malformed}\n"),
+        );
+
+        assert_eq!(
+            strict, caller,
+            "strict production policy must not add a permissive command"
+        );
+        assert!(!strict.contains("allow-missing-carrier"));
+        assert!(
+            malformed.to_string().contains("bootcmd field must be a sequence"),
+            "unexpected malformed cloud-init error: {malformed}; see {}",
+            log.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_image_build_wrapper_fails_when_ah_binary_is_missing() {
+        let log = qemu_test_log_path("local-image-build-bootstrap-missing-binary");
+        let temp = tempfile::tempdir().expect("temporary wrapper test directory");
+        let wrapper = LOCAL_IMAGE_BUILD_BOOTSTRAP_BOOTCMD
+            .split_once("<<'AH_LOCAL_IMAGE_BUILD_WRAPPER'\n")
+            .and_then(|(_, tail)| tail.split_once("\nAH_LOCAL_IMAGE_BUILD_WRAPPER\n"))
+            .map(|(wrapper, _)| wrapper)
+            .expect("extract the exact wrapper installed by bootcmd");
+        let rewritten = wrapper
+            .replace(
+                "/run/current-system/sw/bin/ah",
+                &temp.path().join("missing-nixos-ah").to_string_lossy(),
+            )
+            .replace(
+                "/nix/var/nix/profiles/system/sw/bin/ah",
+                &temp.path().join("missing-profile-ah").to_string_lossy(),
+            )
+            .replace(
+                "/usr/bin/ah",
+                &temp.path().join("missing-usr-ah").to_string_lossy(),
+            );
+        assert!(
+            !rewritten.contains("/run/current-system/sw/bin/ah")
+                && !rewritten.contains("/nix/var/nix/profiles/system/sw/bin/ah")
+                && !rewritten.contains("/usr/bin/ah"),
+            "the fixture must isolate every production binary candidate"
+        );
+        let wrapper_path = temp.path().join("bootstrap-from-carrier");
+        fs::write(&wrapper_path, &rewritten).expect("write isolated wrapper");
+        let output = Command::new("/bin/sh")
+            .arg(&wrapper_path)
+            .output()
+            .expect("execute isolated bootstrap wrapper");
+        append_qemu_test_log(
+            &log,
+            format!(
+                "status={:?}\nstdout:\n{}\nstderr:\n{}\nwrapper:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+                rewritten
+            ),
+        );
+
+        assert_eq!(
+            output.status.code(),
+            Some(127),
+            "a missing shipped ah binary must fail the bootstrap service; see {}",
+            log.display()
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("bootstrap binary is missing from the shipped base image"),
+            "the failure must be diagnosable; see {}",
+            log.display()
+        );
+    }
+
+    #[test]
     fn provided_cloud_init_authorizes_configured_ssh_user() {
         let user_data = r#"#cloud-config
 write_files:
@@ -6030,6 +6278,183 @@ write_files:
             rendered_user_data.contains("secret-bootstrap-token"),
             "test fixture must exercise a secret-bearing user-data file"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn qemu_local_image_build_policy_reaches_generated_nocloud_user_data() {
+        let log = qemu_test_log_path("local-image-build-policy-create-vm-wiring");
+        let temp = tempfile::tempdir().expect("temp QEMU create harness");
+        let fake_bin = temp.path().join("bin");
+        fs::create_dir(&fake_bin).expect("create fake tool directory");
+
+        let fake_qemu_img = fake_bin.join("qemu-img");
+        fs::write(
+            &fake_qemu_img,
+            r#"#!/bin/sh
+set -eu
+case "$1" in
+  create)
+    for output do :; done
+    : > "$output"
+    ;;
+  resize) ;;
+  *) exit 64 ;;
+esac
+"#,
+        )
+        .expect("write fake qemu-img");
+        let fake_ssh_keygen = fake_bin.join("ssh-keygen");
+        fs::write(
+            &fake_ssh_keygen,
+            r#"#!/bin/sh
+set -eu
+key=
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = -f ]; then
+    key=$2
+    shift 2
+  else
+    shift
+  fi
+done
+test -n "$key"
+printf '%s\n' 'fixture-private-key' > "$key"
+printf '%s\n' 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture policy-wiring' > "$key.pub"
+"#,
+        )
+        .expect("write fake ssh-keygen");
+        let fake_cloud_localds = fake_bin.join("cloud-localds");
+        fs::write(
+            &fake_cloud_localds,
+            r#"#!/bin/sh
+set -eu
+cp "$2" "$AH_QEMU_TEST_CAPTURE_USER_DATA"
+printf '%s\n' 'fake NoCloud ISO' > "$1"
+"#,
+        )
+        .expect("write fake cloud-localds");
+        for tool in [&fake_qemu_img, &fake_ssh_keygen, &fake_cloud_localds] {
+            let mut permissions = fs::metadata(tool).expect("fake tool metadata").permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(tool, permissions).expect("make fake tool executable");
+        }
+
+        let capture = temp.path().join("captured-user-data.yaml");
+        let mut path_entries = vec![fake_bin];
+        if let Some(original_path) = env::var_os("PATH") {
+            path_entries.extend(env::split_paths(&original_path));
+        }
+        let _path_guard = EnvVarGuard::set(
+            "PATH",
+            env::join_paths(path_entries).expect("join fake tool PATH"),
+        );
+        let _capture_guard = EnvVarGuard::set("AH_QEMU_TEST_CAPTURE_USER_DATA", &capture);
+
+        let base_image = temp.path().join("base.qcow2");
+        fs::write(&base_image, b"fixture base image").expect("write base image");
+        let caller_user_data = temp.path().join("caller-user-data.yaml");
+        fs::write(
+            &caller_user_data,
+            r#"#cloud-config
+packages: [git]
+bootcmd:
+  - echo caller-first
+  - echo caller-second
+users:
+  - default
+  - name: agent
+    shell: /bin/bash
+    ssh_authorized_keys:
+      - ssh-ed25519 AAAAC3NzaCallerExisting caller-existing
+"#,
+        )
+        .expect("write caller user-data");
+        let orchestrator = QemuKvmOrchestrator {
+            base_dir: temp.path().join("store"),
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+        let vm_id = orchestrator
+            .create_vm_with_bootstrap_carrier_policy(
+                &VmCreateOptions {
+                    name: Some("policy-wiring"),
+                    image: &base_image.to_string_lossy(),
+                    cpus: None,
+                    memory_mb: None,
+                    disk_gb: None,
+                    mounts: Vec::new(),
+                    ssh_user: Some("agent"),
+                    cloud_init: Some(&caller_user_data),
+                },
+                BootstrapCarrierPolicy::AllowMissingForLocalImageBuild,
+            )
+            .expect("create local image-build VM through QEMU policy API");
+
+        let generated = fs::read_to_string(orchestrator.vm_dir(&vm_id).join("user-data"))
+            .expect("read generated QEMU user-data");
+        let captured = fs::read_to_string(&capture).expect("fake cloud-localds captured user-data");
+        append_qemu_test_log(
+            &log,
+            format!("vm_id={vm_id}\ngenerated:\n{generated}\ncaptured:\n{captured}"),
+        );
+        assert_eq!(
+            captured, generated,
+            "the policy-adjusted data must be the ISO input"
+        );
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&generated).expect("valid user-data");
+        assert_eq!(parsed["packages"][0].as_str(), Some("git"));
+        let users = parsed["users"].as_sequence().expect("SSH user sequence");
+        assert_eq!(
+            users[0].as_str(),
+            Some("default"),
+            "the policy and SSH merges must preserve caller user ordering; see {}",
+            log.display()
+        );
+        assert_eq!(users[1]["name"].as_str(), Some("agent"));
+        assert_eq!(
+            users[1]["shell"].as_str(),
+            Some("/bin/bash"),
+            "the SSH merge must preserve caller fields on the configured user; see {}",
+            log.display()
+        );
+        let authorized_keys =
+            users[1]["ssh_authorized_keys"].as_sequence().expect("merged authorized keys");
+        assert_eq!(
+            authorized_keys[0].as_str(),
+            Some("ssh-ed25519 AAAAC3NzaCallerExisting caller-existing"),
+            "the generated key must not displace or reorder caller keys; see {}",
+            log.display()
+        );
+        assert_eq!(
+            authorized_keys[1].as_str(),
+            Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture policy-wiring"),
+            "QEMU must append its generated key after caller keys; see {}",
+            log.display()
+        );
+        let bootcmd = parsed["bootcmd"].as_sequence().expect("bootcmd sequence");
+        assert_eq!(bootcmd[0].as_str(), Some("echo caller-first"));
+        assert_eq!(bootcmd[1].as_str(), Some("echo caller-second"));
+        let policy_script = bootcmd
+            .last()
+            .and_then(serde_yaml::Value::as_str)
+            .expect("policy bootcmd string");
+        let syntax_file = temp.path().join("policy-bootcmd.sh");
+        fs::write(&syntax_file, format!("#!/bin/sh\n{policy_script}\n"))
+            .expect("write shellified bootcmd fixture");
+        let syntax = Command::new("/bin/sh")
+            .arg("-n")
+            .arg(&syntax_file)
+            .output()
+            .expect("run pinned cloud-init /bin/sh execution shape");
+        assert!(
+            syntax.status.success(),
+            "multiline bootcmd must remain valid when cloud-init shellifies the string verbatim: {}; see {}",
+            String::from_utf8_lossy(&syntax.stderr),
+            log.display()
+        );
+        orchestrator.delete_vm(&vm_id, true).expect("delete fixture VM");
     }
 
     /// Verify that [`shell_escape`] properly escapes strings.

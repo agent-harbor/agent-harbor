@@ -192,7 +192,9 @@ Wants=cloud-config.service
 
 [Service]
 ExecStart=
-ExecStart=/usr/local/bin/ah server bootstrap-from-carrier --allow-missing-carrier
+# The recipe backend's /run drop-in owns the carrierless build exception.
+# This persistent stale-image repair must remain strict after image capture.
+ExecStart=/usr/local/bin/ah server bootstrap-from-carrier
 Environment=AH_BOOTSTRAP_JSON_PATH=/var/lib/ah/enrollment-daemon/bootstrap.json
 Environment=HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime
 Environment=XDG_DATA_HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime/.local/share

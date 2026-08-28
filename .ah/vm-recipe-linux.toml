@@ -23,6 +23,11 @@ kind = "vm"
 image = "ah-linux-nixos-base"
 family = "linux-nixos-24.11"
 flavor = "nixos"
+# The transient local VM image-builder boot has no task enrollment payload.
+# Supporting backends realize this before the bootstrap service starts and
+# keep it outside the captured image. Production/task VM creation remains
+# strict.
+bootstrap_carrier_policy = "allow-missing-for-local-image-build"
 ssh_user = "agent"
 # Layer-3 bootstrap warms the full CI devshell with `nix develop .#ci`.
 # Match the documented AH test guest profile in
