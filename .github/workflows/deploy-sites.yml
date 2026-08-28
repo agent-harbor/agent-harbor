@@ -17,12 +17,12 @@ on:
         type: boolean
         default: false
       recover_production_webui_evidence:
-        description: Read the authorized historical WebUI deployment evidence without deploying
+        description: Closed historical evidence switch; every true value is rejected
         required: true
         type: boolean
         default: false
       recovery_authorization:
-        description: Exact one-purpose confirmation for the authorized historical evidence recovery
+        description: Closed and consumed historical input; every nonempty value is rejected
         required: false
         type: string
         default: ''
@@ -42,30 +42,31 @@ jobs:
     name: Reject invalid manual mode
     if: >-
       ${{ github.event_name == 'workflow_dispatch' &&
-          ((inputs.production_webui && inputs.recover_production_webui_evidence) ||
-           (inputs.recover_production_webui_evidence && github.ref != 'refs/heads/main') ||
-           (inputs.recover_production_webui_evidence && github.ref_name != 'main') ||
-           (inputs.recover_production_webui_evidence && inputs.recovery_authorization != 'AHPR-MV03-RECOVER-O4-AFTER-FAILED-RUN-33129098810-ATTEMPT-1-JOB-98714171768-HEAD-BF5C522C845983862EA5829F9496DD69B6A57FFC-POST-MATCH-TRANSFORM-VALIDATION-EXIT-1-DEPLOY-RUN-33068640725-ATTEMPT-1-JOB-98504936089-HEAD-F0E8ADC90262FFEA87F5B1E27321DEDE2F42D5C6') ||
-           (!inputs.recover_production_webui_evidence && inputs.recovery_authorization != '')) }}
+          (inputs.recover_production_webui_evidence ||
+           inputs.recovery_authorization != '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 1
     permissions:
       contents: read
     steps:
-      - name: Reject conflicting or unauthorized recovery inputs
+      - name: Reject closed recovery inputs
         run: |
-          printf '%s\n' 'production deployment and evidence recovery are mutually exclusive; recovery also requires its exact authorization.' >&2
+          printf '%s\n' 'historical production evidence recovery is closed and consumed; ordinary dispatch requires recovery disabled and an empty recovery authorization.' >&2
           exit 1
 
+  # Historical recovery ordinal 4 is consumed. Exact observed outcome:
+  # run_id=33132329757; run_attempt=1; recovery_job_id=98724470330
+  # head_sha=9a00a05d06725681c61301076e21bed4a4e80f2e
+  # bounded_gets=1; envelope_validation=success
+  # capture=failure; jq_compile_errors=11
+  # capture_failure_fact=JQ-OBJECT-VALUE-COMPARISON-PARSER-EXIT-3
+  # validator=skipped; upload=skipped; artifact_produced=false
+  # other_jobs_skipped=7
+  # This source stays as an executable historical contract, but no dispatch can
+  # enter the job and no further recovery ordinal is authorized.
   recover-production-webui-evidence:
     name: Recover authorized production WebUI evidence
-    if: >-
-      ${{ github.event_name == 'workflow_dispatch' &&
-          !inputs.production_webui &&
-          inputs.recover_production_webui_evidence &&
-          github.ref == 'refs/heads/main' &&
-          github.ref_name == 'main' &&
-          inputs.recovery_authorization == 'AHPR-MV03-RECOVER-O4-AFTER-FAILED-RUN-33129098810-ATTEMPT-1-JOB-98714171768-HEAD-BF5C522C845983862EA5829F9496DD69B6A57FFC-POST-MATCH-TRANSFORM-VALIDATION-EXIT-1-DEPLOY-RUN-33068640725-ATTEMPT-1-JOB-98504936089-HEAD-F0E8ADC90262FFEA87F5B1E27321DEDE2F42D5C6' }}
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -189,20 +190,20 @@ jobs:
                     (.id | type) == "string" and
                     (.id | test("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"))
                   ),
-                  project_exact: .project_name == "agent-harbor-webui",
-                  environment_exact: .environment == "production",
-                  branch_exact: .deployment_trigger.metadata.branch == "main",
-                  commit_exact: .deployment_trigger.metadata.commit_hash == "f0e8adc90262ffea87f5b1e27321dede2f42d5c6",
-                  url_exact: .url == "https://3431b4d9.agent-harbor-webui.pages.dev",
-                  created_timestamp_valid: ($created_epoch | type) == "number",
+                  project_exact: (.project_name == "agent-harbor-webui"),
+                  environment_exact: (.environment == "production"),
+                  branch_exact: (.deployment_trigger.metadata.branch == "main"),
+                  commit_exact: (.deployment_trigger.metadata.commit_hash == "f0e8adc90262ffea87f5b1e27321dede2f42d5c6"),
+                  url_exact: (.url == "https://3431b4d9.agent-harbor-webui.pages.dev"),
+                  created_timestamp_valid: (($created_epoch | type) == "number"),
                   created_in_original_run_window: ($created_epoch | in_original_run_window),
-                  modified_timestamp_valid: ($modified_epoch | type) == "number",
+                  modified_timestamp_valid: (($modified_epoch | type) == "number"),
                   modified_in_original_run_window: ($modified_epoch | in_original_run_window),
-                  stage_name_exact: .latest_stage.name == "deploy",
-                  stage_status_exact: .latest_stage.status == "success",
-                  stage_started_timestamp_valid: ($stage_started_epoch | type) == "number",
+                  stage_name_exact: (.latest_stage.name == "deploy"),
+                  stage_status_exact: (.latest_stage.status == "success"),
+                  stage_started_timestamp_valid: (($stage_started_epoch | type) == "number"),
                   stage_started_in_original_run_window: ($stage_started_epoch | in_original_run_window),
-                  stage_ended_timestamp_valid: ($stage_ended_epoch | type) == "number",
+                  stage_ended_timestamp_valid: (($stage_ended_epoch | type) == "number"),
                   stage_ended_in_original_run_window: ($stage_ended_epoch | in_original_run_window),
                   exact_target: (
                     (.id | type) == "string" and

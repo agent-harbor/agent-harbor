@@ -38,32 +38,28 @@ ORDINAL_3_AUTHORIZATION = (
     "JQ-NULL-TIMESTAMP-DEPLOY-RUN-33068640725-ATTEMPT-1-JOB-98504936089-"
     "HEAD-F0E8ADC90262FFEA87F5B1E27321DEDE2F42D5C6"
 )
-AUTHORIZATION = (
+ORDINAL_4_AUTHORIZATION = (
     "AHPR-MV03-RECOVER-O4-AFTER-FAILED-RUN-33129098810-ATTEMPT-1-"
     "JOB-98714171768-HEAD-BF5C522C845983862EA5829F9496DD69B6A57FFC-"
     "POST-MATCH-TRANSFORM-VALIDATION-EXIT-1-DEPLOY-RUN-33068640725-"
     "ATTEMPT-1-JOB-98504936089-"
     "HEAD-F0E8ADC90262FFEA87F5B1E27321DEDE2F42D5C6"
 )
+# The consumed ordinal-4 token is retained only to execute the permanently
+# unreachable historical shell in this contract suite.
+AUTHORIZATION = ORDINAL_4_AUTHORIZATION
 CONSUMED_AUTHORIZATIONS = (
     ORDINAL_1_AUTHORIZATION,
     ORDINAL_2_AUTHORIZATION,
     ORDINAL_3_AUTHORIZATION,
+    ORDINAL_4_AUTHORIZATION,
 )
 UPLOAD_ARTIFACT = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
 WRANGLER_ACTION = "cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd"
-REJECT_IF = f"""${{{{ github.event_name == 'workflow_dispatch' &&
-    ((inputs.production_webui && inputs.recover_production_webui_evidence) ||
-     (inputs.recover_production_webui_evidence && github.ref != 'refs/heads/main') ||
-     (inputs.recover_production_webui_evidence && github.ref_name != 'main') ||
-     (inputs.recover_production_webui_evidence && inputs.recovery_authorization != '{AUTHORIZATION}') ||
-     (!inputs.recover_production_webui_evidence && inputs.recovery_authorization != '')) }}}}"""
-RECOVERY_IF = f"""${{{{ github.event_name == 'workflow_dispatch' &&
-    !inputs.production_webui &&
-    inputs.recover_production_webui_evidence &&
-    github.ref == 'refs/heads/main' &&
-    github.ref_name == 'main' &&
-    inputs.recovery_authorization == '{AUTHORIZATION}' }}}}"""
+REJECT_IF = """${{ github.event_name == 'workflow_dispatch' &&
+    (inputs.recover_production_webui_evidence ||
+     inputs.recovery_authorization != '') }}"""
+RECOVERY_IF = "${{ false }}"
 DEPLOY_GUARD = """${{ github.event_name != 'workflow_dispatch' ||
     (!inputs.recover_production_webui_evidence &&
      inputs.recovery_authorization == '') }}"""
@@ -122,6 +118,116 @@ def require_order(text: str, fragments: list[str], context: str) -> None:
         position = next_position
 
 
+def require_parenthesized_jq_object_comparisons(text: str, context: str) -> None:
+    """Reject jq object values whose comparison is outside outer parentheses.
+
+    jq 1.8 accepts ``key: .value == "expected"`` and
+    ``key: ($value | type) == "string"`` in an object constructor, but jq 1.6
+    parses their comparison operators at the object-entry level and fails to
+    compile them. This deliberately checks the grammar rather than invoking the
+    locally installed jq, so a newer development tool cannot hide the defect.
+    """
+
+    # Blank double-quoted jq strings and comments before identifying entries,
+    # so comparison-like literals and keys mentioned in comments cannot affect
+    # the structural check. Newlines remain in place for exact diagnostics.
+    masked = list(text)
+    quoted = False
+    escaped = False
+    commented = False
+    for index, character in enumerate(masked):
+        if commented:
+            if character == "\n":
+                commented = False
+            else:
+                masked[index] = " "
+            continue
+        if quoted:
+            masked[index] = " "
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                quoted = False
+            continue
+        if character == '"':
+            quoted = True
+            masked[index] = " "
+        elif character == "#":
+            commented = True
+            masked[index] = " "
+    masked_text = "".join(masked)
+
+    # jq object entries begin at a line boundary or after ``{``/``,``. Search
+    # every such entry, including nested constructors inside a pipeline, then
+    # scan its complete (possibly multi-line) value to the top-level delimiter.
+    entry = re.compile(r"(?:^|[{,])[ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]*:", re.MULTILINE)
+    offenses: list[tuple[int, str]] = []
+    operators = ("==", "!=", ">=", "<=", ">", "<")
+    for match in entry.finditer(masked_text):
+        value_start = match.end()
+        line_number = text.count("\n", 0, value_start) + 1
+        parentheses = 0
+        brackets = 0
+        braces = 0
+        comparison_at_entry_depth = False
+        index = value_start
+        while index < len(masked_text):
+            character = masked_text[index]
+            if character == "(":
+                parentheses += 1
+            elif character == ")":
+                require(
+                    parentheses > 0,
+                    f"{context}: unmatched ')' after object entry on line "
+                    f"{line_number}",
+                )
+                parentheses -= 1
+            elif character == "[":
+                brackets += 1
+            elif character == "]":
+                require(
+                    brackets > 0,
+                    f"{context}: unmatched ']' after object entry on line "
+                    f"{line_number}",
+                )
+                brackets -= 1
+            elif character == "{":
+                braces += 1
+            elif character == "}":
+                if parentheses == brackets == braces == 0:
+                    break
+                require(
+                    braces > 0,
+                    f"{context}: unmatched '}}' after object entry on line "
+                    f"{line_number}",
+                )
+                braces -= 1
+            elif character == "," and parentheses == brackets == braces == 0:
+                break
+            else:
+                operator = next(
+                    (
+                        candidate
+                        for candidate in operators
+                        if masked_text.startswith(candidate, index)
+                    ),
+                    None,
+                )
+                if operator is not None:
+                    if parentheses == brackets == braces == 0:
+                        comparison_at_entry_depth = True
+                    index += len(operator) - 1
+            index += 1
+        if comparison_at_entry_depth:
+            offenses.append((line_number, text.splitlines()[line_number - 1].strip()))
+    require(
+        not offenses,
+        f"{context}: jq-1.6-incompatible comparison-valued object entries: {offenses}",
+    )
+
+
 def load_workflow(text: str, context: str) -> dict:
     try:
         value = yaml.load(text, Loader=yaml.BaseLoader)
@@ -129,6 +235,50 @@ def load_workflow(text: str, context: str) -> dict:
         raise ContractError(f"{context}: invalid YAML: {error}") from error
     require(isinstance(value, dict), f"{context}: workflow must be a mapping")
     return value
+
+
+def validate_jq_parser_compatibility_contract() -> None:
+    """Prove the static jq-1.6 grammar check is independent of local jq."""
+
+    require_parenthesized_jq_object_comparisons(
+        """{
+  direct: (.project_name == "agent-harbor-webui"),
+  type_check: (($created_epoch | type) == "number"),
+  pipeline: (.candidate | .status != "failed"),
+  nested: (.items | map({state: (.state == "ready")})),
+  selected: [.items[] | select(.state == "ready")],
+  # comment_only: .value == "not jq syntax here",
+  literal: "operators == != >= <= > < are data"
+}""",
+        "compatible fixture",
+    )
+    for name, hostile in (
+        ("direct", 'project_exact: .project_name == "agent-harbor-webui",'),
+        ("type", 'created_timestamp_valid: ($created_epoch | type) == "number",'),
+        ("not-equal", 'status_changed: .status != "ready",'),
+        ("pipeline", 'type_valid: .created_on | type == "string",'),
+        ("after-parentheses", 'type_valid: (.created_on | type) == "string",'),
+        ("relational", "count_valid: .count >= 0,"),
+        (
+            "nested-object",
+            'items: (.items | map({state_valid: .state == "ready"}))',
+        ),
+        (
+            "multiline",
+            """type_valid: (
+  .created_on | type
+) == "string",""",
+        ),
+    ):
+        try:
+            require_parenthesized_jq_object_comparisons(
+                hostile, f"hostile {name} fixture"
+            )
+        except ContractError:
+            continue
+        raise ContractError(
+            f"jq-1.6 grammar check accepted unparenthesized {name} comparison"
+        )
 
 
 def validate_test_wrapper() -> None:
@@ -158,13 +308,14 @@ def validate_test_wrapper() -> None:
 
 
 def validate_mode_truth_table() -> None:
-    """Prove the exact locked guards have one active mode for every dispatch."""
+    """Prove recovery is closed while both ordinary dispatch modes remain exact."""
 
     authorizations = (
         "",
         AUTHORIZATION,
         ORDINAL_1_AUTHORIZATION,
         ORDINAL_2_AUTHORIZATION,
+        ORDINAL_3_AUTHORIZATION,
         f"{AUTHORIZATION}-MALFORMED",
         "wrong-confirmation",
     )
@@ -178,20 +329,8 @@ def validate_mode_truth_table() -> None:
         for production in (False, True):
             for recovery in (False, True):
                 for authorization in authorizations:
-                    reject = (
-                        (production and recovery)
-                        or (recovery and full_ref != "refs/heads/main")
-                        or (recovery and ref_name != "main")
-                        or (recovery and authorization != AUTHORIZATION)
-                        or (not recovery and authorization != "")
-                    )
-                    recover = (
-                        not production
-                        and recovery
-                        and full_ref == "refs/heads/main"
-                        and ref_name == "main"
-                        and authorization == AUTHORIZATION
-                    )
+                    reject = recovery or authorization != ""
+                    recover = False
                     deploy_webui = not recovery and authorization == ""
                     deploy_non_production = (
                         not production and not recovery and authorization == ""
@@ -204,14 +343,7 @@ def validate_mode_truth_table() -> None:
                     valid_production = (
                         production and not recovery and authorization == ""
                     )
-                    valid_recovery = (
-                        not production
-                        and recovery
-                        and full_ref == "refs/heads/main"
-                        and ref_name == "main"
-                        and authorization == AUTHORIZATION
-                    )
-                    valid_modes = sum((valid_normal, valid_production, valid_recovery))
+                    valid_modes = sum((valid_normal, valid_production))
                     require(valid_modes <= 1, "manual modes overlap")
 
                     if reject:
@@ -238,20 +370,17 @@ def validate_mode_truth_table() -> None:
                             and not deploy_non_production,
                             "production dispatch behavior changed",
                         )
-                    elif valid_recovery:
-                        require(
-                            recover
-                            and not deploy_webui
-                            and not deploy_non_production
-                            and not record,
-                            "recovery dispatch is not read-only",
-                        )
                     else:
                         raise ContractError("unclassified dispatch mode did not reject")
 
-                    if authorization in CONSUMED_AUTHORIZATIONS:
+                    if recovery or authorization in CONSUMED_AUTHORIZATIONS:
                         require(
-                            reject and not recover, "consumed recovery authorization"
+                            reject
+                            and not recover
+                            and not deploy_webui
+                            and not deploy_non_production
+                            and not record,
+                            "recovery dispatch did not enter only the reject mode",
                         )
 
     for event_name in ("pull_request", "workflow_run"):
@@ -269,8 +398,8 @@ def validate(workflow_text: str, reusable_text: str) -> None:
     workflow = load_workflow(workflow_text, "deploy-sites")
     reusable = load_workflow(reusable_text, "reusable-deploy-site")
     require(
-        all(token not in workflow_text for token in CONSUMED_AUTHORIZATIONS),
-        "consumed recovery authorizations must not remain executable",
+        all(token not in workflow_text for token in CONSUMED_AUTHORIZATIONS[:-1]),
+        "old recovery authorizations must not remain in workflow source",
     )
 
     triggers = workflow.get("on", {})
@@ -312,6 +441,11 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         "evidence input required",
     )
     require(
+        inputs["recover_production_webui_evidence"]["description"]
+        == "Closed historical evidence switch; every true value is rejected",
+        "closed evidence input description changed",
+    )
+    require(
         inputs["recovery_authorization"]["default"] == "",
         "recovery authorization must default empty",
     )
@@ -319,6 +453,11 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         inputs["recovery_authorization"]["type"] == "string"
         and inputs["recovery_authorization"]["required"] == "false",
         "authorization must be an optional string",
+    )
+    require(
+        inputs["recovery_authorization"]["description"]
+        == "Closed and consumed historical input; every nonempty value is rejected",
+        "consumed authorization description changed",
     )
 
     jobs = workflow["jobs"]
@@ -339,17 +478,36 @@ def validate(workflow_text: str, reusable_text: str) -> None:
     reject_job = jobs["reject-invalid-manual-mode"]
     reject_if = reject_job["if"]
     require(reject_if == REJECT_IF, "invalid manual mode guard changed")
+    require(
+        all(token not in reject_if for token in CONSUMED_AUTHORIZATIONS),
+        "reject guard must not recognize a consumed authorization",
+    )
     require(reject_job["runs-on"] == "ubuntu-latest", "reject job runner")
     require(reject_job["timeout-minutes"] == "1", "reject job timeout")
     require(reject_job["permissions"] == {"contents": "read"}, "reject permissions")
     require(len(reject_job["steps"]) == 1, "reject job must have one local step")
     require(
+        reject_job["steps"][0]["name"] == "Reject closed recovery inputs",
+        "reject step must identify the closed recovery surface",
+    )
+    require(
         reject_job["steps"][0]["run"].rstrip().endswith("exit 1"),
         "invalid manual mode must produce a failing job",
+    )
+    require(
+        "historical production evidence recovery is closed and consumed"
+        in reject_job["steps"][0]["run"]
+        and "ordinary dispatch requires recovery disabled and an empty recovery authorization"
+        in reject_job["steps"][0]["run"],
+        "rejection must explain the consumed recovery and ordinary input contract",
     )
 
     recovery = jobs["recover-production-webui-evidence"]
     require(recovery["if"] == RECOVERY_IF, "recovery mode guard changed")
+    require(
+        all(token not in recovery["if"] for token in CONSUMED_AUTHORIZATIONS),
+        "unreachable recovery guard must not recognize any authorization",
+    )
     require(recovery["runs-on"] == "ubuntu-latest", "recovery must use GitHub runner")
     require(recovery["timeout-minutes"] == "5", "recovery timeout must stay short")
     require(recovery["permissions"] == {"contents": "read"}, "recovery permissions")
@@ -365,6 +523,20 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         len(recovery["steps"]) == 3,
         "recovery has exactly capture, validation, and upload steps",
     )
+    for historical_fact in (
+        "# run_id=33132329757; run_attempt=1; recovery_job_id=98724470330",
+        "# head_sha=9a00a05d06725681c61301076e21bed4a4e80f2e",
+        "# bounded_gets=1; envelope_validation=success",
+        "# capture=failure; jq_compile_errors=11",
+        "# capture_failure_fact=JQ-OBJECT-VALUE-COMPARISON-PARSER-EXIT-3",
+        "# validator=skipped; upload=skipped; artifact_produced=false",
+        "# other_jobs_skipped=7",
+        "# enter the job and no further recovery ordinal is authorized.",
+    ):
+        require(
+            historical_fact in workflow_text,
+            f"ordinal-4 historical outcome missing: {historical_fact}",
+        )
 
     capture, target_validation, recovered_upload = recovery["steps"]
     require("uses" not in capture, "capture cannot invoke another action")
@@ -379,6 +551,14 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         "capture may receive only existing Cloudflare credentials and authorization",
     )
     capture_run = capture["run"]
+    require(
+        workflow_text.count(ORDINAL_4_AUTHORIZATION) == 1
+        and ORDINAL_4_AUTHORIZATION in capture_run,
+        "consumed ordinal-4 token may remain only in the dead historical shell",
+    )
+    require_parenthesized_jq_object_comparisons(
+        capture_run, "historical recovery capture"
+    )
     require("actions/checkout" not in workflow_text, "recovery may not add checkout")
     require(
         "self-hosted" not in capture_run
@@ -556,6 +736,24 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         'wrangler_completed_at: "2026-08-27T11:45:30.7436913Z"',
     ):
         require(required in capture_run, f"capture contract missing: {required}")
+    for comparison_entry in (
+        'project_exact: (.project_name == "agent-harbor-webui")',
+        'environment_exact: (.environment == "production")',
+        'branch_exact: (.deployment_trigger.metadata.branch == "main")',
+        "commit_exact: (.deployment_trigger.metadata.commit_hash == "
+        '"f0e8adc90262ffea87f5b1e27321dede2f42d5c6")',
+        'url_exact: (.url == "https://3431b4d9.agent-harbor-webui.pages.dev")',
+        'created_timestamp_valid: (($created_epoch | type) == "number")',
+        'modified_timestamp_valid: (($modified_epoch | type) == "number")',
+        'stage_name_exact: (.latest_stage.name == "deploy")',
+        'stage_status_exact: (.latest_stage.status == "success")',
+        'stage_started_timestamp_valid: (($stage_started_epoch | type) == "number")',
+        'stage_ended_timestamp_valid: (($stage_ended_epoch | type) == "number")',
+    ):
+        require(
+            comparison_entry in capture_run,
+            f"jq 1.6 comparison entry changed: {comparison_entry}",
+        )
     require(
         capture_run.count(EXACT_TARGET_BLOCK) == 1,
         "exact target UUID/tuple/stage/timestamp policy changed",
@@ -579,6 +777,9 @@ def validate(workflow_text: str, reusable_text: str) -> None:
     require(target_validation["id"] == "validate", "validator output identity")
     require("env" not in target_validation, "validator must not receive credentials")
     validation_run = target_validation["run"]
+    require_parenthesized_jq_object_comparisons(
+        validation_run, "historical recovery validator"
+    )
     require("curl " not in validation_run, "validator cannot make a request")
     require("|| true" not in validation_run, "validator failure cannot be ignored")
     require(
@@ -1910,6 +2111,10 @@ def recovery_dynamic_suite(workflow_text: str) -> tuple[int, int, int]:
         ("consumed-ordinal-1", {"RECOVERY_AUTHORIZATION": ORDINAL_1_AUTHORIZATION}),
         ("consumed-ordinal-2", {"RECOVERY_AUTHORIZATION": ORDINAL_2_AUTHORIZATION}),
         ("consumed-ordinal-3", {"RECOVERY_AUTHORIZATION": ORDINAL_3_AUTHORIZATION}),
+        (
+            "arbitrary-authorization",
+            {"RECOVERY_AUTHORIZATION": f"{ORDINAL_4_AUTHORIZATION}-MALFORMED"},
+        ),
         ("wrong-repository", {"GITHUB_REPOSITORY": "attacker/fork"}),
         ("wrong-workflow", {"GITHUB_WORKFLOW": "Other"}),
         ("wrong-event", {"GITHUB_EVENT_NAME": "pull_request"}),
@@ -2361,15 +2566,20 @@ def mutation_suite(workflow_text: str, reusable_text: str) -> int:
         mutations.append((name, workflow_text, replace_once(reusable_text, old, new)))
 
     workflow_mutation(
-        "reject-tag-named-main-removed",
-        "           (inputs.recover_production_webui_evidence && "
-        "github.ref != 'refs/heads/main') ||\n",
-        "",
+        "reject-recovery-closure-removed",
+        "          (inputs.recover_production_webui_evidence ||\n",
+        "          (false ||\n",
     )
     workflow_mutation(
-        "recovery-full-ref-admission-removed",
-        "          github.ref == 'refs/heads/main' &&\n",
-        "",
+        "reject-nonempty-authorization-removed",
+        "           inputs.recovery_authorization != '') }}",
+        "           false) }}",
+    )
+    workflow_mutation(
+        "historical-recovery-reenabled",
+        "    if: ${{ false }}\n    runs-on: ubuntu-latest\n    timeout-minutes: 5",
+        "    if: ${{ inputs.recover_production_webui_evidence }}\n"
+        "    runs-on: ubuntu-latest\n    timeout-minutes: 5",
     )
     workflow_mutation(
         "reuse-consumed-ordinal-3-authorization",
@@ -2461,6 +2671,16 @@ def mutation_suite(workflow_text: str, reusable_text: str) -> int:
         ".result_info.count == (.result | length)",
         ".result_info.count >= (.result | length)",
     )
+    workflow_mutation(
+        "jq16-direct-object-comparison-parentheses-removed",
+        'project_exact: (.project_name == "agent-harbor-webui")',
+        'project_exact: .project_name == "agent-harbor-webui"',
+    )
+    workflow_mutation(
+        "jq16-type-object-comparison-parentheses-removed",
+        'created_timestamp_valid: (($created_epoch | type) == "number")',
+        'created_timestamp_valid: ($created_epoch | type) == "number"',
+    )
     selector = (
         "              select(\n"
         '                .url == "https://3431b4d9.agent-harbor-webui.pages.dev" or\n'
@@ -2542,6 +2762,26 @@ def mutation_suite(workflow_text: str, reusable_text: str) -> int:
         "                  artifact_produced: false",
         '                  nullable_safe_match_transform: "success",\n'
         "                  artifact_produced: true",
+    )
+    workflow_mutation(
+        "ordinal-4-run-tampered",
+        "# run_id=33132329757; run_attempt=1; recovery_job_id=98724470330",
+        "# run_id=33132329758; run_attempt=1; recovery_job_id=98724470330",
+    )
+    workflow_mutation(
+        "ordinal-4-parser-failure-tampered",
+        "# capture_failure_fact=JQ-OBJECT-VALUE-COMPARISON-PARSER-EXIT-3",
+        "# capture_failure_fact=ZERO-MATCHES",
+    )
+    workflow_mutation(
+        "ordinal-4-compile-error-count-tampered",
+        "# capture=failure; jq_compile_errors=11",
+        "# capture=failure; jq_compile_errors=10",
+    )
+    workflow_mutation(
+        "ordinal-4-artifact-claimed",
+        "# validator=skipped; upload=skipped; artifact_produced=false",
+        "# validator=skipped; upload=skipped; artifact_produced=true",
     )
     workflow_mutation(
         "current-ordinal-tampered",
@@ -2779,6 +3019,7 @@ def main() -> int:
         return 2
     workflow_text = Path(sys.argv[1]).read_text()
     reusable_text = Path(sys.argv[2]).read_text()
+    validate_jq_parser_compatibility_contract()
     validate_test_wrapper()
     validate(workflow_text, reusable_text)
     rejected = mutation_suite(workflow_text, reusable_text)
