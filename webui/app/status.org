@@ -10,7 +10,92 @@ Refactor the WebUI to follow the TUI's proven MVVM architecture pattern:
 - All async operations use Effect.ts for deterministic testing with fake time
 - Consolidated state management with single source of truth
 
-* Current Status: MV03 COMPATIBILITY PORT STRICTLY VERIFIED - NOT DEPLOYED
+* Current Status: MV03 CORE COOKIE AUTH COMPATIBILITY STRICTLY VERIFIED - NOT DEPLOYED
+
+* MV03 Core Cookie Authentication Compatibility Port (2026-08-28)
+
+** Scope and provenance
+- Exact compatibility parent: =f0e8adc90262ffea87f5b1e27321dede2f42d5c6=
+  (tree =8074bc297a390d9f20963aa376f53437c6b05bd9=).
+- Upstream behavior source: product PR #513, merged as
+  =5653700162712c30e145fc29fcd8ae5b92ce3c60= from reviewed head
+  =a6b4ba81e7713cbf81ce6d1d6c223173ae6fd65b=. Both the deployed
+  compatibility parent and its =a37da52d3965df5f46ef38069c253f0b61cf3e15=
+  parent omit that fix.
+- Latest product alignment reviewed on 2026-08-28: remote =main= and =dev=
+  both at =86260dfd28f0cdb81daf94bc0b5651785e99f577=, with the upstream fix
+  as an ancestor. Its later Windows starting-point and platform-submodule sync
+  changes are unrelated and are not consumed by this compatibility port.
+- Latest platform alignment reviewed on 2026-08-28: remote =main= remains
+  =1863008dcae648638aae253c00684c1c575b4441= and remote =dev= remains
+  =afcd8ece5cda037038687857a7044e3776817f60=. Neither supersedes or conflicts
+  with the REST-client transport port.
+- The compatibility platform pin and every product dependency, submodule,
+  generated lock, and deployment input remain unchanged.
+
+** Implemented
+- [X] Route ordinary JSON, raw-response, CSV, AgentFS blob/AHR, editor-stash,
+  branch-file, session-file, and desktop-screenshot calls through one
+  authenticated fetch owner. Encode the screenshot identifier as one path
+  segment instead of interpolating it as a raw path.
+- [X] Explicitly use =credentials: include= after request-option composition so
+  a caller cannot weaken the hosted browser cookie-session contract.
+- [X] Echo the URL-decoded =__Host-ah_csrf= mirror cookie on mutating verbs,
+  keep it authoritative over a caller-supplied CSRF header, and omit it for
+  =GET=, =HEAD=, and =OPTIONS=.
+- [X] Preserve configured bearer, custom, content-type, range, accept, and
+  =X-AH-Team= headers. Merge plain-object, =Headers=, and tuple-list
+  =RequestInit.headers= case-insensitively while preserving the older line's
+  plain-record custom-fetch contract. Node, CLI, and SSR callers without
+  =document.cookie= retain bearer authentication and do not fabricate CSRF.
+- [X] Preserve successful JSON, empty-body, =204=, raw-response, ranged-response,
+  and structured API-error behavior.
+- [X] Add active source and functional contracts requiring exactly one direct
+  =fetchFn= owner, exactly one allowed unqualified default-fetch invocation,
+  and configured-owner routing for the previously bypassing screenshot path.
+
+** Independent strict-review evidence
+- [X] The reviewer found and corrected two release-blocking omissions in the
+  initial candidate: a global-fetch desktop-screenshot bypass and loss of
+  =Headers=/tuple-list request headers during object spreading.
+- [X] Final focused REST-client run passed 31/31 active tests across the client
+  and AgentFS-import suites.
+- [X] Final complete REST-client run passed 172/172 active tests across all 19
+  files on this compatibility line; no test was skipped, ignored, retried, or
+  weakened for the port.
+- [X] The REST-client TypeScript type-check and emitted build passed with the
+  verified source.
+- [X] Targeted TypeScript Prettier formatting and =git diff --check= passed.
+- [X] =just webui-lint= and =just webui-type-check= passed.
+- [X] =just webui-test-unit= passed all 226 files and all 6,419 active tests;
+  no test was skipped, ignored, retried, or weakened for this port.
+- [X] =just webui-build-csr= passed and produced the 395-file client artifact.
+- [X] =just webui-build= passed the shared-library, SSR, client,
+  server-functions, and Nitro Cloudflare Pages production builds.
+- [X] Seven explicit final-tree negative mutations were each rejected by an
+  active focused test: loss of forced credentials, caller CSRF precedence,
+  =HEAD=/=OPTIONS= misclassification, a direct raw =fetchFn= bypass, a global
+  screenshot-fetch bypass, =Headers=/tuple-list loss, and loss of URL-decoded
+  CSRF. Each mutation produced one intentional failure, all three candidate
+  source hashes matched after every restoration, and the restored tree passed
+  the focused 31/31 replay.
+- [X] Scoped =prek run --files= validation passed all applicable hooks; no hook
+  was skipped when it applied to one of the four candidate files.
+
+** Generated artifact policy
+- The exact compatibility parent still tracks =js-libs/rest-client/dist=, but
+  product commit =e48c9323fd538be91a3d95c384ef39076ea57873= identifies those files
+  as accidentally committed, gitignored build outputs and removes them from
+  current product history. The candidate was compiled for validation, then the
+  six emitted =dist= files were restored to the exact compatibility parent;
+  this port deliberately does not commit stale generated artifacts.
+
+** Production boundary
+- This source candidate has not been deployed and is not production evidence.
+- This milestone does not authorize a WebUI deployment, another BYO canary,
+  any infrastructure mutation, or a lifecycle transition. A separately
+  reviewed exact artifact and a separately reviewed infrastructure
+  authorization remain required.
 
 * MV03 Production Compatibility Port (2026-08-26)
 
