@@ -33,15 +33,15 @@ describe('AgentFS import requests', () => {
     });
 
     expect(response.importId).toBe('import-1');
-    expect(fetchMock).toHaveBeenCalledWith('http://127.0.0.1:3000/api/v1/agentfs/imports', {
-      method: 'POST',
-      body: JSON.stringify({
-        url: 'agent-harbor://fs/branch/branch-1?host=http%3A%2F%2F127.0.0.1%3A1',
-        materializationMode: 'full-ahr',
-      }),
-      headers: {
-        'Content-Type': 'application/json',
-      },
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe('http://127.0.0.1:3000/api/v1/agentfs/imports');
+    expect(init.method).toBe('POST');
+    expect(init.credentials).toBe('include');
+    expect(JSON.parse(init.body as string)).toEqual({
+      url: 'agent-harbor://fs/branch/branch-1?host=http%3A%2F%2F127.0.0.1%3A1',
+      materializationMode: 'full-ahr',
     });
+    expect(new Headers(init.headers).get('Content-Type')).toBe('application/json');
   });
 });
