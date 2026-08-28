@@ -164,6 +164,40 @@ the resumable campaign state _and_ the honest dashboard `ah spec status` renders
 (the standard milestone index/status table). These signals — not "the reviewer
 had less to say" — define progress.
 
+#### The round record (normative)
+
+Every round is one `**** Round <n>` entry whose properties are defined below.
+Each is a signal the round **observed**; none is a verdict the round reached, and
+[`ah spec record-round`](CLI.md#ah-spec) re-derives the verdict from them.
+
+- `:reviewers:` — **the reviewers whose verdicts this round could READ**, by
+  identity, deduplicated; `none` when there were no such reviewers. A reviewer is
+  recorded here whether it came back clean or came back with must-fix findings —
+  the field is the roster of opinions **obtained**, not of opinions solicited and
+  not of opinions that agreed. A reviewer that was dispatched and whose answer
+  nobody could parse is **omitted**: it certified nothing, and counting it would
+  let a parse failure advance a gate that reads this field as "independent
+  reviewers". A round in which two reviewers read and both filed must-fix gaps
+  therefore records both, and is a _productive_ round rather than an empty one —
+  a ledger in which `:reviewers:` recorded only the agreeing reviewers could not
+  tell that round apart from a round nobody reviewed.
+- `:new_must_fix_count:` — genuinely-new must-fix findings accepted in triage
+  this round. Zero means triage accepted nothing, which is why clause 5 of
+  [Convergence, defined](#convergence-defined) requires a history that is not
+  zero throughout.
+- `:contradictions_introduced:` — internal contradictions this round's apply step
+  created that the pre-round snapshot did not have.
+- `:frame_challenge_open_count:` — open challenges the frame-challenge lens
+  returned. A lens whose answer could not be read counts as **one open
+  challenge**, never as an empty one.
+- `:rounds_since_new_must_fix:` — re-derived by the writer from the history; a
+  caller does not supply it.
+- `:consolidation_passes:` — consolidation passes run during this round. A
+  consolidation pass is not a review and never contributes to `:reviewers:`.
+- `:convergence_verdict:` — re-derived by the writer from the gate below.
+- `:checkpoint_commit:` — the commit this round's applied edits landed in, or
+  `none` when the round applied nothing.
+
 ### Convergence gate (normative)
 
 A subsystem is marked `converged` only when **all** hold (see
@@ -171,8 +205,10 @@ A subsystem is marked `converged` only when **all** hold (see
 
 1. ≥2 independent reviewers surface **no new must-fix design gap**;
 2. the most recent round introduced **zero new internal contradictions**;
-3. a **frame-challenge lens is empty**; and
-4. the subsystem has **survived ≥2 independent re-reviews**.
+3. a **frame-challenge lens is empty**;
+4. the subsystem has **survived ≥2 independent re-reviews**; and
+5. **≥1 round in the subsystem's history recorded a new must-fix finding** — a
+   campaign that has never found anything has not shown it can.
 
 `ah spec refine` stops a subsystem when it converges and continues the others;
 `--until-converged` (default) runs to the gate, `--rounds N` caps the work.
@@ -543,7 +579,8 @@ Apply that methodology here rather than a naive "repeat until quiet" loop:
 4. Stop a subsystem only when it meets the strict
    [convergence test](#convergence-defined): ≥2 independent reviewers find no new
    must-fix gap, the last round introduced zero contradictions, a frame-challenge
-   lens is empty, and the subsystem has survived **at least two** re-reviews.
+   lens is empty, the subsystem has survived **at least two** re-reviews, and at
+   least one round in its history **found something**.
 
 ### Phase 5: Finalization
 
@@ -702,10 +739,35 @@ because the most recent review was short:
 4. the subsystem has **survived at least two independent re-reviews** — subsystems
    reliably surface a fresh tail on their _first_ re-review and confirm on the
    _second_, so a once-reviewed subsystem is never "converged."
+5. **at least one round in the subsystem's history recorded a new must-fix
+   finding.** Convergence means "the reviewers find nothing new _after_ rounds
+   that found things"; a subsystem whose every round found nothing has never
+   demonstrated that its reviewers can find anything at all, so its silence is
+   uninterpreted. Clause 4's own rationale says so: if subsystems reliably
+   surface a fresh tail on their first re-review, a history without a single
+   finding is anomalous, and the likelier explanation is a review, triage or
+   apply step that is inert — a reviewer prompt that returns nothing usable, a
+   triage that accepts nothing it is given, an apply step that is never reached.
+   Those campaigns are indistinguishable from a converged one on the first four
+   signals alone, and they must not share a verdict with it.
 
 Track, per round: **new must-fix findings**, **contradictions introduced**, and
 **rounds since the last new must-fix**. These are the real convergence signals;
-"the reviewer had less to say" is not one.
+"the reviewer had less to say" is not one. Clauses 1–4 read the LATEST round and
+the streak behind it; clause 5 reads the whole history, because it asks whether
+this pipeline has ever produced a finding — not whether it produced one recently.
+
+Clause 5 has **no waiver**, and the omission is deliberate. A genuinely
+finding-free subsystem is possible in principle, and under this gate it never
+converges — it keeps being re-reviewed until the campaign's round cap
+(`--rounds N`, or the one `--until-converged` carries of its own) stops it. That
+is the cheaper of the two errors. Stopping at a round cap costs reviewer budget
+and claims nothing; a waiver would let the one party holding no evidence certify
+the evidence, and there is no signal available to it that clause 5 has not
+already read. The escape from an inert campaign is therefore to **stop** it, not
+to declare it converged, and `ah spec status` names the shortfall — "no round has
+recorded a finding" — so the operator sees an inert pipeline rather than a
+subsystem that is merely early.
 
 ### Failure modes (each observed, each to avoid)
 
@@ -715,6 +777,9 @@ Track, per round: **new must-fix findings**, **contradictions introduced**, and
 - **Treating "already-covered" as "resolved"** conflates dedup with quality.
 - **Batched reviews without isolation** bleed context across subsystems.
 - **Reviewing a subsystem once** and calling it converged.
+- **An inert campaign** — every round reviewed, nothing ever found, nothing ever
+  applied — reads exactly like a converged one on signals 1–4, and converges on
+  them. Only clause 5 tells the two apart.
 
 ## User Feedback Integration
 

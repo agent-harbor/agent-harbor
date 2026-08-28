@@ -212,9 +212,12 @@ describe('recordRound', () => {
   });
 
   it('reports convergence when — and only when — the ledger itself carries it', async () => {
-    // Two consecutive clean rounds from two distinct reviewers, no contradictions
-    // introduced, no open frame challenge: the gate is satisfied.
-    const ledgerPath = writeLedger([round(1, 0, 1), round(2, 0, 2)]);
+    // A round that found something, then two consecutive clean rounds from two
+    // distinct reviewers, no contradictions introduced, no open frame
+    // challenge: the gate is satisfied. The productive first round is what
+    // `Spec-Writing.md` clause 5 asks for — clean rounds alone are an inert
+    // campaign, which the gate refuses.
+    const ledgerPath = writeLedger([round(1, 3, 0), round(2, 0, 1), round(3, 0, 2)]);
     const claim = { ...claimedConvergedRound(), convergenceVerdict: 'pending' };
 
     await recordRound(context(ledgerPath), 'full-spec', claim);
@@ -332,10 +335,16 @@ describe('a round charges itself for the contradictions IT introduced', () => {
     // whose latest round left a key with two values. Asserting only the count
     // would restate the round's arithmetic; asserting the gate is the property.
     const subsystem = ledgerSubsystem([
-      { ...result, roundNumber: 1, newMustFixCount: 0, roundsSinceNewMustFix: 1 },
-      { ...result, roundNumber: 2, newMustFixCount: 0, roundsSinceNewMustFix: 2 },
+      // Round 1 keeps this round's real must-fix count, so clause 5 is
+      // satisfied and the ONLY thing holding the gate shut below is the
+      // contradiction. Zeroing it would refuse this subsystem for inertness
+      // instead, and the assertion would stop being about contradictions.
+      { ...result, roundNumber: 1, roundsSinceNewMustFix: 0 },
+      { ...result, roundNumber: 2, newMustFixCount: 0, roundsSinceNewMustFix: 1 },
+      { ...result, roundNumber: 3, newMustFixCount: 0, roundsSinceNewMustFix: 2 },
     ]);
     expect(convergenceSignals(subsystem)?.contradictionsIntroduced).toBeGreaterThanOrEqual(1);
+    expect(convergenceSignals(subsystem)?.roundsWithFindings).toBeGreaterThan(0);
     expect(subsystemHasConverged(subsystem)).toBe(false);
   });
 
@@ -353,9 +362,15 @@ describe('a round charges itself for the contradictions IT introduced', () => {
     const result = await runOneRound();
 
     expect(result.contradictionsIntroduced).toBe(0);
+    // Round 1 keeps this round's REAL must-fix count — both reviewers were read
+    // and both were dirty — so the history satisfies clause 5 and the two clean
+    // re-reviews behind it are what the gate is left deciding on. Overriding it
+    // to zero would make this a campaign that never found anything, which the
+    // gate refuses for a reason that has nothing to do with contradictions.
     const subsystem = ledgerSubsystem([
-      { ...result, roundNumber: 1, newMustFixCount: 0, roundsSinceNewMustFix: 1 },
-      { ...result, roundNumber: 2, newMustFixCount: 0, roundsSinceNewMustFix: 2 },
+      { ...result, roundNumber: 1, roundsSinceNewMustFix: 0 },
+      { ...result, roundNumber: 2, newMustFixCount: 0, roundsSinceNewMustFix: 1 },
+      { ...result, roundNumber: 3, newMustFixCount: 0, roundsSinceNewMustFix: 2 },
     ]);
     expect(subsystemHasConverged(subsystem)).toBe(true);
   });

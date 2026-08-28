@@ -39,3 +39,32 @@ export function roundCountsAsSurvivedReReview(
 ): boolean {
   return newMustFixCount === 0 && distinctCleanReviewers >= MIN_CLEAN_INDEPENDENT_REVIEWERS;
 }
+
+/**
+ * A subsystem converges only after at least this many of its rounds recorded a
+ * new must-fix finding.
+ *
+ * `Spec-Writing.md` clause 5. The other four gate conditions all read the CLEAN
+ * end of a round, so an INERT campaign — reviewers read, triage accepting
+ * nothing, an apply step that never runs — satisfies every one of them.
+ */
+export const MIN_ROUNDS_WITH_FINDINGS = 1;
+
+/**
+ * Did this round record a new must-fix finding?
+ *
+ * Mirrors `round_recorded_a_finding` in the Rust home.
+ */
+export function roundRecordedAFinding(newMustFixCount: number): boolean {
+  return newMustFixCount > 0;
+}
+
+/**
+ * Has the subsystem's history shown that its reviewers can find anything?
+ *
+ * Mirrors `meets_findings_history_floor` in the Rust home. There is no waiver:
+ * a genuinely finding-free subsystem is stopped by `--rounds N`, not converged.
+ */
+export function meetsFindingsHistoryFloor(roundsWithFindings: number): boolean {
+  return roundsWithFindings >= MIN_ROUNDS_WITH_FINDINGS;
+}

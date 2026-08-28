@@ -29,8 +29,8 @@ use ah_config_types::bundles::BundlesConfig;
 // no per-round floor at all — is a durable stamp on a rule the in-memory gate
 // would refuse. See `crates/ah-domain-types/src/convergence.rs`.
 use ah_domain_types::convergence::{
-    MIN_CLEAN_INDEPENDENT_REVIEWERS, meets_reviewer_floor, meets_survived_re_review_floor,
-    round_counts_as_survived_re_review,
+    MIN_CLEAN_INDEPENDENT_REVIEWERS, meets_findings_history_floor, meets_reviewer_floor,
+    meets_survived_re_review_floor, round_counts_as_survived_re_review, round_recorded_a_finding,
 };
 use ah_lib_loader::AhLib;
 use anyhow::{Context, Result};
@@ -2851,6 +2851,14 @@ struct ConvergenceSignals {
     contradictions_introduced: usize,
     frame_challenge_open_count: usize,
     survived_re_reviews: usize,
+    /// How many rounds in the subsystem's WHOLE history recorded a new must-fix
+    /// finding.
+    ///
+    /// The only signal here that is not a property of the latest round or of the
+    /// streak behind it, and the only one an INERT campaign cannot manufacture:
+    /// every other number above is at its most convergent when nothing was
+    /// found. See `Spec-Writing.md` §"Convergence, defined" clause 5.
+    rounds_with_findings: usize,
 }
 
 // =============================================================================
@@ -4885,9 +4893,27 @@ fn convergence_signals(subsystem: &RefinementSubsystem) -> Option<ConvergenceSig
         contradictions_introduced: latest.contradictions_introduced,
         frame_challenge_open_count: latest.frame_challenge_open_count,
         survived_re_reviews,
+        // Counted over the WHOLE history rather than the tail: clause 5 asks
+        // whether this pipeline has ever produced a finding, not whether it
+        // produced one recently.
+        rounds_with_findings: subsystem
+            .rounds
+            .iter()
+            .filter(|round| round_recorded_a_finding(round.new_must_fix_count))
+            .count(),
     })
 }
 
+/// The normative convergence gate over a durable ledger subsystem.
+///
+/// The fifth condition is the INERTNESS floor, and it is the only one of the
+/// five that a campaign which reviewed diligently and found nothing does not
+/// already satisfy. The other four all read the clean end of a round, so a
+/// pipeline whose triage accepts nothing — and whose apply step, guarded by "are
+/// there findings?", therefore never runs — walks straight through them: no
+/// findings, no contradictions, no open challenges, a full clean streak, and
+/// this function stamping `:status: completed` into the git-tracked ledger that
+/// `ah plan`'s admission gate reads, with not one document changed.
 pub(crate) fn subsystem_has_converged(subsystem: &RefinementSubsystem) -> bool {
     let Some(signals) = convergence_signals(subsystem) else {
         return false;
@@ -4896,6 +4922,7 @@ pub(crate) fn subsystem_has_converged(subsystem: &RefinementSubsystem) -> bool {
         && signals.contradictions_introduced == 0
         && signals.frame_challenge_open_count == 0
         && meets_survived_re_review_floor(signals.survived_re_reviews)
+        && meets_findings_history_floor(signals.rounds_with_findings)
 }
 
 fn default_git_commit(repo: &Path, message: &str, paths: &[&Path]) -> Result<String> {
@@ -8198,10 +8225,33 @@ write-off transition.\n";
 
     /// Build a subsystem with `rounds` clean rounds of `reviewers_per_round`
     /// DISTINCT reviewers each, and ask the native gate about it.
+    ///
+    /// Every history opens with ONE productive round, so `Spec-Writing.md`
+    /// clause 5 is satisfied for every probe and the measurements below read
+    /// the floor they name. Without it this helper answers `false` for every
+    /// input, and both probes would report "no reviewer count / no streak
+    /// length ever clears the gate" — the wrong diagnosis, from the right
+    /// refusal.
     fn native_gate_accepts(rounds: usize, reviewers_per_round: usize) -> bool {
         let tmp = tempfile::tempdir().unwrap();
         let bundle_name = "full-spec";
         let ledger_path = seed_empty_ledger(tmp.path(), bundle_name);
+        record_round_in_ledger(
+            &ledger_path,
+            bundle_name,
+            "# File: Architecture.md\n",
+            &LedgerRoundRecord {
+                reviewers: vec!["mock:seed-a".to_string(), "mock:seed-b".to_string()],
+                new_must_fix_count: 1,
+                contradictions_introduced: 0,
+                frame_challenge_open_count: 0,
+                consolidation_passes: 1,
+                convergence_verdict: "needs_changes".to_string(),
+                checkpoint_commit: None,
+                accepted_summaries: Vec::new(),
+            },
+        )
+        .unwrap();
         for _ in 0..rounds {
             record_round_in_ledger(
                 &ledger_path,
@@ -8366,8 +8416,20 @@ write-off transition.\n";
         assert_eq!(record.frame_challenge_open_count, 1);
 
         // And that is enough to keep the gate shut on an otherwise-clean round.
+        // The history opens with a round that FOUND something so that clause 5
+        // is satisfied and the open frame challenge is the only thing left
+        // holding the gate shut.
         let tmp = tempfile::tempdir().unwrap();
         let ledger_path = seed_empty_ledger(tmp.path(), "full-spec");
+        let mut unmeasured_productive = record.clone();
+        unmeasured_productive.new_must_fix_count = 1;
+        record_round_in_ledger(
+            &ledger_path,
+            "full-spec",
+            "# File: Architecture.md\n",
+            &unmeasured_productive,
+        )
+        .unwrap();
         for _ in 0..MIN_SURVIVED_RE_REVIEWS + 1 {
             record_round_in_ledger(
                 &ledger_path,
@@ -8385,10 +8447,23 @@ write-off transition.\n";
 
         // The CONTROL: the identical round with a MEASURED zero does converge, so
         // the difference above is the measurement and nothing else.
+        //
+        // The productive opening round is clause 5's, and it is present in the
+        // unmeasured history above too — the difference between the two halves
+        // of this test stays the frame-challenge count alone.
         let tmp = tempfile::tempdir().unwrap();
         let ledger_path = seed_empty_ledger(tmp.path(), "full-spec");
         let mut measured = record.clone();
         measured.frame_challenge_open_count = 0;
+        let mut productive = measured.clone();
+        productive.new_must_fix_count = 1;
+        record_round_in_ledger(
+            &ledger_path,
+            "full-spec",
+            "# File: Architecture.md\n",
+            &productive,
+        )
+        .unwrap();
         for _ in 0..MIN_SURVIVED_RE_REVIEWS + 1 {
             record_round_in_ledger(
                 &ledger_path,
@@ -8401,6 +8476,91 @@ write-off transition.\n";
         assert_eq!(
             durable_subsystem_status(&ledger_path, "full-spec"),
             "completed"
+        );
+    }
+
+    /// `:reviewers:` records the reviewers a round could READ — clean or DIRTY
+    /// alike (`Spec-Writing.md` §"The round record").
+    ///
+    /// Read-and-dirty is the one reviewer state in which "read" and "clean" name
+    /// different sets, so it is the only case that can tell the two rules apart:
+    /// everywhere else a round's read reviewers are also its clean ones and
+    /// either filter produces the same list.
+    ///
+    /// The PARSED roster is already asserted directly, on an already
+    /// read-and-dirty round, by `test_review_only_records_rounds_and_drives_convergence`
+    /// ("round records the roster's distinct-perspective keys"); swapping this
+    /// writer to `clean_reviewers` turns that assertion red too, so the rule is
+    /// not uncovered and this test is not what stands between the rule and a
+    /// silent regression.
+    ///
+    /// What it adds is the assertion on the DURABLE TEXT — the `:reviewers:`
+    /// line as a ledger READER sees it, after the round has been through the org
+    /// writer — and a fixture whose name states the rule, so the coverage does
+    /// not have to be recovered from a test whose subject is review-only round
+    /// recording. That matters because a round in which two reviewers spoke and
+    /// filed must-fix gaps is the most productive kind of round there is, and
+    /// recording `:reviewers: none` for it would make it indistinguishable ON
+    /// DISK from a round nobody reviewed.
+    ///
+    /// DISCRIMINATING: filter this writer's roster by `clean_reviewers` and the
+    /// dirty reviewer disappears from the assertion below.
+    #[tokio::test]
+    async fn a_read_and_dirty_reviewer_is_named_in_the_durable_reviewers_field() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".spec-refinement");
+
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        args.review_only = true;
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        // The security reviewer files a finding on its first review; the sre
+        // reviewer comes back clean. One reviewer read-and-DIRTY, one
+        // read-and-clean, in the same round.
+        args.run_review_only_with_query(
+            &project_dir,
+            &ledger_path,
+            BundlesConfig::new(),
+            &test_reviewers(&["mock:security", "mock:sre"]),
+            &test_query_config(),
+            &agentic_campaign_mock(1),
+        )
+        .await
+        .unwrap();
+
+        let ledger = read_refinement_ledger(&ledger_path).unwrap();
+        let subsystem = ledger
+            .subsystems
+            .iter()
+            .find(|subsystem| subsystem.bundle_name == "full-spec")
+            .unwrap();
+        let round = subsystem.rounds.last().expect("the review-only round was recorded");
+
+        // The round WAS dirty — otherwise both reviewers are clean and this
+        // asserts nothing.
+        assert!(
+            round.new_must_fix_count > 0,
+            "this fixture must produce a dirty reviewer, or it cannot tell read from clean"
+        );
+        // THE assertion: both reviewers are named, including the one that found
+        // something.
+        let mut recorded = round.reviewers.clone();
+        recorded.sort();
+        assert_eq!(
+            recorded,
+            vec!["mock:security".to_string(), "mock:sre".to_string()],
+            "`:reviewers:` is the roster of opinions OBTAINED, not the roster that agreed"
+        );
+
+        // And on the durable text itself, since that is what a ledger reader
+        // parses.
+        let text = std::fs::read_to_string(&ledger_path).unwrap();
+        assert!(
+            text.contains(":reviewers: mock:security, mock:sre"),
+            "the ledger file must name both readable reviewers: {text}"
         );
     }
 
@@ -8419,15 +8579,21 @@ write-off transition.\n";
         let ledger_path =
             args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
 
-        let clean_mock = agentic_campaign_mock(0);
-        for _ in 0..2 {
+        // `agentic_campaign_mock(1)` has the security reviewer file a finding on
+        // its FIRST review and nothing afterwards, so this is the shape a
+        // converging campaign has: one productive round, then two clean
+        // re-reviews. `Spec-Writing.md` clause 5 refuses a history in which
+        // nothing was ever found, so a control built from clean rounds alone
+        // would assert a convergence the gate does not grant.
+        let mock = agentic_campaign_mock(1);
+        for _ in 0..3 {
             args.run_review_only_with_query(
                 &project_dir,
                 &ledger_path,
                 BundlesConfig::new(),
                 &test_reviewers(&["mock:security", "mock:sre"]),
                 &test_query_config(),
-                &clean_mock,
+                &mock,
             )
             .await
             .unwrap();
@@ -8764,6 +8930,169 @@ write-off transition.\n";
         );
     }
 
+    /// `Spec-Writing.md` §"Convergence, defined" clause 5, on the gate that
+    /// stamps the DURABLE ledger.
+    ///
+    /// The shape: every reviewer dispatched, every verdict READ, every round
+    /// clean, nothing ever found, nothing ever applied — six end-to-end
+    /// refinement runs were producing exactly this and being stamped
+    /// `:status: completed` with `:checkpoint_commit: none` on every round.
+    /// Every one of the first four gate conditions is satisfied, and satisfied
+    /// most comfortably by a campaign that did nothing at all, so only clause 5
+    /// separates it from a real convergence.
+    ///
+    /// The history is deliberately ONE round longer than the converging control
+    /// in `the_native_gate_converges_a_campaign_that_found_something`: a gate
+    /// that refused this could not be excused as merely conservative, because
+    /// this history is strictly cleaner on every signal but the fifth.
+    ///
+    /// DISCRIMINATING: drop `meets_findings_history_floor` from
+    /// `subsystem_has_converged` and the durable status here becomes
+    /// `completed`.
+    #[test]
+    fn the_native_gate_refuses_a_campaign_that_never_found_anything() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle_name = "full-spec";
+        let ledger_path = seed_empty_ledger(tmp.path(), bundle_name);
+        for _ in 0..MIN_SURVIVED_RE_REVIEWS + 2 {
+            record_round_in_ledger(
+                &ledger_path,
+                bundle_name,
+                "# File: Architecture.md\n",
+                &LedgerRoundRecord {
+                    reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
+                    new_must_fix_count: 0,
+                    contradictions_introduced: 0,
+                    frame_challenge_open_count: 0,
+                    consolidation_passes: 1,
+                    convergence_verdict: "needs_changes".to_string(),
+                    checkpoint_commit: None,
+                    accepted_summaries: Vec::new(),
+                },
+            )
+            .unwrap();
+        }
+
+        let ledger = read_refinement_ledger(&ledger_path).unwrap();
+        let subsystem = ledger
+            .subsystems
+            .iter()
+            .find(|subsystem| subsystem.bundle_name == bundle_name)
+            .unwrap();
+        let signals = convergence_signals(subsystem).unwrap();
+
+        // The first four conditions are met with room to spare. Asserting them
+        // is what makes the refusal attributable: a gate that refused because it
+        // had miscounted reviewers or the streak would fail here rather than
+        // pass this test for the wrong reason.
+        assert!(meets_reviewer_floor(signals.clean_independent_reviewers));
+        assert_eq!(signals.contradictions_introduced, 0);
+        assert_eq!(signals.frame_challenge_open_count, 0);
+        assert!(signals.survived_re_reviews > MIN_SURVIVED_RE_REVIEWS);
+        // …and the fifth is the only one that is not.
+        assert_eq!(signals.rounds_with_findings, 0);
+
+        assert!(!subsystem_has_converged(subsystem));
+        assert_eq!(
+            durable_subsystem_status(&ledger_path, bundle_name),
+            "in_progress",
+            "a campaign that found nothing in any round must not be stamped completed"
+        );
+    }
+
+    /// The CONTROL for the test above, and the minimal difference: the SAME
+    /// history with one must-fix finding recorded in its first round.
+    ///
+    /// Without it the refusal above would also be satisfied by a gate that never
+    /// converges anything, which would pass every case in the parity fixture and
+    /// stall every real campaign.
+    #[test]
+    fn the_native_gate_converges_a_campaign_that_found_something() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle_name = "full-spec";
+        let ledger_path = seed_empty_ledger(tmp.path(), bundle_name);
+        for new_must_fix_count in [1, 0, 0, 0] {
+            record_round_in_ledger(
+                &ledger_path,
+                bundle_name,
+                "# File: Architecture.md\n",
+                &LedgerRoundRecord {
+                    reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
+                    new_must_fix_count,
+                    contradictions_introduced: 0,
+                    frame_challenge_open_count: 0,
+                    consolidation_passes: 1,
+                    convergence_verdict: "needs_changes".to_string(),
+                    checkpoint_commit: None,
+                    accepted_summaries: Vec::new(),
+                },
+            )
+            .unwrap();
+        }
+
+        let ledger = read_refinement_ledger(&ledger_path).unwrap();
+        let subsystem = ledger
+            .subsystems
+            .iter()
+            .find(|subsystem| subsystem.bundle_name == bundle_name)
+            .unwrap();
+        assert_eq!(
+            convergence_signals(subsystem).unwrap().rounds_with_findings,
+            1
+        );
+        assert_eq!(
+            durable_subsystem_status(&ledger_path, bundle_name),
+            "completed"
+        );
+    }
+
+    /// The finding is in the OLDEST round and the clean streak behind it is
+    /// longer than the survived-re-review floor.
+    ///
+    /// A gate that had implemented clause 5 by looking only as far back as the
+    /// streak — or only at the last few rounds — would still refuse this.
+    /// Convergence asks whether the pipeline has EVER produced a finding, not
+    /// whether it produced one recently, and "recently" is the reading that
+    /// quietly re-opens the hole.
+    #[test]
+    fn the_findings_floor_reads_the_whole_history_not_the_streak() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle_name = "full-spec";
+        let ledger_path = seed_empty_ledger(tmp.path(), bundle_name);
+        for new_must_fix_count in [4, 0, 0, 0, 0, 0] {
+            record_round_in_ledger(
+                &ledger_path,
+                bundle_name,
+                "# File: Architecture.md\n",
+                &LedgerRoundRecord {
+                    reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
+                    new_must_fix_count,
+                    contradictions_introduced: 0,
+                    frame_challenge_open_count: 0,
+                    consolidation_passes: 1,
+                    convergence_verdict: "needs_changes".to_string(),
+                    checkpoint_commit: None,
+                    accepted_summaries: Vec::new(),
+                },
+            )
+            .unwrap();
+        }
+
+        let ledger = read_refinement_ledger(&ledger_path).unwrap();
+        let subsystem = ledger
+            .subsystems
+            .iter()
+            .find(|subsystem| subsystem.bundle_name == bundle_name)
+            .unwrap();
+        let signals = convergence_signals(subsystem).unwrap();
+        assert_eq!(signals.rounds_with_findings, 1);
+        assert_eq!(signals.survived_re_reviews, 5);
+        assert_eq!(
+            durable_subsystem_status(&ledger_path, bundle_name),
+            "completed"
+        );
+    }
+
     /// The CONTROL for the three above: the same rounds with BOTH verdicts
     /// readable converge in every domain, so those tests cannot pass merely by
     /// never converging anything.
@@ -8782,13 +9111,18 @@ write-off transition.\n";
             let bundle_file = tmp.path().join("full-spec.md");
             std::fs::write(&bundle_file, "# File: Architecture.md\n\n# Architecture\n").unwrap();
 
-            for _ in 0..2 {
+            // A round that FOUND something, then two clean re-reviews. That is
+            // what a converging campaign looks like under the full gate in
+            // every domain: `Spec-Writing.md` clause 5 refuses a history in
+            // which nothing was ever found, so a control built from clean
+            // rounds alone would assert a convergence the gate does not grant.
+            for new_must_fix in [2, 0, 0] {
                 SpecRecordRoundArgs {
                     ledger: ledger_path.clone(),
                     bundle: "full-spec".to_string(),
                     bundle_file: Some(bundle_file.clone()),
                     reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
-                    new_must_fix: 0,
+                    new_must_fix,
                     contradictions_introduced: 0,
                     frame_challenges: 0,
                     consolidation_passes: 1,
@@ -8802,7 +9136,7 @@ write-off transition.\n";
             assert_eq!(
                 durable_subsystem_status(&ledger_path, "full-spec"),
                 "completed",
-                "{domain:?}: two clean rounds from two readable reviewers converge"
+                "{domain:?}: a productive round then two clean rounds from two readable reviewers converge"
             );
         }
     }

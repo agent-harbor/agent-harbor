@@ -451,11 +451,16 @@ describe('the rigid loop resumes off the durable ledger', () => {
     // dispatch. Asserting on `selectSubsystems`' return value would restate the
     // filter; this asserts that nobody was ASKED.
     dirtyRounds = 0;
-    // alpha arrives converged: two clean rounds from two distinct reviewers,
-    // no contradictions, no open frame challenge.
-    const cleanRound = (n: number): string =>
+    // alpha arrives converged: a round that found something, then two clean
+    // rounds from two distinct reviewers, no contradictions, no open frame
+    // challenge. The productive round is `Spec-Writing.md` clause 5 — a
+    // history of clean rounds alone is an inert campaign, which never
+    // converges, so seeding one here would silently make this fixture a
+    // subsystem that DOES get re-reviewed and the test would stop asserting
+    // what it names.
+    const ledgerRound = (n: number, mustFix: number): string =>
       `**** Round ${n}\n:PROPERTIES:\n:reviewers: chatgpt:security lens, gemini:sre lens\n` +
-      ':new_must_fix_count: 0\n:contradictions_introduced: 0\n' +
+      `:new_must_fix_count: ${mustFix}\n:contradictions_introduced: 0\n` +
       ':frame_challenge_open_count: 0\n:consolidation_passes: 1\n' +
       ':checkpoint_commit: none\n:END:\n\n';
     fs.mkdirSync(path.dirname(ledgerPath()), { recursive: true });
@@ -463,8 +468,9 @@ describe('the rigid loop resumes off the durable ledger', () => {
       ledgerPath(),
       '* Milestones\n\n' +
         '** M-alpha: alpha\n:PROPERTIES:\n:status: in_progress\n:subsystem: alpha\n:END:\n\n' +
-        cleanRound(1) +
-        cleanRound(2),
+        ledgerRound(1, 2) +
+        ledgerRound(2, 0) +
+        ledgerRound(3, 0),
     );
     expect(subsystemHasConverged(subsystemOf('spec', 'alpha'))).toBe(true);
 
@@ -482,11 +488,11 @@ describe('the rigid loop resumes off the durable ledger', () => {
     expect(reviewDispatches.some(entry => entry.label.includes('beta'))).toBe(true);
 
     // Nor is a round recorded against it: the closed gate stays closed, and
-    // alpha's history is exactly the two rounds it arrived with.
+    // alpha's history is exactly the three rounds it arrived with.
     expect(recordRoundCalls().length).toBeGreaterThan(0);
     for (const call of recordRoundCalls()) {
       expect(call).toContain('--bundle=beta');
     }
-    expect(subsystemOf('spec', 'alpha').rounds).toHaveLength(2);
+    expect(subsystemOf('spec', 'alpha').rounds).toHaveLength(3);
   });
 });

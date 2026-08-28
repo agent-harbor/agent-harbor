@@ -50,6 +50,26 @@ let spawned: string[] = [];
 let unreadableFor: string[] = [];
 
 /**
+ * Which reviewers come back with a must-fix finding, per test.
+ *
+ * A reviewer named here is READ and DIRTY — the third of the three states a
+ * reviewer can be in, and the one no test in this file used to construct.
+ * Keyed on the lens for the same reason `unreadableFor` is: the reviewers of a
+ * round are triaged concurrently.
+ */
+let dirtyFor: string[] = [];
+
+/** The finding a dirty reviewer files, in the shape the triage lens returns. */
+const mustFixFinding = {
+  status: 'ACCEPT',
+  severity: 'high',
+  location: 'Architecture.md',
+  section: 'Reliability',
+  summary: 'Define retry budgets.',
+  instruction: 'Specify bounded retries.',
+};
+
+/**
  * Which reviewer a dispatched prompt belongs to.
  *
  * Attribution is by the reviewer's own PERSONA text rather than by call order:
@@ -98,6 +118,9 @@ vi.mock('../loops/ask.js', () => ({
         kind: 'unreadable',
         reason: `no provider produced the triage in the declared shape (mock: provider could not satisfy the requested schema)`,
       };
+    }
+    if (dirtyFor.includes(lens)) {
+      return { kind: 'value', provider: 'mock', value: { findings: [mustFixFinding] } };
     }
     return { kind: 'value', provider: 'mock', value: { findings: [] } };
   },
@@ -188,9 +211,16 @@ function ledgerSubsystem(rounds: LedgerRound[]): LedgerSubsystem {
 
 beforeEach(() => {
   unreadableFor = [];
+  dirtyFor = [];
   spawned = [];
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ah-refine-verdict-'));
   fs.mkdirSync(path.join(tmp, 'specs', 'demo'), { recursive: true });
+  // A round that accepts a finding snapshots the document the finding names
+  // before it applies anything, and refuses outright if it is missing.
+  fs.writeFileSync(
+    path.join(tmp, 'specs', 'demo', 'Architecture.md'),
+    '# Architecture\n\n## Reliability\n\nThe `retry_budget_policy` bounds `attempt_ceiling`.\n',
+  );
 });
 
 afterEach(() => {
@@ -226,17 +256,63 @@ describe('an unreadable reviewer verdict is not a clean round', () => {
   it('converges on the same evidence once BOTH verdicts are readable', async () => {
     // The control. Without it the test above would also pass against a gate
     // that simply never converges — which is not the property under test.
+    //
+    // The campaign has to have FOUND something before it can be certified to
+    // have stopped finding things (`Spec-Writing.md` clause 5), so the control
+    // is a productive round followed by two clean re-reviews rather than two
+    // clean rounds alone.
     unreadableFor = [];
-
-    const first = await round(1);
+    dirtyFor = ['security'];
+    const productive = await round(1);
+    dirtyFor = [];
     const second = await round(2);
-    const subsystem = ledgerSubsystem([first, second]);
+    const third = await round(3);
+    const subsystem = ledgerSubsystem([productive, second, third]);
     const signals = convergenceSignals(subsystem);
 
     expect(signals?.cleanIndependentReviewers).toBe(2);
     expect(signals?.survivedReReviews).toBe(2);
+    expect(signals?.roundsWithFindings).toBe(1);
     expect(subsystemHasConverged(subsystem)).toBe(true);
   });
+
+  it('refuses to converge a campaign in which every round found nothing', async () => {
+    // The INERT shape, driven end to end through the real round rather than
+    // asserted over a hand-written ledger: both reviewers are dispatched, both
+    // verdicts are READ, and triage accepts nothing from either — which is
+    // exactly what six end-to-end refinement runs were producing.
+    unreadableFor = [];
+    dirtyFor = [];
+
+    const rounds = [await round(1), await round(2), await round(3)];
+    const subsystem = ledgerSubsystem(rounds);
+    const signals = convergenceSignals(subsystem);
+
+    // The round is HEALTHY by every other measure — this is not a broken round
+    // being caught by a different rule. Asserting these is what makes the
+    // refusal below attributable to the inertness floor and nothing else.
+    expect(signals?.cleanIndependentReviewers).toBe(2);
+    expect(signals?.survivedReReviews).toBe(3);
+    expect(signals?.contradictionsIntroduced).toBe(0);
+    expect(signals?.frameChallengeOpenCount).toBe(0);
+    // Nothing was ever found, so nothing was ever applied: no round spawned an
+    // editing session, and the campaign changed no document at all.
+    expect(rounds.every(entry => entry.newMustFixCount === 0)).toBe(true);
+    expect(spawned, 'an inert campaign runs no editing session').toEqual([]);
+
+    expect(signals?.roundsWithFindings).toBe(0);
+    expect(subsystemHasConverged(subsystem)).toBe(false);
+  });
+
+  // NOT here: an assertion that a READ-and-DIRTY reviewer reaches `:reviewers:`.
+  // `refinement-round.test.ts` §"names every reviewer whose verdict was READ,
+  // including the dirty ones" already drives that case and was confirmed to
+  // FAIL when the round filters the field by `cleanReviewers` instead of
+  // `readReviewers`. Restating it here would be a second copy of one assertion,
+  // which is the shape this campaign has been closing, not adding.
+  //
+  // What `dirtyFor` is for above is the CONTROL: a converging campaign has to
+  // have found something first, and this file is where that shape is driven.
 
   // The pre-existing guard, kept and sharpened. A one-reviewer roster can never
   // converge, which is a configuration error rather than a round that went

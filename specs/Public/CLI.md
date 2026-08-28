@@ -3502,10 +3502,14 @@ INTERNAL SUB-TOOLS (hidden from `--help`; not a stable surface)
                started from the CLI and one resumed by a loop refine the same
                units under the same names.
   record-round Append one round to the durable ledger. The ONLY writer of that
-               format; it re-derives `:convergence_verdict:` from the four-signal
-               gate, so what a caller supplies is the round's SIGNALS, never its
-               verdict. Supplying false signals by hand is the same as editing
-               the ledger file by hand, which the format has always permitted.
+               format; it re-derives `:convergence_verdict:` from the gate, so
+               what a caller supplies is the round's SIGNALS, never its verdict.
+               Each property's meaning is normative in Spec-Writing.md
+               "The round record" — notably `:reviewers:`, which is the reviewers
+               whose verdicts the round could READ, clean or dirty alike, and
+               never the ones that merely agreed. Supplying false signals by hand
+               is the same as editing the ledger file by hand, which the format
+               has always permitted.
   checkpoint   Commit one round's applied edits per `--delivery`, including the
                `no-commit` sentinel.
 
