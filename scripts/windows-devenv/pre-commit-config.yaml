@@ -48,6 +48,23 @@ repos:
         language: system
         pass_filenames: false
 
+      # Keep this in lockstep with the root prek configuration. Windows uses a
+      # separate hook file, which previously allowed the invalid detours-rs ->
+      # cc edge to be committed even though the Nix hook rejected it.
+      - id: cargo-lock-is-locked
+        name: cargo metadata --locked (all supported targets)
+        entry: python3 scripts/hooks/check-cargo-lock.py
+        language: system
+        files: ^(?:.*/)?Cargo\.(?:lock|toml)$
+        pass_filenames: false
+
+      - id: verify-cargo-lock-guard
+        name: verify the cross-platform Cargo.lock guard
+        entry: python3 -m unittest scripts.test_check_cargo_lock
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/hooks/check-cargo-lock\.py|scripts/test_check_cargo_lock\.py|scripts/windows-devenv/pre-commit-config\.yaml)$
+        pass_filenames: false
+
       - id: prettier
         name: prettier (write)
         entry: >-

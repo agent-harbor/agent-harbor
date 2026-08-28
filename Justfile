@@ -594,15 +594,16 @@ telegram-bot-stats:
 # that hole.
 
 # `Cargo.lock` must satisfy `--locked` or nothing in the workspace builds
-# `--locked` at all. This has silently broken at HEAD five times, always via a
-# `detours-rs` -> `cc` edge the pinned revision does not declare and that cargo
-# therefore cannot produce — it is carried in by merges and rebases from the one
-# commit that added it by hand. Cargo's own error names neither the package nor
-# the edge, which is why it was misdiagnosed and re-introduced repeatedly; the
-# script re-resolves and prints the exact drift.
+# `--locked` at all. The recurring `detours-rs` -> `cc` edge is absent from the
+# immutable pinned manifest: it began as a hand edit and was propagated through
+# later merges and hand edits, not by target-specific Cargo resolution. Cargo's
+# own error names neither the package nor the edge, which is why the defect was
+# repeatedly misdiagnosed. The script checks the complete graph and then every
+# production target filter, re-resolving and printing exact drift on failure.
 #
-# Reads no network and builds nothing. Runs as a `check` prerequisite and as a
-# prek hook (`cargo-lock-is-locked`), so CI refuses the merge either way.
+# Builds nothing. Runs as a `check` prerequisite and in both the Nix and Windows
+# prek configurations (`cargo-lock-is-locked`), so CI refuses the merge either
+# way.
 
 # Assert every workspace lockfile satisfies `cargo metadata --locked`
 check-cargo-lock:
