@@ -384,16 +384,28 @@ impl BuildShell {
 /// that program. Getting it wrong corrupts every command containing a quote, so
 /// it must be answered for a configured `cmd.exe` too, not only the default.
 fn quoting_for_program(program: &OsStr) -> ShellQuoting {
-    let name = std::path::Path::new(program)
-        .file_stem()
-        .unwrap_or(program)
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    if name == "cmd" {
+    let name = cross_platform_program_basename(program);
+    if name.eq_ignore_ascii_case(b"cmd") || name.eq_ignore_ascii_case(b"cmd.exe") {
         ShellQuoting::CmdRaw
     } else {
         ShellQuoting::Standard
     }
+}
+
+/// Return the final component of a configured program using either platform's
+/// path separator.
+///
+/// Configuration can select a Windows path while Agent Harbor validates it on
+/// Unix, or the reverse, so [`std::path::Path`] would apply the wrong host's
+/// separator rules. Inspecting [`OsStr::as_encoded_bytes`] avoids lossy Unicode
+/// conversion; both separators and the recognized `cmd` names are ASCII and
+/// therefore have the same byte representation in `OsStr`'s encoding.
+fn cross_platform_program_basename(program: &OsStr) -> &[u8] {
+    program
+        .as_encoded_bytes()
+        .rsplit(|byte| matches!(byte, b'/' | b'\\'))
+        .next()
+        .unwrap_or_default()
 }
 
 /// Build a [`CommandExecutionConfig`] from the `AH_COMMAND_EXECUTION_SHELL*`
@@ -737,8 +749,10 @@ mod tests {
 
     /// `cmd.exe` quoting applies to the Windows platform default and to an
     /// explicitly configured `cmd.exe` — the parsing rule is a property of the
-    /// program, not of how it was chosen. It never applies to a POSIX shell or
-    /// PowerShell. Asserted on every host.
+    /// program, not of how it was chosen. Program paths use the selected
+    /// program's slash convention, independent of the validating host. Similar
+    /// names, POSIX shells, and PowerShell retain standard quoting. Asserted on
+    /// every host.
     #[test]
     fn cmd_quoting_follows_the_program_not_the_selection_path() {
         assert_eq!(
@@ -752,7 +766,16 @@ mod tests {
         // An explicitly configured cmd.exe still parses like cmd.exe, so it must
         // still get raw quoting -- otherwise every command containing a quote is
         // corrupted.
-        for spelling in ["cmd", "cmd.exe", r"C:\Windows\System32\CMD.EXE"] {
+        for spelling in [
+            "cmd",
+            "CMD",
+            "cmd.exe",
+            "CmD.ExE",
+            r"C:\Windows\System32\CMD.EXE",
+            "C:/Windows/System32/cmd.exe",
+            r"C:\Program Files\Command Processor\cmd.exe",
+            "/usr/bin/cmd.exe",
+        ] {
             assert_eq!(
                 BuildShell::resolve_with_config(
                     ShellHost::WINDOWS,
@@ -764,7 +787,18 @@ mod tests {
                 "{spelling} is cmd.exe and must use cmd.exe quoting"
             );
         }
-        for spelling in ["bash", "pwsh", r"C:\Program Files\Git\bin\sh.exe"] {
+        for spelling in [
+            "bash",
+            "pwsh",
+            r"C:\Program Files\Git\bin\sh.exe",
+            "notcmd.exe",
+            "cmd.exe.bak",
+            "cmd.com",
+            r"C:\tools\notcmd.exe",
+            "/opt/cmd.exe.bak",
+            r"C:\tools\cmd.exe\bash.exe",
+            r"C:\tools\cmd.exe\",
+        ] {
             assert_eq!(
                 BuildShell::resolve_with_config(
                     ShellHost::WINDOWS,
@@ -774,6 +808,22 @@ mod tests {
                 .quoting(),
                 ShellQuoting::Standard,
                 "{spelling} follows CommandLineToArgvW rules"
+            );
+        }
+
+        // Unix permits non-UTF-8 program paths. Invalid bytes outside an exact
+        // cmd basename must neither panic nor turn a lookalike into cmd.exe.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+
+            assert_eq!(
+                quoting_for_program(OsStr::from_bytes(b"/tmp/\xff/cmd.exe")),
+                ShellQuoting::CmdRaw
+            );
+            assert_eq!(
+                quoting_for_program(OsStr::from_bytes(b"/tmp/cmd\xff.exe")),
+                ShellQuoting::Standard
             );
         }
     }
