@@ -20,16 +20,23 @@ from typing import Any
 import yaml
 
 
-OLD_AUTHORIZATION = (
+ORDINAL_1_AUTHORIZATION = (
     "AHPR-MV03-RECOVER-RUN-33068640725-ATTEMPT-1-JOB-98504936089-"
     "F0E8ADC90262FFEA87F5B1E27321DEDE2F42D5C6"
 )
-AUTHORIZATION = (
+ORDINAL_2_AUTHORIZATION = (
     "AHPR-MV03-RECOVER-O2-AFTER-FAILED-RUN-33122806575-ATTEMPT-1-"
     "JOB-98693646498-HEAD-658E663389FE1EEC79D3D92840F618608190461F-"
     "HTTP-400-DEPLOY-RUN-33068640725-ATTEMPT-1-JOB-98504936089-"
     "HEAD-F0E8ADC90262FFEA87F5B1E27321DEDE2F42D5C6"
 )
+AUTHORIZATION = (
+    "AHPR-MV03-RECOVER-O3-AFTER-FAILED-RUN-33126663362-ATTEMPT-1-"
+    "JOB-98706342915-HEAD-3FF288BE8CB1139A1343E04B8013856BAC87D05F-"
+    "JQ-NULL-TIMESTAMP-DEPLOY-RUN-33068640725-ATTEMPT-1-JOB-98504936089-"
+    "HEAD-F0E8ADC90262FFEA87F5B1E27321DEDE2F42D5C6"
+)
+CONSUMED_AUTHORIZATIONS = (ORDINAL_1_AUTHORIZATION, ORDINAL_2_AUTHORIZATION)
 UPLOAD_ARTIFACT = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
 WRANGLER_ACTION = "cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd"
 REJECT_IF = f"""${{{{ github.event_name == 'workflow_dispatch' &&
@@ -120,7 +127,8 @@ def validate_mode_truth_table() -> None:
     authorizations = (
         "",
         AUTHORIZATION,
-        OLD_AUTHORIZATION,
+        ORDINAL_1_AUTHORIZATION,
+        ORDINAL_2_AUTHORIZATION,
         f"{AUTHORIZATION}-MALFORMED",
         "wrong-confirmation",
     )
@@ -205,9 +213,9 @@ def validate_mode_truth_table() -> None:
                     else:
                         raise ContractError("unclassified dispatch mode did not reject")
 
-                    if authorization == OLD_AUTHORIZATION:
+                    if authorization in CONSUMED_AUTHORIZATIONS:
                         require(
-                            reject and not recover, "consumed ordinal-1 authorization"
+                            reject and not recover, "consumed recovery authorization"
                         )
 
     for event_name in ("pull_request", "workflow_run"):
@@ -225,8 +233,8 @@ def validate(workflow_text: str, reusable_text: str) -> None:
     workflow = load_workflow(workflow_text, "deploy-sites")
     reusable = load_workflow(reusable_text, "reusable-deploy-site")
     require(
-        OLD_AUTHORIZATION not in workflow_text,
-        "consumed ordinal-1 authorization must not remain executable",
+        all(token not in workflow_text for token in CONSUMED_AUTHORIZATIONS),
+        "consumed recovery authorizations must not remain executable",
     )
 
     triggers = workflow.get("on", {})
@@ -363,6 +371,10 @@ def validate(workflow_text: str, reusable_text: str) -> None:
     require("set -x" not in run, "credentials must not be traced")
     require(not re.search(r"\b(sleep|retry)\b", run, re.IGNORECASE), "no retry masking")
     require(
+        run.count("try ") == 1 and not re.search(r"\btry\s*\(?\s*select\b", run),
+        "only the narrow timestamp conversion may suppress an expected shape error",
+    )
+    require(
         not re.search(
             r"^\s*(?:aws|gh|git|nix|npm|npx|tofu|terraform|wget|wrangler)\b",
             run,
@@ -415,10 +427,6 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         run,
         [
             "trap cleanup EXIT",
-            '[[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[0-9a-f]{32}$ ]]',
-            'test -n "$CLOUDFLARE_API_TOKEN"',
-            "[[ \"$CLOUDFLARE_API_TOKEN\" != *$'\\r'* ]]",
-            "[[ \"$CLOUDFLARE_API_TOKEN\" != *$'\\n'* ]]",
             f'test "$RECOVERY_AUTHORIZATION" = "{AUTHORIZATION}"',
             'test "$GITHUB_REPOSITORY" = "agent-harbor/agent-harbor"',
             'test "$GITHUB_WORKFLOW" = "Deploy sites"',
@@ -428,6 +436,10 @@ def validate(workflow_text: str, reusable_text: str) -> None:
             '[[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]',
             '[[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]',
             '[[ "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]',
+            '[[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[0-9a-f]{32}$ ]]',
+            'test -n "$CLOUDFLARE_API_TOKEN"',
+            "[[ \"$CLOUDFLARE_API_TOKEN\" != *$'\\r'* ]]",
+            "[[ \"$CLOUDFLARE_API_TOKEN\" != *$'\\n'* ]]",
             "printf 'Authorization: Bearer %s\\n'",
             "curl --proto '=https'",
             "--request GET",
@@ -458,21 +470,33 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         "(.result_info.total_pages | floor) == .result_info.total_pages",
         ".result_info.total_pages >= 1",
         "def timestamp:",
+        'if type != "string" then null',
+        'elif (test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\\\.[0-9]+)?Z$") | not) then null',
+        'else (try (sub("\\\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null)',
+        "end;",
+        "(.created_on | timestamp) as $created_on",
+        "(.modified_on | timestamp) as $modified_on",
+        "(.latest_stage.started_on | timestamp) as $stage_started_on",
+        "(.latest_stage.ended_on | timestamp) as $stage_ended_on",
         '.project_name == "agent-harbor-webui"',
         '.environment == "production"',
         '.deployment_trigger.metadata.branch == "main"',
         '.deployment_trigger.metadata.commit_hash == "f0e8adc90262ffea87f5b1e27321dede2f42d5c6"',
         '.url == "https://3431b4d9.agent-harbor-webui.pages.dev"',
-        '(.created_on | timestamp) >= ("2026-08-27T11:43:32Z" | timestamp)',
-        '(.created_on | timestamp) <= ("2026-08-27T11:45:37Z" | timestamp)',
-        '(.modified_on | timestamp) >= ("2026-08-27T11:43:32Z" | timestamp)',
-        '(.modified_on | timestamp) <= ("2026-08-27T11:45:37Z" | timestamp)',
+        '($created_on | type == "number")',
+        '$created_on >= ("2026-08-27T11:43:32Z" | timestamp)',
+        '$created_on <= ("2026-08-27T11:45:37Z" | timestamp)',
+        '($modified_on | type == "number")',
+        '$modified_on >= ("2026-08-27T11:43:32Z" | timestamp)',
+        '$modified_on <= ("2026-08-27T11:45:37Z" | timestamp)',
         '.latest_stage.name == "deploy"',
         '.latest_stage.status == "success"',
-        '(.latest_stage.started_on | timestamp) >= ("2026-08-27T11:43:32Z" | timestamp)',
-        '(.latest_stage.started_on | timestamp) <= ("2026-08-27T11:45:37Z" | timestamp)',
-        '(.latest_stage.ended_on | timestamp) >= ("2026-08-27T11:43:32Z" | timestamp)',
-        '(.latest_stage.ended_on | timestamp) <= ("2026-08-27T11:45:37Z" | timestamp)',
+        '($stage_started_on | type == "number")',
+        '$stage_started_on >= ("2026-08-27T11:43:32Z" | timestamp)',
+        '$stage_started_on <= ("2026-08-27T11:45:37Z" | timestamp)',
+        '($stage_ended_on | type == "number")',
+        '$stage_ended_on >= ("2026-08-27T11:43:32Z" | timestamp)',
+        '$stage_ended_on <= ("2026-08-27T11:45:37Z" | timestamp)',
         'test "$(jq \'.matches | length\' "$matched_response")" -eq 1',
         'test("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")',
         'schema: "agent-harbor-production-webui-pages-deployment-evidence-v1"',
@@ -485,13 +509,18 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         "deploy_job_id: 98504936089",
         'run_started_at: "2026-08-27T11:43:32Z"',
         'run_completed_at: "2026-08-27T11:45:37Z"',
-        "prior_failed_recovery:",
+        "prior_failed_recoveries:",
         "ordinal: 1",
+        'repository: "agent-harbor/agent-harbor"',
+        'workflow: ".github/workflows/deploy-sites.yml"',
+        'event: "workflow_dispatch"',
+        'ref: "main"',
         'head_sha: "658e663389fe1eec79d3d92840f618608190461f"',
         "run_id: 33122806575",
         "run_attempt: 1",
         "recovery_job_id: 98693646498",
         'conclusion: "failure"',
+        'failure_fact: "HTTP-400"',
         "http_status: 400",
         "artifact_produced: false",
         'reject_invalid_manual_mode: "skipped"',
@@ -502,8 +531,31 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         'deploy_website: "skipped"',
         'record_production_webui_deployment_evidence: "skipped"',
         'comment_deployments: "skipped"',
-        "recovery_invocation:",
         "ordinal: 2",
+        'repository: "agent-harbor/agent-harbor"',
+        'workflow: ".github/workflows/deploy-sites.yml"',
+        'event: "workflow_dispatch"',
+        'ref: "main"',
+        'head_sha: "3ff288be8cb1139a1343e04b8013856bac87d05f"',
+        "run_id: 33126663362",
+        "run_attempt: 1",
+        "recovery_job_id: 98706342915",
+        'conclusion: "failure"',
+        'failure_fact: "JQ-NULL-TIMESTAMP"',
+        "api_response_received: true",
+        'result_info_validation: "success"',
+        'match_filter_validation: "failure"',
+        "artifact_produced: false",
+        'reject_invalid_manual_mode: "skipped"',
+        'recover_production_webui_evidence: "failure"',
+        'deploy_docs_site: "skipped"',
+        'deploy_webui: "skipped"',
+        'deploy_webui_storybook: "skipped"',
+        'deploy_website: "skipped"',
+        'record_production_webui_deployment_evidence: "skipped"',
+        'comment_deployments: "skipped"',
+        "recovery_invocation:",
+        "ordinal: 3",
         "ref: env.GITHUB_REF",
         "ref_name: env.GITHUB_REF_NAME",
         "head_sha: env.GITHUB_SHA",
@@ -543,7 +595,7 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         == {
             "name": (
                 "production-webui-pages-evidence-deploy-run-33068640725-"
-                "attempt-1-recovery-o2"
+                "attempt-1-recovery-o3"
             ),
             "path": (
                 "${{ steps.capture.outputs.evidence-json }}\n"
@@ -851,7 +903,11 @@ def api_response(
 
 
 def expected_recovery_evidence(response: dict[str, Any]) -> dict[str, Any]:
-    record = response["result"][0]
+    record = next(
+        candidate
+        for candidate in response["result"]
+        if isinstance(candidate, dict) and candidate.get("id") == DEPLOYMENT_ID
+    )
     result_info = response["result_info"]
     sanitized_result_info = {
         "page": result_info["page"],
@@ -876,32 +932,62 @@ def expected_recovery_evidence(response: dict[str, Any]) -> dict[str, Any]:
             "run_started_at": "2026-08-27T11:43:32Z",
             "run_completed_at": "2026-08-27T11:45:37Z",
         },
-        "prior_failed_recovery": {
-            "ordinal": 1,
-            "repository": "agent-harbor/agent-harbor",
-            "workflow": ".github/workflows/deploy-sites.yml",
-            "event": "workflow_dispatch",
-            "ref": "main",
-            "head_sha": "658e663389fe1eec79d3d92840f618608190461f",
-            "run_id": 33122806575,
-            "run_attempt": 1,
-            "recovery_job_id": 98693646498,
-            "conclusion": "failure",
-            "http_status": 400,
-            "artifact_produced": False,
-            "jobs": {
-                "reject_invalid_manual_mode": "skipped",
-                "recover_production_webui_evidence": "failure",
-                "deploy_docs_site": "skipped",
-                "deploy_webui": "skipped",
-                "deploy_webui_storybook": "skipped",
-                "deploy_website": "skipped",
-                "record_production_webui_deployment_evidence": "skipped",
-                "comment_deployments": "skipped",
+        "prior_failed_recoveries": [
+            {
+                "ordinal": 1,
+                "repository": "agent-harbor/agent-harbor",
+                "workflow": ".github/workflows/deploy-sites.yml",
+                "event": "workflow_dispatch",
+                "ref": "main",
+                "head_sha": "658e663389fe1eec79d3d92840f618608190461f",
+                "run_id": 33122806575,
+                "run_attempt": 1,
+                "recovery_job_id": 98693646498,
+                "conclusion": "failure",
+                "failure_fact": "HTTP-400",
+                "http_status": 400,
+                "artifact_produced": False,
+                "jobs": {
+                    "reject_invalid_manual_mode": "skipped",
+                    "recover_production_webui_evidence": "failure",
+                    "deploy_docs_site": "skipped",
+                    "deploy_webui": "skipped",
+                    "deploy_webui_storybook": "skipped",
+                    "deploy_website": "skipped",
+                    "record_production_webui_deployment_evidence": "skipped",
+                    "comment_deployments": "skipped",
+                },
             },
-        },
+            {
+                "ordinal": 2,
+                "repository": "agent-harbor/agent-harbor",
+                "workflow": ".github/workflows/deploy-sites.yml",
+                "event": "workflow_dispatch",
+                "ref": "main",
+                "head_sha": "3ff288be8cb1139a1343e04b8013856bac87d05f",
+                "run_id": 33126663362,
+                "run_attempt": 1,
+                "recovery_job_id": 98706342915,
+                "conclusion": "failure",
+                "failure_fact": "JQ-NULL-TIMESTAMP",
+                "api_response_received": True,
+                "result_info_validation": "success",
+                "match_filter_validation": "failure",
+                "artifact_produced": False,
+                "jobs": {
+                    "reject_invalid_manual_mode": "skipped",
+                    "recover_production_webui_evidence": "failure",
+                    "deploy_docs_site": "skipped",
+                    "deploy_webui": "skipped",
+                    "deploy_webui_storybook": "skipped",
+                    "deploy_website": "skipped",
+                    "record_production_webui_deployment_evidence": "skipped",
+                    "comment_deployments": "skipped",
+                },
+            },
+        ],
         "recovery_invocation": {
-            "ordinal": 2,
+            "ordinal": 3,
             "repository": "agent-harbor/agent-harbor",
             "workflow": ".github/workflows/deploy-sites.yml",
             "event": "workflow_dispatch",
@@ -1187,6 +1273,7 @@ def recovery_dynamic_suite(workflow_text: str) -> tuple[int, int]:
     shell_block = workflow["jobs"]["recover-production-webui-evidence"]["steps"][0][
         "run"
     ]
+    positive_count = 0
     run_recovery_case(
         shell_block,
         "positive-filtered-totals",
@@ -1201,12 +1288,75 @@ def recovery_dynamic_suite(workflow_text: str) -> tuple[int, int]:
         ),
         succeeds=True,
     )
+    positive_count += 1
     run_recovery_case(
         shell_block,
         "positive-optional-totals-absent",
         api_response(result_info={"page": 1, "per_page": 10, "count": 1}),
         succeeds=True,
     )
+    positive_count += 1
+
+    def timestamp_shape_record(value: Any, *, record_id: str) -> dict[str, Any]:
+        record = deployment_record(id=record_id)
+        for path in timestamp_fields.values():
+            target: Any = record
+            for component in path[:-1]:
+                target = target[component]
+            target[path[-1]] = value
+        return record
+
+    timestamp_fields = {
+        "created": ("created_on",),
+        "modified": ("modified_on",),
+        "stage-started": ("latest_stage", "started_on"),
+        "stage-ended": ("latest_stage", "ended_on"),
+    }
+    for shape_name, value in (
+        ("null", None),
+        ("number", 1787831100),
+        ("boolean", False),
+        ("object", {"timestamp": "2026-08-27T11:45:09Z"}),
+        ("array", ["2026-08-27T11:45:09Z"]),
+        ("malformed", "not-a-timestamp"),
+        ("invalid-calendar", "2026-99-99T99:99:99Z"),
+    ):
+        timestamp_decoys = [
+            timestamp_shape_record(value, record_id=f"decoy-{shape_name}-before"),
+            deployment_record(),
+            timestamp_shape_record(value, record_id=f"decoy-{shape_name}-after"),
+        ]
+        run_recovery_case(
+            shell_block,
+            f"positive-{shape_name}-timestamp-decoys-before-and-after",
+            api_response(timestamp_decoys),
+            succeeds=True,
+        )
+        positive_count += 1
+
+    run_recovery_case(
+        shell_block,
+        "positive-null-nested-decoys-before-and-after",
+        api_response(
+            [
+                deployment_record(
+                    id="decoy-null-latest-stage-before", latest_stage=None
+                ),
+                deployment_record(
+                    id="decoy-null-deployment-trigger-before", deployment_trigger=None
+                ),
+                deployment_record(),
+                deployment_record(
+                    id="decoy-null-deployment-trigger-after", deployment_trigger=None
+                ),
+                deployment_record(
+                    id="decoy-null-latest-stage-after", latest_stage=None
+                ),
+            ]
+        ),
+        succeeds=True,
+    )
+    positive_count += 1
 
     negative_responses: list[tuple[str, dict[str, Any]]] = []
 
@@ -1216,6 +1366,14 @@ def recovery_dynamic_suite(workflow_text: str) -> tuple[int, int]:
         for component in path[:-1]:
             target = target[component]
         target[path[-1]] = value
+        negative_responses.append((name, response))
+
+    def missing(name: str, path: tuple[str, ...]) -> None:
+        response = api_response()
+        target: Any = response["result"][0]
+        for component in path[:-1]:
+            target = target[component]
+        del target[path[-1]]
         negative_responses.append((name, response))
 
     negative_responses.extend(
@@ -1386,6 +1544,24 @@ def recovery_dynamic_suite(workflow_text: str) -> tuple[int, int]:
                 "two-exact-matches",
                 api_response([deployment_record(), deployment_record()]),
             ),
+            (
+                "numeric-latest-stage-schema-error",
+                api_response(
+                    [
+                        deployment_record(id="schema-error", latest_stage=1),
+                        deployment_record(),
+                    ]
+                ),
+            ),
+            (
+                "numeric-deployment-trigger-schema-error",
+                api_response(
+                    [
+                        deployment_record(id="schema-error", deployment_trigger=1),
+                        deployment_record(),
+                    ]
+                ),
+            ),
         )
     )
     altered("wrong-project", ("project_name",), "agent-harbor")
@@ -1393,15 +1569,24 @@ def recovery_dynamic_suite(workflow_text: str) -> tuple[int, int]:
     altered("wrong-branch", ("deployment_trigger", "metadata", "branch"), "dev")
     altered("wrong-commit", ("deployment_trigger", "metadata", "commit_hash"), "0" * 40)
     altered("wrong-url", ("url",), "https://other.agent-harbor-webui.pages.dev")
-    altered("created-before-run", ("created_on",), "2026-08-27T11:43:31Z")
-    altered("modified-after-run", ("modified_on",), "2026-08-27T11:45:38Z")
-    altered("invalid-timestamp", ("created_on",), "not-a-timestamp")
     altered("wrong-stage-name", ("latest_stage", "name"), "build")
     altered("wrong-stage-status", ("latest_stage", "status"), "failure")
-    altered(
-        "stage-start-before-run", ("latest_stage", "started_on"), "2026-08-27T11:43:31Z"
-    )
-    altered("stage-end-after-run", ("latest_stage", "ended_on"), "2026-08-27T11:45:38Z")
+    altered("null-target-latest-stage", ("latest_stage",), None)
+    altered("null-target-deployment-trigger", ("deployment_trigger",), None)
+    for field_name, path in timestamp_fields.items():
+        missing(f"{field_name}-missing", path)
+        for shape_name, value in (
+            ("null", None),
+            ("number", 1787831100),
+            ("boolean", False),
+            ("object", {"timestamp": "2026-08-27T11:45:09Z"}),
+            ("array", ["2026-08-27T11:45:09Z"]),
+            ("malformed", "not-a-timestamp"),
+            ("invalid-calendar", "2026-99-99T99:99:99Z"),
+            ("before-run", "2026-08-27T11:43:31Z"),
+            ("after-run", "2026-08-27T11:45:38Z"),
+        ):
+            altered(f"{field_name}-{shape_name}", path, value)
     altered("invalid-uuid", ("id",), "6ba1b8b7")
 
     for name, response in negative_responses:
@@ -1417,10 +1602,14 @@ def recovery_dynamic_suite(workflow_text: str) -> tuple[int, int]:
         ("empty-recovery-authorization", {"RECOVERY_AUTHORIZATION": ""}),
         (
             "consumed-ordinal-1-authorization",
-            {"RECOVERY_AUTHORIZATION": OLD_AUTHORIZATION},
+            {"RECOVERY_AUTHORIZATION": ORDINAL_1_AUTHORIZATION},
         ),
         (
-            "malformed-ordinal-2-authorization",
+            "consumed-ordinal-2-authorization",
+            {"RECOVERY_AUTHORIZATION": ORDINAL_2_AUTHORIZATION},
+        ),
+        (
+            "malformed-ordinal-3-authorization",
             {"RECOVERY_AUTHORIZATION": f"{AUTHORIZATION}-MALFORMED"},
         ),
         ("wrong-recovery-repository", {"GITHUB_REPOSITORY": "attacker/fork"}),
@@ -1448,7 +1637,7 @@ def recovery_dynamic_suite(workflow_text: str) -> tuple[int, int]:
             env_overrides=overrides,
             expected_gets=0,
         )
-    return 2, len(negative_responses) + 1 + len(invalid_invocations)
+    return positive_count, len(negative_responses) + 1 + len(invalid_invocations)
 
 
 def recovery_shell_mutation_suite(workflow_text: str) -> int:
@@ -1480,18 +1669,50 @@ def recovery_shell_mutation_suite(workflow_text: str) -> int:
         recovery_url_line,
         f"{recovery_url_line}{full_ref_validation}\n",
     )
+    timestamp_decoy_response = api_response(
+        [
+            deployment_record(id="decoy-null", created_on=None),
+            deployment_record(
+                id="decoy-invalid-calendar", modified_on="2026-99-99T99:99:99Z"
+            ),
+            deployment_record(),
+            deployment_record(
+                id="decoy-object-stage",
+                latest_stage={
+                    "name": "deploy",
+                    "status": "success",
+                    "started_on": {"timestamp": "2026-08-27T11:45:10Z"},
+                    "ended_on": "2026-08-27T11:45:30Z",
+                },
+            ),
+        ]
+    )
     mutations: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = [
         (
             "consumed-ordinal-1-authorization",
             replace_once(
                 shell_block,
                 f'test "$RECOVERY_AUTHORIZATION" = "{AUTHORIZATION}"',
-                f'test "$RECOVERY_AUTHORIZATION" = "{OLD_AUTHORIZATION}"',
+                f'test "$RECOVERY_AUTHORIZATION" = "{ORDINAL_1_AUTHORIZATION}"',
             ),
             api_response(),
             {
                 "succeeds": False,
-                "env_overrides": {"RECOVERY_AUTHORIZATION": OLD_AUTHORIZATION},
+                "env_overrides": {"RECOVERY_AUTHORIZATION": ORDINAL_1_AUTHORIZATION},
+                "expected_gets": 0,
+            },
+        ),
+        (
+            "consumed-ordinal-2-authorization",
+            replace_once(
+                shell_block,
+                f'test "$RECOVERY_AUTHORIZATION" = "{AUTHORIZATION}"',
+                f'test "$RECOVERY_AUTHORIZATION" = "{ORDINAL_2_AUTHORIZATION}"',
+            ),
+            api_response(),
+            {
+                "succeeds": False,
+                "env_overrides": {"RECOVERY_AUTHORIZATION": ORDINAL_2_AUTHORIZATION},
                 "expected_gets": 0,
             },
         ),
@@ -1613,33 +1834,93 @@ def recovery_shell_mutation_suite(workflow_text: str) -> int:
             {"succeeds": False},
         ),
         (
-            "failed-run-provenance",
+            "ordinal-2-failed-run-provenance",
             replace_once(
                 shell_block,
-                "      run_id: 33122806575",
-                "      run_id: 33122806576",
+                "      run_id: 33126663362",
+                "      run_id: 33126663363",
             ),
             api_response(),
             {"succeeds": True},
         ),
         (
-            "failed-run-provenance-removal",
+            "failed-recoveries-provenance-removal",
             replace_once(
                 shell_block,
-                "    prior_failed_recovery: {",
-                "    unrelated_failed_recovery: {",
+                "    prior_failed_recoveries: [",
+                "    unrelated_failed_recoveries: [",
             ),
             api_response(),
             {"succeeds": True},
         ),
         (
-            "failed-run-provenance-http-status",
+            "ordinal-1-failed-run-provenance-http-status",
             replace_once(
                 shell_block,
                 "      http_status: 400",
                 "      http_status: 200",
             ),
             api_response(),
+            {"succeeds": True},
+        ),
+        (
+            "ordinal-2-failed-run-provenance-job",
+            replace_once(
+                shell_block,
+                "      recovery_job_id: 98706342915",
+                "      recovery_job_id: 98706342916",
+            ),
+            api_response(),
+            {"succeeds": True},
+        ),
+        (
+            "ordinal-2-failed-run-provenance-fact",
+            replace_once(
+                shell_block,
+                '      failure_fact: "JQ-NULL-TIMESTAMP"',
+                '      failure_fact: "UNVERIFIED"',
+            ),
+            api_response(),
+            {"succeeds": True},
+        ),
+        (
+            "ordinal-2-match-filter-outcome",
+            replace_once(
+                shell_block,
+                '      match_filter_validation: "failure"',
+                '      match_filter_validation: "success"',
+            ),
+            api_response(),
+            {"succeeds": True},
+        ),
+        (
+            "timestamp-type-guard-removed",
+            replace_once(
+                shell_block,
+                '    if type != "string" then null',
+                "    if false then null",
+            ),
+            timestamp_decoy_response,
+            {"succeeds": True},
+        ),
+        (
+            "timestamp-type-guard-weakened",
+            replace_once(
+                shell_block,
+                '    if type != "string" then null',
+                '    if type != "string" then .',
+            ),
+            api_response([deployment_record(created_on=1787831109)]),
+            {"succeeds": False},
+        ),
+        (
+            "timestamp-conversion-catch-removed",
+            replace_once(
+                shell_block,
+                '    else (try (sub("\\\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null)',
+                '    else (sub("\\\\.[0-9]+Z$"; "Z") | fromdateiso8601)',
+            ),
+            timestamp_decoy_response,
             {"succeeds": True},
         ),
         (
@@ -1885,7 +2166,12 @@ def mutation_suite(workflow_text: str, reusable_text: str) -> int:
     workflow_mutation(
         "reuse-consumed-ordinal-1-authorization",
         f"inputs.recovery_authorization == '{AUTHORIZATION}'",
-        f"inputs.recovery_authorization == '{OLD_AUTHORIZATION}'",
+        f"inputs.recovery_authorization == '{ORDINAL_1_AUTHORIZATION}'",
+    )
+    workflow_mutation(
+        "reuse-consumed-ordinal-2-authorization",
+        f"inputs.recovery_authorization == '{AUTHORIZATION}'",
+        f"inputs.recovery_authorization == '{ORDINAL_2_AUTHORIZATION}'",
     )
     workflow_mutation(
         "remove-shell-authorization-defense",
@@ -2014,13 +2300,83 @@ def mutation_suite(workflow_text: str, reusable_text: str) -> int:
     )
     workflow_mutation(
         "remove-start-bound",
-        '(.created_on | timestamp) >= ("2026-08-27T11:43:32Z" | timestamp)',
+        '$created_on >= ("2026-08-27T11:43:32Z" | timestamp)',
         "true",
     )
     workflow_mutation(
         "remove-end-bound",
-        '(.created_on | timestamp) <= ("2026-08-27T11:45:37Z" | timestamp)',
+        '$created_on <= ("2026-08-27T11:45:37Z" | timestamp)',
         "true",
+    )
+    workflow_mutation(
+        "remove-timestamp-type-guard",
+        '              if type != "string" then null\n',
+        "",
+    )
+    workflow_mutation(
+        "weaken-timestamp-type-guard",
+        '              if type != "string" then null',
+        '              if type != "string" then .',
+    )
+    workflow_mutation(
+        "remove-timestamp-shape-guard",
+        '              elif (test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\\\.[0-9]+)?Z$") | not) then null\n',
+        "",
+    )
+    workflow_mutation(
+        "broaden-timestamp-shape-guard",
+        'test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\\\.[0-9]+)?Z$")',
+        'test("Z$")',
+    )
+    workflow_mutation(
+        "remove-narrow-timestamp-conversion-catch",
+        'else (try (sub("\\\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null)',
+        'else (sub("\\\\.[0-9]+Z$"; "Z") | fromdateiso8601)',
+    )
+    workflow_mutation(
+        "broad-selector-error-catch",
+        "              matches: [.result[] | select(\n",
+        "              matches: [.result[] | try select(\n",
+    )
+    workflow_mutation(
+        "remove-complete-timestamp-guard",
+        "            def timestamp:\n"
+        '              if type != "string" then null\n'
+        '              elif (test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\\\.[0-9]+)?Z$") | not) then null\n'
+        '              else (try (sub("\\\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null)\n'
+        "              end;\n",
+        "",
+    )
+    timestamp_guard = (
+        "            def timestamp:\n"
+        '              if type != "string" then null\n'
+        '              elif (test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\\\.[0-9]+)?Z$") | not) then null\n'
+        '              else (try (sub("\\\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null)\n'
+        "              end;\n"
+    )
+    reordered_timestamp_guard = replace_once(workflow_text, timestamp_guard, "")
+    reordered_timestamp_guard = replace_once(
+        reordered_timestamp_guard,
+        '                .url == "https://3431b4d9.agent-harbor-webui.pages.dev" and\n',
+        '                .url == "https://3431b4d9.agent-harbor-webui.pages.dev" and\n'
+        + timestamp_guard,
+    )
+    mutations.append(
+        (
+            "reorder-timestamp-guard-after-target-tuple",
+            reordered_timestamp_guard,
+            reusable_text,
+        )
+    )
+    workflow_mutation(
+        "remove-created-timestamp-number-proof",
+        '                ($created_on | type == "number") and\n',
+        "",
+    )
+    workflow_mutation(
+        "weaken-created-timestamp-number-proof",
+        '($created_on | type == "number")',
+        "($created_on != null)",
     )
     workflow_mutation(
         "weaken-latest-stage",
@@ -2174,6 +2530,23 @@ def mutation_suite(workflow_text: str, reusable_text: str) -> int:
         '          test "$GITHUB_REF_NAME" = "main"\n'
         '          test "$GITHUB_REF" = "refs/heads/main"',
     )
+    recovery_ref_checks = (
+        '          test "$GITHUB_REF" = "refs/heads/main"\n'
+        '          test "$GITHUB_REF_NAME" = "main"\n'
+    )
+    delayed_recovery_ref_checks = replace_once(workflow_text, recovery_ref_checks, "")
+    delayed_recovery_ref_checks = replace_once(
+        delayed_recovery_ref_checks,
+        "          [[ \"$CLOUDFLARE_API_TOKEN\" != *$'\\n'* ]]\n",
+        "          [[ \"$CLOUDFLARE_API_TOKEN\" != *$'\\n'* ]]\n" + recovery_ref_checks,
+    )
+    mutations.append(
+        (
+            "reorder-recovery-ref-gates-after-secret-validation",
+            delayed_recovery_ref_checks,
+            reusable_text,
+        )
+    )
     workflow_mutation(
         "malformed-recovery-source-sha",
         '          test "$GITHUB_REF_NAME" = "main"\n'
@@ -2190,48 +2563,129 @@ def mutation_suite(workflow_text: str, reusable_text: str) -> int:
     )
     workflow_mutation(
         "omit-prior-failed-recovery-provenance",
-        "              prior_failed_recovery: {",
-        "              unrelated_failed_recovery: {",
+        "              prior_failed_recoveries: [",
+        "              unrelated_failed_recoveries: [",
     )
     workflow_mutation(
         "tamper-prior-failed-recovery-head",
-        '                head_sha: "658e663389fe1eec79d3d92840f618608190461f"',
-        f'                head_sha: "{RECOVERY_SHA}"',
+        '                  head_sha: "658e663389fe1eec79d3d92840f618608190461f"',
+        f'                  head_sha: "{RECOVERY_SHA}"',
     )
     workflow_mutation(
         "tamper-prior-failed-recovery-run",
-        "                run_id: 33122806575",
-        "                run_id: 33122806576",
+        "                  run_id: 33122806575",
+        "                  run_id: 33122806576",
     )
     workflow_mutation(
         "tamper-prior-failed-recovery-job",
-        "                recovery_job_id: 98693646498",
-        "                recovery_job_id: 98693646499",
+        "                  recovery_job_id: 98693646498",
+        "                  recovery_job_id: 98693646499",
     )
     workflow_mutation(
-        "tamper-prior-failed-recovery-conclusion",
-        '                conclusion: "failure"',
-        '                conclusion: "success"',
+        "tamper-ordinal-1-failed-recovery-conclusion",
+        "                  recovery_job_id: 98693646498,\n"
+        '                  conclusion: "failure",',
+        "                  recovery_job_id: 98693646498,\n"
+        '                  conclusion: "success",',
     )
     workflow_mutation(
         "tamper-prior-failed-recovery-http-status",
-        "                http_status: 400",
-        "                http_status: 200",
+        "                  http_status: 400",
+        "                  http_status: 200",
     )
     workflow_mutation(
-        "reorder-prior-failed-recovery-conclusion-and-http-status",
-        '                conclusion: "failure",\n                http_status: 400,',
-        '                http_status: 400,\n                conclusion: "failure",',
+        "reorder-ordinal-1-failed-recovery-fact-and-http-status",
+        '                  failure_fact: "HTTP-400",\n'
+        "                  http_status: 400,",
+        "                  http_status: 400,\n"
+        '                  failure_fact: "HTTP-400",',
     )
     workflow_mutation(
-        "claim-prior-failed-recovery-artifact",
-        "                artifact_produced: false",
-        "                artifact_produced: true",
+        "claim-ordinal-1-failed-recovery-artifact",
+        "                  http_status: 400,\n"
+        "                  artifact_produced: false",
+        "                  http_status: 400,\n"
+        "                  artifact_produced: true",
     )
     workflow_mutation(
-        "claim-prior-failed-recovery-deployed-webui",
-        '                  deploy_webui: "skipped"',
-        '                  deploy_webui: "success"',
+        "tamper-ordinal-2-failed-recovery-head",
+        '                  head_sha: "3ff288be8cb1139a1343e04b8013856bac87d05f"',
+        f'                  head_sha: "{RECOVERY_SHA}"',
+    )
+    workflow_mutation(
+        "tamper-ordinal-2-failed-recovery-run",
+        "                  run_id: 33126663362",
+        "                  run_id: 33126663363",
+    )
+    workflow_mutation(
+        "tamper-ordinal-2-failed-recovery-job",
+        "                  recovery_job_id: 98706342915",
+        "                  recovery_job_id: 98706342916",
+    )
+    workflow_mutation(
+        "tamper-ordinal-2-failed-recovery-conclusion",
+        "                  recovery_job_id: 98706342915,\n"
+        '                  conclusion: "failure",',
+        "                  recovery_job_id: 98706342915,\n"
+        '                  conclusion: "success",',
+    )
+    workflow_mutation(
+        "tamper-ordinal-2-failed-recovery-fact",
+        '                  failure_fact: "JQ-NULL-TIMESTAMP"',
+        '                  failure_fact: "UNVERIFIED"',
+    )
+    workflow_mutation(
+        "claim-ordinal-2-failed-recovery-no-response",
+        "                  api_response_received: true",
+        "                  api_response_received: false",
+    )
+    workflow_mutation(
+        "tamper-ordinal-2-result-info-outcome",
+        '                  result_info_validation: "success"',
+        '                  result_info_validation: "failure"',
+    )
+    workflow_mutation(
+        "tamper-ordinal-2-match-filter-outcome",
+        '                  match_filter_validation: "failure"',
+        '                  match_filter_validation: "success"',
+    )
+    workflow_mutation(
+        "claim-ordinal-2-failed-recovery-artifact",
+        '                  result_info_validation: "success",\n'
+        '                  match_filter_validation: "failure",\n'
+        "                  artifact_produced: false",
+        '                  result_info_validation: "success",\n'
+        '                  match_filter_validation: "failure",\n'
+        "                  artifact_produced: true",
+    )
+    workflow_mutation(
+        "claim-ordinal-2-failed-recovery-deployed-webui",
+        '                  result_info_validation: "success",\n'
+        '                  match_filter_validation: "failure",\n'
+        "                  artifact_produced: false,\n"
+        "                  jobs: {\n"
+        '                    reject_invalid_manual_mode: "skipped",\n'
+        '                    recover_production_webui_evidence: "failure",\n'
+        '                    deploy_docs_site: "skipped",\n'
+        '                    deploy_webui: "skipped",',
+        '                  result_info_validation: "success",\n'
+        '                  match_filter_validation: "failure",\n'
+        "                  artifact_produced: false,\n"
+        "                  jobs: {\n"
+        '                    reject_invalid_manual_mode: "skipped",\n'
+        '                    recover_production_webui_evidence: "failure",\n'
+        '                    deploy_docs_site: "skipped",\n'
+        '                    deploy_webui: "success",',
+    )
+    workflow_mutation(
+        "tamper-current-recovery-ordinal",
+        "              recovery_invocation: {\n                ordinal: 3,",
+        "              recovery_invocation: {\n                ordinal: 2,",
+    )
+    workflow_mutation(
+        "reuse-ordinal-2-artifact-name",
+        "attempt-1-recovery-o3",
+        "attempt-1-recovery-o2",
     )
     workflow_mutation(
         "future-empty-deployment-id",

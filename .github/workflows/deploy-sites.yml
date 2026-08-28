@@ -45,7 +45,7 @@ jobs:
           ((inputs.production_webui && inputs.recover_production_webui_evidence) ||
            (inputs.recover_production_webui_evidence && github.ref != 'refs/heads/main') ||
            (inputs.recover_production_webui_evidence && github.ref_name != 'main') ||
-           (inputs.recover_production_webui_evidence && inputs.recovery_authorization != 'AHPR-MV03-RECOVER-O2-AFTER-FAILED-RUN-33122806575-ATTEMPT-1-JOB-98693646498-HEAD-658E663389FE1EEC79D3D92840F618608190461F-HTTP-400-DEPLOY-RUN-33068640725-ATTEMPT-1-JOB-98504936089-HEAD-F0E8ADC90262FFEA87F5B1E27321DEDE2F42D5C6') ||
+           (inputs.recover_production_webui_evidence && inputs.recovery_authorization != 'AHPR-MV03-RECOVER-O3-AFTER-FAILED-RUN-33126663362-ATTEMPT-1-JOB-98706342915-HEAD-3FF288BE8CB1139A1343E04B8013856BAC87D05F-JQ-NULL-TIMESTAMP-DEPLOY-RUN-33068640725-ATTEMPT-1-JOB-98504936089-HEAD-F0E8ADC90262FFEA87F5B1E27321DEDE2F42D5C6') ||
            (!inputs.recover_production_webui_evidence && inputs.recovery_authorization != '')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 1
@@ -65,7 +65,7 @@ jobs:
           inputs.recover_production_webui_evidence &&
           github.ref == 'refs/heads/main' &&
           github.ref_name == 'main' &&
-          inputs.recovery_authorization == 'AHPR-MV03-RECOVER-O2-AFTER-FAILED-RUN-33122806575-ATTEMPT-1-JOB-98693646498-HEAD-658E663389FE1EEC79D3D92840F618608190461F-HTTP-400-DEPLOY-RUN-33068640725-ATTEMPT-1-JOB-98504936089-HEAD-F0E8ADC90262FFEA87F5B1E27321DEDE2F42D5C6' }}
+          inputs.recovery_authorization == 'AHPR-MV03-RECOVER-O3-AFTER-FAILED-RUN-33126663362-ATTEMPT-1-JOB-98706342915-HEAD-3FF288BE8CB1139A1343E04B8013856BAC87D05F-JQ-NULL-TIMESTAMP-DEPLOY-RUN-33068640725-ATTEMPT-1-JOB-98504936089-HEAD-F0E8ADC90262FFEA87F5B1E27321DEDE2F42D5C6' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -96,11 +96,7 @@ jobs:
           }
           trap cleanup EXIT
 
-          [[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[0-9a-f]{32}$ ]]
-          test -n "$CLOUDFLARE_API_TOKEN"
-          [[ "$CLOUDFLARE_API_TOKEN" != *$'\r'* ]]
-          [[ "$CLOUDFLARE_API_TOKEN" != *$'\n'* ]]
-          test "$RECOVERY_AUTHORIZATION" = "AHPR-MV03-RECOVER-O2-AFTER-FAILED-RUN-33122806575-ATTEMPT-1-JOB-98693646498-HEAD-658E663389FE1EEC79D3D92840F618608190461F-HTTP-400-DEPLOY-RUN-33068640725-ATTEMPT-1-JOB-98504936089-HEAD-F0E8ADC90262FFEA87F5B1E27321DEDE2F42D5C6"
+          test "$RECOVERY_AUTHORIZATION" = "AHPR-MV03-RECOVER-O3-AFTER-FAILED-RUN-33126663362-ATTEMPT-1-JOB-98706342915-HEAD-3FF288BE8CB1139A1343E04B8013856BAC87D05F-JQ-NULL-TIMESTAMP-DEPLOY-RUN-33068640725-ATTEMPT-1-JOB-98504936089-HEAD-F0E8ADC90262FFEA87F5B1E27321DEDE2F42D5C6"
           test "$GITHUB_REPOSITORY" = "agent-harbor/agent-harbor"
           test "$GITHUB_WORKFLOW" = "Deploy sites"
           test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
@@ -109,6 +105,10 @@ jobs:
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
           [[ "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          [[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[0-9a-f]{32}$ ]]
+          test -n "$CLOUDFLARE_API_TOKEN"
+          [[ "$CLOUDFLARE_API_TOKEN" != *$'\r'* ]]
+          [[ "$CLOUDFLARE_API_TOKEN" != *$'\n'* ]]
           printf 'Authorization: Bearer %s\n' "$CLOUDFLARE_API_TOKEN" >"$auth_header"
 
           # Cloudflare's Pages deployment list operation documents page/per_page;
@@ -149,25 +149,36 @@ jobs:
           # shellcheck disable=SC2016
           jq -c '
             def timestamp:
-              sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601;
+              if type != "string" then null
+              elif (test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$") | not) then null
+              else (try (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null)
+              end;
             {
               result_info: .result_info,
               matches: [.result[] | select(
+                (.created_on | timestamp) as $created_on |
+                (.modified_on | timestamp) as $modified_on |
+                (.latest_stage.started_on | timestamp) as $stage_started_on |
+                (.latest_stage.ended_on | timestamp) as $stage_ended_on |
                 .project_name == "agent-harbor-webui" and
                 .environment == "production" and
                 .deployment_trigger.metadata.branch == "main" and
                 .deployment_trigger.metadata.commit_hash == "f0e8adc90262ffea87f5b1e27321dede2f42d5c6" and
                 .url == "https://3431b4d9.agent-harbor-webui.pages.dev" and
-                (.created_on | timestamp) >= ("2026-08-27T11:43:32Z" | timestamp) and
-                (.created_on | timestamp) <= ("2026-08-27T11:45:37Z" | timestamp) and
-                (.modified_on | timestamp) >= ("2026-08-27T11:43:32Z" | timestamp) and
-                (.modified_on | timestamp) <= ("2026-08-27T11:45:37Z" | timestamp) and
+                ($created_on | type == "number") and
+                $created_on >= ("2026-08-27T11:43:32Z" | timestamp) and
+                $created_on <= ("2026-08-27T11:45:37Z" | timestamp) and
+                ($modified_on | type == "number") and
+                $modified_on >= ("2026-08-27T11:43:32Z" | timestamp) and
+                $modified_on <= ("2026-08-27T11:45:37Z" | timestamp) and
                 .latest_stage.name == "deploy" and
                 .latest_stage.status == "success" and
-                (.latest_stage.started_on | timestamp) >= ("2026-08-27T11:43:32Z" | timestamp) and
-                (.latest_stage.started_on | timestamp) <= ("2026-08-27T11:45:37Z" | timestamp) and
-                (.latest_stage.ended_on | timestamp) >= ("2026-08-27T11:43:32Z" | timestamp) and
-                (.latest_stage.ended_on | timestamp) <= ("2026-08-27T11:45:37Z" | timestamp)
+                ($stage_started_on | type == "number") and
+                $stage_started_on >= ("2026-08-27T11:43:32Z" | timestamp) and
+                $stage_started_on <= ("2026-08-27T11:45:37Z" | timestamp) and
+                ($stage_ended_on | type == "number") and
+                $stage_ended_on >= ("2026-08-27T11:43:32Z" | timestamp) and
+                $stage_ended_on <= ("2026-08-27T11:45:37Z" | timestamp)
               )]
             }
           ' "$raw_response" >"$matched_response"
@@ -196,32 +207,62 @@ jobs:
                 run_started_at: "2026-08-27T11:43:32Z",
                 run_completed_at: "2026-08-27T11:45:37Z"
               },
-              prior_failed_recovery: {
-                ordinal: 1,
-                repository: "agent-harbor/agent-harbor",
-                workflow: ".github/workflows/deploy-sites.yml",
-                event: "workflow_dispatch",
-                ref: "main",
-                head_sha: "658e663389fe1eec79d3d92840f618608190461f",
-                run_id: 33122806575,
-                run_attempt: 1,
-                recovery_job_id: 98693646498,
-                conclusion: "failure",
-                http_status: 400,
-                artifact_produced: false,
-                jobs: {
-                  reject_invalid_manual_mode: "skipped",
-                  recover_production_webui_evidence: "failure",
-                  deploy_docs_site: "skipped",
-                  deploy_webui: "skipped",
-                  deploy_webui_storybook: "skipped",
-                  deploy_website: "skipped",
-                  record_production_webui_deployment_evidence: "skipped",
-                  comment_deployments: "skipped"
+              prior_failed_recoveries: [
+                {
+                  ordinal: 1,
+                  repository: "agent-harbor/agent-harbor",
+                  workflow: ".github/workflows/deploy-sites.yml",
+                  event: "workflow_dispatch",
+                  ref: "main",
+                  head_sha: "658e663389fe1eec79d3d92840f618608190461f",
+                  run_id: 33122806575,
+                  run_attempt: 1,
+                  recovery_job_id: 98693646498,
+                  conclusion: "failure",
+                  failure_fact: "HTTP-400",
+                  http_status: 400,
+                  artifact_produced: false,
+                  jobs: {
+                    reject_invalid_manual_mode: "skipped",
+                    recover_production_webui_evidence: "failure",
+                    deploy_docs_site: "skipped",
+                    deploy_webui: "skipped",
+                    deploy_webui_storybook: "skipped",
+                    deploy_website: "skipped",
+                    record_production_webui_deployment_evidence: "skipped",
+                    comment_deployments: "skipped"
+                  }
+                },
+                {
+                  ordinal: 2,
+                  repository: "agent-harbor/agent-harbor",
+                  workflow: ".github/workflows/deploy-sites.yml",
+                  event: "workflow_dispatch",
+                  ref: "main",
+                  head_sha: "3ff288be8cb1139a1343e04b8013856bac87d05f",
+                  run_id: 33126663362,
+                  run_attempt: 1,
+                  recovery_job_id: 98706342915,
+                  conclusion: "failure",
+                  failure_fact: "JQ-NULL-TIMESTAMP",
+                  api_response_received: true,
+                  result_info_validation: "success",
+                  match_filter_validation: "failure",
+                  artifact_produced: false,
+                  jobs: {
+                    reject_invalid_manual_mode: "skipped",
+                    recover_production_webui_evidence: "failure",
+                    deploy_docs_site: "skipped",
+                    deploy_webui: "skipped",
+                    deploy_webui_storybook: "skipped",
+                    deploy_website: "skipped",
+                    record_production_webui_deployment_evidence: "skipped",
+                    comment_deployments: "skipped"
+                  }
                 }
-              },
+              ],
               recovery_invocation: {
-                ordinal: 2,
+                ordinal: 3,
                 repository: "agent-harbor/agent-harbor",
                 workflow: ".github/workflows/deploy-sites.yml",
                 event: "workflow_dispatch",
@@ -289,7 +330,7 @@ jobs:
       - name: Upload sanitized recovered deployment evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: production-webui-pages-evidence-deploy-run-33068640725-attempt-1-recovery-o2
+          name: production-webui-pages-evidence-deploy-run-33068640725-attempt-1-recovery-o3
           path: |
             ${{ steps.capture.outputs.evidence-json }}
             ${{ steps.capture.outputs.evidence-sha256-file }}
