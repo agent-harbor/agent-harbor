@@ -2103,11 +2103,7 @@ impl VmOrchestrator for QemuKvmOrchestrator {
 
     fn image_size(&self, image: &str) -> Result<VmImageSize, VmError> {
         let image_path = self.resolve_image_path(image)?;
-        let metadata = fs::metadata(&image_path).map_err(VmError::Io)?;
-        Ok(VmImageSize {
-            actual_bytes: Some(metadata.len()),
-            logical_bytes: None,
-        })
+        qemu_img_info_size(&image_path)
     }
 
     /// Take a named snapshot of the VM's disk using QEMU's internal
@@ -3231,6 +3227,62 @@ fn qemu_img_measure_required_bytes(source_disk: &Path) -> Result<u64, VmError> {
     })
 }
 
+/// Read QEMU's allocation and guest-visible capacity for an image.
+///
+/// Filesystem metadata reports the apparent length of a sparse QCOW2 file,
+/// which is neither its allocated host storage nor necessarily its virtual
+/// disk capacity. `qemu-img info` defines `actual-size` as host allocation and
+/// `virtual-size` as guest-visible capacity in its structured output:
+/// <https://www.qemu.org/docs/master/tools/qemu-img.html#cmdoption-qemu-img-commands-arg-info>
+fn qemu_img_info_size(image_path: &Path) -> Result<VmImageSize, VmError> {
+    let output = host_tool_command("qemu-img")
+        .arg("info")
+        .arg("--output=json")
+        .arg(image_path)
+        .output()
+        .map_err(|error| {
+            VmError::OperationFailed(format!(
+                "failed to run qemu-img info for {}: {error}",
+                image_path.display()
+            ))
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(VmError::OperationFailed(format!(
+            "qemu-img info failed for {} with status {}: {}",
+            image_path.display(),
+            output.status,
+            stderr.trim()
+        )));
+    }
+
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|error| {
+        VmError::OperationFailed(format!(
+            "qemu-img info returned invalid JSON for {}: {error}",
+            image_path.display()
+        ))
+    })?;
+    let required_u64 = |field: &str| -> Result<u64, VmError> {
+        let value = parsed.get(field).ok_or_else(|| {
+            VmError::OperationFailed(format!(
+                "qemu-img info output for {} did not include required '{field}' bytes",
+                image_path.display()
+            ))
+        })?;
+        value.as_u64().ok_or_else(|| {
+            VmError::OperationFailed(format!(
+                "qemu-img info field '{field}' for {} must be an unsigned 64-bit integer, got {value}",
+                image_path.display()
+            ))
+        })
+    };
+
+    Ok(VmImageSize {
+        actual_bytes: Some(required_u64("actual-size")?),
+        logical_bytes: Some(required_u64("virtual-size")?),
+    })
+}
+
 fn ensure_qemu_finalize_space_available(
     vm: &VmId,
     image_name: &str,
@@ -3568,6 +3620,44 @@ mod tests {
                 None => env::remove_var(self.key),
             }
         }
+    }
+
+    #[cfg(unix)]
+    fn install_fake_qemu_img(bin_dir: &Path, behavior: &str) {
+        fs::create_dir_all(bin_dir).expect("create fake qemu-img directory");
+        let fake_qemu_img = bin_dir.join("qemu-img");
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+: "${{AH_FAKE_QEMU_IMG_LOG:?}}"
+{{
+  printf 'argc=%s\n' "$#"
+  index=0
+  for arg do
+    index=$((index + 1))
+    printf 'arg[%s]=%s\n' "$index" "$arg"
+  done
+}} >> "$AH_FAKE_QEMU_IMG_LOG"
+{behavior}
+"#
+        );
+        fs::write(&fake_qemu_img, script).expect("write fake qemu-img");
+        let mut permissions =
+            fs::metadata(&fake_qemu_img).expect("fake qemu-img metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&fake_qemu_img, permissions).expect("chmod fake qemu-img");
+    }
+
+    #[cfg(unix)]
+    fn prepend_path(path: &Path) -> EnvVarGuard {
+        let mut entries = vec![path.to_path_buf()];
+        if let Some(original_path) = env::var_os("PATH") {
+            entries.extend(env::split_paths(&original_path));
+        }
+        EnvVarGuard::set(
+            "PATH",
+            env::join_paths(entries).expect("join fake tool PATH"),
+        )
     }
 
     struct FakeGracefulShutdown {
@@ -5053,6 +5143,255 @@ exit 17
                 image_path.display()
             ),
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial(qemu_img_path)]
+    fn qemu_image_size_maps_structured_actual_and_logical_bytes() {
+        let log_path = qemu_test_log_path("qemu-image-size-structured-telemetry");
+        let temp = tempfile::tempdir().expect("temp qemu image-size store");
+        let fake_bin = temp.path().join("fake tools");
+        install_fake_qemu_img(
+            &fake_bin,
+            r#"printf '%s\n' '{"actual-size":4096,"virtual-size":1073741824}'"#,
+        );
+        let _path_guard = prepend_path(&fake_bin);
+        let _log_guard = EnvVarGuard::set("AH_FAKE_QEMU_IMG_LOG", &log_path);
+
+        let orch = QemuKvmOrchestrator {
+            base_dir: temp.path().join("managed store with spaces"),
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+        fs::create_dir_all(orch.images_dir()).expect("create managed image store");
+        let image_path = orch.images_dir().join("project image.qcow2");
+        let image_file = fs::File::create(&image_path).expect("create sparse telemetry fixture");
+        image_file.set_len(1_073_741_824).expect("set sparse image apparent length");
+        let resolved_path = image_path.canonicalize().expect("canonical image path");
+
+        let size = orch.image_size("project image").expect("query qemu image size");
+        append_qemu_test_log(&log_path, format!("result={size:?}"));
+        assert_eq!(size.actual_bytes, Some(4096), "log={}", log_path.display());
+        assert_eq!(
+            size.logical_bytes,
+            Some(1_073_741_824),
+            "log={}",
+            log_path.display()
+        );
+        assert_ne!(
+            size.actual_bytes,
+            size.logical_bytes,
+            "sparse image allocation and virtual capacity must remain distinct; log={}",
+            log_path.display()
+        );
+        assert_ne!(
+            size.actual_bytes,
+            Some(fs::metadata(&image_path).expect("fixture metadata").len()),
+            "actual bytes must come from qemu-img, not apparent file length; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            size.logical_bytes,
+            Some(fs::metadata(&image_path).expect("fixture metadata").len()),
+            "the sparse fixture must reproduce apparent length matching virtual capacity; log={}",
+            log_path.display()
+        );
+
+        let invocation = fs::read_to_string(&log_path).expect("read fake qemu-img log");
+        let expected = format!(
+            "argc=3\narg[1]=info\narg[2]=--output=json\narg[3]={}\n",
+            resolved_path.display()
+        );
+        assert!(
+            invocation.contains(&expected),
+            "qemu-img must receive the resolved path as one argument: expected {expected:?}, got {invocation:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial(qemu_img_path)]
+    fn qemu_image_size_preserves_spawn_failure_context() {
+        let log_path = qemu_test_log_path("qemu-image-size-spawn-failure");
+        let temp = tempfile::tempdir().expect("temp qemu image-size store");
+        let empty_path = temp.path().join("empty-path");
+        fs::create_dir(&empty_path).expect("create empty tool PATH");
+        let _path_guard = EnvVarGuard::set("PATH", &empty_path);
+
+        let orch = QemuKvmOrchestrator {
+            base_dir: temp.path().join("store"),
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+        fs::create_dir_all(orch.images_dir()).expect("create managed image store");
+        let image_path = orch.images_dir().join("uninspectable.qcow2");
+        fs::write(&image_path, b"fixture").expect("write image fixture");
+        let resolved_path = image_path.canonicalize().expect("canonical image path");
+
+        let error = orch
+            .image_size("uninspectable")
+            .expect_err("missing qemu-img must fail telemetry");
+        append_qemu_test_log(&log_path, format!("error={error}"));
+        let VmError::OperationFailed(message) = error else {
+            panic!(
+                "spawn failure must retain operation context, got {error}; log={}",
+                log_path.display()
+            );
+        };
+        assert!(message.contains("failed to run qemu-img info"), "{message}");
+        assert!(
+            message.contains(&resolved_path.display().to_string()),
+            "spawn error must identify the resolved image path: {message}; log={}",
+            log_path.display()
+        );
+        assert!(
+            message.contains("No such file") || message.contains("not found"),
+            "spawn error must preserve the OS cause: {message}; log={}",
+            log_path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial(qemu_img_path)]
+    fn qemu_image_size_preserves_qemu_img_failure_context() {
+        let log_path = qemu_test_log_path("qemu-image-size-command-failure");
+        let temp = tempfile::tempdir().expect("temp qemu image-size store");
+        let fake_bin = temp.path().join("bin");
+        install_fake_qemu_img(
+            &fake_bin,
+            "printf '%s\\n' 'synthetic qcow2 header failure' >&2\nexit 23",
+        );
+        let _path_guard = prepend_path(&fake_bin);
+        let _log_guard = EnvVarGuard::set("AH_FAKE_QEMU_IMG_LOG", &log_path);
+
+        let orch = QemuKvmOrchestrator {
+            base_dir: temp.path().join("store"),
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+        fs::create_dir_all(orch.images_dir()).expect("create managed image store");
+        let image_path = orch.images_dir().join("broken.qcow2");
+        fs::write(&image_path, b"broken").expect("write broken image fixture");
+
+        let error = orch
+            .image_size("broken")
+            .expect_err("nonzero qemu-img status must fail telemetry");
+        append_qemu_test_log(&log_path, format!("error={error}"));
+        let message = error.to_string();
+        assert!(message.contains("qemu-img info failed"), "{message}");
+        assert!(message.contains("broken.qcow2"), "{message}");
+        assert!(message.contains("23"), "{message}");
+        assert!(
+            message.contains("synthetic qcow2 header failure"),
+            "{message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial(qemu_img_path)]
+    fn qemu_image_size_rejects_malformed_json() {
+        let log_path = qemu_test_log_path("qemu-image-size-malformed-json");
+        let temp = tempfile::tempdir().expect("temp qemu image-size store");
+        let fake_bin = temp.path().join("bin");
+        install_fake_qemu_img(&fake_bin, "printf '%s\\n' '{not-json' ");
+        let _path_guard = prepend_path(&fake_bin);
+        let _log_guard = EnvVarGuard::set("AH_FAKE_QEMU_IMG_LOG", &log_path);
+
+        let orch = QemuKvmOrchestrator {
+            base_dir: temp.path().join("store"),
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+        fs::create_dir_all(orch.images_dir()).expect("create managed image store");
+        fs::write(orch.images_dir().join("malformed.qcow2"), b"fixture")
+            .expect("write malformed image fixture");
+
+        let error = orch
+            .image_size("malformed")
+            .expect_err("malformed qemu-img JSON must fail telemetry");
+        append_qemu_test_log(&log_path, format!("error={error}"));
+        assert!(
+            error.to_string().contains("returned invalid JSON"),
+            "unexpected error: {error}; log={}",
+            log_path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial(qemu_img_path)]
+    fn qemu_image_size_rejects_missing_nonnumeric_and_out_of_range_fields() {
+        let log_path = qemu_test_log_path("qemu-image-size-invalid-fields");
+        let temp = tempfile::tempdir().expect("temp qemu image-size store");
+        let fake_bin = temp.path().join("bin");
+        install_fake_qemu_img(
+            &fake_bin,
+            r#"case "$3" in
+  *missing-actual.qcow2) printf '%s\n' '{"virtual-size":8192}' ;;
+  *missing-virtual.qcow2) printf '%s\n' '{"actual-size":4096}' ;;
+  *nonnumeric-actual.qcow2) printf '%s\n' '{"actual-size":"4096","virtual-size":8192}' ;;
+  *nonnumeric-virtual.qcow2) printf '%s\n' '{"actual-size":4096,"virtual-size":"8192"}' ;;
+  *out-of-range-actual.qcow2) printf '%s\n' '{"actual-size":18446744073709551616,"virtual-size":8192}' ;;
+  *out-of-range-virtual.qcow2) printf '%s\n' '{"actual-size":4096,"virtual-size":18446744073709551616}' ;;
+  *) exit 64 ;;
+esac"#,
+        );
+        let _path_guard = prepend_path(&fake_bin);
+        let _log_guard = EnvVarGuard::set("AH_FAKE_QEMU_IMG_LOG", &log_path);
+
+        let orch = QemuKvmOrchestrator {
+            base_dir: temp.path().join("store"),
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+        fs::create_dir_all(orch.images_dir()).expect("create managed image store");
+        let cases = [
+            ("missing-actual", "actual-size", "did not include required"),
+            (
+                "missing-virtual",
+                "virtual-size",
+                "did not include required",
+            ),
+            (
+                "nonnumeric-actual",
+                "actual-size",
+                "unsigned 64-bit integer",
+            ),
+            (
+                "nonnumeric-virtual",
+                "virtual-size",
+                "unsigned 64-bit integer",
+            ),
+            (
+                "out-of-range-actual",
+                "actual-size",
+                "unsigned 64-bit integer",
+            ),
+            (
+                "out-of-range-virtual",
+                "virtual-size",
+                "unsigned 64-bit integer",
+            ),
+        ];
+        for (alias, _, _) in cases {
+            fs::write(orch.images_dir().join(format!("{alias}.qcow2")), b"fixture")
+                .expect("write invalid-field image fixture");
+        }
+
+        for (alias, field, expected_reason) in cases {
+            let error =
+                orch.image_size(alias).expect_err("invalid required field must fail telemetry");
+            append_qemu_test_log(&log_path, format!("{alias}={error}"));
+            let message = error.to_string();
+            assert!(
+                message.contains(field) && message.contains(expected_reason),
+                "unexpected {alias} error: {message}; log={}",
+                log_path.display()
+            );
+        }
     }
 
     #[test]

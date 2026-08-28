@@ -3545,8 +3545,12 @@
        the unified starting-point artifact store, including backend, architecture,
        base image metadata, provider-native image ref, and reported image sizes.
      - The VM orchestrator surface now exposes optional actual/logical image size
-       metadata. Docker, QEMU/KVM, and mock backends report what they can without
-       making size probing mandatory for unsupported providers.
+       metadata. Docker and mock backends report what they can without making
+       size probing mandatory for unsupported providers. QEMU/KVM resolves the
+       managed image reference and uses `qemu-img info --output=json`, mapping
+       provider-reported `actual-size` to actual bytes and `virtual-size` to
+       logical bytes; command and structured-output failures fail closed instead
+       of falling back to filesystem apparent length.
      - The Linux devshell explicitly includes `reviewCodingAgents` alongside the
        broader agent package set, preserving the review/test runtime contract for
        project-image and starting-point work.
@@ -3565,6 +3569,13 @@
      - Follow-up verification evidence on 2026-07-01: `cargo fmt --all -- --check`,
        `git diff --check -- <changed M59 files>`, and `just test-rust-single
        run_vm_build_records_layer3_artifact_in_starting_point_store` passed.
+     - Follow-up verification evidence on 2026-08-28: five exact QEMU image-size
+       regressions passed individually through `just test-rust-single`, and
+       `just test-rust-package ah-vm` passed 214/214 with zero skips. The
+       hermetic fake-tool coverage proves distinct actual/logical values, an
+       exact resolved path containing spaces, useful spawn and nonzero-status
+       context, malformed JSON, and missing, nonnumeric, and out-of-range
+       required fields.
 
 *** Key Source Files
      - crates/ah-vm-recipe/src/
@@ -4609,6 +4620,10 @@
          cover both running and paused/resumable sessions. Query failures fail
          closed and treat the artifact as in use.
      - [X] Report logical size, actual disk size, and cloud storage cost where available
+       - QEMU/QCOW2 telemetry now uses `qemu-img info --output=json` and maps
+         `actual-size` to host allocation and `virtual-size` to guest-visible
+         capacity. It rejects unavailable or unusable provider telemetry rather
+         than reporting the sparse file's apparent length as actual disk usage.
      - [X] Add `ah starting-points status` and REST fields for image-backed artifact sizes
      - [X] Add cleanup for stale lock files and partial image finalization artifacts
        - Implemented for QCOW2 lock files, interrupted temp finalizations, and
@@ -4633,6 +4648,41 @@
        description: Status command reports size fields returned by local image adapters without confusing sparse logical size and disk usage
        test_type: integration (CLI + mock image backend)
        mocks: mock image backend
+       status: passing
+
+     - test_name: qemu_image_size_maps_structured_actual_and_logical_bytes
+       description: QEMU/QCOW2 reports distinct provider-native allocation and virtual capacity and invokes qemu-img with the resolved image path as one argument
+       test_type: hermetic unit regression (fake qemu-img + temporary managed image store)
+       file: crates/ah-vm/src/backends/qemu_kvm.rs
+       mocks: fake qemu-img executable
+       status: passing
+
+     - test_name: qemu_image_size_preserves_qemu_img_failure_context
+       description: Nonzero qemu-img info status fails telemetry with image, status, and stderr context
+       test_type: hermetic unit regression
+       file: crates/ah-vm/src/backends/qemu_kvm.rs
+       mocks: fake qemu-img executable
+       status: passing
+
+     - test_name: qemu_image_size_preserves_spawn_failure_context
+       description: Failure to spawn qemu-img fails telemetry with the resolved image path and operating-system cause
+       test_type: hermetic unit regression (empty temporary PATH)
+       file: crates/ah-vm/src/backends/qemu_kvm.rs
+       mocks: none
+       status: passing
+
+     - test_name: qemu_image_size_rejects_malformed_json
+       description: Malformed qemu-img structured output is rejected without a filesystem-size fallback
+       test_type: hermetic unit regression
+       file: crates/ah-vm/src/backends/qemu_kvm.rs
+       mocks: fake qemu-img executable
+       status: passing
+
+     - test_name: qemu_image_size_rejects_missing_nonnumeric_and_out_of_range_fields
+       description: Missing, nonnumeric, and out-of-range actual-size or virtual-size fields fail closed
+       test_type: hermetic unit regression
+       file: crates/ah-vm/src/backends/qemu_kvm.rs
+       mocks: fake qemu-img executable
        status: passing
 
      - test_name: test_image_gc_default_backend_fails_closed_without_deleting_record
