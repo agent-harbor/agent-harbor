@@ -45,7 +45,7 @@ jobs:
           ((inputs.production_webui && inputs.recover_production_webui_evidence) ||
            (inputs.recover_production_webui_evidence && github.ref != 'refs/heads/main') ||
            (inputs.recover_production_webui_evidence && github.ref_name != 'main') ||
-           (inputs.recover_production_webui_evidence && inputs.recovery_authorization != 'AHPR-MV03-RECOVER-O3-AFTER-FAILED-RUN-33126663362-ATTEMPT-1-JOB-98706342915-HEAD-3FF288BE8CB1139A1343E04B8013856BAC87D05F-JQ-NULL-TIMESTAMP-DEPLOY-RUN-33068640725-ATTEMPT-1-JOB-98504936089-HEAD-F0E8ADC90262FFEA87F5B1E27321DEDE2F42D5C6') ||
+           (inputs.recover_production_webui_evidence && inputs.recovery_authorization != 'AHPR-MV03-RECOVER-O4-AFTER-FAILED-RUN-33129098810-ATTEMPT-1-JOB-98714171768-HEAD-BF5C522C845983862EA5829F9496DD69B6A57FFC-POST-MATCH-TRANSFORM-VALIDATION-EXIT-1-DEPLOY-RUN-33068640725-ATTEMPT-1-JOB-98504936089-HEAD-F0E8ADC90262FFEA87F5B1E27321DEDE2F42D5C6') ||
            (!inputs.recover_production_webui_evidence && inputs.recovery_authorization != '')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 1
@@ -65,16 +65,16 @@ jobs:
           inputs.recover_production_webui_evidence &&
           github.ref == 'refs/heads/main' &&
           github.ref_name == 'main' &&
-          inputs.recovery_authorization == 'AHPR-MV03-RECOVER-O3-AFTER-FAILED-RUN-33126663362-ATTEMPT-1-JOB-98706342915-HEAD-3FF288BE8CB1139A1343E04B8013856BAC87D05F-JQ-NULL-TIMESTAMP-DEPLOY-RUN-33068640725-ATTEMPT-1-JOB-98504936089-HEAD-F0E8ADC90262FFEA87F5B1E27321DEDE2F42D5C6' }}
+          inputs.recovery_authorization == 'AHPR-MV03-RECOVER-O4-AFTER-FAILED-RUN-33129098810-ATTEMPT-1-JOB-98714171768-HEAD-BF5C522C845983862EA5829F9496DD69B6A57FFC-POST-MATCH-TRANSFORM-VALIDATION-EXIT-1-DEPLOY-RUN-33068640725-ATTEMPT-1-JOB-98504936089-HEAD-F0E8ADC90262FFEA87F5B1E27321DEDE2F42D5C6' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
     outputs:
-      deployment-id: ${{ steps.capture.outputs.deployment-id }}
-      evidence-sha256: ${{ steps.capture.outputs.evidence-sha256 }}
+      deployment-id: ${{ steps.validate.outputs.deployment-id }}
+      evidence-sha256: ${{ steps.validate.outputs.evidence-sha256 }}
     steps:
-      - name: Capture the single authorized Cloudflare Pages deployment
+      - name: Capture sanitized Cloudflare Pages diagnostic
         id: capture
         shell: bash
         env:
@@ -87,16 +87,16 @@ jobs:
           umask 077
 
           raw_response="$(mktemp "${RUNNER_TEMP}/agent-harbor-pages-response.XXXXXX.json")"
-          matched_response="$(mktemp "${RUNNER_TEMP}/agent-harbor-pages-match.XXXXXX.json")"
           auth_header="$(mktemp "${RUNNER_TEMP}/agent-harbor-pages-auth.XXXXXX.header")"
-          evidence_json="${RUNNER_TEMP}/agent-harbor-production-webui-pages-evidence.json"
-          evidence_sha256="${evidence_json}.sha256"
+          artifact_dir="${RUNNER_TEMP}/agent-harbor-production-webui-pages-recovery-o4"
+          diagnostic_json="${artifact_dir}/production-webui-pages-recovery-o4-diagnostic.json"
+          staged_diagnostic="${diagnostic_json}.staged"
           cleanup() {
-            rm -f -- "$raw_response" "$matched_response" "$auth_header"
+            rm -f -- "$raw_response" "$auth_header" "$staged_diagnostic"
           }
           trap cleanup EXIT
 
-          test "$RECOVERY_AUTHORIZATION" = "AHPR-MV03-RECOVER-O3-AFTER-FAILED-RUN-33126663362-ATTEMPT-1-JOB-98706342915-HEAD-3FF288BE8CB1139A1343E04B8013856BAC87D05F-JQ-NULL-TIMESTAMP-DEPLOY-RUN-33068640725-ATTEMPT-1-JOB-98504936089-HEAD-F0E8ADC90262FFEA87F5B1E27321DEDE2F42D5C6"
+          test "$RECOVERY_AUTHORIZATION" = "AHPR-MV03-RECOVER-O4-AFTER-FAILED-RUN-33129098810-ATTEMPT-1-JOB-98714171768-HEAD-BF5C522C845983862EA5829F9496DD69B6A57FFC-POST-MATCH-TRANSFORM-VALIDATION-EXIT-1-DEPLOY-RUN-33068640725-ATTEMPT-1-JOB-98504936089-HEAD-F0E8ADC90262FFEA87F5B1E27321DEDE2F42D5C6"
           test "$GITHUB_REPOSITORY" = "agent-harbor/agent-harbor"
           test "$GITHUB_WORKFLOW" = "Deploy sites"
           test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
@@ -110,6 +110,7 @@ jobs:
           [[ "$CLOUDFLARE_API_TOKEN" != *$'\r'* ]]
           [[ "$CLOUDFLARE_API_TOKEN" != *$'\n'* ]]
           printf 'Authorization: Bearer %s\n' "$CLOUDFLARE_API_TOKEN" >"$auth_header"
+          mkdir -m 700 "$artifact_dir"
 
           # Cloudflare's Pages deployment list operation documents page/per_page;
           # their individual OpenAPI parameter examples are page=1/per_page=10:
@@ -133,7 +134,7 @@ jobs:
             .result_info.per_page == 10 and
             (.result_info.count | type == "number") and
             (.result_info.count | floor) == .result_info.count and
-            .result_info.count >= 1 and
+            .result_info.count >= 0 and
             .result_info.count <= 10 and
             .result_info.count == (.result | length) and
             ((.result_info | has("total_count")) == false or
@@ -147,54 +148,90 @@ jobs:
           ' "$raw_response" >/dev/null
 
           # shellcheck disable=SC2016
-          jq -c '
-            def timestamp:
+          jq -S -c '
+            def string_or_null:
+              if type == "string" then . else null end;
+            def timestamp_epoch:
               if type != "string" then null
               elif (test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$") | not) then null
               else (try (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null)
               end;
+            def in_original_run_window:
+              type == "number" and
+              . >= ("2026-08-27T11:43:32Z" | timestamp_epoch) and
+              . <= ("2026-08-27T11:45:37Z" | timestamp_epoch);
+            def sanitized_candidate:
+              (.created_on | timestamp_epoch) as $created_epoch |
+              (.modified_on | timestamp_epoch) as $modified_epoch |
+              (.latest_stage.started_on | timestamp_epoch) as $stage_started_epoch |
+              (.latest_stage.ended_on | timestamp_epoch) as $stage_ended_epoch |
+              {
+                id: (.id | string_or_null),
+                project_name: (.project_name | string_or_null),
+                environment: (.environment | string_or_null),
+                branch: (.deployment_trigger.metadata.branch | string_or_null),
+                commit_hash: (.deployment_trigger.metadata.commit_hash | string_or_null),
+                url: (.url | string_or_null),
+                created_on: (.created_on | string_or_null),
+                modified_on: (.modified_on | string_or_null),
+                latest_stage: {
+                  name: (.latest_stage.name | string_or_null),
+                  status: (.latest_stage.status | string_or_null),
+                  started_on: (.latest_stage.started_on | string_or_null),
+                  ended_on: (.latest_stage.ended_on | string_or_null)
+                },
+                predicates: {
+                  candidate_exact_url_or_commit: (
+                    .url == "https://3431b4d9.agent-harbor-webui.pages.dev" or
+                    .deployment_trigger.metadata.commit_hash == "f0e8adc90262ffea87f5b1e27321dede2f42d5c6"
+                  ),
+                  uuid_shape_valid: (
+                    (.id | type) == "string" and
+                    (.id | test("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"))
+                  ),
+                  project_exact: .project_name == "agent-harbor-webui",
+                  environment_exact: .environment == "production",
+                  branch_exact: .deployment_trigger.metadata.branch == "main",
+                  commit_exact: .deployment_trigger.metadata.commit_hash == "f0e8adc90262ffea87f5b1e27321dede2f42d5c6",
+                  url_exact: .url == "https://3431b4d9.agent-harbor-webui.pages.dev",
+                  created_timestamp_valid: ($created_epoch | type) == "number",
+                  created_in_original_run_window: ($created_epoch | in_original_run_window),
+                  modified_timestamp_valid: ($modified_epoch | type) == "number",
+                  modified_in_original_run_window: ($modified_epoch | in_original_run_window),
+                  stage_name_exact: .latest_stage.name == "deploy",
+                  stage_status_exact: .latest_stage.status == "success",
+                  stage_started_timestamp_valid: ($stage_started_epoch | type) == "number",
+                  stage_started_in_original_run_window: ($stage_started_epoch | in_original_run_window),
+                  stage_ended_timestamp_valid: ($stage_ended_epoch | type) == "number",
+                  stage_ended_in_original_run_window: ($stage_ended_epoch | in_original_run_window),
+                  exact_target: (
+                    (.id | type) == "string" and
+                    (.id | test("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")) and
+                    .project_name == "agent-harbor-webui" and
+                    .environment == "production" and
+                    .deployment_trigger.metadata.branch == "main" and
+                    .deployment_trigger.metadata.commit_hash == "f0e8adc90262ffea87f5b1e27321dede2f42d5c6" and
+                    .url == "https://3431b4d9.agent-harbor-webui.pages.dev" and
+                    ($created_epoch | in_original_run_window) and
+                    ($modified_epoch | in_original_run_window) and
+                    .latest_stage.name == "deploy" and
+                    .latest_stage.status == "success" and
+                    ($stage_started_epoch | in_original_run_window) and
+                    ($stage_ended_epoch | in_original_run_window)
+                  )
+                }
+              };
+            [.result[] |
+              select(
+                .url == "https://3431b4d9.agent-harbor-webui.pages.dev" or
+                .deployment_trigger.metadata.commit_hash == "f0e8adc90262ffea87f5b1e27321dede2f42d5c6"
+              ) |
+              sanitized_candidate
+            ] as $candidates |
             {
-              result_info: .result_info,
-              matches: [.result[] | select(
-                (.created_on | timestamp) as $created_on |
-                (.modified_on | timestamp) as $modified_on |
-                (.latest_stage.started_on | timestamp) as $stage_started_on |
-                (.latest_stage.ended_on | timestamp) as $stage_ended_on |
-                .project_name == "agent-harbor-webui" and
-                .environment == "production" and
-                .deployment_trigger.metadata.branch == "main" and
-                .deployment_trigger.metadata.commit_hash == "f0e8adc90262ffea87f5b1e27321dede2f42d5c6" and
-                .url == "https://3431b4d9.agent-harbor-webui.pages.dev" and
-                ($created_on | type == "number") and
-                $created_on >= ("2026-08-27T11:43:32Z" | timestamp) and
-                $created_on <= ("2026-08-27T11:45:37Z" | timestamp) and
-                ($modified_on | type == "number") and
-                $modified_on >= ("2026-08-27T11:43:32Z" | timestamp) and
-                $modified_on <= ("2026-08-27T11:45:37Z" | timestamp) and
-                .latest_stage.name == "deploy" and
-                .latest_stage.status == "success" and
-                ($stage_started_on | type == "number") and
-                $stage_started_on >= ("2026-08-27T11:43:32Z" | timestamp) and
-                $stage_started_on <= ("2026-08-27T11:45:37Z" | timestamp) and
-                ($stage_ended_on | type == "number") and
-                $stage_ended_on >= ("2026-08-27T11:43:32Z" | timestamp) and
-                $stage_ended_on <= ("2026-08-27T11:45:37Z" | timestamp)
-              )]
-            }
-          ' "$raw_response" >"$matched_response"
-
-          test "$(jq '.matches | length' "$matched_response")" -eq 1
-          # shellcheck disable=SC2016
-          jq -e '
-            .matches[0].id |
-            type == "string" and
-            test("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-          ' "$matched_response" >/dev/null
-
-          jq -S -c '
-            {
-              schema: "agent-harbor-production-webui-pages-deployment-evidence-v1",
-              github: {
+              schema: "agent-harbor-production-webui-pages-recovery-diagnostic-v1",
+              disposition: "diagnostic-not-accepted-evidence",
+              original_deployment: {
                 repository: "agent-harbor/agent-harbor",
                 workflow: ".github/workflows/deploy-sites.yml",
                 event: "workflow_dispatch",
@@ -204,7 +241,11 @@ jobs:
                 run_id: 33068640725,
                 run_attempt: 1,
                 deploy_job_id: 98504936089,
+                wrangler_branch: "main",
+                wrangler_commit_hash: "f0e8adc90262ffea87f5b1e27321dede2f42d5c6",
+                completion_url: "https://3431b4d9.agent-harbor-webui.pages.dev",
                 run_started_at: "2026-08-27T11:43:32Z",
+                wrangler_completed_at: "2026-08-27T11:45:30.7436913Z",
                 run_completed_at: "2026-08-27T11:45:37Z"
               },
               prior_failed_recoveries: [
@@ -247,7 +288,34 @@ jobs:
                   failure_fact: "JQ-NULL-TIMESTAMP",
                   api_response_received: true,
                   result_info_validation: "success",
-                  match_filter_validation: "failure",
+                  match_transform_validation: "failure",
+                  artifact_produced: false,
+                  jobs: {
+                    reject_invalid_manual_mode: "skipped",
+                    recover_production_webui_evidence: "failure",
+                    deploy_docs_site: "skipped",
+                    deploy_webui: "skipped",
+                    deploy_webui_storybook: "skipped",
+                    deploy_website: "skipped",
+                    record_production_webui_deployment_evidence: "skipped",
+                    comment_deployments: "skipped"
+                  }
+                },
+                {
+                  ordinal: 3,
+                  repository: "agent-harbor/agent-harbor",
+                  workflow: ".github/workflows/deploy-sites.yml",
+                  event: "workflow_dispatch",
+                  ref: "main",
+                  head_sha: "bf5c522c845983862ea5829f9496dd69b6a57ffc",
+                  run_id: 33129098810,
+                  run_attempt: 1,
+                  recovery_job_id: 98714171768,
+                  conclusion: "failure",
+                  failure_fact: "POST-MATCH-TRANSFORM-VALIDATION-EXIT-1",
+                  api_response_received: true,
+                  result_info_validation: "success",
+                  nullable_safe_match_transform: "success",
                   artifact_produced: false,
                   jobs: {
                     reject_invalid_manual_mode: "skipped",
@@ -262,7 +330,7 @@ jobs:
                 }
               ],
               recovery_invocation: {
-                ordinal: 3,
+                ordinal: 4,
                 repository: "agent-harbor/agent-harbor",
                 workflow: ".github/workflows/deploy-sites.yml",
                 event: "workflow_dispatch",
@@ -273,11 +341,7 @@ jobs:
                 run_attempt: (env.GITHUB_RUN_ATTEMPT | tonumber)
               },
               cloudflare: {
-                query: {
-                  env: "production",
-                  page: 1,
-                  per_page: 10
-                },
+                query: {env: "production", page: 1, per_page: 10},
                 result_info: (
                   {
                     page: .result_info.page,
@@ -291,27 +355,275 @@ jobs:
                     {total_pages: .result_info.total_pages}
                   else {} end)
                 ),
-                target_matches_on_page: (.matches | length),
-                deployment_id: .matches[0].id,
-                project_name: .matches[0].project_name,
-                environment: .matches[0].environment,
-                branch: .matches[0].deployment_trigger.metadata.branch,
-                commit_hash: .matches[0].deployment_trigger.metadata.commit_hash,
-                url: .matches[0].url,
-                created_on: .matches[0].created_on,
-                modified_on: .matches[0].modified_on,
+                candidate_filter: "exact-deployment-url-or-exact-commit-hash",
+                candidates_on_page: ($candidates | length),
+                exact_target_matches_on_page: ([$candidates[] | select(.predicates.exact_target)] | length),
+                candidates: $candidates
+              }
+            }
+          ' "$raw_response" >"$staged_diagnostic"
+          mv -- "$staged_diagnostic" "$diagnostic_json"
+
+          printf 'diagnostic-json=%s\n' "$diagnostic_json" >>"$GITHUB_OUTPUT"
+          {
+            printf '### Authorized production WebUI evidence diagnostic\n\n'
+            printf -- "- Sanitized candidates on bounded page: \`%s\`\n" "$(jq -r '.cloudflare.candidates_on_page' "$diagnostic_json")"
+            printf -- "- Exact target candidates: \`%s\`\n" "$(jq -r '.cloudflare.exact_target_matches_on_page' "$diagnostic_json")"
+            printf '%s\n' '- This diagnostic is not accepted production evidence unless the separate validator succeeds.'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Validate exact target and produce final evidence
+        id: validate
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+
+          artifact_dir="${RUNNER_TEMP}/agent-harbor-production-webui-pages-recovery-o4"
+          diagnostic_json="${artifact_dir}/production-webui-pages-recovery-o4-diagnostic.json"
+          accepted_dir="${artifact_dir}/accepted-evidence"
+          test ! -e "$accepted_dir"
+
+          jq -e '
+            def exact_keys($expected):
+              type == "object" and keys == ($expected | sort);
+            def timestamp_epoch:
+              if type != "string" then null
+              elif (test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$") | not) then null
+              else (try (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null)
+              end;
+            def in_original_run_window:
+              type == "number" and
+              . >= ("2026-08-27T11:43:32Z" | timestamp_epoch) and
+              . <= ("2026-08-27T11:45:37Z" | timestamp_epoch);
+            def exact_target:
+              (.id | type) == "string" and
+              (.id | test("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")) and
+              .project_name == "agent-harbor-webui" and
+              .environment == "production" and
+              .branch == "main" and
+              .commit_hash == "f0e8adc90262ffea87f5b1e27321dede2f42d5c6" and
+              .url == "https://3431b4d9.agent-harbor-webui.pages.dev" and
+              (.created_on | timestamp_epoch | in_original_run_window) and
+              (.modified_on | timestamp_epoch | in_original_run_window) and
+              .latest_stage.name == "deploy" and
+              .latest_stage.status == "success" and
+              (.latest_stage.started_on | timestamp_epoch | in_original_run_window) and
+              (.latest_stage.ended_on | timestamp_epoch | in_original_run_window) and
+              .predicates.candidate_exact_url_or_commit == true and
+              .predicates.uuid_shape_valid == true and
+              .predicates.project_exact == true and
+              .predicates.environment_exact == true and
+              .predicates.branch_exact == true and
+              .predicates.commit_exact == true and
+              .predicates.url_exact == true and
+              .predicates.created_timestamp_valid == true and
+              .predicates.created_in_original_run_window == true and
+              .predicates.modified_timestamp_valid == true and
+              .predicates.modified_in_original_run_window == true and
+              .predicates.stage_name_exact == true and
+              .predicates.stage_status_exact == true and
+              .predicates.stage_started_timestamp_valid == true and
+              .predicates.stage_started_in_original_run_window == true and
+              .predicates.stage_ended_timestamp_valid == true and
+              .predicates.stage_ended_in_original_run_window == true and
+              .predicates.exact_target == true;
+            def failed_jobs:
+              {
+                reject_invalid_manual_mode: "skipped",
+                recover_production_webui_evidence: "failure",
+                deploy_docs_site: "skipped",
+                deploy_webui: "skipped",
+                deploy_webui_storybook: "skipped",
+                deploy_website: "skipped",
+                record_production_webui_deployment_evidence: "skipped",
+                comment_deployments: "skipped"
+              };
+            [.cloudflare.candidates[] | select(exact_target)] as $validated |
+            (["schema", "disposition", "original_deployment", "prior_failed_recoveries", "recovery_invocation", "cloudflare"] | sort) as $top_keys |
+            (["repository", "workflow", "event", "ref", "head_sha", "production_webui", "run_id", "run_attempt", "deploy_job_id", "wrangler_branch", "wrangler_commit_hash", "completion_url", "run_started_at", "wrangler_completed_at", "run_completed_at"] | sort) as $original_keys |
+            (["ordinal", "repository", "workflow", "event", "ref", "head_sha", "run_id", "run_attempt", "recovery_job_id", "conclusion", "failure_fact", "http_status", "artifact_produced", "jobs"] | sort) as $ordinal_1_keys |
+            (["ordinal", "repository", "workflow", "event", "ref", "head_sha", "run_id", "run_attempt", "recovery_job_id", "conclusion", "failure_fact", "api_response_received", "result_info_validation", "match_transform_validation", "artifact_produced", "jobs"] | sort) as $ordinal_2_keys |
+            (["ordinal", "repository", "workflow", "event", "ref", "head_sha", "run_id", "run_attempt", "recovery_job_id", "conclusion", "failure_fact", "api_response_received", "result_info_validation", "nullable_safe_match_transform", "artifact_produced", "jobs"] | sort) as $ordinal_3_keys |
+            (["ordinal", "repository", "workflow", "event", "ref", "ref_name", "head_sha", "run_id", "run_attempt"] | sort) as $invocation_keys |
+            (["query", "result_info", "candidate_filter", "candidates_on_page", "exact_target_matches_on_page", "candidates"] | sort) as $cloudflare_keys |
+            (["id", "project_name", "environment", "branch", "commit_hash", "url", "created_on", "modified_on", "latest_stage", "predicates"] | sort) as $candidate_keys |
+            (["name", "status", "started_on", "ended_on"] | sort) as $stage_keys |
+            (["candidate_exact_url_or_commit", "uuid_shape_valid", "project_exact", "environment_exact", "branch_exact", "commit_exact", "url_exact", "created_timestamp_valid", "created_in_original_run_window", "modified_timestamp_valid", "modified_in_original_run_window", "stage_name_exact", "stage_status_exact", "stage_started_timestamp_valid", "stage_started_in_original_run_window", "stage_ended_timestamp_valid", "stage_ended_in_original_run_window", "exact_target"] | sort) as $predicate_keys |
+            .schema == "agent-harbor-production-webui-pages-recovery-diagnostic-v1" and
+            .disposition == "diagnostic-not-accepted-evidence" and
+            (. | exact_keys($top_keys)) and
+            (.original_deployment | exact_keys($original_keys)) and
+            .original_deployment == {
+              repository: "agent-harbor/agent-harbor",
+              workflow: ".github/workflows/deploy-sites.yml",
+              event: "workflow_dispatch",
+              ref: "codex/mv03-compat-durable-drafts",
+              head_sha: "f0e8adc90262ffea87f5b1e27321dede2f42d5c6",
+              production_webui: true,
+              run_id: 33068640725,
+              run_attempt: 1,
+              deploy_job_id: 98504936089,
+              wrangler_branch: "main",
+              wrangler_commit_hash: "f0e8adc90262ffea87f5b1e27321dede2f42d5c6",
+              completion_url: "https://3431b4d9.agent-harbor-webui.pages.dev",
+              run_started_at: "2026-08-27T11:43:32Z",
+              wrangler_completed_at: "2026-08-27T11:45:30.7436913Z",
+              run_completed_at: "2026-08-27T11:45:37Z"
+            } and
+            (.prior_failed_recoveries | type == "array" and length == 3) and
+            (.prior_failed_recoveries[0] | exact_keys($ordinal_1_keys)) and
+            (.prior_failed_recoveries[1] | exact_keys($ordinal_2_keys)) and
+            (.prior_failed_recoveries[2] | exact_keys($ordinal_3_keys)) and
+            .prior_failed_recoveries == [
+              {
+                ordinal: 1,
+                repository: "agent-harbor/agent-harbor",
+                workflow: ".github/workflows/deploy-sites.yml",
+                event: "workflow_dispatch",
+                ref: "main",
+                head_sha: "658e663389fe1eec79d3d92840f618608190461f",
+                run_id: 33122806575,
+                run_attempt: 1,
+                recovery_job_id: 98693646498,
+                conclusion: "failure",
+                failure_fact: "HTTP-400",
+                http_status: 400,
+                artifact_produced: false,
+                jobs: failed_jobs
+              },
+              {
+                ordinal: 2,
+                repository: "agent-harbor/agent-harbor",
+                workflow: ".github/workflows/deploy-sites.yml",
+                event: "workflow_dispatch",
+                ref: "main",
+                head_sha: "3ff288be8cb1139a1343e04b8013856bac87d05f",
+                run_id: 33126663362,
+                run_attempt: 1,
+                recovery_job_id: 98706342915,
+                conclusion: "failure",
+                failure_fact: "JQ-NULL-TIMESTAMP",
+                api_response_received: true,
+                result_info_validation: "success",
+                match_transform_validation: "failure",
+                artifact_produced: false,
+                jobs: failed_jobs
+              },
+              {
+                ordinal: 3,
+                repository: "agent-harbor/agent-harbor",
+                workflow: ".github/workflows/deploy-sites.yml",
+                event: "workflow_dispatch",
+                ref: "main",
+                head_sha: "bf5c522c845983862ea5829f9496dd69b6a57ffc",
+                run_id: 33129098810,
+                run_attempt: 1,
+                recovery_job_id: 98714171768,
+                conclusion: "failure",
+                failure_fact: "POST-MATCH-TRANSFORM-VALIDATION-EXIT-1",
+                api_response_received: true,
+                result_info_validation: "success",
+                nullable_safe_match_transform: "success",
+                artifact_produced: false,
+                jobs: failed_jobs
+              }
+            ] and
+            (.recovery_invocation | exact_keys($invocation_keys)) and
+            .recovery_invocation == {
+              ordinal: 4,
+              repository: "agent-harbor/agent-harbor",
+              workflow: ".github/workflows/deploy-sites.yml",
+              event: "workflow_dispatch",
+              ref: "refs/heads/main",
+              ref_name: "main",
+              head_sha: env.GITHUB_SHA,
+              run_id: (env.GITHUB_RUN_ID | tonumber),
+              run_attempt: (env.GITHUB_RUN_ATTEMPT | tonumber)
+            } and
+            (.cloudflare | exact_keys($cloudflare_keys)) and
+            .cloudflare.query == {env: "production", page: 1, per_page: 10} and
+            (.cloudflare.result_info | type == "object") and
+            ((.cloudflare.result_info | keys) - ["page", "per_page", "count", "total_count", "total_pages"] | length) == 0 and
+            .cloudflare.result_info.page == 1 and
+            .cloudflare.result_info.per_page == 10 and
+            (.cloudflare.result_info.count | type == "number") and
+            (.cloudflare.result_info.count | floor) == .cloudflare.result_info.count and
+            .cloudflare.result_info.count >= 0 and
+            .cloudflare.result_info.count <= 10 and
+            ((.cloudflare.result_info | has("total_count")) == false or
+             ((.cloudflare.result_info.total_count | type == "number") and
+              (.cloudflare.result_info.total_count | floor) == .cloudflare.result_info.total_count and
+              .cloudflare.result_info.total_count >= .cloudflare.result_info.count)) and
+            ((.cloudflare.result_info | has("total_pages")) == false or
+             ((.cloudflare.result_info.total_pages | type == "number") and
+              (.cloudflare.result_info.total_pages | floor) == .cloudflare.result_info.total_pages and
+              .cloudflare.result_info.total_pages >= 1)) and
+            .cloudflare.candidate_filter == "exact-deployment-url-or-exact-commit-hash" and
+            (.cloudflare.candidates | type == "array") and
+            all(.cloudflare.candidates[];
+              (. | exact_keys($candidate_keys)) and
+              (.latest_stage | exact_keys($stage_keys)) and
+              (.predicates | exact_keys($predicate_keys)) and
+              all(.predicates[]; type == "boolean") and
+              all([.id, .project_name, .environment, .branch, .commit_hash, .url, .created_on, .modified_on, .latest_stage.name, .latest_stage.status, .latest_stage.started_on, .latest_stage.ended_on][]; type == "string" or type == "null")
+            ) and
+            (.cloudflare.candidates | length) == .cloudflare.candidates_on_page and
+            .cloudflare.candidates_on_page <= .cloudflare.result_info.count and
+            .cloudflare.candidates_on_page <= 10 and
+            ($validated | length) == 1 and
+            .cloudflare.exact_target_matches_on_page == 1 and
+            ($validated[0].id |
+             type == "string" and
+             test("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"))
+          ' "$diagnostic_json" >/dev/null
+
+          accepted_staged="$(mktemp -d "${RUNNER_TEMP}/agent-harbor-pages-accepted.XXXXXX")"
+          staged_evidence="${accepted_staged}/agent-harbor-production-webui-pages-evidence.json"
+          staged_sha256="${staged_evidence}.sha256"
+          cleanup_accepted() {
+            rm -f -- "$staged_evidence" "$staged_sha256"
+            if test -d "$accepted_staged"; then
+              rmdir -- "$accepted_staged"
+            fi
+          }
+          trap cleanup_accepted EXIT
+
+          jq -S -c '
+            [.cloudflare.candidates[] | select(.predicates.exact_target)] as $matches |
+            {
+              schema: "agent-harbor-production-webui-pages-deployment-evidence-v1",
+              github: .original_deployment,
+              prior_failed_recoveries: .prior_failed_recoveries,
+              recovery_invocation: .recovery_invocation,
+              cloudflare: {
+                query: .cloudflare.query,
+                result_info: .cloudflare.result_info,
+                target_matches_on_page: .cloudflare.exact_target_matches_on_page,
+                deployment_id: $matches[0].id,
+                project_name: $matches[0].project_name,
+                environment: $matches[0].environment,
+                branch: $matches[0].branch,
+                commit_hash: $matches[0].commit_hash,
+                url: $matches[0].url,
+                created_on: $matches[0].created_on,
+                modified_on: $matches[0].modified_on,
                 latest_stage: {
-                  name: .matches[0].latest_stage.name,
-                  status: .matches[0].latest_stage.status,
-                  started_on: .matches[0].latest_stage.started_on,
-                  ended_on: .matches[0].latest_stage.ended_on
+                  name: $matches[0].latest_stage.name,
+                  status: $matches[0].latest_stage.status,
+                  started_on: $matches[0].latest_stage.started_on,
+                  ended_on: $matches[0].latest_stage.ended_on
                 }
               }
             }
-          ' "$matched_response" >"$evidence_json"
+          ' "$diagnostic_json" >"$staged_evidence"
 
-          evidence_digest="$(sha256sum "$evidence_json" | cut -d ' ' -f 1)"
-          printf '%s  %s\n' "$evidence_digest" "$(basename "$evidence_json")" >"$evidence_sha256"
+          evidence_digest="$(sha256sum "$staged_evidence" | cut -d ' ' -f 1)"
+          printf '%s  %s\n' "$evidence_digest" "$(basename "$staged_evidence")" >"$staged_sha256"
+          mv -- "$accepted_staged" "$accepted_dir"
+          trap - EXIT
+          evidence_json="${accepted_dir}/agent-harbor-production-webui-pages-evidence.json"
+          evidence_sha256="${evidence_json}.sha256"
           deployment_id="$(jq -r '.cloudflare.deployment_id' "$evidence_json")"
           {
             printf 'deployment-id=%s\n' "$deployment_id"
@@ -327,13 +639,12 @@ jobs:
             printf -- "- Sanitized evidence SHA-256: \`%s\`\n" "$evidence_digest"
           } >>"$GITHUB_STEP_SUMMARY"
 
-      - name: Upload sanitized recovered deployment evidence
+      - name: Upload sanitized recovery diagnostic and accepted evidence
+        if: ${{ always() && steps.capture.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: production-webui-pages-evidence-deploy-run-33068640725-attempt-1-recovery-o3
-          path: |
-            ${{ steps.capture.outputs.evidence-json }}
-            ${{ steps.capture.outputs.evidence-sha256-file }}
+          name: production-webui-pages-diagnostic-deploy-run-33068640725-attempt-1-recovery-o4
+          path: ${{ runner.temp }}/agent-harbor-production-webui-pages-recovery-o4/
           if-no-files-found: error
           retention-days: 90
 
