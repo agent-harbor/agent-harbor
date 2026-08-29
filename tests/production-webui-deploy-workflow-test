@@ -16,18 +16,8 @@ fail() {
 
 {
   printf 'workflow=%s\nreusable=%s\n' "$workflow" "$reusable"
-
-  grep -F "production_webui:" "$workflow"
-  grep -F "deployment_branch: \${{ inputs.production_webui && 'main' || '' }}" "$workflow"
-  grep -F "if: \${{ !inputs.production_webui }}" "$workflow"
-  test "$(grep -Fc "if: \${{ !inputs.production_webui }}" "$workflow")" -eq 3
-  test "$(grep -Fc "deployment_branch:" "$workflow")" -eq 1
-
-  grep -F "deployment_branch:" "$reusable"
-  grep -F "default: ''" "$reusable"
-  grep -F -- "--branch=\${{ inputs.deployment_branch || github.head_ref || github.ref_name }}" "$reusable"
-
-  actionlint -ignore 'label ".+" is unknown' "$workflow" "$reusable"
+  python3 "${root}/tests/production_webui_deploy_workflow_contract.py" "$workflow" "$reusable" &&
+    actionlint -ignore 'label ".+" is unknown' "$workflow" "$reusable"
 } >"$log_file" 2>&1 || fail
 
-printf 'ok: production WebUI deployment remains explicit and WebUI-only\n'
+printf 'ok: production WebUI CSR deployment emits strict immutable evidence\n'

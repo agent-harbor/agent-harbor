@@ -10,7 +10,72 @@ Refactor the WebUI to follow the TUI's proven MVVM architecture pattern:
 - All async operations use Effect.ts for deterministic testing with fake time
 - Consolidated state management with single source of truth
 
-* Current Status: MV03 CORE COOKIE AUTH COMPATIBILITY STRICTLY VERIFIED - NOT DEPLOYED
+* Current Status: MV03 COMPATIBILITY STATIC CSR PUBLICATION PREPARED - NOT DEPLOYED
+
+* MV03 Compatibility Static CSR Publication Boundary (2026-08-29)
+
+** Scope and provenance
+- Exact parent: =7a52515ede175de56277e38bc9b60da3836effb9=, the narrowly
+  reviewed server-compatible WebUI/cookie-auth line. This publication boundary
+  does not absorb current product =main= or =dev=.
+- The deployed server compatibility target remains
+  =f0e8adc90262ffea87f5b1e27321dede2f42d5c6= with platform pin
+  =50027373a4382de81f6175c6ec12164fa65b7750=.
+- This milestone is only a source-side, manually dispatched static-CSR
+  publication and immutable-evidence mechanism. It contains no server,
+  platform, runtime, database, Terraform, NixOS-module, signed-context,
+  serving-DSN, team-schema, or organization-schema change.
+
+** Implemented
+- [X] Keep the ordinary WebUI deployment on =just webui-build= and
+  =webui/app/dist=, while =workflow_dispatch= with the existing explicit
+  =production_webui=true= input alone selects =just webui-build-csr=,
+  =webui/app/dist/client=, and the Cloudflare Pages =main= branch.
+- [X] Run one pinned Wrangler 3.90.0 Pages deployment, capture its local JSONL
+  output directly, require exactly the version-bound session plus one mutually
+  consistent brief/detailed deployment pair, and reject extra or ambiguous
+  records. The recorded Wrangler command must bind the same path, project,
+  branch, and commit before project, production branch, environment, commit,
+  UUID, deployment URL, and optional alias relationships are accepted. Only
+  validated sanitized fields are exposed; no second Cloudflare query or
+  expanded secret/permission surface is added.
+- [X] After a successful production dispatch only, bind the sanitized result to
+  the exact repository, workflow path, event, ref name, head SHA, explicit
+  production input, run ID, and run attempt. Emit compact key-sorted JSON and a
+  SHA-256 sidecar, then upload only those two files with an immutable action,
+  unique run-attempt identity, fail-on-missing behavior, and 90-day retention.
+- [X] Keep the docs, Storybook, website, and ordinary SSR WebUI build/target
+  inputs, production exclusions, pull-request comments, triggers, and post-CI
+  behavior unchanged while hardening their existing shared deployment owner.
+  No historical Pages recovery input, job, authorization, API query, or old run
+  is present.
+
+** Credential-free verification
+- [X] =tests/production-webui-deploy-workflow-test= passed, including
+  =actionlint= for both workflows.
+- [X] The semantic/executable contract rejected 40 source mutations. Its fake
+  Wrangler harness passed three positive result-parser cases and rejected 20
+  malformed, ambiguous, or mismatched results without network access. Its
+  evidence harness passed alias/no-alias cases and rejected 19 repository,
+  workflow, event, ref, SHA, run, input, deployment, project, environment,
+  branch, commit, and URL mutations.
+- [X] Python compilation, shell syntax validation, =actionlint=, and
+  =git diff --check= passed. Scoped =prek run --files= passed every applicable
+  hook on the five candidate files without skipping an applicable check.
+- [X] After initializing only the exact pinned platform submodule
+  =50027373a4382de81f6175c6ec12164fa65b7750=, the intended Nix-shell
+  =yarn install --immutable= completed and a fresh =just webui-build-csr=
+  passed. It restored both temporarily swapped source files and produced the
+  expected 395-file =webui/app/dist/client= artifact; generated and dependency
+  outputs remain ignored and are not part of this milestone.
+
+** Production boundary
+- This strictly reviewed source candidate has not been pushed, dispatched, or
+  deployed. Its source commit is not Cloudflare evidence and does not prove a
+  browser task or executor result.
+- The signed strict-review commit alone does not authorize a dispatch. Any later
+  production dispatch and its immutable artifact must be separately observed
+  and authorized by the production-infrastructure campaign.
 
 * MV03 Core Cookie Authentication Compatibility Port (2026-08-28)
 

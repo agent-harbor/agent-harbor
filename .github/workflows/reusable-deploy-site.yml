@@ -40,6 +40,24 @@ on:
       deployment-url:
         description: 'The URL of the deployed site'
         value: ${{ jobs.deploy-site.outputs.deployment-url }}
+      pages-deployment-id:
+        description: 'The immutable Cloudflare Pages deployment identifier'
+        value: ${{ jobs.deploy-site.outputs.pages-deployment-id }}
+      pages-deployment-alias-url:
+        description: 'The Cloudflare Pages deployment alias URL, when present'
+        value: ${{ jobs.deploy-site.outputs.pages-deployment-alias-url }}
+      pages-environment:
+        description: 'The Cloudflare Pages deployment environment'
+        value: ${{ jobs.deploy-site.outputs.pages-environment }}
+      pages-project:
+        description: 'The validated Cloudflare Pages project name'
+        value: ${{ jobs.deploy-site.outputs.pages-project }}
+      pages-deployment-branch:
+        description: 'The branch passed to and validated against the Pages deployment'
+        value: ${{ jobs.deploy-site.outputs.pages-deployment-branch }}
+      pages-deployment-commit:
+        description: 'The commit returned by the Pages deployment'
+        value: ${{ jobs.deploy-site.outputs.pages-deployment-commit }}
 
 jobs:
   deploy-site:
@@ -47,6 +65,12 @@ jobs:
     timeout-minutes: 10
     outputs:
       deployment-url: ${{ steps.deploy-site.outputs.deployment-url }}
+      pages-deployment-id: ${{ steps.deploy-site.outputs.pages-deployment-id }}
+      pages-deployment-alias-url: ${{ steps.deploy-site.outputs.pages-deployment-alias-url }}
+      pages-environment: ${{ steps.deploy-site.outputs.pages-environment }}
+      pages-project: ${{ steps.deploy-site.outputs.pages-project }}
+      pages-deployment-branch: ${{ steps.deploy-site.outputs.pages-deployment-branch }}
+      pages-deployment-commit: ${{ steps.deploy-site.outputs.pages-deployment-commit }}
 
     steps:
       - uses: actions/checkout@v5
@@ -72,8 +96,126 @@ jobs:
 
       - name: Deploy ${{ inputs.label }} to Cloudflare Pages
         id: deploy-site
-        uses: cloudflare/wrangler-action@v3
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy ${{ inputs.dist_path }} --project-name=${{ inputs.cf_project }} --branch=${{ inputs.deployment_branch || github.head_ref || github.ref_name }} --commit-hash=${{ github.sha }}
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          DIST_PATH: ${{ inputs.dist_path }}
+          CF_PROJECT: ${{ inputs.cf_project }}
+          DEPLOYMENT_BRANCH: ${{ inputs.deployment_branch || github.head_ref || github.ref_name }}
+          DEPLOYMENT_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          raw_result="$(mktemp "${RUNNER_TEMP}/wrangler-pages-result.XXXXXX.jsonl")"
+          sanitized_result="$(mktemp "${RUNNER_TEMP}/wrangler-pages-sanitized.XXXXXX.json")"
+          cleanup() {
+            rm -f -- "$raw_result" "$sanitized_result"
+          }
+          trap cleanup EXIT
+
+          test -n "$CLOUDFLARE_API_TOKEN"
+          [[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[0-9a-f]{32}$ ]]
+          [[ "$CF_PROJECT" =~ ^[a-z0-9][a-z0-9-]*$ ]]
+          [[ "$DEPLOYMENT_BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]
+          [[ "$DEPLOYMENT_BRANCH" != *..* ]]
+          [[ "$DEPLOYMENT_BRANCH" != */ ]]
+          [[ "$DEPLOYMENT_BRANCH" != *//* ]]
+          [[ "$DEPLOYMENT_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          test -d "$DIST_PATH"
+
+          export WRANGLER_OUTPUT_FILE_PATH="$raw_result"
+          yarn dlx wrangler@3.90.0 pages deploy "$DIST_PATH" \
+            --project-name="$CF_PROJECT" \
+            --branch="$DEPLOYMENT_BRANCH" \
+            --commit-hash="$DEPLOYMENT_COMMIT"
+          test -s "$raw_result"
+
+          expected_environment=preview
+          if [[ "$DEPLOYMENT_BRANCH" = main ]]; then
+            expected_environment=production
+          fi
+
+          jq -e -S -c -s \
+            --arg project "$CF_PROJECT" \
+            --arg environment "$expected_environment" \
+            --arg branch "$DEPLOYMENT_BRANCH" \
+            --arg commit "$DEPLOYMENT_COMMIT" \
+            --arg dist "$DIST_PATH" '
+              [.[] | select(.version == 1 and .type == "wrangler-session")] as $sessions |
+              [.[] | select(.version == 1 and .type == "pages-deploy")] as $brief |
+              [.[] | select(.version == 1 and .type == "pages-deploy-detailed")] as $detailed |
+              if
+                length != 3 or
+                ($sessions | length) != 1 or
+                ($brief | length) != 1 or
+                ($detailed | length) != 1
+              then
+                error("Wrangler must publish exactly one session, brief, and detailed Pages result")
+              else
+                $sessions[0] as $session |
+                $detailed[0] as $deployment |
+                if (
+                  $session.wrangler_version != "3.90.0" or
+                  $session.command_line_args != [
+                    "pages",
+                    "deploy",
+                    $dist,
+                    "--project-name=\($project)",
+                    "--branch=\($branch)",
+                    "--commit-hash=\($commit)"
+                  ] or
+                  $deployment.pages_project != $project or
+                  $deployment.environment != $environment or
+                  $deployment.production_branch != "main" or
+                  $deployment.deployment_trigger.metadata.commit_hash != $commit or
+                  $brief[0].pages_project != $deployment.pages_project or
+                  $brief[0].deployment_id != $deployment.deployment_id or
+                  $brief[0].url != $deployment.url
+                ) then
+                  error("Wrangler Pages result does not match the requested deployment")
+                else
+                  {
+                    deployment_id: $deployment.deployment_id,
+                    url: $deployment.url,
+                    alias_url: ($deployment.alias // ""),
+                    environment: $deployment.environment,
+                    project_name: $deployment.pages_project,
+                    production_branch: $deployment.production_branch,
+                    commit_hash: $deployment.deployment_trigger.metadata.commit_hash
+                  }
+                end
+              end
+            ' "$raw_result" >"$sanitized_result"
+
+          deployment_id="$(jq -er '.deployment_id' "$sanitized_result")"
+          deployment_url="$(jq -er '.url' "$sanitized_result")"
+          deployment_alias_url="$(jq -er '.alias_url' "$sanitized_result")"
+          pages_environment="$(jq -er '.environment' "$sanitized_result")"
+          pages_project="$(jq -er '.project_name' "$sanitized_result")"
+          pages_branch="$(jq -er '.production_branch' "$sanitized_result")"
+          pages_commit="$(jq -er '.commit_hash' "$sanitized_result")"
+
+          [[ "$deployment_id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
+          [[ "$deployment_url" =~ ^https://[0-9a-f]{8}\.${CF_PROJECT}\.pages\.dev$ ]]
+          if [[ -n "$deployment_alias_url" ]]; then
+            [[ "$deployment_alias_url" =~ ^https://[a-z0-9-]+\.${CF_PROJECT}\.pages\.dev$ ]]
+            if [[ "$pages_environment" = production ]]; then
+              test "$deployment_alias_url" = "https://main.${CF_PROJECT}.pages.dev"
+            fi
+          fi
+          test "$pages_environment" = "$expected_environment"
+          test "$pages_project" = "$CF_PROJECT"
+          test "$pages_branch" = main
+          test "$pages_commit" = "$DEPLOYMENT_COMMIT"
+
+          {
+            printf 'deployment-url=%s\n' "$deployment_url"
+            printf 'pages-deployment-id=%s\n' "$deployment_id"
+            printf 'pages-deployment-alias-url=%s\n' "$deployment_alias_url"
+            printf 'pages-environment=%s\n' "$pages_environment"
+            printf 'pages-project=%s\n' "$pages_project"
+            printf 'pages-deployment-branch=%s\n' "$DEPLOYMENT_BRANCH"
+            printf 'pages-deployment-commit=%s\n' "$pages_commit"
+          } >>"$GITHUB_OUTPUT"

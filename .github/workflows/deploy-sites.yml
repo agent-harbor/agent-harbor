@@ -54,8 +54,8 @@ jobs:
     with:
       label: WebUI
       cf_project: agent-harbor-webui
-      build_command: just webui-build
-      dist_path: webui/app/dist
+      build_command: ${{ inputs.production_webui && 'just webui-build-csr' || 'just webui-build' }}
+      dist_path: ${{ inputs.production_webui && 'webui/app/dist/client' || 'webui/app/dist' }}
       deployment_branch: ${{ inputs.production_webui && 'main' || '' }}
     permissions:
       contents: read
@@ -104,6 +104,118 @@ jobs:
       NEXT_PUBLIC_WORKER_URL: ${{ secrets.NEXT_PUBLIC_WORKER_URL }}
       NEXT_PUBLIC_API_KEY: ${{ secrets.NEXT_PUBLIC_API_KEY }}
       NEXT_PUBLIC_GA_ID: ${{ secrets.NEXT_PUBLIC_GA_ID }}
+
+  record-production-webui-deployment-evidence:
+    name: Record production WebUI deployment evidence
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' &&
+          inputs.production_webui == true &&
+          needs.deploy-webui.result == 'success' }}
+    needs: [deploy-webui]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+    steps:
+      - name: Create sanitized production deployment evidence
+        id: production-evidence
+        shell: bash
+        env:
+          DEPLOYMENT_ID: ${{ needs.deploy-webui.outputs.pages-deployment-id }}
+          DEPLOYMENT_URL: ${{ needs.deploy-webui.outputs.deployment-url }}
+          DEPLOYMENT_ALIAS_URL: ${{ needs.deploy-webui.outputs.pages-deployment-alias-url }}
+          PAGES_ENVIRONMENT: ${{ needs.deploy-webui.outputs.pages-environment }}
+          PAGES_PROJECT: ${{ needs.deploy-webui.outputs.pages-project }}
+          DEPLOYMENT_BRANCH: ${{ needs.deploy-webui.outputs.pages-deployment-branch }}
+          DEPLOYMENT_COMMIT: ${{ needs.deploy-webui.outputs.pages-deployment-commit }}
+          PRODUCTION_WEBUI: ${{ inputs.production_webui }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          evidence_json="${RUNNER_TEMP}/agent-harbor-production-webui-pages-evidence.json"
+          evidence_sha256="${evidence_json}.sha256"
+
+          test "$GITHUB_REPOSITORY" = "agent-harbor/agent-harbor"
+          test "$GITHUB_WORKFLOW" = "Deploy sites"
+          test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
+          [[ "$GITHUB_REF_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]
+          [[ "$GITHUB_REF_NAME" != *..* ]]
+          [[ "$GITHUB_REF_NAME" != */ ]]
+          [[ "$GITHUB_REF_NAME" != *//* ]]
+          test "$GITHUB_REF" = "refs/heads/${GITHUB_REF_NAME}"
+          test "$GITHUB_WORKFLOW_REF" = "${GITHUB_REPOSITORY}/.github/workflows/deploy-sites.yml@${GITHUB_REF}"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          test "$PRODUCTION_WEBUI" = "true"
+
+          [[ "$DEPLOYMENT_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
+          [[ "$DEPLOYMENT_URL" =~ ^https://[0-9a-f]{8}\.agent-harbor-webui\.pages\.dev$ ]]
+          if [[ -n "$DEPLOYMENT_ALIAS_URL" ]]; then
+            test "$DEPLOYMENT_ALIAS_URL" = "https://main.agent-harbor-webui.pages.dev"
+          fi
+          test "$PAGES_PROJECT" = "agent-harbor-webui"
+          test "$PAGES_ENVIRONMENT" = "production"
+          test "$DEPLOYMENT_BRANCH" = "main"
+          test "$DEPLOYMENT_COMMIT" = "$GITHUB_SHA"
+
+          jq -S -c -n \
+            --arg repository "$GITHUB_REPOSITORY" \
+            --arg workflow ".github/workflows/deploy-sites.yml" \
+            --arg event "$GITHUB_EVENT_NAME" \
+            --arg ref_name "$GITHUB_REF_NAME" \
+            --arg head_sha "$GITHUB_SHA" \
+            --argjson run_id "$GITHUB_RUN_ID" \
+            --argjson run_attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg deployment_id "$DEPLOYMENT_ID" \
+            --arg project_name "$PAGES_PROJECT" \
+            --arg environment "$PAGES_ENVIRONMENT" \
+            --arg branch "$DEPLOYMENT_BRANCH" \
+            --arg commit_hash "$DEPLOYMENT_COMMIT" \
+            --arg url "$DEPLOYMENT_URL" \
+            --arg alias_url "$DEPLOYMENT_ALIAS_URL" \
+            '{
+              schema: "agent-harbor-production-webui-pages-deployment-evidence-v1",
+              github: {
+                repository: $repository,
+                workflow: $workflow,
+                event: $event,
+                ref_name: $ref_name,
+                head_sha: $head_sha,
+                production_webui: true,
+                run_id: $run_id,
+                run_attempt: $run_attempt
+              },
+              cloudflare: {
+                deployment_id: $deployment_id,
+                project_name: $project_name,
+                environment: $environment,
+                branch: $branch,
+                commit_hash: $commit_hash,
+                url: $url,
+                alias_url: (if $alias_url == "" then null else $alias_url end)
+              }
+            }' >"$evidence_json"
+
+          evidence_digest="$(sha256sum "$evidence_json" | cut -d ' ' -f 1)"
+          [[ "$evidence_digest" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$evidence_digest" "$(basename "$evidence_json")" >"$evidence_sha256"
+          {
+            printf 'evidence-json=%s\n' "$evidence_json"
+            printf 'evidence-sha256-file=%s\n' "$evidence_sha256"
+            printf 'evidence-sha256=%s\n' "$evidence_digest"
+          } >>"$GITHUB_OUTPUT"
+
+      - name: Upload sanitized production deployment evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: production-webui-pages-evidence-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ steps.production-evidence.outputs.evidence-json }}
+            ${{ steps.production-evidence.outputs.evidence-sha256-file }}
+          if-no-files-found: error
+          retention-days: 90
 
   # Note: Install script deployment has been moved to nix-ci.yml
 
