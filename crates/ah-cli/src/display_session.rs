@@ -149,6 +149,9 @@ pub(crate) struct DisplaySession {
     /// The compositor child process (only on Linux when we launched one).
     #[cfg(target_os = "linux")]
     compositor: Option<Child>,
+    /// The bundled sway config, retained so runtime config reloads keep working.
+    #[cfg(target_os = "linux")]
+    sway_config: Option<crate::headless_sway::MaterializedSwayConfig>,
     /// The WAYLAND_DISPLAY socket name to set on child processes.
     #[cfg(target_os = "linux")]
     wayland_display: Option<String>,
@@ -217,6 +220,7 @@ impl DisplaySession {
     pub(crate) fn for_test_wayland(socket: impl Into<String>) -> Self {
         Self {
             compositor: None,
+            sway_config: None,
             wayland_display: Some(socket.into()),
         }
     }
@@ -227,6 +231,7 @@ impl DisplaySession {
     pub(crate) fn detached_child_env(&self) -> Self {
         Self {
             compositor: None,
+            sway_config: None,
             wayland_display: self.wayland_display.clone(),
         }
     }
@@ -339,6 +344,7 @@ impl DisplaySession {
                 std::env::var("WAYLAND_DISPLAY").ok().filter(|value| !value.is_empty());
             return Ok(Self {
                 compositor: None,
+                sway_config: None,
                 wayland_display,
             });
         }
@@ -357,21 +363,28 @@ impl DisplaySession {
         // also supports virtual output management and has an active render
         // loop required for video capture. Fall back to weston if sway is
         // not available.
-        let (compositor, socket_name) = Self::try_launch_sway(&runtime_dir, &session_id)
-            .or_else(|e| {
-                debug!(error = %e, "Sway not available, trying weston");
-                let weston_socket = format!("{}-wl", session_id);
-                Self::try_launch_weston(&runtime_dir, &weston_socket)
-                    .map(|child| (child, weston_socket))
-            })
-            .with_context(|| {
-                "Failed to launch a Wayland compositor for headless automation.\n\n\
+        let (compositor, socket_name, sway_config) =
+            Self::try_launch_sway(&runtime_dir, &session_id)
+                .map(|(child, socket, config)| (child, socket, Some(config)))
+                .or_else(|e| {
+                    debug!(error = %e, "Sway not available, trying weston");
+                    let weston_socket = format!("{}-wl", session_id);
+                    Self::try_launch_weston(&runtime_dir, &weston_socket)
+                        .map(|child| (child, weston_socket, None))
+                })
+                .with_context(|| {
+                    "Failed to launch a Wayland compositor for headless automation.\n\n\
                      Install sway or weston, or run from within a desktop session.\n\
                      In a nix devshell, these are already available."
-            })?;
+                })?;
 
         // Wait for the compositor to create its socket
         let socket_path = std::path::Path::new(&runtime_dir).join(&socket_name);
+        let session = Self {
+            compositor: Some(compositor),
+            sway_config,
+            wayland_display: Some(socket_name.clone()),
+        };
         Self::wait_for_socket(&socket_path)?;
 
         debug!(
@@ -379,10 +392,7 @@ impl DisplaySession {
             "Nested Wayland compositor ready"
         );
 
-        Ok(Self {
-            compositor: Some(compositor),
-            wayland_display: Some(socket_name),
-        })
+        Ok(session)
     }
 
     #[cfg(target_os = "linux")]
@@ -437,9 +447,12 @@ impl DisplaySession {
     /// snapshot existing sockets before launch and detect the new one
     /// after sway starts (same approach as `wayland-run-test.sh`).
     #[cfg(target_os = "linux")]
-    fn try_launch_sway(runtime_dir: &str, session_id: &str) -> Result<(Child, String)> {
-        // Locate the sway config shipped with the project
-        let sway_config = Self::find_sway_config();
+    fn try_launch_sway(
+        runtime_dir: &str,
+        session_id: &str,
+    ) -> Result<(Child, String, crate::headless_sway::MaterializedSwayConfig)> {
+        let sway_config =
+            crate::headless_sway::materialize_sway_config(std::path::Path::new(runtime_dir))?;
 
         // Snapshot the *live* wayland-* sockets before launch. We deliberately
         // ignore dead leftover sockets: sway auto-assigns the lowest free
@@ -460,9 +473,7 @@ impl DisplaySession {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
-        if let Some(ref config_path) = sway_config {
-            cmd.arg("-c").arg(config_path);
-        }
+        cmd.arg("-c").arg(sway_config.path());
 
         let mut child = cmd.spawn().context("Failed to spawn sway")?;
 
@@ -502,7 +513,7 @@ impl DisplaySession {
         // not fatal if it fails.
         Self::configure_key_repeat(&format!("{runtime_dir}/{session_id}-ipc"));
 
-        Ok((child, socket_name))
+        Ok((child, socket_name, sway_config))
     }
 
     /// Tune server-side keyboard auto-repeat on the nested sway compositor for
@@ -531,23 +542,6 @@ impl DisplaySession {
             }
         }
         debug!("Configured server-side key repeat (delay 600ms, rate 25/s) on nested compositor");
-    }
-
-    /// Find the sway headless config shipped in the project's nix/ directory.
-    #[cfg(target_os = "linux")]
-    fn find_sway_config() -> Option<std::path::PathBuf> {
-        // Try relative to the executable (works in dev and installed layouts)
-        if let Ok(exe) = std::env::current_exe() {
-            // Dev layout: target/debug/ah -> project_root/nix/sway-headless.conf
-            for ancestor in exe.ancestors().skip(1) {
-                let candidate = ancestor.join("nix/sway-headless.conf");
-                if candidate.exists() {
-                    return Some(candidate);
-                }
-            }
-        }
-        // If not found, sway will use its default config (which may be fine)
-        None
     }
 
     /// List existing wayland-* socket names in the runtime directory.
@@ -669,10 +663,13 @@ pub(crate) fn has_usable_gpu() -> bool {
 impl Drop for DisplaySession {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
-        if let Some(ref mut compositor) = self.compositor {
-            debug!("Shutting down nested Wayland compositor");
-            let _ = compositor.kill();
-            let _ = compositor.wait();
+        {
+            if let Some(ref mut compositor) = self.compositor {
+                debug!("Shutting down nested Wayland compositor");
+                let _ = compositor.kill();
+                let _ = compositor.wait();
+            }
+            self.sway_config.take();
         }
     }
 }

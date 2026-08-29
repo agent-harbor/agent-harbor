@@ -131,6 +131,7 @@
         # ../rust-toolchain.toml
         ../clippy.toml
         ../rustfmt.toml
+        ../nix/sway-headless.conf
         ../src
         ../assets
         ../resources
