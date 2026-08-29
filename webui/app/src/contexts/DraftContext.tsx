@@ -17,6 +17,7 @@ import {
 
 import type { DraftTask, DraftCreate, DraftUpdate, CreateTaskRequest } from '../lib/api';
 import { apiClient } from '../lib/api';
+import { createRepositoryFreeDraft } from '../lib/draft-defaults';
 import { useFocus } from './FocusContext';
 import { useDraftPromptAutoSave } from '../components/task-feed/draft/useDraftPromptAutoSave';
 import type { AgentSelection } from '../components/task-feed/draft/ModelMultiSelect';
@@ -39,11 +40,7 @@ import { Effect } from 'effect';
 
 const createFallbackDraft = (): DraftTask => ({
   id: 'local-draft-new',
-  prompt: '',
-  repo: { mode: 'git', url: '', branch: 'main' },
-  agents: [],
-  runtime: { type: 'devcontainer' },
-  delivery: { mode: 'pr' },
+  ...createRepositoryFreeDraft(),
   createdAt: new Date().toISOString(),
   updatedAt: new Date().toISOString(),
 });

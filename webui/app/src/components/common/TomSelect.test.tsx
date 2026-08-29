@@ -181,4 +181,53 @@ describe('TomSelectComponent public dropdown toggle', () => {
       'true',
     );
   });
+
+  it('preserves typed option identity for asynchronously injected selections', () => {
+    const onSelect = vi.fn<(repository: Repository | null) => void>();
+
+    render(() => (
+      <TomSelectComponent
+        id="repository-injected-option-test"
+        items={repositories}
+        selectedItem={noRepository}
+        onSelect={onSelect}
+        getDisplayText={repository => repository.name}
+        getKey={repository => repository.id}
+        placeholder="Repository"
+      />
+    ));
+
+    const select = document.querySelector<HTMLSelectElement>('#repository-injected-option-test')!;
+    const instance = (
+      select as HTMLSelectElement & {
+        tomselect: {
+          options: Record<string, { item?: Repository }>;
+          addOption: (option: { value: string; text: string; item: Repository }) => void;
+          getOption: (value: string) => HTMLElement | null;
+          open: () => void;
+          refreshOptions: (triggerDropdown?: boolean) => void;
+        };
+      }
+    ).tomselect;
+
+    expect(instance.options[repositoryOne.id]?.item).toBe(repositoryOne);
+
+    const injectedRepository: Repository = {
+      id: 'repo-async',
+      name: 'Asynchronously loaded repository',
+    };
+    instance.addOption({
+      value: injectedRepository.id,
+      text: injectedRepository.name,
+      item: injectedRepository,
+    });
+    instance.refreshOptions(false);
+    instance.open();
+
+    fireEvent.click(instance.getOption(injectedRepository.id)!);
+
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onSelect).toHaveBeenLastCalledWith(injectedRepository);
+    expect(onSelect).not.toHaveBeenCalledWith(null);
+  });
 });

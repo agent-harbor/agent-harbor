@@ -30,12 +30,31 @@ import { Footer } from '../Footer';
 import { DraftContext } from '~/contexts/DraftContext';
 import { FocusContext } from '~/contexts/FocusContext';
 import { TokenUsageContext } from '~/contexts/TokenUsageContext';
+import type { DraftCreate } from '~/lib/api';
 import type { JSX } from 'solid-js';
 import { createSignal } from 'solid-js';
 
 interface RenderOpts {
   platform?: 'MacIntel' | 'Win32' | 'Linux x86_64';
 }
+
+const canonicalRepositoryFreeDraft: DraftCreate = {
+  prompt: '',
+  repo: { mode: 'none' },
+  agents: [],
+  runtime: { type: 'local' },
+  delivery: { mode: 'patch' },
+};
+
+const expectCanonicalRepositoryFreeDraft = (createDraft: ReturnType<typeof vi.fn>) => {
+  expect(createDraft).toHaveBeenCalledTimes(1);
+
+  const request = createDraft.mock.calls[0]?.[0] as DraftCreate | undefined;
+  expect(request).toStrictEqual(canonicalRepositoryFreeDraft);
+  expect(request?.repo).not.toStrictEqual({ mode: 'git', url: '', branch: 'main' });
+  expect(request?.runtime).not.toStrictEqual({ type: 'devcontainer' });
+  expect(request?.delivery).not.toStrictEqual({ mode: 'pr' });
+};
 
 function renderFooter(
   createDraft: (...args: unknown[]) => Promise<unknown>,
@@ -118,7 +137,7 @@ describe('Footer keyboard shortcuts', () => {
 
     fireEvent.keyDown(window, { key: 'n', ctrlKey: true });
 
-    expect(createDraft).toHaveBeenCalledTimes(1);
+    expectCanonicalRepositoryFreeDraft(createDraft);
   });
 
   it('test_footer_new_task_keyboard_shortcut_cmd_n_mac', async () => {
@@ -128,7 +147,16 @@ describe('Footer keyboard shortcuts', () => {
     // Cmd is delivered as metaKey on macOS.
     fireEvent.keyDown(window, { key: 'n', metaKey: true });
 
-    expect(createDraft).toHaveBeenCalledTimes(1);
+    expectCanonicalRepositoryFreeDraft(createDraft);
+  });
+
+  it('creates the canonical repository-free draft from the public button', () => {
+    const createDraft = vi.fn().mockResolvedValue({ id: 'draft-from-button' });
+    renderFooter(createDraft, { platform: 'Linux x86_64' });
+
+    fireEvent.click(screen.getByRole('button', { name: 'New draft task (Ctrl+N)' }));
+
+    expectCanonicalRepositoryFreeDraft(createDraft);
   });
 
   it('test_footer_new_task_keyboard_shortcut_ignored_when_editable_target_focused', async () => {

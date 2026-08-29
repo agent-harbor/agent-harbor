@@ -22,6 +22,7 @@ import { useLocation } from '@solidjs/router';
 import { useDrafts } from '../../contexts/DraftContext';
 import { useFocus } from '../../contexts/FocusContext';
 import { useTokenUsageContext } from '../../contexts/TokenUsageContext';
+import { createRepositoryFreeDraft } from '../../lib/draft-defaults';
 
 export const Footer = () => {
   const { createDraft } = useDrafts();
@@ -73,13 +74,7 @@ export const Footer = () => {
       console.log('[Footer] New Task button clicked');
     }
 
-    const created = await createDraft({
-      prompt: '',
-      repo: { mode: 'git', url: '', branch: 'main' },
-      agents: [],
-      runtime: { type: 'devcontainer' },
-      delivery: { mode: 'pr' },
-    });
+    const created = await createDraft(createRepositoryFreeDraft());
 
     if (!import.meta.env.PROD) {
       console.log('[Footer] Draft creation result:', created);

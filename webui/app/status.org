@@ -10,7 +10,101 @@ Refactor the WebUI to follow the TUI's proven MVVM architecture pattern:
 - All async operations use Effect.ts for deterministic testing with fake time
 - Consolidated state management with single source of truth
 
-* Current Status: MV03 COMPATIBILITY STATIC CSR PUBLICATION PREPARED - NOT DEPLOYED
+* Current Status: MV03 O8 REPOSITORY-FREE DRAFT BOOTSTRAP CORRECTION PREPARED - NOT DEPLOYED
+
+* MV03 O8 Repository-Free Draft Bootstrap Correction (2026-08-29)
+
+** Scope and provenance
+- Exact base: deployed compatibility Pages candidate
+  =5e0fbace910451b4803fa296a5fa83912c95f5d9= (tree
+  =71be82bb2c24536044510af5645660af2cc5163e=), retaining platform pin
+  =50027373a4382de81f6175c6ec12164fa65b7750= and deployed server
+  compatibility target =f0e8adc90262ffea87f5b1e27321dede2f42d5c6=.
+- Product =main= commit =0d3a9a45f054adb24bd5ab9630a9787f52c2024d=
+  independently established the same =none=/local/patch defaults. This
+  compatibility change is a narrow behavior port with stronger regression
+  coverage, not a new draft contract and not a product-line merge.
+- Infra BYO O8 run =33243984545= attempt =1=, job =99078113186=, at infra
+  live =09e4a672e89dcccce07e8ef420c03575e45aea8d= enrolled and established
+  executor heartbeat for tenant =0d2e098d-cbf8-4899-a8ed-d01a0aaae9df=.
+- Its browser loaded =/= with HTTP 200 and the task feed, then New draft sent
+  =POST /api/v1/drafts= and received HTTP 422. The smoke subsequently timed out
+  waiting for the exact repository-free selector state because no durable draft
+  had been created.
+
+** Implemented
+- [X] Make both the user-facing New draft action and the stable synthetic
+  empty-state card use one canonical incomplete request: empty prompt and
+  agents, repository mode =none=, local runtime, and patch delivery.
+- [X] Keep failed creation non-durable: an API failure returns =null=, reports the
+  error, emits no created event or change notification, and does not insert a
+  fake draft into the durable store.
+- [X] Add active component coverage for the public button, Ctrl+N, and Cmd+N
+  paths, requiring the complete repository-free payload and rejecting the old
+  empty-Git/devcontainer/PR defaults.
+- [X] Add active DraftContext coverage requiring the exact repository-free
+  synthetic selection before and after store resolution, without a create
+  request, plus an HTTP-422-shaped rejected create that remains a visible
+  failure without optimistic durability.
+- [X] Strengthen the existing zero-retry real-browser model/task contract to
+  click the public New task action, require its exact successful draft POST and
+  durable response, and continue through the existing exact Codex task POST;
+  it no longer seeds the draft through Playwright's API client.
+- [X] Add active source contracts that reject API-client draft seeding, weak
+  draft-request/cardinality checks, helper bypasses, and incomplete click,
+  Ctrl+N, or Cmd+N assertions.
+- [X] Make asynchronous TomSelect repository and branch options preserve their
+  typed identities when selected. The browser compatibility fixture now
+  proves exact durable repository and branch updates rather than display-only
+  option text.
+
+** Credential-free verification
+- [X] Five focused Vitest files passed 19/19 active tests without skips,
+  ignores, or retries, including the canonical entrypoint/source contracts and
+  typed controlled/asynchronous TomSelect option identity.
+- [X] The complete active Vitest suite passed 6,425/6,425 tests across 228/228
+  files with no new skips or ignored tests.
+- [X] =just webui-type-check= prerequisites built all three shared libraries,
+  and the direct final WebUI TypeScript type-check passed. =just webui-lint=
+  passed both the app and E2E suites.
+- [X] Prettier's explicit check passed all 11 changed TypeScript/TSX files.
+- [X] =just webui-test tests/model-selection-task-payload.spec.ts --retries=0=
+  passed 1/1. It exercised the public New task click, exact successful draft
+  POST and response, exact Codex task POST, durable draft deletion, and cleanup
+  status with retries disabled.
+- [X] =just webui-test tests/tom-select-components.spec.ts --retries=0=
+  completed with 17/17 active tests passing and all 17 pre-existing conditional
+  skips unchanged. Repository and branch selections were durably persisted
+  through exact PUT contracts.
+- [X] The broad 235-test browser run initially recorded 150 passes, 20 failures,
+  four timeouts, and 61 pre-existing skips. Fourteen failures were the known M14
+  visual baselines. Of the ten non-visual failures, all TomSelect cases and the
+  transient M10, M13, and Admin cases passed on zero-retry isolation.
+- [X] A warm zero-retry isolation of the remaining five files completed 12/16
+  tests passing, two failing, and two pre-existing skips. M10, M13, and all
+  active Admin cases passed; only unrelated M17 task-details visibility and M66
+  ah-browser timeout failures remained.
+- [X] Both remaining signatures reproduce from a clean worktree at the exact
+  base commit, tree, and platform pin: M17 cannot find =task-details= after its
+  task navigation, and M66 exits after its 360-second child-process timeout
+  with empty stdout/stderr. They are base regressions, not accepted weakening
+  or newly introduced behavior.
+- [X] Fourteen hostile mutations were rejected and cleanly restored, including
+  old draft defaults, helper bypasses, weakened shortcut/cardinality/body
+  assertions, optimistic 422 durability, API seeding, and loss of typed
+  controlled or asynchronous TomSelect option identity.
+- [X] =just webui-build-csr= passed, producing the reported 395-file, 199-K
+  static CSR output expected by the compatibility publication path.
+- [X] =git diff --check= passed for tracked changes, and the untracked new
+  source files passed explicit no-index whitespace checks. Generated tracked
+  REST-client outputs produced by prerequisite builds were restored to the
+  exact base; no generated output is included.
+
+** Production boundary
+- This is a source-only correction. O8 is consumed: this change authorizes no
+  O8 rerun, new production dispatch, deployment, infrastructure mutation, or
+  lifecycle/readiness claim. A separately reviewed and explicitly authorized
+  fresh ordinal is required for any later production proof.
 
 * MV03 Compatibility Static CSR Publication Boundary (2026-08-29)
 
