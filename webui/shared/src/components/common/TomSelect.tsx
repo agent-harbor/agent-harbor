@@ -82,6 +82,7 @@ export const TomSelectComponent = <T,>(props: TomSelectProps<T>) => {
         text: displayText,
         normalizedText,
         searchTokens,
+        item,
       });
     });
 
@@ -136,7 +137,8 @@ export const TomSelectComponent = <T,>(props: TomSelectProps<T>) => {
         };
       },
       onChange: (value: string) => {
-        const item = props.items.find(item => props.getKey(item) === value);
+        const option = tomSelectInstance?.options[value] as { item?: T } | undefined;
+        const item = props.items.find(item => props.getKey(item) === value) ?? option?.item;
         props.onSelect(item || null);
       },
       onDropdownOpen: () => {

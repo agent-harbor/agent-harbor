@@ -17,10 +17,24 @@ import { MockServerClient, TestContext } from '../test-helpers/mock-server';
  * - Proper popup positioning and backdrop
  * - Smooth animations and user experience
  *
- * Mock setup: every test seeds a single draft via MockServerClient so the
- * dashboard renders [data-testid="draft-task-card"] — the draft card is
- * what mounts the TOM Select widgets the tests interact with.
+ * Setup: every test creates a canonical Git-backed draft through the current
+ * REST contract so the dashboard renders [data-testid="draft-task-card"] —
+ * the draft card is what mounts the TOM Select widgets the tests interact
+ * with. Repository-free fallback behavior is covered separately by the
+ * DraftContext initialization suite.
  */
+
+const gitDraftCreate = {
+  prompt: '',
+  repo: {
+    mode: 'git' as const,
+    url: 'https://github.com/test/repo',
+    branch: 'main',
+  },
+  agents: [{ type: 'opencode', version: 'latest', instances: 1 }],
+  runtime: { type: 'devcontainer' as const },
+  delivery: { mode: 'patch' as const },
+};
 
 function controlInput(selector: Locator): Locator {
   return selector.locator('.ts-control input[role="combobox"], .ts-control input').first();
@@ -39,7 +53,7 @@ function visibleDropdownContent(page: Page): Locator {
 
 async function seedSingleSelectOptions(
   selector: Locator,
-  options: Array<{ value: string; text: string; searchTokens?: string }>,
+  options: Array<{ value: string; text: string; searchTokens?: string; item: unknown }>,
 ): Promise<void> {
   await selector
     .locator('select')
@@ -48,7 +62,12 @@ async function seedSingleSelectOptions(
       const ts = (
         sel as HTMLSelectElement & {
           tomselect?: {
-            addOption: (opt: { value: string; text: string; searchTokens?: string }) => void;
+            addOption: (opt: {
+              value: string;
+              text: string;
+              searchTokens?: string;
+              item: unknown;
+            }) => void;
             clearOptions: () => void;
             focus: () => void;
             open: () => void;
@@ -69,40 +88,90 @@ async function seedSingleSelectOptions(
 
 async function seedRepositories(selector: Locator): Promise<void> {
   await seedSingleSelectOptions(selector, [
-    { value: 'repo-webui', text: 'agent-harbor-webui', searchTokens: 'agentharborwebui' },
-    { value: 'repo-core', text: 'agent-harbor-core', searchTokens: 'agentharborcore awcore' },
-    { value: 'repo-cli', text: 'agent-harbor-cli', searchTokens: 'agentharborcli' },
+    {
+      value: 'repo-webui',
+      text: 'agent-harbor-webui',
+      searchTokens: 'agentharborwebui',
+      item: {
+        id: 'repo-webui',
+        name: 'agent-harbor-webui',
+        mode: 'git',
+        url: 'https://github.com/agent-harbor/webui',
+        branch: 'main',
+      },
+    },
+    {
+      value: 'repo-core',
+      text: 'agent-harbor-core',
+      searchTokens: 'agentharborcore awcore',
+      item: {
+        id: 'repo-core',
+        name: 'agent-harbor-core',
+        mode: 'git',
+        url: 'https://github.com/agent-harbor/core',
+        branch: 'main',
+      },
+    },
+    {
+      value: 'repo-cli',
+      text: 'agent-harbor-cli',
+      searchTokens: 'agentharborcli',
+      item: {
+        id: 'repo-cli',
+        name: 'agent-harbor-cli',
+        mode: 'git',
+        url: 'https://github.com/agent-harbor/cli',
+        branch: 'main',
+      },
+    },
   ]);
 }
 
 async function seedBranches(selector: Locator): Promise<void> {
   await seedSingleSelectOptions(selector, [
-    { value: 'main', text: 'main' },
-    { value: 'develop', text: 'develop' },
-    { value: 'feature/new-ui', text: 'feature/new-ui' },
+    { value: 'main', text: 'main', item: 'main' },
+    { value: 'develop', text: 'develop', item: 'develop' },
+    { value: 'feature/new-ui', text: 'feature/new-ui', item: 'feature/new-ui' },
   ]);
 }
 
 test.describe('TOM Select Components', () => {
   let context: TestContext;
+  let draftId: string | undefined;
 
-  test.beforeEach(async ({ page }) => {
+  test.beforeEach(async ({ page, request }) => {
     const mockServer = new MockServerClient();
     context = mockServer.createTestContext('tom-select');
 
-    await context.setDraftsState([
-      {
-        id: 'tom-select-draft-1',
-        prompt: '',
-        agents: ['opencode-local'],
-      },
-    ]);
+    const createResponse = await request.post('/api/v1/drafts', { data: gitDraftCreate });
+    expect(createResponse.status()).toBe(200);
+    const created = (await createResponse.json()) as Record<string, unknown>;
+    expect(created).toEqual({
+      id: expect.any(String),
+      ...gitDraftCreate,
+      createdAt: expect.any(String),
+      updatedAt: expect.any(String),
+    });
+    const createdId = created['id'];
+    if (typeof createdId !== 'string' || createdId.length === 0) {
+      throw new Error('TomSelect setup returned no non-empty durable draft id');
+    }
+    draftId = createdId;
 
     await context.gotoWithMockData(page, '/', '[data-testid="draft-task-card"]');
+    await expect(page.locator(`#draft-task-${draftId}`)).toBeVisible();
   });
 
-  test.afterEach(async () => {
-    await context.cleanup();
+  test.afterEach(async ({ request }) => {
+    try {
+      if (draftId) {
+        const cleanupResponse = await request.delete(`/api/v1/drafts/${draftId}`);
+        expect(cleanupResponse.status()).toBe(204);
+      }
+    } finally {
+      draftId = undefined;
+      await context.cleanup();
+    }
   });
 
   test.describe('Repository Selector', () => {
@@ -112,8 +181,8 @@ test.describe('TOM Select Components', () => {
       // Verify TOM Select widget is present
       await expect(repoSelector).toBeVisible();
 
-      // Verify placeholder text
-      await expect(repoSelector).toHaveAttribute('aria-label', 'Repository: main');
+      // Verify the selected Git repository from the durable draft.
+      await expect(repoSelector).toHaveAttribute('aria-label', 'Repository: repo');
 
       await expect(repoSelector.locator('.ts-wrapper')).toBeVisible();
     });
@@ -164,10 +233,36 @@ test.describe('TOM Select Components', () => {
       await seedRepositories(repoSelector);
 
       // Select a repository
+      const updateResponsePromise = page.waitForResponse(response => {
+        const url = new URL(response.url());
+        const body = response.request().postDataJSON() as { repo?: { url?: string } } | undefined;
+        return (
+          response.request().method() === 'PUT' &&
+          url.pathname === `/api/v1/drafts/${draftId}` &&
+          body?.repo?.url === 'https://github.com/agent-harbor/webui'
+        );
+      });
       await visibleDropdownContent(page).getByText('agent-harbor-webui').click();
+      const updateResponse = await updateResponsePromise;
 
-      // Verify selection is displayed
-      await expect(repoSelector.locator('.ts-control')).toContainText('agent-harbor-webui');
+      expect(updateResponse.status()).toBe(200);
+      const selectedRepo = {
+        mode: 'git' as const,
+        url: 'https://github.com/agent-harbor/webui',
+        branch: 'main',
+      };
+      expect(updateResponse.request().postDataJSON()).toEqual({
+        ...gitDraftCreate,
+        repo: selectedRepo,
+      });
+      expect(await updateResponse.json()).toEqual({
+        id: draftId,
+        ...gitDraftCreate,
+        repo: selectedRepo,
+        createdAt: expect.any(String),
+        updatedAt: expect.any(String),
+      });
+      await expect(repoSelector).toHaveAttribute('aria-label', 'Repository: webui');
 
       // Verify dropdown closes
       const dropdown = page.locator('.ts-dropdown:visible');
@@ -262,9 +357,39 @@ test.describe('TOM Select Components', () => {
       const _branchSelector = page.locator('[data-testid="branch-selector"]');
       await seedBranches(_branchSelector);
 
+      const updateResponsePromise = page.waitForResponse(response => {
+        const url = new URL(response.url());
+        const body = response.request().postDataJSON() as
+          | { repo?: { branch?: string } }
+          | undefined;
+        return (
+          response.request().method() === 'PUT' &&
+          url.pathname === `/api/v1/drafts/${draftId}` &&
+          body?.repo?.branch === 'develop'
+        );
+      });
       await visibleDropdownContent(page).getByText('develop').click();
+      const updateResponse = await updateResponsePromise;
 
-      await expect(_branchSelector.locator('.ts-control')).toContainText('develop');
+      expect(updateResponse.status()).toBe(200);
+      expect(updateResponse.request().postDataJSON()).toEqual({
+        ...gitDraftCreate,
+        repo: {
+          ...gitDraftCreate.repo,
+          branch: 'develop',
+        },
+      });
+      expect(await updateResponse.json()).toEqual({
+        id: draftId,
+        ...gitDraftCreate,
+        repo: {
+          ...gitDraftCreate.repo,
+          branch: 'develop',
+        },
+        createdAt: expect.any(String),
+        updatedAt: expect.any(String),
+      });
+      await expect(_branchSelector).toHaveAttribute('aria-label', 'Branch: develop');
     });
 
     test('loads branches from API dynamically', async ({ page }) => {
