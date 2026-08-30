@@ -5918,6 +5918,7 @@
     - [X] Add a dependency-warmup cache boundary, lowering, bounded dependency context, and bounded Git checkout/dirty-patch carrier within legacy Layer-3 recipe stages
     - [X] Keep host `target/debug/ah` and other host-file carriers after dependency warmup in `.ah/devcontainer-recipe.toml`, `.ah/devcontainer-recipe-ubuntu.toml`, and `.ah/vm-recipe-linux.toml`
     - [X] Resolve post-warmup host carriers through the shared `${VAR:-fallback}` contract so Nix external Cargo targets and repository-local targets select identical VM, devcontainer, and cache inputs
+    - [X] Bound source-snapshot object-type validation to one documented Git batch-check child per repository collection while preserving positional fail-closed validation
     - [X] Declare production Nix, Cargo, Yarn, platform-submodule, and warmup-script inputs in the Layer-3 dependency surface
     - [X] Add non-skipping live Docker/BuildKit two-build cache regression through `ah_vm_recipe::build_devcontainer_image`
     - [X] Add non-skipping live compact-context `nix develop .#ci --command true` regression
@@ -5944,6 +5945,15 @@
       three Agent Harbor Linux recipes use `${CARGO_TARGET_DIR:-target}` for
       post-warmup `ah` carriers; the Linux VM recipe uses it for
       `agentfs-daemon` as well.
+    - `crates/ah-source-snapshot/src/lib.rs` validates the complete bounded
+      commit/tree/blob request stream through Git's documented
+      `cat-file --batch-check` protocol. It retains duplicate requests and
+      checks each response positionally, rejects missing, malformed, reordered,
+      unexpected-type, and wrong-type responses, and concurrently writes stdin
+      and drains stdout/stderr so a large request cannot deadlock on pipe
+      capacity. Retained output is bounded by the maximum documented response
+      size while excess bytes are still drained before rejection. One child is
+      created per repository collection rather than one child per tracked blob.
     - Production recipe warmups use the shared
       `scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh`; final bootstrap
       scripts receive the checkout after warmup and validate the producer marker.
@@ -5992,7 +6002,67 @@
       status: passed
       evidence: `just test-rust-package-focused ah-vm-recipe production_host_file_carriers_follow_cargo_target_dir` passed 1 test with 0 skipped, and the parser-focused interpolation run passed 3 tests with 0 skipped after the independent verifier corrected bare `~` expansion. The unique retained integration log captures successful external, unset fallback, empty-value fallback, and fail-closed subprocess scenarios. With the complete candidate staged so Nix Git-flake capture included `host_file.rs`, `just test-rust-package ah-vm-recipe` ran and passed all 213 tests with 0 skipped, including the real Nix package and OCI archive path. The authoritative `just test-rust` baseline ran 22,668 root tests (22,011 passed, 656 failed, 1 timed out, 93 skipped) and 505 platform tests (505 passed, 0 failed, 0 timed out, 0 skipped). The root run used a shared Cargo target containing binaries built from a deleted temporary checkout; 617 of its 657 failures/timeouts named that deleted path directly. A clean-target exact rerun of all 657 failures/timeouts ran 657 tests: 642 passed, 15 failed, 0 timed out, with 8,052 non-selected tests excluded by the filter. The 15 reproducible failures are outside M68: OpenCode duplicate tool events, hidden AntiGravity harness paths, platform flake/submodule pin drift, test-resource catalog/cleanup drift, loop-daemon namespace isolation, provider loop fixture behavior, and spec-writing checkpoint behavior. All M68 package tests passed in both the package gate and broad root run. The final `just fmt-rust-check`, `just lint-rust`, `git diff --check`, and complete `prek run` gates passed without bypassing a hook. No candidate regression and no live QEMU build are claimed by this test.
 
+    - test_name: batch_object_validation_checks_every_request_in_one_process
+      description: Exercises real SHA-1 and SHA-256 repositories with more than
+      2048 tracked entries and duplicate blob OIDs, proves one `cat-file` batch
+      child validates each complete repository request set, then substitutes
+      the final index entry with a commit and an unstored object to prove late
+      wrong-type and missing-object responses fail closed.
+      test_type: package-scoped real-Git regression
+      mocks: none
+      status: passed
+      evidence: The independent verifier's three focused `just test-rust-package-focused ah-source-snapshot` runs each passed 1/1 with no ignored tests. The verifier's `just test-rust-package ah-source-snapshot` gate passed all 10 package tests with 0 skipped in 9.972s; the 2048-entry-per-format batch regression completed in 2.03s and the complementary strict parser regression covered truncated, reordered, missing, unexpected-type, malformed, extra, non-UTF-8, unterminated, and collapsed-duplicate output. No post-fix live QEMU timing is claimed by these tests.
+
+    - test_name: batch_check_output_reader_drains_and_rejects_oversized_streams
+      description: Proves stdout/stderr capture retains at most its protocol or
+      diagnostic bound, drains every excess byte so the child cannot block on
+      a full pipe, rejects oversized output, and accepts an exact-bound stream.
+      test_type: unit regression
+      mocks: in-memory reader only
+      status: passed
+      evidence: The focused verifier run passed 1/1 with 0 ignored tests and the final 10/10 package gate included the same regression with 0 skipped.
+
 *** Independent Review Evidence
+    - A production QEMU materialization from `0213b3163c` completed successfully
+      before the source-object batching fix. Layer 3 ran the dependency warmup
+      for 935577ms and final bootstrap for 1257ms; Layer 4 ran the
+      starting-point stage for 471118ms. The guest `ah` and `agentfs-daemon`
+      bytes matched the selected external `CARGO_TARGET_DIR` carriers. Both
+      build VMs finalized and were deleted; the final production VM listing was
+      empty and GC dry-run reported zero candidates, residue, deletions, or
+      failures.
+    - The identical pre-fix Layer-4 request correctly returned
+      `cache_hit=true`, skipped Layer 3, ran no stages, and launched no VM, but
+      its retained output-file birth/mtime span was 101.7248s. A subsequent
+      process trace took 450231ms and captured 10,187 distinct process IDs
+      attempting `git cat-file -t`, one per object validation, in the
+      172190663-byte
+      `target/test-logs/vm-review-starting-point-20260830-052100/materialize-reuse-process.strace`.
+      This profile motivated the bounded batch implementation above; a post-fix
+      production exact-hit timing remains outstanding.
+    - The independent verifier replaced unbounded `read_to_end` capture with a
+      protocol-sized stdout bound and a 64-KiB diagnostic bound. Both streams
+      remain concurrently and completely drained before an oversized stream is
+      rejected, and request OIDs are streamed directly to stdin rather than
+      duplicated in a second full batch buffer.
+    - The verifier's unqualified `just test-rust` regression gate exercised both
+      workspaces without `AH_SKIP_PLATFORM_TESTS`. The root nextest leg ran
+      22,671 tests: 22,012 passed, 657 failed, 2 timed out, and 93 repository-
+      configured tests were excluded. Its JUnit report also records three
+      successful setup scripts, for 22,674 records: 22,015 passed and 659 failed
+      or timed out. Exactly 617 of those 659 records name binaries built from the
+      deleted `/tmp/ah-zero-pty-verifier-ZMSJso/standalone` checkout. The other
+      42 comprise 20 process-cleanup catalog failures, 9 YAML-discovery catalog
+      failures, 4 TUI region-monitoring failures, 2 activation-store failures,
+      2 unrelated recipe timeouts, and one failure each in ah-agents,
+      ah-rest-server AntiGravity isolation, platform-submodule pin parity,
+      OpenCode session-file agreement, and the voice corpus fixture. The
+      platform leg then started its ephemeral PostgreSQL instance and ran all
+      505 selected tests successfully with 0 skipped; its JUnit report includes
+      the successful setup script for 506/506 records. All 10
+      `ah-source-snapshot` tests passed in the broad root leg, so none of the
+      full-gate failures are attributable to this candidate. This evidence does
+      not claim a post-fix production QEMU timing run.
     - The independent M68 review corrected five boundary defects before the
       final gates: primed Linux VM bootstrap now validates the materialized
       checkout instead of cloning from the bounded dependency context;
@@ -6046,6 +6116,7 @@
     - .ah/devcontainer-recipe-ubuntu.toml
     - .ah/vm-recipe-linux.toml
     - crates/ah-vm-recipe/src/git_seed.rs
+    - crates/ah-source-snapshot/src/lib.rs
     - crates/ah-vm-recipe/src/host_file.rs
     - crates/ah-vm-recipe/src/docker.rs
     - crates/ah-vm-recipe/src/driver.rs
