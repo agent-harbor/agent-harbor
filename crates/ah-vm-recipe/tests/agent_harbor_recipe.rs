@@ -29,11 +29,13 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Component, Path, PathBuf},
     process::Command,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use ah_vm_recipe::{
-    BaseKind, BootstrapCarrierPolicy, CacheInputs, ExprContext, Recipe, compute_cache_key,
+    BaseKind, BootstrapCarrierPolicy, BuildOptions, CacheInputs, DockerBuildOptions, ExprContext,
+    MockOrchestrator, Recipe, RecipeDriver, build_devcontainer_image, compute_cache_key,
 };
 use flate2::read::MultiGzDecoder;
 use tar::Archive;
@@ -765,7 +767,7 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
     }
     assert!(
         stage.host_files.iter().any(|host_file| {
-            host_file.source == "target/debug/ah"
+            host_file.source == "${CARGO_TARGET_DIR:-target}/debug/ah"
                 && host_file.dest == "/tmp/ah-vm-build/host-ah"
                 && host_file.strip
                 && host_file.optional
@@ -774,7 +776,7 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
     );
     assert!(
         stage.host_files.iter().any(|host_file| {
-            host_file.source == "target/debug/agentfs-daemon"
+            host_file.source == "${CARGO_TARGET_DIR:-target}/debug/agentfs-daemon"
                 && host_file.dest == "/tmp/ah-vm-build/host-agentfs-daemon"
                 && host_file.strip
                 && host_file.optional
@@ -985,6 +987,418 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
     );
 }
 
+const HOST_FILE_PROBE_SCENARIO_ENV: &str = "AH_VM_RECIPE_HOST_FILE_PROBE_SCENARIO";
+const HOST_FILE_PROBE_ROOT_ENV: &str = "AH_VM_RECIPE_HOST_FILE_PROBE_ROOT";
+const HOST_FILE_TARGET_SOURCE: &str = "${CARGO_TARGET_DIR:-target}/debug/ah";
+
+#[test]
+fn production_host_file_carriers_follow_cargo_target_dir() {
+    if let Some(scenario) = std::env::var_os(HOST_FILE_PROBE_SCENARIO_ENV) {
+        let scenario = scenario.to_string_lossy();
+        run_host_file_resolution_probe(&scenario)
+            .unwrap_or_else(|error| panic!("host-file probe {scenario} failed: {error:#}"));
+        return;
+    }
+
+    run_logged_dependency_recipe_test("production-host-file-target-selection", |log| {
+        assert_production_host_file_source_contract(log)?;
+
+        let temp = tempfile::tempdir()?;
+        let current_test = std::env::current_exe()?;
+        for scenario in ["external", "fallback", "empty", "errors"] {
+            let scenario_root = temp.path().join(scenario);
+            let mut command = Command::new(&current_test);
+            command
+                .args([
+                    "--exact",
+                    "production_host_file_carriers_follow_cargo_target_dir",
+                    "--nocapture",
+                ])
+                .env(HOST_FILE_PROBE_SCENARIO_ENV, scenario)
+                .env(HOST_FILE_PROBE_ROOT_ENV, &scenario_root)
+                .env_remove("AH_VM_RECIPE_TEST_UNSET");
+            if scenario == "external" {
+                command.env("CARGO_TARGET_DIR", scenario_root.join("external-target"));
+            } else if scenario == "empty" {
+                command.env("CARGO_TARGET_DIR", "");
+            } else {
+                command.env_remove("CARGO_TARGET_DIR");
+            }
+            let output = command.output()?;
+            writeln!(
+                log,
+                "scenario={scenario}\nstatus={}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )?;
+            anyhow::ensure!(
+                output.status.success(),
+                "{scenario} host-file probe failed with {}",
+                output.status
+            );
+        }
+        Ok(())
+    });
+}
+
+fn assert_production_host_file_source_contract(log: &mut Vec<u8>) -> anyhow::Result<()> {
+    let repo = repo_root();
+    for (relative, expected) in [
+        (
+            ".ah/vm-recipe-linux.toml",
+            vec![
+                (HOST_FILE_TARGET_SOURCE, "/tmp/ah-vm-build/host-ah"),
+                (
+                    "${CARGO_TARGET_DIR:-target}/debug/agentfs-daemon",
+                    "/tmp/ah-vm-build/host-agentfs-daemon",
+                ),
+            ],
+        ),
+        (
+            ".ah/devcontainer-recipe.toml",
+            vec![(HOST_FILE_TARGET_SOURCE, "/tmp/ah-vm-build/host-ah")],
+        ),
+        (
+            ".ah/devcontainer-recipe-ubuntu.toml",
+            vec![(HOST_FILE_TARGET_SOURCE, "/tmp/ah-vm-build/host-ah")],
+        ),
+    ] {
+        let text = fs::read_to_string(repo.join(relative))?;
+        let recipe = Recipe::from_str(&text)?;
+        let actual = recipe
+            .execution_stages()
+            .into_iter()
+            .flat_map(|stage| &stage.host_files)
+            .map(|host_file| (host_file.source.as_str(), host_file.dest.as_str()))
+            .collect::<Vec<_>>();
+        writeln!(log, "recipe={relative} host_files={actual:?}")?;
+        anyhow::ensure!(
+            actual == expected,
+            "{relative} must use the target-dir fallback contract for every host carrier"
+        );
+    }
+    Ok(())
+}
+
+fn run_host_file_resolution_probe(scenario: &str) -> anyhow::Result<()> {
+    let root = PathBuf::from(
+        std::env::var_os(HOST_FILE_PROBE_ROOT_ENV)
+            .ok_or_else(|| anyhow::anyhow!("{HOST_FILE_PROBE_ROOT_ENV} is missing"))?,
+    );
+    fs::create_dir_all(&root)?;
+    match scenario {
+        "external" | "fallback" | "empty" => run_host_file_selection_probe(&root, scenario),
+        "errors" => run_host_file_error_probe(&root),
+        other => anyhow::bail!("unknown host-file probe scenario {other:?}"),
+    }
+}
+
+fn run_host_file_selection_probe(root: &Path, scenario: &str) -> anyhow::Result<()> {
+    let external_target = root.join("external-target");
+    let fallback_target = root.join("target");
+    fs::create_dir_all(external_target.join("debug"))?;
+    fs::create_dir_all(fallback_target.join("debug"))?;
+    fs::write(external_target.join("debug/ah"), b"external-carrier-v1\n")?;
+    fs::write(fallback_target.join("debug/ah"), b"fallback-carrier-v1\n")?;
+    fs::write(root.join("stage.sh"), b"#!/bin/sh\nexit 0\n")?;
+
+    let (selected, unselected, expected_bytes) = if scenario == "external" {
+        (
+            external_target.join("debug/ah"),
+            fallback_target.join("debug/ah"),
+            b"external-carrier-v1\n".as_slice(),
+        )
+    } else {
+        (
+            fallback_target.join("debug/ah"),
+            external_target.join("debug/ah"),
+            b"fallback-carrier-v1\n".as_slice(),
+        )
+    };
+
+    let vm_toml = host_file_probe_recipe("vm", HOST_FILE_TARGET_SOURCE, false);
+    let vm_recipe = Recipe::from_str(&vm_toml)?;
+    let initial_key = host_file_probe_cache_key(&vm_recipe, &vm_toml, root, "qemu")?;
+
+    let mock = Arc::new(MockOrchestrator::new());
+    let work_dir = tempfile::tempdir_in(root)?;
+    RecipeDriver::new(mock.clone(), work_dir.path().to_path_buf()).build(
+        &vm_recipe,
+        vm_toml.as_bytes(),
+        root.to_path_buf(),
+        BuildOptions {
+            no_cache: true,
+            ..Default::default()
+        },
+        "sha256:test-ah",
+    )?;
+    let copied = mock
+        .copied_host_files()
+        .into_iter()
+        .find(|(_, guest)| guest == "/tmp/host-file-probe-ah")
+        .ok_or_else(|| anyhow::anyhow!("VM driver did not materialize the host carrier"))?;
+    anyhow::ensure!(
+        copied.0 == selected,
+        "VM selected {}, expected {}",
+        copied.0.display(),
+        selected.display()
+    );
+
+    let docker_toml = host_file_probe_recipe("devcontainer", HOST_FILE_TARGET_SOURCE, false);
+    let docker_recipe = Recipe::from_str(&docker_toml)?;
+    let context = tempfile::tempdir_in(root)?;
+    let outcome = build_devcontainer_image(
+        &docker_recipe,
+        root,
+        "host-file-probe:latest",
+        &DockerBuildOptions {
+            build_context_dir: Some(context.path().to_path_buf()),
+            render_only: true,
+            ..Default::default()
+        },
+    )?;
+    let materialized = context.path().join("_ah_host_files/bootstrap/0/ah");
+    anyhow::ensure!(
+        fs::read(&materialized)? == expected_bytes,
+        "Docker materialized bytes from the wrong target directory"
+    );
+    anyhow::ensure!(
+        outcome.dockerfile.contains("_ah_host_files/bootstrap/0/ah"),
+        "Dockerfile omitted the selected carrier"
+    );
+
+    fs::write(&unselected, b"unselected-carrier-mutated\n")?;
+    let after_unselected = host_file_probe_cache_key(&vm_recipe, &vm_toml, root, "qemu")?;
+    anyhow::ensure!(
+        initial_key == after_unselected,
+        "cache key hashed the unselected fallback branch"
+    );
+    fs::write(&selected, b"selected-carrier-mutated\n")?;
+    let after_selected = host_file_probe_cache_key(&vm_recipe, &vm_toml, root, "qemu")?;
+    anyhow::ensure!(
+        initial_key != after_selected,
+        "cache key did not hash the carrier consumed by materialization"
+    );
+
+    writeln!(
+        std::io::stdout().lock(),
+        "scenario={scenario} selected={} vm_copy={} docker_bytes={} cache_tracks_selected=true",
+        selected.display(),
+        copied.0.display(),
+        expected_bytes.len()
+    )?;
+    Ok(())
+}
+
+fn run_host_file_error_probe(root: &Path) -> anyhow::Result<()> {
+    fs::write(root.join("stage.sh"), b"#!/bin/sh\nexit 0\n")?;
+    fs::create_dir(root.join("directory-carrier"))?;
+    fs::write(root.join("unreadable-carrier"), b"must not be consumed\n")?;
+    fs::set_permissions(
+        root.join("unreadable-carrier"),
+        fs::Permissions::from_mode(0o000),
+    )?;
+    for (label, source, optional) in [
+        ("malformed-empty", "${}", true),
+        ("malformed-unclosed", "${CARGO_TARGET_DIR", true),
+        (
+            "malformed-shell-default",
+            "${CARGO_TARGET_DIR-target}/debug/ah",
+            true,
+        ),
+        ("malformed-empty-fallback", "${CARGO_TARGET_DIR:-}", true),
+        (
+            "malformed-expanding-fallback",
+            "${CARGO_TARGET_DIR:-$HOME}/debug/ah",
+            true,
+        ),
+        (
+            "malformed-nested-fallback",
+            "${CARGO_TARGET_DIR:-${HOME}}/debug/ah",
+            true,
+        ),
+        ("malformed-named-home", "~another-user/debug/ah", true),
+        (
+            "unresolved-required",
+            "${AH_VM_RECIPE_TEST_UNSET}/debug/ah",
+            false,
+        ),
+        (
+            "missing-required-fallback",
+            "${AH_VM_RECIPE_TEST_UNSET:-missing-target}/debug/ah",
+            false,
+        ),
+        ("optional-directory", "directory-carrier", true),
+        ("optional-unreadable", "unreadable-carrier", true),
+    ] {
+        assert_host_file_probe_fails_all_paths(root, label, source, optional)?;
+    }
+
+    for (label, source) in [
+        ("optional-unresolved", "${AH_VM_RECIPE_TEST_UNSET}/debug/ah"),
+        (
+            "optional-missing-fallback",
+            "${AH_VM_RECIPE_TEST_UNSET:-missing-target}/debug/ah",
+        ),
+    ] {
+        let vm_toml = host_file_probe_recipe("vm", source, true);
+        let vm_recipe = Recipe::from_str(&vm_toml)?;
+        host_file_probe_cache_key(&vm_recipe, &vm_toml, root, "qemu")?;
+        let mock = Arc::new(MockOrchestrator::new());
+        RecipeDriver::new(
+            mock.clone(),
+            tempfile::tempdir_in(root)?.path().to_path_buf(),
+        )
+        .build(
+            &vm_recipe,
+            vm_toml.as_bytes(),
+            root.to_path_buf(),
+            BuildOptions {
+                no_cache: true,
+                ..Default::default()
+            },
+            "sha256:test-ah",
+        )?;
+        anyhow::ensure!(
+            !mock
+                .copied_host_files()
+                .iter()
+                .any(|(_, guest)| guest == "/tmp/host-file-probe-ah"),
+            "{label}: VM copied an absent optional carrier"
+        );
+
+        let docker_toml = host_file_probe_recipe("devcontainer", source, true);
+        let docker_recipe = Recipe::from_str(&docker_toml)?;
+        let context = tempfile::tempdir_in(root)?;
+        let outcome = build_devcontainer_image(
+            &docker_recipe,
+            root,
+            "host-file-probe:latest",
+            &DockerBuildOptions {
+                build_context_dir: Some(context.path().to_path_buf()),
+                render_only: true,
+                ..Default::default()
+            },
+        )?;
+        anyhow::ensure!(
+            !outcome.dockerfile.contains("host-file-probe-ah"),
+            "{label}: Dockerfile referenced an absent optional carrier"
+        );
+    }
+    writeln!(
+        std::io::stdout().lock(),
+        "scenario=errors malformed_and_required_rejected=true optional_absence_skipped=true"
+    )?;
+    Ok(())
+}
+
+fn assert_host_file_probe_fails_all_paths(
+    root: &Path,
+    label: &str,
+    source: &str,
+    optional: bool,
+) -> anyhow::Result<()> {
+    let vm_toml = host_file_probe_recipe("vm", source, optional);
+    let vm_recipe = Recipe::from_str(&vm_toml)?;
+    let cache_error = host_file_probe_cache_key(&vm_recipe, &vm_toml, root, "qemu")
+        .expect_err("cache identity must reject an invalid required/malformed host source");
+
+    let mock = Arc::new(MockOrchestrator::new());
+    let driver_error = RecipeDriver::new(mock, tempfile::tempdir_in(root)?.path().to_path_buf())
+        .build(
+            &vm_recipe,
+            vm_toml.as_bytes(),
+            root.to_path_buf(),
+            BuildOptions {
+                no_cache: true,
+                ..Default::default()
+            },
+            "sha256:test-ah",
+        )
+        .expect_err("VM driver must reject an invalid required/malformed host source");
+
+    let docker_toml = host_file_probe_recipe("devcontainer", source, optional);
+    let docker_recipe = Recipe::from_str(&docker_toml)?;
+    let docker_error = build_devcontainer_image(
+        &docker_recipe,
+        root,
+        "host-file-probe:latest",
+        &DockerBuildOptions {
+            build_context_dir: Some(tempfile::tempdir_in(root)?.path().to_path_buf()),
+            render_only: true,
+            ..Default::default()
+        },
+    )
+    .expect_err("Docker lowering must reject an invalid required/malformed host source");
+
+    for (surface, error) in [
+        ("cache", format!("{cache_error:#}")),
+        ("vm", format!("{driver_error:#}")),
+        ("docker", format!("{docker_error:#}")),
+    ] {
+        anyhow::ensure!(
+            error.contains("stage 'bootstrap'") && error.contains(source),
+            "{label}: {surface} error lacks stage/source context: {error}"
+        );
+    }
+    Ok(())
+}
+
+fn host_file_probe_recipe(kind: &str, source: &str, optional: bool) -> String {
+    format!(
+        r#"
+[recipe]
+name = "host-file-probe"
+description = "host file path resolution probe"
+output_image_pattern = "host-file-probe"
+
+[base]
+kind = "{kind}"
+image = "host-file-probe-base"
+family = "linux-nixos-24.11"
+
+[[stage]]
+name = "bootstrap"
+script = "stage.sh"
+user = "agent"
+
+[[stage.host_file]]
+source = "{source}"
+dest = "/tmp/host-file-probe-ah"
+mode = "0755"
+optional = {optional}
+
+[output]
+tags = ["latest"]
+"#
+    )
+}
+
+fn host_file_probe_cache_key(
+    recipe: &Recipe,
+    recipe_toml: &str,
+    root: &Path,
+    backend: &str,
+) -> anyhow::Result<String> {
+    let context = ExprContext {
+        platform: "linux".to_string(),
+        family: "linux-nixos-24.11".to_string(),
+        arch: "x86_64".to_string(),
+        backend: backend.to_string(),
+    };
+    compute_cache_key(&CacheInputs {
+        recipe,
+        recipe_toml_bytes: recipe_toml.as_bytes(),
+        base_image_digest: "sha256:test-base",
+        recipe_root: root,
+        ah_self_digest: "sha256:test-ah",
+        arch: "x86_64",
+        backend,
+        expr_context: &context,
+    })
+}
+
 #[test]
 fn dependency_warmup_recipes_cover_nix_cargo_yarn_and_platform_inputs() {
     run_logged_dependency_recipe_test("dependency-warmup-recipe-input-coverage", |log| {
@@ -1013,7 +1427,10 @@ fn dependency_warmup_recipes_cover_nix_cargo_yarn_and_platform_inputs() {
             );
             anyhow::ensure!(
                 recipe.stages[1..].iter().any(|stage| {
-                    stage.host_files.iter().any(|file| file.source == "target/debug/ah")
+                    stage
+                        .host_files
+                        .iter()
+                        .any(|file| file.source == "${CARGO_TARGET_DIR:-target}/debug/ah")
                 }),
                 "{relative} must keep target/debug/ah post-warmup"
             );
@@ -1429,7 +1846,7 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
         );
         assert!(
             stage.host_files.iter().any(|host_file| {
-                host_file.source == "target/debug/ah"
+                host_file.source == "${CARGO_TARGET_DIR:-target}/debug/ah"
                     && host_file.dest == "/tmp/ah-vm-build/host-ah"
                     && host_file.mode == "0755"
                     && host_file.strip

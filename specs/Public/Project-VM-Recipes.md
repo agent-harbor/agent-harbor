@@ -1,7 +1,7 @@
 ---
 title: Project VM Recipes — shared Layer-3 / Layer-4 recipe pipeline
 status: Draft, M58 Implemented
-last_updated: 2026-08-28
+last_updated: 2026-08-30
 ---
 
 <!--
@@ -417,8 +417,23 @@ expose_as = "AH_CODESIGN_P12_PASSWORD"
 # (success or failure). Use this for binary blobs the stage needs
 # but that must not bake into the image: the Apple developer .p12
 # certificate, an SSH key only needed for a one-shot clone, etc.
-# The driver fails the build if `source` does not exist on the host
-# at resolution time. `dest` is the in-VM absolute path; `mode` is
+# `source` supports `${VAR}` and `${VAR:-fallback}` host-environment
+# interpolation. `${VAR}` requires a set variable. The `:-` form uses its
+# literal fallback when the variable is unset or empty; after interpolation,
+# relative paths (including relative fallbacks) are resolved from the recipe
+# root. For example, `${CARGO_TARGET_DIR:-target}/debug/ah` selects an external
+# Cargo target directory in a Nix dev shell and `<recipe-root>/target/debug/ah`
+# elsewhere. Fallbacks are literal path fragments: nested interpolation and
+# other shell parameter-expansion operators are rejected rather than executed
+# or treated as path text. Only `~` and `~/` home expansion are supported.
+#
+# The driver fails the build if a required `source` variable is unset, the
+# interpolation is malformed, or the resolved source is not a readable regular
+# file. An optional source is omitted only when its required variable is unset
+# or its resolved path is absent; malformed, non-file, and unreadable optional
+# sources still fail. VM transfer, devcontainer context materialization, and
+# content cache hashing use the same resolved path and absence rules. `dest` is
+# the in-VM absolute path; `mode` is
 # the chmod octal applied after scp (default `0600`). `strip = true`
 # asks the driver to run `strip --strip-all` on the copied blob before
 # transfer/materialization; use it only for executable override blobs
@@ -431,7 +446,7 @@ expose_as = "AH_CODESIGN_P12_PASSWORD"
 # do not force rebuilds. Do not use metadata-only mode for ordinary
 # inputs, credentials, or tools whose bytes can change stage behavior.
 [[stage.host_file]]
-source = "${AH_CODESIGN_P12}"   # env-substituted from the host env
+source = "${AH_CODESIGN_P12}"   # required host-environment substitution
 dest = "/tmp/apple-dev.p12"
 mode = "0600"
 

@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: Finish M64 cloud image builders/launchers, legacy cross-environment dirty handoff, and live multi-agent provider validation; complete M7 non-GC backing verification/self-healing and persist durable AgentFS presence control identity for M48
-  :last_updated: 2026-08-22
+  :last_updated: 2026-08-30
   :current_milestone: M64
   :milestone_count: 68
   :END:
@@ -5917,6 +5917,7 @@
 *** Deliverables
     - [X] Add a dependency-warmup cache boundary, lowering, bounded dependency context, and bounded Git checkout/dirty-patch carrier within legacy Layer-3 recipe stages
     - [X] Keep host `target/debug/ah` and other host-file carriers after dependency warmup in `.ah/devcontainer-recipe.toml`, `.ah/devcontainer-recipe-ubuntu.toml`, and `.ah/vm-recipe-linux.toml`
+    - [X] Resolve post-warmup host carriers through the shared `${VAR:-fallback}` contract so Nix external Cargo targets and repository-local targets select identical VM, devcontainer, and cache inputs
     - [X] Declare production Nix, Cargo, Yarn, platform-submodule, and warmup-script inputs in the Layer-3 dependency surface
     - [X] Add non-skipping live Docker/BuildKit two-build cache regression through `ah_vm_recipe::build_devcontainer_image`
     - [X] Add non-skipping live compact-context `nix develop .#ci --command true` regression
@@ -5935,6 +5936,14 @@
       the checkout seed, streams BuildKit stdout/stderr into an append-only
       caller log when requested, and exposes the production
       `build_devcontainer_image` path used by the live regression.
+    - `crates/ah-vm-recipe/src/host_file.rs` is the single host-file source
+      resolver used by VM transfer, OCI context materialization, and cache
+      hashing. It supports strict `${VAR}` and `${VAR:-literal-fallback}`
+      expansion, resolves relative results from the recipe root, and limits
+      optional omission to unset variables or genuinely absent files. The
+      three Agent Harbor Linux recipes use `${CARGO_TARGET_DIR:-target}` for
+      post-warmup `ah` carriers; the Linux VM recipe uses it for
+      `agentfs-daemon` as well.
     - Production recipe warmups use the shared
       `scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh`; final bootstrap
       scripts receive the checkout after warmup and validate the producer marker.
@@ -5969,6 +5978,19 @@
       mocks: none
       status: passed
       evidence: `just test-vm-recipe-live-docker` passed 1 test, 0 ignored; the unique retained log records BuildKit output for both builds and archive byte counts.
+
+    - test_name: production_host_file_carriers_follow_cargo_target_dir
+      description: Runs the public VM recipe driver, public devcontainer
+      render path, and cache-key API in isolated child processes with
+      `CARGO_TARGET_DIR` set and unset. It proves both branches select the same
+      carrier across all three surfaces, only selected bytes affect the cache
+      key, both production Linux VM carriers use the contract, malformed and
+      required unresolved sources fail with stage/source context, and optional
+      unset/missing sources remain absent without weakening non-file failures.
+      test_type: integration
+      mocks: VM provider only; filesystem, environment, Docker context lowering, and cache hashing are real
+      status: passed
+      evidence: `just test-rust-package-focused ah-vm-recipe production_host_file_carriers_follow_cargo_target_dir` passed 1 test with 0 skipped, and the parser-focused interpolation run passed 3 tests with 0 skipped after the independent verifier corrected bare `~` expansion. The unique retained integration log captures successful external, unset fallback, empty-value fallback, and fail-closed subprocess scenarios. With the complete candidate staged so Nix Git-flake capture included `host_file.rs`, `just test-rust-package ah-vm-recipe` ran and passed all 213 tests with 0 skipped, including the real Nix package and OCI archive path. The authoritative `just test-rust` baseline ran 22,668 root tests (22,011 passed, 656 failed, 1 timed out, 93 skipped) and 505 platform tests (505 passed, 0 failed, 0 timed out, 0 skipped). The root run used a shared Cargo target containing binaries built from a deleted temporary checkout; 617 of its 657 failures/timeouts named that deleted path directly. A clean-target exact rerun of all 657 failures/timeouts ran 657 tests: 642 passed, 15 failed, 0 timed out, with 8,052 non-selected tests excluded by the filter. The 15 reproducible failures are outside M68: OpenCode duplicate tool events, hidden AntiGravity harness paths, platform flake/submodule pin drift, test-resource catalog/cleanup drift, loop-daemon namespace isolation, provider loop fixture behavior, and spec-writing checkpoint behavior. All M68 package tests passed in both the package gate and broad root run. The final `just fmt-rust-check`, `just lint-rust`, `git diff --check`, and complete `prek run` gates passed without bypassing a hook. No candidate regression and no live QEMU build are claimed by this test.
 
 *** Independent Review Evidence
     - The independent M68 review corrected five boundary defects before the
@@ -6024,6 +6046,7 @@
     - .ah/devcontainer-recipe-ubuntu.toml
     - .ah/vm-recipe-linux.toml
     - crates/ah-vm-recipe/src/git_seed.rs
+    - crates/ah-vm-recipe/src/host_file.rs
     - crates/ah-vm-recipe/src/docker.rs
     - crates/ah-vm-recipe/src/driver.rs
     - crates/ah-vm-recipe/tests/agent_harbor_recipe.rs

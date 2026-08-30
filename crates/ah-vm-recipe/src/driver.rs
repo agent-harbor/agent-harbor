@@ -40,6 +40,7 @@ use crate::expr::{Context as ExprContext, Expr};
 use crate::git_seed::{
     Layer3SourcePlan, capture_layer3_source_plan, materialize_layer3_dependency_context_from_plan,
 };
+use crate::host_file::resolve_host_file_source;
 use crate::schema::{BaseFlavor, BaseKind, Layer3Source, Recipe, Stage, StageShare};
 
 const LAYER3_DEPENDENCY_GUEST_CONTEXT: &str = "/tmp/ah-layer3-dependency-context";
@@ -992,33 +993,24 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             }
 
             for hf in &stage.host_files {
-                let src = match resolve_stage_host_file_source(&hf.source, &recipe_root) {
-                    Some(p) => p,
-                    None => {
-                        if hf.optional {
-                            // Operator chose not to set up the env var
-                            // that drives this host_file's source path
-                            // (e.g. the Apple codesign .p12 on a
-                            // contributor machine with no Apple Dev
-                            // account). Skip silently so the recipe
-                            // still runs without dropping the blob.
-                            continue;
-                        }
-                        return Err(anyhow::anyhow!(
-                            "stage '{}': host_file source '{}' has unresolved ${{VAR}} substitution",
-                            stage.name,
-                            hf.source
-                        ));
-                    }
-                };
-                if hf.optional && !src.exists() {
-                    // Optional + resolvable but the file doesn't exist —
-                    // same "operator chose not to set this up" path.
+                let Some(src) = resolve_host_file_source(&hf.source, &recipe_root, hf.optional)
+                    .with_context(|| {
+                        format!(
+                            "stage '{}': resolve host_file source '{}'",
+                            stage.name, hf.source
+                        )
+                    })?
+                else {
                     continue;
-                }
-                self.orch
-                    .copy_to_vm(&vm_id, &src, &hf.dest)
-                    .map_err(|e| anyhow::anyhow!("stage '{}': scp host_file: {e}", stage.name))?;
+                };
+                self.orch.copy_to_vm(&vm_id, &src, &hf.dest).map_err(|e| {
+                    anyhow::anyhow!(
+                        "stage '{}': copy host_file '{}' to '{}': {e}",
+                        stage.name,
+                        src.display(),
+                        hf.dest
+                    )
+                })?;
                 let _ = self.orch.exec(
                     &vm_id,
                     &["chmod", hf.mode.as_str(), hf.dest.as_str()],
@@ -2266,15 +2258,6 @@ fn resolve_env_path(src: &str) -> Option<PathBuf> {
     Some(PathBuf::from(out))
 }
 
-fn resolve_stage_host_file_source(src: &str, recipe_root: &Path) -> Option<PathBuf> {
-    let path = resolve_env_path(src)?;
-    if path.is_relative() {
-        Some(recipe_root.join(path))
-    } else {
-        Some(path)
-    }
-}
-
 fn build_cleanup_token() -> anyhow::Result<String> {
     use rand_core::{OsRng, RngCore};
 
@@ -2613,6 +2596,23 @@ impl MockOrchestrator {
         let mut out: Vec<String> = self.inner.calls().into_iter().map(|c| c.method).collect();
         out.extend(self.extra_calls.lock().unwrap().iter().cloned());
         out
+    }
+
+    /// Return host and guest paths from all `copy_to_vm` calls.
+    ///
+    /// This is a deterministic test-observation surface for consumers that
+    /// need to verify recipe host-file lowering through the public driver.
+    pub fn copied_host_files(&self) -> Vec<(PathBuf, String)> {
+        self.inner
+            .calls_for("copy_to_vm")
+            .into_iter()
+            .filter_map(|call| {
+                Some((
+                    PathBuf::from(call.args.get(1)?),
+                    call.args.get(2)?.to_string(),
+                ))
+            })
+            .collect()
     }
 
     /// Ordered call sequence in event order across both the inner mock and the

@@ -584,7 +584,9 @@ impl HostFileCacheKeyMode {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StageHostFile {
-    /// Host source path (may contain `${ENV_VAR}` substitutions).
+    /// Host source path. Supports `${ENV_VAR}` and
+    /// `${ENV_VAR:-literal-fallback}` substitutions. Relative expanded paths
+    /// are resolved from the recipe root.
     pub source: String,
 
     /// In-VM absolute destination path.
@@ -606,13 +608,11 @@ pub struct StageHostFile {
     #[serde(default, skip_serializing_if = "HostFileCacheKeyMode::is_content")]
     pub cache_key: HostFileCacheKeyMode,
 
-    /// When `true`, a missing or unresolvable `source` is silently
-    /// skipped rather than aborting the build. Mirrors the
-    /// `[[stage.secret]].optional` semantics for blob inputs (e.g. an
-    /// Apple `.p12` cert that may not exist on a contributor's machine).
-    /// When the source resolves but the file is unreadable the driver
-    /// still aborts — `optional` only covers "the operator chose not
-    /// to set this up", not "the file is broken".
+    /// When `true`, an unset required environment variable or a genuinely
+    /// absent resolved path is omitted. Malformed interpolation, non-regular
+    /// files, and unreadable files still abort the build. Mirrors the
+    /// `[[stage.secret]].optional` intent for blob inputs (e.g. an Apple
+    /// `.p12` cert that may not exist on a contributor's machine).
     #[serde(default)]
     pub optional: bool,
 }

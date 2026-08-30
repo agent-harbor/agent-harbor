@@ -134,14 +134,14 @@ tag = "workspaces"
 mode = "ro"
 
 [[stage.host_file]]
-source = "target/debug/ah"
+source = "${CARGO_TARGET_DIR:-target}/debug/ah"
 dest = "/tmp/ah-vm-build/host-ah"
 mode = "0755"
 strip = true
 optional = true
 
 [[stage.host_file]]
-source = "target/debug/agentfs-daemon"
+source = "${CARGO_TARGET_DIR:-target}/debug/agentfs-daemon"
 dest = "/tmp/ah-vm-build/host-agentfs-daemon"
 mode = "0755"
 strip = true
