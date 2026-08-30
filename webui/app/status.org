@@ -10,7 +10,67 @@ Refactor the WebUI to follow the TUI's proven MVVM architecture pattern:
 - All async operations use Effect.ts for deterministic testing with fake time
 - Consolidated state management with single source of truth
 
-* Current Status: MV03 draft-card stability source verified; landing and deployment pending
+* Current Status: MV03 dirty prompt reconciliation strictly verified; landing and deployment pending
+
+* Product-readiness update: MV03 dirty draft-prompt refresh reconciliation
+  DATE: [2026-08-30]
+
+** DONE Preserve dirty and saving prompt edits across server refreshes
+   - Production BYO O14 run =33311595376= enrolled and heartbeated executor
+     =byo-02aec62acb3f84d9-gha-33311595376-1=, created durable UUIDv7
+     draft =01a052a7-91e8-7622-b60f-3b4faa044d6a=, and then timed out
+     waiting for the exact prompt =PUT= after the public textarea fill. No task
+     was submitted. O14 was consumed and is not successful or reusable.
+   - =useDraftPromptAutoSave= previously reconciled every incoming
+     =initialPrompt= publication into its local prompt, last-saved baseline, and
+     =saved= status. The post-create =draft-created= refresh could therefore
+     publish a stale server-backed empty prompt while the local edit was dirty
+     and before the 500 ms debounce fired.
+   - Incoming server prompt publications now reconcile only while local state is
+     clean. Dirty and in-flight edits retain their exact local value and pending
+     save. Ignored stale publications are not replayed merely when status later
+     becomes =saved=; a later upstream publication still reconciles normally
+     once clean. Existing debounce, save-status, failure, and cleanup behavior
+     is retained.
+
+** DONE Add deterministic hook and public-browser regression coverage
+   - Hook tests use =TestClock= and owned Solid roots to prove a stale prompt at
+     499 ms cannot replace the exact local marker or cancel its one 500 ms save,
+     a stale prompt during the saving window is also ignored, a later clean
+     publication reconciles, and disposal cancels the timer.
+   - The real Playwright journey clicks the public New task action, captures the
+     actual post-create empty-prompt collection response, fills the public
+     textarea, then releases that stale response while the save is still
+     =Unsaved=. It proves no early =PUT=, the exact local marker remains visible,
+     and the first later HTTP 200 =PUT= carries the full production body with
+     the marker. The same public draft then selects Codex and submits an exact
+     task body containing that marker; request cardinality remains exact through
+     durable-draft deletion. Cleanup failures are aggregated with any test
+     failure. No sleeps, retries, forced actions, private state injection,
+     ignored tests, or timeout inflation were added.
+
+** Verification record
+   - Focused =useDraftPromptAutoSave= Vitest: PASS (15/15); the test harness now
+     owns and disposes Solid roots and emits none of the previous cleanup
+     warnings.
+   - Deliberately restoring unconditional server reconciliation makes exactly
+     the dirty-window and saving-window regressions fail (2 failed, 13 passed).
+     It also makes the real public-browser journey clear the textarea and emit
+     no marker =PUT=. Restoring the implementation returns the focused suite to
+     15/15 PASS and the browser file to 2/2 PASS.
+   - Full =just webui-test-unit=: PASS (239 files, 6509 tests).
+   - Focused Playwright browser project with =--retries=0 --workers=1=: PASS
+     (2/2), covering both the post-create stale-refresh regression and the
+     existing exact model-selection/task journey.
+   - =just webui-lint=: PASS; =just webui-type-check=: PASS;
+     =just webui-build=: PASS; focused Prettier and =prek run --files=: PASS.
+   - Source is based on product
+     =7422af118ea87e5cef09ff0bdd11a947e7afc6b8= and platform
+     =afcd8ece5cda037038687857a7044e3776817f60=. Strict independent source
+     review is complete. Landing on product main/dev/agents, static WebUI
+     deployment, and a newly authorized one-shot production ordinal remain
+     required. No product or infrastructure deployment or production readiness
+     is claimed by this source change.
 
 * Product-readiness update: MV03 durable draft-card identity
   DATE: [2026-08-30]
