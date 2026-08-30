@@ -373,3 +373,328 @@ test.describe('Model selection task payload', () => {
     page.off('request', recordSelectionUpdate);
   });
 });
+
+test.describe('Draft prompt post-create refresh', () => {
+  test('keeps the dirty prompt through its exact save and task payload', async ({
+    page,
+    request,
+  }) => {
+    const localPrompt = `O14 local prompt ${Date.now()}`;
+    let createdDraftId: string | undefined;
+    let createRequestBody: unknown;
+    let refreshCaptured = false;
+    let taskRouteArmed = false;
+    let taskResponseFulfilled = false;
+    let releaseRefresh!: () => void;
+    let resolveRefreshCaptured!: () => void;
+    let resolveRefreshCompleted!: () => void;
+    let rejectRefreshCompleted!: (error: Error) => void;
+    let recordDraftUpdate:
+      | ((browserRequest: import('@playwright/test').Request) => void)
+      | undefined;
+    let testFailure: unknown;
+    const cleanupFailures: unknown[] = [];
+    const refreshRelease = new Promise<void>(resolve => {
+      releaseRefresh = resolve;
+    });
+    const staleRefreshCaptured = new Promise<void>(resolve => {
+      resolveRefreshCaptured = resolve;
+    });
+    const staleRefreshCompleted = new Promise<void>((resolve, reject) => {
+      resolveRefreshCompleted = resolve;
+      rejectRefreshCompleted = reject;
+    });
+
+    await page.goto('/', { waitUntil: 'domcontentloaded' });
+    await expect(page.locator('body')).toHaveAttribute('data-hydrated', 'true', {
+      timeout: 15_000,
+    });
+
+    // Route only after hydration so the next draft GET is the refresh caused by
+    // the public New task action. Capture its real server response immediately,
+    // while the new durable draft still has an empty prompt, and publish that
+    // stale response only after the user has edited the public textarea.
+    await page.route('**/api/v1/drafts*', async route => {
+      const browserRequest = route.request();
+      const requestUrl = new URL(browserRequest.url());
+
+      if (browserRequest.method() === 'POST' && requestUrl.pathname === '/api/v1/drafts') {
+        createRequestBody = browserRequest.postDataJSON();
+        const response = await route.fetch();
+        const created = (await response.json()) as Record<string, unknown>;
+        if (typeof created['id'] !== 'string' || created['id'].length === 0) {
+          throw new Error('Public draft creation returned no non-empty draft id');
+        }
+        createdDraftId = created['id'];
+        await route.fulfill({ response });
+        return;
+      }
+
+      if (
+        !refreshCaptured &&
+        createdDraftId !== undefined &&
+        browserRequest.method() === 'GET' &&
+        requestUrl.pathname === '/api/v1/drafts'
+      ) {
+        refreshCaptured = true;
+        try {
+          // Fetch before the release barrier so the response body is the exact
+          // post-create empty-prompt snapshot, regardless of later saves.
+          const response = await route.fetch();
+          resolveRefreshCaptured();
+          await refreshRelease;
+          await route.fulfill({ response });
+          resolveRefreshCompleted();
+        } catch (error) {
+          const refreshError = error instanceof Error ? error : new Error(String(error));
+          rejectRefreshCompleted(refreshError);
+          throw refreshError;
+        }
+        return;
+      }
+
+      await route.continue();
+    });
+
+    try {
+      await page.getByRole('button', { name: /^New draft task \(/ }).click();
+      await staleRefreshCaptured;
+
+      expect(createRequestBody).toEqual({
+        prompt: '',
+        repo: { mode: 'none' },
+        agents: [],
+        runtime: { type: 'local' },
+        delivery: { mode: 'patch' },
+      });
+
+      const draftCard = page.locator(`#draft-task-${createdDraftId}`);
+      const promptInput = draftCard.getByRole('textbox', {
+        name: 'Task description',
+        exact: true,
+      });
+      await expect(draftCard).toHaveCount(1);
+      await expect(promptInput).toHaveValue('');
+
+      const draftUpdates: unknown[] = [];
+      recordDraftUpdate = (browserRequest: import('@playwright/test').Request) => {
+        const requestUrl = new URL(browserRequest.url());
+        if (
+          browserRequest.method() === 'PUT' &&
+          requestUrl.pathname === `/api/v1/drafts/${createdDraftId}`
+        ) {
+          draftUpdates.push(browserRequest.postDataJSON());
+        }
+      };
+      page.on('request', recordDraftUpdate);
+
+      const promptSaveResponse = page.waitForResponse(
+        response => {
+          const requestUrl = new URL(response.url());
+          if (
+            response.request().method() !== 'PUT' ||
+            requestUrl.pathname !== `/api/v1/drafts/${createdDraftId}`
+          ) {
+            return false;
+          }
+          const body = response.request().postDataJSON() as { prompt?: unknown };
+          return body.prompt === localPrompt;
+        },
+        { timeout: 10_000 },
+      );
+
+      await promptInput.fill(localPrompt);
+      releaseRefresh();
+      await staleRefreshCompleted;
+      // Let the fetch continuation and Solid reconciliation run without an
+      // arbitrary sleep; the 500 ms debounce must still be pending.
+      await page.evaluate(
+        () =>
+          new Promise<void>(resolve => {
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+          }),
+      );
+
+      expect(draftUpdates).toEqual([]);
+      await expect(promptInput).toHaveValue(localPrompt);
+      await expect(
+        draftCard.getByRole('status', { name: 'Save status: Unsaved', exact: true }),
+      ).toBeVisible();
+
+      expect((await promptSaveResponse).status()).toBe(200);
+      const expectedPromptUpdate = {
+        prompt: localPrompt,
+        repo: { mode: 'none' },
+        agents: [],
+        runtime: { type: 'local' },
+        delivery: { mode: 'patch' },
+      };
+      expect(draftUpdates).toEqual([expectedPromptUpdate]);
+      await expect(
+        draftCard.getByRole('status', { name: 'Save status: Saved', exact: true }),
+      ).toBeVisible();
+      await expect(promptInput).toHaveValue(localPrompt);
+
+      const modelSelector = draftCard.locator('[data-testid="model-selector"]');
+      const modelInput = modelSelector.getByRole('combobox', { name: 'Models', exact: true });
+      await modelInput.fill('Codex latest');
+      const codexOption = page
+        .getByRole('option', {
+          name: 'Codex latest Decrease Codex latest instances 0 Increment Codex latest instances',
+          exact: true,
+        })
+        .filter({ visible: true });
+      const increment = codexOption.getByRole('button', {
+        name: 'Increment Codex latest instances',
+        exact: true,
+      });
+      await expect(increment).toBeVisible();
+
+      const expectedSelectionUpdate = {
+        ...expectedPromptUpdate,
+        agents: [{ type: 'codex', version: 'latest', instances: 1 }],
+      };
+      const selectionSaveResponse = page.waitForResponse(response => {
+        const requestUrl = new URL(response.url());
+        if (
+          response.request().method() !== 'PUT' ||
+          requestUrl.pathname !== `/api/v1/drafts/${createdDraftId}`
+        ) {
+          return false;
+        }
+        const body = response.request().postDataJSON() as { agents?: unknown[] };
+        return body.agents?.length === 1;
+      });
+      await increment.click();
+      expect((await selectionSaveResponse).status()).toBe(200);
+      expect(draftUpdates).toEqual([expectedPromptUpdate, expectedSelectionUpdate]);
+      await modelInput.press('Escape');
+
+      const submit = draftCard.getByRole('button', { name: 'Create task', exact: true });
+      await expect(submit).toBeEnabled();
+      const expectedTaskBody = {
+        prompt: localPrompt,
+        repo: { mode: 'none' },
+        runtime: { type: 'local' },
+        agents: [{ type: 'codex', version: 'latest' }],
+        output: { format: 'text', flavor: 'native' },
+      };
+      const taskResponseBody = {
+        task_id: 'o14-dirty-refresh-task',
+        session_ids: ['o14-dirty-refresh-session'],
+        status: 'queued',
+        links: {
+          self: '/api/v1/tasks/o14-dirty-refresh-task',
+          events: '/api/v1/tasks/o14-dirty-refresh-task/events',
+          logs: '/api/v1/tasks/o14-dirty-refresh-task/logs',
+        },
+      };
+      let taskPostCount = 0;
+      let routeViolation: Error | undefined;
+      let resolveTaskPost!: () => void;
+      let rejectTaskPost!: (error: Error) => void;
+      const taskPost = new Promise<void>((resolve, reject) => {
+        resolveTaskPost = resolve;
+        rejectTaskPost = reject;
+      });
+      await page.route('**/api/v1/tasks*', async route => {
+        taskPostCount += 1;
+        try {
+          expect(taskPostCount).toBe(1);
+          const browserRequest = route.request();
+          expect(browserRequest.method()).toBe('POST');
+          const requestUrl = new URL(browserRequest.url());
+          expect(`${requestUrl.pathname}${requestUrl.search}`).toBe('/api/v1/tasks');
+          expect(browserRequest.postDataJSON()).toEqual(expectedTaskBody);
+          await route.fulfill({
+            status: 201,
+            contentType: 'application/json',
+            body: JSON.stringify(taskResponseBody),
+          });
+          taskResponseFulfilled = true;
+          resolveTaskPost();
+        } catch (error) {
+          routeViolation = error instanceof Error ? error : new Error(String(error));
+          rejectTaskPost(routeViolation);
+          await route.abort();
+        }
+      });
+      taskRouteArmed = true;
+
+      const draftDeleteResponse = page.waitForResponse(response => {
+        const requestUrl = new URL(response.url());
+        return (
+          response.request().method() === 'DELETE' &&
+          requestUrl.pathname === `/api/v1/drafts/${createdDraftId}`
+        );
+      });
+      await submit.click();
+      await taskPost;
+      expect((await draftDeleteResponse).status()).toBe(204);
+      await expect(draftCard).toHaveCount(0);
+      expect(taskPostCount).toBe(1);
+      expect(routeViolation).toBeUndefined();
+      expect(draftUpdates).toEqual([
+        {
+          prompt: localPrompt,
+          repo: { mode: 'none' },
+          agents: [],
+          runtime: { type: 'local' },
+          delivery: { mode: 'patch' },
+        },
+        expectedSelectionUpdate,
+      ]);
+      page.off('request', recordDraftUpdate);
+      recordDraftUpdate = undefined;
+    } catch (error) {
+      testFailure = error;
+    } finally {
+      releaseRefresh();
+      if (refreshCaptured) {
+        try {
+          await staleRefreshCompleted;
+        } catch (error) {
+          if (error !== testFailure) cleanupFailures.push(error);
+        }
+      }
+      if (recordDraftUpdate) {
+        page.off('request', recordDraftUpdate);
+      }
+      try {
+        await page.unroute('**/api/v1/drafts*');
+      } catch (error) {
+        cleanupFailures.push(error);
+      }
+      if (taskRouteArmed) {
+        try {
+          await page.unroute('**/api/v1/tasks*');
+        } catch (error) {
+          cleanupFailures.push(error);
+        }
+      }
+
+      if (createdDraftId) {
+        try {
+          const cleanupResponse = await request.delete(`/api/v1/drafts/${createdDraftId}`);
+          if (
+            cleanupResponse.status() !== 204 &&
+            !(taskResponseFulfilled && cleanupResponse.status() === 404)
+          ) {
+            cleanupFailures.push(
+              new Error(
+                `Unexpected cleanup status ${cleanupResponse.status()} for durable draft ${createdDraftId}: ${await cleanupResponse.text()}`,
+              ),
+            );
+          }
+        } catch (error) {
+          cleanupFailures.push(error);
+        }
+      }
+    }
+
+    const failures = [testFailure, ...cleanupFailures].filter(failure => failure !== undefined);
+    if (failures.length > 0) {
+      throw new AggregateError(failures, 'Draft prompt post-create refresh test failed');
+    }
+  });
+});
