@@ -10,7 +10,82 @@ Refactor the WebUI to follow the TUI's proven MVVM architecture pattern:
 - All async operations use Effect.ts for deterministic testing with fake time
 - Consolidated state management with single source of truth
 
-* Current Status: MV03 VERIFIED; broader MVVM plan remains in progress
+* Current Status: MV03 draft-card stability source verified; landing and deployment pending
+
+* Product-readiness update: MV03 durable draft-card identity
+  DATE: [2026-08-30]
+
+** DONE Diagnose the production model-selector interruption
+   - Production BYO O10 run =33279314568= on static WebUI commit
+     =d7cd57e0845f56ffc13331cd462d570ec841a612= proved executor
+     enrollment, SVID persistence, QUIC connection, authorized =HelloAck=,
+     heartbeat, HTTP 200 WebUI load, and the task feed. With no failed API
+     responses, failed browser requests, page errors, or browser failure, the
+     Models combobox never yielded the visible exact =Codex latest= option and
+     public increment control after the field was filled. O10 was consumed and
+     is not successful or reusable.
+   - =LiveStore.refreshDrafts()= replaces each =DraftTask= value with a newly
+     deserialized object. =TaskFeedDraftsSection='s previous
+     =<For each={drafts()}>= keyed cards by those transient object identities,
+     so a same-ID refresh disposed and recreated =DraftTaskCard=,
+     =DraftCardStateProvider=, and =ModelMultiSelect=/TomSelect.
+   - The deterministic browser trace established the exact client request
+     order: DraftProvider's initial effect emits drafts GET #1, dashboard route
+     data emits GET #2 and gates TaskFeed rendering, and TaskFeed's =onMount=
+     reconciliation emits GET #3. The regression holds only GET #3 after the
+     real model option is open; no timeout, retry, sleep, or delayed user
+     interaction is part of the fix.
+
+** DONE Keep each connected draft card stable by durable draft ID
+   - The list boundary now gives Solid's keyed =<For>= the ordered durable ID
+     list, while a reactive ID map supplies each retained card with the newest
+     server-backed =DraftTask= value.
+   - Same-ID replacements retain the exact card and selector DOM nodes. Added
+     and removed IDs create and dispose only their own cards, and reordering
+     moves the existing durable-ID nodes while updated fields continue to
+     propagate.
+   - The implementation does not suppress refresh, reach into TomSelect's
+     private/native state, force actions, add fallback behavior, or weaken the
+     model-selection contract.
+
+** DONE Add deterministic unit and real-browser regression coverage
+   - The list-boundary component test replaces all =DraftTask= objects, removes
+     one ID, adds another, and reorders retained IDs. It proves exact DOM node
+     identity, new ordering, disposal, creation, and reactive prompt/timestamp
+     propagation. Reverting only the implementation to the old object-keyed
+     =<For>= makes this test fail at the retained-node identity assertion.
+   - The real Playwright journey preserves its prior public prompt edit/save,
+     repository-free selection, model selection, connected-state, exact task
+     POST, and durable draft deletion assertions. It additionally opens the
+     real Models combobox, proves the exact named =Codex latest= option and
+     increment control, publishes a changed same-ID server object, releases
+     exact GET #3, and proves the exact card/selector nodes and active combobox
+     survive. The public increment then produces exactly one draft update with
+     =Codex latest ×1= and the exact final =POST /api/v1/tasks= body.
+
+** Verification record
+   - Focused list-boundary Vitest: PASS (1/1). Deliberate old-implementation
+     mutation: FAIL at exact retained-card DOM identity, as required. An
+     index-keyed mutation fails the same identity contract after reorder, and a
+     non-reactive same-ID lookup fails refreshed prompt propagation.
+   - Full WebUI Vitest: PASS (239 files, 6505 tests).
+   - Focused Playwright browser project with =--retries=0=: PASS (1/1). No
+     forced actions, sleeps, retry configuration, hidden/native control
+     manipulation, skipped assertions, or timeout inflation were added.
+     Holding GET #2 instead fails before card render, proving the accepted test
+     holds the TaskFeed reconciliation GET #3 rather than dashboard route data.
+     Independent review also kept the exact model-selection PUT listener active
+     through task creation and draft deletion, so delayed duplicates cannot
+     escape the asserted singleton request body.
+   - Focused Prettier check: PASS (three changed TypeScript/TSX files).
+   - =just webui-lint=: PASS; =just webui-type-check=: PASS;
+     =just webui-build=: PASS; =prek run --files= on all four changed paths:
+     PASS (including ESLint, Prettier, SPDX, and WebUI type-check hooks).
+   - Independent strict review: PASS. Landing on product mainline,
+     compatibility-line port and static WebUI deployment, and a newly
+     authorized one-shot production ordinal remain required. No product or
+     infrastructure deployment and no production readiness are claimed by
+     this source change.
 
 * Product-readiness update: MV03 model-selection propagation
   CLOSED: [2026-08-26]

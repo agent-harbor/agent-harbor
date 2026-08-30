@@ -10,6 +10,11 @@ const submittedPrompt = 'Validate the selected Codex executor path';
 test.describe('Model selection task payload', () => {
   let draftId: string | undefined;
   let seededPrompt = '';
+  let releaseInitialDraftRefresh: (() => void) | undefined;
+  let initialDraftRefreshIntercepted: Promise<void>;
+  let initialDraftRefreshCompleted: Promise<void>;
+  let initialDraftRefreshWasIntercepted = false;
+  let browserDraftGetCount = 0;
   let taskRouteArmed = false;
   let taskResponseFulfilled = false;
 
@@ -17,7 +22,67 @@ test.describe('Model selection task payload', () => {
     draftId = undefined;
     taskRouteArmed = false;
     taskResponseFulfilled = false;
+    browserDraftGetCount = 0;
+    initialDraftRefreshWasIntercepted = false;
     seededPrompt = `Seeded durable MV03 draft ${testInfo.workerIndex}-${testInfo.retry}-${Date.now()}`;
+
+    let resolveRefreshIntercepted!: () => void;
+    let resolveRefreshCompleted!: () => void;
+    let rejectRefreshCompleted!: (error: Error) => void;
+    let resolveRefreshRelease!: () => void;
+    let refreshWasIntercepted = false;
+    initialDraftRefreshIntercepted = new Promise(resolve => {
+      resolveRefreshIntercepted = resolve;
+    });
+    initialDraftRefreshCompleted = new Promise((resolve, reject) => {
+      resolveRefreshCompleted = resolve;
+      rejectRefreshCompleted = reject;
+    });
+    const refreshRelease = new Promise<void>(resolve => {
+      resolveRefreshRelease = resolve;
+    });
+    releaseInitialDraftRefresh = resolveRefreshRelease;
+
+    // TaskFeed requests a fresh durable collection on mount. Hold that exact
+    // browser-side GET so the test can release a newly deserialized same-ID
+    // DraftTask while the public model combobox is actively open. The route
+    // does not alter the response and never touches the model control itself.
+    await page.route('**/api/v1/drafts*', async route => {
+      const requestUrl = new URL(route.request().url());
+      if (route.request().method() === 'GET' && requestUrl.pathname === '/api/v1/drafts') {
+        browserDraftGetCount += 1;
+      }
+
+      // DraftProvider's initial effect issues GET #1 before TaskFeed exists.
+      // Dashboard route data issues GET #2 and gates rendering. TaskFeed's
+      // onMount reconciliation is GET #3 and is the production race under
+      // test. Let the first two complete, then hold exactly the refresh that
+      // would replace the hydrated DraftTask after its card has mounted.
+      if (
+        !refreshWasIntercepted &&
+        route.request().method() === 'GET' &&
+        requestUrl.pathname === '/api/v1/drafts' &&
+        browserDraftGetCount === 3
+      ) {
+        refreshWasIntercepted = true;
+        initialDraftRefreshWasIntercepted = true;
+        resolveRefreshIntercepted();
+        await refreshRelease;
+        try {
+          const response = await route.fetch();
+          await route.fulfill({ response });
+          resolveRefreshCompleted();
+        } catch (error) {
+          const refreshError = error instanceof Error ? error : new Error(String(error));
+          rejectRefreshCompleted(refreshError);
+          throw refreshError;
+        }
+        return;
+      }
+
+      await route.continue();
+    });
+
     const expectedDraftCreate = {
       prompt: seededPrompt,
       repo: { mode: 'none' },
@@ -49,12 +114,23 @@ test.describe('Model selection task payload', () => {
     await expect(page.locator('body')).toHaveAttribute('data-hydrated', 'true', {
       timeout: 15_000,
     });
-    await expect(page.locator(`#draft-task-${draftId}`)).toBeVisible({
+    const hydratedDraftCard = page.getByTestId('draft-task-card');
+    await expect(hydratedDraftCard).toHaveCount(1, {
       timeout: 15_000,
     });
+    await expect(hydratedDraftCard).toHaveAttribute('id', `draft-task-${draftId}`);
+    await initialDraftRefreshIntercepted;
   });
 
   test.afterEach(async ({ page, request }) => {
+    // A failed assertion before the deliberate release must not leave the
+    // browser's real on-mount collection request suspended during teardown.
+    releaseInitialDraftRefresh?.();
+    if (initialDraftRefreshWasIntercepted) {
+      await initialDraftRefreshCompleted.catch(() => undefined);
+    }
+    await page.unroute('**/api/v1/drafts*');
+
     if (taskRouteArmed) {
       await page.unroute('**/api/v1/tasks*');
     }
@@ -72,7 +148,7 @@ test.describe('Model selection task payload', () => {
     }
   });
 
-  test('e2e_model_dropdown_increment_reaches_exact_codex_task_post', async ({ page }) => {
+  test('e2e_model_dropdown_increment_reaches_exact_codex_task_post', async ({ page, request }) => {
     const browserErrors: string[] = [];
     page.on('console', message => {
       if (message.type() === 'error') browserErrors.push(message.text());
@@ -127,17 +203,91 @@ test.describe('Model selection task payload', () => {
     await expect(modelInput).toBeVisible();
     await modelInput.fill('Codex latest');
 
-    const increment = page.getByRole('button', {
+    const codexOption = page
+      .getByRole('option', {
+        name: 'Codex latest Decrease Codex latest instances 0 Increment Codex latest instances',
+        exact: true,
+      })
+      .filter({ visible: true });
+    await expect(codexOption).toHaveCount(1);
+    await expect(codexOption).toBeVisible();
+    const increment = codexOption.getByRole('button', {
       name: 'Increment Codex latest instances',
       exact: true,
     });
     await expect(increment).toBeVisible();
+
+    const originalCard = await draftCard.elementHandle();
+    const originalSelector = await modelSelector.elementHandle();
+    expect(originalCard).not.toBeNull();
+    expect(originalSelector).not.toBeNull();
+
+    // Publish a changed server-backed value before allowing the held refresh
+    // to deserialize and replace the DraftTask object in LiveStore.
+    const refreshedPrompt = `${submittedPrompt} after same-ID server refresh`;
+    const replacementResponse = await request.put(`/api/v1/drafts/${draftId}`, {
+      data: {
+        prompt: refreshedPrompt,
+        repo: { mode: 'none' },
+        agents: [],
+        runtime: { type: 'local' },
+        delivery: { mode: 'patch' },
+      },
+    });
+    expect(replacementResponse.status()).toBe(200);
+    expect((await replacementResponse.json()) as Record<string, unknown>).toMatchObject({
+      id: draftId,
+      prompt: refreshedPrompt,
+    });
+
+    releaseInitialDraftRefresh?.();
+    await initialDraftRefreshCompleted;
+    expect(browserDraftGetCount).toBe(3);
+    await expect(
+      draftCard.getByRole('textbox', { name: 'Task description', exact: true }),
+    ).toHaveValue(refreshedPrompt);
+    expect(
+      await draftCard.evaluate((current, original) => current === original, originalCard!),
+    ).toBe(true);
+    expect(
+      await modelSelector.evaluate((current, original) => current === original, originalSelector!),
+    ).toBe(true);
+    await expect(modelInput).toBeFocused();
+    await expect(modelInput).toHaveAttribute('aria-expanded', 'true');
+    await expect(codexOption).toBeVisible();
+    await expect(increment).toBeVisible();
+
+    const expectedSelectionUpdate = {
+      prompt: refreshedPrompt,
+      repo: { mode: 'none' },
+      agents: [{ type: 'codex', version: 'latest', instances: 1 }],
+      runtime: { type: 'local' },
+      delivery: { mode: 'patch' },
+    };
+    const selectionUpdates: unknown[] = [];
+    const recordSelectionUpdate = (request: import('@playwright/test').Request) => {
+      const url = new URL(request.url());
+      if (request.method() !== 'PUT' || url.pathname !== `/api/v1/drafts/${draftId}`) return;
+      const body = request.postDataJSON() as { agents?: unknown[] };
+      if (body.agents?.length) selectionUpdates.push(body);
+    };
+    page.on('request', recordSelectionUpdate);
+    const selectionSaveResponse = page.waitForResponse(response => {
+      const url = new URL(response.url());
+      if (response.request().method() !== 'PUT' || url.pathname !== `/api/v1/drafts/${draftId}`) {
+        return false;
+      }
+      const body = response.request().postDataJSON() as { agents?: unknown[] };
+      return body.agents?.length === 1;
+    });
     await increment.click();
 
     await expect(
       modelSelector.getByRole('button', { name: 'Remove Codex latest', exact: true }),
     ).toBeVisible();
     await expect(modelSelector.getByText('×1', { exact: true })).toBeVisible();
+    expect((await selectionSaveResponse).status()).toBe(200);
+    expect(selectionUpdates).toEqual([expectedSelectionUpdate]);
     await modelInput.press('Escape');
     await expect(modelInput).toHaveAttribute('aria-expanded', 'false');
 
@@ -147,7 +297,7 @@ test.describe('Model selection task payload', () => {
     await expect(submit).toBeEnabled();
 
     const expectedTaskBody = {
-      prompt: submittedPrompt,
+      prompt: refreshedPrompt,
       repo: { mode: 'none' },
       runtime: { type: 'local' },
       agents: [{ type: 'codex', version: 'latest' }],
@@ -212,9 +362,14 @@ test.describe('Model selection task payload', () => {
     });
     expect((await draftDeleteResponse).status()).toBe(204);
     await expect(draftCard).toHaveCount(0);
-    await expect(page.getByText(submittedPrompt, { exact: true })).toHaveCount(0);
-    await expect(page.getByRole('listbox').filter({ hasText: submittedPrompt })).toHaveCount(0);
+    await expect(page.getByText(refreshedPrompt, { exact: true })).toHaveCount(0);
+    await expect(page.getByRole('listbox').filter({ hasText: refreshedPrompt })).toHaveCount(0);
     expect(taskPostCount).toBe(1);
     expect(routeViolation).toBeUndefined();
+    // Keep observing through task creation and durable-draft deletion so a
+    // delayed duplicate model-selection save cannot escape the cardinality
+    // contract merely by arriving after the first matching response.
+    expect(selectionUpdates).toEqual([expectedSelectionUpdate]);
+    page.off('request', recordSelectionUpdate);
   });
 });
