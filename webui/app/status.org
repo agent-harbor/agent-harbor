@@ -10,7 +10,109 @@ Refactor the WebUI to follow the TUI's proven MVVM architecture pattern:
 - All async operations use Effect.ts for deterministic testing with fake time
 - Consolidated state management with single source of truth
 
-* Current Status: MV03 O8 REPOSITORY-FREE DRAFT BOOTSTRAP CORRECTION PREPARED - NOT DEPLOYED
+* Current Status: MV03 durable draft-card compatibility port independently reviewed; deployment pending
+
+* MV03 Durable Draft-Card Identity Compatibility Port (2026-08-30)
+
+** Scope and provenance
+- Exact compatibility base and currently deployed static WebUI revision:
+  =d7cd57e0845f56ffc13331cd462d570ec841a612= (tree
+  =2240a8342ee74b9f86289acda64bf0b884d79df5=, parent
+  =5e0fbace910451b4803fa296a5fa83912c95f5d9=), retaining the platform pin
+  =50027373a4382de81f6175c6ec12164fa65b7750=. This is a narrow WebUI port;
+  no later product, platform, server, or infrastructure changes are merged.
+- Normative product-mainline source: independently reviewed commit
+  =64f3c16d0d4e5249e978335751ec15692e34f638=, landed as product =dev=
+  commit =ae8b2107a3e440ab3443be4132d0a1f3b88f2ac6= with exact reviewed/landed
+  tree =e8bbe08a1bfbfc18ead8403459910dff10cc6327= through product PR #523.
+- Production BYO O10 run =33279314568= attempt =1= proved executor enrollment,
+  SVID persistence, QUIC connection, authorized =HelloAck=, heartbeat, HTTP 200
+  WebUI load, and one task feed without failed API responses, browser requests,
+  page errors, or browser failure. It then failed before task creation because
+  the exact visible =Codex latest= option did not survive the active interaction.
+  O10 is consumed and is neither successful nor reusable.
+
+** Implemented
+- [X] Key =TaskFeedDraftsSection='s Solid =<For>= boundary by each draft's
+  durable ID instead of transient =DraftTask= object identity. A reactive ID
+  map supplies every retained card with the latest same-ID server value, while
+  reorder, add, and remove operations move, create, and dispose only the
+  appropriate card nodes.
+- [X] Preserve the exact connected =DraftTaskCard= and =ModelMultiSelect=
+  DOM nodes across a same-ID =LiveStore.refreshDrafts()= replacement without
+  suppressing refresh, retaining stale values, manipulating TomSelect internals,
+  or adding fallback behavior.
+- [X] Add a Solid list-boundary regression proving exact retained node identity,
+  reordered IDs, removed-node disposal, new-ID creation, and reactive prompt and
+  timestamp propagation. Deliberate object-keyed, index-keyed, and non-reactive
+  lookup mutations each fail the required identity or fresh-value assertion.
+- [X] Extend the compatibility browser journey without replacing its public New
+  draft creation, exact draft POST, prompt edit/save, repository-free selection,
+  real model increment, exact task POST, or durable deletion coverage. The SSR
+  test route keeps Dashboard data server-side and skips the pre-store provider
+  refresh, so TaskFeed initialization is browser GET #1 and the first exact
+  post-create reconciliation is held as browser GET #2. The deployed CSR adds
+  its browser route-data GET before the same semantic reconciliation, making it
+  production browser GET #3. The test opens the exact visible =Codex latest=
+  option, publishes a changed same-ID server value, releases the held refresh,
+  and requires the original card and selector nodes, newest prompt,
+  focused/expanded combobox, exact option/increment, one exact selection PUT,
+  and the exact refreshed task body.
+- [X] Keep selection-request observation active through task creation and draft
+  deletion so delayed duplicate saves cannot escape the singleton contract.
+  Failure teardown releases any held request and awaits it only when interception
+  occurred; it cannot wait on a refresh that was never reached.
+
+** Credential-free verification
+- [X] Focused list-boundary Vitest: PASS (1/1). Deliberate old-object and
+  index-keyed mutations fail exact retained-node identity, and a non-reactive
+  same-ID lookup fails refreshed prompt propagation; each mutation was restored.
+- [X] The compatibility source contract now requires the wildcard collection
+  route, exact public POST cardinality/body, post-create guard, hold/fetch/fulfill
+  order, exact local SSR ordinal, public button order, same-ID replacement,
+  exact retained nodes, fresh-value propagation, focused/expanded public
+  option, singleton selection save, exact task POST, and deletion order. It
+  rejects API draft seeding, sleeps, test-timeout changes, forced clicks,
+  =.first()= ambiguity, skipped/fixme/only tests, native-control shortcuts, and
+  TomSelect-internal manipulation. Focused component plus source-contract
+  Vitest passed 4/4 after the independent review strengthening.
+- [X] Full active WebUI Vitest: PASS (229 files, 6,428 tests). The first broad
+  run found only the stale exact-route-string source contract; after it was
+  strengthened for the semantic wildcard barrier, the implementation run
+  passed 6,427 tests. The independent reviewer then strengthened the journey
+  contract and passed the final 6,428-test suite.
+- [X] Focused Playwright browser project with =--retries=0=: PASS (1/1). The
+  final run proved public draft creation, exact draft POST, prompt save,
+  repository-free selection, exact visible model option, same-ID replacement,
+  retained card/selector nodes, newest prompt, focused/expanded combobox, one
+  exact selection PUT, exact task POST, and durable deletion. No retry, timeout
+  increase, sleep, forced action, hidden/native control, or skipped assertion
+  was added.
+- [X] =just webui-lint=: PASS; =just webui-type-check=: PASS;
+  =just webui-build=: PASS. Focused Prettier check passed all four changed
+  TypeScript/TSX files after formatting, and =prek run --files= passed on all
+  five source/status paths, including ESLint, Prettier, SPDX, and WebUI
+  type-check hooks.
+- [X] =git diff --check= passed. The six tracked REST-client outputs generated
+  by WebUI build prerequisites were restored to exact =d7cd57e= content; the
+  final change contains no generated build artifact or lockfile change.
+- [X] Independent strict review repeated the real browser journey with retries
+  disabled, all three deliberate component mutations, the complete active
+  Vitest suite, app and E2E lint, type-check, production build, formatting,
+  repository hooks, whitespace checks, and artifact/lockfile/submodule audit.
+  The reviewer strengthened the source contract before accepting the result;
+  no implementation or test weakening was required.
+- [X] The independently reviewed result is recorded in one reviewer-owned,
+  signed, DCO-bearing commit rooted directly on =d7cd57e=.
+- [ ] Immutable compatibility source publication, static WebUI deployment
+  evidence, and a fresh one-shot canary remain pending.
+
+** Production boundary
+- This is an independently reviewed source-only compatibility port. It
+  authorizes no static WebUI publication, production dispatch, O10 reuse,
+  infrastructure mutation, or lifecycle/readiness claim. Immutable static-WebUI
+  deployment evidence and explicit authorization of a fresh one-shot ordinal
+  are still required before another production canary.
 
 * MV03 O8 Repository-Free Draft Bootstrap Correction (2026-08-29)
 
