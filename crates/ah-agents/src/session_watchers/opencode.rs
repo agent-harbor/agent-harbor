@@ -439,6 +439,35 @@ struct SqliteScan {
     deferred: usize,
 }
 
+/// The durable events one mutable OpenCode tool-part row can produce.
+///
+/// OpenCode updates one `part` row as a tool call moves from `pending` to
+/// `running` and finally to `completed` or `error`. Those updates describe one
+/// logical call, not a new call on every write. Keep a monotonic high-water
+/// mark per row so live ingestion emits one use and one result while still
+/// preserving consecutive calls that happen to use the same tool. The retained
+/// identity combines the SQLite row id with OpenCode's callID so a defensive
+/// import that reuses a row id cannot inherit an earlier call's lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SqliteToolLifecycle {
+    Pending,
+    Use,
+    Result,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum SqlitePartIdentity {
+    Row(String),
+    Tool { row_id: String, call_id: String },
+}
+
+#[derive(Debug, Clone)]
+struct SeenSqlitePart {
+    data: String,
+    tool_lifecycle: Option<SqliteToolLifecycle>,
+    tool_use_emitted: bool,
+}
+
 impl OpenCodeSessionWatcher {
     /// Create a new OpenCode session watcher.
     ///
@@ -1023,16 +1052,16 @@ impl OpenCodeSessionWatcher {
                 }
             }
             "tool" => {
-                let tool_name = part_json["tool"].as_str().unwrap_or("unknown").to_string();
-                let call_id = part_json["callID"]
-                    .as_str()
-                    .or_else(|| part_json["call_id"].as_str())
-                    .unwrap_or_default()
-                    .to_string();
+                let lifecycle = Self::sqlite_tool_lifecycle(part_json)?;
+                let tool_name = Self::sqlite_tool_name(part_json)?;
+                let call_id = Self::sqlite_tool_call_id(part_json)?;
                 let state = &part_json["state"];
                 let status = state["status"].as_str().unwrap_or_default();
 
-                if status == "completed" || status == "error" || state["output"].is_string() {
+                if lifecycle == SqliteToolLifecycle::Pending {
+                    return None;
+                }
+                if lifecycle == SqliteToolLifecycle::Result {
                     let content = state["output"].as_str().unwrap_or_default().to_string();
                     SessionEntryType::ToolResult {
                         tool_id: format!("{tool_name}:{call_id}"),
@@ -1040,11 +1069,7 @@ impl OpenCodeSessionWatcher {
                         is_error: status == "error",
                     }
                 } else {
-                    SessionEntryType::ToolUse {
-                        tool_name,
-                        tool_id: Some(call_id),
-                        args: state["input"].clone(),
-                    }
+                    Self::sqlite_tool_use_entry(part_json)?
                 }
             }
             other if Self::is_known_non_event_part_type(other) => return None,
@@ -1064,6 +1089,53 @@ impl OpenCodeSessionWatcher {
         ))
     }
 
+    fn sqlite_tool_call_id(part_json: &serde_json::Value) -> Option<&str> {
+        part_json["callID"]
+            .as_str()
+            .or_else(|| part_json["call_id"].as_str())
+            .filter(|call_id| !call_id.trim().is_empty())
+    }
+
+    fn sqlite_tool_name(part_json: &serde_json::Value) -> Option<&str> {
+        part_json["tool"].as_str().filter(|tool_name| !tool_name.trim().is_empty())
+    }
+
+    fn sqlite_tool_use_entry(part_json: &serde_json::Value) -> Option<SessionEntryType> {
+        Some(SessionEntryType::ToolUse {
+            tool_name: Self::sqlite_tool_name(part_json)?.to_string(),
+            tool_id: Some(Self::sqlite_tool_call_id(part_json)?.to_string()),
+            args: part_json["state"]["input"].clone(),
+        })
+    }
+
+    fn sqlite_tool_lifecycle(part_json: &serde_json::Value) -> Option<SqliteToolLifecycle> {
+        if part_json["type"].as_str() != Some("tool") {
+            return None;
+        }
+        Self::sqlite_tool_name(part_json)?;
+        Self::sqlite_tool_call_id(part_json)?;
+
+        match part_json["state"]["status"].as_str()? {
+            "pending" => Some(SqliteToolLifecycle::Pending),
+            "running" => Some(SqliteToolLifecycle::Use),
+            "completed" | "error" => Some(SqliteToolLifecycle::Result),
+            _ => None,
+        }
+    }
+
+    fn sqlite_part_identity(part_id: &str, part_json: &serde_json::Value) -> SqlitePartIdentity {
+        match (
+            part_json["type"].as_str(),
+            Self::sqlite_tool_call_id(part_json),
+        ) {
+            (Some("tool"), Some(call_id)) => SqlitePartIdentity::Tool {
+                row_id: part_id.to_string(),
+                call_id: call_id.to_string(),
+            },
+            _ => SqlitePartIdentity::Row(part_id.to_string()),
+        }
+    }
+
     /// Is this `part` row still being written?
     ///
     /// OpenCode's SQLite `part` rows are **mutable**: the assistant's text part
@@ -1081,25 +1153,27 @@ impl OpenCodeSessionWatcher {
     /// text parts and the pre-`time` formats the 1.1.x fixtures use — are
     /// written once and are complete on sight.
     ///
-    /// Deliberately scoped to the two streamed prose types. `tool` parts carry
-    /// their own lifecycle in `state.status` (which
-    /// [`Self::sqlite_part_json_to_event`] already projects as ToolUse then
-    /// ToolResult), and the bookkeeping types (`step-*`, `snapshot`, `patch`, …)
-    /// project to no event at all — deferring one of those on an unrelated
-    /// `time` shape would leave the watcher permanently "not caught up" and
-    /// stall every drain waiting on it.
+    /// Tool input is also mutable while its state is `pending`: OpenCode's
+    /// schema retains both the partial input and its raw streamed form. Wait
+    /// for `running`, when the arguments are executable, before projecting the
+    /// call. The bookkeeping types (`step-*`, `snapshot`, `patch`, …) project
+    /// to no event at all; deferring those on an unrelated `time` shape would
+    /// leave the watcher permanently "not caught up" and stall every drain.
     fn sqlite_part_is_still_streaming(part_json: &serde_json::Value) -> bool {
-        if !matches!(part_json["type"].as_str(), Some("text") | Some("reasoning")) {
-            return false;
+        match part_json["type"].as_str() {
+            Some("text") | Some("reasoning") => {
+                let time = &part_json["time"];
+                time.is_object() && time["end"].is_null()
+            }
+            Some("tool") => part_json["state"]["status"].as_str() == Some("pending"),
+            _ => false,
         }
-        let time = &part_json["time"];
-        time.is_object() && time["end"].is_null()
     }
 
     fn read_latest_sqlite_events(
         db_path: &Path,
         pinned_session_id: Option<&str>,
-        seen_parts: &mut HashMap<String, String>,
+        seen_parts: &mut HashMap<SqlitePartIdentity, SeenSqlitePart>,
         start_from_end: bool,
         event_index: &mut u64,
     ) -> SessionWatcherResult<SqliteScan> {
@@ -1178,23 +1252,6 @@ impl OpenCodeSessionWatcher {
                     .get(1)
                     .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
 
-                // Dedupe on the row's CONTENT, not merely its id. OpenCode
-                // rewrites a `part` row in place while the assistant message
-                // streams, so an id-keyed "have I seen this part?" consumes the
-                // row in whatever half-written state the poll happened to catch
-                // and never looks at it again. See
-                // `sqlite_part_is_still_streaming` for the captured evidence.
-                if seen_parts.get(&part_id).is_some_and(|seen| seen == &part_data) {
-                    continue;
-                }
-
-                if start_from_end {
-                    // Baseline pass: record the state we are choosing to ignore
-                    // so later passes only report what changed after it.
-                    seen_parts.insert(part_id, part_data);
-                    continue;
-                }
-
                 let part_json: serde_json::Value = match serde_json::from_str(&part_data) {
                     Ok(part_json) => part_json,
                     Err(error) => {
@@ -1211,6 +1268,37 @@ impl OpenCodeSessionWatcher {
                         continue;
                     }
                 };
+                let identity = Self::sqlite_part_identity(&part_id, &part_json);
+
+                // Dedupe on both the logical identity and current content.
+                // OpenCode mutates rows in place, and defensive import paths
+                // may reuse a row id for a different retained callID.
+                if seen_parts.get(&identity).is_some_and(|seen| seen.data == part_data) {
+                    continue;
+                }
+
+                let current_tool_lifecycle = Self::sqlite_tool_lifecycle(&part_json);
+                let previous_tool_lifecycle =
+                    seen_parts.get(&identity).and_then(|seen| seen.tool_lifecycle);
+                let tool_lifecycle =
+                    previous_tool_lifecycle.into_iter().chain(current_tool_lifecycle).max();
+                let previous_tool_use_emitted =
+                    seen_parts.get(&identity).is_some_and(|seen| seen.tool_use_emitted);
+
+                if start_from_end {
+                    // Baseline pass: remember both the bytes and the logical
+                    // lifecycle stage we are choosing to ignore. A pending
+                    // baseline call may still advance to a result later.
+                    seen_parts.insert(
+                        identity,
+                        SeenSqlitePart {
+                            data: part_data,
+                            tool_lifecycle,
+                            tool_use_emitted: false,
+                        },
+                    );
+                    continue;
+                }
 
                 if Self::sqlite_part_is_still_streaming(&part_json) {
                     // Leave it unrecorded so the completed state is projected
@@ -1223,14 +1311,54 @@ impl OpenCodeSessionWatcher {
                     continue;
                 }
 
-                if let Some(mut event) =
-                    Self::sqlite_part_json_to_event(role, &part_json, *event_index)
-                {
-                    event.raw_json = Some(part_data.clone());
-                    events.push(event);
-                    *event_index += 1;
+                let advances_tool_lifecycle = match current_tool_lifecycle {
+                    Some(current) => {
+                        previous_tool_lifecycle.is_none_or(|previous| current > previous)
+                    }
+                    None => true,
+                };
+                let missed_tool_use = current_tool_lifecycle == Some(SqliteToolLifecycle::Result)
+                    && advances_tool_lifecycle
+                    && !previous_tool_use_emitted;
+                let mut tool_use_emitted = previous_tool_use_emitted;
+                if missed_tool_use {
+                    // Polling can first observe a fast call only after it has
+                    // completed. Completed/error rows retain the final input
+                    // and callID, so recover the use before emitting the result
+                    // instead of losing one half of the logical lifecycle.
+                    if let Some(entry_type) = Self::sqlite_tool_use_entry(&part_json) {
+                        let mut event = SessionFileEvent::new(
+                            format!("opencode-sqlite-{part_id}-{}", Uuid::new_v4()),
+                            entry_type,
+                            *event_index,
+                            AgentType::OpenCode,
+                        );
+                        event.raw_json = Some(part_data.clone());
+                        events.push(event);
+                        *event_index += 1;
+                        tool_use_emitted = true;
+                    }
                 }
-                seen_parts.insert(part_id, part_data);
+                if advances_tool_lifecycle {
+                    if let Some(mut event) =
+                        Self::sqlite_part_json_to_event(role, &part_json, *event_index)
+                    {
+                        event.raw_json = Some(part_data.clone());
+                        if matches!(&event.entry_type, SessionEntryType::ToolUse { .. }) {
+                            tool_use_emitted = true;
+                        }
+                        events.push(event);
+                        *event_index += 1;
+                    }
+                }
+                seen_parts.insert(
+                    identity,
+                    SeenSqlitePart {
+                        data: part_data,
+                        tool_lifecycle,
+                        tool_use_emitted,
+                    },
+                );
             }
         }
 
@@ -1246,8 +1374,9 @@ impl OpenCodeSessionWatcher {
         mut shutdown_rx: mpsc::Receiver<()>,
         start_from_end: bool,
     ) {
-        // part id -> the exact `data` payload we last projected for it.
-        let mut seen_parts: HashMap<String, String> = HashMap::new();
+        // Logical row/call identity -> the exact payload, highest lifecycle,
+        // and whether this watcher actually emitted the call's ToolUse.
+        let mut seen_parts: HashMap<SqlitePartIdentity, SeenSqlitePart> = HashMap::new();
         let mut event_index = progress.events_seen();
         let mut first_read = true;
         let mut consecutive_read_failures = 0_u32;
@@ -1727,14 +1856,28 @@ mod tests {
     // Test Helpers for 1.1.x Format
     // ========================================================================
 
-    fn write_test_log(name: &str, content: &str) {
+    fn create_test_log(name: &str) -> PathBuf {
         let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target")
             .join("test-logs")
             .join("opencode-session-watcher");
         std::fs::create_dir_all(&log_dir).expect("create test log dir");
         let log_path = log_dir.join(format!("{}-{}.log", name, Uuid::new_v4()));
-        std::fs::write(log_path, content).expect("write test log");
+        std::fs::write(&log_path, "").expect("create test log");
+        log_path
+    }
+
+    fn append_test_log(log_path: &Path, content: &str) {
+        use std::io::Write as _;
+
+        let mut log =
+            std::fs::OpenOptions::new().append(true).open(log_path).expect("open test log");
+        writeln!(log, "{content}").expect("append test log");
+    }
+
+    fn write_test_log(name: &str, content: &str) {
+        let log_path = create_test_log(name);
+        append_test_log(&log_path, content);
     }
 
     async fn setup_11x_storage(temp_dir: &TempDir) -> (PathBuf, String) {
@@ -2216,7 +2359,7 @@ mod tests {
         let mut rx = watcher.start(false).await.expect("Failed to start watcher");
 
         let mut events = Vec::new();
-        while events.len() < 2 {
+        while events.len() < 3 {
             let event = timeout(Duration::from_secs(2), rx.recv())
                 .await
                 .expect("Timeout")
@@ -2229,6 +2372,12 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event.entry_type, SessionEntryType::UserMessage { .. })),
             "SQLite watcher must emit native user messages"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event.entry_type, SessionEntryType::ToolUse { .. })),
+            "SQLite watcher must recover native tool-use evidence from a completed row"
         );
         assert!(
             events
@@ -2285,6 +2434,505 @@ mod tests {
         )
         .expect("insert streaming part");
         (db_path, part_id)
+    }
+
+    fn setup_mutable_tool_storage(temp_dir: &TempDir, log_path: &Path) -> PathBuf {
+        let db_path = temp_dir.path().join("opencode-tools.db");
+        let conn = Connection::open(&db_path).unwrap_or_else(|error| {
+            panic!(
+                "open mutable tool database: {error}; full log: {}",
+                log_path.display()
+            )
+        });
+        conn.execute_batch(
+            r#"
+            CREATE TABLE session (
+                id TEXT PRIMARY KEY,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL
+            );
+            CREATE TABLE message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                data TEXT NOT NULL,
+                time_created INTEGER NOT NULL
+            );
+            CREATE TABLE part (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                data TEXT NOT NULL,
+                time_created INTEGER NOT NULL
+            );
+            INSERT INTO session (id, time_created, time_updated) VALUES ('ses_tools', 1, 1);
+            INSERT INTO message (id, session_id, data, time_created)
+                VALUES ('msg_tools', 'ses_tools', '{"role":"assistant"}', 1);
+            "#,
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "create mutable tool schema: {error}; full log: {}",
+                log_path.display()
+            )
+        });
+        append_test_log(log_path, &format!("db_path={}", db_path.display()));
+        db_path
+    }
+
+    struct MutableToolPart<'a> {
+        part_id: &'a str,
+        call_id: &'a str,
+        tool_name: &'a str,
+        status: &'a str,
+        revision: u64,
+        time_created: i64,
+    }
+
+    impl<'a> MutableToolPart<'a> {
+        fn new(
+            part_id: &'a str,
+            call_id: &'a str,
+            tool_name: &'a str,
+            status: &'a str,
+            revision: u64,
+            time_created: i64,
+        ) -> Self {
+            Self {
+                part_id,
+                call_id,
+                tool_name,
+                status,
+                revision,
+                time_created,
+            }
+        }
+    }
+
+    struct MutableToolHarness {
+        _temp_dir: TempDir,
+        db_path: PathBuf,
+        log_path: PathBuf,
+        seen_parts: HashMap<SqlitePartIdentity, SeenSqlitePart>,
+        event_index: u64,
+    }
+
+    impl MutableToolHarness {
+        fn new(test_name: &str) -> Self {
+            let log_path = create_test_log(test_name);
+            let temp_dir = TempDir::new().unwrap_or_else(|error| {
+                panic!("create temp dir: {error}; full log: {}", log_path.display())
+            });
+            let db_path = setup_mutable_tool_storage(&temp_dir, &log_path);
+            Self {
+                _temp_dir: temp_dir,
+                db_path,
+                log_path,
+                seen_parts: HashMap::new(),
+                event_index: 0,
+            }
+        }
+
+        fn write(&self, part: MutableToolPart<'_>) {
+            let state = match part.status {
+                "pending" => serde_json::json!({
+                    "status": "pending",
+                    "input": {"path": "src/lib.rs", "revision": part.revision},
+                    "raw": format!("partial-{}", part.revision),
+                }),
+                "running" => serde_json::json!({
+                    "status": "running",
+                    "input": {"path": "src/lib.rs", "revision": part.revision},
+                    "metadata": {"revision": part.revision},
+                    "time": {"start": 100},
+                }),
+                "completed" | "error" => serde_json::json!({
+                    "status": part.status,
+                    "input": {"path": "src/lib.rs", "revision": part.revision},
+                    "output": format!("{}-{}", part.status, part.call_id),
+                    "metadata": {"revision": part.revision},
+                    "time": {"start": 100, "end": 200},
+                }),
+                status => serde_json::json!({
+                    "status": status,
+                    "input": {"path": "src/lib.rs", "revision": part.revision},
+                    "output": format!("unsupported-{status}"),
+                }),
+            };
+            self.write_raw(
+                part.part_id,
+                part.time_created,
+                serde_json::json!({
+                    "id": part.part_id,
+                    "sessionID": "ses_tools",
+                    "messageID": "msg_tools",
+                    "type": "tool",
+                    "callID": part.call_id,
+                    "tool": part.tool_name,
+                    "state": state,
+                }),
+            );
+        }
+
+        fn write_raw(&self, part_id: &str, time_created: i64, part_json: serde_json::Value) {
+            let data = part_json.to_string();
+            let conn = Connection::open(&self.db_path).unwrap_or_else(|error| {
+                panic!(
+                    "reopen database: {error}; full log: {}",
+                    self.log_path.display()
+                )
+            });
+            conn.execute(
+                "INSERT INTO part (id, session_id, message_id, data, time_created) \
+                 VALUES (?1, 'ses_tools', 'msg_tools', ?2, ?3) \
+                 ON CONFLICT(id) DO UPDATE SET data = excluded.data",
+                rusqlite::params![part_id, data, time_created],
+            )
+            .unwrap_or_else(|error| {
+                panic!(
+                    "write tool part: {error}; full log: {}",
+                    self.log_path.display()
+                )
+            });
+            append_test_log(
+                &self.log_path,
+                &format!("write part_id={part_id} time_created={time_created} data={data}"),
+            );
+        }
+
+        fn scan(&mut self, label: &str, start_from_end: bool) -> SqliteScan {
+            let scan = OpenCodeSessionWatcher::read_latest_sqlite_events(
+                &self.db_path,
+                Some("ses_tools"),
+                &mut self.seen_parts,
+                start_from_end,
+                &mut self.event_index,
+            )
+            .unwrap_or_else(|error| {
+                panic!(
+                    "scan {label}: {error}; full log: {}",
+                    self.log_path.display()
+                )
+            });
+            append_test_log(
+                &self.log_path,
+                &format!(
+                    "scan={label} start_from_end={start_from_end} deferred={} event_index={} events={:#?}",
+                    scan.deferred, self.event_index, scan.events
+                ),
+            );
+            scan
+        }
+
+        fn transition(&mut self, part: MutableToolPart<'_>, label: &str) -> SqliteScan {
+            self.write(part);
+            self.scan(label, false)
+        }
+
+        fn hint(&self) -> String {
+            format!("full log: {}", self.log_path.display())
+        }
+    }
+
+    fn tool_event_labels(scan: &SqliteScan) -> Vec<String> {
+        scan.events
+            .iter()
+            .map(|event| match &event.entry_type {
+                SessionEntryType::ToolUse {
+                    tool_name,
+                    tool_id: Some(tool_id),
+                    ..
+                } => format!("use:{tool_name}:{tool_id}"),
+                SessionEntryType::ToolResult { tool_id, .. } => format!("result:{tool_id}"),
+                other => format!("unexpected:{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_sqlite_watcher_projects_one_use_and_result_per_mutable_tool_part() {
+        let mut h = MutableToolHarness::new(
+            "test_sqlite_watcher_projects_one_use_and_result_per_mutable_tool_part",
+        );
+        let pending = h.transition(
+            MutableToolPart::new("prt_same", "call_same", "edit", "pending", 0, 1),
+            "pending",
+        );
+        assert!(
+            pending.events.is_empty() && pending.deferred == 1,
+            "pending input was not deferred; {}",
+            h.hint()
+        );
+
+        let running = h.transition(
+            MutableToolPart::new("prt_same", "call_same", "edit", "running", 1, 1),
+            "running",
+        );
+        assert_eq!(
+            tool_event_labels(&running),
+            ["use:edit:call_same"],
+            "{}",
+            h.hint()
+        );
+
+        let running_update = h.transition(
+            MutableToolPart::new("prt_same", "call_same", "edit", "running", 2, 1),
+            "running-update",
+        );
+        assert!(
+            running_update.events.is_empty(),
+            "running mutation duplicated ToolUse; {}",
+            h.hint()
+        );
+
+        let completed = h.transition(
+            MutableToolPart::new("prt_same", "call_same", "edit", "completed", 3, 1),
+            "completed",
+        );
+        assert_eq!(
+            tool_event_labels(&completed),
+            ["result:edit:call_same"],
+            "{}",
+            h.hint()
+        );
+
+        let terminal_update = h.transition(
+            MutableToolPart::new("prt_same", "call_same", "edit", "error", 4, 1),
+            "terminal-update",
+        );
+        assert!(
+            terminal_update.events.is_empty() && h.event_index == 2,
+            "terminal mutation duplicated ToolResult; {}",
+            h.hint()
+        );
+    }
+
+    #[test]
+    fn test_sqlite_watcher_preserves_distinct_consecutive_calls_to_same_tool() {
+        let mut h = MutableToolHarness::new(
+            "test_sqlite_watcher_preserves_distinct_consecutive_calls_to_same_tool",
+        );
+        h.write(MutableToolPart::new(
+            "prt_read_one",
+            "call_read_one",
+            "read",
+            "running",
+            1,
+            1,
+        ));
+        h.write(MutableToolPart::new(
+            "prt_read_two",
+            "call_read_two",
+            "read",
+            "running",
+            1,
+            2,
+        ));
+        let scan = h.scan("two-read-calls", false);
+        assert_eq!(
+            tool_event_labels(&scan),
+            ["use:read:call_read_one", "use:read:call_read_two"],
+            "{}",
+            h.hint()
+        );
+        assert_eq!(h.event_index, 2, "{}", h.hint());
+    }
+
+    #[test]
+    fn test_sqlite_watcher_treats_reused_row_with_new_call_id_as_a_new_call() {
+        let mut h = MutableToolHarness::new(
+            "test_sqlite_watcher_treats_reused_row_with_new_call_id_as_a_new_call",
+        );
+        for (call_id, revision) in [("call_read_one", 1), ("call_read_two", 2)] {
+            let use_scan = h.transition(
+                MutableToolPart::new("prt_reused", call_id, "read", "running", revision, 1),
+                call_id,
+            );
+            assert_eq!(
+                tool_event_labels(&use_scan),
+                [format!("use:read:{call_id}")],
+                "row reuse suppressed a distinct call; {}",
+                h.hint()
+            );
+            let result_scan = h.transition(
+                MutableToolPart::new("prt_reused", call_id, "read", "completed", revision + 10, 1),
+                "result",
+            );
+            assert_eq!(
+                tool_event_labels(&result_scan),
+                [format!("result:read:{call_id}")],
+                "{}",
+                h.hint()
+            );
+        }
+        assert_eq!(h.event_index, 4, "{}", h.hint());
+    }
+
+    #[test]
+    fn test_sqlite_watcher_recovers_use_before_terminal_first_observed() {
+        let mut h = MutableToolHarness::new(
+            "test_sqlite_watcher_recovers_use_before_terminal_first_observed",
+        );
+        let scan = h.transition(
+            MutableToolPart::new("prt_fast", "call_fast", "bash", "completed", 1, 1),
+            "terminal-first",
+        );
+        assert_eq!(
+            tool_event_labels(&scan),
+            ["use:bash:call_fast", "result:bash:call_fast"],
+            "{}",
+            h.hint()
+        );
+        assert_eq!(
+            scan.events.iter().map(|event| event.file_offset).collect::<Vec<_>>(),
+            [0, 1],
+            "recovered events were not ordered; {}",
+            h.hint()
+        );
+        assert_ne!(
+            scan.events[0].event_id,
+            scan.events[1].event_id,
+            "{}",
+            h.hint()
+        );
+        assert!(
+            scan.events.iter().all(|event| {
+                event.event_id.starts_with("opencode-sqlite-prt_fast-")
+                    && event.raw_json.as_deref().is_some_and(|raw| {
+                        raw.contains("\"callID\":\"call_fast\"")
+                            && raw.contains("\"status\":\"completed\"")
+                    })
+            }),
+            "recovered events lost identity or raw_json; {}",
+            h.hint()
+        );
+    }
+
+    #[test]
+    fn test_sqlite_watcher_start_from_end_completes_only_in_flight_calls() {
+        let mut h = MutableToolHarness::new(
+            "test_sqlite_watcher_start_from_end_completes_only_in_flight_calls",
+        );
+        for part in [
+            MutableToolPart::new("prt_pending", "call_pending", "edit", "pending", 1, 1),
+            MutableToolPart::new("prt_running", "call_running", "bash", "running", 1, 2),
+            MutableToolPart::new("prt_terminal", "call_terminal", "read", "completed", 1, 3),
+        ] {
+            h.write(part);
+        }
+        assert!(h.scan("baseline", true).events.is_empty(), "{}", h.hint());
+
+        h.write(MutableToolPart::new(
+            "prt_running",
+            "call_running",
+            "bash",
+            "running",
+            2,
+            2,
+        ));
+        h.write(MutableToolPart::new(
+            "prt_terminal",
+            "call_terminal",
+            "read",
+            "completed",
+            2,
+            3,
+        ));
+        assert!(
+            h.scan("historical-mutations", false).events.is_empty(),
+            "historical rows replayed after mutation; {}",
+            h.hint()
+        );
+
+        let pending_running = h.transition(
+            MutableToolPart::new("prt_pending", "call_pending", "edit", "running", 2, 1),
+            "pending-became-running",
+        );
+        assert_eq!(
+            tool_event_labels(&pending_running),
+            ["use:edit:call_pending"],
+            "{}",
+            h.hint()
+        );
+
+        h.write(MutableToolPart::new(
+            "prt_pending",
+            "call_pending",
+            "edit",
+            "completed",
+            3,
+            1,
+        ));
+        h.write(MutableToolPart::new(
+            "prt_running",
+            "call_running",
+            "bash",
+            "completed",
+            3,
+            2,
+        ));
+        let completed = h.scan("in-flight-completed", false);
+        assert_eq!(
+            tool_event_labels(&completed),
+            [
+                "result:edit:call_pending",
+                "use:bash:call_running",
+                "result:bash:call_running",
+            ],
+            "in-flight baseline call produced a dangling result; {}",
+            h.hint()
+        );
+    }
+
+    #[test]
+    fn test_sqlite_watcher_rejects_unknown_and_malformed_tool_states() {
+        let mut h = MutableToolHarness::new(
+            "test_sqlite_watcher_rejects_unknown_and_malformed_tool_states",
+        );
+        h.write(MutableToolPart::new(
+            "prt_unknown",
+            "call_unknown",
+            "bash",
+            "queued",
+            1,
+            1,
+        ));
+        h.write_raw(
+            "prt_missing_status",
+            2,
+            serde_json::json!({
+                "id": "prt_missing_status",
+                "type": "tool",
+                "callID": "call_missing_status",
+                "tool": "read",
+                "state": {"input": {}, "output": "must not imply completion"},
+            }),
+        );
+        h.write_raw(
+            "prt_missing_call",
+            3,
+            serde_json::json!({
+                "id": "prt_missing_call",
+                "type": "tool",
+                "tool": "edit",
+                "state": {"status": "completed", "input": {}, "output": "unsafe"},
+            }),
+        );
+        assert!(
+            h.scan("invalid", false).events.is_empty(),
+            "invalid rows fabricated calls; {}",
+            h.hint()
+        );
+
+        let valid_update = h.transition(
+            MutableToolPart::new("prt_unknown", "call_unknown", "bash", "running", 2, 1),
+            "valid-update",
+        );
+        assert_eq!(
+            tool_event_labels(&valid_update),
+            ["use:bash:call_unknown"],
+            "invalid state prevented a later valid transition; {}",
+            h.hint()
+        );
     }
 
     /// Regression: an assistant text part that the watcher first sees MID-STREAM
