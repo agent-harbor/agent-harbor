@@ -69,7 +69,7 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -116,7 +116,7 @@ jobs:
           cat output/agent-harbor-alpine-zfs.SHA256SUMS
 
       - name: Upload Alpine ZFS images
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: alpine-zfs-images
           path: |
@@ -128,7 +128,7 @@ jobs:
 
       - name: Upload build log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: alpine-zfs-build-log
           path: infra/packer/packer-build.log
@@ -147,7 +147,7 @@ jobs:
     timeout-minutes: 90
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -194,7 +194,7 @@ jobs:
           cat output/agent-harbor-ubuntu-zfs.SHA256SUMS
 
       - name: Upload Ubuntu ZFS images
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ubuntu-zfs-images
           path: |
@@ -206,7 +206,7 @@ jobs:
 
       - name: Upload build log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ubuntu-zfs-build-log
           path: infra/packer/packer-build.log
@@ -245,7 +245,7 @@ jobs:
             build_result: ${{ needs.build-ubuntu-zfs.result }}
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Skip if build failed
         if: matrix.build_result != 'success'
@@ -255,7 +255,7 @@ jobs:
 
       - name: Download image artifacts
         if: matrix.build_result == 'success'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ${{ matrix.artifact }}
           path: test-images/
@@ -358,18 +358,18 @@ jobs:
       packages: write
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Download Alpine ZFS images
         if: needs.build-alpine-zfs.result == 'success'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: alpine-zfs-images
           path: dist/
 
       - name: Download Ubuntu ZFS images
         if: needs.build-ubuntu-zfs.result == 'success'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ubuntu-zfs-images
           path: dist/
