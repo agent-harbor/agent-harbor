@@ -3913,6 +3913,7 @@
        - Missing: exact-image cloud launchers and live QEMU/KVM REST access-point/tunnel validation remain outstanding; local-VM exact image artifacts now have a deterministic REST launcher seam when explicit target REST metadata is present or when launch-time cloud-init plus SSH loopback tunneling can bootstrap the target REST access point.
      - [-] Wire `ah task`, `ah agent start`, and `ah review`
        - Partial: `ah task` preserves `auto`/`clean`/`dirty`/specific selectors through REST task creation; `ah review` continues to forward starting-point selectors to child launcher commands.
+       - Completed: foreground `ah review` VM/devcontainer launches keep their recorder-created `AH_SESSION_ID` exclusively as the independently authorized `parent_session_id`; they send a `task_id` only when an explicit `AH_TASK_ID` identifies a persisted task. The REST handler continues to require every explicit task link to resolve to the selected team, so recorder session identities are not reinterpreted as tasks and cross-team task reuse remains forbidden.
        - Partial: legacy `ah agent start` now uses the shared starting-point selector grammar, so explicit `--starting-point auto`, `clean`, and `dirty` are forwarded as `auto:<repo>`, `clean:<repo>`, and `dirty:<repo>` instead of dropping `auto` or collapsing modes to bare tokens. `--from-snapshot` remains exact pass-through and has priority.
        - Partial: `ah agent workspace prepare` decodes repository-qualified selectors while preserving legacy bare `clean`/`dirty` compatibility; explicit `auto:<repo>` keeps previous local workspace-preparation behavior until a concrete filesystem starting point is selected.
        - Completed: a shared local-db Layer-4 image artifact selector now matches active records by source commit/ref, runtime artifact kind, execution-environment kind, artifact recency, and deterministic id tie-break.
@@ -3945,6 +3946,18 @@
     Linux NixOS base now explicitly enables ACPI power-button handling and pins
     logind power-key behavior to `poweroff`; full starting-point materialization
     still needs verifier rerun before this is counted as live QEMU success.
+
+    Live validation note (2026-08-31): a generic
+    `ah review codebase --security-execution-boundaries --sandbox-type vm
+    --vm-orchestrator qemu --starting-point auto --working-copy isolated`
+    successfully materialized Layer 3 and Layer 4, then exposed an ownership-ID
+    caller defect before Codex launched: the recorder-created foreground session
+    UUID was sent as both `parent_session_id` and `task_id`, so the production
+    REST handler correctly returned `403 task_forbidden` because no selected-team
+    task row existed. The caller now preserves the existing wire contract by
+    omitting `task_id` unless `AH_TASK_ID` is explicit. Focused production-path
+    regressions pass below; a complete live review rerun remains outstanding and
+    this note does not claim an end-to-end VM review success.
 
 *** Verification
      - test_name: test_launch_auto_selects_tracked_branch_image
@@ -4375,6 +4388,30 @@
        mocks: production local server with deterministic VM-session launcher and enrollment registry
        status: passed
        verification: `just test-rust-package ah-rest-server --test vm_session_launch` passed all 24 tests, 0 failed, 0 ignored.
+
+     - test_name: vm_session_owner_ids_do_not_treat_foreground_review_session_as_task
+       description: The production VM/devcontainer launch caller sends a recorder-created foreground review session only as `parent_session_id`, omits `task_id` when `AH_TASK_ID` is absent or blank, and preserves a distinct explicit persisted task ID when one is provided.
+       test_type: unit (production request ownership derivation)
+       file: crates/ah-cli/src/agent/start.rs
+       mocks: none
+       status: passed
+       verification: `just test-rust-single vm_session_owner_ids_do_not_treat_foreground_review_session_as_task` passed 1 selected test, 0 failed, 0 ignored; the test wrote a unique full-output log.
+
+     - test_name: launch_allows_single_user_parent_backed_only_by_recording_events
+       description: The production launch handler accepts a taskless foreground parent backed by the configured recorder event store and reaches the VM launcher.
+       test_type: REST launch integration
+       file: crates/ah-rest-server/tests/vm_session_launch.rs
+       mocks: deterministic VM launcher and executor presence registry; real in-memory SQLite session store and real AHR event writer
+       status: passed
+       verification: `just test-rust-single launch_allows_single_user_parent_backed_only_by_recording_events` passed 1 selected test, 0 failed, 0 ignored; the test created a unique full-output log and reached its single expected launcher invocation.
+
+     - test_name: vm_session_creation_preserves_selected_team_and_task_scope
+       description: The database-backed authorization path accepts no task link for a taskless foreground request, rejects a nonexistent explicit task, retains an explicit Team A task link for Team A, and rejects reuse when Team B is selected.
+       test_type: integration (production authorization helper plus real task/session stores)
+       file: crates/ah-rest-server/src/handlers/vm_sessions.rs
+       mocks: none; real in-memory SQLite task/session stores
+       status: passed
+       verification: `just test-rust-single vm_session_creation_preserves_selected_team_and_task_scope` passed 1 selected test, 0 failed, 0 ignored; the test created a unique full-output log and observed `403 Forbidden` for both a nonexistent task and cross-team task reuse.
 
      Evidence run on 2026-08-10:
       - The required first check,

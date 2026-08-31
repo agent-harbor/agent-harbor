@@ -2126,6 +2126,33 @@ mod tests {
         path
     }
 
+    struct FailureLog(std::path::PathBuf);
+
+    impl Drop for FailureLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write as _;
+
+                let size = fs::metadata(&self.0).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.0.display()
+                );
+            }
+        }
+    }
+
+    fn append_test_log(path: &std::path::Path, message: &str) {
+        use std::io::Write as _;
+
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .expect("open vm_sessions test log");
+        writeln!(file, "{message}").expect("append vm_sessions test log");
+    }
+
     struct RouteCleanupStubClient;
 
     #[async_trait::async_trait]
@@ -2312,6 +2339,8 @@ mod tests {
 
     #[tokio::test]
     async fn vm_session_creation_preserves_selected_team_and_task_scope() {
+        let log = create_test_log("vm-session-selected-team-and-task-scope");
+        let _failure_log = FailureLog(log.clone());
         let deps =
             crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
                 .await
@@ -2354,6 +2383,50 @@ mod tests {
             .await
             .unwrap();
 
+        let mut foreground_request = sample_request(Some("foreground review session"));
+        foreground_request.parent_session_id = Some("foreground-review-session".to_string());
+        assert_eq!(
+            verified_task_id_for_request(
+                &state,
+                tenant.org_id().as_str(),
+                &foreground_request,
+                Some(&team_a),
+            )
+            .await
+            .unwrap(),
+            None,
+            "a foreground session with no task_id must not require or invent a persisted task link; log={}",
+            log.display()
+        );
+        append_test_log(
+            &log,
+            "foreground task_id=None accepted without inventing a task link",
+        );
+
+        let mut missing_task_request = sample_request(Some("missing task must fail closed"));
+        missing_task_request.task_id = Some("missing-persisted-task".to_string());
+        let missing_task = verified_task_id_for_request(
+            &state,
+            tenant.org_id().as_str(),
+            &missing_task_request,
+            Some(&team_a),
+        )
+        .await
+        .expect_err("an arbitrary missing task id must be rejected");
+        assert_eq!(
+            missing_task.status(),
+            StatusCode::FORBIDDEN,
+            "a nonexistent task_id must fail closed; log={}",
+            log.display()
+        );
+        append_test_log(
+            &log,
+            &format!(
+                "missing task_id rejected with status={}",
+                missing_task.status()
+            ),
+        );
+
         let session_id = "vm-team-a-session";
         let mut request = sample_request(Some("run in Team A"));
         request.task_id = Some(task_id.to_string());
@@ -2378,7 +2451,8 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some(team_a.as_str()),
-            "the VM session row must be stamped with the selected team"
+            "the VM session row must be stamped with the selected team; log={}",
+            log.display()
         );
         assert_eq!(
             DbSessionStore::for_database(state.db.as_ref(), &tenant)
@@ -2388,7 +2462,8 @@ mod tests {
                 .and_then(|record| record.task_id)
                 .as_deref(),
             Some(task_id),
-            "the VM session must retain its verified same-team task link"
+            "the VM session must retain its verified same-team task link; log={}",
+            log.display()
         );
         assert!(
             parent_session_ownership_visible(
@@ -2400,7 +2475,8 @@ mod tests {
             )
             .await
             .unwrap(),
-            "the owning team must be allowed to reuse the session as a parent"
+            "the owning team must be allowed to reuse the session as a parent; log={}",
+            log.display()
         );
         assert!(
             !parent_session_ownership_visible(
@@ -2412,14 +2488,31 @@ mod tests {
             )
             .await
             .unwrap(),
-            "a same-org foreign team must not reuse the VM session as a parent"
+            "a same-org foreign team must not reuse the VM session as a parent; log={}",
+            log.display()
+        );
+        append_test_log(
+            &log,
+            &format!("same-team task_id={task_id} persisted on session_id={session_id}"),
         );
 
         let forbidden =
             verified_task_id_for_request(&state, tenant.org_id().as_str(), &request, Some(&team_b))
                 .await
                 .expect_err("Team B must not attach a VM session to Team A's task");
-        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            forbidden.status(),
+            StatusCode::FORBIDDEN,
+            "an explicit task_id must remain scoped to its selected team; log={}",
+            log.display()
+        );
+        append_test_log(
+            &log,
+            &format!(
+                "cross-team task reuse rejected with status={}",
+                forbidden.status()
+            ),
+        );
     }
 
     #[tokio::test]

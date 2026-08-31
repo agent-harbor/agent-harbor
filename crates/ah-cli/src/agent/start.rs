@@ -227,6 +227,20 @@ fn non_blank_str(value: &str) -> Option<&str> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
+/// Keep the persisted task relationship distinct from the foreground session
+/// that orchestrated a remote launch. `AH_SESSION_ID` is independently
+/// authorized by the server as `parent_session_id`; only an explicit
+/// `AH_TASK_ID` may claim that the new VM session belongs to a persisted task.
+fn vm_session_owner_ids<'a>(
+    task_id: Option<&'a str>,
+    parent_session_id: Option<&'a str>,
+) -> (Option<&'a str>, Option<&'a str>) {
+    (
+        task_id.and_then(non_blank_str),
+        parent_session_id.and_then(non_blank_str),
+    )
+}
+
 fn remote_session_task_label_from_env() -> Option<String> {
     std::env::var(RECORD_TASK_PROMPT_ENV)
         .ok()
@@ -9447,9 +9461,9 @@ impl AgentStartArgs {
             let tenant_id_env = std::env::var("AH_VM_SESSION_TENANT_ID").ok();
             let project_id_env = std::env::var("AH_VM_SESSION_PROJECT_ID").ok();
             let task_label = remote_session_task_label_from_env();
-            let parent_session_id = args.session_id.as_deref().and_then(non_blank_str);
             let task_id_env = std::env::var("AH_TASK_ID").ok();
-            let task_id = task_id_env.as_deref().and_then(non_blank_str).or(parent_session_id);
+            let (task_id, parent_session_id) =
+                vm_session_owner_ids(task_id_env.as_deref(), args.session_id.as_deref());
             let req = vm_provisioning::VmSessionLaunchRestRequest {
                 vm_orchestrator: &args.vm_orchestrator,
                 vm_name: vm_id,
@@ -12216,6 +12230,44 @@ mod tests {
             remote_session_task_label_from_env(),
             None,
             "blank recorder task labels must not override the real execution prompt"
+        );
+    }
+
+    #[test]
+    fn vm_session_owner_ids_do_not_treat_foreground_review_session_as_task() {
+        let log = create_test_log("vm-session-owner-ids-foreground-review");
+        let _failure_log = FailureLog(log.clone());
+        let foreground_session = "7d27c42a-0974-4b2f-86f4-fe28fe65af51";
+
+        let foreground = vm_session_owner_ids(None, Some(foreground_session));
+        assert_eq!(
+            foreground,
+            (None, Some(foreground_session)),
+            "a recorder-created foreground review session must be sent only as parent_session_id; log={}",
+            log.display()
+        );
+
+        let task_backed = vm_session_owner_ids(
+            Some("  persisted-team-task  "),
+            Some("  recorder-parent-session  "),
+        );
+        assert_eq!(
+            task_backed,
+            (Some("persisted-team-task"), Some("recorder-parent-session")),
+            "an explicit AH_TASK_ID must remain a distinct, server-verified task link; log={}",
+            log.display()
+        );
+
+        let blank_task = vm_session_owner_ids(Some(" \n\t "), Some(foreground_session));
+        assert_eq!(
+            blank_task,
+            (None, Some(foreground_session)),
+            "blank task input must not claim ownership or suppress the authorized parent; log={}",
+            log.display()
+        );
+        append_test_log(
+            &log,
+            "foreground task_id=None parent_session_id=7d27c42a-0974-4b2f-86f4-fe28fe65af51; explicit task remains separate; blank task omitted",
         );
     }
 
