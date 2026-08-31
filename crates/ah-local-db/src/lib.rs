@@ -410,6 +410,7 @@ pub use models::{
     LoginRequestRecord,
     LoginRequestStore,
     LoginStatus,
+    MAX_PERSISTED_RECIPE_TOML_BYTES,
     PersistedStartingPointBacking,
     PublishZfsStartingPointClosure,
     RecordLayer3ProjectImageArtifactParams,
@@ -1032,6 +1033,7 @@ mod integration_tests {
             source_ref: Some("refs/heads/dev".to_string()),
             recipe_cache_key: "recipe-cache-key-layer3".to_string(),
             recipe_name: "agent-harbor".to_string(),
+            recipe_toml: "[recipe]\nname = \"agent-harbor\"\n".to_string(),
             parent_base_image: "agent-harbor-agents-base-nixos:latest".to_string(),
             parent_base_image_digest: "sha256:parent-base".to_string(),
             artifact_kind: StartingPointArtifactKind::OciImage,
@@ -1089,6 +1091,10 @@ mod integration_tests {
         assert_eq!(
             artifact_json["provider_native_artifact_ref"]["metadata"]["parent_base_image_digest"],
             "sha256:parent-base"
+        );
+        assert_eq!(
+            artifact_json["provider_native_artifact_ref"]["metadata"]["recipe_toml"],
+            params.recipe_toml
         );
         assert_eq!(record.artifact_size_bytes, Some(20_000));
 

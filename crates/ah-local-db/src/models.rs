@@ -8237,6 +8237,67 @@ impl StartingPointRecord {
             )));
         }
 
+        if self.recipe_cache_key != artifact.recipe_cache_key {
+            return Err(crate::Error::generic(format!(
+                "starting point {} has inconsistent indexed recipe cache key",
+                self.id
+            )));
+        }
+        if self.resolved_source_commit.as_deref() != Some(artifact.resolved_source_commit.as_str())
+        {
+            return Err(crate::Error::generic(format!(
+                "starting point {} has inconsistent indexed resolved source commit",
+                self.id
+            )));
+        }
+        if self.source_ref != artifact.source_ref {
+            return Err(crate::Error::generic(format!(
+                "starting point {} has inconsistent indexed source ref",
+                self.id
+            )));
+        }
+
+        let execution_environment_json =
+            self.execution_environment_json.as_deref().ok_or_else(|| {
+                crate::Error::generic(format!(
+                    "starting point {} is image-backed but has no indexed execution environment",
+                    self.id
+                ))
+            })?;
+        let indexed_execution_environment: ah_domain_types::starting_point::StartingPointExecutionEnvironment =
+            serde_json::from_str(execution_environment_json).map_err(|error| {
+                crate::Error::generic(format!(
+                    "parse indexed execution environment for starting point {}: {error}",
+                    self.id
+                ))
+            })?;
+        if indexed_execution_environment != artifact.execution_environment {
+            return Err(crate::Error::generic(format!(
+                "starting point {} has inconsistent indexed execution environment",
+                self.id
+            )));
+        }
+
+        let architecture_json = self.architecture_json.as_deref().ok_or_else(|| {
+            crate::Error::generic(format!(
+                "starting point {} is image-backed but has no indexed architecture",
+                self.id
+            ))
+        })?;
+        let indexed_architecture: ah_domain_types::starting_point::StartingPointArchitecture =
+            serde_json::from_str(architecture_json).map_err(|error| {
+                crate::Error::generic(format!(
+                    "parse indexed architecture for starting point {}: {error}",
+                    self.id
+                ))
+            })?;
+        if indexed_architecture != artifact.architecture {
+            return Err(crate::Error::generic(format!(
+                "starting point {} has inconsistent indexed architecture",
+                self.id
+            )));
+        }
+
         let artifact_parent = artifact.parent_layer.as_ref().map(|id| id.as_str());
         if self.parent_artifact_identity.as_deref() != artifact_parent {
             return Err(crate::Error::generic(format!(
@@ -8322,6 +8383,12 @@ pub struct RecordLayer3ProjectImageArtifactParams {
     pub recipe_cache_key: String,
     /// Recipe name from `[recipe].name`.
     pub recipe_name: String,
+    /// Verbatim validated recipe TOML used to produce the image.
+    ///
+    /// AH secret entries contain source names, and host values resolved during
+    /// the build are never added to these bytes. Other user-authored literals
+    /// are retained verbatim and therefore must not contain secrets.
+    pub recipe_toml: String,
     /// Parent Layer-2/base image reference.
     pub parent_base_image: String,
     /// Parent Layer-2/base digest or alias fallback used in the cache key.
@@ -8346,6 +8413,24 @@ pub struct RecordLayer3ProjectImageArtifactParams {
     pub build_duration: std::time::Duration,
     /// Artifact creation time.
     pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Maximum validated recipe source retained in immutable artifact metadata.
+///
+/// Recipe source is duplicated into both the full artifact JSON and the indexed
+/// provider reference. Bounding it prevents a valid but oversized recipe from
+/// causing disproportionate local-catalog growth.
+pub const MAX_PERSISTED_RECIPE_TOML_BYTES: usize = 1024 * 1024;
+
+fn validate_persisted_recipe_toml_size(recipe_toml: &str) -> crate::Result<()> {
+    if recipe_toml.len() > MAX_PERSISTED_RECIPE_TOML_BYTES {
+        return Err(crate::Error::generic(format!(
+            "validated recipe TOML is {} bytes; immutable artifact provenance is limited to {} bytes",
+            recipe_toml.len(),
+            MAX_PERSISTED_RECIPE_TOML_BYTES
+        )));
+    }
+    Ok(())
 }
 
 /// Parameters for recording a successful Layer-4 branch starting-point image.
@@ -8591,6 +8676,8 @@ impl StartingPointStore {
             StartingPointArtifactInit, StartingPointRetentionClass,
         };
 
+        validate_persisted_recipe_toml_size(&params.recipe_toml)?;
+
         let mut parent_metadata = BTreeMap::new();
         parent_metadata.insert(
             "digest".to_string(),
@@ -8617,6 +8704,7 @@ impl StartingPointStore {
         let mut provider_metadata = BTreeMap::new();
         provider_metadata.insert("layer".to_string(), "3".to_string());
         provider_metadata.insert("recipe_name".to_string(), params.recipe_name.clone());
+        provider_metadata.insert("recipe_toml".to_string(), params.recipe_toml.clone());
         provider_metadata.insert(
             "parent_base_image".to_string(),
             params.parent_base_image.clone(),
@@ -8714,6 +8802,10 @@ impl StartingPointStore {
             ProviderNativeArtifactRef, StartingPointArtifact, StartingPointArtifactId,
             StartingPointArtifactInit, StartingPointRetentionClass,
         };
+
+        if let Some(recipe_toml) = params.provider_metadata.get("recipe_toml") {
+            validate_persisted_recipe_toml_size(recipe_toml)?;
+        }
 
         let parent_layer = StartingPointArtifactId::new(params.parent_artifact_identity.clone());
         let mut provider_metadata = BTreeMap::new();

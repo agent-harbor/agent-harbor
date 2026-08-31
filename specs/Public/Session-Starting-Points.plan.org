@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Finish M64 cloud image builders/launchers, legacy cross-environment dirty handoff, and live multi-agent provider validation; complete M7 non-GC backing verification/self-healing and persist durable AgentFS presence control identity for M48
+  :next_steps: Finish M64 cloud image builders/launchers, legacy cross-environment dirty handoff, and live multi-agent provider validation; complete M7 non-GC backing verification/self-healing and persist durable AgentFS presence control identity for M48; finish M69 provider-native embedded image metadata inspection
   :last_updated: 2026-08-30
   :current_milestone: M64
-  :milestone_count: 68
+  :milestone_count: 69
   :END:
 
 * Introduction
@@ -6137,6 +6137,130 @@
     - Publish a dependency-only Layer-3 artifact and promote the current
       dependency-warmup/final-bootstrap cache boundary to explicit
       Layer-3/Layer-4 recipe semantics and artifact records.
+
+** M69: Fail-Closed VM Image Inspection
+   :PROPERTIES:
+   :status: partially_completed
+   :platforms: cross-platform production; Linux production-path regression
+   :END:
+
+   Make `ah vm inspect` honor its public projection and JSON contracts while
+   exposing validated starting-point provenance and complete base lineage.
+   This milestone deliberately remains partially complete until provider-native
+   image metadata readers become the primary source with the local catalog as
+   fallback, as required by SC4.
+
+*** Deliverables
+    - [X] Pass the global `--json` flag through the production VM command dispatcher and emit versioned JSON objects for normal, projection, and not-found results
+    - [X] Make `--recipe` and `--cache-key` mutually exclusive projections; fail explicitly when requested provenance is unavailable
+    - [X] Verify the backend content digest and distinguish typed absence from backend read/integrity failures
+    - [X] Validate canonical catalog artifact identities and indexed fields, reject duplicate/conflicting active records, and enforce layer/type/environment/architecture continuity while walking every Layer-4 ancestor through Layer 3 to the recomputed Layer-2 identity and image/digest
+    - [X] Persist verbatim validated recipe TOML, capped at 1 MiB with a bounded pre-read, as immutable provider metadata for new Layer-3 builds and Layer-4 materializations without substituting resolved host secret values
+    - [X] Cover the real `ah` binary, real migrated SQLite catalog, and a protocol-compatible Docker adapter with retained full-output logs
+    - [ ] Read provider-native embedded recipe/cache/lineage metadata first and use the validated local catalog only as fallback
+
+*** Implementation Notes
+    - Normal inspection can describe unmanaged images without inventing
+      provenance: backend and digest remain available while `artifact` is null
+      in JSON and human output says `metadata: unavailable`.
+    - Catalog-backed inspection uses `StartingPointRecord::parse_persisted_backing`
+      before rendering any indexed field. Compact storage, artifact JSON, and
+      provider indexes all participate in image and parent-identity matching so
+      one corrupted copy cannot hide a relevant row. Layer-4 parents must resolve
+      to exactly one active canonical record; Layer 3 must name a Layer-2 identity
+      derived from its image/digest.
+    - Recipe TOML is immutable selector metadata and therefore participates in
+      artifact identity. AH stores the original validated bytes and never
+      substitutes values resolved from host environment variables or files.
+      Recipe loading requires a regular file and applies the 1 MiB limit before
+      parsing or allocating the complete input, including a bounded read that
+      detects a file growing after the metadata check.
+      Other user-authored strings, including ordinary environment values, remain
+      verbatim; recipe authors must not place secrets in those fields.
+    - File-backed provider digest calculation may hash the complete image. A
+      digest read/hash failure is fatal and is not converted to image absence.
+    - Existing images whose catalog records predate recipe-TOML persistence can
+      still use normal inspection and `--cache-key`; `--recipe` returns a
+      corrective rebuild/re-import diagnostic rather than silently printing
+      mutable checkout content.
+
+*** Verification
+    - test_name: vm_inspect_cli_renders_strict_json_projections_and_validated_lineage
+      description: Runs the real `ah` binary through global VM dispatch against a real migrated SQLite catalog and a protocol-compatible Docker executable; proves strict normal/projection/not-found JSON, exact raw TOML and cache-key output, digest reporting, and Layer-4 -> Layer-3 -> Layer-2 lineage.
+      test_type: integration
+      mocks: Docker provider API only; CLI, database, artifact identity validation, and lineage traversal are production code
+      status: passed
+      evidence: `just test-rust-single vm_inspect_cli_` passed all 4 selected production-path regressions with 0 failed and 0 ignored tests. A unique retained log per test contains every subprocess stdout/stderr and Docker protocol call.
+
+    - test_name: vm_inspect_cli_rejects_ignored_projections_and_backend_read_failures
+      description: Proves clap rejects conflicting projections, missing recipe provenance is an error with empty stdout, backend read failures retain their diagnostic and never become not-found, corrupted canonical artifact JSON fails before output, and an unreadable oversized recipe is rejected from metadata before an unbounded read can occur.
+      test_type: security integration
+      mocks: Docker provider API only; CLI and catalog corruption detection are production code
+      status: passed
+      evidence: `just test-rust-single vm_inspect_cli_` passed all 4 selected production-path regressions with 0 failed and 0 ignored tests.
+
+    - test_name: vm_inspect_cli_rejects_ambiguous_and_semantically_invalid_catalog_lineage; vm_inspect_cli_rejects_inherited_or_conflicting_recipe_provenance
+      description: Exercises duplicate and partially hidden image or parent-identity matches, malformed selectors, canonical/index/cache/image/backend/layer/kind/parent mismatches, missing and cyclic ancestors, invalid ancestor recipe metadata, and selected-versus-inherited recipe conflicts. Every case fails before rendering provenance.
+      test_type: security integration
+      mocks: Docker provider API only; the migrated SQLite catalog, artifact parsing, identity recomputation, and lineage traversal are production code
+      status: passed
+      evidence: `just test-rust-single vm_inspect_cli_` passed all 4 selected production-path regressions with 0 failed and 0 ignored tests.
+
+    - test_name: m69_layer3_recipe_provenance_regression
+      description: The existing `test_layer3_project_image_recorded_in_artifact_store` regression verifies the durable Layer-3 artifact record remains idempotent while carrying immutable recipe provenance.
+      test_type: integration
+      mocks: none
+      status: passed
+      evidence: The final-code `just test-rust-package ah-local-db` and `just test-rust-package ah-cli` runs both executed this production path and passed; the former passed 359/359 tests with 0 skipped and the latter retained 3,144/3,144 passing report cases with 0 skipped.
+
+    - test_name: e2e_image_backed_starting_points_qemu; e2e_image_backed_starting_points_devcontainer
+      description: Verifies the production Layer-4 materializers retain the exact validated recipe TOML in immutable local-VM and OCI artifact provenance.
+      test_type: integration
+      mocks: local-VM provider only; the devcontainer test builds real Docker images
+      status: passed
+      evidence: Each focused `just test-rust-single` invocation passed its selected test with 0 failed and 0 ignored tests; the devcontainer test completed two real Docker builds and both tests retained unique logs.
+
+    - test_name: affected-package-and-static-analysis-gates
+      description: Exercises every test in the changed packages and the complete Rust lint/format surfaces.
+      test_type: meta
+      mocks: as declared by the package test suites
+      status: passed
+      evidence: On the final verifier code, `just test-rust-package ah-local-db` passed 359/359 tests with 0 skipped. The retained `ah-cli` profile report written 2026-08-31 10:33:04 records 3,144/3,144 passed and 0 skipped: 3,142 executed test cases plus 2 passing setup-script cases. The nextest launch banner separately identified 16 pre-existing configured exclusions, none from new or changed tests. `just fmt-rust-check`, `just lint-rust`, and the complete `prek run` passed. None of the new or changed tests is ignored or conditionally skipped.
+
+    - test_name: retained-broad-suite-differential
+      description: Compares the retained candidate broad report with the exact clean-parent report and inspects the candidate-only failure output instead of claiming a globally green workspace.
+      test_type: meta
+      mocks: as declared by the workspace test suites
+      status: passed
+      evidence: The retained candidate root report (`target/nextest/default/junit.xml`, 2026-08-30 20:27:04) records 22,678 total, 22,666 passed, 12 failed, and 0 skipped; its platform report records 506/506 passed and 0 skipped. The exact `7422af118e` clean-parent run records 19,726 total, 19,708 passed, 18 failed, and 0 skipped. The candidate broad `dependency_warmup_recipes_cover_nix_cargo_yarn_and_platform_inputs` failure was a 60-second timeout and the final focused rerun passed in 53.50 seconds. `production_derived_layer4_dockerfile_obeys_starting_point_layer_budget` timed out in both parent and candidate broad runs and passed its final focused rerun in 99.72 seconds. The other candidate-only failure logs identify unrelated test-catalog source discovery and loop/checkpoint orchestration paths; none references an owned VM-provenance or local-catalog path.
+
+    - test_name: maintainer_live_qemu_vm_inspect
+      description: Inspects a real existing QEMU Layer-4 starting-point image with the candidate `ah` binary and validates normal versioned JSON, the sparse-image digest, catalog provenance, and complete Layer-4 -> Layer-3 -> Layer-2 lineage without launching a guest.
+      test_type: integration
+      mocks: none; the command used the production QEMU image store and local starting-point catalog
+      status: passed
+      evidence: The maintainer reports that `ah --json vm --orchestrator qemu inspect ah-linux-nixos-24.11-agent-harbor-startingpoint-0213b3163c-a305a965e212` exited 0 after 156 seconds. The retained output `/tmp/ah-vm-inspect-live-1788155166-1847024.log` confirms schema version 1, backend `qemu`, digest `sha256:3d093eb36ea695ea0e577c3a3cb61c24e2298f062ac8e387c691e078c002db64`, Layer-4 identity `sp-artifact-sha256-5c6bcd0e52aea75fa29e32ab2b8112618a84334003fd5bcb09c11fcc5af05c4c`, cache key `a305a965e212`, commit `0213b3163c3bb45bab6703fc3d5d1040e31af285`, and validated Layer-3 and Layer-2 ancestors. This is maintainer-run evidence reviewed by the verifier, not a command independently launched by the verifier.
+
+*** Verification Not Yet Performed
+    - The retained broad candidate report predates the verifier's final bounded
+      recipe-read correction and strict JSON assertion strengthening. The
+      affected package and focused tests above run the final code; the complete
+      multi-hour broad workspace suite was not repeated.
+    - No provider-native embedded-metadata reader, live QEMU boot/materialization,
+      or measured phase-boundary cache timing is claimed. The production-path
+      automated inspection test uses a deterministic Docker protocol adapter and
+      real local persistence; the focused QEMU test uses the local-VM test
+      provider rather than booting a guest. The live QEMU inspection above did
+      not launch a VM, and exact recipe projection remains unverified because the
+      inspected pre-fix image predates persisted recipe TOML.
+
+*** Key Source Files
+    - crates/ah-cli/src/vm/mod.rs
+    - crates/ah-cli/src/vm/recipe.rs
+    - crates/ah-cli/tests/vm_inspect.rs
+    - crates/ah-local-db/src/models.rs
+    - specs/Public/CLI.md
+    - specs/Public/Project-VM-Recipes.md
 
 * Test Strategy & Tooling
 

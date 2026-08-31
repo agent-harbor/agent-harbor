@@ -818,6 +818,20 @@ ah vm inspect
   --json                   # machine-readable output
 ```
 
+`--recipe` and `--cache-key` are mutually exclusive projections. In JSON
+mode every successful output is a versioned object, including `found=false`
+for an absent image; the projection is never emitted as bare TOML or a bare
+JSON string. Normal inspection verifies the backend content digest, validates
+canonical starting-point artifact metadata, and walks the persisted base
+lineage before rendering it. Backend read failures, conflicting active
+provenance, and incomplete or type-inconsistent lineage fail closed. For
+file-backed VM providers the digest can require hashing the complete image.
+Current builds persist the exact validated recipe TOML, capped at 1 MiB, in
+the local immutable artifact catalog used as the SC4 fallback. Host secret
+values resolved through `[[stage.secret]]` are never substituted into the
+stored bytes; user-authored literals are retained verbatim and must not contain
+secrets. Provider-native embedded-metadata readers remain outstanding.
+
 ## Build driver semantics
 
 The `RecipeDriver` (new crate `ah-vm-recipe`, see [SC4] in
