@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: Finish M64 cloud image builders/launchers, legacy cross-environment dirty handoff, and live multi-agent provider validation; complete M7 non-GC backing verification/self-healing and persist durable AgentFS presence control identity for M48; finish M69 provider-native embedded image metadata inspection
-  :last_updated: 2026-08-30
+  :last_updated: 2026-08-31
   :current_milestone: M64
   :milestone_count: 69
   :END:
@@ -6241,18 +6241,32 @@
       status: passed
       evidence: The maintainer reports that `ah --json vm --orchestrator qemu inspect ah-linux-nixos-24.11-agent-harbor-startingpoint-0213b3163c-a305a965e212` exited 0 after 156 seconds. The retained output `/tmp/ah-vm-inspect-live-1788155166-1847024.log` confirms schema version 1, backend `qemu`, digest `sha256:3d093eb36ea695ea0e577c3a3cb61c24e2298f062ac8e387c691e078c002db64`, Layer-4 identity `sp-artifact-sha256-5c6bcd0e52aea75fa29e32ab2b8112618a84334003fd5bcb09c11fcc5af05c4c`, cache key `a305a965e212`, commit `0213b3163c3bb45bab6703fc3d5d1040e31af285`, and validated Layer-3 and Layer-2 ancestors. This is maintainer-run evidence reviewed by the verifier, not a command independently launched by the verifier.
 
+    - test_name: maintainer_live_qemu_starting_point_materialization
+      description: Materializes production QEMU Layer-3 and Layer-4 starting-point images from the Agent Harbor Linux recipe, records immutable provenance, and applies bounded retention without leaving build VMs or owned temporary resources behind.
+      test_type: live production-path integration
+      mocks: none; the command booted real QEMU/KVM guests and used the production image store, recipe driver, and local starting-point catalog
+      status: passed
+      evidence: The current debug `ah` ran `ah vm starting-point --from-recipe .ah/vm-recipe-linux.toml --backend qemu --clean --json` for commit `152a202465f603435f10b58d0fbc77637f96b18e`; retained log `/tmp/ah-qemu-sp-postfix-materialize-20260831-1059.log`. It built Layer 3 image `ah-linux-nixos-24.11-agent-harbor` with cache key `3f354a9e09ec9606cfbb17fa4e4c9927833e91501f3385a2675672ff2bdd1207`; dependency warmup took 970,210 ms and bootstrap took 2,982 ms. It then built Layer 4 image `ah-linux-nixos-24.11-agent-harbor-startingpoint-152a202465-603e6c8306c1` with materialization key `603e6c8306c1`; its starting-point stage took 463,571 ms. Both build guests booted, shut down gracefully, and were deleted. The resulting canonical identities are Layer 4 `sp-artifact-sha256-4df73ff3e3002ee95667b037154dcbe9b439b3a0e55f3a188696eecb81f9edc7`, Layer 3 `sp-artifact-sha256-b84917f045331d8e7fc5f925216817f397d0f611c78afa48da9f1fd974e89704`, and Layer 2 `sp-artifact-sha256-58254f56f08571b03fcfc2d4ebcace45f5958324edf74e8231b82542204a664d`. Retention deleted one stale Layer-4 image with zero failures. Separate maintainer post-run checks counted exactly three matching Layer-4 QCOW2 files and found no `qemu-system` process, cleanup watchdog, registered QEMU VM, or owned build context; the retained log itself supports both graceful-stop/delete sequences. The maintainer also observed with `find` `%b` (512-byte blocks) 74,798,834 blocks (about 38.3 GB) for the new Layer 4, 72,769,170 blocks (about 37.3 GB) for Layer 3, and 5,336,682 blocks (about 2.7 GB) for the base; their larger apparent lengths are sparse capacity, not allocated bytes.
+
+    - test_name: maintainer_live_qemu_starting_point_cache_hit_and_inspect_projections
+      description: Repeats the identical production starting-point request and inspects the post-fix image through normal JSON, exact recipe, and exact cache-key projections.
+      test_type: live production-path integration
+      mocks: none; the commands used the production QEMU image store and local starting-point catalog
+      status: passed
+      evidence: Normal inspect retained at `/tmp/ah-qemu-sp-postfix-inspect-20260831-1131.log` returned schema version 1, `found=true`, backend `qemu`, digest `sha256:d3b24b027ffc36c27e5a7001ad5414a3ca19198d5b8e8a4b3fc1376ed88c62c2`, exact Layer-4 provenance, and validated Layer-3 -> Layer-2 lineage. The `--recipe` projection in `/tmp/ah-qemu-sp-postfix-inspect-recipe-20260831-1134.log` printed the verbatim current `.ah/vm-recipe-linux.toml`; the `--cache-key` projection in `/tmp/ah-qemu-sp-postfix-inspect-cache-key-20260831-1136.log` printed `603e6c8306c1`. The identical starting-point request retained at `/tmp/ah-qemu-sp-postfix-cache-hit-20260831-1140.log` completed in about 30 seconds, selected the existing Layer-4 ancestor, skipped Layer 3, returned `cache_hit=true`, `status=cache-hit`, and `stages=[]`, reported zero retention failures, and launched no VM.
+
 *** Verification Not Yet Performed
     - The retained broad candidate report predates the verifier's final bounded
       recipe-read correction and strict JSON assertion strengthening. The
       affected package and focused tests above run the final code; the complete
       multi-hour broad workspace suite was not repeated.
-    - No provider-native embedded-metadata reader, live QEMU boot/materialization,
-      or measured phase-boundary cache timing is claimed. The production-path
-      automated inspection test uses a deterministic Docker protocol adapter and
-      real local persistence; the focused QEMU test uses the local-VM test
-      provider rather than booting a guest. The live QEMU inspection above did
-      not launch a VM, and exact recipe projection remains unverified because the
-      inspected pre-fix image predates persisted recipe TOML.
+    - Provider-native embedded-metadata inspection remains unimplemented; the
+      validated local catalog is still the provenance source rather than a
+      fallback behind image-embedded recipe, cache, and lineage metadata.
+    - The live production-path QEMU checks above validate materialization, cache
+      reuse, inspection projections, retention, and immediate cleanup. They do
+      not constitute a full VM-backed security review session or validation of
+      the session CLI, REST, WebUI, browser, and desktop monitoring surfaces.
 
 *** Key Source Files
     - crates/ah-cli/src/vm/mod.rs
