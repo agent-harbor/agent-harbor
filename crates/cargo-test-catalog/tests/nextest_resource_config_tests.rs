@@ -53,7 +53,7 @@ const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
     "package(ah-admin-api) & test(registered_admin_tables_use_signed_request_role_transactions)",
     "package(ah-m16-redteam-check) & binary(m16_redteam)",
     "package(ah-migrate) & binary(migration_pg)",
-    "package(ah-rest-server) & binary(/^(hosted_boot_pg|hosted_rls_boot)$/)",
+    "package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)",
 ];
 const SHARED_PGCRYPTO_AUTHORITY_PLATFORM_SELECTORS: &[&str] = &[
     "(package(ah-platform-api) & binary(/^(legacy_signed_context_pg|m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|ws15_share_backends_pg)$/))",
@@ -98,6 +98,12 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
         package: "ah-migrate",
         cargo_target_args: &["--test", "migration_pg"],
         nextest_target: "ah-migrate::migration_pg",
+    },
+    PgcryptoMutationTarget {
+        source: "crates/ah-rest-server/tests/draft_store_request_role_pg.rs",
+        package: "ah-rest-server",
+        cargo_target_args: &["--test", "draft_store_request_role_pg"],
+        nextest_target: "ah-rest-server::draft_store_request_role_pg",
     },
     PgcryptoMutationTarget {
         source: "crates/ah-rest-server/tests/hosted_boot_pg.rs",
