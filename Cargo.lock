@@ -11499,6 +11499,7 @@ name = "loop-modes-e2e"
 version = "0.1.0"
 dependencies = [
  "ah-daemon",
+ "ah-scenario-format",
  "ah-test-paths",
  "anyhow",
  "ci-skip-tracker",

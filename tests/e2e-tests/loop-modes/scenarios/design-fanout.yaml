@@ -84,7 +84,10 @@ timeline:
             content: 'The ${match:style} direction is on disk.'
 
   # Phase 2 — screenshot-driven visual iteration. Round 1 is below the bar and
-  # carries findings; round 2, after the refinement, clears it.
+  # carries findings; round 2, after the refinement, clears it. The verdict file
+  # already exists in round 2, so the real reviewer reads that exact path before
+  # replacing it. An empty response boundary keeps Claude from executing the
+  # adjacent Read and Write as parallel calls.
   #
   # These two turns are written ONCE and walked once per concept, because each
   # captured style gets its own cursor. Under the enumerated-roles fixture the
@@ -113,6 +116,20 @@ timeline:
     userInputs:
       - relativeTime: 0
         input: 'You are a visual design reviewer'
+  - role: review
+    agentToolUse:
+      toolName: readFile
+      toolCallId: read-review-verdict-round-2
+      args:
+        path: '${prompt_between:Write `|`}'
+      result: File read successfully
+      status: ok
+  # Claude receives the overwrite only after this Read result; the marker is
+  # explicitly inapplicable to other agents, which keep adjacent aggregation.
+  - role: review
+    llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [claude]
   - role: review
     agentEdits:
       files:
