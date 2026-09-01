@@ -167,6 +167,17 @@ fn docker_run_block_containing(dockerfile: &str, needle: &str, source: &Path) ->
         .to_owned()
 }
 
+fn extract_shell_here_doc_assignment(script: &str, variable: &str) -> String {
+    let start_marker = format!("{variable}=\"$(\n    cat <<'EOF'\n");
+    let (_, remainder) = script
+        .split_once(&start_marker)
+        .unwrap_or_else(|| panic!("expected {variable} here-doc assignment in stage script"));
+    let (body, _) = remainder
+        .split_once("\nEOF\n  )\"")
+        .unwrap_or_else(|| panic!("expected {variable} here-doc terminator in stage script"));
+    body.to_owned()
+}
+
 fn append_command_output(
     log: &mut Vec<u8>,
     label: &str,
@@ -375,6 +386,161 @@ PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
             path.display()
         )
     });
+}
+
+fn write_fake_nix_print_dev_env(dir: &Path) {
+    let path = dir.join("nix");
+    fs::write(
+        &path,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "$#" -ne 3 || "${1:-}" != "print-dev-env" || "${2:-}" != "path:.#default" || "${3:-}" != "--accept-flake-config" ]]; then
+  if [[ "$#" -eq 3 && "${1:-}" == "print-dev-env" && "${2:-}" == path:.* && "${3:-}" == "--accept-flake-config" ]]; then
+    :
+  else
+    echo "FAIL: fake nix expected 'print-dev-env path:. --accept-flake-config', got: $*" >&2
+    exit 64
+  fi
+fi
+
+cat <<'ENV'
+export PATH="${AH_TEST_FAKE_DEVSHELL_PATH:?}:$PATH"
+export IN_NIX_SHELL="${IN_NIX_SHELL:-impure}"
+export AH_DEV_MODE="${AH_DEV_MODE:-1}"
+ENV
+"#,
+    )
+    .unwrap_or_else(|error| panic!("failed to write fake nix {}: {error}", path.display()));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+        .unwrap_or_else(|error| panic!("failed to chmod fake nix {}: {error}", path.display()));
+}
+
+fn install_starting_point_stage_common_script(repo_path: &Path, common_script: &Path) {
+    fs::create_dir_all(repo_path).unwrap_or_else(|error| {
+        panic!(
+            "create stage test directory {}: {error}",
+            repo_path.display()
+        )
+    });
+    let common_dest = repo_path.join("scripts/dev-vm/stages/agent-harbor-project-common.sh");
+    fs::create_dir_all(common_dest.parent().expect("common script parent")).unwrap_or_else(
+        |error| {
+            panic!(
+                "create stage test script dir {}: {error}",
+                common_dest.display()
+            )
+        },
+    );
+    fs::copy(common_script, &common_dest).unwrap_or_else(|error| {
+        panic!(
+            "copy common script fixture {} -> {}: {error}",
+            common_script.display(),
+            common_dest.display()
+        )
+    });
+}
+
+fn init_starting_point_stage_repo(repo_path: &Path, common_script: &Path) {
+    fs::create_dir_all(repo_path)
+        .unwrap_or_else(|error| panic!("create stage test repo {}: {error}", repo_path.display()));
+    run_command_for_test(
+        "git init stage test repo",
+        Command::new("git").arg("-C").arg(repo_path).arg("init"),
+    );
+    install_starting_point_stage_common_script(repo_path, common_script);
+}
+
+fn git_binary_path() -> PathBuf {
+    PathBuf::from(
+        command_stdout_for_test(
+            "resolve git binary",
+            Command::new("sh").args(["-c", "command -v git"]),
+        )
+        .trim(),
+    )
+}
+
+fn write_fake_git_wrapper(dir: &Path) {
+    let path = dir.join("git");
+    let real_git = git_binary_path();
+    fs::write(
+        &path,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+
+real_git={real_git:?}
+subcommand=""
+args=("$@")
+index=0
+while (( index < $# )); do
+  case "${{args[index]}}" in
+    -C|-c|--git-dir|--work-tree|--namespace|--super-prefix|--config-env)
+      (( index += 2 ))
+      ;;
+    --)
+      (( index += 1 ))
+      break
+      ;;
+    -*)
+      (( index += 1 ))
+      ;;
+    *)
+      subcommand="${{args[index]}}"
+      break
+      ;;
+  esac
+done
+if [[ "$subcommand" == "status" && "${{AH_TEST_FAIL_GIT_STATUS:-0}}" == "1" ]]; then
+  echo "synthetic git status failure for testing" >&2
+  exit 91
+fi
+
+if [[ "$subcommand" == "config" && "${{AH_TEST_FAIL_GIT_SUBMODULE_PATH_CONFIG:-0}}" == "1" ]]; then
+  saw_nul_output=0
+  saw_gitmodules_file=0
+  saw_get_regexp=0
+  config_pattern=""
+  index=0
+  while (( index < $# )); do
+    case "${{args[index]}}" in
+      -z)
+        saw_nul_output=1
+        (( index += 1 ))
+        ;;
+      -f)
+        if (( index + 1 < $# )) && [[ "${{args[index + 1]}}" == ".gitmodules" ]]; then
+          saw_gitmodules_file=1
+        fi
+        (( index += 2 ))
+        ;;
+      --get-regexp)
+        saw_get_regexp=1
+        if (( index + 1 < $# )); then
+          config_pattern="${{args[index + 1]}}"
+        fi
+        (( index += 2 ))
+        ;;
+      *)
+        (( index += 1 ))
+        ;;
+    esac
+  done
+  if [[ "$saw_nul_output" == "1" && "$saw_gitmodules_file" == "1" && "$saw_get_regexp" == "1" &&
+    "$config_pattern" == '^submodule\..*\.path$' ]]; then
+    echo "synthetic git config failure for testing" >&2
+    exit 92
+  fi
+fi
+
+exec "$real_git" "$@"
+"#
+        ),
+    )
+    .unwrap_or_else(|error| panic!("failed to write fake git {}: {error}", path.display()));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+        .unwrap_or_else(|error| panic!("failed to chmod fake git {}: {error}", path.display()));
 }
 
 #[test]
@@ -2011,9 +2177,60 @@ fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
         stage.contains("AH_WORKSPACE_DELTA_FILE")
             && stage.contains("AH_WORKSPACE_DELTA_AH")
             && stage.contains("ah_starting_point_materialize_vcs_baseline")
+            && stage.contains("ah_starting_point_force_refresh_tracked_checkouts")
+            && stage.contains("checkout-index --all --force")
+            && stage.contains("ah_starting_point_require_clean_tracked_source")
             && stage.contains("workspace delta apply --help")
             && stage.contains("\"$AH_DELTA_BIN\" workspace delta apply"),
         "dirty starting-point stage must materialize the requested VCS baseline, then apply the generated workspace delta with a verified guest ah binary"
+    );
+    let submodule_cleanliness_check =
+        extract_shell_here_doc_assignment(&stage, "submodule_cleanliness_check");
+    assert!(
+        stage
+            .contains("git submodule foreach --quiet --recursive \"$submodule_cleanliness_check\""),
+        "recursive submodule cleanliness checks must hand the defined nested script directly to git submodule foreach"
+    );
+    assert!(
+        submodule_cleanliness_check.contains("git config --global --add safe.directory \"$(pwd -P)\" >/dev/null 2>&1 || true")
+            && submodule_cleanliness_check.contains(
+                "if status=\"$(git status --short --untracked-files=no --ignore-submodules=none 2>&1)\"; then"
+            )
+            && submodule_cleanliness_check.contains("if [ \"$status_code\" != \"0\" ]; then")
+            && submodule_cleanliness_check.contains("if [ -n \"$status\" ]; then")
+            && submodule_cleanliness_check.contains("exit \"$status_code\"")
+            && submodule_cleanliness_check.contains("exit 1"),
+        "recursive submodule cleanliness checks must define the nested status audit, preserve diagnostics, and propagate exact non-1 failures"
+    );
+    assert!(
+        !submodule_cleanliness_check.contains("[["),
+        "nested recursive submodule cleanliness checks must stay POSIX-shell compatible because git submodule foreach does not guarantee bash"
+    );
+    let posix_check_dir = tempfile::tempdir().expect("create temp dir");
+    let posix_check_script = posix_check_dir.path().join("submodule-cleanliness-check.sh");
+    fs::write(
+        &posix_check_script,
+        format!("displaypath='platform tools'\n{submodule_cleanliness_check}\n"),
+    )
+    .expect("write extracted submodule cleanliness check");
+    let posix_parse = Command::new("sh")
+        .arg("-n")
+        .arg(&posix_check_script)
+        .output()
+        .expect("parse extracted submodule cleanliness check with sh");
+    if !posix_parse.status.success() {
+        let log = write_test_log(
+            "agent_harbor_starting_point_stage_submodule_cleanliness_check_is_posix_shell",
+            &posix_parse,
+        );
+        panic!(
+            "recursive submodule cleanliness check must parse under /bin/sh; full output written to {}",
+            log.display()
+        );
+    }
+    assert!(
+        !stage.contains("submodule_paths=\"$(git submodule foreach"),
+        "recursive submodule cleanliness checks must run inside git submodule foreach rather than reparsing emitted path lists"
     );
     let dirty_baseline_pos = stage
         .find(
@@ -2113,6 +2330,17 @@ fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
             && !stage.contains("starting point will still be tagged"),
         "starting-point stage must fail closed when build or verification fails"
     );
+    let cached_verify_pos = stage.find("ah_project_verify_cached_devshell_agent_clis").expect(
+        "starting-point stage must verify the cached devshell before the final clean check",
+    );
+    let final_clean_check_pos =
+        stage.rfind("ah_starting_point_require_clean_tracked_source").expect(
+            "starting-point stage must perform a final tracked-source clean check in clean mode",
+        );
+    assert!(
+        cached_verify_pos < final_clean_check_pos,
+        "clean starting-point stage must fail closed only after build, verify, and cached-devshell activity completes"
+    );
     assert!(
         !stage.contains("rsync"),
         "dirty starting-point stage must not copy the host share into the guest workspace"
@@ -2165,6 +2393,176 @@ printf 'unexpected success\n'
 }
 
 #[test]
+fn agent_harbor_starting_point_clean_mode_requires_usable_git_checkout() {
+    let repo = repo_root();
+    let stage_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-starting-point.sh");
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let guest = temp.path().join("guest-agent-harbor");
+
+    install_starting_point_stage_common_script(&guest, &common_script);
+
+    let output = Command::new("bash")
+        .arg(&stage_script)
+        .env("AH_PROJECT_BUILD_ROOT", &guest)
+        .env("AH_STARTING_POINT_MODE", "clean")
+        .env("AH_STARTING_POINT_REF", "HEAD")
+        .env("AH_STARTING_POINT_BUILD_COMMAND", "")
+        .env("AH_STARTING_POINT_VERIFY_COMMAND", "")
+        .output()
+        .expect("run starting-point stage");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "clean starting-point stage must reject a non-git build root; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("requires a usable git checkout"),
+        "clean starting-point stage must fail closed when the guest checkout is unusable; stderr={stderr}"
+    );
+}
+
+#[test]
+fn agent_harbor_starting_point_clean_mode_rejects_git_status_failures() {
+    let repo = repo_root();
+    let stage_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-starting-point.sh");
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let guest = temp.path().join("guest-agent-harbor");
+    let home = temp.path().join("home");
+    let home_local_bin_dir = home.join(".local").join("bin");
+
+    init_starting_point_stage_repo(&guest, &common_script);
+    fs::create_dir_all(&home_local_bin_dir).expect("create fake HOME bin dir");
+    write_fake_git_wrapper(&home_local_bin_dir);
+    fs::write(guest.join("tracked.txt"), "clean\n").expect("write tracked source");
+    run_command_for_test(
+        "git add git-status-failure fixture",
+        Command::new("git").arg("-C").arg(&guest).args([
+            "add",
+            "tracked.txt",
+            "scripts/dev-vm/stages/agent-harbor-project-common.sh",
+        ]),
+    );
+    git_commit_all_for_test(&guest, "seed git status failure fixture");
+
+    let output = Command::new("bash")
+        .arg(&stage_script)
+        .env("HOME", &home)
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("AH_PROJECT_BUILD_ROOT", &guest)
+        .env("AH_STARTING_POINT_MODE", "clean")
+        .env("AH_STARTING_POINT_REF", "HEAD")
+        .env("AH_STARTING_POINT_BUILD_COMMAND", "")
+        .env("AH_STARTING_POINT_VERIFY_COMMAND", "")
+        .env("AH_TEST_FAIL_GIT_STATUS", "1")
+        .output()
+        .expect("run starting-point stage");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "clean starting-point stage must fail closed when git status fails; stderr={stderr}"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(91),
+        "non-1 git status failures must propagate their exit status instead of being flattened; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("unable to determine tracked-source cleanliness in superproject")
+            && stderr.contains("synthetic git status failure for testing"),
+        "clean starting-point stage must surface git-status failures instead of treating them as clean; stderr={stderr}"
+    );
+}
+
+#[test]
+fn agent_harbor_starting_point_clean_mode_rejects_git_config_failures() {
+    let repo = repo_root();
+    let stage_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-starting-point.sh");
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let guest = temp.path().join("guest-agent-harbor");
+    let home = temp.path().join("home");
+    let home_local_bin_dir = home.join(".local").join("bin");
+
+    init_starting_point_stage_repo(&guest, &common_script);
+    fs::create_dir_all(&home_local_bin_dir).expect("create fake HOME bin dir");
+    write_fake_git_wrapper(&home_local_bin_dir);
+    fs::write(
+        guest.join(".gitmodules"),
+        "[submodule \"platform tools\"]\n\tpath = platform tools\n\turl = ../platform-source\n",
+    )
+    .expect("write synthetic gitmodules");
+    run_command_for_test(
+        "git add git-config-failure fixture",
+        Command::new("git").arg("-C").arg(&guest).args([
+            "add",
+            ".gitmodules",
+            "scripts/dev-vm/stages/agent-harbor-project-common.sh",
+        ]),
+    );
+    git_commit_all_for_test(&guest, "seed git config failure fixture");
+
+    let output = Command::new("bash")
+        .arg(&stage_script)
+        .env("HOME", &home)
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("AH_PROJECT_BUILD_ROOT", &guest)
+        .env("AH_STARTING_POINT_MODE", "clean")
+        .env("AH_STARTING_POINT_REF", "HEAD")
+        .env("AH_STARTING_POINT_BUILD_COMMAND", "")
+        .env("AH_STARTING_POINT_VERIFY_COMMAND", "")
+        .env("AH_TEST_FAIL_GIT_SUBMODULE_PATH_CONFIG", "1")
+        .output()
+        .expect("run starting-point stage");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "clean starting-point stage must fail closed when git config lookup fails; stderr={stderr}"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(92),
+        "non-1 git config failures must propagate their exit status instead of being converted to success; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("synthetic git config failure for testing"),
+        "clean starting-point stage must preserve non-1 git config failures; stderr={stderr}"
+    );
+    assert!(
+        !stderr.contains("ready at"),
+        "git config failures must stop the starting-point stage before it reports success; stderr={stderr}"
+    );
+}
+
+#[test]
 fn agent_harbor_starting_point_clean_mode_resets_submodules_to_gitlinks() {
     let repo = repo_root();
     let stage_script = repo
@@ -2180,6 +2578,7 @@ fn agent_harbor_starting_point_clean_mode_resets_submodules_to_gitlinks() {
     let temp = tempfile::tempdir().expect("create temp dir");
     let submodule_source = temp.path().join("platform-source");
     let superproject = temp.path().join("agent-harbor");
+    let submodule_path = "platform tools";
 
     fs::create_dir_all(&submodule_source).expect("create submodule source");
     run_command_for_test(
@@ -2249,13 +2648,13 @@ fn agent_harbor_starting_point_clean_mode_resets_submodules_to_gitlinks() {
             .arg(&superproject)
             .args(["-c", "protocol.file.allow=always", "submodule", "add"])
             .arg(&submodule_source)
-            .arg("platform"),
+            .arg(submodule_path),
     );
     run_command_for_test(
         "checkout pinned platform gitlink",
         Command::new("git")
             .arg("-C")
-            .arg(superproject.join("platform"))
+            .arg(superproject.join(submodule_path))
             .args(["checkout", pinned_platform_commit.trim()]),
     );
     run_command_for_test(
@@ -2263,7 +2662,7 @@ fn agent_harbor_starting_point_clean_mode_resets_submodules_to_gitlinks() {
         Command::new("git").arg("-C").arg(&superproject).args([
             "add",
             ".gitmodules",
-            "platform",
+            submodule_path,
             "scripts/dev-vm/stages/agent-harbor-project-common.sh",
         ]),
     );
@@ -2273,20 +2672,20 @@ fn agent_harbor_starting_point_clean_mode_resets_submodules_to_gitlinks() {
         "dirty platform submodule checkout",
         Command::new("git")
             .arg("-C")
-            .arg(superproject.join("platform"))
+            .arg(superproject.join(submodule_path))
             .args(["checkout", newer_platform_commit.trim()]),
     );
     run_command_for_test(
         "point submodule config at credentialed remote",
         Command::new("git").arg("-C").arg(&superproject).args([
             "config",
-            "submodule.platform.url",
+            &format!("submodule.{submodule_path}.url"),
             "https://github.com/agent-harbor/platform.git",
         ]),
     );
     run_command_for_test(
         "point submodule origin at credentialed remote",
-        Command::new("git").arg("-C").arg(superproject.join("platform")).args([
+        Command::new("git").arg("-C").arg(superproject.join(submodule_path)).args([
             "config",
             "remote.origin.url",
             "https://github.com/agent-harbor/platform.git",
@@ -2297,7 +2696,7 @@ fn agent_harbor_starting_point_clean_mode_resets_submodules_to_gitlinks() {
         Command::new("git").arg("-C").arg(&superproject).args(["status", "--short"]),
     );
     assert!(
-        dirty_status.contains("platform"),
+        dirty_status.contains(submodule_path),
         "fixture must start with a dirty submodule gitlink; status={dirty_status:?}"
     );
 
@@ -2322,7 +2721,7 @@ fn agent_harbor_starting_point_clean_mode_resets_submodules_to_gitlinks() {
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("platform ->") && stderr.contains("(local object)"),
+        stderr.contains(&format!("{submodule_path} ->")) && stderr.contains("(local object)"),
         "clean starting point should reset dirty submodules from local objects before trying credentialed remotes; stderr={stderr}"
     );
     assert!(
@@ -2343,13 +2742,392 @@ fn agent_harbor_starting_point_clean_mode_resets_submodules_to_gitlinks() {
         "git rev-parse cleaned platform commit",
         Command::new("git")
             .arg("-C")
-            .arg(superproject.join("platform"))
+            .arg(superproject.join(submodule_path))
             .args(["rev-parse", "HEAD"]),
     );
     assert_eq!(
         actual_platform_commit.trim(),
         pinned_platform_commit.trim(),
         "clean starting point must reset platform to the superproject gitlink"
+    );
+}
+
+#[test]
+fn agent_harbor_starting_point_force_refresh_rewrites_eol_crlf_cmd_files() {
+    let repo = repo_root();
+    let stage_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-starting-point.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let guest = temp.path().join("guest-agent-harbor");
+
+    fs::create_dir_all(&guest).expect("create guest fixture");
+    run_command_for_test(
+        "git init crlf refresh fixture",
+        Command::new("git").arg("-C").arg(&guest).arg("init"),
+    );
+    fs::write(
+        guest.join(".gitattributes"),
+        "* text=auto eol=lf\n*.cmd text eol=crlf\n",
+    )
+    .expect("write gitattributes");
+    fs::write(guest.join("wrapper.cmd"), b"@echo off\r\nexit /b 0\r\n")
+        .expect("write CRLF wrapper");
+    run_command_for_test(
+        "git add crlf fixture",
+        Command::new("git")
+            .arg("-C")
+            .arg(&guest)
+            .args(["add", ".gitattributes", "wrapper.cmd"]),
+    );
+    git_commit_all_for_test(&guest, "seed CRLF wrapper");
+
+    fs::write(guest.join("wrapper.cmd"), b"@echo off\nexit /b 0\n").expect("write LF wrapper");
+    let normalized_diff = Command::new("git")
+        .arg("-C")
+        .arg(&guest)
+        .args(["diff", "--quiet", "--", "wrapper.cmd"])
+        .output()
+        .expect("run git diff --quiet for LF wrapper");
+    if !normalized_diff.status.success() {
+        let log = write_test_log(
+            "agent_harbor_starting_point_force_refresh_rewrites_eol_crlf_cmd_files_precheck",
+            &normalized_diff,
+        );
+        panic!(
+            "CRLF fixture precheck failed; full output written to {}",
+            log.display()
+        );
+    }
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+eval "$(sed -n '/^ah_starting_point_force_refresh_tracked_checkouts()/,/^}/p' "$1")"
+cd "$2"
+ah_starting_point_force_refresh_tracked_checkouts
+"#,
+        )
+        .arg("--")
+        .arg(&stage_script)
+        .arg(&guest)
+        .output()
+        .expect("run tracked checkout refresh helper");
+    if !output.status.success() {
+        let log = write_test_log(
+            "agent_harbor_starting_point_force_refresh_rewrites_eol_crlf_cmd_files",
+            &output,
+        );
+        panic!(
+            "tracked checkout refresh helper failed; full output written to {}",
+            log.display()
+        );
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("forcing tracked checkout refresh"),
+        "refresh helper should log the forced checkout refresh; stderr={stderr}"
+    );
+    assert_eq!(
+        fs::read(guest.join("wrapper.cmd")).expect("read refreshed wrapper"),
+        b"@echo off\r\nexit /b 0\r\n",
+        "forced tracked checkout refresh must rewrite eol=crlf .cmd files with CRLF bytes"
+    );
+}
+
+#[test]
+fn agent_harbor_starting_point_clean_mode_rejects_tracked_source_mutated_by_build_command() {
+    let repo = repo_root();
+    let stage_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-starting-point.sh");
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let guest = temp.path().join("guest-agent-harbor");
+    let home = temp.path().join("home");
+    let home_local_bin_dir = home.join(".local").join("bin");
+    let devshell_bin_dir = temp.path().join("devshell-bin");
+    let sanitized_bin_dir =
+        home.join(".local").join("state").join("nix").join("profile").join("bin");
+    let devshell_dir = home.join(".cache").join("agent-devshells");
+
+    init_starting_point_stage_repo(&guest, &common_script);
+    fs::create_dir_all(&home).expect("create fake HOME");
+    fs::create_dir_all(&home_local_bin_dir).expect("create fake HOME bin dir");
+    fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
+    fs::create_dir_all(&sanitized_bin_dir).expect("create fake sanitized PATH dir");
+    fs::create_dir_all(&devshell_dir).expect("create fake devshell cache dir");
+    write_fake_nix_print_dev_env(&home_local_bin_dir);
+    write_fake_required_review_devshell_tools_except(&devshell_bin_dir, None);
+
+    fs::write(guest.join("flake.nix"), "{ }\n").expect("write flake marker");
+    fs::write(guest.join("tracked.txt"), "clean\n").expect("write tracked source");
+    run_command_for_test(
+        "git add clean mutation fixture",
+        Command::new("git").arg("-C").arg(&guest).args([
+            "add",
+            "flake.nix",
+            "tracked.txt",
+            "scripts/dev-vm/stages/agent-harbor-project-common.sh",
+        ]),
+    );
+    git_commit_all_for_test(&guest, "seed clean mutation fixture");
+
+    let output = Command::new("bash")
+        .arg(&stage_script)
+        .env("HOME", &home)
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("AH_TEST_FAKE_DEVSHELL_PATH", &devshell_bin_dir)
+        .env("AH_AGENT_DEVSHELL_DIR", &devshell_dir)
+        .env("AH_AGENT_SANITIZED_TOOL_BIN_DIR", &sanitized_bin_dir)
+        .env("AH_PROJECT_CODEX_SANITIZED_PATH", &sanitized_bin_dir)
+        .env("AH_PROJECT_NIX_USE_SUDO", "0")
+        .env("AH_PROJECT_NIX_RETRY_ATTEMPTS", "1")
+        .env("AH_PROJECT_BUILD_ROOT", &guest)
+        .env("AH_STARTING_POINT_MODE", "clean")
+        .env("AH_STARTING_POINT_REF", "HEAD")
+        .env(
+            "AH_STARTING_POINT_BUILD_COMMAND",
+            "printf 'build-ran\\n'; printf 'mutated\\n' > tracked.txt",
+        )
+        .env("AH_STARTING_POINT_VERIFY_COMMAND", "printf 'verify-ran\\n'")
+        .output()
+        .expect("run starting-point stage");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "clean starting-point stage must fail when the build command mutates tracked source; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("build-ran")
+            && stderr.contains("verify-ran")
+            && stderr.contains("verification: PASS")
+            && stderr.contains("caching nix develop environment path:.")
+            && stderr.contains("verifying cached agent devshell command surface")
+            && stderr.contains("verifying cached agent devshell shims on Codex sanitized PATH")
+            && stderr.contains("tracked source cleanliness check"),
+        "clean-mode failure must happen after build, verify, and cached-devshell activity; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("tracked.txt"),
+        "clean-mode failure must identify the tracked file that was mutated; stderr={stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(guest.join("tracked.txt")).expect("read mutated tracked source"),
+        "mutated\n",
+        "failing clean mode should leave the mutated tracked source in place for diagnosis"
+    );
+}
+
+#[test]
+fn agent_harbor_starting_point_clean_mode_recursively_reports_dirty_submodule_paths() {
+    let repo = repo_root();
+    let stage_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-starting-point.sh");
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let submodule_source = temp.path().join("platform-source");
+    let superproject = temp.path().join("agent-harbor");
+    let home = temp.path().join("home");
+    let home_local_bin_dir = home.join(".local").join("bin");
+    let devshell_bin_dir = temp.path().join("devshell-bin");
+    let sanitized_bin_dir =
+        home.join(".local").join("state").join("nix").join("profile").join("bin");
+    let devshell_dir = home.join(".cache").join("agent-devshells");
+    let submodule_path = "platform tools";
+
+    fs::create_dir_all(&submodule_source).expect("create submodule source");
+    run_command_for_test(
+        "git init recursive submodule source",
+        Command::new("git").arg("-C").arg(&submodule_source).arg("init"),
+    );
+    fs::write(submodule_source.join("platform.txt"), "pinned\n").expect("write submodule file");
+    run_command_for_test(
+        "git add recursive submodule source file",
+        Command::new("git")
+            .arg("-C")
+            .arg(&submodule_source)
+            .args(["add", "platform.txt"]),
+    );
+    git_commit_all_for_test(&submodule_source, "seed recursive submodule source");
+
+    fs::create_dir_all(&superproject).expect("create superproject");
+    run_command_for_test(
+        "git init recursive superproject",
+        Command::new("git").arg("-C").arg(&superproject).arg("init"),
+    );
+    let common_dest = superproject
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    fs::create_dir_all(common_dest.parent().expect("common parent"))
+        .expect("create common script parent");
+    fs::copy(&common_script, &common_dest).expect("copy common script fixture");
+    fs::write(superproject.join("flake.nix"), "{ }\n").expect("write flake marker");
+    run_command_for_test(
+        "git add recursive submodule",
+        Command::new("git")
+            .arg("-C")
+            .arg(&superproject)
+            .args(["-c", "protocol.file.allow=always", "submodule", "add"])
+            .arg(&submodule_source)
+            .arg(submodule_path),
+    );
+    run_command_for_test(
+        "git add recursive superproject fixture",
+        Command::new("git").arg("-C").arg(&superproject).args([
+            "add",
+            ".gitmodules",
+            "flake.nix",
+            submodule_path,
+            "scripts/dev-vm/stages/agent-harbor-project-common.sh",
+        ]),
+    );
+    git_commit_all_for_test(&superproject, "seed recursive submodule fixture");
+
+    fs::create_dir_all(&home).expect("create fake HOME");
+    fs::create_dir_all(&home_local_bin_dir).expect("create fake HOME bin dir");
+    fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
+    fs::create_dir_all(&sanitized_bin_dir).expect("create fake sanitized PATH dir");
+    fs::create_dir_all(&devshell_dir).expect("create fake devshell cache dir");
+    write_fake_nix_print_dev_env(&home_local_bin_dir);
+    write_fake_required_review_devshell_tools_except(&devshell_bin_dir, None);
+
+    let output = Command::new("bash")
+        .arg(&stage_script)
+        .env("HOME", &home)
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("AH_TEST_FAKE_DEVSHELL_PATH", &devshell_bin_dir)
+        .env("AH_AGENT_DEVSHELL_DIR", &devshell_dir)
+        .env("AH_AGENT_SANITIZED_TOOL_BIN_DIR", &sanitized_bin_dir)
+        .env("AH_PROJECT_CODEX_SANITIZED_PATH", &sanitized_bin_dir)
+        .env("AH_PROJECT_NIX_USE_SUDO", "0")
+        .env("AH_PROJECT_NIX_RETRY_ATTEMPTS", "1")
+        .env("AH_PROJECT_BUILD_ROOT", &superproject)
+        .env("AH_STARTING_POINT_MODE", "clean")
+        .env("AH_STARTING_POINT_REF", "HEAD")
+        .env(
+            "AH_STARTING_POINT_BUILD_COMMAND",
+            "printf 'submodule-mutated\\n' > 'platform tools/platform.txt'",
+        )
+        .env("AH_STARTING_POINT_VERIFY_COMMAND", "")
+        .output()
+        .expect("run starting-point stage");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "clean starting-point stage must fail when a submodule tracked file is mutated; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("tracked source cleanliness check")
+            && stderr.contains("clean starting-point materialization left tracked source dirty in submodule 'platform tools'")
+            && stderr.contains("platform.txt"),
+        "recursive clean-mode failure must identify the dirty submodule path and tracked file; stderr={stderr}"
+    );
+    assert!(
+        !stderr.contains("left tracked source dirty in superproject"),
+        "submodule worktree dirtiness must be reported from the recursive submodule audit instead of being flattened into the superproject; stderr={stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(superproject.join(submodule_path).join("platform.txt"))
+            .expect("read mutated submodule file"),
+        "submodule-mutated\n",
+        "failing clean mode should leave the mutated submodule file in place for diagnosis"
+    );
+}
+
+#[test]
+fn agent_harbor_starting_point_dirty_mode_allows_preapplied_tracked_delta() {
+    let repo = repo_root();
+    let stage_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-starting-point.sh");
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let guest = temp.path().join("guest-agent-harbor");
+
+    init_starting_point_stage_repo(&guest, &common_script);
+    fs::write(guest.join("tracked.txt"), "baseline\n").expect("write baseline tracked source");
+    run_command_for_test(
+        "git add dirty fixture",
+        Command::new("git").arg("-C").arg(&guest).args([
+            "add",
+            "tracked.txt",
+            "scripts/dev-vm/stages/agent-harbor-project-common.sh",
+        ]),
+    );
+    git_commit_all_for_test(&guest, "seed dirty fixture");
+
+    fs::write(guest.join("tracked.txt"), "dirty delta\n").expect("write preapplied dirty delta");
+    let output = Command::new("bash")
+        .arg(&stage_script)
+        .env("AH_PROJECT_BUILD_ROOT", &guest)
+        .env("AH_STARTING_POINT_MODE", "dirty")
+        .env("AH_STARTING_POINT_REF", "HEAD")
+        .env("AH_WORKSPACE_DELTA_APPLIED", "1")
+        .env("AH_STARTING_POINT_BUILD_COMMAND", "")
+        .env("AH_STARTING_POINT_VERIFY_COMMAND", "")
+        .output()
+        .expect("run starting-point stage");
+    if !output.status.success() {
+        let log = write_test_log(
+            "agent_harbor_starting_point_dirty_mode_allows_preapplied_tracked_delta",
+            &output,
+        );
+        panic!(
+            "dirty starting-point stage failed; full output written to {}",
+            log.display()
+        );
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("dirty mode: using pre-applied ah-workspace-delta state"),
+        "dirty starting-point stage must accept an already-applied tracked delta; stderr={stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(guest.join("tracked.txt")).expect("read dirty tracked source"),
+        "dirty delta\n",
+        "dirty mode must preserve its preapplied tracked delta"
+    );
+    let dirty_status = command_stdout_for_test(
+        "git status after dirty starting-point stage",
+        Command::new("git").arg("-C").arg(&guest).args([
+            "status",
+            "--short",
+            "--untracked-files=no",
+        ]),
+    );
+    assert!(
+        dirty_status.contains("tracked.txt"),
+        "dirty mode must remain allowed to contain the preapplied tracked delta; status={dirty_status:?}"
     );
 }
 
