@@ -60,7 +60,7 @@ const STARTING_POINT_DELTA_DEST: &str = "/tmp/ah-vm-build/workspace-delta/dirty.
 const STARTING_POINT_BUNDLE_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
 const STARTING_POINT_BUNDLE_LOCK_POLL: Duration = Duration::from_millis(100);
 const VM_IMAGE_STORE_RESIDUE_STALE_AFTER: Duration = Duration::from_secs(60 * 60);
-const STARTING_POINT_DB_URL_ENV: &str = "AH_STARTING_POINT_DB_URL";
+pub(crate) const STARTING_POINT_DB_URL_ENV: &str = "AH_STARTING_POINT_DB_URL";
 const LOCAL_VM_TARGET_SSH_USER_METADATA_KEY: &str = "targetSshUser";
 const RECIPE_TOML_METADATA_KEY: &str = "recipe_toml";
 const MAX_INSPECT_SELECTOR_BYTES: usize = 16 * 1024;
@@ -1007,7 +1007,7 @@ fn layer3_artifact_recording_enabled() -> bool {
     }
 }
 
-async fn open_starting_point_database() -> Result<Database> {
+pub(crate) async fn open_starting_point_database() -> Result<Database> {
     if let Ok(url) = std::env::var(STARTING_POINT_DB_URL_ENV) {
         return Database::open(&url, &Default::default()).await.with_context(|| {
             format!("open starting-point database from {STARTING_POINT_DB_URL_ENV}")

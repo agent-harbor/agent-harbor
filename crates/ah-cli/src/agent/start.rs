@@ -659,12 +659,30 @@ async fn select_remote_starting_point_image(
     runtime: StartingPointRuntimeSelector,
     accepted_providers: &[&str],
 ) -> anyhow::Result<Option<RemoteStartingPointImage>> {
+    let db = crate::vm::recipe::open_starting_point_database().await?;
+    select_remote_starting_point_record_from_database(
+        &db,
+        working_dir,
+        mode,
+        runtime,
+        accepted_providers,
+    )
+    .await?
+    .as_ref()
+    .map(|record| remote_starting_point_image_from_record(record, accepted_providers))
+    .transpose()
+}
+
+pub(crate) async fn select_remote_starting_point_record_from_database(
+    db: &Database,
+    working_dir: &Path,
+    mode: StartingPointImageSelectionMode,
+    runtime: StartingPointRuntimeSelector,
+    accepted_providers: &[&str],
+) -> anyhow::Result<Option<StartingPointRecord>> {
     let Some(source) = remote_starting_point_image_source(working_dir) else {
         return Ok(None);
     };
-    let db = Database::open_default()
-        .await
-        .context("open local starting-point artifact database")?;
     let tenant = TenantContext::default();
     let store = StartingPointStore::new(db.pool(), &tenant);
     let mut records = store.list_by_repo(&source.repo_url).await.with_context(|| {
@@ -683,9 +701,11 @@ async fn select_remote_starting_point_image(
         source.commit.as_deref(),
         source.branch.as_deref(),
     );
-    select_image_backed_layer4_record(&records, mode, &source_selector, &runtime)
-        .map(|record| remote_starting_point_image_from_record(record, accepted_providers))
-        .transpose()
+    let selected = select_image_backed_layer4_record(&records, mode, &source_selector, &runtime);
+    if let Some(record) = selected {
+        remote_starting_point_image_from_record(record, accepted_providers)?;
+    }
+    Ok(selected.cloned())
 }
 
 async fn select_exact_remote_starting_point_image(
@@ -693,19 +713,32 @@ async fn select_exact_remote_starting_point_image(
     runtime: StartingPointRuntimeSelector,
     accepted_providers: &[&str],
 ) -> anyhow::Result<RemoteStartingPointImage> {
-    let db = Database::open_default()
-        .await
-        .context("open local starting-point artifact database")?;
+    let db = crate::vm::recipe::open_starting_point_database().await?;
+    let record = select_exact_remote_starting_point_record_from_database(
+        &db,
+        id,
+        runtime,
+        accepted_providers,
+    )
+    .await?;
+    remote_starting_point_image_from_record(&record, accepted_providers)
+}
+
+pub(crate) async fn select_exact_remote_starting_point_record_from_database(
+    db: &Database,
+    id: &str,
+    runtime: StartingPointRuntimeSelector,
+    accepted_providers: &[&str],
+) -> anyhow::Result<StartingPointRecord> {
     let tenant = TenantContext::default();
     let store = StartingPointStore::new(db.pool(), &tenant);
     let record = store.get_including_tombstoned(id).await.with_context(|| {
         format!("query starting-point image artifact '{id}' from the local artifact database")
     })?;
     validate_exact_image_backed_layer4_record(record.as_ref(), id, &runtime)?;
-    remote_starting_point_image_from_record(
-        record.as_ref().context("validated exact starting-point record disappeared")?,
-        accepted_providers,
-    )
+    let record = record.context("validated exact starting-point record disappeared")?;
+    remote_starting_point_image_from_record(&record, accepted_providers)?;
+    Ok(record)
 }
 
 #[cfg(test)]
@@ -735,7 +768,10 @@ fn starting_point_image_selection_mode_label(
     }
 }
 
-fn supports_legacy_linux_vm_starting_points(vm_orchestrator: &str, vm_guest_os: &str) -> bool {
+pub(crate) fn supports_legacy_linux_vm_starting_points(
+    vm_orchestrator: &str,
+    vm_guest_os: &str,
+) -> bool {
     match vm_orchestrator {
         "qemu" if cfg!(target_os = "linux") => vm_guest_os != "macos",
         "tart" if cfg!(target_os = "macos") => vm_guest_os == "linux",
@@ -744,7 +780,9 @@ fn supports_legacy_linux_vm_starting_points(vm_orchestrator: &str, vm_guest_os: 
     }
 }
 
-fn legacy_linux_vm_starting_point_providers(vm_orchestrator: &str) -> &'static [&'static str] {
+pub(crate) fn legacy_linux_vm_starting_point_providers(
+    vm_orchestrator: &str,
+) -> &'static [&'static str] {
     match vm_orchestrator {
         "qemu" | "auto" if cfg!(target_os = "linux") => {
             &["qemu", "qemu-linux", "qemu-kvm", "qemu-default"]
