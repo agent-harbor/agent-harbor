@@ -29,8 +29,40 @@ check_crlf = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(check_crlf)
 
 
-def _git(cwd: Path, *args: str) -> None:
-    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+
+
+def _tracked_eol(cwd: Path) -> dict[str, tuple[str, str, str]]:
+    """Return tracked paths mapped to git's index/worktree EOL state."""
+
+    listed = _git(cwd, "ls-files", "--eol", "-z")
+    entries: dict[str, tuple[str, str, str]] = {}
+    for record in listed.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        if not record:
+            continue
+        metadata, path = record.split("\t", 1)
+        parts = metadata.split(None, 2)
+        assert len(parts) >= 2, f"unexpected git ls-files --eol record: {record!r}"
+        index_state = parts[0].removeprefix("i/")
+        worktree_state = parts[1].removeprefix("w/")
+        attr_state = ""
+        if len(parts) == 3:
+            attr_state = parts[2].removeprefix("attr/").strip()
+        entries[path] = (index_state, worktree_state, attr_state)
+    return entries
+
+
+def _noncanonical_text_blobs(
+    entries: dict[str, tuple[str, str, str]],
+) -> dict[str, tuple[str, str]]:
+    """Return tracked text paths whose git index state is not canonical LF."""
+
+    return {
+        path: (index_state, attr_state)
+        for path, (index_state, _, attr_state) in entries.items()
+        if attr_state != "-text" and index_state in {"crlf", "mixed"}
+    }
 
 
 @contextmanager
@@ -129,28 +161,44 @@ class CrlfGuardTests(unittest.TestCase):
 class RepositoryIsLfTests(unittest.TestCase):
     """The tree itself must satisfy the guard, or the guard is decorative."""
 
-    # cmd.exe reads .cmd files with CRLF; that is declared in .gitattributes.
-    EXPECTED_CRLF = {"dev-bin/cargo.cmd"}
-
-    def test_no_tracked_text_file_carries_crlf(self) -> None:
-        listed = subprocess.run(
-            ["git", "grep", "-Il", "\r", "--", "."],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        offenders = {
-            line.strip()
-            for line in listed.stdout.splitlines()
-            if line.strip()
-        } - self.EXPECTED_CRLF
+    def test_tracked_text_blobs_are_canonical_lf(self) -> None:
+        entries = _tracked_eol(ROOT)
+        offenders = _noncanonical_text_blobs(entries)
         self.assertEqual(
             offenders,
-            set(),
-            "tracked text files carry CRLF; run "
-            "`python3 scripts/hooks/check-crlf.py --fix <paths>`",
+            {},
+            "tracked text blobs are not canonical LF in git; run "
+            "`git add --renormalize -- <paths>`",
         )
+
+    def test_eol_listing_flags_crlf_index_blobs_even_for_crlf_checkouts(self) -> None:
+        with scratch_repo(attributes="") as repo:
+            wrapper = repo / "wrapper.cmd"
+            wrapper.write_bytes(b"@echo off\r\nexit /b 0\r\n")
+            _git(repo, "add", "wrapper.cmd")
+            _git(repo, "commit", "-q", "-m", "add wrapper")
+            (repo / ".gitattributes").write_bytes(b"*.cmd text eol=crlf\n")
+            _git(repo, "add", ".gitattributes")
+            _git(repo, "commit", "-q", "-m", "declare cmd checkout crlf")
+
+            malformed = _tracked_eol(repo)["wrapper.cmd"]
+            self.assertEqual(malformed, ("crlf", "crlf", "text eol=crlf"))
+            self.assertEqual(
+                _noncanonical_text_blobs(_tracked_eol(repo)),
+                {"wrapper.cmd": ("crlf", "text eol=crlf")},
+            )
+
+            _git(repo, "add", "--renormalize", "wrapper.cmd")
+            _git(repo, "checkout", "--", "wrapper.cmd")
+            canonical = _tracked_eol(repo)["wrapper.cmd"]
+            self.assertEqual(canonical, ("lf", "crlf", "text eol=crlf"))
+            self.assertEqual(_noncanonical_text_blobs(_tracked_eol(repo)), {})
+
+    def test_cmd_checkout_remains_crlf(self) -> None:
+        index_state, worktree_state, attr_state = _tracked_eol(ROOT)["dev-bin/cargo.cmd"]
+        self.assertEqual(attr_state, "text eol=crlf")
+        self.assertEqual(index_state, "lf")
+        self.assertEqual(worktree_state, "crlf")
 
 
 if __name__ == "__main__":
