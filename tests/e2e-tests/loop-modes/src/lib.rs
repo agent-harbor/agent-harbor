@@ -1701,4 +1701,68 @@ mod tests {
             Some(current)
         );
     }
+
+    /// The loop proxy follows the harness resolver's complete precedence
+    /// contract and never revives a stale default-target artifact.
+    #[test]
+    fn proxy_resolver_prefers_explicit_cargo_and_relocated_target_in_order() {
+        fn proxy_fixture(directory: &Path) -> PathBuf {
+            std::fs::create_dir_all(directory).unwrap();
+            let path = directory.join(ah_test_paths::executable_file_name("llm-api-proxy"));
+            std::fs::copy(std::env::current_exe().unwrap(), &path).unwrap();
+            path
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+
+        let stale = proxy_fixture(&workspace.join("target").join("debug"));
+        let target_dir =
+            ah_test_paths::resolve_target_dir(Some(OsStr::new("build/current-target")), &workspace);
+        let current = proxy_fixture(&target_dir.join("debug"));
+
+        assert_eq!(
+            proxy::resolve_proxy_binary(None, None, &target_dir, Some(&stale)),
+            Some(current.clone()),
+            "the configured target artifact must precede a stale fallback"
+        );
+
+        let cargo_binary = proxy_fixture(&tmp.path().join("cargo-bin"));
+        assert_eq!(
+            proxy::resolve_proxy_binary(
+                None,
+                Some(cargo_binary.as_os_str()),
+                &target_dir,
+                Some(&stale),
+            ),
+            Some(cargo_binary.clone()),
+            "Cargo's binary pointer must precede target and PATH candidates"
+        );
+
+        let explicit = proxy_fixture(&tmp.path().join("explicit"));
+        assert_eq!(
+            proxy::resolve_proxy_binary(
+                Some(explicit.as_os_str()),
+                Some(cargo_binary.as_os_str()),
+                &target_dir,
+                Some(&stale),
+            ),
+            Some(explicit),
+            "a valid explicit override must be authoritative"
+        );
+
+        let invalid_override = tmp.path().join("invalid-override-directory");
+        std::fs::create_dir(&invalid_override).unwrap();
+        assert_eq!(
+            proxy::resolve_proxy_binary(
+                Some(invalid_override.as_os_str()),
+                Some(cargo_binary.as_os_str()),
+                &target_dir,
+                Some(&stale),
+            ),
+            None,
+            "an invalid explicit override must not fall through"
+        );
+    }
 }
