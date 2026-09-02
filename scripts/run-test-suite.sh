@@ -94,6 +94,27 @@ MINGW* | MSYS* | CYGWIN* | Windows_NT) _is_windows=1 ;;
 *) _is_windows=0 ;;
 esac
 
+# Some `just test-*` recipes use a shebang body and therefore bypass Just's
+# configured scripts/nix-env.sh shell. Establish the same Cargo boundary here
+# so every wrapped Unix test build gets checkout-local workspace-member
+# artifacts, even when callers deliberately share CARGO_TARGET_DIR across
+# worktrees. This intentionally replaces an inherited workspace wrapper; user
+# compiler caches belong in RUSTC_WRAPPER, which Cargo nests around this one.
+#
+# Native Windows Cargo cannot execute a Bash compiler wrapper. The supported
+# DIY entrypoint does not configure a shared CARGO_TARGET_DIR, so Cargo's
+# target/ remains checkout-local; preserve that boundary and any intentional
+# native wrapper.
+if ((!_is_windows)); then
+  _runner_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+  _runner_workspace_wrapper="${_runner_script_dir}/rustc-workspace-wrapper.sh"
+  if [[ ! -x "${_runner_workspace_wrapper}" ]]; then
+    echo "ERROR: missing executable workspace compiler wrapper: ${_runner_workspace_wrapper}" >&2
+    exit 1
+  fi
+  export RUSTC_WORKSPACE_WRAPPER="${_runner_workspace_wrapper}"
+fi
+
 # Normalize a path into the form the host's *native* tooling understands.
 #
 # On Windows that is the drive-qualified, forward-slash "mixed" form
